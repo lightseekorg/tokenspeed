@@ -383,7 +383,25 @@ def _argmax_launch(
     rows: int,
     scratch: tuple[torch.Tensor, ...],
 ) -> tuple:
-    """The kernel, grid and launch arguments of ``rows`` rows of ``logits``."""
+    """Return the kernel, grid and launch arguments of ``rows`` rows.
+
+    Args:
+        logits: Logits ``[M, N]`` with ``M >= rows``. Their dtype, row stride
+            and width select the kernel and its compile-time values.
+        out: INT32 or INT64 destination of the row indices. Its dtype and
+            stride are compile-time values of the kernel.
+        rows: Row count of the launch. It selects the kernel and its tile.
+        scratch: Empty when ``_split_count(rows, N)`` is None, which is the
+            one-program-per-row kernel. Otherwise the split kernels' three
+            tensors in this order: FP32 partial maxima ``[rows, splits]``,
+            INT32 partial indices ``[rows, splits]`` and the INT32 per-row
+            counter ``[rows]``.
+
+    Returns:
+        ``(kernel, grid, args, kwargs)``: the Gluon kernel, its launch grid,
+        its tensor arguments and its keyword arguments. Launch it with
+        ``kernel[grid](*args, **kwargs)``.
+    """
     N = logits.shape[1]
     block, num_warps, use_split, fixed_split_count = _select_config(rows, N)
     load_elems = _load_elements_per_thread(logits.dtype)
