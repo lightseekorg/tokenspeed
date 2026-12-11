@@ -458,8 +458,9 @@ def main(argv: list[str] | None = None) -> None:
         "--max-cudagraph-capture-size",
         type=int,
         default=None,
-        help="largest batch run in a CUDA graph, as serving runs it (the "
-        "server default otherwise; larger batches measure eager rounds)",
+        help="largest batch run in a CUDA graph, as serving runs it; by "
+        "default the server's (trees: every batch up to --max-bs, as "
+        "serving them; chains: 80), larger batches measure eager rounds",
     )
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)

@@ -1673,6 +1673,8 @@ class ServerArgs:
             self.gpu_memory_utilization = 0.95
 
         # Set CUDA graph max capture size.
+        capture_size_unset = self.max_cudagraph_capture_size is None
+        small_gpu = gpu_mem is not None and gpu_mem < 25_000
         if self.max_cudagraph_capture_size is None:
             # Based on detailed statistics, when serving TP1/TP2 models on lower-end GPUs with HBM<25G, you can either disable CUDA graph or set max_cudagraph_capture_size to a very small value to reduce graph memory overhead, with almost no impact on performance. TP4/TP8 serving still needs CUDA graph for high performance, and 80 is enough for lower-end GPUs.
             if gpu_mem is not None and gpu_mem < 25_000:
@@ -1691,6 +1693,23 @@ class ServerArgs:
                 self.max_num_seqs = 80
             else:
                 self.max_num_seqs = 160
+
+        # EAGLE-Harness trees serve every batch they admit (up to the tree cap)
+        # in CUDA graphs: above the speculative default of 80, eager rounds
+        # cost more than the larger graph pool (cost data is measured alike).
+        if (
+            capture_size_unset
+            and not small_gpu
+            and self.eagle_harness
+            and self.speculative_compute_intensity != "chain_intensity"
+        ):
+            from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
+                max_batch_size,
+            )
+
+            self.max_cudagraph_capture_size = min(
+                self.max_num_seqs, max_batch_size(self.speculative_compute_intensity)
+            )
 
         if self.disaggregation_decode_extra_slots is None:
             self.disaggregation_decode_extra_slots = (

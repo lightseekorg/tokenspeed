@@ -233,6 +233,57 @@ class TestEagleHarnessConfig:
         ladder = floors(cudagraph_capture_sizes=[1, 32, 128])
         assert ladder == {1: 0, 32: 1, 63: 32, 64: 63}
 
+    def test_tree_capture_size_default(self, monkeypatch):
+        """Trees capture every batch they admit unless the capture size is
+        given; chains, other drafts and small GPUs keep the defaults."""
+        harness = {"speculative_exec_mode": 0, "speculative_data_path": "/cost/data"}
+        cap = max_batch_size("high_intensity")
+
+        def tree(**overrides):
+            return self._resolve_tree("EAGLE4", 4, 12, 16, **{**harness, **overrides})
+
+        # Up to the old default of 80 the ladder is the one it was.
+        for seqs in sorted({1, 4, min(cap, 32), min(cap, 80)}):
+            sa = tree(max_num_seqs=seqs)
+            assert sa.max_cudagraph_capture_size == seqs
+            old = tree(max_num_seqs=seqs, max_cudagraph_capture_size=80)
+            assert decode_graph_floors(sa) == decode_graph_floors(old)
+        # Above it, up to the tree cap (256 on AMD, 32 on NVIDIA).
+        for seqs in (128, 256):
+            if seqs <= cap:
+                sa = tree(max_num_seqs=seqs)
+                assert sa.max_cudagraph_capture_size == seqs
+                assert max(dict(decode_graph_floors(sa))) == seqs
+        # Low-intensity trees and the cost measurement (exec mode 2) alike.
+        sa = tree(max_num_seqs=cap, speculative_compute_intensity="low_intensity")
+        assert sa.max_cudagraph_capture_size == cap
+        assert (
+            tree(max_num_seqs=cap, speculative_exec_mode=2).max_cudagraph_capture_size
+            == cap
+        )
+        # A given capture size stays.
+        given = tree(max_num_seqs=cap, max_cudagraph_capture_size=16)
+        assert given.max_cudagraph_capture_size == 16
+        # Chains and non-harness drafts keep the speculative default.
+        chain = self._resolve_tree(
+            "EAGLE4",
+            1,
+            15,
+            16,
+            **harness,
+            speculative_compute_intensity="chain_intensity",
+            max_num_seqs=128,
+        )
+        assert chain.max_cudagraph_capture_size == 80
+        eagle3 = self._resolve_tree("EAGLE3", 1, 3, 4, max_num_seqs=128)
+        assert eagle3.max_cudagraph_capture_size == 80
+        # GPUs under 25 GB keep their small capture size.
+        import tokenspeed.runtime.utils.server_args as server_args_module
+
+        for name in ("get_amdgpu_memory_capacity", "get_nvgpu_memory_capacity"):
+            monkeypatch.setattr(server_args_module, name, lambda: 16_000)
+        assert tree(max_num_seqs=min(cap, 128)).max_cudagraph_capture_size == 8
+
     def test_moe_targets(self):
         # Dense variants of some configs set the expert counts to None.
         assert not _routes_experts(PretrainedConfig(num_experts=None))
