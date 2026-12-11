@@ -40,6 +40,35 @@ register_cuda_ci(
 NUM_EXPERTS, TOP_K, HIDDEN, ISPP, TOKENS = 32, 8, 512, 384, 40
 
 
+class _SituExperts(torch.nn.Module):
+    """MXFP4 SiTU expert weights as a MoE layer declares them, before preparation."""
+
+    def __init__(self, generator: torch.Generator) -> None:
+        super().__init__()
+
+        def codes(*shape: int, low: int = 0, high: int = 256) -> torch.nn.Parameter:
+            values = torch.randint(
+                low, high, shape, dtype=torch.uint8, generator=generator
+            )
+            return torch.nn.Parameter(values.cuda(), requires_grad=False)
+
+        self.w13_weight = codes(NUM_EXPERTS, 2 * ISPP, HIDDEN // 2)
+        self.w13_weight_scale = codes(
+            NUM_EXPERTS, 2 * ISPP, HIDDEN // 32, low=118, high=123
+        )
+        self.w2_weight = codes(NUM_EXPERTS, HIDDEN, ISPP // 2)
+        self.w2_weight_scale = codes(NUM_EXPERTS, HIDDEN, ISPP // 32, low=118, high=123)
+        self.w13_weight_bias: torch.Tensor | None = None
+        self.w2_weight_bias: torch.Tensor | None = None
+        self.w13_input_layout = "concatenated"
+        self.num_experts = NUM_EXPERTS
+        self.num_local_experts = NUM_EXPERTS
+        self.top_k = TOP_K
+        self.hidden_size = HIDDEN
+        self.activation_situ_beta = 4.0
+        self.activation_situ_linear_beta = 25.0
+
+
 @torch.inference_mode()
 def _check_mxfp4_down_release() -> None:
     """Verify the split FC1 + FC2 routed experts across repeated release cycles.
@@ -68,25 +97,7 @@ def _check_mxfp4_down_release() -> None:
     tuning._autotune_max_num_tokens = 64
     with saver.named_region("executor_inputs"):
         generator = torch.Generator().manual_seed(20261210)
-
-        def codes(*shape: int, low: int = 0, high: int = 256) -> torch.nn.Parameter:
-            values = torch.randint(
-                low, high, shape, dtype=torch.uint8, generator=generator
-            )
-            return torch.nn.Parameter(values.cuda(), requires_grad=False)
-
-        w = torch.nn.Module()
-        w.w13_weight = codes(NUM_EXPERTS, 2 * ISPP, HIDDEN // 2)
-        w.w13_weight_scale = codes(
-            NUM_EXPERTS, 2 * ISPP, HIDDEN // 32, low=118, high=123
-        )
-        w.w2_weight = codes(NUM_EXPERTS, HIDDEN, ISPP // 2)
-        w.w2_weight_scale = codes(NUM_EXPERTS, HIDDEN, ISPP // 32, low=118, high=123)
-        w.w13_input_layout = "concatenated"
-        w.num_experts = w.num_local_experts = NUM_EXPERTS
-        w.top_k = TOP_K
-        w.hidden_size = HIDDEN
-        w.activation_situ_beta, w.activation_situ_linear_beta = 4.0, 25.0
+        w = _SituExperts(generator)
         flashinfer_trtllm_mxfp4_situ_moe_weights({}, w)
         x = (torch.randn(TOKENS, HIDDEN, generator=generator) * 4.0).bfloat16().cuda()
         ids = torch.rand(TOKENS, NUM_EXPERTS, generator=generator).topk(TOP_K).indices

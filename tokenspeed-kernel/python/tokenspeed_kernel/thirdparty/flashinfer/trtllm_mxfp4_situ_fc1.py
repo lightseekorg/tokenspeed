@@ -82,7 +82,7 @@ def _load(capability):
         raise RuntimeError("Unsupported FlashInfer TRT-LLM JIT source list")
     spec = replace(
         spec,
-        name=f"tokenspeed_trtllm_mxfp4_situ_fc1_sm{capability[0]}{capability[1]}_v3",
+        name=f"tokenspeed_trtllm_mxfp4_situ_fc1_sm{capability[0]}{capability[1]}_v4",
         sources=[*sources, Path(__file__).resolve().with_suffix(".cu")],
     )
     module = spec.build_and_load()

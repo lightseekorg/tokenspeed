@@ -69,6 +69,9 @@ class _MoEWeights(torch.nn.Module):
         self.hidden_size = HIDDEN
         self.activation_situ_beta = 4.0
         self.activation_situ_linear_beta = 25.0
+        self.w13_weight_bias: torch.Tensor | None = None
+        self.w2_weight_bias: torch.Tensor | None = None
+        self.gemm1_clamp_limit: torch.Tensor | None = None
 
 
 def _weights(
@@ -268,7 +271,7 @@ def test_down_matches_each_unsplit_fc2_config(tile: int) -> None:
 
 
 @requires_down
-def test_gate_keeps_fused_call_for_split_k_and_unaligned_k(monkeypatch) -> None:
+def test_gate_keeps_fused_call_for_split_k_unaligned_k_and_extras() -> None:
     from tokenspeed_kernel.ops.moe import flashinfer as moe_flashinfer
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import MoeGemmConfigs
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
@@ -276,40 +279,43 @@ def test_gate_keeps_fused_call_for_split_k_and_unaligned_k(monkeypatch) -> None:
         load_mxfp4_situ_fc1_module,
     )
 
-    tile = 8
+    tile_n = 8
     device = torch.cuda.current_device()
     module = load_mxfp4_situ_fc1_module(torch.device("cuda", device))
     r8c4 = [
         int(config)
-        for config in module.mxfp4_fc2_tile_configs(tile)
-        if fc2_config(tile, int(config), device).input_scale_layout == "8x4"
+        for config in module.mxfp4_tile_configs(2, tile_n)
+        if fc2_config(tile_n, int(config), device).input_scale_layout == "8x4"
     ]
-    unsplit = [c for c in r8c4 if fc2_config(tile, c, device).k_slices == 1]
-    split = [c for c in r8c4 if fc2_config(tile, c, device).k_slices > 1]
+    unsplit = [c for c in r8c4 if fc2_config(tile_n, c, device).k_slices == 1]
+    split = [c for c in r8c4 if fc2_config(tile_n, c, device).k_slices > 1]
     if not unsplit or not split:
         pytest.skip("needs split-K and unsplit R8c4 FC2 configs of tile 8")
+    fc1 = int(module.mxfp4_tile_configs(1, tile_n)[0])
     w = _weights()
-    x = torch.zeros(16, HIDDEN, dtype=torch.float8_e4m3fn, device="cuda")
+    situ = moe_flashinfer.ActivationType.Situ
 
     def plan(fc2: int):
-        # The tuner picks a split-K FC2 only where it is fastest; hand the gate one directly.
-        configs = MoeGemmConfigs(tile_n=tile, fc1_config=0, fc2_config=fc2)
-        monkeypatch.setattr(
-            moe_flashinfer,
-            "trtllm_fp4_block_scale_moe_gemm_configs",
-            lambda *args, **kwargs: configs,
-        )
-        return moe_flashinfer._mxfp4_situ_down(
-            w, x, None, (None, None), tile, moe_flashinfer.ActivationType.Situ
+        # The tuner picks a split-K FC2 only where it is fastest: hand the selection a real one.
+        candidates = moe_flashinfer._mxfp4_down_candidates(w, HIDDEN, tile_n, situ)
+        configs = MoeGemmConfigs(tile_n=tile_n, fc1_config=fc1, fc2_config=fc2)
+        return moe_flashinfer._mxfp4_down_plan(
+            candidates, w, HIDDEN, tile_n, configs, device
         )
 
-    assert plan(unsplit[0]) is not None
+    planned = plan(unsplit[0])
+    assert planned is not None and planned.fc1_config == fc1
     assert plan(split[0]) is None
     # The split path applies neither expert biases nor a clamp limit.
-    for name in ("w13_weight_bias", "w2_weight_bias", "gemm1_clamp_limit"):
-        setattr(w, name, torch.zeros(NUM_EXPERTS, device="cuda"))
-        assert plan(unsplit[0]) is None, name
-        setattr(w, name, None)
+    w.w13_weight_bias = torch.zeros(NUM_EXPERTS, 2 * ISPP, device="cuda")
+    assert plan(unsplit[0]) is None
+    w.w13_weight_bias = None
+    w.w2_weight_bias = torch.zeros(NUM_EXPERTS, HIDDEN, device="cuda")
+    assert plan(unsplit[0]) is None
+    w.w2_weight_bias = None
+    w.gemm1_clamp_limit = torch.ones(NUM_EXPERTS, device="cuda")
+    assert plan(unsplit[0]) is None
+    w.gemm1_clamp_limit = None
     assert plan(unsplit[0]) is not None
     # Kimi-K3 at TP16 gives K = 192, not whole 128-wide K stages.
     w.intermediate_size_per_partition = 192

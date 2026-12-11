@@ -35,7 +35,12 @@ from tokenspeed_kernel.platform import (
     CapabilityRequirement,
     current_platform,
 )
-from tokenspeed_kernel.registry import KernelRegistry, Priority, register_kernel
+from tokenspeed_kernel.registry import (
+    KernelRegistry,
+    KernelSpec,
+    Priority,
+    register_kernel,
+)
 from tokenspeed_kernel.selection import select_kernel, spec_matches_traits
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
@@ -2005,6 +2010,7 @@ if platform.is_nvidia:
         native_routing_row_capacity,
     )
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
+        MoeGemmConfigs,
         allocate_routing_slot,
         trtllm_fp4_block_scale_moe_gemm_configs,
         trtllm_fp4_block_scale_moe_routing_tile_n,
@@ -2136,11 +2142,9 @@ if platform.is_nvidia:
         w2_weight_scale = w.w2_weight_scale.data
         w13_weight = w.w13_weight.data
         w2_weight = w.w2_weight.data
-        # Layers register expert biases only when they have them; prepared layers declare None.
-        has_bias = (
-            getattr(w, "w13_weight_bias", None) is not None
-            and getattr(w, "w2_weight_bias", None) is not None
-        )
+        # Layers register expert bias parameters only when the model has them.
+        parameters = dict(w.named_parameters(recurse=False))
+        has_bias = "w13_weight_bias" in parameters and "w2_weight_bias" in parameters
         w13_bias = w.w13_weight_bias.data.to(torch.float32) if has_bias else None
         w2_bias = w.w2_weight_bias.data.to(torch.float32) if has_bias else None
 
@@ -2601,12 +2605,95 @@ if platform.is_nvidia:
         fc1_config: int
         mma_k: int
 
+    _MXFP4_DOWN_SIGNATURE = format_signature(x=dense_tensor_format(torch.float8_e4m3fn))
+
+    def _mxfp4_down_candidates(
+        w: torch.nn.Module, hidden: int, tile_n: int, activation_type: int
+    ) -> list[KernelSpec]:
+        """List the registered down kernels that fit this layer and route tile.
+
+        Checked before any tactic lookup, so calls no kernel can serve cost no
+        lookup.
+
+        Args:
+            w: The MoE layer with prepared MXFP4 weights.
+            hidden: MoE input width.
+            tile_n: Rows per route tile of the routing slot.
+            activation_type: FlashInfer activation type of the layer.
+
+        Returns:
+            Matching kernel specs; empty to keep the fused call.
+        """
+        # Weight preparation declares all three; the split path applies none of them.
+        extras = (w.w13_weight_bias, w.w2_weight_bias, w.gemm1_clamp_limit)
+        if activation_type != ActivationType.Situ or any(
+            extra is not None for extra in extras
+        ):
+            return []
+        traits = {
+            "route_tile": tile_n,
+            "ispp": w.intermediate_size_per_partition,
+            "hidden": hidden,
+        }
+        return [
+            spec
+            for spec in KernelRegistry.get().get_for_operator(
+                "moe",
+                "mxfp4_down",
+                platform=current_platform(),
+                format_signature=_MXFP4_DOWN_SIGNATURE,
+            )
+            if spec_matches_traits(spec, traits)
+        ]
+
+    def _mxfp4_down_plan(
+        candidates: list[KernelSpec],
+        w: torch.nn.Module,
+        hidden: int,
+        tile_n: int,
+        configs: MoeGemmConfigs | None,
+        device_index: int,
+    ) -> _Mxfp4DownPlan | None:
+        """Select the down kernel that reproduces the tuned tactic's FC2, if any.
+
+        Args:
+            candidates: Specs from ``_mxfp4_down_candidates``.
+            w: The MoE layer with prepared MXFP4 weights.
+            hidden: MoE input width.
+            tile_n: Rows per route tile of the routing slot.
+            configs: The tuned tactic's tile and FC1/FC2 configs, or ``None``.
+            device_index: CUDA device of the call.
+
+        Returns:
+            The kernel and the configs it follows, or ``None`` to keep the fused call.
+        """
+        if not candidates or configs is None or configs.tile_n != tile_n:
+            return None
+        fc2 = fc2_config(tile_n, configs.fc2_config, device_index)
+        traits = {
+            "route_tile": tile_n,
+            "ispp": w.intermediate_size_per_partition,
+            "hidden": hidden,
+            "block_scale_layout": fc2.input_scale_layout,
+            "mma_k": fc2.mma_k,
+            "k_slices": fc2.k_slices,
+        }
+        if not any(spec_matches_traits(spec, traits) for spec in candidates):
+            return None
+        return _Mxfp4DownPlan(
+            down=select_kernel(
+                "moe", "mxfp4_down", _MXFP4_DOWN_SIGNATURE, traits=traits
+            ),
+            fc1_config=configs.fc1_config,
+            mma_k=fc2.mma_k,
+        )
+
     def _mxfp4_situ_down(
         w: torch.nn.Module,
         x: torch.Tensor,
         hidden_states_scale: torch.Tensor,
         topk: tuple[torch.Tensor, torch.Tensor],
-        tile: int,
+        tile_n: int,
         activation_type: int,
     ) -> _Mxfp4DownPlan | None:
         """Plan the split FC1 + registered FC2 for this tuned body, if one serves it.
@@ -2615,36 +2702,19 @@ if platform.is_nvidia:
         and a registered FC2 on its output (``_run_mxfp4_situ_down``).
 
         Args:
-            w: The MoE layer with MXFP4 SiTU weights.
+            w: The MoE layer with prepared MXFP4 SiTU weights.
             x: MXFP8 MoE input.
             hidden_states_scale: Its block scales.
             topk: Precomputed (ids, weights) routing.
-            tile: Route tile rows of the routing slot.
+            tile_n: Rows per route tile of the routing slot.
             activation_type: FlashInfer activation type of the layer.
 
         Returns:
             The kernel and the configs it follows, or ``None`` to keep the fused call.
         """
-        # Weight preparation declares all three; the split path applies none of them.
-        extras = (w.w13_weight_bias, w.w2_weight_bias, w.gemm1_clamp_limit)
-        if activation_type != ActivationType.Situ or any(
-            extra is not None for extra in extras
-        ):
-            return None
-        intermediate = getattr(w, "intermediate_size_per_partition")
-        traits = {"route_tile": tile, "ispp": intermediate, "hidden": x.shape[1]}
-        signature = format_signature(x=dense_tensor_format(torch.float8_e4m3fn))
-        specs = [
-            spec
-            for spec in KernelRegistry.get().get_for_operator(
-                "moe",
-                "mxfp4_down",
-                platform=current_platform(),
-                format_signature=signature,
-            )
-            if spec_matches_traits(spec, traits)
-        ]
-        if not specs:
+        hidden = x.shape[1]
+        candidates = _mxfp4_down_candidates(w, hidden, tile_n, activation_type)
+        if not candidates:
             return None
         num_experts, local_experts, _ = _local_expert_range(w)
         configs = trtllm_fp4_block_scale_moe_gemm_configs(
@@ -2654,28 +2724,14 @@ if platform.is_nvidia:
             w.w13_weight,
             w.w13_weight_scale.view(torch.float8_e4m3fn),
             num_experts,
-            getattr(w, "top_k"),
-            intermediate,
+            w.top_k,
+            w.intermediate_size_per_partition,
             local_experts,
             do_finalize=False,
             activation_type=activation_type,
             tune_max_num_tokens=get_autotune_max_num_tokens(),
         )
-        if configs is None or configs.tile_n != tile:
-            return None
-        fc2 = fc2_config(tile, configs.fc2_config, x.device.index)
-        traits |= {
-            "block_scale_layout": fc2.input_scale_layout,
-            "mma_k": fc2.mma_k,
-            "k_slices": fc2.k_slices,
-        }
-        if not any(spec_matches_traits(spec, traits) for spec in specs):
-            return None
-        return _Mxfp4DownPlan(
-            down=select_kernel("moe", "mxfp4_down", signature, traits=traits),
-            fc1_config=configs.fc1_config,
-            mma_k=fc2.mma_k,
-        )
+        return _mxfp4_down_plan(candidates, w, hidden, tile_n, configs, x.device.index)
 
     def _run_mxfp4_situ_down(
         w: torch.nn.Module,
@@ -2685,14 +2741,31 @@ if platform.is_nvidia:
         enable_pdl: bool,
         down_plan: _Mxfp4DownPlan,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Deferred-finalize routed experts as trtllm-gen FC1 + the selected FC2."""
+        """Run deferred-finalize routed experts as trtllm-gen FC1 + the selected FC2.
+
+        Args:
+            w: The MoE layer with prepared MXFP4 SiTU weights.
+            x: MXFP8 MoE input.
+            hidden_states_scale: Its block scales.
+            routing: The filled routing slot.
+            enable_pdl: Launch FC1 and FC2 as programmatic dependents.
+            down_plan: The kernel and configs from ``_mxfp4_situ_down``.
+
+        Returns:
+            ``(fc2_out, expert_weights, expanded_idx_to_permuted_idx)``, as the
+            fused call's deferred-finalize result: ``fc2_out`` is the BF16 FC2
+            output in permuted route order, padded to the routing slot's row
+            capacity (and at least 128 KiB); only rows that
+            ``expanded_idx_to_permuted_idx`` names are written. ``expert_weights``
+            are the routing weights the finalize applies.
+        """
         tokens = x.shape[0]
-        top_k = getattr(w, "top_k")
+        top_k = w.top_k
         _, local_experts, _ = _local_expert_range(w)
-        intermediate = getattr(w, "intermediate_size_per_partition")
+        intermediate = w.intermediate_size_per_partition
         hidden = w.w2_weight.shape[1]
-        tile = routing.tile_n
-        rows = native_routing_row_capacity(tokens, top_k, local_experts, tile)
+        tile_n = routing.tile_n
+        rows = native_routing_row_capacity(tokens, top_k, local_experts, tile_n)
         # TMA boxes of either GEMM may touch the first 128 KiB of an operand.
         fc1_rows = max(rows, -(-128 * 1024 // intermediate))
         fc2_rows = max(rows, -(-128 * 1024 // (2 * hidden)))
@@ -2706,7 +2779,7 @@ if platform.is_nvidia:
             (
                 situ_workspace_bytes(
                     1,
-                    tile,
+                    tile_n,
                     x.shape[1],
                     intermediate,
                     local_experts,
@@ -2742,7 +2815,7 @@ if platform.is_nvidia:
             routing.cta_idx_xy_to_mn_limit,
             routing.num_non_exiting_ctas,
             fc2_out,
-            tile_n=tile,
+            tile_n=tile_n,
             mma_k=down_plan.mma_k,
             enable_pdl=enable_pdl,
         )

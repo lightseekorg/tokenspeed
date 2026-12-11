@@ -95,8 +95,9 @@ tvm::ffi::Array<int64_t> mxfp4_gemm_config_k(int64_t config) {
   return {options.mMmaK, options.mNumSlicesForSplitK, options.mClusterDimZ};
 }
 
-tvm::ffi::Array<int64_t> mxfp4_fc2_tile_configs(int64_t tile) {
-  auto const passing = runner(2, tile).getPassingConfigIndices();
+// Every FC1 (gemm 1) or FC2 (gemm 2) config of the tile, whatever the call shape.
+tvm::ffi::Array<int64_t> mxfp4_tile_configs(int64_t gemm, int64_t tile) {
+  auto const passing = runner(gemm, tile).getPassingConfigIndices();
   return tvm::ffi::Array<int64_t>(passing.begin(), passing.end());
 }
 
@@ -170,7 +171,7 @@ namespace trtllm_cubin_loader {
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2_input_sf_layout, mxfp4_fc2_input_sf_layout);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_gemm_config_name, mxfp4_gemm_config_name);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_gemm_config_k, mxfp4_gemm_config_k);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2_tile_configs, mxfp4_fc2_tile_configs);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_tile_configs, mxfp4_tile_configs);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2_valid_configs, mxfp4_fc2_valid_configs);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_situ_workspace, mxfp4_situ_workspace);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2, mxfp4_fc2);

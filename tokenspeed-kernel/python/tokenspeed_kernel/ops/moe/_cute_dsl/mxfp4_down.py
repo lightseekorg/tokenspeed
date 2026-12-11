@@ -97,6 +97,19 @@ class Mxfp4DownKernel:
         self.epi_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=128)
         # Rows of the scale atom each MMA warp lane fills per k-tile.
         self.sfb_rows_per_lane = (tile_n + 31) // 32
+        self.num_acc_tmem_cols = tile_n * self.num_acc_stage
+        self.num_tmem_alloc_cols = 512
+        # CuTe objects built while ``__call__`` traces (``_setup``), then fixed for the compile.
+        self.tiled_mma: cute.TiledMma | None = None
+        self.a_smem_layout_staged: cute.ComposedLayout | None = None
+        self.b_smem_layout_staged: cute.ComposedLayout | None = None
+        self.sfa_smem_layout_staged: cute.Layout | None = None
+        self.sfb_smem_layout_staged: cute.Layout | None = None
+        self.tCtSFA_layout: cute.Layout | None = None
+        self.tCtSFB_layout: cute.Layout | None = None
+        self.num_sfa_tmem_cols: int | None = None
+        self.num_tma_load_bytes: int | None = None
+        self.shared_storage: type | None = None
 
     def _setup(self) -> None:
         operands = (
@@ -146,8 +159,6 @@ class Mxfp4DownKernel:
         self.num_sfa_tmem_cols = (
             cute.cosize(cute.recast_layout(32, 8, self.tCtSFA_layout)) & 0xFFFF
         )
-        self.num_acc_tmem_cols = self.tile_n * self.num_acc_stage
-        self.num_tmem_alloc_cols = 512
 
     def _s2t(self, sSF: cute.Tensor, tSF: cute.Tensor) -> tuple:
         tCsSF_compact = cute.filter_zeros(sSF)
@@ -353,6 +364,29 @@ class Mxfp4DownKernel:
         tCtSFA_layout: cute.Layout,
         tCtSFB_layout: cute.Layout,
     ):
+        """Persistent FC2 over (route tile, 128-row hidden tile) units, strided by the grid.
+
+        Warp roles and synchronization:
+
+        - TMA warp (5), producer of the operand pipeline (``num_ab_stage``
+          128-wide K stages, each holding weights, weight scales and the
+          route tile's FC1 rows). Before ``griddepcontrol_wait`` it loads the
+          weights and weight scales of the units that fill the ring, since
+          they do not depend on FC1; after the wait it loads those units' FC1
+          rows, then streams every later unit's stages in order. It signals
+          ``launch_dependents`` once every load is issued.
+        - MMA warp (4), consumer of the operand pipeline and producer of the
+          accumulator pipeline (``num_acc_stage`` TMEM accumulators). It waits
+          on FC1 (``griddepcontrol_wait``), reads each unit's R8c4 FC1 scales
+          from global memory two units ahead, writes them into the stage's
+          scale atom, copies both scale atoms to TMEM, issues the stage's
+          block-scaled MMAs in K order into the unit's accumulator, releases
+          the stage, and commits the accumulator after the unit's last stage.
+        - Epilogue warps (0-3), consumers of the accumulator pipeline. They
+          wait on FC1 like the MMA warp, read an accumulator from TMEM,
+          release it, round to BF16 and store the unit's valid rows only
+          (64-bit row offsets), then free TMEM after the last unit.
+        """
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         lane = tidx % 32
