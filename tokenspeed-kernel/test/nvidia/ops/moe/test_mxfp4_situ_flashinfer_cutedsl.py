@@ -541,7 +541,9 @@ def test_gather_large_element_offset():
 
 
 def _check_release_resume(intermediate):
+    """Validate release/resume in a subprocess without preload-pool teardown."""
     import gc
+    import os
 
     from torch_memory_saver import TorchMemorySaver
 
@@ -583,6 +585,11 @@ def _check_release_resume(intermediate):
                 torch.testing.assert_close(
                     run(plans[0], banks[0], *case).cpu(), reference, rtol=0, atol=0
                 )
+
+    torch.cuda.synchronize()
+    # All checks have completed. Some Torch builds abort when destroying
+    # preload-backed MemPools; this subprocess leaves their cleanup to process exit.
+    os._exit(0)
 
 
 @pytest.mark.parametrize("intermediate", [128, 1024])
