@@ -827,6 +827,46 @@ if current_platform().is_amd:
     def gluon_mla_decode_query_blocks_gfx1250(*args, **kwargs):
         return _mla_decode_query_blocks_gfx1250_impl(*args, **kwargs)
 
+    # A block draft's windowed attention, causal or over the whole block,
+    # handed over on the query axis: one page-table row and block-end length
+    # per request.
+    @register_kernel(
+        "attention",
+        "mla_decode_with_kvcache",
+        name="gluon_mla_window_decode_query_blocks_gfx1250",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(12, 5),
+            max_arch_version=ArchVersion(12, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures(
+            ("q", "kv_cache"),
+            "dense",
+            {
+                torch.float16,
+                torch.bfloat16,
+                torch.float8_e4m3fn,
+                torch.float8_e5m2,
+            },
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "q_len": frozenset(range(2, 17)),
+            "num_q_heads": frozenset(range(1, 129)),
+            "kv_lora_rank": frozenset({512}),
+            "qk_rope_head_dim": frozenset({64}),
+            "page_size": frozenset({64}),
+            "logit_cap": frozenset({False}),
+            "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({True}),
+            "block_on_query_axis": frozenset({True}),
+            "noncausal_block_size": frozenset(range(1, 17)),
+        },
+    )
+    def gluon_mla_window_decode_query_blocks_gfx1250(*args, **kwargs):
+        return _mla_decode_query_blocks_gfx1250_impl(*args, **kwargs)
+
     @register_kernel(
         "attention",
         "mla_decode_projected_value",

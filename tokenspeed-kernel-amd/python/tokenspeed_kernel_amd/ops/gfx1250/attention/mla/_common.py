@@ -58,11 +58,13 @@ def absorbed_mla_layouts(
     WARP_SIZE,
     K_WIDTH,
     KEYS_SPLIT=False,
+    PV_16BIT=False,
 ):
     """Build operand, load, and LDS layouts for absorbed MLA.
 
     The QK product spreads warps over 16-row tiles, or with ``KEYS_SPLIT``
-    over 16-key tiles of every row.
+    over 16-key tiles of every row. ``PV_16BIT`` lays the PV product out for
+    16-bit operands even when ``K_WIDTH`` is FP8's.
     """
     assert WARP_SIZE == 32
     assert NUM_WARPS == 1 or NUM_WARPS == 2 or NUM_WARPS == 4 or NUM_WARPS == 8
@@ -98,7 +100,7 @@ def absorbed_mla_layouts(
         transposed=True,
         warp_bases=warp_bases_pv,
         reg_bases=[],
-        instr_shape=instr_shape,
+        instr_shape=[16, 16, 32] if PV_16BIT else instr_shape,
     )
     q_dot_layout = gl.DotOperandLayout(0, qk_wmma_layout, k_width=K_WIDTH)
     k_dot_layout = gl.DotOperandLayout(1, qk_wmma_layout, k_width=K_WIDTH)
