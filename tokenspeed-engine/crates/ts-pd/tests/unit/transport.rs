@@ -87,12 +87,9 @@ fn cancellation_finishes_the_admitted_page_grid_and_skips_the_next_grid() {
     library.block_writes();
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
-            sender.write_cache(
-                &session,
-                "cache",
-                &copies,
-                || !cancelled.load(Ordering::Acquire),
-            )
+            sender.write_cache(&session, "cache", &copies, || {
+                !cancelled.load(Ordering::Acquire)
+            })
         });
         let entered = library.wait_write_entered(Duration::from_secs(5));
         cancelled.store(true, Ordering::Release);
@@ -231,12 +228,7 @@ fn replacing_cache_sender_preserves_the_advertised_epd_receiver() {
     let decode_session = decode.session_id();
     let cache_copies = spans(&source, &destination);
     prefill
-        .write_cache(
-            &decode_session,
-            "cache-before",
-            &cache_copies,
-            || true,
-        )
+        .write_cache(&decode_session, "cache-before", &cache_copies, || true)
         .unwrap();
     reuse_endpoint(&decode);
     prefill

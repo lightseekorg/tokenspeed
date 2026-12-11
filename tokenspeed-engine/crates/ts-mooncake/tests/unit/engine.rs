@@ -20,7 +20,7 @@
 
 //! The real engine wrapper with only its native network calls replaced.
 
-use std::ffi::CStr;
+use std::{cell::RefCell, ffi::CStr};
 
 use super::*;
 
@@ -51,6 +51,80 @@ unsafe extern "C" fn register(_: *mut c_void, _: *mut c_void, _: usize) -> c_int
 
 unsafe extern "C" fn unregister(_: *mut c_void, _: *mut c_void) -> c_int {
     0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Unregister(usize),
+    Destroy,
+    ReleaseBuffer,
+}
+
+thread_local! {
+    static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+}
+
+fn tracked_engine() -> Engine {
+    unsafe extern "C" fn tracked_destroy(raw: *mut c_void) {
+        EVENTS.with_borrow_mut(|events| events.push(Event::Destroy));
+        destroy(raw);
+    }
+    unsafe extern "C" fn tracked_unregister(_: *mut c_void, addr: *mut c_void) -> c_int {
+        EVENTS.with_borrow_mut(|events| events.push(Event::Unregister(addr as usize)));
+        0
+    }
+    let mut library = library();
+    let functions = Arc::get_mut(&mut library).unwrap();
+    functions.destroy = tracked_destroy;
+    functions.unregister = tracked_unregister;
+    Engine::start(library, "127.0.0.1", "ascend_direct", "").unwrap()
+}
+
+#[test]
+fn drop_unregisters_in_reverse_order_then_destroys_before_freeing_owned_memory() {
+    struct Buffer([u8; 4096]);
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            EVENTS.with_borrow_mut(|events| events.push(Event::ReleaseBuffer));
+        }
+    }
+    let engine = tracked_engine();
+    let buffer = Arc::new(Buffer([0; 4096]));
+    let addr = buffer.0.as_ptr() as usize;
+    engine.register(0x1000, 4096).unwrap();
+    engine.register_owned(addr, 4096, buffer).unwrap();
+    engine.register(0x3000, 4096).unwrap();
+    drop(engine);
+    assert_eq!(
+        EVENTS.with_borrow_mut(std::mem::take),
+        [
+            Event::Unregister(0x3000),
+            Event::Unregister(addr),
+            Event::Unregister(0x1000),
+            Event::Destroy,
+            Event::ReleaseBuffer,
+        ]
+    );
+}
+
+#[test]
+fn explicit_unregister_leaves_only_remaining_addresses_for_drop() {
+    let engine = tracked_engine();
+    for addr in [0x1000, 0x2000, 0x3000, 0x4000] {
+        engine.register(addr, 4096).unwrap();
+    }
+    engine.unregister(0x2000).unwrap();
+    drop(engine);
+    assert_eq!(
+        EVENTS.with_borrow_mut(std::mem::take),
+        [
+            Event::Unregister(0x2000),
+            Event::Unregister(0x4000),
+            Event::Unregister(0x3000),
+            Event::Unregister(0x1000),
+            Event::Destroy,
+        ]
+    );
 }
 
 unsafe extern "C" fn write(
@@ -166,7 +240,7 @@ fn library() -> Arc<Library> {
         read: None,
         read_pages: None,
         // All function pointers above live in this test process.
-        _library: libloading::os::unix::Library::this().into(),
+        _library: std::mem::ManuallyDrop::new(libloading::os::unix::Library::this().into()),
     })
 }
 
@@ -183,7 +257,7 @@ fn library_with_reads() -> Arc<Library> {
         write_pages,
         read: Some(read),
         read_pages: Some(read_pages),
-        _library: libloading::os::unix::Library::this().into(),
+        _library: std::mem::ManuallyDrop::new(libloading::os::unix::Library::this().into()),
     })
 }
 
@@ -414,7 +488,7 @@ fn negative_rpc_port_destroys_native_handle_and_returns_create_error() {
         write_pages,
         read: None,
         read_pages: None,
-        _library: libloading::os::unix::Library::this().into(),
+        _library: std::mem::ManuallyDrop::new(libloading::os::unix::Library::this().into()),
     });
     assert!(matches!(
         Engine::start(bad_lib, "127.0.0.1", "rdma", ""),
@@ -424,5 +498,64 @@ fn negative_rpc_port_destroys_native_handle_and_returns_create_error() {
         DESTROYED.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "failed rpc_port startup must destroy the native handle once without leaking"
+    );
+}
+
+#[test]
+fn uncertain_engine_retains_its_owner_and_never_calls_native_teardown() {
+    let engine = tracked_engine();
+    let owner = Arc::new([0u8; 64]);
+    let weak = Arc::downgrade(&owner);
+    let addr = owner.as_ptr() as usize;
+    engine.register_owned(addr, 64, owner).unwrap();
+    engine.quarantine();
+    assert!(engine.unregister(addr).is_err());
+    drop(engine);
+    assert!(EVENTS.with_borrow(Vec::is_empty));
+    assert!(weak.upgrade().is_some());
+}
+
+#[test]
+fn failed_unregister_during_drop_retains_the_owner_and_skips_destroy() {
+    unsafe extern "C" fn refuse_unregister(_: *mut c_void, addr: *mut c_void) -> c_int {
+        EVENTS.with_borrow_mut(|events| events.push(Event::Unregister(addr as usize)));
+        -1
+    }
+    let mut engine = tracked_engine();
+    Arc::get_mut(&mut engine.library).unwrap().unregister = refuse_unregister;
+    let owner = Arc::new([0u8; 64]);
+    let weak = Arc::downgrade(&owner);
+    let addr = owner.as_ptr() as usize;
+    engine.register_owned(addr, 64, owner).unwrap();
+    drop(engine);
+    assert_eq!(
+        EVENTS.with_borrow_mut(std::mem::take),
+        [Event::Unregister(addr)]
+    );
+    assert!(weak.upgrade().is_some());
+    assert!(teardown_failed());
+}
+
+#[test]
+fn two_engines_retain_an_overlapping_region_until_both_have_destroyed() {
+    let first = tracked_engine();
+    let second = tracked_engine();
+    let owner = Arc::new([0u8; 64]);
+    let weak = Arc::downgrade(&owner);
+    let addr = owner.as_ptr() as usize;
+    first.register_owned(addr, 64, owner.clone()).unwrap();
+    second.register_owned(addr, 64, owner).unwrap();
+    drop(first);
+    assert!(weak.upgrade().is_some());
+    drop(second);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(
+        EVENTS.with_borrow_mut(std::mem::take),
+        [
+            Event::Unregister(addr),
+            Event::Destroy,
+            Event::Unregister(addr),
+            Event::Destroy
+        ],
     );
 }

@@ -36,6 +36,19 @@ Source count, hidden width, query count, and normalization policy are model prop
 CPU tests cover equations, boundary transitions, and rounding against an FP64 host reference.
 Shared GPU tests compare the kernels with the CPU equations.
 
+## Gated residual decode
+
+On SM107, the (4, 2560, 320) geometry selects the fused CuTe mixer
+through 448 token rows. Paired measurements regressed from 449 through
+512 rows with injection, so larger calls retain GEMM/Triton. Other
+geometries retain their existing limits. Selection uses actual token
+rows, independently of eager/graph execution or injection rows.
+Diagnostic overrides support up to 1,024 rows.
+
+Warmup prepares eligible plans and workspaces on the execution stream
+before graph capture. Rows remain dynamic at launch; plans are shared
+by CTA tactic, full/tail tile and scheduling-round bucket.
+
 ## Gated residual prefill
 
 On SM100/SM103/SM107, the BF16 gated residual prefill kernel fuses a sublayer's injection
@@ -68,3 +81,10 @@ can change greedy tokens. Exact-numerics execution retains the standard mixer.
 Each program computes one normalized query–key dot product in FP32, applies
 the signed square root and sigmoid, and adds the gated value to its BF16
 residual stream. A false token mask sets the gate to zero.
+
+On Ascend 950, a V4.1 layer with Engram materializes the four-stream BF16
+residual with TileKernels mHC post before the lookup and gate. After the gate,
+DeepGEMM prenorm and TileKernels produce the pre, post and Sinkhorn mix
+coefficients. The layer input uses the preceding sublayer's pre coefficients.
+Its weighted sum rounds to BF16 before RMSNorm. An FP8 projection consumes
+the normalized activation and group-32 UE8M0 scales from the norm kernel.

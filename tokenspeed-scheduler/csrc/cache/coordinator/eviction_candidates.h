@@ -70,6 +70,22 @@ public:
         }
     }
 
+    // Traversal restricted to `group_ids`. Pass an empty CheckpointAging when
+    // no State group is included.
+    CacheEvictionCandidates(const std::vector<CacheGroup>& groups, std::span<const std::uint32_t> group_ids,
+                            const BlockPool& pool, CheckpointAging aging)
+        : groups_{groups},
+          pool_{pool},
+          aging_{aging},
+          aged_floor_{aging.tree != nullptr ? aging.tree->LeafDistance() : 0},
+          next_aged_distance_{aging.tree != nullptr ? CheckpointTree::kMaxDistance : 0} {
+        cursors_.reserve(group_ids.size());
+        for (const std::uint32_t group_id : group_ids) {
+            _assert(group_id < groups.size(), "candidate traversal group id out of range");
+            cursors_.emplace_back(group_id);
+        }
+    }
+
     static Candidate MakeCandidate(const CacheGroup& group, CacheBlockLocation location,
                                    const std::optional<PrefixCacheIndex::CachedBlockMetadata>& metadata) {
         return makeCandidate(group.Id(), groupRanking(group), location, metadata ? &metadata->eviction : nullptr);
@@ -79,25 +95,90 @@ public:
         return makeCandidate(group.Id(), groupRanking(group), entry.location, &entry.metadata);
     }
 
+    // Start each group's index traversal strictly after `epoch` (in O(log N)
+    // per group). Must be called on a fresh unaged traversal before Next().
+    void SeekAfterEpoch(std::uint64_t epoch) {
+        _assert(!next_cached_ && aging_.tree == nullptr, "SeekAfterEpoch requires a fresh unaged traversal");
+        for (GroupCursor& group : cursors_) {
+            _assert(!group.started && group.snapshots.empty(), "SeekAfterEpoch precedes candidate selection");
+            groups_[group.group_id].Index().SeekAfterEvictionEpoch(pool_, group.index_cursor, epoch);
+        }
+    }
+
     // Merge the caller's sorted request releases with the cache traversal.
     // Filters and selected-block membership are read for this call only.
     template <typename IsSelected>
     std::optional<Candidate> Next(std::span<const Candidate> request_reclaim_candidates,
                                   const LocationSet& protected_locations, const LocationSet& request_reclaim_locations,
                                   const IsSelected& is_selected) {
+        return NextUpTo(std::numeric_limits<std::uint64_t>::max(), request_reclaim_candidates, protected_locations,
+                        request_reclaim_locations, is_selected);
+    }
+
+    // Next candidate whose rank_epoch does not exceed `max_rank_epoch`;
+    // nullopt when every remaining source ranks strictly later, without
+    // loading epochs past `max_rank_epoch`.
+    template <typename IsSelected>
+    std::optional<Candidate> NextUpTo(std::uint64_t max_rank_epoch,
+                                      std::span<const Candidate> request_reclaim_candidates,
+                                      const LocationSet& protected_locations,
+                                      const LocationSet& request_reclaim_locations, const IsSelected& is_selected) {
         const Candidate* reclaim_candidate = next_request_reclaim_ < request_reclaim_candidates.size()
                                                  ? &request_reclaim_candidates[next_request_reclaim_]
                                                  : nullptr;
+        const std::uint64_t cached_limit =
+            reclaim_candidate ? std::min(max_rank_epoch, reclaim_candidate->rank_epoch) : max_rank_epoch;
         if (!next_cached_) {
-            next_cached_ = nextCached(
-                reclaim_candidate ? reclaim_candidate->rank_epoch : std::numeric_limits<std::uint64_t>::max(),
-                protected_locations, request_reclaim_locations, is_selected);
+            next_cached_ = nextCached(cached_limit, protected_locations, request_reclaim_locations, is_selected);
         }
-        if (reclaim_candidate && (!next_cached_ || Before(*reclaim_candidate, *next_cached_))) {
+        if (reclaim_candidate && reclaim_candidate->rank_epoch <= max_rank_epoch &&
+            (!next_cached_ || Before(*reclaim_candidate, *next_cached_))) {
             ++next_request_reclaim_;
             return *reclaim_candidate;
         }
-        return std::exchange(next_cached_, std::nullopt);
+        if (next_cached_ && next_cached_->rank_epoch <= max_rank_epoch) {
+            return std::exchange(next_cached_, std::nullopt);
+        }
+        return std::nullopt;
+    }
+
+    // Lower bound on the next candidate's rank_epoch without loading an index
+    // epoch or aged-distance bucket; nullopt once every source is exhausted.
+    std::optional<std::uint64_t> PeekMinEpoch(std::span<const Candidate> request_reclaim_candidates) {
+        std::optional<std::uint64_t> best;
+        const auto consider = [&](std::uint64_t epoch) {
+            if (!best || epoch < *best) {
+                best = epoch;
+            }
+        };
+        if (next_request_reclaim_ < request_reclaim_candidates.size()) {
+            consider(request_reclaim_candidates[next_request_reclaim_].rank_epoch);
+        }
+        if (next_cached_) {
+            consider(next_cached_->rank_epoch);
+            return best;
+        }
+        for (GroupCursor& group : cursors_) {
+            if (group.next_candidate < group.candidates.size()) {
+                consider(group.Current().rank_epoch);
+            } else if (!group.index_exhausted) {
+                const auto epoch = peekEpoch(group);
+                if (!epoch) {
+                    group.index_exhausted = true;
+                } else {
+                    consider(*epoch);
+                }
+            }
+        }
+        if (next_aged_ < aged_.size()) {
+            consider(aged_[next_aged_].first.rank_epoch);
+        } else if (next_aged_distance_ > aged_floor_) {
+            consider(aging_.cutoff_epoch);
+        }
+        if (!requeued_.empty()) {
+            consider(requeued_.front().rank_epoch);
+        }
+        return best;
     }
 
     static bool Before(const Candidate& lhs, const Candidate& rhs) { return evictionKey(lhs) < evictionKey(rhs); }
@@ -164,6 +245,14 @@ public:
         return static_cast<std::size_t>(
             std::ranges::count_if(cursors_, [](const auto& group) { return group.started; }));
     }
+    bool GroupScanned(std::uint32_t group_id) const {
+        for (const GroupCursor& group : cursors_) {
+            if (group.group_id == group_id) {
+                return group.started;
+            }
+        }
+        return false;
+    }
 
     // The parents the traversal empties, in the order it empties them: each
     // parent of a group that tracks them (PrefixCacheIndex::ParentEntries)
@@ -172,34 +261,65 @@ public:
     // out. Non-owning, like the traversal.
     class EmptiableParents {
     public:
-        // cached marks the groups holding index entries. The others have no
-        // emptiable parents, so skip their parent-index scan.
+        // cached marks the groups holding tracked index entries. One pass over
+        // the pool's bound parents avoids scanning every parent once per group.
         EmptiableParents(const std::vector<CacheGroup>& groups, const std::vector<bool>& cached, const BlockPool& pool,
                          const LocationSet& protected_locations)
-            : groups_{groups}, pool_{pool}, protected_locations_{protected_locations} {
+            : groups_{groups},
+              pool_{pool},
+              protected_locations_{protected_locations},
+              scanned_groups_(groups.size(), false) {
             _assert(cached.size() == groups.size(), "every group has a cached flag");
+            std::vector<std::span<const PrefixCacheIndex::ParentEntries>> entries_by_group(groups.size());
+            bool any_cached = false;
             for (std::size_t i = 0; i < groups.size(); ++i) {
                 if (!cached[i]) {
                     continue;
                 }
-                const std::span<const PrefixCacheIndex::ParentEntries> entries =
-                    groups[i].Index().EntriesByParent(pool);
-                for (std::size_t id = 1; id < entries.size(); ++id) {
-                    const auto lcm_block_id = static_cast<std::int32_t>(id);
-                    if (entries[id].count > 0 && entries[id].count == pool.OccupiedCount(lcm_block_id)) {
-                        heap_.push_back(Parent{.newest_access_epoch = entries[id].newest_access_epoch,
+                entries_by_group[i] = groups[i].Index().EntriesByParent(pool);
+                any_cached = true;
+            }
+            if (any_cached) {
+                const std::int32_t num_parents = pool.NumLcmBlocks();
+                // Ids 1..NumLcmBlocks, counted so INT32_MAX ends the loop.
+                for (std::int32_t i = 0; i < num_parents; ++i) {
+                    const std::int32_t lcm_block_id = i + 1;
+                    const std::int32_t occupied = pool.OccupiedCount(lcm_block_id);
+                    if (occupied <= 0) {
+                        continue;
+                    }
+                    const std::optional<std::uint32_t> bound_group = pool.BoundGroup(lcm_block_id);
+                    _assert(bound_group.has_value(), "occupied LCM parent has a bound group");
+                    const std::uint32_t group_id = *bound_group;
+                    if (!cached[group_id]) {
+                        continue;
+                    }
+                    const auto& parent_entry = entries_by_group[group_id][static_cast<std::size_t>(lcm_block_id)];
+                    if (parent_entry.count == occupied) {
+                        heap_.push_back(Parent{.newest_access_epoch = parent_entry.newest_access_epoch,
                                                .lcm_block_id = lcm_block_id,
-                                               .group_id = static_cast<std::uint32_t>(i)});
+                                               .group_id = group_id});
                     }
                 }
+                std::ranges::make_heap(heap_, EmptiesLater{children_});
             }
-            std::ranges::make_heap(heap_, EmptiesLater{children_});
+        }
+
+        // Lower bound on the earliest parent's newest epoch without reading
+        // parent slots; nullopt once no parent remains.
+        std::optional<std::uint64_t> PeekEarliestEpoch() const {
+            return heap_.empty() ? std::nullopt : std::optional<std::uint64_t>{heap_.front().newest_access_epoch};
         }
 
         // The earliest parent's children in candidate order; empty once no
         // parent is left.
-        std::span<const Candidate> Earliest() {
-            while (!heap_.empty() && !heap_.front().read) {
+        std::span<const Candidate> Earliest() { return EarliestUpTo(std::numeric_limits<std::uint64_t>::max()); }
+
+        // The earliest parent's children in candidate order when it empties no
+        // later than `max_epoch`; empty when none does, leaving later parents
+        // unread.
+        std::span<const Candidate> EarliestUpTo(std::uint64_t max_epoch) {
+            while (!heap_.empty() && !heap_.front().read && heap_.front().newest_access_epoch <= max_epoch) {
                 Parent parent = pop();
                 const CacheGroup& group = groups_[parent.group_id];
                 std::vector<Candidate> children;
@@ -210,14 +330,20 @@ public:
                         continue;
                     }
                     const auto entry = group.Index().UnpinnedCandidateAt(pool_, location);
-                    offered = entry && !protected_locations_.contains(location);
-                    if (offered) {
+                    if (!entry) {
+                        discovered_pins_.emplace_back(parent.group_id, location);
+                        offered = false;
+                    } else if (protected_locations_.contains(location)) {
+                        offered = false;
+                    } else {
                         children.push_back(MakeCandidate(group, *entry));
                     }
                 }
                 if (!offered) {
                     continue;
                 }
+                scanned_groups_[parent.group_id] = true;
+                scanned_candidates_ += children.size();
                 Sort(children);
                 _assert(children.back().rank_epoch == parent.newest_access_epoch,
                         "a parent's newest child ranks at the parent's newest epoch");
@@ -227,13 +353,28 @@ public:
                 heap_.push_back(parent);
                 std::ranges::push_heap(heap_, EmptiesLater{children_});
             }
-            return heap_.empty() ? std::span<const Candidate>{} : children_[heap_.front().children];
+            if (heap_.empty() || !heap_.front().read || heap_.front().newest_access_epoch > max_epoch) {
+                return {};
+            }
+            return children_[heap_.front().children];
         }
 
         // Takes the parent Earliest returned out of the order.
         void PopEarliest() {
             _assert(!heap_.empty() && heap_.front().read, "Earliest read the parent it pops");
             pop();
+        }
+
+        std::size_t ScannedCandidates() const { return scanned_candidates_; }
+        bool ScannedGroup(std::size_t group_id) const { return scanned_groups_[group_id]; }
+
+        // Suspends pinned entries discovered while scanning parents. Must be
+        // called after any live EvictionCursor over `pool_` is gone.
+        void SuspendDiscoveredPins() {
+            for (const auto& [group_id, location] : discovered_pins_) {
+                groups_[group_id].Index().SuspendPinnedAt(pool_, location);
+            }
+            discovered_pins_.clear();
         }
 
     private:
@@ -273,6 +414,9 @@ public:
         const LocationSet& protected_locations_;
         std::vector<Parent> heap_;
         std::vector<std::vector<Candidate>> children_;
+        std::vector<bool> scanned_groups_;
+        std::size_t scanned_candidates_{0};
+        std::vector<std::pair<std::uint32_t, CacheBlockLocation>> discovered_pins_;
     };
 
 private:

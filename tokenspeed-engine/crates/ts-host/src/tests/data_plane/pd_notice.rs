@@ -63,7 +63,8 @@ peer = Settings(mode='decode',
         ib_device='', regions=[(address, size)], engine_rank=0),
     role_settings=Settings(arena_base=address, layout=layout, tp_size=1, tp_rank=0,
         waiting_timeout_s=10.0, retirement_timeout_s=None, heartbeat_interval_s=1.0,
-        heartbeat_max_failures=2))"
+        heartbeat_max_failures=2))
+bootstrap = Settings(transfer_peer=peer, epd_receive=None)"
             ),
             Some(&locals),
             None,
@@ -71,8 +72,7 @@ peer = Settings(mode='decode',
         let outbox = Py::new(py, crate::pd::Outbox::new())?;
         let peers = crate::pd::start(
             py,
-            locals.get_item("peer")?.unwrap(),
-            py.None().into_bound(py),
+            &locals.get_item("bootstrap")?.unwrap(),
             &outbox.borrow(py),
             &mut shutdown,
             None,

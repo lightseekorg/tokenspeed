@@ -35,7 +35,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -46,6 +48,7 @@
 #include "cache/coordinator/clean_host_copies.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/eviction_plan.h"
+#include "cache/coordinator/parent_fit_eviction.h"
 #include "cache/core/block_placement_demand.h"
 #include "cache/core/cache_types.h"
 
@@ -76,7 +79,9 @@ public:
           pool_{pool},
           plan_{pool, store.Groups()},
           tier_{tier},
-          candidates_{store.Groups(), pool, history.CheckpointAgingFor(tier)} {}
+          aging_{history.CheckpointAgingFor(tier)},
+          candidates_{store.Groups(), pool, aging_} {}
+    virtual ~TierEvictionPlanner() = default;
     TierEvictionPlanner(const TierEvictionPlanner&) = delete;
     TierEvictionPlanner& operator=(const TierEvictionPlanner&) = delete;
 
@@ -90,17 +95,49 @@ public:
 
     using VictimSkipPredicate = std::function<bool(std::uint32_t group_id, CacheBlockLocation location)>;
 
+    // Single-shot whole-demand placement. Uses the parent-fit fast path when no
+    // prior Seed/copy victims exist on the planner; falls back to Fit() when
+    // ineligible. Must not be followed by another Fit call on the same planner.
+    bool FitWhole(std::span<const BlockPlacementDemand> block_demands) {
+        _assert(!used_parent_fit_, "FitWhole cannot follow a parent-fit selection on the same planner");
+        if (plan_.Fits(block_demands)) {
+            return true;
+        }
+        if (taken_.empty() && victims_.empty() && !hasNextCopy()) {
+            ParentFitOutcome outcome = planParentFit(block_demands);
+            if (outcome.status == ParentFitStatus::kFit) {
+                used_parent_fit_ = true;
+                parent_fit_group_scans_ = outcome.eviction.group_scans;
+                parent_fit_block_candidates_ = outcome.eviction.block_candidates;
+                victims_.reserve(outcome.eviction.entries.size());
+                for (const ParentFitEviction::Entry& entry : outcome.eviction.entries) {
+                    VictimSet set;
+                    set.members.reserve(entry.num_members);
+                    for (std::size_t i = 0; i < entry.num_members; ++i) {
+                        const auto& [group_id, location] = outcome.eviction.members[entry.first_member + i];
+                        Seed(group_id, location);
+                        set.members.push_back({group_id, location});
+                    }
+                    victims_.push_back(std::move(set));
+                }
+                _assert(plan_.Fits(block_demands), "parent-fit selection must satisfy the demand");
+                return true;
+            }
+            if (outcome.status == ParentFitStatus::kImpossible) {
+                return false;
+            }
+        }
+        return Fit(block_demands);
+    }
+
     // Takes victims until the demand fits; false when the tier cannot fund it.
     bool Fit(std::span<const BlockPlacementDemand> block_demands, const VictimSkipPredicate& skip_victim = {}) {
+        _assert(!used_parent_fit_, "incremental Fit cannot follow a parent-fit FitWhole");
         const CacheEvictionCandidates::LocationSet no_request_reclaims{&scratch_};
         return plan_.SelectUntilFits(block_demands, [&] {
-            if (!copies_initialized_) {
-                if (tier_ == CacheTier::kHost) copies_ = HostCopiesBeforeDirty(store_);
-                copies_initialized_ = true;
-            }
-            while (next_copy_ < copies_.size()) {
+            while (const auto copy = nextCopy()) {
                 VictimSet set;
-                for (const auto& [group, location] : copies_[next_copy_++].members) {
+                for (const auto& [group, location] : copy->members) {
                     if (taken_.contains(location)) continue;
                     Seed(group, location);
                     set.members.push_back({group, location});
@@ -145,20 +182,68 @@ public:
     const std::vector<VictimSet>& Victims() const { return victims_; }
     std::vector<VictimSet> TakeVictims() { return std::move(victims_); }
     Stats GetStats() const {
+        if (used_parent_fit_) {
+            return {.group_scans = parent_fit_group_scans_,
+                    .block_candidates = parent_fit_block_candidates_,
+                    .parent_candidates = plan_.TouchedParents()};
+        }
         return {.group_scans = candidates_.GroupScans(),
                 .block_candidates = candidates_.ScannedCandidates(),
                 .parent_candidates = plan_.TouchedParents()};
     }
 
+protected:
+    // Virtual so that tests can compare the parent-fit shortcut against the
+    // full candidate walk on identical tier state.
+    virtual ParentFitOutcome planParentFit(std::span<const BlockPlacementDemand> block_demands) const {
+        std::array<std::byte, 64> empty_buf;
+        std::pmr::monotonic_buffer_resource empty_arena{empty_buf.data(), empty_buf.size()};
+        const CacheEvictionCandidates::LocationSet empty_locations{&empty_arena};
+        return PlanParentFitEviction(store_, pool_, block_demands, aging_, empty_locations,
+                                     std::span<const CacheEvictionCandidates::Candidate>{}, empty_locations,
+                                     /*expand_state_siblings=*/true);
+    }
+
 private:
+    void ensureCopyCursor() {
+        if (copies_initialized_) return;
+        copies_initialized_ = true;
+        if (tier_ == CacheTier::kHost && store_.DiskPool() != nullptr && store_.HostPool() != nullptr) {
+            copy_cursor_ = std::make_unique<HostCopyCursor>(store_);
+        }
+    }
+
+    bool hasNextCopy() {
+        ensureCopyCursor();
+        if (peeked_copy_.has_value()) return true;
+        if (!copy_cursor_) return false;
+        peeked_copy_ = copy_cursor_->Next();
+        return peeked_copy_.has_value();
+    }
+
+    std::optional<HostCopyVictim> nextCopy() {
+        ensureCopyCursor();
+        if (peeked_copy_.has_value()) {
+            auto copy = std::move(peeked_copy_);
+            peeked_copy_.reset();
+            return copy;
+        }
+        if (!copy_cursor_) return std::nullopt;
+        return copy_cursor_->Next();
+    }
+
     const CacheStore& store_;
     const std::vector<CacheGroup>& groups_;
     const BlockPool& pool_;
     CacheEvictionPlan plan_;
     CacheTier tier_;
+    CheckpointAging aging_;
     bool copies_initialized_{false};
-    std::vector<HostCopyVictim> copies_;
-    std::size_t next_copy_{0};
+    bool used_parent_fit_{false};
+    std::size_t parent_fit_group_scans_{0};
+    std::size_t parent_fit_block_candidates_{0};
+    std::unique_ptr<HostCopyCursor> copy_cursor_;
+    std::optional<HostCopyVictim> peeked_copy_;
     CacheEvictionCandidates candidates_;
     // Holds taken_'s slots until the planner dies, first in the planner's own
     // raw buffer (left uninitialized: only the arena writes it), so a small

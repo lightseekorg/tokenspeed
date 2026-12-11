@@ -411,6 +411,95 @@ fn receiver_config(epd: &Bound<'_, PyAny>) -> PyResult<ReceiverConfig> {
     })
 }
 
+#[cfg(test)]
+#[test]
+fn legacy_epd_receiver_bootstrap_reaches_mooncake_and_http_prefill_requires_barrier() {
+    use pyo3::types::PyModule;
+
+    Python::initialize();
+    Python::attach(|py| {
+        let source = c"
+class TransferSettings:
+    library = '/__tokenspeed_test__/legacy_mooncake.so'
+    local_ip = '127.0.0.1'
+    protocol = 'ascend_direct'
+    ib_device = ''
+    regions = []
+    engine_rank = 0
+
+class LegacyReceiveSettings:
+    transport = TransferSettings()
+    slots = 1
+    slot_bytes = 4096
+    pool_base = 4096
+    deepstack_slot_bytes = 0
+    deepstack_base = 0
+    tp_size = 1
+    tp_rank = 0
+    hidden = 8
+    num_deepstack = 0
+    dtype = 'torch.int32'
+    element_size = 4
+    shard = False
+    timeout_s = 1.0
+
+class PrefillPeer:
+    settings = TransferSettings()
+    role_settings = None
+    mode = 'prefill'
+
+transfer_peer = None
+epd_receive = LegacyReceiveSettings()
+";
+        let bootstrap =
+            PyModule::from_code(py, source, c"epd_bootstrap.py", c"epd_bootstrap").unwrap();
+        let error = start(
+            py,
+            bootstrap.as_any(),
+            &Outbox::new(),
+            &mut Shutdown::default(),
+            None,
+        )
+        .err()
+        .expect("the transfer library is unavailable in this test");
+        assert!(error.is_instance_of::<PyRuntimeError>(py), "{error}");
+        assert!(error.to_string().contains("legacy_mooncake.so"), "{error}");
+
+        bootstrap
+            .getattr("epd_receive")
+            .unwrap()
+            .setattr("http_host", "127.0.0.1")
+            .unwrap();
+        // HTTP-only receive must start without loading the unavailable native
+        // library, and closing it must not wait for a native engine.
+        let mut shutdown = Shutdown::default();
+        let peers = start(py, bootstrap.as_any(), &Outbox::new(), &mut shutdown, None)
+            .expect("HTTP receive does not need a Mooncake engine");
+        assert!(peers.embeddings.is_some());
+        drop(peers);
+        py.detach(|| shutdown.wait());
+
+        bootstrap
+            .setattr(
+                "transfer_peer",
+                bootstrap.getattr("PrefillPeer").unwrap().call0().unwrap(),
+            )
+            .unwrap();
+        let error = start(
+            py,
+            bootstrap.as_any(),
+            &Outbox::new(),
+            &mut Shutdown::default(),
+            None,
+        )
+        .err()
+        .expect("HTTP Prefill requires its startup synchronization");
+        assert!(error
+            .to_string()
+            .contains("requires the KV peer startup barrier"));
+    });
+}
+
 /// The rank's role and peers, started from the settings of the peer object
 /// the bootstrap built (`HostBootstrap.transfer_peer`) and, on an EPD
 /// Prefill rank's first stage, of its embedding receive (`epd`); the PD
@@ -418,17 +507,28 @@ fn receiver_config(epd: &Bound<'_, PyAny>) -> PyResult<ReceiverConfig> {
 /// then on. `Role::Plain` and no peer outside disaggregation.
 pub fn start(
     py: Python<'_>,
-    peer: Bound<'_, PyAny>,
-    epd: Bound<'_, PyAny>,
+    bootstrap: &Bound<'_, PyAny>,
     outbox: &Outbox,
     shutdown: &mut Shutdown,
     metrics: Option<Arc<ts_metrics::KvTransferMetrics>>,
 ) -> PyResult<Peers> {
+    let peer = bootstrap.getattr("transfer_peer")?;
+    let epd = bootstrap.getattr("epd_receive")?;
     let refuse_epd =
         || PyRuntimeError::new_err("EPD embeddings are received only on a PD Prefill node");
+    let http_host = match epd.getattr_opt("http_host")? {
+        Some(host) => host.extract::<Option<String>>()?,
+        None => None,
+    };
     if peer.is_none() {
         let embeddings = if epd.is_none() {
             None
+        } else if let Some(host) = http_host {
+            let config = receiver_config(&epd)?;
+            let receiver = py
+                .detach(|| ts_pd::epd::receiver::Receiver::start_http_rvq(config, host))
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            Some(Box::new(receiver) as Box<dyn EmbeddingReceiver + Send>)
         } else {
             let settings = epd.getattr("transport")?;
             let peer = PeerConfig {
@@ -444,7 +544,7 @@ pub fn start(
             let receiver = py
                 .detach(|| ts_pd::epd::receiver::Receiver::start_standalone(config, peer))
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-            shutdown.0 = Some(receiver.shutdown_completion());
+            shutdown.0 = receiver.shutdown_completion();
             Some(Box::new(receiver) as Box<dyn EmbeddingReceiver + Send>)
         };
         return Ok(Peers {
@@ -469,6 +569,12 @@ pub fn start(
     let failed = |error: ts_pd::StartError| PyRuntimeError::new_err(error.to_string());
     match mode.as_str() {
         "prefill" => {
+            let wait_for_peers = bootstrap.getattr_opt("wait_for_prefill_transfer_peers")?;
+            if http_host.is_some() && wait_for_peers.is_none() {
+                return Err(PyRuntimeError::new_err(
+                    "HTTP EPD Prefill requires the KV peer startup barrier",
+                ));
+            }
             let payload: String = role_settings.getattr("bootstrap_payload")?.extract()?;
             let step_address: Option<usize> = peer.getattr("layerwise_step_address")?.extract()?;
             let layerwise = match step_address {
@@ -511,12 +617,18 @@ pub fn start(
                 session = peer.session_id(),
                 "PD prefill peer up"
             );
+            if let Some(wait) = wait_for_peers {
+                wait.call0()?;
+            }
             let embeddings = if epd.is_none() {
                 None
             } else {
                 let config = receiver_config(&epd)?;
                 let receiver = py
-                    .detach(|| peer.embedding_receiver(config))
+                    .detach(|| match http_host {
+                        Some(host) => ts_pd::epd::receiver::Receiver::start_http_rvq(config, host),
+                        None => peer.embedding_receiver(config),
+                    })
                     .map_err(failed)?;
                 Some(Box::new(receiver) as Box<dyn EmbeddingReceiver + Send>)
             };

@@ -13,6 +13,15 @@ page transfers. Both Prefill and Decode engines select their transport from the
 detected platform. Startup settings pass this protocol to the Rust transfer
 peer, which keeps it when recreating a session after a memory resume.
 
+Importing `tokenspeed` defaults `MC_MAX_MR_SIZE` to `4294967296` bytes (4 GiB).
+Normal server and shared-L2 provider entry points import it before Mooncake initializes.
+This splits large CPU and GPU memory registrations without reducing cache
+capacity. It avoids silent RDMA address wrapping on kernels affected by the
+[RDMA/umem block-offset overflow](https://github.com/torvalds/linux/commit/15fe76e23615f502d051ef0768f86babaf08746c).
+An explicit `MC_MAX_MR_SIZE` is preserved; set it before startup if overriding
+the default on a system with the kernel fix. The setting applies to Mooncake,
+not other RDMA libraries or separately launched Mooncake services.
+
 Upgrade Prefill and Decode nodes together: cache registrations carry a separate
 cache identity in a ninth frame, and requests name that identity. Older peers
 without this field are incompatible. Each Decode cache resume gets a new

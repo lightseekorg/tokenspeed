@@ -189,7 +189,10 @@ class _WindowAttention:
         out_rope_cache=None,
         key_rows,
         fp8_out=None,
+        prefill_query_rope_cache=None,
     ):
+        if prefill_query_rope_cache is not None:
+            raise ValueError("DSpark window attention only serves decode")
         if key_rows is not None:
             raise ValueError("DSpark window attention does not accept query sharding")
         if index_q is not None or index_weights is not None:
@@ -491,7 +494,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 selection,
                 request_indices,
             )
-            h, pre_mix, pending_post, _ = layer(
+            h, pre_mix, pending_post, _, _ = layer(
                 h,
                 pre_mix,
                 positions,
@@ -500,6 +503,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 pending_post=pending_post,
                 allow_ffn_reduce_fusion=stage + 1 < len(self.layers),
                 capture_input=False,
+                # The draft has no Engram layers.
+                engram_prefetch=None,
             )
         if pending_post is not None:
             h = pending_post.finish(h)

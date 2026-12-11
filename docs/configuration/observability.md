@@ -14,6 +14,7 @@ The following table summarizes the observability command-line parameters:
 | `--metrics-reporter-config` | JSON file mapping external reporter names to their settings. See [metric output plugins](../metrics-plugins.md). |
 | `--metrics-port` | Port for the engine's `/metrics` HTTP endpoint. Defaults to an automatically allocated free port (logged at startup). |
 | `--metrics-host` | Bind host for the `/metrics` endpoint. Defaults to `--host`. |
+| `--prefill-execution-time-new-tokens-buckets` | Comma-separated positive integer upper bounds for bucketing `tokenspeed:prefill_execution_time_by_new_tokens_seconds` by uncached prompt tokens (`prompt_tokens - cached_tokens`), e.g. `1024,4096,16384,65536,131072`. Values above the largest bound go into `gt_<max>`. Unset omits bucketed series. |
 | `--decode-log-interval` | Decode batch log interval. |
 | `--kv-events-config` | JSON config for KV cache mutation events. Set `enable_kv_cache_events` and a publisher such as `zmq` to publish device prefix-cache stores and removals. |
 | `--otlp-traces-endpoint` | OTLP/HTTP traces endpoint (a collector's `/v1/traces`, Jaeger, Langfuse). Each finished request exports one span built from its lifecycle timestamps. |
@@ -115,7 +116,8 @@ Where the endpoint lives depends on the launch mode:
 ## Request metrics
 
 The engine exports the scheduler's view of a request: the queue wait
-(`tokenspeed:request_queue_time_seconds`), the running, waiting, and inflight
+(`tokenspeed:request_queue_time_seconds`), the prefill execution histogram
+(`tokenspeed:prefill_execution_time_seconds`), the running, waiting, and inflight
 gauges, and the preemption and abort counters. Latency from the client's side
 (time to first token, inter-token latency, and end-to-end latency) and the
 per-request finish counts are the frontend's: under `ts serve`, SMG's router
@@ -156,6 +158,15 @@ first decode. It excludes `Retracted` requests whose snapshots are on Host,
 as well as `Restoring` and `Finishing` requests. On PD nodes,
 `tokenspeed:num_retracted_queue_reqs` tracks `Retracted` and `Restoring` requests
 separately.
+
+Two per-request histograms export prefill execution duration with `--enable-metrics`:
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `tokenspeed:prefill_execution_time_seconds` | `model_name`, `app_key`, `dp_rank` | Monotonic wall time from a request's first prefill forward dispatch to its final prompt chunk commit, observed once per completed prefill on `Plain` and `Prefill` roles. |
+| `tokenspeed:prefill_execution_time_by_new_tokens_seconds` | `model_name`, `app_key`, `dp_rank`, `new_tokens_bucket` | Same duration, exported only when `--prefill-execution-time-new-tokens-buckets` is set. `new_tokens_bucket` is `le_<bound>` for the first configured bound `>= max(prompt_tokens - cached_tokens, 0)`, or `gt_<max>` above the largest bound. |
+
+The interval excludes waiting before the first dispatch (`tokenspeed:request_queue_time_seconds`) and any KV handoff wait after the final prompt chunk commits, but includes all prompt chunks, inter-chunk and in-flight host waits, any layer-wise KV sends overlapped with prefill, and—if a request is retracted mid-prefill—its re-queue wait and recompute until the prompt completes. Decode-role requests and requests aborted before prefill completes emit no sample; decode dispatches and post-prefill retraction replays do not emit a second sample. On `Prefill` roles, `tokenspeed:prefill_execution_time_seconds` spans the same `first_dispatched` to `prompt_done` boundaries as `tokenspeed:pd_prefill_time_seconds` (do not add them as separate phases); what it adds is `Plain`-role coverage and optional `new_tokens_bucket` breakdowns.
 
 The rank-local histogram `tokenspeed:decode_ready_wait_seconds` measures E-queue
 wait from the decode host observing complete prefill KV arrival to the first
@@ -284,7 +295,7 @@ available. Those remaining phases do not decompose the full queue interval.
 submission. On D, the reserve and
 arrival phases precede `tokenspeed:decode_ready_wait_seconds`, which measures
 complete KV arrival to first local decode dispatch. Do not add parent phases
-and their subdivisions, or add independently computed phase quantiles.
+and their subdivisions, or add independently computed phase quantiles. On P, `tokenspeed:prefill_execution_time_seconds` uses the same `first_dispatched` to `prompt_done` boundaries as `tokenspeed:pd_prefill_time_seconds`.
 
 For short diagnostic runs, `TS_HOST_LOG=info,ts_pd::decode=debug,ts_pd::prefill=debug,_host::data_plane=debug`
 also reports D route lookup, manifest queueing, P manifest receipt and validation,
@@ -342,8 +353,11 @@ GPU, and a Host block once its parent is stored on either medium. A block on
 both media is stored on each. Under `--kvstore-write-policy write_back`, a
 block the GPU evicts is reported `BlockRemoved` on the GPU and, once its copy
 lands, `BlockStored` on the Host. A Host block read from L3 for a prefix this
-engine never published carries no tokens to describe it and publishes
-nothing.
+engine never published carries no tokens to describe it and publishes nothing
+until an admitting prompt supplies the page's tokens, at which point a resident
+full-page boundary recovers its descriptor and emits `BlockStored` on
+`CPU_PINNED` (partial-page Host tails without a local publication remain
+undescribed).
 
 The following example enables ZMQ publication on `tcp://*:5557` with the
 `kv-events` topic. Replace the endpoint and topic with the values for your

@@ -101,11 +101,20 @@ fn a_batch_encodes_as_the_python_publisher_s() {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static USED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u16>>> =
+        std::sync::OnceLock::new();
+    let used = USED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = used.lock().unwrap();
+    loop {
+        let port = std::net::TcpListener::bind("0.0.0.0:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if guard.insert(port) {
+            return port;
+        }
+    }
 }
 
 #[test]
@@ -173,6 +182,503 @@ fn subscribers_receive_batches_and_replay_them() {
     });
     assert_eq!(replayed.first(), Some(&seq));
     assert!(replayed.windows(2).all(|pair| pair[1] == pair[0] + 1));
+}
+
+#[test]
+fn slow_replay_client_does_not_starve_live_pub_stream() {
+    let (port, replay_port) = (free_port(), free_port());
+    let publisher = KvEventPublisher::start(
+        &KvEventsConfig {
+            endpoint: format!("tcp://*:{port}"),
+            replay_endpoint: Some(format!("tcp://*:{replay_port}")),
+            buffer_steps: 128,
+            max_queue_size: 256,
+            topic: "kv".to_owned(),
+        },
+        0,
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut subscriber = SubSocket::new();
+    runtime.block_on(async {
+        subscriber
+            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        subscriber.subscribe("").await.unwrap();
+    });
+    // Establish live PUB delivery.
+    let first_seq = loop {
+        publisher.publish(KvEventBatch::from_events(&fixture_batch()));
+        if let Ok(Ok(msg)) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(200), subscriber.recv()).await
+        }) {
+            let frames = msg.into_vec();
+            break u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+        }
+    };
+    // Fill the replay buffer with 100 large (~160 KB) batches (~16 MB total) so
+    // an unread replay stream fills loopback TCP send/recv buffers and exerts
+    // real backpressure on the replay socket.
+    let large_tokens: Vec<i32> = (100_000..132_768).collect();
+    let large_batch_views = vec![KvEventView {
+        stored: true,
+        block_hashes: vec![42],
+        has_parent: false,
+        parent_block_hash: 0,
+        token_ids: large_tokens,
+        block_size: 32_768,
+        medium: 0,
+    }];
+    let large_count = 100usize;
+    for _ in 0..large_count {
+        publisher.publish(KvEventBatch::from_events(&large_batch_views));
+    }
+    let mut latest_seq = first_seq;
+    for _ in 0..large_count {
+        let frames = runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), subscriber.recv())
+                    .await
+                    .expect("timed out draining large batches on live SUB")
+                    .unwrap()
+            })
+            .into_vec();
+        latest_seq = u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+    }
+
+    // Start a replay request, read exactly one frame to prove the replay worker
+    // is actively streaming, then stop reading while keeping the peer connected
+    // so the replay stream hits TCP backpressure.
+    let _stalled_replay_client = runtime.block_on(async {
+        let mut client = DealerSocket::new();
+        client
+            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .await
+            .unwrap();
+        let mut request = ZmqMessage::from(Bytes::new());
+        request.push_back(Bytes::copy_from_slice(&first_seq.to_be_bytes()));
+        client.send(request).await.unwrap();
+        let first_reply = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .expect("replay worker did not start streaming")
+            .unwrap()
+            .into_vec();
+        assert_eq!(
+            u64::from_be_bytes(first_reply[1].as_ref().try_into().unwrap()),
+            first_seq
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        client
+    });
+
+    // Live publishing must remain responsive while the stalled replay peer
+    // stays connected and backpressures the replay worker.
+    for step in 1..=4u64 {
+        publisher.publish(KvEventBatch::from_events(&fixture_batch()));
+        let next_frames = runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), subscriber.recv())
+                    .await
+                    .expect("live PUB stream stalled behind backpressured replay client")
+                    .unwrap()
+            })
+            .into_vec();
+        let next_seq = u64::from_be_bytes(next_frames[1].as_ref().try_into().unwrap());
+        assert_eq!(next_seq, latest_seq + step);
+    }
+}
+
+#[test]
+fn replay_endpoint_with_zero_buffer_steps_replies_with_end_marker_only() {
+    let (port, replay_port) = (free_port(), free_port());
+    let publisher = KvEventPublisher::start(
+        &KvEventsConfig {
+            endpoint: format!("tcp://*:{port}"),
+            replay_endpoint: Some(format!("tcp://*:{replay_port}")),
+            buffer_steps: 0,
+            max_queue_size: 16,
+            topic: "kv".to_owned(),
+        },
+        0,
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut subscriber = SubSocket::new();
+    runtime.block_on(async {
+        subscriber
+            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        subscriber.subscribe("").await.unwrap();
+    });
+    // Publish and observe live delivery so next_seq > 0 while buffer_steps == 0.
+    loop {
+        publisher.publish(KvEventBatch::from_events(&fixture_batch()));
+        if runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_millis(200), subscriber.recv()).await
+            })
+            .is_ok()
+        {
+            break;
+        }
+    }
+
+    let first_reply = runtime.block_on(async {
+        let mut client = DealerSocket::new();
+        client
+            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .await
+            .unwrap();
+        let mut request = ZmqMessage::from(Bytes::new());
+        request.push_back(Bytes::copy_from_slice(&0u64.to_be_bytes()));
+        client.send(request).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .expect("timed out waiting for END_SEQ from zero-buffer replay endpoint")
+            .unwrap()
+            .into_vec()
+    });
+    assert_eq!(first_reply.len(), 3);
+    assert_eq!(
+        i64::from_be_bytes(first_reply[1].as_ref().try_into().unwrap()),
+        -1,
+        "buffer_steps == 0 must reply immediately with END_SEQ and no buffered batches"
+    );
+    assert!(first_reply[2].is_empty());
+}
+
+#[test]
+fn stalled_live_subscriber_drop_cancels_pub_send_and_allows_immediate_rebind() {
+    let port = free_port();
+    let config = KvEventsConfig {
+        endpoint: format!("tcp://*:{port}"),
+        replay_endpoint: None,
+        buffer_steps: 0,
+        max_queue_size: 512,
+        topic: "kv".to_owned(),
+    };
+    let publisher = KvEventPublisher::start(&config, 0).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut stalled_sub = SubSocket::new();
+    runtime.block_on(async {
+        stalled_sub
+            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        stalled_sub.subscribe("").await.unwrap();
+    });
+    // Handshake so the server registers `stalled_sub`'s subscription.
+    loop {
+        publisher.publish(KvEventBatch::from_events(&fixture_batch()));
+        if runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_millis(200), stalled_sub.recv()).await
+            })
+            .is_ok()
+        {
+            break;
+        }
+    }
+
+    // Stop reading from `stalled_sub` and flood large (~160 KB) batches until
+    // the PUB worker visibly stalls on TCP send backpressure.
+    let large_tokens: Vec<i32> = (100_000..132_768).collect();
+    let large_batch_views = vec![KvEventView {
+        stored: true,
+        block_hashes: vec![77],
+        has_parent: false,
+        parent_block_hash: 0,
+        token_ids: large_tokens,
+        block_size: 32_768,
+        medium: 0,
+    }];
+    let progress = publisher.progress();
+    let mut stalled = false;
+    for _ in 0..256 {
+        publisher.publish(KvEventBatch::from_events(&large_batch_views));
+        if progress.snapshot().pending_batches >= 16 {
+            std::thread::sleep(Duration::from_millis(50));
+            if progress.snapshot().pending_batches >= 10 {
+                stalled = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        stalled,
+        "expected unread live subscriber to backpressure PUB worker"
+    );
+
+    // Dropping the publisher while `stalled_sub` remains alive must cancel the
+    // stalled PUB send, drop its socket and Tokio runtime inside the shutdown
+    // budget, and release the TCP listener so an immediate rebind succeeds.
+    let drop_start = std::time::Instant::now();
+    drop(publisher);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(2),
+        "publisher drop exceeded shutdown budget under stalled subscriber: {:?}",
+        drop_start.elapsed()
+    );
+
+    let replacement = KvEventPublisher::start(&config, 0)
+        .expect("replacement publisher failed to immediately rebind same PUB address");
+    drop(stalled_sub);
+
+    let mut fresh_sub = SubSocket::new();
+    runtime.block_on(async {
+        fresh_sub
+            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        fresh_sub.subscribe("").await.unwrap();
+    });
+    let delivered = (0..20).any(|_| {
+        replacement.publish(KvEventBatch::from_events(&fixture_batch()));
+        runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_millis(100), fresh_sub.recv()).await
+            })
+            .is_ok()
+    });
+    assert!(
+        delivered,
+        "replacement publisher on rebound port must deliver live events"
+    );
+}
+
+#[test]
+fn disconnected_backpressured_replay_client_does_not_deadlock_live_pub() {
+    let (port, replay_port) = (free_port(), free_port());
+    let publisher = KvEventPublisher::start(
+        &KvEventsConfig {
+            endpoint: format!("tcp://*:{port}"),
+            replay_endpoint: Some(format!("tcp://*:{replay_port}")),
+            buffer_steps: 128,
+            max_queue_size: 256,
+            topic: "kv".to_owned(),
+        },
+        0,
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut subscriber = SubSocket::new();
+    runtime.block_on(async {
+        subscriber
+            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        subscriber.subscribe("").await.unwrap();
+    });
+
+    // Establish live PUB delivery.
+    let first_seq = loop {
+        publisher.publish(KvEventBatch::from_events(&fixture_batch()));
+        if let Ok(Ok(msg)) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(200), subscriber.recv()).await
+        }) {
+            let frames = msg.into_vec();
+            break u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+        }
+    };
+
+    // Publish 100 large (~160 KB) batches (~16 MB total) so replaying from
+    // `first_seq` fills loopback TCP send/recv buffers and triggers send
+    // backpressure on the replay socket.
+    let large_tokens: Vec<i32> = (100_000..132_768).collect();
+    let large_batch_views = vec![KvEventView {
+        stored: true,
+        block_hashes: vec![42],
+        has_parent: false,
+        parent_block_hash: 0,
+        token_ids: large_tokens,
+        block_size: 32_768,
+        medium: 0,
+    }];
+    let large_count = 100usize;
+    for _ in 0..large_count {
+        publisher.publish(KvEventBatch::from_events(&large_batch_views));
+    }
+    let mut latest_seq = first_seq;
+    for _ in 0..large_count {
+        let frames = runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), subscriber.recv())
+                    .await
+                    .expect("timed out draining large batches on live SUB")
+                    .unwrap()
+            })
+            .into_vec();
+        latest_seq = u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+    }
+
+    // Request full replay from a client that never reads, wait briefly so the
+    // replay stream hits TCP backpressure, then disconnect it mid-replay.
+    runtime.block_on(async {
+        let mut unread_client = DealerSocket::new();
+        unread_client
+            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .await
+            .unwrap();
+        let mut request = ZmqMessage::from(Bytes::new());
+        request.push_back(Bytes::copy_from_slice(&first_seq.to_be_bytes()));
+        unread_client.send(request).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(unread_client);
+    });
+
+    // Live PUB must continue delivering events immediately without deadlocking.
+    publisher.publish(KvEventBatch::from_events(&fixture_batch()));
+    let next_frames = runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), subscriber.recv())
+                .await
+                .expect("live PUB deadlocked after backpressured replay client disconnected")
+                .unwrap()
+        })
+        .into_vec();
+    let next_seq = u64::from_be_bytes(next_frames[1].as_ref().try_into().unwrap());
+    assert_eq!(next_seq, latest_seq + 1);
+
+    // A subsequent valid replay client must succeed cleanly and receive the
+    // requested tail + END_SEQ marker.
+    let tail_start = latest_seq.saturating_sub(2);
+    let replayed = runtime.block_on(async {
+        let mut client = DealerSocket::new();
+        client
+            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .await
+            .unwrap();
+        let mut request = ZmqMessage::from(Bytes::new());
+        request.push_back(Bytes::copy_from_slice(&tail_start.to_be_bytes()));
+        client.send(request).await.unwrap();
+        let mut seqs = Vec::new();
+        loop {
+            let frames = tokio::time::timeout(Duration::from_secs(10), client.recv())
+                .await
+                .expect("subsequent valid replay client stalled or deadlocked")
+                .unwrap()
+                .into_vec();
+            assert_eq!(frames.len(), 3, "[delimiter, seq, payload]");
+            let seq = i64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+            if seq == -1 {
+                return seqs;
+            }
+            seqs.push(seq as u64);
+        }
+    });
+    let expected: Vec<u64> = (tail_start..=next_seq).collect();
+    assert_eq!(replayed, expected);
+}
+
+#[test]
+fn burst_of_over_16_replay_clients_all_complete_without_drops() {
+    let (port, replay_port) = (free_port(), free_port());
+    let publisher = KvEventPublisher::start(
+        &KvEventsConfig {
+            endpoint: format!("tcp://*:{port}"),
+            replay_endpoint: Some(format!("tcp://*:{replay_port}")),
+            buffer_steps: 32,
+            max_queue_size: 64,
+            topic: "kv".to_owned(),
+        },
+        0,
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut subscriber = SubSocket::new();
+    runtime.block_on(async {
+        subscriber
+            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        subscriber.subscribe("").await.unwrap();
+    });
+
+    let first_seq = loop {
+        publisher.publish(KvEventBatch::from_events(&fixture_batch()));
+        if let Ok(Ok(msg)) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(200), subscriber.recv()).await
+        }) {
+            let frames = msg.into_vec();
+            break u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+        }
+    };
+    let extra = 8usize;
+    for _ in 0..extra {
+        publisher.publish(KvEventBatch::from_events(&fixture_batch()));
+    }
+    let mut latest_seq = first_seq;
+    for _ in 0..extra {
+        let frames = runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), subscriber.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+            .into_vec();
+        latest_seq = u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+    }
+    let expected: Vec<u64> = (first_seq..=latest_seq).collect();
+
+    // Send 20 concurrent replay requests (> old 16 cap) before draining any
+    // replies; every client must receive all expected batches + END_SEQ.
+    const CLIENT_COUNT: usize = 20;
+    let results = runtime.block_on(async {
+        let mut clients = Vec::with_capacity(CLIENT_COUNT);
+        for _ in 0..CLIENT_COUNT {
+            let mut client = DealerSocket::new();
+            client
+                .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+                .await
+                .unwrap();
+            let mut request = ZmqMessage::from(Bytes::new());
+            request.push_back(Bytes::copy_from_slice(&first_seq.to_be_bytes()));
+            client.send(request).await.unwrap();
+            clients.push(client);
+        }
+        let mut all_seqs = Vec::with_capacity(CLIENT_COUNT);
+        for mut client in clients {
+            let mut seqs = Vec::new();
+            loop {
+                let frames = tokio::time::timeout(Duration::from_secs(10), client.recv())
+                    .await
+                    .expect("queued replay client was dropped or timed out")
+                    .unwrap()
+                    .into_vec();
+                assert_eq!(frames.len(), 3, "[delimiter, seq, payload]");
+                let seq = i64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+                if seq == -1 {
+                    break;
+                }
+                seqs.push(seq as u64);
+            }
+            all_seqs.push(seqs);
+        }
+        all_seqs
+    });
+
+    assert_eq!(results.len(), CLIENT_COUNT);
+    for (idx, seqs) in results.iter().enumerate() {
+        assert_eq!(seqs, &expected, "replay client {idx} mismatch");
+    }
 }
 
 #[test]
@@ -611,5 +1117,197 @@ result = ts.Scheduler(cfg)
     assert!(
         max_store_blocks > 1 && max_remove_blocks > 1,
         "expected multi-block stores and removals: max_store={max_store_blocks} max_remove={max_remove_blocks}"
+    );
+}
+
+#[test]
+#[ignore = "explicit KV event encode and cold-admission microbenchmark"]
+fn benchmark_kv_events_pipeline() {
+    use std::{ffi::CString, sync::Once, time::Instant};
+
+    use pyo3::{prelude::*, types::PyDict};
+    use ts_scheduler::{RequestSpec, Scheduler};
+
+    // 1. Disconnected 128 x 1-block stores (worst case for naive coalescing).
+    let disconnected_views: Vec<KvEventView> = (0..128u64)
+        .map(|i| KvEventView {
+            stored: true,
+            block_hashes: vec![0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i + 1)],
+            has_parent: true,
+            parent_block_hash: 0xbf58_476d_1ce4_e5b9u64.wrapping_mul(i + 1),
+            token_ids: (0..64)
+                .map(|t| (1000 + (i as i32) * 64 + t) % 120_000)
+                .collect(),
+            block_size: 64,
+            medium: 0,
+        })
+        .collect();
+    let disconnected_batch = KvEventBatch::from_events(&disconnected_views);
+
+    // 2. Depth-interleaved 64 requests x 512 blocks (32,768 blocks, 64 tok/blk = 2.1M tokens).
+    let mut chain_views = Vec::with_capacity(64 * 512);
+    for depth in 0..512u64 {
+        for req in 0..64u64 {
+            let hash = (req + 1)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(depth.wrapping_mul(0x517c_c1b7_2722_0a95));
+            let parent = if depth == 0 {
+                0
+            } else {
+                (req + 1)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add((depth - 1).wrapping_mul(0x517c_c1b7_2722_0a95))
+            };
+            chain_views.push(KvEventView {
+                stored: true,
+                block_hashes: vec![hash],
+                has_parent: depth > 0,
+                parent_block_hash: parent,
+                token_ids: (0..64)
+                    .map(|t| (((depth * 64 + t) % 100_000) + 256) as i32)
+                    .collect(),
+                block_size: 64,
+                medium: 0,
+            });
+        }
+    }
+    let chain_batch = KvEventBatch::from_events(&chain_views);
+
+    // 3. Mixed multi-tier removals (8,192) + depth-interleaved stores (8,192).
+    let mut mixed_views = Vec::with_capacity(16_384);
+    for i in 0..8_192u64 {
+        mixed_views.push(KvEventView {
+            stored: false,
+            block_hashes: vec![0xa076_1d64_78bd_642fu64.wrapping_mul(i + 1)],
+            has_parent: false,
+            parent_block_hash: 0,
+            token_ids: Vec::new(),
+            block_size: 0,
+            medium: if i < 4096 { 1 } else { 0 },
+        });
+    }
+    mixed_views.extend(chain_views.iter().take(8_192).cloned());
+    let mixed_batch = KvEventBatch::from_events(&mixed_views);
+
+    // Warmup & time encode_batch and encode_coalesced_batch.
+    let time_fn = |iters: usize, f: &mut dyn FnMut() -> usize| -> (f64, usize) {
+        let mut bytes = 0;
+        for _ in 0..2 {
+            bytes = f();
+        }
+        let start = Instant::now();
+        for _ in 0..iters {
+            bytes = std::hint::black_box(f());
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        (ms, bytes)
+    };
+
+    let (disc_raw_ms, disc_raw_b) =
+        time_fn(500, &mut || encode_batch(1.0, &disconnected_batch, 0).len());
+    let (disc_coal_ms, disc_coal_b) = time_fn(500, &mut || {
+        encode_coalesced_batch(
+            1.0,
+            &disconnected_batch,
+            0,
+            DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
+        )
+        .len()
+    });
+    let (chain_raw_ms, chain_raw_b) = time_fn(10, &mut || encode_batch(1.0, &chain_batch, 0).len());
+    let (chain_coal_ms, chain_coal_b) = time_fn(10, &mut || {
+        encode_coalesced_batch(1.0, &chain_batch, 0, DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS).len()
+    });
+    let (mixed_coal_ms, mixed_coal_b) = time_fn(20, &mut || {
+        encode_coalesced_batch(1.0, &mixed_batch, 0, DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS).len()
+    });
+
+    // 4. Cold-start first-chunk admission + drain (64 x 131K prompt, page=64, 0% hit, chunk=16K).
+    static START_PY: Once = Once::new();
+    START_PY.call_once(|| {
+        std::env::set_var("PYTHONHOME", env!("TS_CONTROL_TEST_PYTHONHOME"));
+        Python::initialize();
+    });
+    let make_sched = || {
+        let code = r#"
+cfg = ts.SchedulerConfig()
+cfg.role = ts.SchedulerConfig.Role.Fused
+cfg.prefix_granularity = 64
+cfg.prefix_replay_tokens = 0
+cfg.max_scheduled_tokens = 16384
+cfg.max_batch_size = 64
+cfg.max_resident_requests = 64
+cfg.num_device_pages = 64 * 2060 + 1
+cfg.num_snapshot_pages = 1
+cfg.disable_l2_cache = True
+cfg.enable_l3_storage = False
+cfg.disable_prefix_cache = False
+cfg.enable_kv_cache_events = True
+cfg.overlap_schedule_depth = 0
+cfg.decode_input_tokens = 1
+cfg.cache_groups = [ts.CacheGroupConfig(
+    group_id="full_attention",
+    block_granularity=64,
+    total_pages=64 * 2060 + 1,
+    attn_kind=ts.AttnKind.Full,
+)]
+result = ts.Scheduler(cfg)
+"#;
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            let module = ts_scheduler::python_module(py).unwrap();
+            globals.set_item("ts", module).unwrap();
+            py.run(&CString::new(code).unwrap(), Some(&globals), None)
+                .unwrap();
+            Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
+        })
+    };
+    let mut cold_plan_ms_samples = Vec::new();
+    let mut cold_drain_ms_samples = Vec::new();
+    for iter in 0..4 {
+        let mut sched = make_sched();
+        let specs: Vec<RequestSpec> = (0..16usize)
+            .map(|r| {
+                let mut tokens: Vec<i32> = (0..131_072).map(|p| p % 100_000 + 256).collect();
+                tokens[0] = 200_000 + r as i32;
+                RequestSpec {
+                    admission_id: 0,
+                    request_id: format!("cold-{r}"),
+                    session_id: String::new(),
+                    cache_group_id: String::new(),
+                    shared_prefix_tokens: Vec::new(),
+                    peer_holder: String::new(),
+                    tokens,
+                    max_new_tokens: 2,
+                    max_cached_prefix_tokens: i32::MAX,
+                }
+            })
+            .collect();
+        sched.submit_requests(&specs).unwrap();
+        let t0 = Instant::now();
+        let plan = sched.next_execution_plan(true, false);
+        let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let drained = sched.drain_kv_events();
+        let drain_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert!(drained.is_empty());
+        drop(plan);
+        if iter > 0 {
+            cold_plan_ms_samples.push(plan_ms);
+            cold_drain_ms_samples.push(drain_ms);
+        }
+    }
+    cold_plan_ms_samples.sort_by(|a, b| a.total_cmp(b));
+    cold_drain_ms_samples.sort_by(|a, b| a.total_cmp(b));
+    let cold_plan_med = cold_plan_ms_samples[cold_plan_ms_samples.len() / 2];
+    let cold_drain_med = cold_drain_ms_samples[cold_drain_ms_samples.len() / 2];
+
+    println!("BENCH disconnected_128x1_raw_ms={disc_raw_ms:.4} bytes={disc_raw_b}");
+    println!("BENCH disconnected_128x1_coal_ms={disc_coal_ms:.4} bytes={disc_coal_b}");
+    println!("BENCH chains_64x512_raw_ms={chain_raw_ms:.4} bytes={chain_raw_b}");
+    println!("BENCH chains_64x512_coal_ms={chain_coal_ms:.4} bytes={chain_coal_b}");
+    println!("BENCH mixed_16k_coal_ms={mixed_coal_ms:.4} bytes={mixed_coal_b}");
+    println!(
+        "BENCH cold_first_chunk_16x128k_plan_ms={cold_plan_med:.4} drain_ms={cold_drain_med:.4}"
     );
 }

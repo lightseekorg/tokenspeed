@@ -607,8 +607,10 @@ def gdn_decode_step(
 
 
 # ReplaySSM draft trees of these sizes verify in the chunked form, which keeps no node states.
+# Measured up to 16 nodes on Blackwell and up to 32 on gfx950, where the 17- to 32-node
+# chunked verify (one 32-row tile) is 3.6x faster than the step-by-step one.
 GDN_TREE_VERIFY_CHUNKED_MIN_NODES = 8
-GDN_TREE_VERIFY_CHUNKED_MAX_NODES = 16
+GDN_TREE_VERIFY_CHUNKED_MAX_NODES = 32 if current_platform().is_cdna4 else 16
 
 
 def gdn_tree_verify_needs_node_states(num_nodes: int) -> bool:
@@ -635,6 +637,8 @@ class GdnChainVerifyForm(str, Enum):
 
 
 # A ReplaySSM chain verifies faster in the tree form from these sizes on, measured on Blackwell.
+# ``gdn_chain_verify`` holds at most ``GDN_CHAIN_VERIFY_MAX_TOKENS`` rows.
+GDN_CHAIN_VERIFY_MAX_TOKENS = 16
 GDN_CHAIN_VERIFY_CHUNKED_MIN_TOKENS = 13
 GDN_CHAIN_VERIFY_CHUNKED_MIN_STATES = 24
 
@@ -658,10 +662,7 @@ def gdn_chain_verify_form(
     num_tokens: int, num_states: int, state_dtype: torch.dtype, *, chain_form: bool
 ) -> GdnChainVerifyForm:
     """The fastest form of a chain of ``num_tokens`` over ``num_states`` states."""
-    if (
-        not current_platform().is_blackwell
-        or num_tokens > GDN_TREE_VERIFY_CHUNKED_MAX_NODES
-    ):
+    if not current_platform().is_blackwell or num_tokens > GDN_CHAIN_VERIFY_MAX_TOKENS:
         return GdnChainVerifyForm.STEP
     if (
         chain_form
@@ -721,11 +722,11 @@ class GdnPendingReplay:
 
 @dataclass(frozen=True)
 class GdnConvolutionPendingReplay(GdnPendingReplay):
-    """Pending replay whose convolution waits for the prior inputs.
+    """Pending replay whose current Q/K/V come from banked convolution.
 
     The checkpoint, accepted payload and snapshot metadata are readable
-    when convolution signals its programmatic successor. The current Q/K/V
-    still require convolution to complete.
+    before convolution. WY waits for convolution to complete before reading
+    current Q/K/V.
     """
 
 
@@ -1877,6 +1878,7 @@ import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 # isort: on
 
 __all__ = [
+    "GDN_CHAIN_VERIFY_MAX_TOKENS",
     "GDN_TREE_VERIFY_CHUNKED_MIN_NODES",
     "GDN_TREE_VERIFY_CHUNKED_MAX_NODES",
     "GdnCheckpointLayout",

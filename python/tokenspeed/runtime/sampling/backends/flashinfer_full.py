@@ -443,7 +443,9 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             n=num_tokens_per_req,
         )
 
-        target_probs = softmax(logits, temperature=temperatures.view(-1, 1))
+        target_probs = self._verify_softmax(
+            logits, temperature=temperatures.view(-1, 1)
+        )
         if _FUSED_TOPK_TOPP_AVAILABLE:
             # Fused replacement for the back-to-back top_k_renorm_prob +
             # top_p_renorm_prob(is_deterministic=True) pair. Sentinel
@@ -474,11 +476,12 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
 
         use_draft_prob = sampling_info.draft_probs is not None
         draft_probs = (
-            self._gather_draft_probs(
+            self._prepare_draft_probs(
                 sampling_info.draft_probs,
                 sampling_info.req_pool_indices,
                 bs,
                 num_tokens_per_req,
+                batch_order=True,
             )
             if use_draft_prob
             else None

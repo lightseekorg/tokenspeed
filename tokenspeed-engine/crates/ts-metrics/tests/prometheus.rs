@@ -718,6 +718,7 @@ fn disk_samples_export_counter_growth_once_and_current_gauges() {
             &[("direction", "write")],
             163840.0,
         ),
+        ("tokenspeed:disk_actual_bounce_io_bytes_total", &[][..], 0.0),
         (
             "tokenspeed:disk_io_queued_bytes",
             &[("state", "queued_write")],
@@ -762,6 +763,106 @@ fn disk_samples_export_counter_growth_once_and_current_gauges() {
     );
     // A job that issued nothing has no queued sample.
     assert_eq!(job_sample("count", &[write, queued]), None);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn disk_bounce_bytes_exports_zero_once_without_relay_spam_and_tracks_growth() {
+    use zeromq::{PullSocket, Socket, SocketRecv};
+
+    let directory = scratch_dir("disk-bounce-relay");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut receiver = PullSocket::new();
+    let endpoint = runtime
+        .block_on(receiver.bind("tcp://127.0.0.1:0"))
+        .unwrap()
+        .to_string();
+
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: Some(endpoint),
+    })
+    .unwrap();
+    let mut metrics = DiskMetrics::new(
+        &exporter,
+        &L3Labels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+            tp_rank: 1,
+            engine_role: "null".to_owned(),
+        },
+    );
+    let scheduler = DiskSchedulerStats::default();
+    let mut io = DiskExecutorStats::default();
+
+    // First sample exports `actual_bounce_io_bytes_total` at 0.0; repeated
+    // identical samples must emit zero additional relay events for it.
+    metrics.record(&scheduler, &io);
+    for _ in 0..4 {
+        metrics.record(&scheduler, &io);
+    }
+    if let Some(rendered) = render(&directory) {
+        let zero_line = "tokenspeed:disk_actual_bounce_io_bytes_total{app_key=\"\",dp_rank=\"0\",engine_role=\"null\",model_name=\"m\",tp_rank=\"1\"} 0.0";
+        assert!(
+            rendered.contains(zero_line),
+            "no {zero_line} in:\n{rendered}"
+        );
+    }
+
+    // Non-zero growth exports the delta once, and repeated identical samples
+    // remain silent on the relay.
+    io.actual_bounce_io_bytes_total = 4096.0;
+    metrics.record(&scheduler, &io);
+    metrics.record(&scheduler, &io);
+    io.actual_bounce_io_bytes_total = 12288.0;
+    metrics.record(&scheduler, &io);
+
+    // Emit a sentinel counter update after all samples so the pull loop knows
+    // when every preceding relay event has arrived.
+    io.failed_jobs = 1.0;
+    metrics.record(&scheduler, &io);
+
+    let mut bounce_events = Vec::new();
+    loop {
+        let msg = runtime.block_on(receiver.recv()).unwrap();
+        let frame: Vec<u8> = msg.try_into().unwrap();
+        let frames = [frame.into()];
+        let mut decoder = ts_wire::msgpack::Decoder::new(&frames);
+        assert_eq!(decoder.array_len().unwrap(), 6);
+        let _ts = decoder.integer().unwrap();
+        let metric = decoder.str().unwrap().to_owned();
+        let op = decoder.str().unwrap().to_owned();
+        let value = decoder.float().unwrap();
+        decoder.skip().unwrap();
+        let _weight = decoder.integer().unwrap();
+        if metric == "tokenspeed:disk_actual_bounce_io_bytes_total" {
+            bounce_events.push((op, value));
+        }
+        if metric == "tokenspeed:disk_io_failed_jobs_total" {
+            break;
+        }
+    }
+    assert_eq!(
+        bounce_events,
+        vec![
+            ("inc".to_owned(), 0.0),
+            ("inc".to_owned(), 4096.0),
+            ("inc".to_owned(), 8192.0),
+        ]
+    );
+    drop(metrics);
+    if let Some(rendered) = render(&directory) {
+        let grown_line = "tokenspeed:disk_actual_bounce_io_bytes_total{app_key=\"\",dp_rank=\"0\",engine_role=\"null\",model_name=\"m\",tp_rank=\"1\"} 12288.0";
+        assert!(
+            rendered.contains(grown_line),
+            "no {grown_line} in:\n{rendered}"
+        );
+    }
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -1305,4 +1406,105 @@ fn host_cache_occupancy_replaces_gauges_and_reports_empty_pool() {
         }
     }
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn prefill_execution_time_reports_total_and_configured_new_token_buckets() {
+    let directory = scratch_dir("prefill-exec-buckets");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    )
+    .with_prefill_execution_time_new_tokens_buckets(vec![16384, 1024, 16384, 4096]);
+
+    engine.observe_prefill_execution_time(f64::NAN, 100);
+    engine.observe_prefill_execution_time(-0.1, 100);
+    engine.observe_prefill_execution_time(0.1, 0);
+    engine.observe_prefill_execution_time(0.2, 1024);
+    engine.observe_prefill_execution_time(0.4, 1025);
+    engine.observe_prefill_execution_time(0.8, 16384);
+    engine.observe_prefill_execution_time(1.6, 16385);
+
+    let text = render(&directory).expect("Prometheus rendering is required for this test");
+    assert!(
+        text.contains(
+            "tokenspeed:prefill_execution_time_seconds_count{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 5.0"
+        ),
+        "{text}"
+    );
+    for (bucket, expected_count) in [
+        ("le_1024", "2.0"),
+        ("le_4096", "1.0"),
+        ("le_16384", "1.0"),
+        ("gt_16384", "1.0"),
+    ] {
+        assert!(
+            text.contains(&format!(
+                "tokenspeed:prefill_execution_time_by_new_tokens_seconds_count{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",new_tokens_bucket=\"{bucket}\"}} {expected_count}"
+            )),
+            "{text}"
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn prefill_execution_time_omits_bucket_series_when_unconfigured() {
+    let directory = scratch_dir("prefill-exec-unbucketed");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    engine.observe_prefill_execution_time(0.25, 2048);
+
+    let text = render(&directory).expect("Prometheus rendering is required for this test");
+    assert!(
+        text.contains(
+            "tokenspeed:prefill_execution_time_seconds_count{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 1.0"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("tokenspeed:prefill_execution_time_by_new_tokens_seconds"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "bucket bounds must be positive")]
+fn prefill_execution_time_rejects_zero_bucket_bound() {
+    let directory = scratch_dir("prefill-exec-zero-bound");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let _ = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    )
+    .with_prefill_execution_time_new_tokens_buckets(vec![0, 1024]);
 }

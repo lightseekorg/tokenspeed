@@ -43,6 +43,7 @@ from tokenspeed.runtime.execution.slot_state import (
     write_prepared_marker,
 )
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
+from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -50,7 +51,6 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
     from tokenspeed.runtime.sampling.dp_sampling_config import DpSamplingRuntimeConfig
-    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -435,6 +435,32 @@ class SamplingBackend(ABC):
             out=self._sampling_offsets_pool,
         )
         return self._sampling_offsets_pool
+
+    def warmup_sampling_offsets(self, valid_cache_lengths: torch.Tensor) -> None:
+        """Compile the sampling-offset kernel for decode and extend batches.
+
+        Addresses only padding slot 0 (which is never written) and is a no-op
+        when this backend does not maintain a pool-indexed offset table.
+
+        Args:
+            valid_cache_lengths: Pool-indexed valid cache lengths tensor on
+                this backend's device.
+        """
+        if self._sampling_offsets_pool is None:
+            return
+        device = self._sampling_offsets_pool.device
+        sample_padding = torch.zeros((1,), dtype=torch.int64, device=device)
+        ones_i32 = torch.ones((1,), dtype=torch.int32, device=device)
+        for extend_lengths in (None, ones_i32):
+            self._prepare_sampling_offsets(
+                SamplingBatchInfo(
+                    req_pool_indices=sample_padding,
+                    valid_cache_lengths=valid_cache_lengths,
+                    extend_lengths=extend_lengths,
+                    vocab_size=self.config.vocab_size,
+                    device=device,
+                )
+            )
 
     def broadcast_verify_outputs(self) -> None:
         """Broadcast the packed verify triple from tp_group[0] in one collective.

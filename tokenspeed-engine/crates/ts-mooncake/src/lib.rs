@@ -40,7 +40,7 @@ use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     path::{Path, PathBuf},
     ptr::NonNull,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub mod store;
@@ -177,7 +177,8 @@ pub struct Library {
     read: Option<Read>,
     read_pages: Option<WritePages>,
     /// Keeps the functions above mapped.
-    _library: libloading::Library,
+    // Provider threads and process-wide native state can outlive an engine.
+    _library: std::mem::ManuallyDrop<libloading::Library>,
 }
 
 impl Library {
@@ -189,7 +190,9 @@ impl Library {
         };
         // SAFETY: loading runs the library's initializers, which only set up
         // the engine's statics.
-        let library = unsafe { libloading::Library::new(path) }.map_err(load_error)?;
+        let library = std::mem::ManuallyDrop::new(
+            unsafe { libloading::Library::new(path) }.map_err(load_error)?,
+        );
         // SAFETY: each symbol has the C signature of
         // transfer_engine_tokenspeed.h at ABI_VERSION, checked first.
         unsafe {
@@ -248,6 +251,13 @@ pub struct Engine {
     library: Arc<Library>,
     raw: NonNull<c_void>,
     session_id: String,
+    registered: Mutex<Vec<Registration>>,
+    quarantined: std::sync::atomic::AtomicBool,
+}
+
+struct Registration {
+    addr: usize,
+    _owner: Option<Arc<dyn Send + Sync>>,
 }
 
 // SAFETY: the engine's entry points lock what they share (the segment-handle
@@ -305,6 +315,8 @@ impl Engine {
             library,
             raw,
             session_id,
+            registered: Mutex::new(Vec::new()),
+            quarantined: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -316,6 +328,26 @@ impl Engine {
     /// Register `length` bytes at `addr` (device or host memory) as a
     /// transfer source or destination.
     pub fn register(&self, addr: usize, length: usize) -> Result<(), Error> {
+        self.register_region(addr, length, None)
+    }
+
+    /// Register a region and retain its backing allocation through native teardown.
+    pub fn register_owned(
+        &self,
+        addr: usize,
+        length: usize,
+        owner: Arc<dyn Send + Sync>,
+    ) -> Result<(), Error> {
+        self.register_region(addr, length, Some(owner))
+    }
+
+    fn register_region(
+        &self,
+        addr: usize,
+        length: usize,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<(), Error> {
+        let mut registered = self.registered.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the engine only records the range; the caller keeps it
         // mapped until it is deregistered.
         let status =
@@ -327,16 +359,37 @@ impl Engine {
                 status,
             });
         }
+        registered.push(Registration {
+            addr,
+            _owner: owner,
+        });
         Ok(())
+    }
+
+    /// Retain the native handle and all registered owners until process exit.
+    pub fn quarantine(&self) {
+        let _registered = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+        self.quarantined
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Undo [`Engine::register`].
     pub fn unregister(&self, addr: usize) -> Result<(), Error> {
+        let mut registered = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+        if self.quarantined.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Unregister { addr, status: -1 });
+        }
         // SAFETY: as in `register`.
         let status = unsafe { (self.library.unregister)(self.raw.as_ptr(), addr as *mut c_void) };
         if status != 0 {
             return Err(Error::Unregister { addr, status });
         }
+        let removed = registered
+            .iter()
+            .rposition(|entry| entry.addr == addr)
+            .map(|index| registered.remove(index));
+        drop(registered);
+        drop(removed);
         Ok(())
     }
 
@@ -539,8 +592,38 @@ impl Engine {
     }
 }
 
+static TEARDOWN_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a native unregister failed during engine teardown in this process.
+pub fn teardown_failed() -> bool {
+    TEARDOWN_FAILED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
+        let registered =
+            std::mem::take(self.registered.get_mut().unwrap_or_else(|e| e.into_inner()));
+        if self.quarantined.load(std::sync::atomic::Ordering::Acquire) {
+            std::mem::forget(registered);
+            return;
+        }
+        // Keep owners alive through native destruction.
+        for entry in registered.iter().rev() {
+            // SAFETY: this address was registered on this live engine.
+            let status =
+                unsafe { (self.library.unregister)(self.raw.as_ptr(), entry.addr as *mut c_void) };
+            if status != 0 {
+                tracing::error!(
+                    addr = entry.addr,
+                    status,
+                    "Mooncake unregister failed during shutdown"
+                );
+                *self.quarantined.get_mut() = true;
+                std::mem::forget(registered);
+                TEARDOWN_FAILED.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+        }
         // SAFETY: `raw` is this engine's, destroyed once.
         unsafe { (self.library.destroy)(self.raw.as_ptr()) };
     }

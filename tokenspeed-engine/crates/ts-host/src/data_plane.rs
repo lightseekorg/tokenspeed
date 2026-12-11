@@ -1076,6 +1076,24 @@ fn run(
                 .map_err(python)?;
         }
         Op::EpdPublish(landed) => {
+            let py = plane.py();
+            let payloads = landed
+                .iter()
+                .any(|request| request.items.iter().any(|item| item.rvq_bytes.is_some()))
+                .then(|| {
+                    landed
+                        .iter()
+                        .map(|request| {
+                            request
+                                .items
+                                .iter()
+                                .map(|item| {
+                                    item.rvq_bytes.as_ref().map(|bytes| PyBytes::new(py, bytes))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>()
+                });
             let landed: Vec<(String, Vec<PyLandedItem>)> = landed
                 .into_iter()
                 .map(|request| {
@@ -1095,9 +1113,11 @@ fn run(
                     (request.rid, items)
                 })
                 .collect();
-            plane
-                .call_method1("epd_publish", (landed,))
-                .map_err(python)?;
+            match payloads {
+                Some(payloads) => plane.call_method1("epd_publish", (landed, payloads)),
+                None => plane.call_method1("epd_publish", (landed,)),
+            }
+            .map_err(python)?;
         }
         Op::SetExpertRecording(enabled) => {
             plane

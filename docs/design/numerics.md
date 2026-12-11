@@ -153,6 +153,8 @@ numerics.mode                       --numerics {auto, rl-bitwise}
 │                                   Greedy rows keep the canonical argmax
 │                                   with a one-hot q.
 ├── invariance.batch                per-row-independent reductions
+│   ├── speculative softmax         FlashInfer chain verify and canonical
+│   │                               draft preserve the single-row reduction
 │   ├── no split-KV attention       decode kernels whose split count scales
 │   │                               with batch/SM occupancy are excluded by
 │   │                               the batch_invariant feature
@@ -661,6 +663,17 @@ capture and uses HCCL for the reduction. Full-vocabulary callers retain the
 ordinary gather, dtype, and sampling arithmetic described in the preceding
 paragraphs.
 
+Greedy verification keeps the selected canonical argmax and applies its chain
+result only to GPU rows whose top-k is one. The shared chain verifier accepts
+an optional per-request mask and writes greedy outputs in place; inactive rows
+retain every stochastic output slot. The mask is refreshed during graph replay,
+so mixed batches use the same path without host-side greedy specialization.
+The canonical argmax accepts a per-row bool mask: inactive indices are zero,
+and active indices keep the selected leaf's NaN and tie behavior. A capable
+leaf can skip inactive rows; other leaves compute their usual result and mask
+it afterward. CuTe skips a row only when every CTA in its cluster covers that
+row, keeping all cluster barriers on a uniform branch.
+
 Accepted stop tokens and length limits are applied on the device before
 recurrent-state commit and accepted-frontier updates. Ascend uses the same
 Triton stop-condition kernel during eager and NPUGraph execution; the scalar
@@ -887,8 +900,22 @@ registers `("sampling", "block_sumexp")` with the signature
 `leaf(shifted, *, block_size)` with the fp32 `[rows, vocab]` logits already
 shifted by the row max, and returns fp32 `[rows, vocab // block_size]` block
 partials in vocabulary order, each block reduced in its own fixed tree. The
-op folds the columns left to right in fp32 — the trainer's rank-ordered
-reduction when the selected block width is its shard width. Pairing narrower
+row maximum may be selected from FP16/BF16 logits before widening: those
+values widen exactly, and subtracting the FP32 maximum produces the same
+FP32 shifted values without a separate full-logits conversion. Other input
+types are converted to FP32 before selecting the maximum.
+A selected leaf can declare the `row_max` feature and a raw `logits` /
+FP32 `row_max` signature to perform that subtraction while reading logits.
+When `row_max` is supplied, the first argument is raw logits; when it is
+omitted, that argument is already shifted FP32 logits. A leaf must retain
+the shifted FP32 signature because normal selection filters on that
+contract. Both forms must preserve the same FP32 exponential and reduction
+tree, including nonfinite values. The facade checks this capability on the
+selected leaf; it never switches the leaf chosen by an explicit override.
+The op folds the columns left to right in fp32 — the trainer's rank-ordered
+reduction when the selected block width is its shard width. Scalar and full-vocabulary
+scores share the registered `full_vocab_sum` helper for that fold; the Torch
+logarithm and explicit final subtraction remain unchanged. Pairing narrower
 shards first is a different reduction tree; do not infer cross-TP agreement
 from the leaf's pairwise in-block tree. The in-tree `torch_block_sumexp` sits at `Priority.PORTABLE`;
 the vendor leaf registers above it (any higher band), so plain selection

@@ -132,6 +132,7 @@ from tokenspeed.runtime.epd.prefill_receive import (
     assert_embeddings_received,
     build_epd_receive,
 )
+from tokenspeed.runtime.epd.recv_pool import use_http_rvq
 from tokenspeed.runtime.execution.device import (
     arm_data_plane_sync_debug,
     build_device_side,
@@ -799,6 +800,7 @@ class HostConfig:
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
+    prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -1375,6 +1377,7 @@ class HostDataPlane:
     def epd_publish(
         self,
         landed: list[tuple[str, list[tuple[int, int | None, int, int, int]]]],
+        rvq_bytes: list[list[bytes | None]] | None = None,
     ) -> None:
         """EPD: copy the rows the host's receiver landed since its previous
         report out of their slots onto their requests' items ``(rid, landed
@@ -1384,10 +1387,14 @@ class HostDataPlane:
         round first, and that settlement must stay at the same point on every
         receiving rank of the attention-TP group."""
         self._device.settle()
-        self._epd.publish(
-            [(self._epd_items(rid, "publish"), items) for rid, items in landed],
-            admissions=[self._admission_id(rid) for rid, _ in landed],
-        )
+        groups = [(self._epd_items(rid, "publish"), items) for rid, items in landed]
+        admissions = [self._admission_id(rid) for rid, _ in landed]
+        if rvq_bytes is not None and any(
+            payload is not None for row in rvq_bytes for payload in row
+        ):
+            self._epd.publish(groups, admissions=admissions, rvq_bytes=rvq_bytes)
+        else:
+            self._epd.publish(groups, admissions=admissions)
 
     def epd_rebuild(self, requests: list[tuple[str, list[int]]]) -> None:
         """EPD: rebuild each admitted request's received items ``(rid, item
@@ -2010,6 +2017,9 @@ class HostBootstrap:
                 transfer_metrics=server_args.enable_metrics,
                 metrics_model_name=server_args.served_model_name,
                 metrics_app_key=server_args.app_key or "",
+                prefill_execution_time_new_tokens_buckets=tuple(
+                    server_args.prefill_execution_time_new_tokens_buckets or ()
+                ),
                 dp_rank=dp_rank,
                 batch_log=attn_tp_rank == 0
                 and (not mapping.has_pp or mapping.pp_rank == 0),
@@ -2143,6 +2153,13 @@ class HostBootstrap:
             self._device = device.handle
             on_startup_failure.pop_all()
 
+    def wait_for_prefill_transfer_peers(self) -> None:
+        """Let the KV peers finish binding before any HTTP EPD sockets open."""
+        if use_http_rvq():
+            # The transfer library checks an available port before binding it.
+            # Other ranks' EPD listeners must wait until that bind has finished.
+            dist.barrier(group=self._world_cpu_group)
+
     def collective_addresses(self, port: int) -> list[str]:
         """Every rank's collective address, in rank order, given this rank's
         port; a collective of the whole world, through the rendezvous the
@@ -2244,9 +2261,12 @@ def prepare_bootstrap(
     requires_v3 = (
         server_args.enable_memory_saver
         and server_args.disaggregation_mode != "encode"
-        and TorchMemorySaverAdapter.adapter_class(
-            enable=True, device=server_args.device
-        ).supports_replica_memory_transitions
+        and (
+            server_args.peer_prefix_port is not None
+            or TorchMemorySaverAdapter.adapter_class(
+                enable=True, device=server_args.device
+            ).requires_replica_memory_transitions
+        )
     )
     minimum_protocol = (
         memory_protocol.WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL
@@ -2280,12 +2300,6 @@ def _build_rank(
             "--peer-prefix-port requires a ts-host binary with peer prefix "
             "sharing; rebuild tokenspeed-engine together with this runtime"
         )
-    if (
-        server_args.peer_prefix_port is not None
-        and server_args.enable_memory_saver
-        and not replica_memory_transitions
-    ):
-        raise RuntimeError("Peer memory saver requires coordinated memory transitions")
     if server_args.shared_l2_config is not None and shared_l2_handle is None:
         raise RuntimeError(
             "--shared-l2-config requires a ts-host binary with the shared L2 "

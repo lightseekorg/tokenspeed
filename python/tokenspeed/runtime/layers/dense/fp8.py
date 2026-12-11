@@ -469,6 +469,30 @@ class Fp8LinearMethod(LinearMethodBase):
         # Block and dynamic activation scales are found per call, so no producer can apply them.
         return None if self.block_quant else layer.input_scale
 
+    def activation_scale_layouts(self) -> frozenset[str]:
+        """Return group-32 activation scale layouts this method reads as given.
+
+        Canonical is always among them: every path takes it, and it is the
+        only one a caller can select rows of. Prepared weight scales add the
+        prepacked GEMM's swizzled layout. A subclass whose GEMM reads another
+        layout adds it.
+        """
+        if self.prepared_weight_scales is None:
+            return frozenset({"canonical"})
+        return frozenset({"canonical", "swizzled"})
+
+
+def fp8_activation_scale_layouts(layer: torch.nn.Module) -> frozenset[str]:
+    """The group-32 activation scale layouts ``layer``'s GEMMs read as given.
+
+    A producer that quantizes ``layer``'s input picks one of them, so the
+    GEMM needs no scale repack. Layers without an FP8 method read canonical.
+    """
+    method = layer.quant_method
+    if not isinstance(method, Fp8LinearMethod):
+        return frozenset({"canonical"})
+    return method.activation_scale_layouts()
+
 
 def prepare_fp8_linear_weight_scales(model: torch.nn.Module) -> None:
     """Prepare or refresh the prepacked weight scales of a model's FP8 linears.
