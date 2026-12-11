@@ -2997,7 +2997,9 @@ def _launch_select(
     chunk_width,
 ):
     queries, width = logits.shape
-    warps = 8 if queries * chunks >= 256 else _SELECT_WARPS
+    # Candidate rows (16384 columns, already their own binary) and many rows
+    # take 8 warps a row: fewer collected slots to scan in LDS.
+    warps = 8 if queries * chunks >= 256 or candidates is not None else _SELECT_WARPS
     gluon_dsv41_index_topk_select_gfx950[(queries * chunks,)](
         logits,
         logits if candidates is None else candidates,
