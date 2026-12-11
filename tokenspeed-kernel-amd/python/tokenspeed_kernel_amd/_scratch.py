@@ -18,13 +18,19 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Per-stream scratch that eager launches reuse, such as split-K partials.
+"""Cached scratch that launches reuse: per-stream scratch, such as split-K
+partials, and per-device constants, such as a zero row.
 
-An eager launch on a stream takes that stream's buffer for its key: launches
-on one stream are ordered, so they can share it, while different streams must
-not (their producer and reducer kernels run concurrently). A launch under
-HIP/CUDA graph capture allocates from the graph's own memory pool instead and
-is never cached.
+An eager launch on a stream takes that stream's scratch buffer for its key:
+launches on one stream are ordered, so they can share it, while different
+streams must not (their producer and reducer kernels run concurrently). A
+launch under HIP/CUDA graph capture allocates its scratch from the graph's own
+memory pool instead and is never cached.
+
+A device constant is never written after its first fill, so all streams and
+graphs share one buffer per device and key (:func:`device_constant`). A
+capture reuses the constant an earlier eager launch made; only a capture that
+comes first gets an uncached one from the graph's pool.
 
 The cached buffers outlive the launches that ask for them, so they are
 allocated inside the scope a runtime registers with
@@ -151,7 +157,8 @@ def device_constant(
 
     Returns:
         The cached buffer, allocated inside the registered region on the first
-        eager use.
+        eager use. The fill completes before the first use returns, so
+        launches on any stream read the filled contents.
     """
     device_index = torch.cuda.current_device() if device.index is None else device.index
     full_key = (device_index, "constant", *key)
@@ -161,6 +168,8 @@ def device_constant(
             return allocate()
         with _REGION():
             buffer = allocate()
+        # Other streams reuse the buffer without waiting on this stream.
+        torch.cuda.current_stream(device_index).synchronize()
         _buffers[full_key] = buffer
     return buffer
 
