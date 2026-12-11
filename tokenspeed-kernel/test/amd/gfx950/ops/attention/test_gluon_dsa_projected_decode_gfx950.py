@@ -245,6 +245,48 @@ def test_projected_decode_reuses_its_binaries_across_token_counts() -> None:
         )
 
 
+@pytest.mark.parametrize("heads", (8, 16))
+def test_mixed_batch_rows_read_their_selections_from_any_row(heads: int) -> None:
+    """A mixed batch's decode rows read their top-k from the forward's
+    workspaces at its first decode row. KPool selections are 2051 slots wide,
+    so those slices start unaligned; every offset decodes what the first
+    did, with its binaries."""
+    tokens, width = 12, 2051
+    kwargs, value_weight = _inputs(tokens, heads, seed=11)
+    selections = torch.cat(
+        (
+            kwargs["topk_slots"],
+            torch.full((tokens, width - _TOPK), -1, device="cuda", dtype=torch.int32),
+        ),
+        dim=1,
+    )
+
+    def decode_at(offset: int) -> torch.Tensor:
+        slots = torch.full(
+            (offset + tokens, width), -1, device="cuda", dtype=torch.int32
+        )
+        lens = torch.zeros(offset + tokens, device="cuda", dtype=torch.int32)
+        slots[offset:] = selections
+        lens[offset:] = kwargs["topk_lens"]
+        out = torch.empty((tokens, heads * _VALUE), device="cuda", dtype=torch.bfloat16)
+        dsa_decode_projected_value(
+            value_weight=value_weight,
+            gate=None,
+            out=out,
+            **{**kwargs, "topk_slots": slots[offset:], "topk_lens": lens[offset:]},
+        )
+        return out
+
+    want = decode_at(0)
+    with assert_no_triton_compile(
+        gfx950_dsa._dsa_dense_mfma_kv_kernel,
+        gfx950_dsa._dsa_sparse_decode_fp8_kernel,
+        gfx950_dsa._dsa_dense_mfma_reduce_project_kernel,
+    ):
+        for offset in (1, 2, 3):
+            torch.testing.assert_close(decode_at(offset), want, atol=0, rtol=0)
+
+
 def test_decode_core_reuses_its_binaries_across_token_counts() -> None:
     heads = 8
     # 40 and 48 rows share the decode core's splits and KV stages (two
