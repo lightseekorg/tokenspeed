@@ -32,6 +32,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, MutexGuard,
@@ -43,10 +44,10 @@ use std::{
 use bytes::Bytes;
 use serde_json::json;
 
-use super::{is_registration, Reply, TransferInfo};
+use super::{http_data, is_registration, Reply, TransferInfo};
 use crate::{
     control::{EmbeddingChunk, EmbeddingSender, Readiness},
-    http,
+    http, net,
     status::TransferPoll,
     Copy, PeerConfig, StartError, Transport,
 };
@@ -316,8 +317,29 @@ impl State {
     }
 }
 
+enum DataTransport {
+    Mooncake(Arc<Transport>),
+    Http {
+        sockets: net::Sockets,
+        client: ureq::Agent,
+    },
+}
+
+impl DataTransport {
+    fn sockets(&self) -> &net::Sockets {
+        match self {
+            Self::Mooncake(transport) => &transport.sockets,
+            Self::Http { sockets, .. } => sockets,
+        }
+    }
+
+    fn uses_http(&self) -> bool {
+        matches!(self, Self::Http { .. })
+    }
+}
+
 struct Shared {
-    transport: Arc<Transport>,
+    transport: DataTransport,
     engine_rank: i64,
     bootstrap_timeout: Duration,
     state: Mutex<State>,
@@ -330,7 +352,7 @@ impl Shared {
     }
 
     fn reply(&self, info: &TransferInfo, status: Option<TransferPoll>) {
-        let _ = self.transport.sockets.send_coalesced(
+        let _ = self.transport.sockets().send_coalesced(
             &info.endpoint,
             info.port,
             Reply::new(info, self.engine_rank, status).to_frames(),
@@ -410,6 +432,10 @@ impl Shared {
         };
         if cancel {
             self.cancel(info);
+            return;
+        }
+        if info.http_port.is_some() != self.transport.uses_http() {
+            self.reply(&info, Some(TransferPoll::Failed));
             return;
         }
         let mut state = self.state();
@@ -562,6 +588,42 @@ impl Shared {
             if bytes == 0 {
                 return Ok(());
             }
+            let transport = match &self.transport {
+                DataTransport::Mooncake(transport) => transport,
+                DataTransport::Http { client, .. } => {
+                    let body = chunk
+                        .rvq_bytes
+                        .as_ref()
+                        .filter(|data| {
+                            chunk.dtype == "torch.int32"
+                                && !info.has_deepstack
+                                && deep_bytes == 0
+                                && data.len() as u64 == chunk.nbytes
+                        })
+                        .ok_or("HTTP EPD requires host-owned int32 RVQ rows")?;
+                    let offset = (source - chunk.source) as usize;
+                    let data = body
+                        .get(offset..offset + bytes as usize)
+                        .ok_or("RVQ HTTP shard outside the encoded body")?;
+                    let host = info
+                        .endpoint
+                        .parse::<IpAddr>()
+                        .map_err(|error| format!("invalid EPD HTTP address: {error}"))?;
+                    let port = info
+                        .http_port
+                        .ok_or("receiver did not advertise RVQ HTTP")?;
+                    // A possibly late HTTP body has no alias to either peer's ring
+                    // and the receiver rejects a commit after its lease is revoked.
+                    return http_data::send(
+                        client,
+                        SocketAddr::new(host, port),
+                        &info.receiver_id,
+                        info.room,
+                        info.generation,
+                        data,
+                    );
+                }
+            };
             let mut sources = vec![source];
             let mut destinations = vec![info.embedding_ptr];
             let mut lengths = vec![bytes];
@@ -573,7 +635,7 @@ impl Shared {
             // An error or unwind after entering the native call cannot prove
             // this session retired. Queued/skipped writes remain safe.
             *safe = false;
-            let result = self.transport.write(
+            let result = transport.write(
                 &info.session_id,
                 &[Copy::Spans {
                     sources,
@@ -641,6 +703,15 @@ impl Shared {
             for info in &job.infos {
                 self.reply(info, Some(TransferPoll::Success));
             }
+            let elapsed = job.started.elapsed();
+            tracing::trace!(
+                room = job.chunk.room,
+                shards = job.infos.len(),
+                encoded_bytes = job.chunk.nbytes,
+                http_rvq = self.transport.uses_http(),
+                duration_ms = elapsed.as_secs_f64() * 1000.0,
+                "EPD data write completed"
+            );
             if let Some(metrics) = &self.metrics {
                 let bytes = job
                     .infos
@@ -650,7 +721,7 @@ impl Shared {
                         bytes + if info.deepstack_ptr != 0 { deep } else { 0 }
                     })
                     .sum();
-                metrics.completed(job.started.elapsed().as_secs_f64(), bytes);
+                metrics.completed(elapsed.as_secs_f64(), bytes);
             }
         } else {
             self.fail(
@@ -728,9 +799,32 @@ impl Sender {
         config: SenderConfig,
         metrics: Option<Arc<ts_metrics::EncoderTransferMetrics>>,
     ) -> Result<Self, StartError> {
+        Self::start_transport(config, metrics, false)
+    }
+
+    /// Start a native RVQ sender with HTTP byte delivery and the same EPD control plane.
+    pub fn start_http_rvq(
+        config: SenderConfig,
+        metrics: Option<Arc<ts_metrics::EncoderTransferMetrics>>,
+    ) -> Result<Self, StartError> {
+        Self::start_transport(config, metrics, true)
+    }
+
+    fn start_transport(
+        config: SenderConfig,
+        metrics: Option<Arc<ts_metrics::EncoderTransferMetrics>>,
+        http_rvq: bool,
+    ) -> Result<Self, StartError> {
         let (incoming, messages) = mpsc::channel::<Vec<Bytes>>();
-        let transport = Transport::start(&config.peer, incoming)?;
-        let port = transport.sockets.port();
+        let transport = if http_rvq {
+            DataTransport::Http {
+                sockets: net::Sockets::start(&config.peer.local_ip, incoming)?,
+                client: http_data::client(config.transfer_workers),
+            }
+        } else {
+            DataTransport::Mooncake(Transport::start(&config.peer, incoming)?)
+        };
+        let port = transport.sockets().port();
         let shared = Arc::new(Shared {
             transport,
             engine_rank: config.peer.engine_rank,
@@ -805,11 +899,7 @@ impl Sender {
                 "the encode rank failed to register with the bootstrap server"
             );
         }
-        tracing::info!(
-            port,
-            session = shared.transport.session_id(),
-            "EPD embedding sender up"
-        );
+        tracing::info!(port, http_rvq, "EPD embedding sender up");
         Ok(Self {
             shared,
             queues,
@@ -819,7 +909,7 @@ impl Sender {
 
     /// The control socket's port.
     pub fn port(&self) -> u16 {
-        self.shared.transport.sockets.port()
+        self.shared.transport.sockets().port()
     }
 
     /// Whether `room`'s transfer was cancelled by a receiver; for the tests
@@ -852,6 +942,10 @@ impl Drop for Sender {
 }
 
 impl EmbeddingSender for Sender {
+    fn wants_rvq_bytes(&self) -> bool {
+        self.shared.transport.uses_http()
+    }
+
     fn begin(&mut self, room: u64) -> bool {
         let mut state = self.shared.state();
         if state.tombstones.contains(&room) {
@@ -968,6 +1062,7 @@ mod tests {
             deepstack_source: if deepstack_width > 0 { 0x20_0000 } else { 0 },
             deepstack_width,
             deepstack_nbytes: (rows * deepstack_width * 2) as u64,
+            rvq_bytes: None,
         }
     }
 
@@ -976,6 +1071,7 @@ mod tests {
             room: 7,
             receiver_id: "receiver".to_owned(),
             generation: 1,
+            http_port: None,
             endpoint: "1.2.3.4".to_owned(),
             port: 5555,
             session_id: format!("s{row_start}"),

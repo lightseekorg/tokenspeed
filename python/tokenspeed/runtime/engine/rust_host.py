@@ -132,6 +132,7 @@ from tokenspeed.runtime.epd.prefill_receive import (
     assert_embeddings_received,
     build_epd_receive,
 )
+from tokenspeed.runtime.epd.recv_pool import use_http_rvq
 from tokenspeed.runtime.execution.device import (
     arm_data_plane_sync_debug,
     build_device_side,
@@ -1376,6 +1377,7 @@ class HostDataPlane:
     def epd_publish(
         self,
         landed: list[tuple[str, list[tuple[int, int | None, int, int, int]]]],
+        rvq_bytes: list[list[bytes | None]] | None = None,
     ) -> None:
         """EPD: copy the rows the host's receiver landed since its previous
         report out of their slots onto their requests' items ``(rid, landed
@@ -1385,10 +1387,14 @@ class HostDataPlane:
         round first, and that settlement must stay at the same point on every
         receiving rank of the attention-TP group."""
         self._device.settle()
-        self._epd.publish(
-            [(self._epd_items(rid, "publish"), items) for rid, items in landed],
-            admissions=[self._admission_id(rid) for rid, _ in landed],
-        )
+        groups = [(self._epd_items(rid, "publish"), items) for rid, items in landed]
+        admissions = [self._admission_id(rid) for rid, _ in landed]
+        if rvq_bytes is not None and any(
+            payload is not None for row in rvq_bytes for payload in row
+        ):
+            self._epd.publish(groups, admissions=admissions, rvq_bytes=rvq_bytes)
+        else:
+            self._epd.publish(groups, admissions=admissions)
 
     def epd_rebuild(self, requests: list[tuple[str, list[int]]]) -> None:
         """EPD: rebuild each admitted request's received items ``(rid, item
@@ -2146,6 +2152,13 @@ class HostBootstrap:
             )
             self._device = device.handle
             on_startup_failure.pop_all()
+
+    def wait_for_prefill_transfer_peers(self) -> None:
+        """Let the KV peers finish binding before any HTTP EPD sockets open."""
+        if use_http_rvq():
+            # The transfer library checks an available port before binding it.
+            # Other ranks' EPD listeners must wait until that bind has finished.
+            dist.barrier(group=self._world_cpu_group)
 
     def collective_addresses(self, port: int) -> list[str]:
         """Every rank's collective address, in rank order, given this rank's

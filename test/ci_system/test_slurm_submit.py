@@ -1042,6 +1042,59 @@ def test_wait_all_uses_scontrol_when_accounting_is_empty(monkeypatch, tmp_path):
     assert wait_all([submission], tmp_path / "runs", tmp_path / "report")
 
 
+def test_wait_all_rejects_missing_required_pack_results(monkeypatch, tmp_path):
+    states = {"123": {"state": "COMPLETED", "elapsed": "1s", "exit_code": "0:0"}}
+    monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.scontrol_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.time.sleep", lambda _seconds: None)
+    submission = Submission(
+        Task("ut.yaml", "kernel-ut", "ut", "b200-1gpu", 1),
+        "123",
+        tmp_path / "task.log",
+        0,
+    )
+    report = tmp_path / "report"
+    assert not wait_all([submission], tmp_path / "runs", report)
+    assert json.loads((report / "manifest.json").read_text())[0]["state"] == "FAILED"
+
+
+def test_wait_all_collects_delayed_pack_results(monkeypatch, tmp_path):
+    states = {"123": {"state": "COMPLETED", "elapsed": "1s", "exit_code": "0:0"}}
+    monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.scontrol_states", lambda _ids: {})
+    runs = tmp_path / "runs"
+    submissions = []
+    for slot in range(2):
+        directory = runs / "123" / str(slot)
+        directory.mkdir(parents=True)
+        (directory / "result.json").write_text("{" if slot == 0 else '{"ok": false}')
+        if slot == 1:
+            (directory / "exit-code").write_text("1")
+        submissions.append(
+            Submission(
+                Task("ut.yaml", f"ut-{slot}", "ut", "b200-1gpu", 1),
+                "123",
+                directory / "task.log",
+                slot,
+                optional=slot == 1,
+            )
+        )
+
+    def publish_result(_seconds):
+        directory = runs / "123" / "0"
+        (directory / "result.json").write_text('{"ok": true}')
+        (directory / "exit-code").write_text("0")
+
+    monkeypatch.setattr("slurm_submit.time.sleep", publish_result)
+    report = tmp_path / "report"
+    assert wait_all(submissions, runs, report)
+    rows = json.loads((report / "manifest.json").read_text())
+    assert [row["state"] for row in rows] == ["COMPLETED", "FAILED"]
+    assert json.loads((report / "123-0-result.json").read_text())["ok"] is True
+
+
 def test_print_progress_omits_running_node(capsys, tmp_path):
     submission = Submission(
         Task("test/ci/eval/example.yaml", "example", "eval", "gb200-1gpu", 1),

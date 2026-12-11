@@ -3691,6 +3691,8 @@ def _value_tile_rows(batch: int, heads: int, window: int, value_dim: int) -> int
     pairs = batch * heads
     if window > 8:
         rows = 32
+    elif window >= 4:
+        rows = 32 if pairs <= 96 else 128
     elif pairs <= 36:
         rows = 32
     elif pairs <= 192:
