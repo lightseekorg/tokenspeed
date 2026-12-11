@@ -4843,16 +4843,15 @@ class KimiLinearDecoderLayer(nn.Module):
             and moe_takes_owned_rows(self.mapping)
         )
         # The MoE's input mix takes the projection's row windows as they land.
-        windows = (
-            self.k3_comm.row_windows(
+        if mixes_for_moe:
+            windows = self.k3_comm.row_windows(
                 projection_out,
                 self.prev_valid_blocks + int(self.is_block_write_layer) + 1,
                 eps=self.mlp_res_norm.variance_epsilon,
                 out_norm_eps=self.post_attention_layernorm.variance_epsilon,
             )
-            if mixes_for_moe
-            else None
-        )
+        else:
+            windows = None
         attn_partial = self.self_attn(
             positions=positions,
             hidden_states=h,

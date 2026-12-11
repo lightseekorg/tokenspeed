@@ -186,17 +186,16 @@ def group():
     if not supported.item():
         pytest.skip("multimem is unavailable on some rank")
     assert multimem_prealloc(CAPACITY, (HIDDEN_SIZE,), world.group_name)
-    saved = {
-        name: vars(K3AttnComm)[name] for name in ("row_junction", "staged_projection")
-    }
+    saved_junction = K3AttnComm.row_junction
+    saved_projection = K3AttnComm.staged_projection
     K3AttnComm.row_junction = AttnResRowJunction(
         world, CAPACITY, HIDDEN_SIZE, timeout_ns=60_000_000_000
     )
     K3AttnComm.staged_projection = (world.group_name, CAPACITY)
     yield world
     torch.cuda.synchronize()
-    for name, value in saved.items():
-        setattr(K3AttnComm, name, value)
+    K3AttnComm.row_junction = saved_junction
+    K3AttnComm.staged_projection = saved_projection
     if owns:
         dist.destroy_process_group()
 

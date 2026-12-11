@@ -1450,16 +1450,15 @@ class K3MoeTailComm:
             self.inject_residual(shared_partial, prefix_sum)
         start, width = self.up_proj.shard_slice
         target = shared_partial[:, start : start + width]
-        windows = (
-            K3AttnComm.row_windows(
+        if num_tokens > _MULTIMEM_AR_MIN_TOKENS and next_mix is not None:
+            windows = K3AttnComm.row_windows(
                 shared_partial,
                 next_mix.num_valid_blocks + 1,
                 eps=next_mix.eps,
                 out_norm_eps=next_mix.out_norm_eps,
             )
-            if num_tokens > _MULTIMEM_AR_MIN_TOKENS and next_mix is not None
-            else None
-        )
+        else:
+            windows = None
         if windows is None:
             target.addmm_(routed_latent, self.up_proj.weight.t())
             window_round = None
