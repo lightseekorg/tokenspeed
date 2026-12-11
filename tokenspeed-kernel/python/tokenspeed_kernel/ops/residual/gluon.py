@@ -691,10 +691,18 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_shifted_weight_gfx950(weight):
+    def gluon_mhc_shifted_weight_gfx950(
+        weight: torch.Tensor,
+    ) -> torch.Tensor | None:
         """Split an FP32 mixer into the GFX950 shifted boundary's BF16 terms.
 
-        Returns None for mixers the shifted kernels do not serve.
+        Args:
+            weight: Contiguous FP32 CUDA mixing projection ``[24, 4 * H]``,
+                with H a positive multiple of 128.
+
+        Returns:
+            The two BF16 weight terms ``[2, 24, 4 * H]``, or None for mixers
+            the shifted kernels do not serve.
         """
         if not (
             weight.is_cuda
