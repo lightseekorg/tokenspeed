@@ -3748,9 +3748,9 @@ decode sizes) and the top-k kernel. `MoEBlockFusion.ROUTER_TOPK` uses it.
 #### Contract
 
 - BF16 tokens `[M, H]` (unit inner stride), contiguous BF16 weight `[E, H]`,
-  `[E]` correction bias; `1 <= M <= 32`, `H % 512 == 0`, `E` in
-  {128, 256, 512}. Returns FP32 weights and INT32 ids `[M, top_k]` ordered by
-  descending choice.
+  `[E]` correction bias; `1 <= M <= 32`, `H % 512 == 0`, `1 <= E <= 512`
+  (GLM-5.3 routes 256 experts, GLM-5.3-Flash 288). Returns FP32 weights and
+  INT32 ids `[M, top_k]` ordered by descending choice.
 - Logits are FP32 sums rounded to BF16, as the separate GEMM returns them;
   only the FP32 summation order differs from hipBLASLt's. Scores are
   `sigmoid` rounded to BF16, selection is by `score + bias` in FP32 with ties
@@ -3760,8 +3760,8 @@ decode sizes) and the top-k kernel. `MoEBlockFusion.ROUTER_TOPK` uses it.
   the scaled weights in FP32.
 - Zeroed int32 arrival counters (one per token tile, plus one counting
   routed tiles) come from `zeroed_state`; the launch leaves them zeroed.
-- The token count is a runtime argument; one binary serves 1-16 tokens and
-  one 17-32.
+- The token count is a runtime argument; one binary serves each launch
+  shape.
 - Given the A4W4 experts' prepared routing
   (`prepare_gluon_mxfp4_a4w4_moe_routing_gfx950`, the plan's
   `prepare_routing`), the launch also does their prep launch's work, so the
@@ -3774,17 +3774,27 @@ decode sizes) and the top-k kernel. `MoEBlockFusion.ROUTER_TOPK` uses it.
 
 Programs enumerate `(token tile, K split, expert tile)`: a token tile holds
 one token per wave (the first rows of a 16-row MFMA tile), a program covers
-16 experts per wave, and its BF16 weight slice is loaded once into registers
-and multiplied with `V_MFMA_F32_16X16X32_BF16`. Each program writes its FP32
+16 experts per wave (the last expert tile reads zeros past `E` and stores
+nothing there), and its BF16 weight slice is loaded once into registers and
+multiplied with `V_MFMA_F32_16X16X32_BF16`. Each program writes its FP32
 partial through to memory and bumps the token tile's arrival counter; the
 last one sums the partials in split order and routes the tile, one token per
-wave, as a tournament: a lane owns `E / 64` experts as sorted heads, so each
-of the `top_k` rounds is one cross-lane max of one 64-bit key per lane (two
-32-bit maxima). A key holds the order-preserving choice bits over the
-inverted expert id and the BF16 score, so the winner carries its weight.
-Small batches take 512-wide K splits on 4-wave programs, 17-32 tokens 256-wide
-splits on 8-wave programs. Past 32 tokens the token tiles re-read the weight
-too often to beat the separate GEMM and top-k kernels.
+wave, as a tournament: a lane owns `ceil(E / 64)` experts, `V` consecutive
+ones (one vector load per split) in each of `G` groups of `64 V` (`V` the
+largest power of two dividing `ceil(E / 64)`: GLM-5.3's 256 experts are one
+group of 4 a lane, GLM-5.3-Flash's 288 five groups of one, so no lane holds
+padding). Each of the `top_k` rounds is the lane's max over its keys (with
+one group, the head of keys sorted once) and one cross-lane max of one 64-bit
+key per lane (two 32-bit maxima); the winning key then drops out. A key holds
+the order-preserving choice bits over the inverted expert id and the BF16
+score, so the winner carries its weight and ties go to the lower id.
+A launch takes 512-wide K splits on 4-wave programs while all its programs
+run at once on the CUs (MI355X: up to 20 tokens for GLM-5.3, 24 for
+GLM-5.3-Flash), then 256-wide splits on 8-wave programs, which halve the
+token tiles. Past 32 tokens the token tiles re-read the weight too often to
+beat the separate GEMM and top-k kernels; past 512 experts the routing
+tournament and the partial-logit reads do (1024 experts: 34.7 against
+13.4 us at 32 tokens; registers spill from 2048).
 hipBLASLt's decode router GEMM (`MT16x16x1024`, workgroup `16_4_4`: local
 split-U 4, used from 20 to at least 256 tokens) accumulates each wave's
 256-wide K chunk of every 1024 in order and sums the four waves in order,

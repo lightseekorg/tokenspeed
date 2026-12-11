@@ -37,6 +37,8 @@ lower expert id, and the selected BF16 scores normalized and scaled in BF16
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
@@ -49,6 +51,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
 cdna4 = gl.amd.cdna4
 
 __all__ = [
+    "ROUTER_TOPK_MAX_EXPERTS",
     "ROUTER_TOPK_MAX_TOKENS",
     "gluon_router_sigmoid_bias_topk_num_counters_gfx950",
     "launch_gluon_router_sigmoid_bias_topk_gfx950",
@@ -75,6 +78,14 @@ def _max_unique_key_rows(keys):
     return (best_high.to(gl.uint64) << 32) | best_low.to(gl.uint64)
 
 
+@gluon.constexpr_function
+def _lane_vector(experts):
+    """Consecutive experts a routing lane owns per group: the largest power of
+    two dividing ``ceil(E / 64)``, so the groups cover ``E`` without padding."""
+    per_lane = triton.cdiv(experts, 64)
+    return per_lane & -per_lane
+
+
 @gluon.jit
 def _route_tile_topk(
     tile_ptr,
@@ -92,80 +103,98 @@ def _route_tile_topk(
 ):
     """Reduce a token tile's FP32 partials and select ``TOP_K`` experts per row.
 
-    A tournament over per-lane candidates: lane ``l`` of a row's wave owns
-    experts ``[l * EPL, (l + 1) * EPL)`` and keeps them as sorted heads, so a
-    selection round is one cross-lane max over one key per lane. A key packs
-    the order-preserving bits of ``score + bias`` (high word) over the
-    inverted expert id and the BF16 score (low word): the max picks the
-    largest choice, ties go to the lower id, and the winner carries its score.
+    A tournament over per-lane candidates: each lane of a row's wave owns
+    ``ceil(E / 64)`` experts, ``V`` consecutive ones (one vector load per
+    split) in each of ``G`` groups of ``64 * V`` (``V`` a power of two, so
+    any ``E`` fills the lanes evenly). A selection round is the lane's max
+    over its keys (with one group, the head of the keys sorted once) and one
+    cross-lane max of one key per lane; the winning key then drops out. A
+    key packs the order-preserving bits of ``score + bias`` (high word) over
+    the inverted expert id and the BF16 score (low word): the max picks the
+    largest choice, ties go to the lower id, and the winner carries its
+    score.
     """
     NUM_WARPS: gl.constexpr = gl.num_warps()
-    EPL: gl.constexpr = E // 64
-    gl.static_assert(EPL * 64 == E)
-    gl.static_assert(EPL <= 8)
+    V: gl.constexpr = _lane_vector(E)
+    G: gl.constexpr = (E + 64 * V - 1) // (64 * V)
     l3: gl.constexpr = gl.BlockedLayout(
-        [1, 1, EPL], [1, 64, 1], [NUM_WARPS, 1, 1], [2, 1, 0]
+        [1, 1, V], [1, 64, 1], [NUM_WARPS, 1, 1], [2, 1, 0]
     )
     lanes_l: gl.constexpr = gl.SliceLayout(2, l3)
-    rows = m_tile * NUM_WARPS + gl.arange(
-        0, NUM_WARPS, layout=gl.SliceLayout(1, lanes_l)
-    )
+    row = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, lanes_l))
     lane = gl.arange(0, 64, layout=gl.SliceLayout(0, lanes_l))
-    j = gl.arange(0, EPL, layout=gl.SliceLayout(0, gl.SliceLayout(1, l3)))
-    expert = lane[None, :, None] * EPL + j[None, None, :]
-    offsets = (
-        gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, lanes_l))[:, None, None] * E
-        + expert
-    )
-    live = (rows < M)[:, None, None] & (expert < E)
-    # Sum in split order, not arrival order; ".cv" skips stale caches.
-    logits = cdna4.buffer_load(tile_ptr, offsets, mask=live, other=0.0, cache=".cv")
-    for s in gl.static_range(1, SPLIT):
-        logits += cdna4.buffer_load(
-            tile_ptr + s * (NUM_WARPS * E), offsets, mask=live, other=0.0, cache=".cv"
-        )
-    # The separate GEMM returns BF16 logits; sigmoid scores round to BF16 too.
-    logits = logits.to(gl.bfloat16).to(gl.float32)
-    scores = gl.fdiv(1.0, 1.0 + gl.exp(-logits)).to(gl.bfloat16)
-    bias = gl.load(bias_ptr + expert).to(gl.float32)
-    choice_bits = (scores.to(gl.float32) + bias).to(gl.uint32, bitcast=True)
-    choice_bits ^= gl.where((choice_bits & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000).to(
-        gl.uint32
-    )
-    low = ((E - 1 - expert).to(gl.uint32) << 16) | scores.to(
-        gl.uint16, bitcast=True
-    ).to(gl.uint32)
-    keys = (choice_bits.to(gl.uint64) << 32) | low.to(gl.uint64)
-    keys = gl.where(live, keys, 0)
+    v = gl.arange(0, V, layout=gl.SliceLayout(0, gl.SliceLayout(1, l3)))
+    row_live = (m_tile * NUM_WARPS + row < M)[:, None, None]
+    keys = ()
+    for g in gl.static_range(G):
+        expert = (g * 64 + lane[None, :, None]) * V + v[None, None, :]
+        live = row_live & (expert < E)
+        offsets = row[:, None, None] * E + expert
+        # Sum in split order, not arrival order; ".cv" skips stale caches.
+        logits = cdna4.buffer_load(tile_ptr, offsets, mask=live, other=0.0, cache=".cv")
+        for s in gl.static_range(1, SPLIT):
+            logits += cdna4.buffer_load(
+                tile_ptr + s * (NUM_WARPS * E),
+                offsets,
+                mask=live,
+                other=0.0,
+                cache=".cv",
+            )
+        # The separate GEMM returns BF16 logits; sigmoid scores round to BF16
+        # too.
+        logits = logits.to(gl.bfloat16).to(gl.float32)
+        scores = gl.fdiv(1.0, 1.0 + gl.exp(-logits)).to(gl.bfloat16)
+        bias = gl.load(bias_ptr + expert, mask=expert < E, other=0.0).to(gl.float32)
+        choice_bits = (scores.to(gl.float32) + bias).to(gl.uint32, bitcast=True)
+        choice_bits ^= gl.where(
+            (choice_bits & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000
+        ).to(gl.uint32)
+        low = ((E - 1 - expert).to(gl.uint32) << 16) | scores.to(
+            gl.uint16, bitcast=True
+        ).to(gl.uint32)
+        key = (choice_bits.to(gl.uint64) << 32) | low.to(gl.uint64)
+        keys += (gl.where(live, key, 0),)
 
-    # Sorted per-lane heads; a lane that gives up all of them holds no more.
-    heads = ()
-    remaining = keys
-    for h in gl.static_range(EPL):
-        head = gl.max(remaining, axis=2)
-        heads += (head,)
-        if h + 1 < EPL:
-            remaining = gl.where(remaining == head[:, :, None], 0, remaining)
-
-    topk_l: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [NUM_WARPS, 1], [1, 0])
     tcol = gl.arange(0, TKP, layout=gl.SliceLayout(0, lanes_l))[None, :]
     selected = gl.zeros([NUM_WARPS, TKP], gl.uint64, lanes_l)
-    for r in gl.static_range(TOP_K):
-        best = _max_unique_key_rows(heads[0])
-        selected = gl.where(tcol == r, best, selected)
-        won = heads[0] == best
-        shifted = ()
-        for h in gl.static_range(EPL - 1):
-            shifted += (gl.where(won, heads[h + 1], heads[h]),)
-        shifted += (gl.where(won, 0, heads[EPL - 1]),)
-        heads = shifted
+    if G == 1:
+        # One group: sort the lane's keys once into heads, so a round only
+        # shifts the winning lane's heads (cheaper than a max over the keys).
+        heads = ()
+        remaining = keys[0]
+        for h in gl.static_range(V):
+            head = gl.max(remaining, axis=2)
+            heads += (head,)
+            if h + 1 < V:
+                remaining = gl.where(remaining == head[:, :, None], 0, remaining)
+        for r in gl.static_range(TOP_K):
+            best = _max_unique_key_rows(heads[0])
+            selected = gl.where(tcol == r, best, selected)
+            won = heads[0] == best
+            shifted = ()
+            for h in gl.static_range(V - 1):
+                shifted += (gl.where(won, heads[h + 1], heads[h]),)
+            shifted += (gl.where(won, 0, heads[V - 1]),)
+            heads = shifted
+    else:
+        for r in gl.static_range(TOP_K):
+            lane_best = gl.max(keys[0], axis=2)
+            for g in gl.static_range(1, G):
+                lane_best = gl.maximum(lane_best, gl.max(keys[g], axis=2))
+            best = _max_unique_key_rows(lane_best)
+            selected = gl.where(tcol == r, best, selected)
+            if r + 1 < TOP_K:
+                # Keys are unique, so only the winner's own key drops out.
+                remaining = ()
+                for g in gl.static_range(G):
+                    remaining += (gl.where(keys[g] == best[:, :, None], 0, keys[g]),)
+                keys = remaining
 
+    topk_l: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [NUM_WARPS, 1], [1, 0])
     selected = gl.convert_layout(selected, topk_l)
-    out_rows = (
-        m_tile * NUM_WARPS
-        + gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, topk_l))[:, None]
-    )
+    row = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, topk_l))[:, None]
     tcol = gl.arange(0, TKP, layout=gl.SliceLayout(0, topk_l))[None, :]
+    out_rows = m_tile * NUM_WARPS + row
     ids = (E - 1 - ((selected >> 16) & 0xFFFF)).to(gl.int32)
     weights = (
         (selected & 0xFFFF).to(gl.uint16).to(gl.bfloat16, bitcast=True).to(gl.float32)
@@ -233,8 +262,9 @@ def gluon_router_sigmoid_bias_topk_gfx950(
     """Router logits ``x @ w.T`` and sigmoid-bias top-k in one launch.
 
     Program ``(token tile, split, expert tile)`` computes the FP32 partial
-    logits of 16 tokens over ``16 * num_warps`` experts and ``BLOCK_K``
-    hidden values; the token tile's last program reduces and routes it.
+    logits of a token tile (``num_warps`` tokens) over ``16 * num_warps``
+    experts (the last tile may run past ``E``) and ``BLOCK_K`` hidden
+    values; the token tile's last program reduces and routes it.
     With ``PREPARE`` the launch also does the A4W4 experts' prep: trailing
     programs quantize the tokens to MXFP4 (as the prep launch does), and
     the last token tile to finish groups every route by expert into
@@ -244,9 +274,8 @@ def gluon_router_sigmoid_bias_topk_gfx950(
     """
     NUM_WARPS: gl.constexpr = gl.num_warps()
     E_TILE: gl.constexpr = 16 * NUM_WARPS
-    gl.static_assert(E % E_TILE == 0)
     gl.static_assert(H % BLOCK_K == 0)
-    E_TILES: gl.constexpr = E // E_TILE
+    E_TILES: gl.constexpr = (E + E_TILE - 1) // E_TILE
     SPLIT: gl.constexpr = H // BLOCK_K
     TILE_PROGRAMS: gl.constexpr = E_TILES * SPLIT
 
@@ -286,7 +315,14 @@ def gluon_router_sigmoid_bias_topk_gfx950(
         e_tile * E_TILE + gl.arange(0, E_TILE, layout=gl.SliceLayout(0, dot_b))[None, :]
     )
     # The weight has E * H < 2**31 elements (checked on the host).
-    b = cdna4.buffer_load(w_ptr, bn * H + (k0 + bk))
+    if E % E_TILE == 0:
+        b = cdna4.buffer_load(w_ptr, bn * H + (k0 + bk))
+    else:
+        # The last expert tile runs past E: its missing experts read 0 and
+        # their partials are not stored.
+        b = cdna4.buffer_load(
+            w_ptr, bn * H + (k0 + bk), mask=(bk >= 0) & (bn < E), other=0.0
+        )
     # A token tile holds one token per wave; its MFMA rows past them are 0.
     ar = gl.arange(0, _MFMA_M, layout=gl.SliceLayout(1, dot_a))[:, None]
     am = m_tile * NUM_WARPS + ar
@@ -356,23 +392,51 @@ def gluon_router_sigmoid_bias_topk_gfx950(
 
 
 def gluon_router_sigmoid_bias_topk_num_counters_gfx950(num_tokens: int) -> int:
-    """Arrival counters a launch over ``num_tokens`` tokens needs."""
-    return 1 + triton.cdiv(num_tokens, _launch_shape(num_tokens)[1])
+    """Arrival counters a launch over ``num_tokens`` tokens needs (enough for
+    the smallest token tiles of any launch shape)."""
+    return 1 + triton.cdiv(num_tokens, _SMALL_TILE_WARPS)
 
 
 # Tokens this launch routes at most: beyond them the token tiles re-read
 # the router weight too often and the GEMM plus top-k kernels win.
 ROUTER_TOPK_MAX_TOKENS = 32
+# Experts this launch routes at most: a routing lane scans its ceil(E / 64)
+# keys every round, and the token tile's last program reads every split's
+# partial logits. Measured on MI355X (H 4096): past 512 experts the router
+# GEMM plus top-k kernels win at 32 tokens (1024 experts: 13.4 vs 34.7 us),
+# the routing spills registers from 2048, and from 4096 the separate kernels
+# win at one token too (74.8 vs 106.9 us).
+ROUTER_TOPK_MAX_EXPERTS = 512
 
 
-def _launch_shape(num_tokens: int) -> tuple[int, int]:
-    """``(block_k, num_warps)`` for a token count (MI355X, H 6144, E 256).
+# Waves (tokens) of the small-batch launch shape's programs.
+_SMALL_TILE_WARPS = 4
 
-    A token tile holds one token per wave, so larger batches take wider
-    programs; smaller K splits then keep the weight reads spread over CUs.
+
+@functools.cache
+def _num_cus(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _launch_shape(
+    num_tokens: int, hidden: int, experts: int, num_cus: int
+) -> tuple[int, int]:
+    """``(block_k, num_warps)`` of a launch.
+
+    A token tile holds one token per wave. Four-wave programs over 512-wide K
+    splits read the weight the fewest times per token while all their
+    programs run at once on the CUs; past that, eight-wave programs over
+    256-wide splits halve the token tiles (measured on MI355X with the
+    GLM-5.3 and GLM-5.3-Flash routers: the switch is worth 0.6-1.0 us at
+    17-24 tokens either way).
     """
-    if num_tokens <= 16:
-        return 512, 4
+    programs = (
+        triton.cdiv(num_tokens, _SMALL_TILE_WARPS)
+        * (hidden // 512)
+        * triton.cdiv(experts, 16 * _SMALL_TILE_WARPS)
+    )
+    if programs <= num_cus:
+        return 512, _SMALL_TILE_WARPS
     return 256, 8
 
 
@@ -414,24 +478,26 @@ def launch_gluon_router_sigmoid_bias_topk_gfx950(
         raise ValueError(
             f"gfx950 router top-k serves at most {ROUTER_TOPK_MAX_TOKENS} tokens"
         )
-    block_k, num_warps = _launch_shape(num_tokens)
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         raise ValueError("gfx950 router top-k requires BF16 tokens and weight")
     if weight.shape[1] != hidden or x.stride(1) != 1 or not weight.is_contiguous():
         raise ValueError("router top-k requires row-major x and a contiguous weight")
     if correction_bias.shape != (experts,) or not correction_bias.is_contiguous():
         raise ValueError("correction_bias must be a contiguous [E] tensor")
-    if experts & (experts - 1) or experts % (16 * num_warps) or experts > 1 << 15:
+    if experts > ROUTER_TOPK_MAX_EXPERTS:
         raise ValueError(
-            f"router top-k needs a power-of-two expert count divisible by "
-            f"{16 * num_warps}, got {experts}"
+            f"gfx950 router top-k serves at most {ROUTER_TOPK_MAX_EXPERTS} "
+            f"experts, got {experts}"
         )
     if experts * hidden >= 1 << 31:
         raise ValueError("router weight exceeds 32-bit buffer offsets")
     if not 0 < top_k <= experts:
         raise ValueError(f"top_k must be in [1, {experts}], got {top_k}")
-    if hidden % block_k:
-        raise ValueError(f"hidden size {hidden} is not a multiple of {block_k}")
+    if hidden % 512:
+        raise ValueError(f"hidden size {hidden} is not a multiple of 512")
+    block_k, num_warps = _launch_shape(
+        num_tokens, hidden, experts, _num_cus(x.device.index)
+    )
     device = x.device
     topk_ids = torch.empty((num_tokens, top_k), dtype=torch.int32, device=device)
     topk_weights = torch.empty((num_tokens, top_k), dtype=torch.float32, device=device)
@@ -463,7 +529,7 @@ def launch_gluon_router_sigmoid_bias_topk_gfx950(
     partials = torch.empty(
         (m_tiles, split, num_warps, experts), dtype=torch.float32, device=device
     )
-    e_tiles = experts // (16 * num_warps)
+    e_tiles = triton.cdiv(experts, 16 * num_warps)
     # Without prepared routing the prep arguments are unused placeholders.
     gluon_router_sigmoid_bias_topk_gfx950[
         (m_tiles * split * e_tiles + quant_programs,)
