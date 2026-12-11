@@ -28,11 +28,27 @@ import logging
 import time
 from collections.abc import Callable
 from multiprocessing.connection import wait
+from typing import Protocol
 
 logger = logging.getLogger(__name__)
 
 
-def join_processes(procs: list, *, timeout_s: float) -> None:
+class SupervisedProcess(Protocol):
+    """The process handle shared by Python children and native host children."""
+
+    @property
+    def pid(self) -> int | None: ...
+
+    @property
+    def exitcode(self) -> int | None: ...
+
+    @property
+    def sentinel(self) -> int: ...
+
+    def join(self, timeout: float | None = None) -> None: ...
+
+
+def join_processes(procs: list[SupervisedProcess], *, timeout_s: float) -> None:
     """Reap the owned processes using one total wait budget."""
     deadline = time.monotonic() + timeout_s
     for proc in procs:
@@ -40,7 +56,7 @@ def join_processes(procs: list, *, timeout_s: float) -> None:
 
 
 def supervise_schedulers(
-    procs: list,
+    procs: list[SupervisedProcess],
     terminate: Callable[[], None],
     terminate_requested_at: list[float],
     *,

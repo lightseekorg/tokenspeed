@@ -1116,7 +1116,9 @@ An empty memory-resume request is a successful
 no-op while a drain is pending; it preserves that drain's admission hold
 until the owning pause or memory-release operation finishes.
 
-The following memory-release and NCCL coordination uses protocol 2.
+The following memory-release and NCCL coordination was introduced in protocol 2
+and remains part of protocol 3, used by enabled memory savers. Protocol 3 also
+confirms transition completion across the replica.
 
 With attention DP, memory release waits for every rank to stop admissions
 and drain its requests, forwards, cancelled embedding receives, cache copies,
@@ -2001,6 +2003,10 @@ bootstrap socket send checks shutdown cancellation and a configurable
 `--bootstrap-send-timeout-seconds` budget (300 seconds by default). This bounds
 pipe backpressure, not model loading or readiness. Failure kills and reaps the
 partial rank before propagating to the owner of the earlier ranks.
+
+Bootstrap socket writes use the platform selector, including descriptors above
+the `select()` descriptor limit, while retaining cancellation and one total
+send deadline.
 
 The launcher starts every local rank before waiting for readiness, and
 watches their ready channels and process exits together. A rank that fails

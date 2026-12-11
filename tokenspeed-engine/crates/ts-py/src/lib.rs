@@ -49,13 +49,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pyo3::{
-    create_exception,
+    IntoPyObjectExt, create_exception,
     exceptions::PyException,
     prelude::*,
     types::{PyBytes, PyDict, PyList},
-    IntoPyObjectExt,
 };
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use ts_client::{
     ClientConfig, ClientListener, EngineClient, LoadBalance, OutputChunk, Routing, StreamError,
 };
@@ -74,6 +73,32 @@ create_exception!(
     EngineError,
     "The client cancelled this stream; engine resource retirement may still be in progress."
 );
+
+create_exception!(
+    tokenspeed_engine._native,
+    ControlQueueTimeout,
+    EngineError,
+    "The control operation expired before dispatch; the client remains usable."
+);
+
+create_exception!(
+    tokenspeed_engine._native,
+    ControlTimeout,
+    EngineError,
+    "A dispatched control operation expired; the client is closed and requires recovery."
+);
+
+fn control_error(error: ts_client::Error) -> PyErr {
+    match error {
+        ts_client::Error::ControlQueueTimeout { .. } => {
+            ControlQueueTimeout::new_err(error.to_string())
+        }
+        ts_client::Error::Unavailable(StreamError::ControlTimeout { .. }) => {
+            ControlTimeout::new_err(error.to_string())
+        }
+        _ => engine_error(error),
+    }
+}
 
 fn engine_error(error: impl std::fmt::Display) -> PyErr {
     EngineError::new_err(error.to_string())
@@ -141,7 +166,7 @@ impl FrontendListener {
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "unknown routing {other:?}"
-                )))
+                )));
             }
         };
         let config = ClientConfig {
@@ -430,7 +455,7 @@ impl Frontend {
                 Some(timeout) => client.control_with_timeout(request, timeout).await,
                 None => client.control(request).await,
             }
-            .map_err(engine_error)?;
+            .map_err(control_error)?;
             Ok(replies
                 .into_iter()
                 .map(|reply| {
@@ -605,6 +630,11 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PendingFrontend>()?;
     module.add_class::<Frontend>()?;
     module.add("EngineError", module.py().get_type::<EngineError>())?;
+    module.add(
+        "ControlQueueTimeout",
+        module.py().get_type::<ControlQueueTimeout>(),
+    )?;
+    module.add("ControlTimeout", module.py().get_type::<ControlTimeout>())?;
     module.add(
         "RequestCancelled",
         module.py().get_type::<RequestCancelled>(),

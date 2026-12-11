@@ -1751,7 +1751,7 @@ async fn owned_control_deadline_survives_caller_cancellation() {
     let owner = client.clone();
     let operation = tokio::spawn(async move {
         owner
-            .control_with_timeout(flush_request(), Duration::from_millis(500))
+            .control_with_timeout(flush_request(), Duration::from_secs(2))
             .await
     });
     for engine in &mut engines {

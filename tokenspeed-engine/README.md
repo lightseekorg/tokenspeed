@@ -146,6 +146,12 @@ Python frontends and `WireDriver.control` expose the same optional `timeout_s`
 keyword. Select a budget that includes normal weight transfer and memory work;
 an `asyncio.wait_for` around an unbounded call only cancels that caller.
 
+`--cpu-collective-timeout-seconds` also bounds every encode exchange.
+Its ingress waits at most 50 ms even without requests, so idle encode ranks
+still rendezvous; this differs from the language-model loop's indefinite
+wait for external input. Configure the budget above that polling interval
+and the longest expected encode step.
+
 ## Building
 
 The native crates target Linux and need a C++ compiler, CMake, OpenSSL
@@ -326,3 +332,9 @@ cargo run --release --example generate -- tcp://127.0.0.1:30500 <N> <max-new-tok
 ```
 
 Each line of the prompts file is a comma-separated list of prompt token ids.
+
+Python control callers can distinguish `ControlQueueTimeout` (the operation
+was not sent and the client remains usable) from `ControlTimeout` (a dispatched
+operation expired and closed the client). Both inherit from `EngineError`, so
+existing error handlers remain compatible. A fatal timeout requires engine
+recovery; retrying that client cannot revive it.

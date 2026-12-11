@@ -24,10 +24,13 @@
 
 """Real socket backpressure without loading a GPU runtime."""
 
+import fcntl
 import os
+import resource
 import threading
 import time
 from multiprocessing import Pipe
+from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
 from test.ci_system.ci_register import register_cuda_ci
 
@@ -104,3 +107,30 @@ def test_invalid_timeout_is_rejected_without_writing(timeout):
     finally:
         parent.close()
         child.close()
+
+
+@pytest.mark.parametrize("stalled", [False, True])
+def test_bootstrap_supports_descriptors_above_select_limit(stalled):
+    if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 1100:
+        pytest.skip("requires descriptors above FD_SETSIZE")
+    parent, child = Pipe()
+    with Connection(fcntl.fcntl(parent.fileno(), fcntl.F_DUPFD, 1024)) as high:
+        parent.close()
+        try:
+            if stalled:
+                with pytest.raises(TimeoutError):
+                    send_bootstrap(
+                        high,
+                        b"x" * (4 * 1024 * 1024),
+                        timeout_s=0.1,
+                        stop_requested=None,
+                    )
+            else:
+                send_bootstrap(
+                    high, memoryview(b"hello"), timeout_s=1, stop_requested=None
+                )
+                assert child.poll(1)
+                assert child.recv_bytes() == b"hello"
+            assert os.get_blocking(high.fileno())
+        finally:
+            child.close()
