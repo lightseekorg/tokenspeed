@@ -55,6 +55,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
 )
 from tokenspeed_kernel.ops.layernorm import qk_rmsnorm
 from tokenspeed_kernel.ops.quantization.triton import fp8_quantize
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -377,6 +378,7 @@ def _write_latent(
         enable_pdl=enable_pdl,
         sanitize=cache.sanitize,
         write_mask=cache.write_mask,
+        warm_variants=is_warming_up(),
     )
 
 
