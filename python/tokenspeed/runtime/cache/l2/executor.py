@@ -289,6 +289,126 @@ def _min_over_ranks(value: int, cpu_group) -> int:
     return int(tensor.item())
 
 
+def _resolve_host_numa_node(device: Any) -> int | None:
+    """Resolve the accelerator's host NUMA node for Host L2 page placement."""
+    node = host_memory.host_numa_node(device)
+    if node is None:
+        return None
+    try:
+        with pages_on_node(node):
+            pass
+    except OSError as exc:
+        logger.warning(
+            f"Cannot bind Host L2 memory to NUMA node {node} ({exc}); "
+            "keeping default thread memory policy"
+        )
+        return None
+    return node
+
+
+class _DeviceId(NamedTuple):
+    type: str
+    index: int
+
+
+def _count_local_ranks_on_numa_node_over_group(
+    node_rank: int,
+    host_node: int | None,
+    cpu_group,
+) -> int | None:
+    """Gather ``(node_rank, host_node)`` across ``cpu_group`` to count peers on ``host_node``.
+
+    Every rank participates unconditionally in the collective so a rank whose
+    local NUMA node is ``None`` never deadlocks the group.
+    """
+    if cpu_group is None:
+        return None
+    world_size = torch.distributed.get_world_size(group=cpu_group)
+    local = torch.tensor(
+        [node_rank, -1 if host_node is None else host_node],
+        dtype=torch.int64,
+    )
+    gathered = [torch.empty_like(local) for _ in range(world_size)]
+    torch.distributed.all_gather(gathered, local, group=cpu_group)
+    if host_node is None:
+        return None
+    shared = 0
+    for entry in gathered:
+        peer_node_rank = int(entry[0].item())
+        peer_host_node = int(entry[1].item())
+        if peer_node_rank == node_rank and (
+            peer_host_node == host_node or peer_host_node < 0
+        ):
+            shared += 1
+    return max(1, shared)
+
+
+def _local_ranks_on_numa_node(
+    device: Any,
+    numa_node: int,
+    nprocs_per_node: int,
+    *,
+    local_device_ids: Sequence[int] | None = None,
+) -> int:
+    """Estimate how many local ranks on this host share ``numa_node``."""
+    device_ids = (
+        tuple(int(index) for index in local_device_ids)
+        if local_device_ids is not None
+        else tuple(range(nprocs_per_node))
+    )
+    if len(device_ids) <= 1:
+        return 1
+    device_type = device.type
+    if device_type == "cpu":
+        return len(device_ids)
+    own_index = device.index
+    shared = 0
+    for index in device_ids:
+        if own_index is not None and index == int(own_index):
+            shared += 1
+            continue
+        try:
+            peer_node = host_memory.host_numa_node(
+                _DeviceId(device_type, index), use_thread_affinity=False
+            )
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return len(device_ids)
+        if peer_node is None or peer_node == numa_node:
+            shared += 1
+    return max(1, min(len(device_ids), shared))
+
+
+def _numa_node_memory_share(
+    device: Any,
+    *,
+    numa_node: int,
+    nprocs_per_node: int,
+    headroom_bytes: int,
+    local_device_ids: Sequence[int] | None = None,
+    ranks_on_node: int | None = None,
+) -> tuple[int, str] | None:
+    """This rank's available Host memory share on ``numa_node``, or None if unreadable."""
+    try:
+        node_mem = host_memory.node_memory(numa_node)
+    except (OSError, KeyError, ValueError) as exc:
+        logger.warning(
+            f"Cannot read NUMA node {numa_node} meminfo ({exc}); "
+            "keeping default thread memory policy"
+        )
+        return None
+    if ranks_on_node is None:
+        ranks_on_node = _local_ranks_on_numa_node(
+            device,
+            numa_node,
+            nprocs_per_node,
+            local_device_ids=local_device_ids,
+        )
+    return (
+        node_mem.available // ranks_on_node - headroom_bytes,
+        f"NUMA node {numa_node} ({ranks_on_node} local ranks)",
+    )
+
+
 def allocate_blob_arena(
     rows: int, nbytes: int, *, numa_node: int | None
 ) -> torch.Tensor:
@@ -310,6 +430,8 @@ class HostCacheExecutor:
         host_size_gb: float,
         host_register_chunk_bytes: int,
         host_register_serialize: bool,
+        host_alloc_mode: str,
+        defer_cann_register: bool,
         host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
@@ -317,8 +439,11 @@ class HostCacheExecutor:
         block_alignment: int,
         attn_tp_rank: int,
         kvp_rank: int,
+        disk_backend: str | None,
         nprocs_per_node: int,
         world_cpu_group,
+        local_device_ids: Sequence[int] | None,
+        node_rank: int,
         cache_observation_capacity: int = 0,
     ):
         """
@@ -440,9 +565,28 @@ class HostCacheExecutor:
             host_headroom_bytes = _HOST_MEM_HEADROOM_BYTES
         if host_headroom_bytes < 0:
             raise ValueError("Host memory headroom must be nonnegative")
+        # Resolve NUMA node placement before sizing Host L2 so strict MPOL_BIND
+        # allocations stay within the bound node's available memory (or fall
+        # back to the default policy on unbalanced sockets).
+        host_node = _resolve_host_numa_node(self.layout.buffers[0].device)
+        gathered_ranks_on_node = _count_local_ranks_on_numa_node_over_group(
+            node_rank, host_node, world_cpu_group
+        )
         share_bytes, share_source = host_memory_share(
             nprocs_per_node=nprocs_per_node, headroom_bytes=host_headroom_bytes
         )
+        node_share: tuple[int, str] | None = None
+        if host_node is not None:
+            node_share = _numa_node_memory_share(
+                self.layout.buffers[0].device,
+                numa_node=host_node,
+                nprocs_per_node=nprocs_per_node,
+                headroom_bytes=host_headroom_bytes,
+                local_device_ids=local_device_ids,
+                ranks_on_node=gathered_ranks_on_node,
+            )
+            if node_share is None:
+                host_node = None
         chunked_registration = host_register_chunk_bytes > 0
         if host_register_chunk_bytes < 0:
             raise ValueError("Host registration chunk size must be nonnegative")
@@ -450,6 +594,69 @@ class HostCacheExecutor:
             raise ValueError("Chunked Host registration requires NVIDIA CUDA L2")
         if host_register_serialize and not chunked_registration:
             raise ValueError("Serialized registration requires a positive chunk size")
+        # Bypass the device-op kernel registry: Ascend host allocation mode
+        # resolution and mapping alignment are host-allocator hooks rather than
+        # dispatched device kernels.
+        ascend = self.layout.buffers[0].device.type == "npu"
+        if host_alloc_mode in ("svm", "mmap_register") and (not l2_tier or not ascend):
+            raise ValueError("Ascend Host allocation modes require local NPU Host L2")
+        if ascend and l2_tier and host_alloc_mode in ("auto", "mmap_register"):
+            need_probe = host_alloc_mode == "mmap_register" or (
+                host_alloc_mode == "auto" and disk_backend == "io_uring"
+            )
+            if not need_probe:
+                host_alloc_mode = "svm"
+            else:
+                from tokenspeed_kernel.thirdparty.ascend.host_memory import (
+                    probe_ascend_host_register,
+                )
+
+                ascend_device = self.layout.buffers[0].device
+                if ascend_device.index is not None:
+                    ascend_device_index = int(ascend_device.index)
+                else:
+                    ascend_device_index = int(
+                        torch.get_device_module("npu").current_device()
+                    )
+                supported, reason = probe_ascend_host_register(ascend_device_index)
+                # Reduce probe support across all ranks before deciding or
+                # raising so a rank-local probe failure neither hangs peer ranks
+                # in later world_cpu_group collectives nor splits auto mode
+                # across ranks.
+                all_supported = bool(_min_over_ranks(int(supported), world_cpu_group))
+                if host_alloc_mode == "auto":
+                    if all_supported:
+                        host_alloc_mode = "mmap_register"
+                    else:
+                        detail = (
+                            reason
+                            if not supported
+                            else "another rank failed the 1-page probe"
+                        )
+                        logger.warning(
+                            f"Ascend anonymous mmap Host L2 registration probe failed "
+                            f"({detail}); falling back to host_alloc_mode=svm"
+                        )
+                        host_alloc_mode = "svm"
+                elif not all_supported:
+                    detail = (
+                        reason
+                        if not supported
+                        else "another rank failed the 1-page probe"
+                    )
+                    raise RuntimeError(
+                        f"host_alloc_mode=mmap_register is not supported on NPU "
+                        f"{ascend_device_index}: {detail}"
+                    )
+        mapped_ascend = host_alloc_mode == "mmap_register"
+        mapping_alignment = mmap.PAGESIZE
+        if mapped_ascend:
+            from tokenspeed_kernel.thirdparty.ascend.host_memory import (
+                HOST_MAPPING_ALIGNMENT,
+            )
+
+            mapping_alignment = HOST_MAPPING_ALIGNMENT
+        registered_mapping = chunked_registration or mapped_ascend
         align_host_buffer = l2_tier and (
             chunked_registration
             or block_alignment > 1
@@ -457,7 +664,7 @@ class HostCacheExecutor:
         )
         alignment_padding = (
             HOST_BUFFER_ALIGNMENT_BYTES - 1
-            if align_host_buffer and not chunked_registration
+            if align_host_buffer and not registered_mapping
             else 0
         )
         # Size each buffer using the effective pinned allocator configuration.
@@ -491,22 +698,65 @@ class HostCacheExecutor:
                             f"within its {reservation / 1e9:.2f} GB pinned reservation"
                         )
                         host_lcm_blocks = aligned_blocks
-        # The L2 blocks every rank's share holds beside the pool. Agreeing on
-        # it is also a barrier: no rank pins before every rank read its share.
-        if chunked_registration:
-            room = max(0, share_bytes - pool_pinned_bytes)
-            fitting_l2_blocks = (
-                room // mmap.PAGESIZE * mmap.PAGESIZE
-            ) // host_lcm_block_bytes
-        else:
-            fitting_l2_blocks = (
+
+        def _fitting_l2_blocks_for(budget_bytes: int) -> int:
+            if registered_mapping:
+                room = max(0, budget_bytes - pool_pinned_bytes)
+                return (
+                    room // mapping_alignment * mapping_alignment
+                ) // host_lcm_block_bytes
+            return (
                 largest_pinned_fit(
-                    share_bytes - pool_pinned_bytes,
+                    budget_bytes - pool_pinned_bytes,
                     block_bytes=host_lcm_block_bytes,
                     padding_bytes=alignment_padding,
                 )
                 // host_lcm_block_bytes
             )
+
+        def _l2_pinned_bytes_for(blocks: int) -> int:
+            nbytes = blocks * host_lcm_block_bytes
+            if mapped_ascend:
+                return -(-nbytes // mapping_alignment) * mapping_alignment
+            if chunked_registration:
+                return registered_host_bytes(nbytes)
+            return pinned_host_bytes(nbytes + alignment_padding)
+
+        if host_node is not None and node_share is not None:
+            node_share_bytes, node_share_source = node_share
+            if host_size_gb > 0 or not l2_tier:
+                requested_pinned = (
+                    _l2_pinned_bytes_for(host_lcm_blocks) if l2_tier else 0
+                ) + pool_pinned_bytes
+                if requested_pinned > node_share_bytes:
+                    if requested_pinned <= share_bytes:
+                        logger.warning(
+                            f"NUMA node {host_node} per-rank share "
+                            f"({node_share_bytes / 1e9:.2f} GB from {node_share_source}) "
+                            f"is below the requested Host cache reservation "
+                            f"({requested_pinned / 1e9:.2f} GB); falling back to "
+                            "default thread memory policy"
+                        )
+                        host_node = None
+                elif node_share_bytes < share_bytes:
+                    share_bytes, share_source = node_share_bytes, node_share_source
+            else:
+                node_fitting = _fitting_l2_blocks_for(node_share_bytes)
+                host_fitting = _fitting_l2_blocks_for(share_bytes)
+                if node_fitting <= 0 and host_fitting > 0:
+                    logger.warning(
+                        f"NUMA node {host_node} per-rank share "
+                        f"({node_share_bytes / 1e9:.2f} GB from {node_share_source}) "
+                        "cannot fit Host L2 beside the snapshot pool; falling back "
+                        "to default thread memory policy"
+                    )
+                    host_node = None
+                elif node_share_bytes < share_bytes:
+                    share_bytes, share_source = node_share_bytes, node_share_source
+
+        # The L2 blocks every rank's share holds beside the pool. Agreeing on
+        # it is also a barrier: no rank pins before every rank read its share.
+        fitting_l2_blocks = _fitting_l2_blocks_for(share_bytes)
         if host_size_gb <= 0:
             # PP stages can cross different buckets; agree on the ratio's count.
             fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
@@ -574,12 +824,7 @@ class HostCacheExecutor:
         )
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
         # Both tiers count against the one check, at the sizes they pin.
-        l2_allocation_bytes = l2_bytes + alignment_padding
-        l2_pinned_bytes = (
-            registered_host_bytes(l2_bytes)
-            if chunked_registration
-            else pinned_host_bytes(l2_allocation_bytes)
-        )
+        l2_pinned_bytes = _l2_pinned_bytes_for(host_lcm_blocks)
         check_host_memory(
             l2_pinned_bytes + pool_pinned_bytes,
             share_bytes=share_bytes,
@@ -593,12 +838,6 @@ class HostCacheExecutor:
             f"rank share={share_bytes / 1e9:.2f} GB"
         )
 
-        # A GPU's stores to the other node's pages are several times slower and stall its kernels.
-        host_node = (
-            host_memory.host_numa_node(torch.cuda.current_device())
-            if self.layout.buffers[0].device.type == "cuda"
-            else None
-        )
         self.host_storage: HostCacheStorage | None = None
         self.block_owners: BlockOwnerTranslation | None = None
         self._transfer_geometry = None
@@ -613,7 +852,10 @@ class HostCacheExecutor:
                     register_chunk_bytes=host_register_chunk_bytes,
                     register_serialize=host_register_serialize,
                     numa_node=host_node,
+                    host_alloc_mode=host_alloc_mode,
+                    defer_cann_register=defer_cann_register,
                 )
+            logger.info(f"Host L2 host_alloc_mode={host_alloc_mode}")
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.
             self.block_owners = BlockOwnerTranslation.for_host_pool(
@@ -643,6 +885,8 @@ class HostCacheExecutor:
                     register_chunk_bytes=0,
                     register_serialize=False,
                     numa_node=host_node,
+                    host_alloc_mode="auto",
+                    defer_cann_register=False,
                 )
             self.snapshot_block_owners = BlockOwnerTranslation.for_host_pool(
                 self.layout,
@@ -861,10 +1105,18 @@ class HostCacheExecutor:
             self._write_staging.acquire(min_staging_bytes, device)
             self._load_staging.acquire(min_staging_bytes, device)
 
-        if (
-            l2_tier or snapshot_lcm_blocks or device.type == "npu"
-        ) and io_backend == "kernel":
+        self._restore_warmup_pending = (
+            bool(l2_tier or snapshot_lcm_blocks or device.type == "npu")
+            and io_backend == "kernel"
+        )
+        if not (defer_cann_register and l2_tier and host_alloc_mode == "mmap_register"):
+            self.finish_deferred_warmup()
+
+    def finish_deferred_warmup(self) -> None:
+        """Warm the restore lanes once their Host buffers are registered."""
+        if self._restore_warmup_pending:
             self._warmup_restore_transfers()
+            self._restore_warmup_pending = False
 
     def _warmup_restore_transfers(self) -> None:
         """Warm each Host tier's unflagged and layer-ready transfers cleanly."""
@@ -896,17 +1148,34 @@ class HostCacheExecutor:
             )
             warmed_layer_ready = False
             for group_index in group_indices:
-                lane.start_d2h([(group_index, 1, 1)], **launch)
-                lane.start_h2d([(group_index, 1, 1)], **launch)
-                self.load_stream.synchronize()
-                if (
-                    not warmed_layer_ready
-                    and storage is self.host_storage
-                    and self._load_workspaces
-                    and geometry.layer_slices
-                ):
-                    warmed_layer_ready = True
-                    self._warmup_l2_layer_ready(group_index, storage, geometry)
+                submitted_dma = False
+                try:
+                    submitted_dma = True
+                    lane.start_d2h([(group_index, 1, 1)], **launch)
+                    lane.start_h2d([(group_index, 1, 1)], **launch)
+                    self.load_stream.synchronize()
+                    submitted_dma = False
+                    if (
+                        not warmed_layer_ready
+                        and storage is self.host_storage
+                        and self._load_workspaces
+                        and geometry.layer_slices
+                    ):
+                        warmed_layer_ready = True
+                        submitted_dma = True
+                        self._warmup_l2_layer_ready(group_index, storage, geometry)
+                        submitted_dma = False
+                except BaseException:
+                    if submitted_dma:
+                        try:
+                            self.load_stream.synchronize()
+                        except BaseException:
+                            mapping = storage.host_buffer.__dict__.get(
+                                "_ascend_host_mapping"
+                            )
+                            if mapping is not None:
+                                mapping.quarantine()
+                    raise
 
     def _warmup_l2_layer_ready(self, group_index: int, storage, geometry) -> None:
         """Warm the L2 layer-ready H2D kernel and layer spin waiter at init."""
@@ -2039,3 +2308,8 @@ class HostCacheExecutor:
         with self._ack_lock:
             self._ready_load_acks.clear()
             self._cache_observations.clear()
+        if (
+            self.host_storage is not None
+            and self.host_storage.host_alloc_mode == "mmap_register"
+        ):
+            self.host_storage = None

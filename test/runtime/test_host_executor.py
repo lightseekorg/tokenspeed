@@ -19,7 +19,9 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.cache.host_storage import (  # noqa: E402
+    HostCacheStorage,
     compute_host_group_packing,
+    compute_host_lcm_block_bytes,
     validate_host_group_packing,
 )
 
@@ -157,6 +159,7 @@ def _load_executor_module_without_triton(*, force_isolated=False):
     # Keep real dependencies outside the temporary sys.modules snapshot.
     # Otherwise the first isolated load removes psutil again on exit.
     import_module("psutil")
+    import_module("tokenspeed_kernel.host_memory")
 
     if not force_isolated:
         executor_name = "tokenspeed.runtime.cache.l2.executor"
@@ -299,6 +302,923 @@ def _load_executor_module_without_triton(*, force_isolated=False):
 def _lanes_module():
     """The shared Host-transfer lane module the L2 write path delegates to."""
     return import_module("tokenspeed.runtime.cache.transfer.lanes")
+
+
+@pytest.mark.parametrize(
+    "backend, has_registration, defer_cann_register, expected_mode, io_backend",
+    [
+        ("io_uring", True, False, "mmap_register", "direct"),
+        (None, True, False, "svm", "direct"),
+        ("psync", True, False, "svm", "direct"),
+        ("io_uring", False, False, "svm", "direct"),
+        ("io_uring", False, True, "svm", "direct"),
+        ("io_uring", True, True, "mmap_register", "direct"),
+        ("io_uring", True, True, "mmap_register", "kernel"),
+    ],
+)
+def test_ascend_auto_resolves_and_defers_warmup(
+    backend,
+    has_registration,
+    defer_cann_register,
+    expected_mode,
+    io_backend,
+    monkeypatch,
+):
+    import torch
+    from tokenspeed_kernel.thirdparty.ascend import host_memory
+
+    from tokenspeed.runtime.cache import host_allocation
+    from tokenspeed.runtime.cache.disk import DIRECT_IO_ALIGNMENT
+    from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
+    from tokenspeed.runtime.engine.rust_host import HostBootstrap
+
+    monkeypatch.setattr(host_memory, "_HOST_REGISTER_PROBE_CACHE", {})
+    module = _load_executor_module_without_triton(force_isolated=True)
+    warmed = []
+    monkeypatch.setattr(module, "BlockOwnerTranslation", BlockOwnerTranslation)
+    monkeypatch.setattr(module, "HostCacheStorage", HostCacheStorage)
+    monkeypatch.setattr(
+        module, "compute_host_lcm_block_bytes", compute_host_lcm_block_bytes
+    )
+    monkeypatch.setattr(
+        module,
+        "LayerwiseLoadTracker",
+        lambda _layers: SimpleNamespace(event_sets=[object()]),
+    )
+
+    cann = SimpleNamespace(
+        aclrtHostRegister=lambda *_args: 0,
+        aclrtHostUnregister=lambda *_args: 0,
+    )
+    npu = SimpleNamespace(
+        device=lambda _index: nullcontext(),
+        stream=lambda _stream: nullcontext(),
+        synchronize=lambda _index=None: None,
+        current_stream=lambda: None,
+    )
+
+    def load_runtime():
+        if not has_registration:
+            raise OSError("CANN host registration unavailable")
+        return cann
+
+    class _Workspace:
+        prepare_backend = staticmethod(
+            lambda *args, **kwargs: SimpleNamespace(
+                uses_device_tables=False, layer_ready=False
+            )
+        )
+        bind_staging_buffer = staticmethod(lambda _staging: None)
+        load_block_transfers = staticmethod(
+            lambda blocks, *, geometry: (len(blocks), (0, len(blocks)))
+        )
+
+    class _Lane:
+        def __init__(self, memory_saver, **kwargs):
+            self.workspace = _Workspace()
+
+        def start_d2h(self, blocks, **launch):
+            from tokenspeed_kernel.ops.kvcache.host_transfer import _transfer_staged_dma
+
+            _transfer_staged_dma(
+                "d2h",
+                launch["device_buffers"],
+                launch["host_buffer"],
+                SimpleNamespace(staged_group_slices=lambda *_: ()),
+                self.workspace,
+                None,
+                launch["stream"],
+                num_blocks=0,
+                geometry_offset=0,
+                num_geometry_rows=0,
+                grid_cap=None,
+            )
+            warmed.append(blocks)
+
+        start_h2d = start_d2h
+
+    monkeypatch.setattr(module, "HostTransferWorkspace", _Workspace)
+    monkeypatch.setattr(module, "HostTransferLane", _Lane)
+    monkeypatch.setattr(module, "device_module", npu)
+
+    def allocate_svm(nbytes, *, align, register_chunk_bytes, serialize, numa_node):
+        tensor = torch.empty(nbytes, dtype=torch.uint8)
+        tensor.is_pinned = lambda: True
+        return tensor
+
+    monkeypatch.setattr(host_memory, "_load_runtime", load_runtime)
+    with monkeypatch.context() as device_stubs:
+        device_stubs.setattr(torch, "get_device_module", lambda _device: npu)
+        device_stubs.setattr(host_allocation, "allocate_host_buffer", allocate_svm)
+        field = SimpleNamespace(
+            field_id="field",
+            device_buffer_index=0,
+            device_block_zero_offset_bytes=0,
+            block_stride_bytes=DIRECT_IO_ALIGNMENT,
+            payload_bytes=DIRECT_IO_ALIGNMENT,
+        )
+        pool = _SyntheticPool(
+            SimpleNamespace(
+                num_lcm_blocks=4,
+                buffers=(SimpleNamespace(device=SimpleNamespace(type="npu", index=0)),),
+                groups=(
+                    SimpleNamespace(
+                        group_id="group", cache_blocks_per_lcm_block=1, fields=(field,)
+                    ),
+                ),
+                consumers=(("field",),),
+            )
+        )
+        executor = module.HostCacheExecutor(
+            pool,
+            draft_pool=None,
+            l2_tier=True,
+            host_ratio=1.0,
+            host_size_gb=0,
+            host_alloc_mode="auto",
+            defer_cann_register=defer_cann_register,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            snapshot_pool=NO_POOL,
+            slot_state_exporters=None,
+            io_backend=io_backend,
+            block_alignment=DIRECT_IO_ALIGNMENT,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            local_device_ids=None,
+            node_rank=0,
+            world_cpu_group=None,
+            disk_backend=backend,
+        )
+        try:
+            storage = executor.host_storage
+            assert storage.host_alloc_mode == expected_mode
+            mapped = expected_mode == "mmap_register"
+            assert host_memory.is_registered_host(storage.host_buffer, 0) == (
+                mapped and not defer_cann_register
+            )
+            if defer_cann_register and mapped:
+                from tokenspeed.runtime.execution.device import DeviceHandle
+
+                device_handle = DeviceHandle.__new__(DeviceHandle)
+                device_handle._l2 = executor
+                bootstrap = HostBootstrap.__new__(HostBootstrap)
+                bootstrap._host_storage_for_registration = storage
+                bootstrap._device = device_handle
+                assert not warmed
+                bootstrap.handoff_cann_host_registration()
+                bootstrap.mark_cann_host_registered(
+                    region_lengths=(storage.host_buffer_bytes,)
+                )
+                assert host_memory.is_registered_host(storage.host_buffer, 0)
+                assert not storage.host_buffer.is_pinned()
+                assert len(warmed) == (2 if io_backend == "kernel" else 0)
+                executor.finish_deferred_warmup()
+                assert len(warmed) == (2 if io_backend == "kernel" else 0)
+        finally:
+            executor.shutdown()
+
+
+@pytest.mark.parametrize("defer_cann_register", [False, True])
+@pytest.mark.parametrize("probe_status", [0, 507001])
+@pytest.mark.parametrize("host_alloc_mode", ["auto", "mmap_register"])
+def test_ascend_host_register_probe_handles_510_hosts_and_fails_before_alloc(
+    host_alloc_mode, probe_status, defer_cann_register, monkeypatch
+):
+    import mmap
+    import platform
+
+    import torch
+    from tokenspeed_kernel.thirdparty.ascend import host_memory
+
+    from tokenspeed.runtime.cache import host_allocation
+    from tokenspeed.runtime.cache.disk import DIRECT_IO_ALIGNMENT
+    from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
+
+    monkeypatch.setattr(host_memory, "_HOST_REGISTER_PROBE_CACHE", {})
+    # Simulate a Linux 5.10 kernel (e.g. production mtos 22.03 5.10.0-218):
+    # mode selection must depend on the 1-page runtime probe, never kernel version.
+    monkeypatch.setattr(platform, "release", lambda: "5.10.0-218.mtos22.03.aarch64")
+
+    module = _load_executor_module_without_triton(force_isolated=True)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        module,
+        "logger",
+        SimpleNamespace(
+            info=lambda *a, **kw: None,
+            warning=lambda msg, *a, **kw: warnings.append(str(msg)),
+            error=lambda *a, **kw: None,
+            debug=lambda *a, **kw: None,
+        ),
+    )
+    monkeypatch.setattr(module, "BlockOwnerTranslation", BlockOwnerTranslation)
+    monkeypatch.setattr(
+        module, "compute_host_lcm_block_bytes", compute_host_lcm_block_bytes
+    )
+    monkeypatch.setattr(
+        module,
+        "LayerwiseLoadTracker",
+        lambda _layers: SimpleNamespace(event_sets=[object()]),
+    )
+
+    storage_allocations: list[str] = []
+
+    class _TrackingHostCacheStorage(HostCacheStorage):
+        def __init__(self, *args, **kwargs):
+            storage_allocations.append(kwargs["host_alloc_mode"])
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(module, "HostCacheStorage", _TrackingHostCacheStorage)
+
+    probe_calls: list[int] = []
+    cann = SimpleNamespace(
+        aclrtHostRegister=lambda _addr, size, _mode, _alias: (
+            probe_calls.append(size) or probe_status
+        ),
+        aclrtHostUnregister=lambda _addr: 0,
+    )
+    npu = SimpleNamespace(
+        device=lambda _index: nullcontext(),
+        stream=lambda _stream: nullcontext(),
+        synchronize=lambda _index=None: None,
+        current_stream=lambda: None,
+    )
+
+    class _Workspace:
+        prepare_backend = staticmethod(
+            lambda *args, **kwargs: SimpleNamespace(
+                uses_device_tables=False, layer_ready=False
+            )
+        )
+        bind_staging_buffer = staticmethod(lambda _staging: None)
+        load_block_transfers = staticmethod(
+            lambda blocks, *, geometry: (len(blocks), (0, len(blocks)))
+        )
+
+    class _Lane:
+        def __init__(self, memory_saver, **kwargs):
+            self.workspace = _Workspace()
+
+    monkeypatch.setattr(module, "HostTransferWorkspace", _Workspace)
+    monkeypatch.setattr(module, "HostTransferLane", _Lane)
+    monkeypatch.setattr(module, "device_module", npu)
+
+    def allocate_svm(nbytes, *, align, register_chunk_bytes, serialize, numa_node):
+        tensor = torch.empty(nbytes, dtype=torch.uint8)
+        tensor.is_pinned = lambda: True
+        return tensor
+
+    monkeypatch.setattr(host_memory, "_load_runtime", lambda: cann)
+    with monkeypatch.context() as device_stubs:
+        device_stubs.setattr(torch, "get_device_module", lambda _device: npu)
+        device_stubs.setattr(host_allocation, "allocate_host_buffer", allocate_svm)
+        field = SimpleNamespace(
+            field_id="field",
+            device_buffer_index=0,
+            device_block_zero_offset_bytes=0,
+            block_stride_bytes=DIRECT_IO_ALIGNMENT,
+            payload_bytes=DIRECT_IO_ALIGNMENT,
+        )
+        pool = _SyntheticPool(
+            SimpleNamespace(
+                num_lcm_blocks=4,
+                buffers=(SimpleNamespace(device=SimpleNamespace(type="npu", index=0)),),
+                groups=(
+                    SimpleNamespace(
+                        group_id="group", cache_blocks_per_lcm_block=1, fields=(field,)
+                    ),
+                ),
+                consumers=(("field",),),
+            )
+        )
+        kwargs = dict(
+            draft_pool=None,
+            l2_tier=True,
+            host_ratio=1.0,
+            host_size_gb=0,
+            host_alloc_mode=host_alloc_mode,
+            defer_cann_register=defer_cann_register,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            snapshot_pool=NO_POOL,
+            slot_state_exporters=None,
+            io_backend="direct",
+            block_alignment=DIRECT_IO_ALIGNMENT,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            local_device_ids=None,
+            node_rank=0,
+            world_cpu_group=None,
+            disk_backend="io_uring",
+        )
+        if host_alloc_mode == "mmap_register" and probe_status != 0:
+            with pytest.raises(RuntimeError, match="host_alloc_mode=mmap_register"):
+                module.HostCacheExecutor(pool, **kwargs)
+            assert not storage_allocations
+            assert probe_calls == [mmap.PAGESIZE]
+            return
+
+        executor = module.HostCacheExecutor(pool, **kwargs)
+        try:
+            expected_mode = "mmap_register" if probe_status == 0 else "svm"
+            assert executor.host_storage.host_alloc_mode == expected_mode
+            assert storage_allocations == [expected_mode]
+            if probe_status != 0:
+                assert any(
+                    "falling back to host_alloc_mode=svm" in msg
+                    and f"status={probe_status}" in msg
+                    for msg in warnings
+                )
+                assert probe_calls == [mmap.PAGESIZE]
+            else:
+                assert probe_calls[0] == mmap.PAGESIZE
+        finally:
+            executor.shutdown()
+
+
+@pytest.mark.parametrize("host_alloc_mode", ["auto", "mmap_register"])
+@pytest.mark.parametrize("local_ok", [True, False])
+def test_ascend_host_register_probe_reduces_across_world_group(
+    host_alloc_mode, local_ok, monkeypatch
+):
+    import torch
+    from tokenspeed_kernel.thirdparty.ascend import host_memory
+
+    from tokenspeed.runtime.cache import host_allocation
+    from tokenspeed.runtime.cache.disk import DIRECT_IO_ALIGNMENT
+    from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
+
+    module = _load_executor_module_without_triton(force_isolated=True)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        module,
+        "logger",
+        SimpleNamespace(
+            info=lambda *a, **kw: None,
+            warning=lambda msg, *a, **kw: warnings.append(str(msg)),
+            error=lambda *a, **kw: None,
+            debug=lambda *a, **kw: None,
+        ),
+    )
+    monkeypatch.setattr(module, "BlockOwnerTranslation", BlockOwnerTranslation)
+    monkeypatch.setattr(
+        module, "compute_host_lcm_block_bytes", compute_host_lcm_block_bytes
+    )
+    monkeypatch.setattr(
+        module,
+        "LayerwiseLoadTracker",
+        lambda _layers: SimpleNamespace(event_sets=[object()]),
+    )
+
+    storage_allocations: list[str] = []
+
+    class _TrackingHostCacheStorage(HostCacheStorage):
+        def __init__(self, *args, **kwargs):
+            storage_allocations.append(kwargs["host_alloc_mode"])
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(module, "HostCacheStorage", _TrackingHostCacheStorage)
+    monkeypatch.setattr(
+        host_memory,
+        "probe_ascend_host_register",
+        lambda device: (
+            (True, None) if local_ok else (False, f"simulated failure on NPU {device}")
+        ),
+    )
+
+    npu = SimpleNamespace(
+        device=lambda _index: nullcontext(),
+        stream=lambda _stream: nullcontext(),
+        synchronize=lambda _index=None: None,
+        current_stream=lambda: None,
+    )
+
+    class _Workspace:
+        prepare_backend = staticmethod(
+            lambda *args, **kwargs: SimpleNamespace(
+                uses_device_tables=False, layer_ready=False
+            )
+        )
+        bind_staging_buffer = staticmethod(lambda _staging: None)
+        load_block_transfers = staticmethod(
+            lambda blocks, *, geometry: (len(blocks), (0, len(blocks)))
+        )
+
+    class _Lane:
+        def __init__(self, memory_saver, **kwargs):
+            self.workspace = _Workspace()
+
+    monkeypatch.setattr(module, "HostTransferWorkspace", _Workspace)
+    monkeypatch.setattr(module, "HostTransferLane", _Lane)
+    monkeypatch.setattr(module, "device_module", npu)
+
+    def allocate_svm(nbytes, *, align, register_chunk_bytes, serialize, numa_node):
+        tensor = torch.empty(nbytes, dtype=torch.uint8)
+        tensor.is_pinned = lambda: True
+        return tensor
+
+    # Simulate a 2-rank world_cpu_group where the peer rank fails the probe (0)
+    # whenever this rank succeeds, and succeeds (1) whenever this rank fails.
+    peer_probe_supported = 0 if local_ok else 1
+    reduced_values: list[int] = []
+
+    def fake_min_over_ranks(value, cpu_group):
+        assert cpu_group == "fake-world-group"
+        reduced_values.append(value)
+        if len(reduced_values) == 1:
+            return min(value, peer_probe_supported)
+        return value
+
+    monkeypatch.setattr(module, "_min_over_ranks", fake_min_over_ranks)
+    monkeypatch.setattr(
+        module,
+        "_count_local_ranks_on_numa_node_over_group",
+        lambda _node_rank, _host_node, _group: None,
+    )
+    monkeypatch.setattr(
+        module, "validate_host_group_packing", lambda _packing, *, cpu_group: None
+    )
+
+    with monkeypatch.context() as device_stubs:
+        device_stubs.setattr(torch, "get_device_module", lambda _device: npu)
+        device_stubs.setattr(host_allocation, "allocate_host_buffer", allocate_svm)
+        field = SimpleNamespace(
+            field_id="field",
+            device_buffer_index=0,
+            device_block_zero_offset_bytes=0,
+            block_stride_bytes=DIRECT_IO_ALIGNMENT,
+            payload_bytes=DIRECT_IO_ALIGNMENT,
+        )
+        pool = _SyntheticPool(
+            SimpleNamespace(
+                num_lcm_blocks=4,
+                buffers=(SimpleNamespace(device=SimpleNamespace(type="npu", index=0)),),
+                groups=(
+                    SimpleNamespace(
+                        group_id="group", cache_blocks_per_lcm_block=1, fields=(field,)
+                    ),
+                ),
+                consumers=(("field",),),
+            )
+        )
+        kwargs = dict(
+            draft_pool=None,
+            l2_tier=True,
+            host_ratio=1.0,
+            host_size_gb=0,
+            host_alloc_mode=host_alloc_mode,
+            defer_cann_register=False,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            snapshot_pool=NO_POOL,
+            slot_state_exporters=None,
+            io_backend="direct",
+            block_alignment=DIRECT_IO_ALIGNMENT,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=2,
+            local_device_ids=(0, 1),
+            node_rank=0,
+            world_cpu_group="fake-world-group",
+            disk_backend="io_uring",
+        )
+        expected_detail = (
+            "another rank failed the 1-page probe"
+            if local_ok
+            else "simulated failure on NPU 0"
+        )
+        if host_alloc_mode == "mmap_register":
+            with pytest.raises(RuntimeError, match=expected_detail):
+                module.HostCacheExecutor(pool, **kwargs)
+            assert reduced_values == [int(local_ok)]
+            assert not storage_allocations
+            return
+
+        executor = module.HostCacheExecutor(pool, **kwargs)
+        try:
+            assert reduced_values[0] == int(local_ok)
+            assert executor.host_storage.host_alloc_mode == "svm"
+            assert storage_allocations == ["svm"]
+            assert any(
+                expected_detail in msg and "falling back to host_alloc_mode=svm" in msg
+                for msg in warnings
+            )
+        finally:
+            executor.shutdown()
+
+
+def test_warmup_restore_transfers_fences_and_quarantines_when_start_d2h_raises(
+    monkeypatch,
+):
+    import torch
+
+    l2_executor = _load_executor_module_without_triton(force_isolated=True)
+    monkeypatch.setattr(
+        l2_executor,
+        "device_module",
+        SimpleNamespace(current_stream=lambda: object()),
+    )
+
+    class _FakeMapping:
+        def __init__(self):
+            self.quarantined = False
+
+        def quarantine(self):
+            self.quarantined = True
+
+    class _FailingD2HLane:
+        def start_d2h(self, blocks, **_launch):
+            raise RuntimeError("mid-batch SDMA failure")
+
+    # 1. When start_d2h raises and synchronize() succeeds, the stream is fenced
+    #    and the mapping is not quarantined.
+    sync_calls = []
+
+    class _OkStream:
+        def synchronize(self):
+            sync_calls.append("sync")
+
+    mapping = _FakeMapping()
+    host_buf = torch.empty(16, dtype=torch.uint8)
+    host_buf.__dict__["_ascend_host_mapping"] = mapping
+    executor = l2_executor.HostCacheExecutor.__new__(l2_executor.HostCacheExecutor)
+    executor.layout = SimpleNamespace(
+        groups=(SimpleNamespace(fields=(object(),)),),
+        num_lcm_blocks=2,
+        buffers=(object(),),
+    )
+    executor.host_storage = SimpleNamespace(num_host_lcm_blocks=2, host_buffer=host_buf)
+    executor.snapshot_storage = None
+    executor._transfer_geometry = SimpleNamespace(layer_slices=())
+    executor._snapshot_geometry = None
+    executor._restore_l2_lane = _FailingD2HLane()
+    executor._restore_pool_lane = None
+    executor.load_stream = _OkStream()
+    executor.transfer_backend = "dma"
+    executor._load_workspaces = ()
+
+    with pytest.raises(RuntimeError, match="mid-batch SDMA failure"):
+        executor._warmup_restore_transfers()
+    assert sync_calls == ["sync"]
+    assert not mapping.quarantined
+
+    # 2. When start_d2h raises and synchronize() also fails, the mapping is
+    #    quarantined so backing memory is never unmapped during live DMA.
+    class _FailingStream:
+        def synchronize(self):
+            sync_calls.append("sync_fail")
+            raise RuntimeError("stream sync failed")
+
+    executor.load_stream = _FailingStream()
+    with pytest.raises(RuntimeError, match="mid-batch SDMA failure"):
+        executor._warmup_restore_transfers()
+    assert sync_calls == ["sync", "sync_fail"]
+    assert mapping.quarantined
+
+
+def test_l2_executor_resolves_ascend_host_numa_node_with_safe_fallback(monkeypatch):
+    from contextlib import contextmanager
+
+    from tokenspeed_kernel import host_memory as kernel_host_memory
+    from tokenspeed_kernel.thirdparty.ascend import host_memory as ascend_host_memory
+
+    l2_executor = _load_executor_module_without_triton(force_isolated=True)
+    seen_nodes: list[int | None] = []
+    warnings: list[str] = []
+
+    @contextmanager
+    def ok_pages_on_node(node):
+        seen_nodes.append(node)
+        yield
+
+    @contextmanager
+    def failing_pages_on_node(node):
+        seen_nodes.append(node)
+        raise OSError(f"binding Host memory to NUMA node {node} needs libnuma")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(
+        ascend_host_memory, "host_numa_node", lambda dev: 3 if dev == 2 else None
+    )
+    monkeypatch.setattr(l2_executor, "pages_on_node", ok_pages_on_node)
+    monkeypatch.setattr(l2_executor.logger, "warning", warnings.append)
+    assert kernel_host_memory.host_numa_node(SimpleNamespace(type="npu", index=2)) == 3
+    assert (
+        l2_executor._resolve_host_numa_node(SimpleNamespace(type="npu", index=2)) == 3
+    )
+    assert seen_nodes == [3]
+    assert warnings == []
+
+    seen_nodes.clear()
+    assert (
+        l2_executor._resolve_host_numa_node(SimpleNamespace(type="npu", index=0))
+        is None
+    )
+    assert seen_nodes == []
+
+    monkeypatch.setattr(l2_executor, "pages_on_node", failing_pages_on_node)
+    assert (
+        l2_executor._resolve_host_numa_node(SimpleNamespace(type="npu", index=2))
+        is None
+    )
+    assert seen_nodes == [3]
+    assert any("Cannot bind Host L2 memory to NUMA node 3" in w for w in warnings)
+
+
+def test_l2_executor_budgets_per_numa_node_and_falls_back_on_unbalanced_socket(
+    monkeypatch,
+):
+    from contextlib import contextmanager
+
+    import torch
+    from tokenspeed_kernel.host_memory import NodeMemory
+
+    l2_executor = _load_executor_module_without_triton(force_isolated=True)
+    field = SimpleNamespace(
+        field_id="field",
+        device_buffer_index=0,
+        device_block_zero_offset_bytes=0,
+        block_stride_bytes=4096,
+        payload_bytes=4096,
+    )
+    pool = _SyntheticPool(
+        SimpleNamespace(
+            num_lcm_blocks=16,
+            buffers=(SimpleNamespace(device=SimpleNamespace(type="npu", index=0)),),
+            groups=(
+                SimpleNamespace(
+                    group_id="group", cache_blocks_per_lcm_block=1, fields=(field,)
+                ),
+            ),
+            consumers=(("field",),),
+        )
+    )
+
+    # 4 local ranks: ranks 0,1 on NUMA node 0; ranks 2,3 on NUMA node 1.
+    affinity_flags: list[tuple[int, bool]] = []
+
+    def fake_host_numa_node(device, *, use_thread_affinity: bool = True):
+        idx = device if isinstance(device, int) else device.index
+        affinity_flags.append((idx, use_thread_affinity))
+        return 0 if idx in (0, 1) else 1
+
+    @contextmanager
+    def ok_pages_on_node(_node):
+        yield
+
+    allocated: list[tuple[int, int | None]] = []
+
+    class _StubStorage:
+        def __init__(
+            self, layout, *, num_host_lcm_blocks, numa_node, host_alloc_mode, **_kw
+        ):
+            allocated.append((num_host_lcm_blocks, numa_node))
+            self.host_alloc_mode = host_alloc_mode
+            self.host_buffer = torch.empty(
+                num_host_lcm_blocks * 4096, dtype=torch.uint8
+            )
+            self.host_cache_block_bytes = (4096,)
+            self.num_host_lcm_blocks = num_host_lcm_blocks
+            self.group_packing = (1,)
+
+    class _StubStream:
+        def synchronize(self):
+            pass
+
+    class _Workspace:
+        prepare_backend = staticmethod(
+            lambda *a, **k: SimpleNamespace(uses_device_tables=False, layer_ready=False)
+        )
+        bind_staging_buffer = staticmethod(lambda _staging: None)
+
+    class _Lane:
+        def __init__(self, memory_saver, **kwargs):
+            self.workspace = _Workspace()
+
+    monkeypatch.setattr(l2_executor.host_memory, "host_numa_node", fake_host_numa_node)
+    monkeypatch.setattr(l2_executor, "pages_on_node", ok_pages_on_node)
+    monkeypatch.setattr(l2_executor, "HostCacheStorage", _StubStorage)
+    monkeypatch.setattr(
+        l2_executor, "compute_host_lcm_block_bytes", compute_host_lcm_block_bytes
+    )
+    monkeypatch.setattr(
+        l2_executor,
+        "LayerwiseLoadTracker",
+        lambda _layers: SimpleNamespace(event_sets=[object()]),
+    )
+    monkeypatch.setattr(l2_executor, "HostTransferWorkspace", _Workspace)
+    monkeypatch.setattr(l2_executor, "HostTransferLane", _Lane)
+    monkeypatch.setattr(
+        l2_executor,
+        "device_module",
+        SimpleNamespace(stream=lambda _s: nullcontext()),
+    )
+    monkeypatch.setattr(l2_executor, "new_cache_stream", lambda _p: _StubStream())
+    monkeypatch.setattr(
+        l2_executor,
+        "build_transfer_geometry",
+        lambda *a, **k: SimpleNamespace(layer_slices=()),
+    )
+    monkeypatch.setattr(
+        l2_executor, "host_memory_share", lambda **_: (64 * 1024**2, "host (test)")
+    )
+    monkeypatch.setattr(
+        l2_executor,
+        "BlockOwnerTranslation",
+        SimpleNamespace(for_host_pool=lambda *a, **k: None),
+    )
+    # 1. Normal NUMA budgeting: node 0 has 16 MiB available shared across 2 local
+    #    ranks (8 MiB/rank). With 0 headroom, ratio=512 (32 MiB) is capped to
+    #    8 MiB (2048 blocks) and stays bound to NUMA node 0.
+    monkeypatch.setattr(
+        l2_executor.host_memory,
+        "node_memory",
+        lambda node: NodeMemory(
+            total=32 * 1024**2,
+            free=16 * 1024**2 if node == 0 else 64 * 1024**2,
+            page_cache=0,
+            reclaimable=0,
+        ),
+    )
+    allocated.clear()
+    l2_executor.HostCacheExecutor(
+        pool,
+        l2_tier=True,
+        host_ratio=512.0,  # 8192 blocks = 32 MiB > 8 MiB NUMA node share
+        host_size_gb=0.0,
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
+        host_alloc_mode="svm",
+        defer_cann_register=False,
+        host_headroom_bytes=0,
+        snapshot_pool=NO_POOL,
+        slot_state_exporters=None,
+        io_backend="direct",
+        block_alignment=1,
+        attn_tp_rank=0,
+        kvp_rank=0,
+        disk_backend=None,
+        nprocs_per_node=4,
+        local_device_ids=None,
+        node_rank=0,
+        world_cpu_group=None,
+    )
+    assert allocated == [(2048, 0)]
+
+    # 2. Unbalanced socket fallback: node 0 has only 4 MiB available across 2
+    #    ranks (2 MiB/rank), while explicit host_size_gb requests 16 MiB
+    #    (fitting the 64 MiB host share). Must fall back to numa_node=None
+    #    instead of binding and failing MADV_POPULATE_WRITE.
+    monkeypatch.setattr(
+        l2_executor.host_memory,
+        "node_memory",
+        lambda node: NodeMemory(
+            total=32 * 1024**2,
+            free=4 * 1024**2 if node == 0 else 128 * 1024**2,
+            page_cache=0,
+            reclaimable=0,
+        ),
+    )
+    allocated.clear()
+    l2_executor.HostCacheExecutor(
+        pool,
+        l2_tier=True,
+        host_ratio=1.0,
+        host_size_gb=16 * 1024**2 / 1e9,
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
+        host_alloc_mode="svm",
+        defer_cann_register=False,
+        host_headroom_bytes=0,
+        snapshot_pool=NO_POOL,
+        slot_state_exporters=None,
+        io_backend="direct",
+        block_alignment=1,
+        attn_tp_rank=0,
+        kvp_rank=0,
+        disk_backend=None,
+        nprocs_per_node=4,
+        local_device_ids=None,
+        node_rank=0,
+        world_cpu_group=None,
+    )
+    assert allocated == [(4096, None)]
+
+    # 3. Ratio mode when bound NUMA node cannot fit even 1 L2 block (0 available
+    #    after headroom) while whole-host share can: falls back to numa_node=None.
+    monkeypatch.setattr(
+        l2_executor.host_memory,
+        "node_memory",
+        lambda node: NodeMemory(
+            total=32 * 1024**2,
+            free=0 if node == 0 else 128 * 1024**2,
+            page_cache=0,
+            reclaimable=0,
+        ),
+    )
+    allocated.clear()
+    l2_executor.HostCacheExecutor(
+        pool,
+        l2_tier=True,
+        host_ratio=1.0,
+        host_size_gb=0.0,
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
+        host_alloc_mode="svm",
+        defer_cann_register=False,
+        host_headroom_bytes=0,
+        snapshot_pool=NO_POOL,
+        slot_state_exporters=None,
+        io_backend="direct",
+        block_alignment=1,
+        attn_tp_rank=0,
+        kvp_rank=0,
+        disk_backend=None,
+        nprocs_per_node=4,
+        local_device_ids=None,
+        node_rank=0,
+        world_cpu_group=None,
+    )
+    assert allocated == [(16, None)]
+    # Own device (0) is queried with use_thread_affinity=True, while peer
+    # device probes (1, 2, 3) pass use_thread_affinity=False.
+    assert (0, True) in affinity_flags
+    assert all(flag is False for idx, flag in affinity_flags if idx != 0)
+
+
+def test_local_ranks_on_numa_node_handles_base_gpu_id_and_group_gather(monkeypatch):
+    import torch
+
+    l2_executor = _load_executor_module_without_triton(force_isolated=True)
+    probed: list[tuple[int, bool]] = []
+
+    # 8-NPU dual-socket host: devices 0..3 on NUMA 0, devices 4..7 on NUMA 1.
+    def fake_host_numa_node(device, *, use_thread_affinity: bool = True):
+        idx = device if isinstance(device, int) else device.index
+        probed.append((idx, use_thread_affinity))
+        return 0 if idx < 4 else 1
+
+    monkeypatch.setattr(l2_executor.host_memory, "host_numa_node", fake_host_numa_node)
+
+    # 4-rank launch with --base-gpu-id 4 -> devices (4, 5, 6, 7) on NUMA 1.
+    count = l2_executor._local_ranks_on_numa_node(
+        SimpleNamespace(type="npu", index=4),
+        numa_node=1,
+        nprocs_per_node=4,
+        local_device_ids=(4, 5, 6, 7),
+    )
+    assert count == 4
+    assert probed == [(5, False), (6, False), (7, False)]
+
+    # Strided devices with gpu_id_step=2 -> (1, 3, 5, 7): 2 on NUMA 0, 2 on NUMA 1.
+    probed.clear()
+    count = l2_executor._local_ranks_on_numa_node(
+        SimpleNamespace(type="npu", index=5),
+        numa_node=1,
+        nprocs_per_node=4,
+        local_device_ids=(1, 3, 5, 7),
+    )
+    assert count == 2
+    assert probed == [(1, False), (3, False), (7, False)]
+
+    # Gloo all_gather over world_cpu_group accurately counts local ranks per
+    # (node_rank, host_node) even on A3 where each worker only knows its own node.
+    # Node 0: 8 ranks across 4 NUMA nodes (2 per node); Node 1: 4 ranks on NUMA 0.
+    cluster_entries = [
+        (0, 0),
+        (0, 0),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (0, 2),
+        (0, 3),
+        (0, 3),
+        (1, 0),
+        (1, 0),
+        (1, 0),
+        (1, 0),
+    ]
+    fake_group = object()
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda group=None: len(cluster_entries)
+    )
+
+    def fake_all_gather(output_list, local_tensor, group=None):
+        assert group is fake_group
+        for dst, (nr, hn) in zip(output_list, cluster_entries, strict=True):
+            dst[0] = nr
+            dst[1] = hn
+
+    monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
+    assert l2_executor._count_local_ranks_on_numa_node_over_group(0, 1, fake_group) == 2
+    assert l2_executor._count_local_ranks_on_numa_node_over_group(1, 0, fake_group) == 4
+    assert (
+        l2_executor._count_local_ranks_on_numa_node_over_group(0, None, fake_group)
+        is None
+    )
 
 
 def _identity_owners(num_groups=1, bound=64):
@@ -1122,6 +2042,8 @@ class TestGroupAwareWireTest:
                 target_pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                host_alloc_mode="auto",
+                defer_cann_register=False,
                 draft_pool=draft_pool,
                 l2_tier=True,
                 host_ratio=1.0,
@@ -1131,7 +2053,10 @@ class TestGroupAwareWireTest:
                 io_backend="kernel",
                 attn_tp_rank=0,
                 kvp_rank=0,
+                disk_backend=None,
                 nprocs_per_node=1,
+                local_device_ids=None,
+                node_rank=0,
                 world_cpu_group=None,
                 block_alignment=1,
             )
@@ -1256,6 +2181,8 @@ class TestGroupAwareWireTest:
                         pool,
                         host_register_chunk_bytes=0,
                         host_register_serialize=False,
+                        host_alloc_mode="auto",
+                        defer_cann_register=False,
                         l2_tier=True,
                         host_ratio=1.0,
                         host_size_gb=0,
@@ -1264,7 +2191,10 @@ class TestGroupAwareWireTest:
                         io_backend=io_backend,
                         attn_tp_rank=0,
                         kvp_rank=0,
+                        disk_backend=None,
                         nprocs_per_node=1,
+                        local_device_ids=None,
+                        node_rank=0,
                         world_cpu_group=None,
                         block_alignment=1,
                     )
@@ -1616,6 +2546,8 @@ class TestHostMemoryShareTest:
                 pool,
                 host_register_chunk_bytes=host_register_chunk_bytes,
                 host_register_serialize=False,
+                host_alloc_mode="auto",
+                defer_cann_register=False,
                 l2_tier=l2_tier,
                 host_ratio=2.0,
                 host_size_gb=host_size_gb,
@@ -1624,7 +2556,10 @@ class TestHostMemoryShareTest:
                 io_backend="direct",
                 attn_tp_rank=0,
                 kvp_rank=0,
+                disk_backend=None,
                 nprocs_per_node=nprocs_per_node,
+                local_device_ids=None,
+                node_rank=0,
                 world_cpu_group=world_cpu_group,
                 block_alignment=block_alignment,
             )
@@ -2284,6 +3219,8 @@ class TestCompactHostParentTest:
                 pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                host_alloc_mode="auto",
+                defer_cann_register=False,
                 l2_tier=True,
                 host_ratio=2.0,
                 # Byte budgets count whole parents: 0.245 GB holds 7 and 0.06 GB
@@ -2299,7 +3236,10 @@ class TestCompactHostParentTest:
                 io_backend="direct",
                 attn_tp_rank=0,
                 kvp_rank=0,
+                disk_backend=None,
                 nprocs_per_node=1,
+                local_device_ids=None,
+                node_rank=0,
                 world_cpu_group=None,
                 block_alignment=block_alignment,
             )
@@ -2442,6 +3382,8 @@ class TestCompactLayoutRoundTripTest:
                 pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                host_alloc_mode="auto",
+                defer_cann_register=False,
                 draft_pool=draft_pool,
                 l2_tier=True,
                 host_ratio=1.0,
@@ -2451,7 +3393,10 @@ class TestCompactLayoutRoundTripTest:
                 io_backend=io_backend,
                 attn_tp_rank=0,
                 kvp_rank=kvp_rank,
+                disk_backend=None,
                 nprocs_per_node=1,
+                local_device_ids=None,
+                node_rank=0,
                 world_cpu_group=None,
                 block_alignment=1,
             )

@@ -816,7 +816,7 @@ class DeviceHandle:
         # directly to the host outbox worker after launching the independent
         # forward so ts-forward never blocks waiting on device completion.
         if remote_prefill is not None:
-            dev = torch.device(executor.device)
+            dev = self._forward_device
             fence_device = (dev.type, dev.index) if dev.index is not None else None
             peer.execute(
                 remote_prefill,
@@ -956,12 +956,24 @@ class DeviceHandle:
         if close_errors:
             raise ExceptionGroup("model shutdown failed", close_errors)
 
+    def synchronize_host_cache(self) -> None:
+        """Fence the rank's device and Host cache after the issuing thread stops."""
+        device = self._forward_device
+        if device.type in ("cuda", "npu"):
+            torch.get_device_module(device.type).synchronize(device)
+
+    def finish_host_cache_warmup(self) -> None:
+        """Complete deferred Host L2 restore warm-up after external registration."""
+        if self._l2 is not None:
+            self._l2.finish_deferred_warmup()
+
     def shutdown_cache(self) -> None:
         """Close the Host cache (the L2 tier and the snapshot pool), once the
         forward thread has stopped, having finished a drafter's pending
         round; a no-op without one."""
         if self._l2 is not None:
             self._l2.shutdown()
+            self._l2 = None
 
     def _fence_l2_before_forward(self) -> None:
         """Order cooperative forwards behind in-flight kernel-IO L2 work."""
@@ -2014,6 +2026,7 @@ def build_device_side(
     kv_transfer_builder,
     peer_outbox,
     shared_l2_handle,
+    defer_cann_register: bool,
 ) -> DeviceBuild:
     """Construct the whole device side and return the three views of it.
 
@@ -2553,6 +2566,8 @@ def build_device_side(
             l2_tier=server_args.enable_kvstore,
             host_ratio=server_args.kvstore_ratio,
             host_size_gb=server_args.kvstore_size,
+            host_alloc_mode=server_args.kvstore_host_alloc_mode,
+            defer_cann_register=defer_cann_register,
             host_register_chunk_bytes=int(
                 server_args.kvstore_host_register_chunk_size * 1024**3
             ),
@@ -2564,7 +2579,13 @@ def build_device_side(
             block_alignment=host_block_alignment(server_args),
             attn_tp_rank=attn_tp_rank,
             kvp_rank=server_args.mapping.attn.kvp_rank,
+            disk_backend=server_args.disk_tier_io,
             nprocs_per_node=server_args.mapping.nprocs_per_node,
+            local_device_ids=tuple(
+                server_args.mapping.base_gpu_id + i * server_args.mapping.gpu_id_step
+                for i in range(server_args.mapping.nprocs_per_node)
+            ),
+            node_rank=server_args.mapping.node_rank,
             cache_observation_capacity=cache_observation_capacity,
             world_cpu_group=cpu_group,
         )

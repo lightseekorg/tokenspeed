@@ -82,7 +82,11 @@ from tokenspeed.runtime.cache.disk import (
     disk_settings,
 )
 from tokenspeed.runtime.cache.host_storage import host_block_capacity
-from tokenspeed.runtime.cache.l3.config import L3Settings
+from tokenspeed.runtime.cache.l3.config import (
+    L3Settings,
+    MooncakeStoreConfig,
+    parse_extra_config,
+)
 from tokenspeed.runtime.cache.l3.factory import l3_settings
 from tokenspeed.runtime.cache.peer import (
     PUSH_TIMEOUT_S,
@@ -729,6 +733,8 @@ class HostConfig:
             (attempt, any) intervals in rounds and whether a window is one
             prefill round; None plans prefill every round
             (``ServerArgs.prefill_delay``).
+        host_alloc_mode: Resolved Host L2 allocation policy
+            (``"auto"``, ``"svm"``, or ``"mmap_register"``).
     """
 
     handshake_address: str
@@ -800,6 +806,7 @@ class HostConfig:
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
+    host_alloc_mode: str
     prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
 
 
@@ -926,6 +933,10 @@ class HostDataPlane:
             self._device.settle()
         finally:
             self._device.shutdown_model()
+
+    def synchronize_host_cache(self) -> None:
+        """Finish Host cache DMA after the forward thread stops."""
+        self._device.synchronize_host_cache()
 
     def admit(
         self,
@@ -1545,10 +1556,10 @@ def _peer_sharing_settings(
     *,
     deployment_id: str,
     geometry,
+    protocol: str,
 ) -> PeerSharingSettings:
     """Build the live cache namespace and agree on the TP replica's settings."""
     mapping = server_args.mapping
-    protocol = mooncake_protocol()
     incarnation = [peer_incarnation()]
     if mapping.attn.tp_size > 1:
         dist.broadcast_object_list(
@@ -1735,6 +1746,19 @@ class HostBootstrap:
             max_resident_requests = (
                 max_batch_size + server_args.disaggregation_decode_extra_slots
             )
+            peer_protocol = (
+                mooncake_protocol()
+                if server_args.peer_prefix_port is not None
+                else None
+            )
+            l3_backend = (server_args.kvstore_storage_backend or "").strip().lower()
+            l3_protocol = (
+                MooncakeStoreConfig.protocol_from_mapping(
+                    parse_extra_config(server_args.kvstore_storage_backend_extra_config)
+                )
+                if l3_backend == "mooncake"
+                else None
+            )
             device = build_device_side(
                 server_args=server_args,
                 model_config=model_config,
@@ -1754,6 +1778,15 @@ class HostBootstrap:
                     peer_outbox if server_args.peer_prefix_port is not None else None
                 ),
                 shared_l2_handle=shared_l2_handle,
+                defer_cann_register=server_args.device == "npu"
+                and not MooncakeStoreConfig.ascend_direct_buffer_pool_enabled()
+                and any(
+                    MooncakeStoreConfig.is_ascend_direct_protocol(protocol)
+                    for protocol in (peer_protocol, l3_protocol)
+                ),
+            )
+            self._host_storage_for_registration = (
+                device.host_cache.storage if device.host_cache is not None else None
             )
             validate_kv_events_cache_groups(
                 server_args.kv_events_config, device.specs.cache_groups
@@ -1804,10 +1837,14 @@ class HostBootstrap:
             peer_config = None
             if device.peer_geometry is not None:
                 assert device.peer_deployment_id is not None
+                assert peer_protocol is not None
+                if device.host_cache is not None:
+                    _ADDRESSED_HOST_POOLS.append(device.host_cache.storage)
                 self.peer_sharing = _peer_sharing_settings(
                     server_args,
                     deployment_id=device.peer_deployment_id,
                     geometry=device.peer_geometry,
+                    protocol=peer_protocol,
                 )
                 peer_config = peer_scheduler_config(
                     name=self.peer_sharing.name,
@@ -2096,6 +2133,11 @@ class HostBootstrap:
                 disk_metrics=disk is not None and server_args.enable_metrics,
                 attn_tp_rank=attn_tp_rank,
                 engine_role=server_args.disaggregation_mode,
+                host_alloc_mode=(
+                    device.host_cache.storage.host_alloc_mode
+                    if device.host_cache is not None
+                    else "auto"
+                ),
             )
             self._world_cpu_group = pg_manager.get_process_group(
                 "gloo", mapping.world_group
@@ -2227,11 +2269,26 @@ class HostBootstrap:
     def enter_serving(self) -> None:
         """End startup: from here on a host synchronization or a kernel
         compilation on the data plane is a stall."""
+        self._host_storage_for_registration = None
         self.data_plane.finish_startup()
         arm_data_plane_sync_debug(self._server_args.device)
         mark_jit_compile_serving()
         freeze_startup_heap()
         self._start_memory_metrics()
+
+    def handoff_cann_host_registration(self) -> None:
+        if self._host_storage_for_registration is not None:
+            self._host_storage_for_registration.handoff_cann_registration()
+
+    def mark_cann_host_registered(self, region_lengths: Sequence[int] | None) -> None:
+        if self._host_storage_for_registration is not None:
+            self._host_storage_for_registration.mark_external_registered(
+                region_lengths=region_lengths
+            )
+            self._device.finish_host_cache_warmup()
+
+    def synchronize_host_cache(self) -> None:
+        self.data_plane.synchronize_host_cache()
 
     def close(self) -> None:
         """Release the device side's caches, once the forward thread and the
@@ -2240,6 +2297,7 @@ class HostBootstrap:
             self._memory_sampler.stop()
             self._memory_sampler = None
         try:
+            self._host_storage_for_registration = None
             self._device.shutdown_cache()
         finally:
             if self._hccl_saver is not None:

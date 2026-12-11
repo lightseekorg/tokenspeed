@@ -708,8 +708,8 @@ impl DataPlane for PythonDataPlane {
     }
 }
 
-impl Drop for PythonDataPlane {
-    fn drop(&mut self) {
+impl PythonDataPlane {
+    pub(crate) fn join_forward_thread(&mut self) {
         // Closing the queue ends the forward thread once it ran what is
         // queued.
         self.ops.take();
@@ -718,6 +718,12 @@ impl Drop for PythonDataPlane {
                 tracing::error!("the forward thread panicked");
             }
         }
+    }
+}
+
+impl Drop for PythonDataPlane {
+    fn drop(&mut self) {
+        self.join_forward_thread();
         let guard = self.guard.take();
         let launched = std::mem::take(&mut self.shared.state().launched);
         Python::attach(|py| {

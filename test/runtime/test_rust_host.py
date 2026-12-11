@@ -301,7 +301,9 @@ def test_kv_events_refusals_preserves_unknown_publisher_with_unused_fields():
     assert rust_host_refusals(custom) == ["the KV event publisher 'custom'"]
 
 
-def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
+def _patch_bootstrap(
+    monkeypatch, *, cache_groups, scheduler_cls=None, host_cache=None, build_kwargs=None
+):
     from types import SimpleNamespace
 
     class _FakeModelConfig:
@@ -330,9 +332,9 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
     fake_specs = SimpleNamespace(
         cache_geometry=_FakeGeometry(),
         cache_groups=tuple(cache_groups),
-        num_host_pages=0,
+        num_host_pages=17 if host_cache is not None else 0,
         num_snapshot_pages=1,
-        host_group_packing=(),
+        host_group_packing=(1,) if host_cache is not None else (),
         max_retracted_requests=0,
         multimodal_encoder_dtype=None,
         cache_storage={},
@@ -350,7 +352,7 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         specs=fake_specs,
         handle=SimpleNamespace(),
         transfer=None,
-        host_cache=None,
+        host_cache=host_cache,
         peer_geometry=None,
         peer_deployment_id=None,
         shared_l2_client_config=None,
@@ -378,9 +380,15 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
     monkeypatch.setattr(
         "tokenspeed.runtime.engine.rust_host.init_distributed", lambda *a, **k: 1.0
     )
+
+    def _fake_build_device_side(*_a, **kwargs):
+        if build_kwargs is not None:
+            build_kwargs.update(kwargs)
+        return fake_device
+
     monkeypatch.setattr(
         "tokenspeed.runtime.engine.rust_host.build_device_side",
-        lambda *a, **k: fake_device,
+        _fake_build_device_side,
     )
     if scheduler_cls is not None:
         monkeypatch.setattr(
@@ -538,6 +546,96 @@ def test_bootstrap_wires_kv_events_only_on_publishing_replica_leader(
     assert captured["scheduler_cfg"].enable_kv_cache_events is expected_enabled
     assert host.config.kv_events is expected_enabled
     assert (host.config.kv_events_publisher is not None) is expected_enabled
+    assert host.config.host_alloc_mode == "auto"
+
+
+@pytest.mark.parametrize(
+    "l3_protocol, buffer_pool_env, expected_defer",
+    [
+        ("ascend", None, True),
+        ("ascend_direct", None, True),
+        ("ascend_direct", "0:0", True),
+        ("ascend_direct", "0", False),
+        ("ascend_direct", "false", False),
+        ("ascend_direct", "", False),
+        ("ascend_direct", " 0:0 ", False),
+        ("ascend_direct", "4:8", False),
+        ("ascend", "4:8", False),
+        ("tcp", None, False),
+    ],
+)
+def test_bootstrap_propagates_host_alloc_mode_and_defers_for_ascend_protocols(
+    monkeypatch, l3_protocol, buffer_pool_env, expected_defer
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.cache.l3.config import StorageRuntimeConfig
+
+    if buffer_pool_env is None:
+        monkeypatch.delenv("ASCEND_BUFFER_POOL", raising=False)
+    else:
+        monkeypatch.setenv("ASCEND_BUFFER_POOL", buffer_pool_env)
+
+    args = ServerArgs(
+        model="fake",
+        device="npu",
+        disable_prefill_graph=True,
+        disable_pdl=True,
+        enable_memory_saver=False,
+        kvstore_storage_backend="mooncake",
+        kvstore_storage_backend_extra_config=f'{{"protocol": "{l3_protocol}"}}',
+    )
+    args.mapping.rank = 0
+    port_args = PortArgs.init_new(args)
+
+    class _FakeScheduler:
+        def __init__(self, _cfg):
+            pass
+
+        def max_single_request_tokens(self):
+            return 256
+
+    build_kwargs = {}
+    _patch_bootstrap(
+        monkeypatch,
+        cache_groups=(
+            CacheGroupConfig(
+                group_id="full_attention",
+                block_granularity=16,
+                total_pages=33,
+                attn_kind=AttnKind.Full,
+            ),
+        ),
+        scheduler_cls=_FakeScheduler,
+        host_cache=SimpleNamespace(
+            storage=SimpleNamespace(host_alloc_mode="mmap_register")
+        ),
+        build_kwargs=build_kwargs,
+    )
+    fake_l3 = SimpleNamespace(
+        runtime=StorageRuntimeConfig.from_extra_config(
+            None, host_blocks=16, prefix_granularity=16
+        )
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.l3_settings", lambda *a, **k: fake_l3
+    )
+    monkeypatch.setattr("tokenspeed.runtime.engine.rust_host._ADDRESSED_HOST_POOLS", [])
+
+    host = HostBootstrap(
+        args,
+        port_args,
+        None,
+        None,
+        None,
+        None,
+        peer_outbox=None,
+        shared_l2_handle=None,
+        replica_memory_transitions=False,
+    )
+    assert host.config.disk is None
+    assert host.config.host_alloc_mode == "mmap_register"
+    assert build_kwargs["defer_cann_register"] is expected_defer
 
 
 def test_validate_kv_events_cache_groups_rejects_non_full_layouts():

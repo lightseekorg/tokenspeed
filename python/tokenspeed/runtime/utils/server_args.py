@@ -732,6 +732,7 @@ class ServerArgs:
     enable_kvstore: bool = False
     kvstore_ratio: float = 2.0
     kvstore_size: int = 0
+    kvstore_host_alloc_mode: str | None = None
     kvstore_host_register_chunk_size: float = 0.0
     kvstore_host_register_serialize: bool = False
     kvstore_host_headroom_gib: int = 10
@@ -3106,6 +3107,11 @@ class ServerArgs:
             self.enable_prefix_caching = False
 
     def _handle_kvstore(self):
+        from tokenspeed.runtime.cache.host_allocation import resolve_host_alloc_mode
+
+        self.kvstore_host_alloc_mode = resolve_host_alloc_mode(
+            self.kvstore_host_alloc_mode
+        )
         if self.disaggregation_mode == "encode":
             self.enable_kvstore = False
             logger.info(
@@ -3304,6 +3310,16 @@ class ServerArgs:
         import math
         import mmap
 
+        if self.kvstore_host_alloc_mode in ("svm", "mmap_register"):
+            if self.device != "npu" or not self.enable_kvstore:
+                raise ValueError(
+                    f"--kvstore-host-alloc-mode {self.kvstore_host_alloc_mode} "
+                    "requires Ascend NPU with local Host L2 enabled"
+                )
+            if self.kvstore_host_alloc_mode == "mmap_register" and (
+                self.disk_tier_paths is not None and self.disk_tier_io != "io_uring"
+            ):
+                raise ValueError("mmap_register with the Disk tier requires io_uring")
         chunk_gib = self.kvstore_host_register_chunk_size
         if not math.isfinite(chunk_gib) or chunk_gib < 0:
             raise ValueError(
@@ -4726,6 +4742,21 @@ class ServerArgs:
             help="The ratio of Host L2 LCM block count to Device LCM block count. "
             "Host blocks use compact payload packing, so this is not a ratio of allocated bytes. "
             "Capped, with a warning, to what fits in this rank's share of the Host memory its node has available.",
+        )
+        from tokenspeed.runtime.cache.host_allocation import HOST_ALLOC_MODES
+
+        parser.add_argument(
+            "--kvstore-host-alloc-mode",
+            choices=HOST_ALLOC_MODES,
+            default=ServerArgs.kvstore_host_alloc_mode,
+            help="Ascend Host L2 allocation. mmap_register maps anonymous memory "
+            "with CANN or deferred AscendDirect host registration and requires "
+            "--disk-tier-io io_uring when the Disk tier is enabled. "
+            "svm uses PyTorch pinned memory. auto selects "
+            "mmap_register on Ascend when the Disk tier uses io_uring and CANN "
+            "or AscendDirect registration is available, falling back to svm "
+            "otherwise, and preserves the default allocator off Ascend. "
+            "Overrides TOKENSPEED_HOST_ALLOC_MODE.",
         )
         parser.add_argument(
             "--kvstore-host-register-chunk-size",

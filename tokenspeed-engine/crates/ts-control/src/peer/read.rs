@@ -386,8 +386,25 @@ struct CombineState {
     active: Option<ActiveJob>,
 }
 
+struct ResolvedCombine {
+    active: Option<ActiveJob>,
+    done: Option<mpsc::Sender<ReadRetirement>>,
+    combined: ReadRetirement,
+}
+
+impl ResolvedCombine {
+    fn complete(self) {
+        // Retire the active job before signaling `done` so callers waking from
+        // `done` observe `ActiveTracker` already idle.
+        drop(self.active);
+        if let Some(done) = self.done {
+            let _ = done.send(self.combined);
+        }
+    }
+}
+
 impl CombineState {
-    fn resolve(&mut self) -> Option<ActiveJob> {
+    fn resolve(&mut self) -> Option<ResolvedCombine> {
         if self.read.is_some() && self.push.is_some() {
             let read = self.read.take().unwrap();
             let push = self.push.take().unwrap();
@@ -399,10 +416,11 @@ impl CombineState {
                 }
                 active.resolved = true;
             }
-            if let Some(done) = self.done.take() {
-                let _ = done.send(combined);
-            }
-            return active;
+            return Some(ResolvedCombine {
+                active,
+                done: self.done.take(),
+                combined,
+            });
         }
         None
     }
@@ -450,8 +468,8 @@ impl MemberJob {
             if matches!(result, ReadRetirement::Unknown(_)) {
                 active.tracker.note_unknown();
             }
-            let _ = done.send(result);
             active.finish();
+            let _ = done.send(result);
             return;
         }
         // Start Disk pushes non-blockingly so this read worker can run local
@@ -484,7 +502,9 @@ impl MemberJob {
                     state.push = Some(ret);
                     state.resolve()
                 };
-                drop(finished);
+                if let Some(resolved) = finished {
+                    resolved.complete();
+                }
             }),
         );
         if has_reads {
@@ -494,7 +514,9 @@ impl MemberJob {
                 state.read = Some(read_ret);
                 state.resolve()
             };
-            drop(finished);
+            if let Some(resolved) = finished {
+                resolved.complete();
+            }
         }
     }
 }

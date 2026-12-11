@@ -191,6 +191,41 @@ they usually do on pipeline stages, which store different layers, so with
 `--pipeline-parallel-size > 1` size Host L2 with `--kvstore-ratio` rather
 than `--kvstore-size`.
 
+### Ascend Host L2 allocation
+
+On Ascend NPU, `--kvstore-host-alloc-mode` selects how local Host L2 memory is
+allocated and registered (overriding the `TOKENSPEED_HOST_ALLOC_MODE`
+environment variable):
+
+- `auto` (default): selects `mmap_register` on Ascend when the local Disk tier
+  uses `--disk-tier-io io_uring` and a startup 1-page `aclrtHostRegister` /
+  `aclrtHostUnregister` runtime probe succeeds on every rank on anonymous `mmap`
+  memory (covering both local CANN registration and deferred AscendDirect
+  registration); logs a warning and uniformly falls back to `svm` when any
+  rank's host kernel or CANN driver fails the probe, and preserves the default
+  PyTorch allocator off Ascend.
+- `svm`: allocates Host L2 through PyTorch pinned memory (`torch.empty(..., pin_memory=True)`).
+- `mmap_register`: maps 2 MiB-aligned anonymous memory with `MADV_DONTFORK` and
+  registers it in whole-parent CANN chunks (`aclrtHostRegister`) or hands off
+  registration to Mooncake AscendDirect before transfer engine startup.
+
+Explicit `svm` and `mmap_register` require an Ascend NPU with local Host L2
+enabled. Explicit `mmap_register` runs the same 1-page capability probe before
+allocating Host L2 and fails fast at startup if the host or CANN driver rejects
+anonymous `mmap` registration. When the Disk tier is enabled alongside
+`mmap_register`, `--disk-tier-io io_uring` is required; `--disk-tier-io psync`
+is rejected at startup.
+
+CANN allows only one owner to register a Host L2 address range with
+`aclrtHostRegister`. When Mooncake `ascend_direct` (or `ascend`) is configured
+on L3 or peer sharing and `ASCEND_BUFFER_POOL` is unset or set to `"0:0"`,
+Host L2 defers CANN registration to that Mooncake engine so it registers the
+mapping directly; configuring both L3 and peer sharing with `ascend_direct`
+over `mmap_register` is rejected at startup. Setting `ASCEND_BUFFER_POOL` to
+any value other than `"0:0"` enables Mooncake's internal buffer-pool copy path
+instead of registering external Host L2 memory, so Host L2 performs its own
+CANN chunk registration.
+
 ### Requirements and deployment
 
 L3 requires Host L2 (omit `--disable-kvstore`) and currently supports PP=1.

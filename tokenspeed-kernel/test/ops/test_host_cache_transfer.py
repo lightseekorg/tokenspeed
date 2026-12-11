@@ -1813,8 +1813,11 @@ def test_load_block_transfers_columnar_matches_legacy_and_validates(
     assert (count, offsets) == (n, (0, n // 2, n))
 
 
-def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(monkeypatch):
-    from tokenspeed_kernel.thirdparty.ascend import memcpy
+@pytest.mark.parametrize("chunk_bytes", [None, 64, 0])
+def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(
+    monkeypatch, chunk_bytes
+):
+    from tokenspeed_kernel.thirdparty.ascend import host_memory, memcpy
 
     module = _load_host_transfer_contract_module()
     geometry = module.build_host_transfer_geometry(
@@ -1867,9 +1870,12 @@ def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(monkeypatc
         return 3, 71
 
     monkeypatch.setattr(module, "_stage_cache_blocks_triton", stage)
-    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(module, "_pinned_for_transfer", lambda *args: True)
     monkeypatch.setattr(module, "_ascend_stream_and_device", drain)
     monkeypatch.setattr(memcpy, "ascend_memcpy_batch_async", batch)
+    monkeypatch.setattr(
+        host_memory, "host_registration_chunk_bytes", lambda tensor: chunk_bytes
+    )
     workspace._address_table = torch.tensor([device.data_ptr()], dtype=torch.uint64)
     buffers = [SimpleNamespace(device=npu, data_ptr=device.data_ptr)]
     expected_host = host.clone()
@@ -1899,10 +1905,11 @@ def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(monkeypatc
     transfer("h2d", count)
     assert torch.equal(device, expected_device)
     assert stream_drains == [(npu, "stream")] * 4
+    contiguous = (64,) if chunk_bytes is None else (32, 32)
     assert native_batches == [
-        ("d2h", (64,), 3, 71),
+        ("d2h", contiguous, 3, 71),
         ("d2h", (32,), 3, 71),
-        ("h2d", (64,), 3, 71),
+        ("h2d", contiguous, 3, 71),
         ("h2d", (32,), 3, 71),
     ]
 

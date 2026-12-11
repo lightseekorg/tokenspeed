@@ -103,6 +103,28 @@ fn micros(seconds: f64) -> i64 {
 }
 
 impl Settings {
+    /// Whether this peer sharing configuration uses AscendDirect to register
+    /// the local Host L2 mapping.
+    pub fn owns_cann_host_registration(&self) -> bool {
+        self.host.is_some()
+            && crate::is_ascend_direct_protocol(&self.protocol)
+            && !crate::ascend_direct_buffer_pool_enabled()
+    }
+
+    /// The contiguous registered Host L2 region lengths starting at `host.address`.
+    pub fn cann_host_region_lengths(&self) -> Option<Vec<usize>> {
+        let host = self.host.as_ref()?;
+        let mut cursor = usize::try_from(host.address).ok()?;
+        let mut lengths = Vec::new();
+        for &(addr, len) in &self.regions {
+            if addr == cursor && len > 0 {
+                lengths.push(len);
+                cursor = cursor.checked_add(len)?;
+            }
+        }
+        (!lengths.is_empty()).then_some(lengths)
+    }
+
     /// The weight version the cache namespace starts at.
     pub fn weight_version(&self) -> &str {
         &self.peer.weight_version

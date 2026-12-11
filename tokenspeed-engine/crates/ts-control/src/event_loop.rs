@@ -1049,6 +1049,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         &mut self.frontend
     }
 
+    /// The data plane of this rank, for joining the forward thread at shutdown.
+    pub fn data_plane_mut(&mut self) -> &mut D {
+        &mut self.data_plane
+    }
+
     fn owns_frontend(&self) -> bool {
         self.ranks.replica.index() == 0
     }

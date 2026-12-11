@@ -251,6 +251,8 @@ class HostCacheStorage:
         register_chunk_bytes: int,
         register_serialize: bool,
         numa_node: int | None,
+        host_alloc_mode: str,
+        defer_cann_register: bool,
     ):
         """
         Args:
@@ -266,6 +268,8 @@ class HostCacheStorage:
             register_serialize: Whether to serialize registration across workers.
             numa_node: Host NUMA node the buffer's pages are bound to, the one
                 of the GPU that copies it; None keeps the thread's policy.
+            host_alloc_mode: The resolved allocation policy for this storage.
+            defer_cann_register: An AscendDirect engine will register the Host mapping.
         """
         if num_host_lcm_blocks <= 0:
             raise ValueError("num_host_lcm_blocks must be > 0")
@@ -283,6 +287,7 @@ class HostCacheStorage:
         from tokenspeed.runtime.cache.host_allocation import (
             HOST_BUFFER_ALIGNMENT_BYTES,
             allocate_host_buffer,
+            pages_on_node,
         )
 
         if align_host_buffer and HOST_BUFFER_ALIGNMENT_BYTES % block_alignment:
@@ -306,17 +311,66 @@ class HostCacheStorage:
                     f"(one page-aligned group of LCM blocks)"
                 )
 
-        self.host_buffer = allocate_host_buffer(
-            self.host_buffer_bytes,
-            align=align_host_buffer,
-            register_chunk_bytes=self.register_chunk_bytes,
-            serialize=register_serialize,
-            numa_node=numa_node,
-        )
-        if self.host_buffer.data_ptr() == 0 or not self.host_buffer.is_pinned():
-            raise RuntimeError(
-                f"Failed to allocate {self.host_buffer_bytes} pinned CPU bytes "
-                f"for Host cache (address={self.host_buffer.data_ptr()})"
+        self.host_alloc_mode = host_alloc_mode
+        if host_alloc_mode == "mmap_register":
+            import math
+            import mmap
+
+            # Bypass the device-op kernel registry: Ascend mmap_register is a
+            # host-side allocator/CANN registration hook with no op-registry
+            # dispatch interface yet.
+            from tokenspeed_kernel.thirdparty.ascend.host_memory import (
+                HOST_REGISTRATION_CHUNK_BYTES,
+                allocate_registered_host,
+            )
+
+            # Cache DMA ranges fit inside one parent. Keep every parent
+            # inside one CANN registration, including its packed fields.
+            unit = math.lcm(self.host_lcm_block_bytes, mmap.PAGESIZE)
+            chunk_bytes = HOST_REGISTRATION_CHUNK_BYTES // unit * unit
+            if not chunk_bytes:
+                raise ValueError(
+                    f"Ascend Host registration cannot fit a page-aligned "
+                    f"group of Host blocks ({unit} bytes)"
+                )
+            device = layout.buffers[0].device
+            if device.index is not None:
+                device_index = int(device.index)
+            else:
+                import torch
+
+                device_index = int(
+                    torch.get_device_module(device.type).current_device()
+                )
+            with pages_on_node(numa_node):
+                self.host_buffer = allocate_registered_host(
+                    self.host_buffer_bytes,
+                    chunk_bytes=chunk_bytes,
+                    device=device_index,
+                    defer_cann_register=defer_cann_register,
+                )
+        else:
+            self.host_buffer = allocate_host_buffer(
+                self.host_buffer_bytes,
+                align=align_host_buffer,
+                register_chunk_bytes=self.register_chunk_bytes,
+                serialize=register_serialize,
+                numa_node=numa_node,
+            )
+            if self.host_buffer.data_ptr() == 0 or not self.host_buffer.is_pinned():
+                raise RuntimeError(
+                    f"Failed to allocate {self.host_buffer_bytes} pinned CPU bytes "
+                    f"for Host cache (address={self.host_buffer.data_ptr()})"
+                )
+
+    def handoff_cann_registration(self) -> None:
+        if self.host_alloc_mode == "mmap_register":
+            self.host_buffer._ascend_host_mapping.handoff_cann_registration()
+
+    def mark_external_registered(self, region_lengths: Sequence[int] | None) -> None:
+        if self.host_alloc_mode == "mmap_register":
+            self.host_buffer._ascend_host_mapping.mark_external_registered(
+                region_lengths=region_lengths
             )
 
     def host_block_offset(self, group_index: int, block_id: int) -> int:

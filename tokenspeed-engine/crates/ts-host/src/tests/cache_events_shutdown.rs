@@ -144,6 +144,7 @@ class CpuConfig:
     allow_reload_forward: bool = False
     l3: object = None
     disk: object = None
+    host_alloc_mode: str = 'auto'
     reasoning: object = None
     grammar: object = None
     eplb: object = None
@@ -180,6 +181,7 @@ class CpuDevice:
     def control_thread_guard(self): return nullcontext()
     def enter_forward_thread(self): pass
     def exit_forward_thread(self): pass
+    def synchronize_host_cache(self): pass
     def admit(self, rows): pass
     def execute(self, plan, dp, ngram, grammar, logprobs, history):
         rows = sum(len(batch.request_ids) for batch in plan.forward)
@@ -219,6 +221,7 @@ class CpuBootstrap:
     def enter_serving(self):
         # Match the production startup GC policy, including frozen objects.
         freeze_startup_heap()
+    def synchronize_host_cache(self): pass
     def close(self):
         print('CPU cache closed', flush=True)
 

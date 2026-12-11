@@ -228,6 +228,30 @@ class MooncakeStoreConfig:
     tenant_id: str
 
     @staticmethod
+    def protocol_from_mapping(extra_config: dict[str, Any] | None) -> str:
+        return str(
+            (extra_config or {}).get(
+                "protocol", os.environ.get("MOONCAKE_PROTOCOL", "tcp")
+            )
+        )
+
+    @staticmethod
+    def is_ascend_direct_protocol(protocol: str | None) -> bool:
+        return protocol in ("ascend_direct", "ascend")
+
+    @staticmethod
+    def ascend_direct_buffer_pool_enabled() -> bool:
+        """Whether Mooncake AscendDirect buffer-pool mode is enabled via env.
+
+        Matches Mooncake's ``TransferExecutorBase`` check: any present
+        ``ASCEND_BUFFER_POOL`` value enables buffer-pool mode except the exact
+        string ``"0:0"``. Keep in sync with
+        ``tokenspeed-engine/crates/ts-host/src/lib.rs::ascend_direct_buffer_pool_enabled``.
+        """
+        raw = os.environ.get("ASCEND_BUFFER_POOL")
+        return raw is not None and raw != "0:0"
+
+    @staticmethod
     def from_mapping(extra_config: dict[str, Any] | None) -> MooncakeStoreConfig:
         extra_config = extra_config or {}
         master = extra_config.get("master_server_address") or os.environ.get(
@@ -266,9 +290,7 @@ class MooncakeStoreConfig:
                     ),
                 )
             ),
-            protocol=str(
-                extra_config.get("protocol", os.environ.get("MOONCAKE_PROTOCOL", "tcp"))
-            ),
+            protocol=MooncakeStoreConfig.protocol_from_mapping(extra_config),
             device_name=str(
                 extra_config.get("device_name", os.environ.get("MOONCAKE_DEVICE", ""))
             ),
