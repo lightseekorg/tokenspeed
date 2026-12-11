@@ -112,6 +112,7 @@ def _fused_norm_rope_scatter_kernel(
     half_rotary_dim: tl.constexpr,
     BLOCK_HD: tl.constexpr,
     IS_FP8: tl.constexpr,
+    MIN_VALID_SLOT: tl.constexpr,
 ):
     """Fused RMSNorm(K) + RoPE(K) + scatter to KV pool. Grid: (total_ctx, num_kv_heads, n_layers)."""
     ctx_id = tl.program_id(0)
@@ -123,6 +124,8 @@ def _fused_norm_rope_scatter_kernel(
     position = tl.load(positions_ptr + ctx_id).to(tl.int64)
     eps = tl.load(eps_ptr + layer_id).to(tl.float32)
     dst_slot = tl.load(loc_ptr + ctx_id).to(tl.int64)
+    if dst_slot < MIN_VALID_SLOT:
+        return
 
     kv_base = kv_ptr + ctx_id.to(tl.int64) * kv_stride_ctx + layer_id * kv_stride_layer
     k_base = kv_base + head_id * head_dim
@@ -216,8 +219,13 @@ def _fused_norm_rope_stacked_scatter(
     num_kv_heads: int,
     head_dim: int,
     rotary_dim: int,
+    *,
+    skip_zero_slot: bool = False,
 ) -> None:
     """Fused RMSNorm + RoPE + scatter into KV pool for all layers in one launch.
+
+    Negative slots are skipped. Set ``skip_zero_slot=True`` for a pool whose
+    arena reserves slot 0 for padding; standalone zero-based pools retain it.
 
     When ``k_buffers[0].dtype`` is ``torch.float8_e4m3fn`` the kernel casts K
     and V to FP8 at unit scale before the scatter store.
@@ -260,6 +268,7 @@ def _fused_norm_rope_stacked_scatter(
         half_rotary_dim,
         BLOCK_HD,
         is_fp8,
+        int(skip_zero_slot),
     )
 
 

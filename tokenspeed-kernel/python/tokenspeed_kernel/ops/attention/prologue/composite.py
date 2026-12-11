@@ -97,7 +97,13 @@ def _write_kv(
     v = v[:rows].view(rows, cache.v_cache.shape[-2], cache.head_dim)
     if cache.format is KVCacheFormat.NATIVE:
         store_kv_cache(
-            k, v, cache.k_cache, cache.v_cache, cache.slots, enable_pdl=enable_pdl
+            k,
+            v,
+            cache.k_cache,
+            cache.v_cache,
+            cache.slots,
+            enable_pdl=enable_pdl,
+            skip_zero_slot=cache.skip_zero_slot,
         )
     elif cache.format is KVCacheFormat.FP8:
         fused_fp8_set_kv_buffer(

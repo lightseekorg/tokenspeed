@@ -255,6 +255,7 @@ class MHATokenToKVPool(CachePool):
             v_cache=v_cache,
             scales=None,
             slots=slots,
+            skip_zero_slot=True,
         )
 
     def set_kv_buffer(
@@ -282,6 +283,7 @@ class MHATokenToKVPool(CachePool):
             self._layer_row_view(self.k_buffer[layer_id], layer_id),
             self._layer_row_view(self.v_buffer[layer_id], layer_id),
             loc,
+            skip_zero_slot=True,
         )
 
 
