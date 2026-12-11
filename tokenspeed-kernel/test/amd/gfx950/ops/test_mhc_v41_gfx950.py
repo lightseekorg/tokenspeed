@@ -202,9 +202,9 @@ def test_gluon_mhc_streams_no_recompile_across_batches() -> None:
             run(tokens)
 
 
-def _shifted_args(tokens: int, seed: int) -> tuple:
-    hidden_states, residual, _, _ = _post_args(tokens, 5120, seed)
-    weight, scale, base = _mixes_args(1, 5120, seed)[1:4]
+def _shifted_args(tokens: int, seed: int, hidden: int = 5120) -> tuple:
+    hidden_states, residual, _, _ = _post_args(tokens, hidden, seed)
+    weight, scale, base = _mixes_args(1, hidden, seed)[1:4]
     previous = torch.randn_like(residual)
     pre, post, comb = (
         t.contiguous()
@@ -212,7 +212,7 @@ def _shifted_args(tokens: int, seed: int) -> tuple:
             previous, weight, scale, base, RMS_EPS, HC_EPS, SINKHORN_ITERS
         )
     )
-    norm_weight = torch.rand(5120, device=DEVICE, dtype=torch.bfloat16) + 0.5
+    norm_weight = torch.rand(hidden, device=DEVICE, dtype=torch.bfloat16) + 0.5
     return (
         hidden_states,
         residual,
@@ -236,11 +236,21 @@ def _within_one_ulp(actual, expected) -> None:
     assert (actual != expected).float().mean().item() < 1e-3
 
 
-# Rows from the kernel's minimum, a tail of neither 32 nor 4, and a split
-# count change.
-@pytest.mark.parametrize("tokens", [mhc.SHIFTED_MIN_TOKENS, 4100, 6001])
-def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(tokens: int) -> None:
-    args = _shifted_args(tokens, seed=tokens)
+# Rows from the kernel's minimum, a tail of neither 32 nor 4, a split count
+# change, and a hidden size whose last finish pass is partial.
+@pytest.mark.parametrize(
+    "tokens,hidden",
+    [
+        (mhc.SHIFTED_MIN_TOKENS, 5120),
+        (4100, 5120),
+        (6001, 5120),
+        (4100, 1152),
+    ],
+)
+def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(
+    tokens: int, hidden: int
+) -> None:
+    args = _shifted_args(tokens, seed=tokens, hidden=hidden)
     hidden_states, residual, pre, post, comb, weight, scale, base = args[:8]
     norm_weight = args[11]
     prepared = prepare_mhc_shifted_weight(weight)
