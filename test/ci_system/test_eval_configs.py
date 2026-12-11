@@ -338,6 +338,8 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         # Both gates exercise the split prefill graph (encoder and decoder
         # graphs around the eager narrowing layer).
         assert "--disable-prefill-graph" not in server_tokens
+        assert "--served-model-name" not in server_tokens
+        assert flag_value(eval_tokens, "--model") == model
         assert flag_value(eval_tokens, "--datasets") == "gsm8k"
         assert flag_value(eval_tokens, "--eval-batch-size") == "32"
         assert task["score_threshold"] == 0.90
@@ -352,7 +354,6 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
             assert flag_value(server_tokens, "--max-total-tokens") == "1048576"
             assert flag_value(server_tokens, "--chunked-prefill-size") == "8192"
             assert flag_value(server_tokens, "--max-cudagraph-capture-size") == "32"
-            assert flag_value(eval_tokens, "--model") == model
         else:
             # The MI355X gate serves the TP4 command tuned on the AgentX
             # benchmark with its 32-request settings.
@@ -372,9 +373,7 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
             assert server_tokens[index + 1 : index + 33] == [
                 str(size) for size in range(1, 33)
             ]
-            assert flag_value(eval_tokens, "--model") == flag_value(
-                server_tokens, "--served-model-name"
-            )
+            assert server_tokens[index + 33].startswith("--")
 
 
 KIMI_K31_AMD_RECIPE_CONFIGS = (

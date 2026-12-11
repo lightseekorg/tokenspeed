@@ -22,7 +22,6 @@ server:
   command: >-
     ts serve
     --model deepseek-ai/DeepSeek-V4.1-Flash-1017
-    --served-model-name deepseek-v41-flash
     --trust-remote-code
     --tensor-parallel-size 4
     --gpu-memory-utilization 0.85
@@ -48,7 +47,7 @@ eval:
   command: >-
     HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
     /tmp/evalscope-perf/bin/evalscope eval
-    --model deepseek-v41-flash
+    --model deepseek-ai/DeepSeek-V4.1-Flash-1017
     --api-url http://127.0.0.1:8000/v1
     --api-key EMPTY_TOKEN
     --datasets gsm8k
