@@ -230,7 +230,7 @@ def _shifted_args(tokens: int, seed: int, hidden: int = 5120) -> tuple:
     )
 
 
-def _within_one_ulp(actual, expected, ulps: int = 1) -> None:
+def _within_ulps(actual, expected, ulps: int = 1) -> None:
     bound = expected.float().abs() * (ulps * 2**-7) + 1e-6
     excess = ~((actual.float() - expected.float()).abs() <= bound)
     differing = (actual != expected).float().mean().item()
@@ -265,7 +265,7 @@ def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(
     )
     assert len(plain) == 5 and len(quantized) == 7
     for outputs in (plain, quantized):
-        _within_one_ulp(outputs[0], new_residual)
+        _within_ulps(outputs[0], new_residual)
         # The rest follows the fused kernel's own residual, so a one-ulp
         # difference of the residual does not carry into the references.
         expected_mixes = mhc.launch_gluon_mhc_mixes_gfx950(
@@ -276,7 +276,7 @@ def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(
         )
         # A one-ulp difference of the BF16 collapse, from the order of the
         # FP32 sum, can move the normalized input by two ulps.
-        _within_one_ulp(outputs[1], expected_input, ulps=2)
+        _within_ulps(outputs[1], expected_input, ulps=2)
         # Two BF16 weight terms keep 16 significant bits of the mixer; the
         # coefficients differ from the FP32 mixer's by up to 5e-4.
         for actual, expected in zip(outputs[2:5], expected_mixes, strict=True):
