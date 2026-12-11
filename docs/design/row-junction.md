@@ -61,8 +61,8 @@ it must never keep them from running:
   rows, and the window rule counts the CTAs the waiting launch has. The
   argument assumes that the TPCs the launch leaves free are not all held by
   another kernel that spins too, such as one of another process sharing the
-  GPU (MPS); then the producers cannot run, and the launch traps at its
-  deadline instead of hanging.
+  GPU through Multi-Process Service (MPS); then the producers cannot run, and
+  the launch traps at its deadline instead of hanging.
 - **Enqueue order.** The producer stream enqueues every window's GEMM and signal
   before the junction enqueues the launch on its own stream, which waits only
   for the round's start; the producer stream then joins the launch. The stream

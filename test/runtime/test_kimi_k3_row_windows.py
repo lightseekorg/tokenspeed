@@ -168,6 +168,11 @@ def test_windows_store_the_bits_of_the_unwindowed_projection(case):
 
 @pytest.fixture(scope="module")
 def group():
+    """Create the world group, pre-allocate multimem, and install the row junction.
+
+    Saves ``K3AttnComm.row_junction`` and ``K3AttnComm.staged_projection`` and
+    restores them after every test in the module has finished.
+    """
     from tokenspeed_kernel.ops.communication.multimem import (
         multimem_available,
         multimem_prealloc,
