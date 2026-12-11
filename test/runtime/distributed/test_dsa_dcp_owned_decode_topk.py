@@ -510,9 +510,9 @@ def test_owned_decode_topk_is_each_ranks_share_of_the_merge(
         pytest.skip("Iris pull exchanges run on CDNA4")
     if not platform.is_cdna4 and not (
         platform.is_nvidia
-        and ArchVersion(10, 0) <= platform.arch_version <= ArchVersion(10, 3)
+        and ArchVersion(10, 0) <= platform.arch_version <= ArchVersion(10, 7)
     ):
-        pytest.skip("the owned selection runs on CDNA4, SM100, and SM103")
+        pytest.skip("the owned selection runs on CDNA4, SM100, SM103, and SM107")
     mp.spawn(
         _worker,
         args=(degree, f"file://{tmp_path / 'rendezvous'}", pull_exchange, topk_merge),

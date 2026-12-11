@@ -219,19 +219,21 @@ def test_trtllm_lse_full_prefill_chunk(rows):
     torch.testing.assert_close(lse[sample], ref_lse, rtol=1e-3, atol=2e-3)
 
 
-def test_trtllm_lse_prepadded_query_matches_internal_padding():
+@pytest.mark.parametrize(("mode", "width"), [("prefill", 1), ("decode", 8)])
+def test_trtllm_lse_prepadded_query_matches_internal_padding(mode, width):
     """A caller-built 128-head query, zero after the 96 live heads (as
     gather_query_heads_padded lands it), gives the leaf's own padding's
-    partials bit for bit; the padded call's partials come back as the view of
-    the 128-head rows, uncopied."""
+    partials bit for bit, for the prefill core and the verify-width decode
+    core; the padded call's partials come back as the view of the 128-head
+    rows, uncopied."""
     torch.manual_seed(1208)
-    heads = 96
-    q, kv, slots, counts = _inputs(heads, torch.float8_e4m3fn, rows=10)
-    padded = torch.zeros((10, 128, RANK + ROPE), device="cuda", dtype=q.dtype)
+    heads, tokens = 96, 10 * width
+    q, kv, slots, counts = _inputs(heads, torch.float8_e4m3fn, rows=tokens)
+    padded = torch.zeros((tokens, 128, RANK + ROPE), device="cuda", dtype=q.dtype)
     padded[:, :heads].copy_(q)
-    out, lse = _run("prefill", TRT, q, kv, slots, counts, return_lse=True)
+    out, lse = _run(mode, TRT, q, kv, slots, counts, return_lse=True, width=width)
     full_out, full_lse = _run(
-        "prefill", TRT, padded, kv, slots, counts, return_lse=True
+        mode, TRT, padded, kv, slots, counts, return_lse=True, width=width
     )
     assert out.stride() == (128 * RANK, RANK, 1)
     rows = counts > 0
