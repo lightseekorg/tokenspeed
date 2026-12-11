@@ -987,6 +987,38 @@ def test_retained_gfx950_head_verify(case, monkeypatch):
     )
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+@pytest.mark.parametrize(
+    "lengths,state_dtype,graph,conv_weight_step",
+    [
+        pytest.param([4], torch.float32, False, 1, id="single_request"),
+        pytest.param([2, 3], torch.bfloat16, True, 1, id="ragged_graph"),
+        pytest.param([2, 3], torch.bfloat16, True, 2, id="strided_taps"),
+    ],
+)
+def test_retained_gfx950_split_verify_mtp3(
+    lengths, state_dtype, graph, conv_weight_step
+):
+    assert DECODE._kda_value_splits(len(lengths)) == 8
+    assert not DECODE._kda_head_verify(len(lengths), 4, False)
+    _case(
+        32,
+        4,
+        23,
+        (2, 1),
+        cross_page=False,
+        strided=True,
+        projected=True,
+        lower_bound=-5.0,
+        lengths=lengths,
+        graph=graph,
+        arena_step=3,
+        state_dtype=state_dtype,
+        output_norm=True,
+        conv_weight_step=conv_weight_step,
+    )
+
+
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
 @pytest.mark.parametrize("conv_weight_step", [1, 2])
 def test_retained_gfx950_head_verify_mtp3_ragged_graph(conv_weight_step):

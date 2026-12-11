@@ -393,6 +393,20 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     panel_value_offsets = gl.arange(0, panel_rows, layout=value_layout)
 
     panels_per_split: gl.constexpr = panel_count // VALUE_SPLITS
+    # In low-batch four-token verify, each program owns one V16 panel.
+    # Contiguous tap weights let those same lanes load all four taps at once.
+    OWN_VALUE_PANEL: gl.constexpr = (
+        TOKENS_PER_SEQUENCE == 4
+        and VALUE_SPLITS == 8
+        and WARPS == 4
+        and panel_count == VALUE_SPLITS
+        and STAGED_RECORDS == 0
+        and BATCH_TOKENS
+        and raw_g is None
+        and norm_gate is None
+        and CONV_WEIGHT_ROW_STRIDE == 4
+        and CONV_WEIGHT_COL_STRIDE == 1
+    )
 
     # Start the first state load before preparing the token vectors.
     off_pipe = ()
@@ -437,11 +451,25 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     qkv_history2 = gl.load(
         qkv_ring_rows + history_row2 * QKV_RING_ROW_STRIDE + qkv_channel
     ).to(gl.float32)
-    qkv_weight_base = conv_weights + qkv_channel * CONV_WEIGHT_ROW_STRIDE
-    weight0 = gl.load(qkv_weight_base)
-    weight1 = gl.load(qkv_weight_base + CONV_WEIGHT_COL_STRIDE)
-    weight2 = gl.load(qkv_weight_base + 2 * CONV_WEIGHT_COL_STRIDE)
-    weight3 = gl.load(qkv_weight_base + 3 * CONV_WEIGHT_COL_STRIDE)
+    if OWN_VALUE_PANEL:
+        qkv_layout: gl.constexpr = gl.BlockedLayout([2], [64], [WARPS], [0])
+        tap_layout: gl.constexpr = gl.BlockedLayout([2, 4], [64, 1], [WARPS, 1], [1, 0])
+        channels = gl.convert_layout(qkv_channel, gl.SliceLayout(1, tap_layout))
+        taps = gl.arange(0, 4, layout=gl.SliceLayout(0, tap_layout))
+        weights = gl.load(conv_weights + channels[:, None] * 4 + taps[None, :])
+        even, odd = gl.split(weights.reshape([4 * D, 2, 2]))
+        weight0, weight2 = gl.split(even)
+        weight1, weight3 = gl.split(odd)
+        weight0 = gl.convert_layout(weight0, qkv_layout)
+        weight1 = gl.convert_layout(weight1, qkv_layout)
+        weight2 = gl.convert_layout(weight2, qkv_layout)
+        weight3 = gl.convert_layout(weight3, qkv_layout)
+    else:
+        qkv_weight_base = conv_weights + qkv_channel * CONV_WEIGHT_ROW_STRIDE
+        weight0 = gl.load(qkv_weight_base)
+        weight1 = gl.load(qkv_weight_base + CONV_WEIGHT_COL_STRIDE)
+        weight2 = gl.load(qkv_weight_base + 2 * CONV_WEIGHT_COL_STRIDE)
+        weight3 = gl.load(qkv_weight_base + 3 * CONV_WEIGHT_COL_STRIDE)
     decay_channel = head_idx * D + local_offset
     a_value = gl.exp(gl.load(a_log + head_idx).to(gl.float32))
 
@@ -657,7 +685,18 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
         )
         beta_value = beta_inputs[token_offset].to(gl.float32)
         beta_value = 1.0 / (1.0 + gl.exp(-beta_value))
-        if panel_rows == 16:
+        if OWN_VALUE_PANEL:
+            # View the existing shared row in panel-sized slices, then select
+            # this program's part of the value vector.
+            shared_panels = vectors.reinterpret(
+                gl.float32, [4 * panel_count, panel_rows], shared_layout
+            )
+            value_panels = (
+                shared_panels.index(2 * panel_count + value_split_idx).load(
+                    value_layout
+                ),
+            )
+        elif panel_rows == 16:
             value_panels = _kda_value_panels(vectors, D, value_layout)
         else:
             value_panels = ()
@@ -692,8 +731,11 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
             raw_pipe = raw_pipe + (prefetch_raw,)
     if STAGED_RECORDS > 0:
         gl.barrier()
-    for panel_idx in gl.static_range(panel_count):
-        if value_split_idx == panel_idx // panels_per_split:
+    for panel_idx in gl.static_range(1 if OWN_VALUE_PANEL else panel_count):
+        if OWN_VALUE_PANEL or value_split_idx == panel_idx // panels_per_split:
+            panel_begin = (
+                value_split_idx if OWN_VALUE_PANEL else panel_idx
+            ) * panel_rows
             if VALUE_SPLITS == 1:
                 panel_offsets = off_pipe[0]
                 running = raw_pipe[0]
@@ -711,7 +753,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                 else:
                     off_pipe = off_pipe[1:] + (off_pipe[-1],)
                     raw_pipe = raw_pipe[1:] + (raw_pipe[-1],)
-            elif panel_idx % panels_per_split == 0:
+            elif OWN_VALUE_PANEL or panel_idx % panels_per_split == 0:
                 panel_offsets = first_offsets
                 running = first_raw
             else:
@@ -753,7 +795,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                 d_head_stride,
                 d_pos_stride,
                 d_channel_stride,
-                panel_idx * panel_rows + panel_value_offsets,
+                panel_begin + panel_value_offsets,
                 key_offsets,
                 STAGED_RECORDS,
             )
@@ -783,7 +825,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                         output
                         + output_base
                         + token_offset * H * D
-                        + panel_idx * panel_rows
+                        + panel_begin
                         + panel_value_offsets,
                         panel_out.to(output.dtype.element_ty),
                         mask=token_offset < token_count,
@@ -793,7 +835,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                     + slot * u_slot_stride
                     + head_idx.to(gl.int64) * u_head_stride
                     + (start + token_offset) * u_pos_stride
-                    + (panel_idx * panel_rows + panel_value_offsets).to(gl.int64)
+                    + (panel_begin + panel_value_offsets).to(gl.int64)
                     * u_channel_stride,
                     delta,
                     mask=token_offset < token_count,

@@ -251,6 +251,10 @@ The gfx950 whole-head retained verify kernel assigns adjacent value rows to
 the same lanes. Eight lanes still share each row's key reduction.
 The verifier loads four taps together from contiguous convolution banks.
 
+For four-token gfx950 retained verify with eight V splits and inline gate
+projection, each program reads its own V16 panel from shared memory and
+loads its four convolution taps together when the tap bank is contiguous.
+
 GLM-5.3-Flash's KDA layer supplies its output gate, RMSNorm weight and epsilon
 through this descriptor. Its output projection consumes the backend's
 normalized result, including when the selected kernel applies the norm after
