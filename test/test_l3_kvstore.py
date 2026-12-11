@@ -29,6 +29,7 @@ from unittest import mock
 
 import pytest
 
+from tokenspeed.runtime.cache.l3 import identity as l3_identity
 from tokenspeed.runtime.cache.l3.config import (
     MooncakeStoreConfig,
     MooncakeStoreSettings,
@@ -424,7 +425,6 @@ class TestStorageKeyTest:
             ).startswith("local-")
 
     def test_checkpoint_id_keeps_each_shard_digest_with_its_shard(self):
-        from tokenspeed.runtime.cache.l3 import identity as l3_identity
 
         def checkpoint_id(payloads, workers):
             l3_identity._local_checkpoint_fingerprint.cache_clear()
@@ -786,8 +786,6 @@ class TestStorageKeyTest:
 
     def test_checkpoint_id_fingerprints_sharded_state_pattern_files(self):
         """Custom shard patterns must hash the files the loader would open."""
-
-        from tokenspeed.runtime.cache.l3 import identity as l3_identity
 
         with tempfile.TemporaryDirectory() as directory:
             with open(os.path.join(directory, "config.json"), "w") as handle:
@@ -1297,7 +1295,6 @@ class TestStorageKeyTest:
             )
 
     def test_local_fingerprint_is_cached_per_directory(self):
-        from tokenspeed.runtime.cache.l3 import identity as l3_identity
 
         l3_identity._local_checkpoint_fingerprint.cache_clear()
         with tempfile.TemporaryDirectory() as directory:
@@ -1328,7 +1325,6 @@ class TestStorageKeyTest:
     def test_checkpoint_id_fingerprints_object_store_versions_without_heavy_imports(
         self,
     ):
-        from tokenspeed.runtime.cache.l3 import identity as l3_identity
 
         uri = "gs://example-bucket/org/model"
         base_entries = (
