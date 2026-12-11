@@ -311,15 +311,25 @@ def test_empty_and_zero_input(small_case):
     assert torch.count_nonzero(run(plans[0], banks[0], x, ids, weights)) == 0
 
 
-def test_adaptive_route_geometry_graph(small_case):
-    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import sort_routes
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_adaptive_route_geometry_graph(small_case, enable_pdl):
+    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import (
+        apply_mxfp4_situ,
+        sort_routes,
+    )
 
-    plans, banks = small_case
+    _, banks = small_case
     x, ids, weights = inputs(1792)
-    run(plans[0], banks[0], x, ids, weights)
+
+    def launch():
+        return apply_mxfp4_situ(
+            x, banks[0], weights, ids, output=None, enable_pdl=enable_pdl
+        )
+
+    launch()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = run(plans[0], banks[0], x, ids, weights)
+        actual = launch()
     # Expected tile counts are ordered by physical capacity: 64, 128, 192, 256.
     for sizes, tile_counts in (
         ([448, 448, 448, 448, 448, 448, 448, 448], (0, 0, 0, 16)),
@@ -340,11 +350,13 @@ def test_adaptive_route_geometry_graph(small_case):
             route_ids = torch.repeat_interleave(torch.arange(8), torch.tensor(sizes))
             ids.copy_(route_ids.reshape(2, -1).T)
         x.copy_(torch.randn_like(x) * 0.2)
-        graph.replay()
-        if sizes is None:
-            torch.testing.assert_close(actual, torch.zeros_like(x), atol=0, rtol=0)
-        else:
-            assert_equivalent(actual, cubin(banks[1], x, ids, weights))
+        # Reuse the role-specific barriers with the same geometry on each replay.
+        for _ in range(2):
+            graph.replay()
+            if sizes is None:
+                torch.testing.assert_close(actual, torch.zeros_like(x), atol=0, rtol=0)
+            else:
+                assert_equivalent(actual, cubin(banks[1], x, ids, weights))
         counts = torch.stack(
             [
                 torch.bincount(

@@ -705,6 +705,10 @@ GEMMs derive input rows from the region base and the tile index. Each cluster
 processes the nonempty capacities using the same shared arena. Before a later
 pass can reuse that storage, the cluster finishes the current pass and each
 CTA invalidates its shared-memory pipeline and TMEM deallocation barriers.
+TMEM pointer retrieval, epilogue, and scheduler synchronization use
+`barrier_cta_sync` with explicit participating thread counts because only their
+assigned warps reach these barriers. This non-aligned primitive is supported in
+CUTLASS 4.8.0 and 4.9.0.
 
 The route counts are read on each CUDA Graph replay.
 FC1's expansion skips activation writes for padded dynamic rows and
