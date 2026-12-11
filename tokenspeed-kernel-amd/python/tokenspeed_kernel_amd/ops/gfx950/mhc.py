@@ -2042,9 +2042,11 @@ def prepare_gluon_mhc_shifted_weight_gfx950(weight: torch.Tensor) -> torch.Tenso
 
 
 def _mhc_shifted_splits(num_tokens: int, k_tiles: int, block_m: int) -> int:
-    """Return the smallest split count with an even tile count a split that
-    reaches the CTA target, or the largest valid count when the target is
-    unreachable."""
+    """Return the smallest split count that reaches the CTA target.
+
+    Each split must hold an even number of K tiles. When no valid count
+    reaches the target, return the largest valid count.
+    """
     row_blocks = triton.cdiv(num_tokens, block_m)
     divisors = [
         d for d in range(1, k_tiles + 1) if k_tiles % d == 0 and k_tiles // d % 2 == 0

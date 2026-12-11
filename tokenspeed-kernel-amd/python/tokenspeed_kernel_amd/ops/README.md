@@ -4689,7 +4689,7 @@ the old residual once.
   input, FP32 next pre, post and combination; the quantized variant adds
   group-32 E4M3 codes `[T, H]` and uint8 UE8M0 scales `[T, H / 32]`, rounded
   like `mhc_apply_pre_fp8_group32`.
-- Fewer than `SHIFTED_MIN_TOKENS` (4096) rows return None: there the boundary
+- Fewer than `SHIFTED_MIN_TOKENS` (4096) rows return `None`: there the boundary
   is latency bound and the unfused path overlaps its mixes with the sublayer.
 - The new residual and the collapse round like `mhc_post` and
   `mhc_apply_pre` (only the RMS reduction order differs, a rare one-ulp BF16

@@ -1254,6 +1254,43 @@ def test_packed_mhc_weights_survive_repeated_memory_release():
 
 
 @torch.inference_mode()
+def _check_shifted_mhc_weights_on_cuda():
+    from tokenspeed.runtime.models.deepseek_v41 import DeepseekV41DecoderLayer
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        layer = SimpleNamespace(
+            ffn_norm=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            hc_attn_fn=torch.randn(24, 4 * 5120, device="cuda") * 0.01,
+            hc_ffn_fn=torch.randn(24, 4 * 5120, device="cuda") * 0.01,
+            hc_attn_shifted_weight=None,
+            hc_ffn_shifted_weight=None,
+        )
+        DeepseekV41DecoderLayer.prepare_shifted_mhc_weights(layer)
+    if layer.hc_attn_shifted_weight is None:
+        return
+    buffers = (layer.hc_attn_shifted_weight, layer.hc_ffn_shifted_weight)
+    snapshots = [(b, b.data_ptr(), b.cpu()) for b in buffers]
+    for _ in range(2):
+        # A weight update refreshes the buffers in place.
+        DeepseekV41DecoderLayer.prepare_shifted_mhc_weights(layer)
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert _ordinary_cuda_bytes() == 0
+        saver.resume(tag="weights")
+        for tensor, pointer, reference in snapshots:
+            assert tensor.data_ptr() == pointer
+            torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+
+
+def test_shifted_mhc_weights_survive_repeated_memory_release():
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    _run_with_cuda_memory_saver(_check_shifted_mhc_weights_on_cuda, timeout=180)
+
+
+@torch.inference_mode()
 def _check_gdn_prefill_state_pages_on_cuda():
     from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
     from tokenspeed_kernel.ops.attention.gdn.triton import prepare_prefill_state_inputs
