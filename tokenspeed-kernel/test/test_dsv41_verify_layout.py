@@ -527,11 +527,11 @@ def test_select_verify_budget_matches_policy_and_edge_cases():
         slot_list,
         ctx_list,
         *,
+        slots_dtype,
         padded_bs=8,
         adv=12,
         min_bs=2,
         min_gain=0.02,
-        slots_dtype=torch.int32,
     ):
         # Trailing padded slots hold non-finite poison ignored past bs.
         all_slots = torch.tensor(
@@ -570,21 +570,21 @@ def test_select_verify_budget_matches_policy_and_edge_cases():
 
     # Poison unused tail row to verify padded_bs > bs skips tail slots.
     latest[slots_total - 1] = float("nan")
-    check(list(range(8)), [4000] * 8)
+    check(list(range(8)), [4000] * 8, slots_dtype=torch.int32)
     check(list(range(8)), [4000] * 8, slots_dtype=torch.int64)
-    check([0, 1, 4, 5, 6], [100, 200, 300, 8180, 128])
+    check([0, 1, 4, 5, 6], [100, 200, 300, 8180, 128], slots_dtype=torch.int32)
     check([0, 1, 4, 5, 6], [100, 200, 300, 8180, 128], slots_dtype=torch.int64)
-    check([0, 1, 4, 5, 6], [100, 200, 300, 8181, 128])
+    check([0, 1, 4, 5, 6], [100, 200, 300, 8181, 128], slots_dtype=torch.int32)
     # Uncalibrated upper bound -> native full width (8 * 6 = 48).
-    check([0, 1, 4, 5], [100, 200, 300, 32760])
+    check([0, 1, 4, 5], [100, 200, 300, 32760], slots_dtype=torch.int32)
     # Below min_batch_size or zero seq_len -> native full width.
-    check([0], [500], min_bs=2)
-    check([0, 1], [500, 0])
+    check([0], [500], min_bs=2, slots_dtype=torch.int32)
+    check([0, 1], [500, 0], slots_dtype=torch.int32)
     # Empty batch -> full width, [0, 0] bounds.
-    check([], [])
+    check([], [], slots_dtype=torch.int32)
     # Non-finite active slot -> native full width.
     latest[2, 3] = float("inf")
-    check([0, 1, 2, 3], [500] * 4)
+    check([0, 1, 2, 3], [500] * 4, slots_dtype=torch.int32)
 
     for empty_ranges, empty_native, empty_caps, empty_step in (
         (prof_ranges[:0], prof_native[:0], prof_caps, prof_step[:0]),
