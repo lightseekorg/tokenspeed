@@ -693,7 +693,7 @@ def gluon_fp8_packed_small_stage2_gfx950(
     K: gl.constexpr,
     N: gl.constexpr,
     TOPK: gl.constexpr,
-    REUSE_ROUTE_IDS: gl.constexpr = False,
+    REUSE_ROUTE_IDS: gl.constexpr,
 ):
     BLOCK_M: gl.constexpr = 16
     BLOCK_N: gl.constexpr = 128
