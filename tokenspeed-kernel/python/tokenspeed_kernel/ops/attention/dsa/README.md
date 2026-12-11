@@ -98,7 +98,7 @@ length. Selectors are tried in this order:
   `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
   with unit column stride, a 16-byte aligned base and rows padded to four
   (FP32) or eight (BF16) elements; DeepGEMM's padded rows are widened.
-- On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
+- On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 4096`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster
   variant of its survivor capacity before CUDA-graph capture; later batch
@@ -623,25 +623,36 @@ forward and bitwise numerics keep the separate launches.
 
 ## Row top-k selection in CuTe DSL (`_cute_dsl/deep_select.py`)
 
-`deepselect_topk(scores, ends, topk, capacity=..., cluster_size=...)` selects
-the `topk` largest entries of every FP32 row and returns their unsorted
-column indices and values. It is an in-tree CuTe DSL rendition of the
-DeepSeek DeepSelect algorithm for Hopper, where the upstream package ships no
-cubin; the V4.1 indexer uses it on sm90 for both row selection and
-block-maxima selection.
+`deepselect_topk(scores, ends, topk, capacity=..., cluster_size=..., sorted_index=..., return_values=...)`
+selects the `topk` largest entries of every FP32 row and returns their column
+indices (and optionally their values). It is an in-tree CuTe DSL rendition of
+the DeepSeek DeepSelect algorithm for Hopper, where the upstream package ships
+no cubin; the V4.1 indexer and DSA DCP selector use it on sm90.
 
 Contract:
 
 - `scores` is CUDA FP32 `[rows, width]` with unit column stride, a row
   stride that is a multiple of 4 elements, and a 16-byte aligned base;
   `ends` is int32 `[rows]` and bounds each row (clamped to `[0, width]`).
-- `capacity` is the compiled survivor capacity (512, 1024, or 2048) and
+  Per-row global base pointers advance in int64 once per CTA so matrices
+  exceeding 2^31 elements do not overflow int32 offsets.
+- `capacity` is the compiled survivor capacity (512, 1024, 2048, or 4096) and
   bounds `topk`; `capacity_for` gives the smallest one that serves a `topk`.
-- A row with `ends[r] <= topk` yields `0 .. ends[r]-1` then `-1` slots
-  scoring `-inf`. Otherwise every slot is a distinct index below `ends[r]`.
-  Ties at the k-th value break arbitrarily but deterministically, so `-inf`
-  masking may be selected when fewer than `topk` finite entries exist;
-  consumers filter by value. NaN entries are never selected and leave `-1`.
+- `sorted_index` and `return_values` are explicit keyword-only parameters with
+  no defaults. When `sorted_index=False`, indices are unsorted and a shortcut
+  row (`ends[r] <= topk`) yields `0 .. ends[r]-1` with NaN entries left as
+  `-1` in place, followed by `-1` slots scoring `-inf`. When
+  `sorted_index=True`, valid indices are strictly ascending across all row
+  lengths and all `-1` placeholders (including NaNs in shortcut rows) are
+  compacted to the tail. When `return_values=False`, the compiled kernel omits
+  the value tensor argument entirely, returns `(indices, None)`, and rejects a
+  non-`None` `values` buffer.
+- Ties at the k-th value break arbitrarily but deterministically for a given
+  `(capacity, cluster_size)`, so `-inf` masking may be selected when fewer
+  than `topk` finite entries exist; consumers filter by value. NaN entries are
+  never selected and yield `-1`. Under batch-invariant envelopes such as
+  `rl-bitwise`, callers must pin a fixed `cluster_size=1` so tie breaking does
+  not depend on batch size.
 - `cluster_size` in `{1, 2, 4, 8}` splits a row across a thread-block
   cluster (non-leader CTAs ship their survivors to the leader over
   distributed shared memory). `choose_cluster_size` picks it: rows of at
@@ -650,15 +661,27 @@ Contract:
   a call may pick must be compiled with `warmup` before CUDA-graph capture.
 
 Algorithm per CTA: an 8-bit radix select over order-preserving keys selects
-the first 8192 entries (the row's in-order tail of up to 4096 entries plus
-the first pseudo-randomly ordered 512-entry segments) exactly and sets the
-running threshold; the remaining segments stream through a three-stage
-`cp.async.bulk` ring, and the CTA appends only entries above the threshold
-as `(index, value)` pairs; once 4032 candidates accumulate, and once more at
-the end, a radix select over survivors plus candidates re-selects `k` pairs
-and raises the threshold. Per-pass histograms send non-matching keys to a
-sink slot so the passes stay branch-free; one warp locates the pivot bucket
-while the others wait, since the search is a latency chain.
+the first round (the row's in-order tail of up to 4096 entries plus the first
+pseudo-randomly ordered 512-entry segments) exactly and sets the running
+threshold; the remaining segments stream through a `cp.async.bulk` ring
+(3 stages for capacities up to 2048; 2 stages with 512 threads and a 3968-slot
+compaction threshold for capacity 4096, which supports `cluster_size` 1 and 2
+within Hopper's 227 KiB dynamic shared-memory limit), appending only entries
+above the threshold as `(index, value)` pairs; once the threshold of candidates
+accumulates, and once more at the end, a radix select over survivors plus
+candidates re-selects `k` pairs and raises the threshold. Single-round
+single-CTA rows (`end <= 8192`) skip the second survivor buffer and TMA barrier
+setup. Per-pass histograms send non-matching keys to a sink slot so the passes
+stay branch-free; one warp locates the pivot bucket while the others wait,
+since the search is a latency chain. When `sorted_index=True`, rank 0 sorts the
+unique winning indices in shared memory before writeback: widths up to
+`incoming_slots * 64` (778K+ entries) reuse the dead candidate buffer as a
+bitset (using 16-bit half-word splits up to 8192 entries and register-cached
+word extraction up to 32768 entries) and the dead ring buffer as a direct FP32
+value map (up to 24K/16K columns) or `uint16` index-to-survivor-slot map (up to
+49K/32K columns) to avoid global-memory value re-reads, while wider rows
+dispatch on the host to a separately compiled 8-bit LSD radix sort kernel so
+the fast path keeps zero stack spills.
 
 An initial window with fewer than `k` real entries keeps a negative-infinite
 threshold until reconstruction. Its local minimum is not a valid k-th value:

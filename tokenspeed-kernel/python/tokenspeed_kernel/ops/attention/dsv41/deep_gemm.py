@@ -912,7 +912,12 @@ def _warmup_hopper_indexer(heads: int, device: torch.device, enable_pdl: bool) -
     )
     # The selector compiles on first use, which cannot happen inside a capture:
     # compile every cluster variant of both selection capacities up front.
-    row_select.warmup((_ROW_CAPACITY, _BLOCK_CAPACITY), device)
+    row_select.warmup(
+        (_ROW_CAPACITY, _BLOCK_CAPACITY),
+        device,
+        sorted_index=False,
+        return_values=True,
+    )
 
 
 def _hopper_api(queries):
@@ -1045,7 +1050,13 @@ def _select(scores, k, capacity, destination, lengths, candidates=None, ends=Non
         scores.shape[0], scores.shape[1], capacity, platform.sm_count
     )
     indices, values = row_select.deepselect_topk(
-        scores, ends, width, capacity=capacity, cluster_size=cluster_size
+        scores,
+        ends,
+        width,
+        capacity=capacity,
+        cluster_size=cluster_size,
+        sorted_index=False,
+        return_values=True,
     )
     # Null blocks resolve to negative ids; their -inf score drops them below.
     _finish_topk(values, indices, destination, lengths, candidates)
@@ -1279,6 +1290,8 @@ def _candidate_topk(scores, topk):
         min(topk, scores.shape[1]),
         capacity=_ROW_CAPACITY,
         cluster_size=cluster,
+        sorted_index=False,
+        return_values=True,
     )
     if indices.shape[1] < topk:
         padding = (0, topk - indices.shape[1])
