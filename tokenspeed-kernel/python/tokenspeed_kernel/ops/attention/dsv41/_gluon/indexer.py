@@ -151,6 +151,12 @@ def _gather_block_logits(
     width,
     BLOCKS: tl.constexpr,
 ):
+    # Compact a query row's selected blocks: block slot s of the row (a block
+    # id of logits, -1 for padding) fills out[s * 8 : s * 8 + 8] with that
+    # block's 8 logits. A padding block or a column at or past the row's visible
+    # length (capped at width) stores -inf. Slots at or past num_blocks are
+    # neither read nor written. out is [queries, num_blocks * 8] FP32 and is
+    # fully overwritten.
     query = tl.program_id(0).to(tl.int64)
     slots = tl.program_id(1) * BLOCKS + tl.arange(0, BLOCKS)
     in_range = slots < num_blocks

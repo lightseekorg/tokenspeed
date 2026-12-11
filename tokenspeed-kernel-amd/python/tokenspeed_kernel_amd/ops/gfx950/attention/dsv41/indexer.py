@@ -889,6 +889,9 @@ _GROUP_ROWS = gl.constexpr(6)
 _GROUP_TILE = gl.constexpr(64)
 _GROUP_HEADS = gl.constexpr(32)
 _GROUP_STAGES = gl.constexpr(2)
+# Per-device resident waves of the grouped and candidate scorers. They come from
+# the register and LDS use of the first compiled launch; later launches reuse
+# them to size the grid.
 _GROUP_SLOTS = {}
 _CAND_STAGES = gl.constexpr(3)
 _CAND_SLOTS = {}
@@ -2060,9 +2063,7 @@ def _select_top_digit_pass(
     row,
     width,
     take,
-    hist_smem,
     copies_smem,
-    ones,
     d,
     SHIFT: gl.constexpr,
     BLOCK: gl.constexpr,
@@ -2360,9 +2361,7 @@ def select_program(
         row,
         width,
         take,
-        hist_smem,
         key_smem.reinterpret(gl.int32, [BINS * COPIES], SL),
-        ones,
         d,
         TOP,
         BLOCK,
