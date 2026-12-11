@@ -2805,6 +2805,10 @@ The rows it re-feeds carry `extend_replay_lens_cpu` down the extend bundle
   shared rows therefore stay exactly what the first computation produced;
   only the private groups are rewritten.
 
+DeepSeek V4.1 engines that serve prefill reserve one BF16 KV gather buffer
+when binding the cache pool and reuse it across layers. The standalone decode
+role uses paged KV. Its recipe and pool binding both use zero prefill KV rows.
+
 The same backend narrows the CED decoder to each request's prompt tail
 (`decoder_view()`); the decoder's SWA rows are decode-only state and, being
 in the replayable group, are never expected from a hit either. Decoder SWA

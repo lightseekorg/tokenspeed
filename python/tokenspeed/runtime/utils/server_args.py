@@ -3878,12 +3878,9 @@ class ServerArgs:
                 "Engram group shards need --engram-group-size >= 2 and --engram-group-store"
             )
         if self.device == "npu":
-            if (
-                self.engram_group_size != self.mapping.nprocs_per_node
-                or self.mapping.nnodes != 1
-            ):
+            if self.engram_group_size != self.mapping.world_size:
                 raise ValueError(
-                    "Ascend Engram shards require one engine in one scale-up domain"
+                    "Ascend Engram shards require one group containing all engine ranks"
                 )
             if (
                 self.engram_group_store is not None

@@ -151,6 +151,11 @@ NPU graph task updates and replay run in inference mode because they write the
 output tensors allocated during capture. This applies to active and idle DP
 ranks; callers need not establish an inference context.
 
+DeepSeek V4.1 DSpark can use a fixed proposal count from one through the
+checkpoint block size. The draft evaluates that many rows per request. The
+target verifies those proposals plus the anchor in both eager and graph mode.
+Omitting the width uses the full trained block.
+
 ### Whole-graph draft overlap
 
 Decode graphs of an eligible configuration carry an external event
@@ -2133,6 +2138,9 @@ DFlash selects each proposal independently. Eager idle ranks join the same colle
 The target and drafter keep the same head storage, so no additional full head
 is retained when cache capacity is profiled. Persistent head-group walk and
 gather scratch use the memory saver's workspace region.
+On Ascend 950, V4.1 DSpark and its target project the shared BF16 vocabulary
+weights directly into FP32 logits with the registered GEMM when the numerics
+envelope allows it. The draft Markov walk consumes those FP32 logits.
 DFlash2 retains a replicated head for its rank-local candidate selector.
 
 Draft heads with uniform, unpadded vocabulary shards select shard-local
