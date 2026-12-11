@@ -15,8 +15,7 @@ the same producer for B>8."""
 import cutlass
 import cutlass.cute as cute
 from cutlass import Constexpr, Float32, Int64, Uint8, Uint32, Uint64
-
-from ..common.primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     add_rn,
     alloc,
     at,
@@ -41,7 +40,7 @@ from ..common.primitives import (
     view,
     wait,
 )
-from ..common.twoshot import push
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.twoshot import push
 
 
 def pack8(values, policy="plain"):

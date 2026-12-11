@@ -22,8 +22,7 @@ __all__ = [
 import numpy as np
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
-
-from .jit import (
+from tokenspeed_kernel.thirdparty.msa.jit import (
     _PACK_FACTORS,
     _dlpack_dtype_code,
     get_fmha_variant,
@@ -31,7 +30,10 @@ from .jit import (
     get_reduction_module,
     get_sparse_topk_module,
 )
-from .sparse_fmha_adapter import sparse_fmha, sparse_fmha_plan
+from tokenspeed_kernel.thirdparty.msa.sparse_fmha_adapter import (
+    sparse_fmha,
+    sparse_fmha_plan,
+)
 
 _np_staging = np.empty(4096 * 1024, dtype=np.int32)
 _np_staging_offset = 0

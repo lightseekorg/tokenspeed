@@ -53,8 +53,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils import ClcDynamicPersistentTileScheduler
 from quack import copy_utils, layout_utils
 from quack.cute_dsl_utils import ParamsBase
-
-from .fmha_bias_helper import (
+from tokenspeed_kernel.ops.attention.rmha._cute_dsl.fmha_bias_helper import (
     MASK_TAKES_AUX_TENSORS,
     AttentionMask,
     BlockInfo,
