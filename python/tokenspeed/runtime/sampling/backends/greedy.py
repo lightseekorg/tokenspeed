@@ -109,7 +109,13 @@ def _verify_chain_greedy(
     batch_size: int,
     num_draft_tokens: int,
     active_mask: torch.Tensor | None = None,
+    *,
+    count_bonus_token: bool,
 ) -> None:
+    """Verify each greedy chain. ``accept_token_num`` gets the accepted
+    drafts, plus the bonus token with ``count_bonus_token`` (the fused Triton
+    verifier then counts it in its own launch). ``active_mask`` limits every
+    write, the bonus count included, to its rows."""
     if active_mask is not None and (
         active_mask.shape != (batch_size,)
         or active_mask.dtype != torch.bool
@@ -133,6 +139,7 @@ def _verify_chain_greedy(
             candidates=candidates,
             target_sampled=target_predict,
             write_rejected_targets=True,
+            count_bonus_token=count_bonus_token,
             active_mask=active_mask,
         )
         return
@@ -150,6 +157,8 @@ def _verify_chain_greedy(
             batch_size=batch_size,
             num_draft_tokens=num_draft_tokens,
         )
+        if count_bonus_token:
+            accept_token_num += 1
         return
 
     if candidates.is_cuda:
@@ -169,6 +178,7 @@ def _verify_chain_greedy(
             candidates=candidates,
             target_sampled=target_predict,
             write_rejected_targets=True,
+            count_bonus_token=count_bonus_token,
         )
         return
 
@@ -182,6 +192,8 @@ def _verify_chain_greedy(
         num_draft_tokens=num_draft_tokens,
         active_mask=active_mask,
     )
+    if count_bonus_token:
+        accept_token_num += 1 if active_mask is None else active_mask.to(torch.int32)
 
 
 def verify_packed_chain_greedy(
@@ -248,6 +260,7 @@ def verify_packed_chain_greedy(
         expanded,
         bs,
         width,
+        count_bonus_token=False,
     )
     accept_length.copy_(torch.minimum(accept_length + 1, lengths))
     unused = columns >= accept_length[:, None]
@@ -396,6 +409,7 @@ class GreedySamplingBackend(SamplingBackend):
                 target_predict=target_predict,
                 batch_size=bs,
                 num_draft_tokens=num_tokens_per_req,
+                count_bonus_token=True,
             )
             # Retain normal verification cost before forcing benchmark acceptance.
             if self.config.synthetic_acceptance_length is not None:
@@ -408,8 +422,8 @@ class GreedySamplingBackend(SamplingBackend):
                     accept_index,
                     accept_length,
                 )
-
-            accept_length += 1
+                # The synthetic lengths count accepted drafts alone.
+                accept_length += 1
 
         # TP-rank sync on the full verify-output triple, mirrors
         # FlashInferSamplingBackend.verify. Per-rank argmax / accept-length

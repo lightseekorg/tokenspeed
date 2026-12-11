@@ -170,7 +170,7 @@ def _capture(backend, bucket, batch_sizes, forward, dummy):
         prefill_graph_capture_batch_sizes=batch_sizes,
     )
     owner.disable = False
-    owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None
+    owner.coordinated_dp_size, owner.num_warmup, owner._pool = 1, 1, None
     owner.capture_buckets, owner.decoder_buckets = [bucket], []
     owner._handoff_storage, owner._outputs = {}, None
     owner._captures = {}
@@ -321,6 +321,9 @@ def test_outer_graph_replays_gdn_lengths_pages_and_states(batch_size):
         for actual_bs in (3, 1, 2, 3):
             cases.append(([64 + i for i in range(actual_bs)], [50303] * actual_bs))
             cases.append(([837] + [128] * (actual_bs - 1), [50303] * actual_bs))
+        # Rows long enough for a scan to split them into time groups, beside
+        # unused request slots: the split must follow the live lengths only.
+        cases.extend([([1700], [50303]), ([400, 1600], [0, 50303])])
     cases.append(([1] * batch_size, [0] * batch_size))
 
     def dummy(bucket, bs):
@@ -652,6 +655,7 @@ def test_qwen4_exp_composite_captures_gdn_inline_around_full_attention():
     from tokenspeed.runtime.execution.breakable_cuda_graph import (
         BreakableCapture,
         active_forward,
+        break_point,
     )
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
@@ -735,9 +739,13 @@ def test_qwen4_exp_composite_captures_gdn_inline_around_full_attention():
             None, None, None, None, None, ForwardMode.EXTEND, 1, **kwargs
         )
 
+    # The full-attention layer's break belongs to the model-facing
+    # PagedAttention.attend; the hybrid backend breaks only GDN layers.
+    attend = break_point(root.forward)
+
     def forward():
         first = gdn_layer(0)
-        attended = root.forward(
+        attended = attend(
             first.flatten(1) * 1,
             None,
             None,

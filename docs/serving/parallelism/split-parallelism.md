@@ -260,6 +260,43 @@ x-correlation-id`. The gateway reads the key only from the headers that
 deprecated and ignored, since every rank already registers as a worker, and
 `--grouped-dp-sticky` has no effect on such workers.
 
+## Full replicas under attention DP
+
+`--data-parallel-size` sets the number of attention-DP ranks. Alone, it
+replicates attention, the dense layers and the LM head. It splits each MoE
+layer over the ranks, because `--moe-tp-size` defaults to the stage world.
+Every MoE layer then gathers the ranks' tokens and scatters the result back.
+Every forward of every rank runs in step with the others. That saves expert
+memory and costs throughput per GPU.
+
+When the model fits on one GPU, make each rank a full replica instead:
+
+```bash
+tokenspeed serve <model> \
+  --tensor-parallel-size 1 --data-parallel-size <DATA_PARALLEL_SIZE> \
+  --moe-tp-size 1 \
+  --max-num-seqs <TOTAL_REQUESTS>
+```
+
+Replace the following:
+
+- `<model>`: your model ID or local path.
+- `<DATA_PARALLEL_SIZE>`: the number of full-replica ranks, one per GPU.
+- `<TOTAL_REQUESTS>`: `<DATA_PARALLEL_SIZE>` multiplied by the number of
+  concurrent requests that each rank serves, as one integer. For example, 4
+  ranks at 32 requests each give 128.
+
+No layer is then split across the ranks
+(`Mapping.requires_forward_coordination` is false): the ranks exchange nothing
+in a forward and the control plane does not keep their rounds in step, so one
+rank's prefill does not pause another rank's decode. Each rank selects,
+captures and replays its decode and prefill CUDA graphs from its own batch,
+exactly like a single-GPU server, and takes the options a single-GPU server
+takes (for example `--decode-monokernel`). A model with a vocabulary-sharded
+side table needs that table whole on each rank as well (Qwen4-Exp:
+`--ple-table-layout attn_tp_sharded`). A shared Mooncake L3 namespace still
+has the ranks agree their flushes.
+
 ## Identify scheduler ranks
 
 Scheduler process names in `ps` include their parallel ranks, for example

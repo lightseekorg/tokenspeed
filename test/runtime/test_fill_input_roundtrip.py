@@ -247,6 +247,73 @@ def test_shorter_chunk_clears_previous_token_tail(buffers):
     assert ib.input_ids_buf[total:].tolist() == [1] * (ib.max_num_tokens - total)
 
 
+def test_every_padding_tail_is_reset_past_the_live_rows(buffers):
+    """A graph replays at a padded size and reads the padded rows, so a step
+    leaves each buffer's padding value past its live tokens and requests,
+    whatever a larger step wrote there before."""
+    ib, runtime = buffers
+    scheduler = _scheduler(token_budget=8, mixed=False)
+    _submit(scheduler, "a", list(range(300, 312)))
+    op = scheduler.next_execution_plan().forward[0]
+    tails = (
+        ib.input_ids_buf,
+        ib.positions_buf,
+        ib.mrope_positions_buf,
+        ib.input_lengths_buf,
+        ib.req_pool_indices_buf,
+        ib.state_write_req_pool_indices_buf,
+        ib.seq_lens_buf,
+    )
+    for buffer in tails:
+        buffer.fill_(-99)
+
+    total = _fill(ib, runtime, op)
+
+    assert total == 8 and len(op.request_ids) == 1
+    assert ib.input_ids_buf[total:].tolist() == [1] * (MAX_TOKENS - total)
+    assert ib.positions_buf[total:].tolist() == [0] * (MAX_TOKENS - total)
+    assert not ib.mrope_positions_buf[:, total:].any()
+    assert ib.input_lengths_buf[1:].tolist() == [0] * (MAX_TOKENS - 1)
+    assert ib.req_pool_indices_buf[1:].tolist() == [0] * (MAX_BS - 1)
+    assert ib.state_write_req_pool_indices_buf[1:].tolist() == [PAD_POOL] * (MAX_BS - 1)
+    assert ib.seq_lens_buf[1:].tolist() == [1] * (MAX_BS - 1)
+    assert ib.input_ids_buf[:total].tolist() == list(range(300, 308))
+
+
+def test_warmup_resets_every_padding_tail_and_keeps_cache_lengths(buffers):
+    """Startup warmup compiles the input kernels on scratch tensors and
+    leaves the buffers at their padding values from row 0, whatever the dummy
+    extends wrote, without touching the valid cache lengths."""
+    ib, runtime = buffers
+    if torch.device(ib.device).type != "cuda":
+        pytest.skip("warmup launches GPU kernels only")
+    tails = (
+        ib.input_ids_buf,
+        ib.positions_buf,
+        ib.mrope_positions_buf,
+        ib.input_lengths_buf,
+        ib.req_pool_indices_buf,
+        ib.state_write_req_pool_indices_buf,
+        ib.seq_lens_buf,
+    )
+    for buffer in tails:
+        buffer.fill_(-99)
+    valid_cache_lengths = torch.tensor([0, 7, 13], dtype=torch.int32, device="cuda")
+    before = valid_cache_lengths.clone()
+
+    ib.warmup_kernels(valid_cache_lengths)
+    torch.cuda.synchronize()
+
+    assert torch.equal(valid_cache_lengths, before)
+    assert ib.input_ids_buf.tolist() == [1] * MAX_TOKENS
+    assert not ib.positions_buf.any()
+    assert not ib.mrope_positions_buf.any()
+    assert not ib.input_lengths_buf.any()
+    assert not ib.req_pool_indices_buf.any()
+    assert ib.state_write_req_pool_indices_buf.tolist() == [PAD_POOL] * MAX_BS
+    assert ib.seq_lens_buf.tolist() == [1] * MAX_BS
+
+
 def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     """A graph replays padded rows too; their state writes land on the sink
     row, whatever a previous, larger batch left in the buffer."""

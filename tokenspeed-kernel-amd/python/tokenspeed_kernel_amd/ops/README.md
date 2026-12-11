@@ -2743,7 +2743,12 @@ increasing order rather than by score.
   `max_partial_bytes`, reusing one scratch buffer, so it selects exactly what
   the two kernels above select over all rows. A budget below one row of
   scores is an error. Larger budgets mean fewer, fuller launches; the
-  `logits` path, which scores all rows at once, is the limiting case.
+  `logits` path, which scores all rows at once, is the limiting case. The
+  registered `qsa_block_topk_stream` raises the caller's budget to 1.5 GiB: the
+  selection is one program per row and each CU keeps about 32 KB of loads in
+  flight, so a 32 MiB chunk over a 512k-token context (85 rows) leaves most CUs
+  idle and selects 5x slower per row than a 4096-row chunk, with a launch
+  count that grows with the context.
 
 ### gfx1250 MLA decode
 
@@ -3375,9 +3380,14 @@ output).
   state is FP32 K-last, as the Triton op returns it. `output_h` is not
   supported; optional state checkpoints (`GdnStateCheckpoints`) are stored
   from inside the walk.
-- The chunk plan is the Triton op's `prepare_chunk_indices`, which reads the
-  runtime's host chunk-count hint instead of synchronizing. Token, sequence,
-  chunk, time-group counts and the checkpoint interval are runtime values.
+- `cu_seqlens` is read on device only. Every launch is sized from the packed
+  token extent `T` and the sequence count `N` (the tensor shapes), never from
+  the live lengths, so a CUDA graph captured at one `(T, N)` replays any
+  bounds of that shape; this is what puts the kernel on the
+  `gdn_chunk_prefill_capturable` list. Rows past the last bound are neither
+  read nor written (their output rows are left unset).
+- Token, sequence, chunk, time-group counts and the checkpoint interval are
+  runtime values; row blocks, warp counts and the CU count are compile-time.
 
 #### Algorithm
 
@@ -3390,6 +3400,63 @@ and writes the output in the same pass, so per-chunk states and new values
 never reach memory. Q/K stay per key head: the decays are applied to the new
 values (`e^(gc_last - gc)`) and to the output rows (`e^gc`), not to Q/K. Few
 long sequences use the KDA time-group split (summary, chain, walk).
+
+#### Planning from the shape, deciding on device
+
+A one-program-per-64-chunks plan kernel reads the bounds on device and
+writes the launch's plan: the `(sequence, local chunk)` of every packed chunk
+(sequence -1 past the live ones) and, when the shape can split, each
+sequence's time groups and long rank and the sequence of each long rank. Its
+grid is `ceil((ceil(T / 64) + N - 1) / 64)`; a lane holds one chunk slot,
+the bounds are read a lane per sequence in blocks of 64 and the block's
+chunk ends broadcast to every lane, which counts the sequences ending at or
+before its slot. The prepare grid covers `ceil(T / 64) + N - 1` chunks, which
+bounds the chunks of any lengths summing to at most `T`, head-major, so the
+programs past the live chunks come last; each reads its chunk from the plan
+with two scalar loads, as the host-bounds path reads its chunk index, and
+those past the live chunks exit. Chunks are counted from each sequence's own
+start, as before, so padding never moves a chunk boundary.
+
+Whether a sequence splits into time groups, and into how many, is decided
+per sequence on device: a sequence of at least 24 chunks gets
+`min(CUs // (long * HV), chunks // 4, 32)` groups, `long` being the number of
+such sequences, when that is at least 4 (and, if the unsplit walk of the
+long sequences already fills three quarters of the CUs, only from 48
+chunks). It depends on the long sequences' lengths alone, so a sequence gets
+the same split, and the same bits, in any token extent or sequence count
+that holds it: an unpadded eager forward, a bucket-padded one and a graph
+replay agree bit for bit. The host only bounds the split from `(T, N)` to
+size the grids and the group storage (`_split_bounds`); the storage is
+indexed by the rank among long sequences, so it holds at most
+`CUs // 4 // HV` of them. The walk's planes are group 0 of every (sequence,
+value head), from its initial state, then groups 1 and up of each long rank;
+the summary and chain programs are (long rank, value head) planes. Programs
+past the long sequences or a sequence's groups exit after two or three
+scalar loads of the plan. The row block of the walk still follows `(T, N)`;
+it changes which programs compute a value row, not its arithmetic. A walk
+that may split takes half-height row blocks only while the half blocks of
+every plane (sequence, value head) fit the CUs: each plane walks at least
+one group, so past that the extra programs queue instead of filling idle
+CUs.
+
+Measured against a host-computed chunk index (Qwen3.8-Flash-Next TP1, 48
+value heads, BF16 state, graph replay, cold L2, MI350X), the prepare kernel
+reading the plan matches it. Programs that scanned the bounds themselves
+cost 5 us of a 16 x 256-token prefill (a vector load, a wave prefix sum and
+reductions on each program's critical path, against two scalar loads) and
+380 us of a 256 x 16-token one; programs past the live chunks cost 3-7 us
+more interleaved with live ones (chunk-major grid) than after them. A walk
+whose group-0 programs load their initial state only after the plan's
+scalar round trip cost the 256 x 16-token prefill 20 us. What device
+planning still pays is kernel boundaries: one costs 2.3 us in a replayed
+graph even for an empty kernel (and the branches of a forked capture run one
+after the other), the plan kernel 4-6 us with its cold read of the bounds,
+and a shape that can hold a split (from about 3000 tokens at 48 value heads)
+launches the summary and chain kernels even when no sequence splits,
+3-5 us together. A 4 x 1024, 8 x 512 or 16 x 256-token prefill therefore
+takes 221, 227 and 225 us against 213, 215 and 210 us with a host chunk
+index; one sequence of 4096, 16384 or 65536 tokens 275, 965 and 3783 us
+against 278, 985 and 3974 us, and 256 x 16 tokens 774 against 767 us.
 
 ### KDA chunked prefill (gfx950 / gfx1250)
 
@@ -4127,7 +4194,17 @@ callers that defer the finalize (Muse Spark), so callers that finalize, such as
 GLM-5.3 at TP4, take this kernel, which runs their MoE block faster. That
 kernel is several times further from the checkpoint semantics below (relative
 RMS error 3.1% vs 0.17% on random TP4-shaped experts), so the switch changes
-TP4 outputs.
+TP4 outputs. A caller that defers the finalize at EP1 and 512 intermediate
+values a rank also takes this kernel at every hidden size but 4096: cold, with
+256 experts and top-8, the EP kernel took 1.1-1.8 times as long at 1-256 rows
+of hidden 2048, 3072, 6144 and 8192. At 4096-8192 rows it took 1.05-1.08
+times as long at hidden 2048, 3072 and 6144. The hidden 8192 series ends at
+256 rows.
+Hidden 4096 keeps the EP kernel (1.26-1.59 times at 8-64 rows, 1.01 at 4096)
+because Muse Spark at TP8 hands it prequantized rows and a deferred
+destination and its layer monokernel reads that kernel's weight layout. At
+4096 intermediate values a rank the EP kernel is the faster one from 200 rows
+(0.49 times there, 0.27 at 4096 rows), so it keeps every hidden size.
 
 #### Contract
 
@@ -4203,6 +4280,15 @@ performance choice by batch size and expert width.
   each slice's rows stay cached; the result is unchanged.
 - **Fused shared expert.** Its rows lead the routed rows in every stage, so
   they start first and spread over all XCDs.
+  The Qwen3.5/Qwen4 MoE block hands its MXFP4 shared expert to the launch
+  (`Qwen3_5MoeSparseMoeBlock.fuse_shared_expert`) and takes the shared rows
+  from the deferred output for its sigmoid-gated finalize, so the two dense
+  shared-expert launches of every layer are gone. Qwen4-35B-A3B TP1 with MTP
+  on MI350X (graph mode, two rounds with the GPUs swapped), decode cycle:
+  5.09 to 4.77 ms at 1 request, 6.88 to 6.56 at 8, 10.33 to 10.03 at 32 and
+  13.66 to 13.22 at 64. The launch gets its own copy of the shared weights
+  (1.5 MB a layer); the dense projections stay as loaded for the decode
+  monokernel, which reads them itself.
 
 Alternatives that produced the same bits but ran slower were dropped: one
 launch for both decode stages, combining inside the down GEMM, folding the
@@ -4783,7 +4869,12 @@ never reaches memory.
 #### Contract
 
 - Contiguous FP16/BF16 `normalized [rows, 4 * H]`, fused down/inject weight
-  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`. Decode batches need
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`. Decode batches read the up
+  weight in MFMA operand order, the load-time copy
+  `prepare_gated_residual_up_weight` returns (one more `[4 * H, R]` tensor
+  per mixer, 4.2 MB at H2048 / R256; the model refreshes it in place when
+  the weight is reloaded), and are rejected without it; prefill batches read
+  the canonical weight. Decode batches need
   `4 * H` divisible by 1024 (one split per K slice: 512 deep for the
   small-row tiles at `4 * H <= 8192`, 1024 deep for the remaining tiles) and
   `R` a
@@ -4799,10 +4890,10 @@ never reaches memory.
   Split partials are summed in split order, so results are deterministic.
 - Row counts are runtime arguments within the decode tile buckets (down
   projection at `4 * H <= 8192`: up to 128, 192 and 256 rows, otherwise up to
-  32 and 256; up projection at a single 256 head: up to 32, 64, 128, 192 and
-  256 rows, with a tail: up to 16, 32, 48, 96, 128, 192 and 256) and one
-  prefill tile. The workgroup bound is where the
-  split-K pair stops beating the GEMM path (cold cache, rows 193 to 256 at
+  32 and 256; up projection at a single 256 head: up to 192 and 256 rows,
+  with a tail: up to 64, 128 and 256) and one prefill tile. The workgroup
+  bound is where the split-K pair
+  stops beating the GEMM path (cold cache, rows 193 to 256 at
   H2048 / R256: about 25 us against 30 us; 256 rows at H2560 / R320: 1 to 2 us
   slower; both break even near 400 rows at H2048 / R256): the down projection
   grows by about 0.03 us per row, since each extra 64-row tile adds
@@ -4836,10 +4927,23 @@ at 8 rows) cost about 0.9 us per launch at 8 rows and 0.4 us at 32.
 The up projection gives each workgroup 16 hidden columns (32 for the wide
 buckets) of all four branches as one MFMA tile, one branch per wave, with
 the rank loaded as a power-of-two head and tail (256 + 64 for R320, a single
-256 head for R256) so every load is in flight at once. A single 256 head
-wants about 256 workgroups (16-row tiles up to 32 rows, 32-row tiles to 64,
-then 32 x 32 or 32 x 16 tiles, 64 x 32 from 193 rows); a rank with a tail
-prefers fewer, wider tiles. The epilogue
+256 head for R256) so every load is in flight at once. Its weight goes
+straight into the MFMA operand registers. An operand is 16 weight rows by 32
+rank elements with lane `n + 16 * g` holding elements `8 * g` to `8 * g + 7`
+of row `n`, so in the canonical row-major weight the four lanes that share a
+cache line are 16 lanes apart and a load instruction is 64 separate
+accesses. The packed weight (`pack_gluon_hyperconnection_up_weight_gfx950`,
+`[4 * H / 16, R / 32, 4, 16, 8]`) stores every operand as one contiguous
+kilobyte in lane order: same values in the same registers, so results are
+bit-identical, and the launch is 0.3 us shorter at 8 to 32 rows, 0.9 us at
+128 and 0.7 us at 256 with the canonical tilings (graph replay, weights read
+from memory, H2048 / R256). With it a single 256 head keeps 16 x 16 tiles to
+192 rows and 32 x 32 above (256 rows: 6.2 us against 7.1 us for 64 x 32); a
+rank with a tail widens its tiles earlier (16 x 32 from 65 rows, 32 x 32
+from 129). The same packing does not help the down projection (its weight
+tile is shared by the workgroup's waves through LDS; reading it per wave
+costs more than the LDS pass saves: 256 rows 15.5 us against 11.3 us). The
+epilogue
 multiplies `sigmoid(gate)` with the matching normalized branch and sums the
 four branches across waves, so the gate tensor never reaches memory.
 

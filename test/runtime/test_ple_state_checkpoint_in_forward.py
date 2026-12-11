@@ -59,6 +59,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (  # noqa: E4
     qwen4_exp_ple_conv_field,
 )
 from tokenspeed.runtime.layers.qwen4_exp_ple import Qwen4ExpPLELayer  # noqa: E402
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 PAGES = 16
 # Blocks of the PLE group's pool (0 is the null block).
@@ -308,3 +311,307 @@ def test_ple_checkpoint_writer_reuses_uploaded_positions_without_host_sync():
         layer._write_checkpoints(*write_args)
     finally:
         torch.cuda.set_sync_debug_mode(previous_sync_mode)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_inline_prefill_capture_matches_the_live_layout():
+    """A prefill graph records the PLE layer over the backend's fixed index.
+
+    One capture at a 64-row bucket and four request slots replays batches of
+    one to three requests, a carried prefix included, and leaves the live
+    rows' outputs and every written state page as the forward on its live
+    layout does; the padding rows leave the layer zero.
+    """
+    from tokenspeed.runtime.execution.breakable_cuda_graph import (
+        BreakableCapture,
+        active_forward,
+    )
+
+    torch.manual_seed(0)
+    config = _config()
+    previous_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        with torch.device("cuda"):
+            layer = Qwen4ExpPLELayer(
+                config,
+                Mapping(rank=0, world_size=1),
+                layer_id=0,
+                ple_layer_index=0,
+                quant_config=None,
+                prefix="model.layers.0.ple",
+            )
+    finally:
+        torch.set_default_dtype(previous_dtype)
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            if parameter.is_floating_point():
+                parameter.copy_(torch.randn_like(parameter, dtype=torch.float32))
+        layer.ple_embedding.refresh_ngram_reciprocals()
+    hc_hidden, state_len = config.short_conv_state_shape
+    fields = {
+        qwen4_exp_ple_context_field(0): torch.randint(
+            1, 128, (PAGES, config.ngram_context_len), device="cuda"
+        ),
+        qwen4_exp_ple_conv_field(0): torch.randn(
+            PAGES, hc_hidden, state_len, device="cuda"
+        ).bfloat16(),
+    }
+    initial = {name: field.clone() for name, field in fields.items()}
+    backend = _backend(fields)
+    layer._ple_backend = lambda ctx: backend
+    bucket, slots = 64, 4
+    backend.init_prefill_graph_state(bucket, slots)
+
+    def begin(rows):
+        """Metadata of ``(tokens before, new tokens, block row)`` requests."""
+        before = torch.tensor([row[0] for row in rows], dtype=torch.int32)
+        lengths = torch.tensor([row[1] for row in rows], dtype=torch.int32)
+        bs = len(rows)
+        backend.init_forward_metadata(
+            bs,
+            bs,
+            torch.arange(bs, dtype=torch.int32, device="cuda"),
+            (before + lengths).cuda(),
+            ForwardMode.EXTEND,
+            block_tables={
+                QWEN4_EXP_PLE_CACHE_GROUP: torch.tensor(
+                    [row[2] for row in rows], dtype=torch.int32, device="cuda"
+                )
+            },
+            extend_seq_lens=lengths.cuda(),
+            extend_seq_lens_cpu=lengths,
+            extend_prefix_lens=before.cuda(),
+            extend_prefix_lens_cpu=before,
+            extend_replay_lens_cpu=torch.zeros_like(before),
+            extend_prompt_lens_cpu=before + lengths,
+            extend_with_prefix=bool(before.any()),
+            query_shard=None,
+        )
+        return SimpleNamespace(
+            bs=bs,
+            forward_mode=ForwardMode.EXTEND,
+            token_to_kv_pool=backend.cache_pool,
+            global_num_tokens=None,
+        )
+
+    def reset():
+        for name, field in fields.items():
+            field.copy_(initial[name])
+
+    static_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
+    static_hidden = torch.zeros(bucket, hc_hidden, device="cuda").bfloat16()
+
+    def forward(ctx):
+        # The prefetch is recorded inline too, as the model starts it.
+        layer.start_prefetch(static_ids, ctx)
+        return layer(static_hidden * 1, static_ids, ctx)
+
+    dummy = begin([(0, bucket // slots, [0, 9 + slot]) for slot in range(slots)])
+    assert backend.prepare_prefill_metadata(
+        bucket, slots, ForwardMode.EXTEND, capture=True
+    )
+    forward(dummy)
+    torch.cuda.synchronize()
+    graph = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
+    with active_forward(dummy), graph:
+        captured = forward(dummy)
+    assert graph.num_segments == 1  # the layer and its prefetch run inline
+
+    cases = [
+        [(0, 50, [0, 1])],
+        [(24, 9, [5, 2]), (0, 30, [0, 3])],
+        [(0, 1, [0, 1]), (40, 20, [6, 2]), (0, 7, [0, 4])],
+    ]
+    for rows in cases:
+        live = sum(row[1] for row in rows)
+        ids = torch.randint(1, 128, (live,), device="cuda")
+        hidden = torch.randn(live, hc_hidden, device="cuda").bfloat16()
+        ctx = begin(rows)
+        reset()
+        expected = layer(hidden, ids, ctx).clone()
+        expected_fields = {name: field.clone() for name, field in fields.items()}
+        ctx = begin(rows)
+        assert backend.prepare_prefill_metadata(
+            bucket, slots, ForwardMode.EXTEND, capture=False
+        )
+        static_ids.fill_(1)
+        static_ids[:live].copy_(ids)
+        static_hidden.zero_()
+        static_hidden[:live].copy_(hidden)
+        reset()
+        with active_forward(ctx):
+            graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(captured[:live], expected)
+        assert torch.count_nonzero(captured[live:]) == 0
+        for name, field in fields.items():
+            assert torch.equal(field, expected_fields[name]), name
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_inline_prefill_capture_stores_in_forward_checkpoints():
+    """A replay of the inline PLE capture lays out a checkpoint forward too.
+
+    The graph recorded the layer over the backend's fixed index, so a forward
+    carrying an in-forward State checkpoint must refresh that index like any
+    other: left as the previous forward wrote it, the replay would run that
+    forward's layout and state blocks over this one's rows. After a forward
+    of another layout, a batch whose resumed row writes a checkpoint leaves
+    the live rows' outputs and every state page, the checkpoint block
+    included, as the forward on its live layout does.
+    """
+    from tokenspeed.runtime.execution.breakable_cuda_graph import (
+        BreakableCapture,
+        active_forward,
+    )
+
+    torch.manual_seed(0)
+    config = _config()
+    previous_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        with torch.device("cuda"):
+            layer = Qwen4ExpPLELayer(
+                config,
+                Mapping(rank=0, world_size=1),
+                layer_id=0,
+                ple_layer_index=0,
+                quant_config=None,
+                prefix="model.layers.0.ple",
+            )
+    finally:
+        torch.set_default_dtype(previous_dtype)
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            if parameter.is_floating_point():
+                parameter.copy_(torch.randn_like(parameter, dtype=torch.float32))
+        layer.ple_embedding.refresh_ngram_reciprocals()
+    hc_hidden, state_len = config.short_conv_state_shape
+    context_field = qwen4_exp_ple_context_field(0)
+    conv_field = qwen4_exp_ple_conv_field(0)
+    fields = {
+        context_field: torch.randint(
+            1, 128, (PAGES, config.ngram_context_len), device="cuda"
+        ),
+        conv_field: torch.randn(PAGES, hc_hidden, state_len, device="cuda").bfloat16(),
+    }
+    initial = {name: field.clone() for name, field in fields.items()}
+    backend = _backend(fields)
+    layer._ple_backend = lambda ctx: backend
+    bucket, slots = 64, 4
+    backend.init_prefill_graph_state(bucket, slots)
+
+    def begin(rows, checkpoint_lens=None):
+        """Metadata of ``(tokens before, new tokens, block row)`` requests."""
+        before = torch.tensor([row[0] for row in rows], dtype=torch.int32)
+        lengths = torch.tensor([row[1] for row in rows], dtype=torch.int32)
+        bs = len(rows)
+        backend.init_forward_metadata(
+            bs,
+            bs,
+            torch.arange(bs, dtype=torch.int32, device="cuda"),
+            (before + lengths).cuda(),
+            ForwardMode.EXTEND,
+            block_tables={
+                QWEN4_EXP_PLE_CACHE_GROUP: torch.tensor(
+                    [row[2] for row in rows], dtype=torch.int32, device="cuda"
+                )
+            },
+            extend_seq_lens=lengths.cuda(),
+            extend_seq_lens_cpu=lengths,
+            extend_prefix_lens=before.cuda(),
+            extend_prefix_lens_cpu=before,
+            extend_replay_lens_cpu=torch.zeros_like(before),
+            extend_prompt_lens_cpu=before + lengths,
+            extend_with_prefix=bool(before.any()),
+            query_shard=None,
+            extend_state_checkpoint_lens_cpu=checkpoint_lens,
+        )
+        return SimpleNamespace(
+            bs=bs,
+            forward_mode=ForwardMode.EXTEND,
+            token_to_kv_pool=backend.cache_pool,
+            global_num_tokens=None,
+        )
+
+    def reset():
+        for name, field in fields.items():
+            field.copy_(initial[name])
+
+    static_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
+    static_hidden = torch.zeros(bucket, hc_hidden, device="cuda").bfloat16()
+
+    def forward(ctx):
+        layer.start_prefetch(static_ids, ctx)
+        return layer(static_hidden * 1, static_ids, ctx)
+
+    # The capture's dummy batch carries no checkpoint, as at startup.
+    dummy = begin([(0, bucket // slots, [0, 9 + slot]) for slot in range(slots)])
+    assert backend.prepare_prefill_metadata(
+        bucket, slots, ForwardMode.EXTEND, capture=True
+    )
+    forward(dummy)
+    torch.cuda.synchronize()
+    graph = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
+    with active_forward(dummy), graph:
+        captured = forward(dummy)
+    assert graph.num_segments == 1  # the checkpoint writes record inline too
+
+    def replay(rows, checkpoint_lens=None):
+        """Replay ``rows`` and compare with the forward on its live layout."""
+        live = sum(row[1] for row in rows)
+        ids = torch.randint(1, 128, (live,), device="cuda")
+        hidden = torch.randn(live, hc_hidden, device="cuda").bfloat16()
+        ctx = begin(rows, checkpoint_lens)
+        reset()
+        expected = layer(hidden, ids, ctx).clone()
+        expected_fields = {name: field.clone() for name, field in fields.items()}
+        ctx = begin(rows, checkpoint_lens)
+        assert backend.prepare_prefill_metadata(
+            bucket, slots, ForwardMode.EXTEND, capture=False
+        )
+        # The forward's own layout, not the one the previous replay left.
+        index = backend.prefill_index()
+        assert index is not None
+        assert index.lengths.tolist() == [row[1] for row in rows] + [0] * (
+            slots - len(rows)
+        )
+        static_ids.fill_(1)
+        static_ids[:live].copy_(ids)
+        static_hidden.zero_()
+        static_hidden[:live].copy_(hidden)
+        reset()
+        with active_forward(ctx):
+            graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(captured[:live], expected)
+        assert torch.count_nonzero(captured[live:]) == 0
+        for name, field in fields.items():
+            assert torch.equal(field, expected_fields[name]), name
+
+    # A forward of another layout first: the fixed index holds its rows.
+    replay([(0, 50, [0, 1])])
+    # A fresh row beside a resumed row whose chunk spans a checkpoint.
+    replay(
+        [
+            (0, OTHER, [2, 3, -1]),
+            (HISTORY, CHUNK, [SEED_BLOCK, LIVE_BLOCK, CHECKPOINT_BLOCK]),
+        ],
+        checkpoint_lens=torch.tensor([0, OFFSET], dtype=torch.int32),
+    )
+    assert backend.forward_metadata.state_checkpoints is not None
+    for name, field in fields.items():
+        assert not torch.equal(
+            field[CHECKPOINT_BLOCK], initial[name][CHECKPOINT_BLOCK]
+        ), f"{name}: the checkpoint block was written"
+    assert fields[context_field][CHECKPOINT_BLOCK].tolist() == (
+        static_ids[OTHER + OFFSET - config.ngram_context_len : OTHER + OFFSET].tolist()
+    )
+    # A forward without one again: the checkpoint slots are cleared.
+    replay([(24, 9, [5, 2]), (0, 30, [0, 3])])
+    assert backend.prefill_index().checkpoint_blocks.tolist() == [-1] * slots

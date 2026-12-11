@@ -58,6 +58,11 @@ gate. A decode whose
 backend `gates_decode_output` applies it in the kernel store that writes the
 output; every other forward runs the separate op after. Both give the same
 bits, so the choice is a parameter of the one path.
+A layer whose output takes a plain sigmoid gate passes
+`PagedAttention.attend(..., sigmoid_output_gate=gate)` the same way: a backend
+that `applies_sigmoid_output_gate` (the QSA leaf, whose sparse kernels gate
+in the store of their split merge) takes the gate with the call, and every
+other forward runs the separate `sigmoid_mul` after, with the same bits.
 When a projection or collective has already applied the same head-step numerics,
 `PagedAttention.store_prepared` uses `gqa_prologue` with no norm or rotary step.
 Relative attention (Inkling 2) takes per-call head steps, so its layer states
@@ -448,8 +453,12 @@ The following table compares the GQA prologue solutions by kernel and coverage:
 
 The tiled Triton kernel beats the CUDA `embedding.rope` with its fused K/V
 store at every size measured (1 to 8192 tokens, 64 to 512 wide heads), so no
-CUDA GQA solution remains. Without a norm the two solutions agree byte for byte
-on a native cache, since both round once.
+CUDA GQA solution remains. On gfx950, for a batch of up to 256 tokens whose
+norm is not rounded before RoPE, the tiled Triton kernel launches each wave of
+a tile as its own program: the same bytes, without the exchanges between a
+tile's waves. Without a norm
+the two solutions agree byte for byte on a native cache, since both round
+once.
 
 `("attention", "mla_prologue")`: RoPE of the query and latent key parts,
 FP8 quantization of the query for an FP8 cache, and the latent write into a

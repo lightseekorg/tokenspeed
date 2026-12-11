@@ -757,6 +757,17 @@ class Mapping(MappingBase):
             or self.linear_attn.tp_size > 1
         )
 
+    @property
+    def coordinated_attn_dp_size(self) -> int:
+        """Number of attention-DP ranks whose forwards are kept in step each round.
+
+        ``attn.dp_size`` when a forward spans the ranks
+        (``requires_forward_coordination``): their graph shapes and replay
+        decisions must then agree. 1 when the ranks advance independently:
+        each selects, captures and replays its graphs like a lone replica.
+        """
+        return self.attn.dp_size if self.requires_forward_coordination else 1
+
     def replicated_for_draft(self) -> "Mapping":
         """This layout with a replicated dense group, every other axis unchanged.
 

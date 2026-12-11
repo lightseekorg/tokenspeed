@@ -502,6 +502,12 @@ class ModelExecutorConfig:
     # Sleep/wake (--enable-memory-saver): decode CUDA graphs are captured into
     # the memory saver's ``cuda_graph`` region so a release can free them.
     enable_memory_saver: bool
+    # Whether the attention-DP ranks' forwards are kept in step each round
+    # (Mapping.requires_forward_coordination). Ranks whose forwards are not
+    # kept in step advance independently: their decode and prefill graphs
+    # follow the rank's own batch (coordinated_dp_size). This field selects
+    # the graph paths, so it is explicit.
+    requires_forward_coordination: bool
     enable_nan_detection: bool = False
     disable_autotune: bool = False
     enable_cudagraph_gc: bool = False
@@ -556,6 +562,17 @@ class ModelExecutorConfig:
     # The scheduler may give extend rows in-forward State checkpoints
     # (--enable-state-checkpoint-in-forward).
     state_checkpoint_in_forward: bool = False
+
+    @property
+    def coordinated_dp_size(self) -> int:
+        """Number of attention-DP ranks whose forwards are kept in step each round.
+
+        ``data_parallel_size`` when a forward spans the ranks
+        (``requires_forward_coordination``): their graph shapes and replay
+        decisions must then agree. 1 when the ranks advance independently:
+        each selects, captures and replays its graphs like a lone replica.
+        """
+        return self.data_parallel_size if self.requires_forward_coordination else 1
 
     @property
     def spec_draft_tree(self) -> bool:
@@ -638,6 +655,7 @@ class ModelExecutorConfig:
             enable_memory_saver=server_args.enable_memory_saver,
             acl_graph_memory_policy=server_args.acl_graph_memory_policy,
             data_parallel_size=server_args.mapping.attn.dp_size,
+            requires_forward_coordination=server_args.mapping.requires_forward_coordination,
             attention_tp_size=server_args.mapping.attn.tp_size,
             moe_tp_ep_size=server_args.mapping.moe.tp_ep_size,
             world_size=server_args.mapping.world_size,
@@ -965,12 +983,12 @@ class ModelExecutor:
         )
 
         # Two streams, named once. `default_stream` is the forward thread's
-        # own: page zeroing runs here, and the cache ops take it by name for
-        # their fences and start events. `execution_stream` carries the model
-        # launches and the runtime-state writes. Dependencies between them are
-        # placed by the consumer: each forward waits on the default stream in
-        # its prologue; zeroing and write-back wait on the execution stream
-        # themselves.
+        # own: the cache ops take it by name for their fences and start
+        # events. `execution_stream` carries the model launches, the
+        # runtime-state writes and page zeroing. Dependencies between them
+        # are placed by the consumer: each forward and each zeroing waits on
+        # the default stream first; write-back waits on the execution stream
+        # itself.
         self.default_stream = self.device_module.default_stream(self.device)
         self.execution_stream = self.device_module.Stream()
         # Throttles the mm_timing line inside execute_forward_op; the
@@ -1900,7 +1918,7 @@ class ModelExecutor:
         if (
             mode is not None
             and mode.is_extend()
-            and self.config.data_parallel_size == 1
+            and self.config.coordinated_dp_size == 1
         ):
             padded_rows = self.prefill_graph.eager_padded_rows(
                 ctx, self._active_multimodal_context, model_kwargs
@@ -2436,7 +2454,7 @@ class ModelExecutor:
             if self.forward_step.draft_overlap is not None:
                 indices = self.forward_step.draft_overlap.snapshot(indices)
             draft_accept_lengths = accept_lengths
-            if ctx.output_layout.num_decodes:
+            if ctx.output_layout.num_decodes and not self.drafter.floors_accept_lengths:
                 draft_accept_lengths = drafter_accept_lengths(
                     accept_lengths, ctx.output_layout.decode_request_slice
                 )
@@ -2885,16 +2903,22 @@ class ModelExecutor:
     def zero_cache_pages(self, pages: Mapping[str, Sequence[int]] | Sequence[int]):
         """Clear newly owned pages and return a CUDA completion event when needed.
 
-        Runs on ``default_stream``, ordered behind the forwards in flight on
-        ``execution_stream``: the pages' previous owner may still be writing
-        them. The plan's later work on the default stream (the load-backs'
-        start event, the remote prefill's fence) inherits the order; the next
-        forward's prologue waits on the default stream and so runs after the
-        zeroing.
+        Runs on ``execution_stream``, behind the forwards in flight there (the
+        pages' previous owner may still be writing them) and behind the plan's
+        earlier work on ``default_stream`` (the stores' fence, the block
+        copies), which the zeroing waits for. The next forward follows it in
+        stream order. The plan's later work on the default stream (the
+        load-backs, the landing fences) already waits on the execution stream.
+
+        Not on the default stream: there it would first wait on the execution
+        stream, and that wait stays pending in another hardware queue while
+        the forward in flight runs. On ROCm (measured on gfx950) such a wait
+        slows every launch of the running decode graph, by about 15% of the
+        cycle in each round that grants a page.
         """
         if not pages:
             return None
-        self.default_stream.wait_stream(self.execution_stream)
+        self.execution_stream.wait_stream(self.default_stream)
 
         if isinstance(pages, Mapping):
             # Group-keyed requests carry scheduler (virtual) IDs; pools and the
@@ -2933,7 +2957,15 @@ class ModelExecutor:
                 )
             return None
 
-        with nvtx_range("zero_cache_pages", color="purple"):
+        on_device = torch.device(self.device).type in {"cuda", "npu"}
+        with (
+            nvtx_range("zero_cache_pages", color="purple"),
+            (
+                self.device_module.stream(self.execution_stream)
+                if on_device
+                else contextlib.nullcontext()
+            ),
+        ):
             target_pool = self.token_to_kv_pool
             target_method = sanitize(target_pool, pages)
             sanitized = target_method is not None
@@ -2966,12 +2998,10 @@ class ModelExecutor:
                     }
                 if draft_pages and sanitize(draft_pool, draft_pages) is not None:
                     sanitized = True
-        if not sanitized:
-            return None
-        if torch.device(self.device).type not in {"cuda", "npu"}:
+        if not sanitized or not on_device:
             return None
         done = self.device_module.Event()
-        done.record(self.default_stream)
+        done.record(self.execution_stream)
         return done
 
     def complete_pending_drafting(self) -> None:

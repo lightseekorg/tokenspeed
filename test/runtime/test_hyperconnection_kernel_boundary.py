@@ -36,10 +36,19 @@ import tokenspeed.runtime.distributed.comm_manager as comm_manager_module
 import tokenspeed.runtime.layers.hyperconnection as hyperconnection_module
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
+    Qwen4ExpBackend,
+)
+from tokenspeed.runtime.layers.attention.configs.base import (
+    AttnConfig,
+    SoftmaxAttnConfig,
+)
 from tokenspeed.runtime.layers.hyperconnection import (
     GatedResidualSimple,
     HyperConnectionConfig,
 )
+from tokenspeed.runtime.layers.moe.deferred_output import DeferredSharedGateMoEOutput
 from tokenspeed.runtime.models.qwen4_exp import Qwen4ExpModel, _Qwen4ExpDecoderMixin
 from tokenspeed.runtime.models.qwen4_exp_nextn import Qwen4ExpDraftAttentionDecoderLayer
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -338,11 +347,16 @@ def test_attention_to_mlp_fusion_after_communication(communication: str) -> None
         forward_mode=SimpleNamespace(is_idle=lambda: communication == "idle")
     )
 
-    with mock.patch.object(
-        attention, "combine", side_effect=AssertionError("unexpected separate combine")
-    ), mock.patch.object(
-        attention, "_normalize", wraps=attention._normalize
-    ) as normalize:
+    with (
+        mock.patch.object(
+            attention,
+            "combine",
+            side_effect=AssertionError("unexpected separate combine"),
+        ),
+        mock.patch.object(
+            attention, "_normalize", wraps=attention._normalize
+        ) as normalize,
+    ):
         actual_mix, actual_residuals = _Qwen4ExpDecoderMixin._finish_attention(
             layer, output, residuals, ctx
         )
@@ -492,6 +506,24 @@ def test_residual_fusion_gather_boundaries_match_communication(
     assert residual is x and (result is x) == (not expected_final)
 
 
+def _qwen4_exp_backend_without_ple() -> Qwen4ExpBackend:
+    """The model's real composite backend, with no PLE or indexer backend."""
+    spec = SoftmaxAttnConfig(
+        num_attention_heads=1, num_kv_heads=1, head_dim=8, attn_tp_size=1
+    )
+    config = AttnConfig(
+        device="cpu",
+        dtype=torch.float32,
+        kv_cache_dtype=torch.float32,
+        kv_cache_quant_method="none",
+        context_len=32,
+        max_bs=4,
+        max_resident_requests=4,
+        components=(spec,),
+    )
+    return Qwen4ExpBackend(config, AttentionBackend(config, spec), None, None)
+
+
 class _TailFusionPLE:
     def start_prefetch(self, input_ids, ctx):
         pass
@@ -545,8 +577,10 @@ class _TailFusionLayer(torch.nn.Module, _Qwen4ExpDecoderMixin):
             get_num_tokens=lambda ctx: (ctx.input_num_tokens, ctx.input_num_tokens),
         )
 
-    def forward(self, positions, hidden_states, residual, ctx, input_ids):
-        del positions
+    def forward(
+        self, positions, hidden_states, residual, ctx, input_ids, aux_hidden_states
+    ):
+        del positions, aux_hidden_states
         mixed, residuals = self._prepare_attention(
             hidden_states, residual, input_ids, ctx
         )
@@ -588,6 +622,7 @@ def _tail_fusion_model(
         config, use_mix=True, use_combine=False
     )
     model.monokernel_state = None
+    model.layers_to_capture = []
     model = model.to(device="cuda", dtype=dtype)
     with torch.no_grad():
         for module in model.modules():
@@ -614,7 +649,11 @@ def test_mlp_tail_fusion_preserves_intervening_operations(
     model = _tail_fusion_model(dtype, boundary, 3)
     ids = torch.arange(4, device="cuda")
     positions = ids.clone()
-    ctx = SimpleNamespace(forward_mode=ForwardMode.DECODE, input_num_tokens=4)
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        input_num_tokens=4,
+        attn_backend=_qwen4_exp_backend_without_ple(),
+    )
     deepstack = (
         torch.randn(4, 96, device="cuda", dtype=dtype)
         if boundary == "deepstack"
@@ -636,15 +675,18 @@ def test_mlp_tail_fusion_preserves_intervening_operations(
     expected, expected_hc = run()
     for layer in model.layers:
         layer.materialize_tail = False
-    with mock.patch.object(
-        hyperconnection_module,
-        "gated_residual_combine",
-        wraps=hyperconnection_module.gated_residual_combine,
-    ) as combine, mock.patch.object(
-        hyperconnection_module,
-        "gated_residual_combine_norm",
-        wraps=hyperconnection_module.gated_residual_combine_norm,
-    ) as fused:
+    with (
+        mock.patch.object(
+            hyperconnection_module,
+            "gated_residual_combine",
+            wraps=hyperconnection_module.gated_residual_combine,
+        ) as combine,
+        mock.patch.object(
+            hyperconnection_module,
+            "gated_residual_combine_norm",
+            wraps=hyperconnection_module.gated_residual_combine_norm,
+        ) as fused,
+    ):
         actual, actual_hc = run()
     materialized_tails = {
         "none": 0,
@@ -702,6 +744,131 @@ def test_mlp_tail_fusion_graph_replay_keeps_current_residual(
         torch.testing.assert_close(actual_hc[0], expected_hc[0], rtol=0, atol=0)
 
 
+class _DeferringMoE(torch.nn.Module):
+    """A MoE block whose output is routed rows plus a gated shared expert,
+    deferred to the consumer when ``defer`` is set."""
+
+    def __init__(self, hidden_size: int, top_k: int, defer: bool):
+        super().__init__()
+        self.top_k = top_k
+        self.defer = defer
+        self.use_deepep = False
+        self.comm_manager = SimpleNamespace(should_fuse=lambda rows: False)
+        self.route_proj = torch.nn.Linear(hidden_size, top_k * hidden_size, bias=False)
+        self.shared = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+        self.gate_weight = torch.nn.Parameter(torch.randn(hidden_size) * 0.1)
+
+    def forward_deferring_finalize(self, mixed, num_global_tokens, max_tokens, ctx):
+        rows, hidden = mixed.shape
+        deferred = DeferredSharedGateMoEOutput(
+            route_outputs=self.route_proj(mixed).reshape(rows * self.top_k, hidden),
+            route_rows=None,
+            route_weights=torch.softmax(mixed[:, : self.top_k].float(), dim=-1),
+            moe_input=mixed,
+            shared_gate_weight=self.gate_weight,
+            shared_output=self.shared(mixed),
+        )
+        return deferred if self.defer else deferred.finalize()
+
+
+class _DeferringMoELayer(_TailFusionLayer):
+    def forward(
+        self, positions, hidden_states, residual, ctx, input_ids, aux_hidden_states
+    ):
+        del positions, aux_hidden_states
+        mixed, residuals = self._prepare_attention(
+            hidden_states, residual, input_ids, ctx
+        )
+        mixed, residuals = self._finish_attention(mixed * 0.125, residuals, ctx)
+        return self._run_mlp(mixed, residuals, ctx)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("boundary", ["none", "ple", "final_gather", "deepstack"])
+def test_deferred_moe_finalize_joins_the_next_combine(boundary: str) -> None:
+    """A deferred MoE output gives the same streams as the finalized one."""
+    torch.manual_seed(137)
+    dtype = torch.bfloat16
+    model = _tail_fusion_model(dtype, boundary, 3)
+    config = model.config
+    for index, old in enumerate(model.layers):
+        layer = _DeferringMoELayer(
+            config,
+            pre_gather=boundary == "pre_gather" and index == 1,
+            final_gather=boundary == "final_gather" and index == 2,
+            ple=boundary == "ple" and index == 1,
+        )
+        layer.load_state_dict(old.state_dict(), strict=False)
+        layer.is_moe = True
+        layer.mlp = _DeferringMoE(config.hidden_size, top_k=4, defer=False)
+        model.layers[index] = layer.to(device="cuda", dtype=dtype)
+    ids = torch.arange(4, device="cuda")
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        input_num_tokens=4,
+        attn_backend=_qwen4_exp_backend_without_ple(),
+    )
+    deepstack = (
+        torch.randn(4, 4 * config.hidden_size, device="cuda", dtype=dtype)
+        if boundary == "deepstack"
+        else None
+    )
+
+    def run():
+        return model(
+            input_ids=ids,
+            positions=ids,
+            ctx=ctx,
+            input_embeds=None,
+            pp_proxy_tensors=None,
+            input_deepstack_embeds=deepstack,
+        )
+
+    expected, expected_hc = run()
+    for layer in model.layers:
+        layer.mlp.defer = True
+    actual, actual_hc = run()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual_hc[0], expected_hc[0], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_combine_mix_finalizes_a_deferred_output_below_the_fused_prefill_rows() -> None:
+    """A mixer with prefill weights takes a small deferred extend through the
+    standard mixer, with the bits of the finalized output."""
+    torch.manual_seed(139)
+    dtype, hidden, top_k, rows = torch.bfloat16, 128, 4, 8
+    config = HyperConnectionConfig(
+        hc_count=4,
+        hidden_size=hidden,
+        hc_lowrank=16,
+        rms_norm_eps=1e-6,
+        params_dtype=dtype,
+        hc_per_branch_norm=True,
+    )
+    mixer = GatedResidualSimple(config).to(device="cuda", dtype=dtype)
+    # The weights a fused prefill reads. This extend is below its row minimum.
+    mixer.prefill_projection = mixer.mix_inject_proj.weight.clone()
+    mixer.hc_norm.prefill_gemma_weight = mixer.hc_norm.weight.float() + 1.0
+    ctx = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+    hyper_input = torch.randn(rows, 4 * hidden, device="cuda", dtype=dtype)
+    mixed, residuals = mixer.mix(hyper_input, normalized=None)
+    deferred = DeferredSharedGateMoEOutput(
+        route_outputs=torch.randn(rows * top_k, hidden, device="cuda", dtype=dtype),
+        route_rows=None,
+        route_weights=torch.softmax(mixed[:, :top_k].float(), dim=-1),
+        moe_input=mixed,
+        shared_gate_weight=torch.randn(hidden, device="cuda", dtype=dtype) * 0.1,
+        shared_output=torch.randn(rows, hidden, device="cuda", dtype=dtype),
+    )
+    expected, expected_state = mixer.combine_mix(deferred.finalize(), residuals, ctx)
+    actual, actual_state = mixer.combine_mix(deferred, residuals, ctx)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for value, reference in zip(actual_state, expected_state, strict=True):
+        torch.testing.assert_close(value, reference, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_mtp_tail_fusion_preserves_narrowed_residual_rows() -> None:
     torch.manual_seed(131)
@@ -715,8 +882,8 @@ def test_mtp_tail_fusion_preserves_narrowed_residual_rows() -> None:
         draft_narrowing=object(),
         gather_ids=torch.tensor([3, 0], device="cuda"),
     )
-    layer.self_attention = (
-        lambda positions, mixed, ctx: mixed.index_select(0, ctx.gather_ids) * 0.125
+    layer.self_attention = lambda positions, mixed, ctx: (
+        mixed.index_select(0, ctx.gather_ids) * 0.125
     )
     mixed, residuals = layer._prepare_attention(value, None, ids, ctx)
     output = layer.self_attention(ids, mixed, ctx)
@@ -808,6 +975,62 @@ def test_prefill_weight_reload_preserves_graph(dtype):
             residuals[2], expected_inject, rtol=0.005, atol=0.002
         )
     graph.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("shape", [(2048, 256), (2560, 320)])
+@torch.inference_mode()
+def test_decode_up_weight_reload_preserves_graph(shape):
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("requires the gfx950 decode mix")
+    hidden_size, lowrank = shape
+    wide = 4 * hidden_size
+    with torch.device("cuda"):
+        mixer = GatedResidualSimple(
+            HyperConnectionConfig(
+                hc_count=4,
+                hidden_size=hidden_size,
+                hc_lowrank=lowrank,
+                params_dtype=torch.bfloat16,
+            )
+        ).to(dtype=torch.bfloat16)
+    param = mixer.mix_inject_proj.weight
+    projection = torch.randn_like(param) * 0.01
+    param.weight_loader(param, projection[:lowrank], "mix")
+    param.weight_loader(param, projection[lowrank : lowrank + 4], "inject")
+    up = mixer.input_mix_weight_up.weight
+    up.weight_loader(up, torch.randn_like(up) * 0.01)
+    # The decode pair reads the up weight from this load-time layout.
+    storage = mixer.packed_up_weight.data_ptr()
+    assert storage != up.data_ptr()
+    value = torch.randn(64, wide, device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        mixer.mix(value, normalized=value)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        result, _ = mixer.mix(value, normalized=value)
+    for _ in range(2):
+        up.weight_loader(up, torch.randn_like(up) * 0.05)
+        assert mixer.packed_up_weight.data_ptr() == storage
+        graph.replay()
+        expected, _ = gated_residual_mix(
+            value,
+            param,
+            up,
+            4,
+            hidden_size,
+            lowrank,
+            projection_rows=lowrank + 4,
+            weights_independent=True,
+            override="triton_hyperconnection_mix",
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(result, expected, rtol=0.01, atol=0.004)
 
 
 @pytest.mark.skipif(

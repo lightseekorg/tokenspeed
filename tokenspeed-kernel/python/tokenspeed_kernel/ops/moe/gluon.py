@@ -42,6 +42,7 @@ from tokenspeed_kernel.platform import (
     current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
@@ -1845,6 +1846,30 @@ if platform.is_amd:
             **activation_kwargs,
         )
 
+    def _ep_deferred_a4w4_serves(ep_size: int, ispp: int, hidden: int) -> bool:
+        """Whether the EP deferred A4W4 apply serves a deferring request.
+
+        Where gluon_mxfp4_a4w4_moe_apply_gfx950 also serves (one EP rank,
+        hidden a multiple of 512), cold graph replays on MI350X, 256 experts,
+        top-8, medians of five alternating runs, gave this kernel's time over
+        that one's at 512 intermediate values a rank:
+
+            hidden 2048 (Qwen4 TP1):      1.10-1.76 at 1-256 rows, 1.08 at 4096
+            hidden 3072:                  1.40-1.60 at 4-256 rows, 1.05 at 4096
+            hidden 4096 (Muse Spark TP8): 1.26-1.59 at 8-64 rows, 1.01 at 4096
+            hidden 6144 (GLM-5.3 TP4):    1.43-1.66 at 4-64 rows, 1.06 at 8192
+            hidden 8192:                  1.34-1.70 at 4-64 rows, 1.09 at 256
+
+        so those requests take that kernel. Hidden 4096 stays here although
+        it measured slower too: Muse Spark at TP8 hands this kernel
+        prequantized rows and a deferred destination, and its layer monokernel
+        reads this kernel's weight layout. At 4096 intermediate values a rank
+        (measured at hidden 4096) this kernel wins from 200 rows (0.49 there,
+        0.27 at 4096 rows; 1.08-1.13 at 32-128 rows), so it keeps every
+        width there."""
+        other_kernel_serves = ep_size == 1 and hidden % 512 == 0
+        return not other_kernel_serves or ispp != 512 or hidden == 4096
+
     @register_kernel(
         "moe",
         "apply",
@@ -1865,7 +1890,8 @@ if platform.is_amd:
             # which normalizes each route through its route map): callers
             # that finalize take gluon_mxfp4_a4w4_moe_apply_gfx950 where both
             # serve (EP1 at 512 intermediate values a rank, GLM-5.3 at TP4),
-            # which beats this kernel there.
+            # which beats this kernel there. problem_filter narrows the
+            # deferring callers the same way.
             "supports_finalize": frozenset({False}),
             "supports_deferred_finalize": frozenset({True}),
             "deferred_output_is_token_order": frozenset({True}),
@@ -1875,6 +1901,13 @@ if platform.is_amd:
             "supports_all_to_all_ep": frozenset({False}),
             "ep_size": frozenset({1, 4, 8}),
             "ispp": frozenset({512, 4096}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        _ep_deferred_a4w4_serves, "ep_size", "ispp", "hidden"
+                    )
+                }
+            ),
             "internal_activation_dtype": frozenset({"mxfp4"}),
             "supports_bias": frozenset({False}),
             "supports_out": frozenset({True}),

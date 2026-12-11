@@ -250,6 +250,40 @@ def test_decode_override_clears_only_consumed_flags_without_host_sync(buffers):
     ]
 
 
+def test_decode_inputs_arrive_bounded_by_their_vocabularies(buffers):
+    """A decode forward reads each slot's verify window in one gather: the
+    last verified token bounded by the input vocabulary, the candidates by
+    the output vocabulary, and nothing past the live rows."""
+    device = buffers[0].device
+    ib = InputBuffers(
+        max_bs=4, max_num_tokens=32, state_write_padding_pool_index=5, device=device
+    )
+    runtime = RuntimeStates(
+        req_pool_size=5,
+        input_vocab_size=VOCAB_SIZE,
+        vocab_size=100,
+        output_length=4,
+        device=device,
+    )
+    runtime.valid_cache_lengths.fill_(2)
+    runtime.future_input_map.fill_(7)
+    runtime.future_input_map[2] = torch.tensor([120, 120, 99, -4], dtype=torch.int32)
+    runtime.future_input_map[4] = torch.tensor([500, 3, 100, 64], dtype=torch.int32)
+    runtime.spec_candidates_ready.fill_(True)
+    states = {"a": _state([10, 11, 12], []), "b": _state([20, 21, 22], [])}
+    op = _op(states, ["a", "b"], [2, 4], [4, 4], [], [], None)
+    ib.input_ids_buf.fill_(-9)
+
+    ids = ib.fill_input_buffers(op, runtime, 8)
+    tail = ib.input_ids_buf[8:].clone()
+    ib.load_round_inputs(op, runtime, 8, ids, ngram_inputs=None)
+
+    assert ib.input_ids_buf[:8].tolist() == [120, 99, 99, 0, 127, 3, 99, 64]
+    assert torch.equal(ib.input_ids_buf[8:], tail)
+    # The slots' windows are the drafter's and stay as written.
+    assert runtime.future_input_map[2].tolist() == [120, 120, 99, -4]
+
+
 def _expected(tokens, positions):
     return [
         [
@@ -820,6 +854,7 @@ def test_executor_input_capacity_covers_decode_capture(
         max_num_seqs=4,
         data_parallel_size=1,
         enable_memory_saver=False,
+        requires_forward_coordination=False,
         spec_algo="DSPARK" if width > 1 else None,
         spec_num_tokens=width,
         chunked_prefill_size=chunk_size,
@@ -905,7 +940,7 @@ def test_target_runner_passes_model_kwargs_not_context_tensors(buffers, mode):
     executor.input_buffers = ib
     executor.runtime_states = runtime
     executor.config = SimpleNamespace(
-        model_is_mrope=False, pp_size=1, data_parallel_size=1
+        model_is_mrope=False, pp_size=1, data_parallel_size=1, coordinated_dp_size=1
     )
     executor.attn_backend = SimpleNamespace(prepare_prefill_metadata=Mock())
     executor._active_positions_override = None
@@ -1036,7 +1071,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     pg.attn_backend = SimpleNamespace(init_forward_metadata=init_metadata)
     pg.token_to_kv_pool = SimpleNamespace(arena=SimpleNamespace(cache_group_specs=()))
     pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
-    pg.dp_size = 1
+    pg.coordinated_dp_size = 1
     pg.drafter = None
     executor.token_to_kv_pool = pg.token_to_kv_pool
     executor.draft_token_to_kv_pool = None

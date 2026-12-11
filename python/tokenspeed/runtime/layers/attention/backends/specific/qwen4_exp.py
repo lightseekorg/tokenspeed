@@ -232,9 +232,12 @@ class Qwen4ExpBackend(AttentionBackend):
         self._full_attn_backend.configure_runtime(**kwargs)
 
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
-        # A hybrid child also resets its GDN child's retained capacity metadata;
-        # PLE and the QSA indexer keep their breaks and retain nothing.
+        # A hybrid child also resets its GDN child's retained capacity
+        # metadata; the QSA indexer and PLE size their fixed rows.
         self.attention_backend.init_prefill_graph_state(max_num_tokens, max_bs)
+        for backend in (self.indexer_backend, self.ple_backend):
+            if backend is not None:
+                backend.init_prefill_graph_state(max_num_tokens, max_bs)
 
     def register_step_counter(self, step_counter: StepCounter) -> None:
         # Kept here as well: the prefill graph reads the root's counter to
@@ -242,14 +245,17 @@ class Qwen4ExpBackend(AttentionBackend):
         self.step_counter = step_counter
         self.attention_backend.register_step_counter(step_counter)
 
-    # Prefill graphs capture the attention child's GDN layers inline. PLE and
-    # the QSA indexer keep their breaks over their own live metadata, and the
-    # full-attention layers keep theirs (HybridLinearAttnBackend.forward).
     @property
     def prefill_graph_allows_empty_slots(self) -> bool:
         """Whether the attention backend permits zero-token prefill slots."""
         return self.attention_backend.prefill_graph_allows_empty_slots
 
+    # Prefill graphs capture the attention child's GDN layers inline; the
+    # inline shapes are the ones its admission names. On those shapes the
+    # QSA indexer with the full-attention layers it selects for, and the PLE
+    # layer, are captured too when they admit the forward (fixed row
+    # metadata, device-bounded kernels); otherwise they keep their breaks
+    # over live metadata.
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode
     ) -> bool:
@@ -260,13 +266,36 @@ class Qwen4ExpBackend(AttentionBackend):
     def prepare_prefill_metadata(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
     ) -> bool:
-        return self.attention_backend.prepare_prefill_metadata(
+        ready = self.attention_backend.prepare_prefill_metadata(
             token_capacity, bs, forward_mode, capture=capture
+        )
+        if ready:
+            # Each lays its rows out over the bucket only for a shape an
+            # inline capture retains; their answers do not gate the GDN shape.
+            for backend in (self.indexer_backend, self.ple_backend):
+                if backend is not None:
+                    backend.prepare_prefill_metadata(
+                        token_capacity, bs, forward_mode, capture=capture
+                    )
+        return ready
+
+    def attention_is_capture_ready(
+        self, layer: PagedAttention, forward_mode: ForwardMode
+    ) -> bool:
+        # Every full-attention layer of a QSA view attends the slots the
+        # indexer selects, over the same rows.
+        return (
+            self.indexer_backend is not None
+            and self.indexer_backend.rows_are_capture_ready(forward_mode)
         )
 
     def forward(self, *args, **kwargs):
-        # The attention child owns the break point and the single PD cache step.
+        # The attention child owns the single PD cache step. PagedAttention.attend
+        # decides whether the call is an eager break of a breakable graph.
         return self.attention_backend.forward(*args, **kwargs)
+
+    def applies_sigmoid_output_gate(self, layer: PagedAttention) -> bool:
+        return self.attention_backend.applies_sigmoid_output_gate(layer)
 
     @property
     def sparse_topk(self) -> SparseTopKShare:

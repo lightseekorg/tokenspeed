@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
+from tokenspeed_kernel.ops.metadata import prepare_draft_round
 from tokenspeed_kernel.ops.sampling.triton import logprob_topk
 from typing_extensions import override
 
@@ -103,6 +104,25 @@ class AcceptedPrefixPublisher:
 
 
 EagleDraftInput = HiddenDraftInput
+
+
+@dataclass(frozen=True)
+class _AcceptedRound:
+    """What a round continues from after the target's verify.
+
+    ``next_tokens`` is the next verify window (``[bs, spec_num_tokens]``
+    int32), every column the request's last verified id. ``frontier`` is the
+    accepted frontier per request: the target's lengths for prompt rows,
+    ``valid_cache_len + accept_len`` for decode rows (the verify window minus
+    the rejected tail). Step 0 attends over it from the live rows; step
+    ``i >= 1`` writes at ``frontier + i - 1`` and attends over
+    ``frontier + i``. ``decode_gather_ids`` is each decode request's last
+    accepted row among the first step's input rows.
+    """
+
+    next_tokens: torch.Tensor
+    frontier: torch.Tensor
+    decode_gather_ids: torch.Tensor
 
 
 @dataclass
@@ -196,6 +216,8 @@ class Eagle(HiddenStateDrafter):
     """
 
     supports_request_token_history = True
+    # ``prepare_draft_round`` floors the accepted lengths as it reads them.
+    floors_accept_lengths = True
 
     def __init__(
         self,
@@ -228,7 +250,9 @@ class Eagle(HiddenStateDrafter):
             self.hot_token_ids = None
 
         # For constructing fallback global_num_tokens during CUDA graph capture.
-        self.dp_size = draft_model_runner.mapping.attn.dp_size
+        # Width of the attention-DP group whose forwards are kept in step;
+        # ranks that advance independently draft like a lone replica.
+        self.coordinated_dp_size = draft_model_runner.mapping.coordinated_attn_dp_size
         self.world_size = draft_model_runner.mapping.world_size
 
         # Draft-side request-token history (e.g. a draft with its own n-gram
@@ -395,8 +419,12 @@ class Eagle(HiddenStateDrafter):
         draft_input: EagleDraftInput,
         bs: int,
         input_num_tokens: int,
+        decode_gather_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (input_ids, gather_ids) for the first draft step.
+
+        ``decode_gather_ids`` contains each decode request's last accepted
+        row index among the first step's input rows.
 
         The first-step input shape matches the base model's: ragged
         ``[prefill_part || decode_part]`` under MIXED, full prefill chunks
@@ -419,8 +447,11 @@ class Eagle(HiddenStateDrafter):
                 input_ids[num_prefill_tokens:].copy_(
                     draft_input.base_model_output[num_extends:]
                 )
-                unpadded_input_lengths[num_extends:].copy_(
-                    draft_input.accept_lengths[num_extends:]
+                # A stopped request (accepted length 0) keeps one row.
+                torch.clamp(
+                    draft_input.accept_lengths[num_extends:],
+                    min=1,
+                    out=unpadded_input_lengths[num_extends:],
                 )
 
             last_indices = unpadded_input_lengths[:num_extends].cumsum(0) - 1
@@ -433,14 +464,7 @@ class Eagle(HiddenStateDrafter):
 
             gather_ids = last_indices
             if num_decodes > 0:
-                gather_ids = torch.cat(
-                    [
-                        gather_ids,
-                        self.padded_gather_ids_offsets_buf[:num_decodes]
-                        + draft_input.accept_lengths[num_extends:]
-                        + num_prefill_tokens,
-                    ]
-                )
+                gather_ids = torch.cat([gather_ids, decode_gather_ids])
             plan = draft_input.query_shard
             if plan is not None and plan.size > 1:
                 if num_decodes > 0:
@@ -450,33 +474,40 @@ class Eagle(HiddenStateDrafter):
                 input_ids = input_ids[plan.local_row_ids]
         else:
             input_ids = draft_input.base_model_output
-            gather_ids = (
-                self.padded_gather_ids_offsets_buf[:bs] + draft_input.accept_lengths
-            )
+            gather_ids = decode_gather_ids
 
         return input_ids, gather_ids
 
-    def _accepted_frontier(
+    def _accepted_round(
         self,
         bs: int,
         draft_input: EagleDraftInput,
-    ) -> torch.Tensor:
-        """Per-request accepted frontier after this round's verify: the
-        target's lengths for prompt rows, ``valid_cache_len + accept_len``
-        for decode rows (the verify window minus the rejected tail). Step 0
-        attends over it from the live rows; step ``i >= 1`` writes at
-        ``frontier + i - 1`` and attends over ``frontier + i``."""
-        num_extends = draft_input.num_extends
-        frontier = self.input_buffers.seq_lens_buf[:bs].clone()
-        if bs > num_extends:
-            req_pool_indices = self.input_buffers.req_pool_indices_buf[num_extends:bs]
-            frontier[num_extends:] = (
-                self.runtime_states.valid_cache_lengths.index_select(
-                    0, req_pool_indices
-                )
-                + draft_input.accept_lengths[num_extends:]
-            )
-        return frontier
+        out: torch.Tensor | None = None,
+    ) -> _AcceptedRound:
+        """The round's start after this round's verify, in one launch.
+
+        The next verify window is written into ``out``
+        (``[bs, spec_num_tokens]`` int32) when given -- the extend-round
+        graphs' fixed window -- else into a fresh tensor. The frontier is
+        always a fresh tensor: publishing it does not alias the runner's
+        lengths.
+        """
+        num_decodes = bs - draft_input.num_extends
+        next_tokens, frontier, decode_gather_ids = prepare_draft_round(
+            draft_input.base_model_output,
+            draft_input.accept_lengths,
+            self.input_buffers.req_pool_indices_buf[:bs],
+            self.runtime_states.valid_cache_lengths,
+            self.input_buffers.seq_lens_buf[:bs],
+            num_extends=draft_input.num_extends,
+            rows_per_request=self.spec_num_tokens,
+            num_prefill_rows=(
+                draft_input.input_num_tokens - num_decodes * self.spec_num_tokens
+            ),
+            window=self.spec_num_tokens,
+            next_tokens_out=out,
+        )
+        return _AcceptedRound(next_tokens, frontier, decode_gather_ids)
 
     @nvtx_range("draft_first_step", color="purple")
     def _run_first_step(
@@ -484,13 +515,14 @@ class Eagle(HiddenStateDrafter):
         bs: int,
         draft_input: EagleDraftInput,
         narrowing: AcceptedPrefixPublisher,
+        decode_gather_ids: torch.Tensor,
     ) -> tuple[LogitsProcessorOutput, DsaTopKState]:
 
         buffers = self.input_buffers
         forward_mode = draft_input.forward_mode
 
         input_ids, gather_ids = self._get_first_step_input(
-            draft_input, bs, draft_input.input_num_tokens
+            draft_input, bs, draft_input.input_num_tokens, decode_gather_ids
         )
         draft_model = self.draft_model_runner.model
         input_num_tokens = draft_input.input_num_tokens
@@ -630,7 +662,7 @@ class Eagle(HiddenStateDrafter):
             # target model's total tokens (which may be bs * spec_num_tokens).
             step_global_num_tokens = global_num_tokens
 
-            if self.dp_size > 1:
+            if self.coordinated_dp_size > 1:
                 if global_bs is not None:
                     step_global_num_tokens = global_bs
                 else:
@@ -787,49 +819,6 @@ class Eagle(HiddenStateDrafter):
     # Public entry point (type-based dispatch from ModelExecutor)
     # ------------------------------------------------------------------
 
-    def _last_verified_window(
-        self,
-        bs: int,
-        draft_input: EagleDraftInput,
-        out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """The next verify window, every column the request's last verified id.
-
-        Written into ``out`` (``[bs, spec_num_tokens]`` int32) when given --
-        the extend-round graphs' fixed window -- else into a fresh tensor.
-        """
-        next_tokens = (
-            torch.empty(
-                (bs, self.spec_num_tokens),
-                dtype=torch.int32,
-                device=self.device,
-            )
-            if out is None
-            else out
-        )
-
-        # Last verified id per request → next_tokens[:, 0].
-        num_extends = draft_input.num_extends
-        num_decodes = bs - num_extends
-        if num_extends > 0:
-            next_tokens[:num_extends, 0] = draft_input.base_model_output[:num_extends]
-        if num_decodes > 0:
-            indices = (
-                self.padded_gather_ids_offsets_buf[:num_decodes]
-                + draft_input.accept_lengths[num_extends:]
-            )
-            if num_extends > 0:
-                indices.add_(num_extends)
-            torch.index_select(
-                draft_input.base_model_output,
-                0,
-                indices,
-                out=next_tokens[num_extends:, 0],
-            )
-        if self.spec_num_tokens > 1:
-            next_tokens[:, 1:] = next_tokens[:, :1]
-        return next_tokens
-
     @override
     def draft(
         self,
@@ -845,24 +834,27 @@ class Eagle(HiddenStateDrafter):
 
         # Layout: column 0 holds the last verified id (the base model's accepted token);
         # columns 1..spec_num_steps hold the drafter's speculative tokens.
-        next_tokens = self._last_verified_window(
+        accepted = self._accepted_round(
             bs,
             draft_input,
             out=buffers.next_tokens[:bs] if replay else None,
         )
+        next_tokens = accepted.next_tokens
 
         # The runner refreshed the draft decode metadata over the target's
         # post-verify lengths (vc + N). Step 0 narrows to the live rows, whose
         # context is the accepted frontier; the model publishes it through
         # this handle at the moment it switches to those rows.
-        frontier = self._accepted_frontier(bs, draft_input)
+        frontier = accepted.frontier
         if replay:
             # The graph reads the frontier where it recorded it.
             frontier = buffers.frontier[:bs].copy_(frontier)
         narrowing = AcceptedPrefixPublisher(self.attn_backend, frontier)
 
         # Step 0: the logits processor prunes its outputs to one row per request.
-        logits_output, dsa_topk = self._run_first_step(bs, draft_input, narrowing)
+        logits_output, dsa_topk = self._run_first_step(
+            bs, draft_input, narrowing, accepted.decode_gather_ids
+        )
 
         if self.tree_lanes is None:
             draft_ids = self.sample_draft_step(logits_output, step=0)
@@ -874,14 +866,16 @@ class Eagle(HiddenStateDrafter):
         if self.spec_num_steps <= 1:
             return self._draft_window(bs, next_tokens)
 
-        if self.input_buffers.all_extends_mid_chunk and self.dp_size == 1:
+        if self.input_buffers.all_extends_mid_chunk and self.coordinated_dp_size == 1:
             # Skip multi-step when the whole batch is mid-chunk EXTEND:
             # no request completes a target-side speculative verification
             # after this forward, so any speculative tokens would be discarded.
             #
-            # In DP we still run, because peer ranks may have completing
-            # extends or decodes; diverging here would desync the drafter's
-            # dense-TP / MoE-EP collectives (NCCL hang or RSAG mismatch).
+            # Coordinated DP ranks still run, because peer ranks may have
+            # completing extends or decodes. Diverging here would desync the
+            # drafter's dense-TP / MoE-EP collectives (NCCL hang or RSAG
+            # mismatch). Independent DP replicas share no collective, so they
+            # return early like a single rank.
             if self.tree_spec is not None:
                 self.tree_spec.draft_parent_buf[:bs].copy_(self.tree_spec.chain_parent)
             return next_tokens
@@ -919,10 +913,14 @@ class Eagle(HiddenStateDrafter):
     # The decode steps replay per request count; a split draft's cache, per tile.
 
     def _split_extend_supported(self) -> bool:
-        """Whether extend rounds split: a split draft's chain, without attention DP."""
+        """Whether extend rounds split.
+
+        A split draft's chain splits them without coordinated attention DP.
+        Attention-DP ranks that advance independently are allowed.
+        """
         return (
             self._split_draft
-            and self.dp_size == 1
+            and self.coordinated_dp_size == 1
             and self.tree_spec is None
             and self.draft_sampler is None
             and not self.draft_reads_token_history
@@ -948,12 +946,13 @@ class Eagle(HiddenStateDrafter):
         """Every row's draft K/V, then steps 0 .. S - 1 from each request's last row."""
         graph = self._decode_steps_graphs.get(bs)
         buffers = self._extend_buffers
-        next_tokens = self._last_verified_window(
+        accepted = self._accepted_round(
             bs, draft_input, out=None if graph is None else buffers.next_tokens[:bs]
         )
-        frontier = self._accepted_frontier(bs, draft_input)
+        next_tokens = accepted.next_tokens
+        frontier = accepted.frontier
         input_ids, gather_ids = self._get_first_step_input(
-            draft_input, bs, draft_input.input_num_tokens
+            draft_input, bs, draft_input.input_num_tokens, accepted.decode_gather_ids
         )
         # The steps attend over the prefix: wait for the draft pool's Host load.
         tracker = self.token_to_kv_pool.layerwise_load_tracker
@@ -1147,7 +1146,7 @@ class Eagle(HiddenStateDrafter):
             and self.draft_sampler is None
             and not self.draft_reads_token_history
             and not self._model_shares_mtp_topk()
-            and self.dp_size == 1
+            and self.coordinated_dp_size == 1
             and self.draft_model_runner.mapping.pp_size == 1
         )
 

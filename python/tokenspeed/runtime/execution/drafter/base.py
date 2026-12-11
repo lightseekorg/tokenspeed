@@ -138,6 +138,12 @@ class BaseDrafter:
     # shard (``keep_draft_logits_vocab_sharded``).
     drafts_from_vocab_shard = False
 
+    # Whether the drafter itself continues a stopped request (accepted
+    # length 0) from one accepted token, in the launch that starts its
+    # round. The executor then hands it the accepted lengths as they are
+    # instead of a floored copy (``drafter_accept_lengths``).
+    floors_accept_lengths = False
+
     def __init__(
         self,
         spec_num_tokens: int,

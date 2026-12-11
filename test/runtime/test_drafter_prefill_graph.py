@@ -49,9 +49,14 @@ from test.runtime.drafter_prefill_graph_test_utils import (
     ToyDraftModel,
     ToySplitDraftModel,
     capture_input,
+    coordinated_dp_mapping,
     extend_input,
+    full_replica_dp_mapping,
+    lone_replica_mapping,
     make_eagle,
+    pipeline_mapping,
     prepare_extend,
+    tensor_parallel_mapping,
 )
 from types import SimpleNamespace
 
@@ -96,24 +101,24 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 def test_the_plan_takes_the_decode_steps_at_every_request_count() -> None:
-    drafter, _ = make_eagle()
+    drafter, _ = make_eagle(mapping=lone_replica_mapping())
 
     # The decode steps at every request count up to the drafter's batch.
     assert drafter.extend_graph_plan([32, 16, 48]) == {
         DECODE_STEPS_SERIES: [(4, 4), (3, 3), (2, 2), (1, 1)]
     }
     # Tensor-parallel ranks run the same round, so they record alike.
-    tensor_parallel, _ = make_eagle(world_size=2)
+    tensor_parallel, _ = make_eagle(mapping=tensor_parallel_mapping())
     assert tensor_parallel.extend_graph_plan([16]) == drafter.extend_graph_plan([16])
     # One draft step has no decode steps to record.
-    single, _ = make_eagle(spec_num_steps=1)
+    single, _ = make_eagle(spec_num_steps=1, mapping=lone_replica_mapping())
     assert single.extend_graph_plan([16]) == {}
     # Its own prefill-graph hook stays undeclared: the extend graphs plan apart.
     assert not drafter.captures_prefill_graph
 
 
 def test_the_decode_steps_stop_at_sixteen_requests() -> None:
-    drafter, _ = make_eagle(max_bs=40)
+    drafter, _ = make_eagle(max_bs=40, mapping=lone_replica_mapping())
 
     plan = drafter.extend_graph_plan([16])
 
@@ -137,9 +142,10 @@ def test_configurations_the_graphs_cannot_bake_record_nothing(setup) -> None:
         model.index_share_for_mtp_iteration = True
     drafter, _ = make_eagle(
         model=model,
-        dp_size=2 if setup == "attention_dp" else 1,
-        world_size=2 if setup == "pipeline" else 1,
-        pp_size=2 if setup == "pipeline" else 1,
+        mapping={
+            "attention_dp": coordinated_dp_mapping,
+            "pipeline": pipeline_mapping,
+        }.get(setup, lone_replica_mapping)(),
     )
     # The state bind_tree, bind_sampling_backend and a draft model that reads
     # request-token history leave on the drafter.
@@ -183,7 +189,7 @@ def _capture_without_a_gpu(monkeypatch, drafter, capture, observer):
 
 def test_the_capture_records_the_sampled_entries_in_ladder_order(monkeypatch) -> None:
     """The capture takes the sampled counts widest first, each after step 0."""
-    drafter, backend = make_eagle()
+    drafter, backend = make_eagle(mapping=lone_replica_mapping())
     prepared = []
     capture = capture_input(drafter, backend, [16, 32], entries=3, prepared=prepared)
     observer = RecordingObserver()
@@ -205,7 +211,9 @@ def test_the_capture_records_the_sampled_entries_in_ladder_order(monkeypatch) ->
 
 def test_a_split_draft_captures_its_steps_then_its_kv_writer(monkeypatch) -> None:
     """A split draft's steps open at step 0, so no eager step 0 runs before them."""
-    drafter, backend = make_eagle(model=ToySplitDraftModel("cpu"))
+    drafter, backend = make_eagle(
+        model=ToySplitDraftModel("cpu"), mapping=lone_replica_mapping()
+    )
     capture = capture_input(drafter, backend, [16, 32], entries=None)
     observer = RecordingObserver()
 
@@ -226,7 +234,7 @@ def test_static_buffers_fit_the_whole_plan_and_survive_a_recapture(
     monkeypatch,
 ) -> None:
     """A probe sizes the buffers for the plan; only a new hidden width reallocates."""
-    drafter, backend = make_eagle()
+    drafter, backend = make_eagle(mapping=lone_replica_mapping())
 
     probe = capture_input(drafter, backend, [16, 32], entries=3)
     _capture_without_a_gpu(monkeypatch, drafter, probe, RecordingObserver())
@@ -253,7 +261,7 @@ def test_static_buffers_fit_the_whole_plan_and_survive_a_recapture(
 
 
 def test_a_capture_without_warmup_is_refused() -> None:
-    drafter, backend = make_eagle()
+    drafter, backend = make_eagle(mapping=lone_replica_mapping())
     capture = dataclasses.replace(
         capture_input(drafter, backend, [16], entries=None),
         num_warmup=0,
@@ -264,7 +272,9 @@ def test_a_capture_without_warmup_is_refused() -> None:
 
 
 def test_a_split_draft_plans_its_kv_writer_beside_the_decode_steps() -> None:
-    drafter, _ = make_eagle(model=ToySplitDraftModel("cpu"))
+    drafter, _ = make_eagle(
+        model=ToySplitDraftModel("cpu"), mapping=lone_replica_mapping()
+    )
 
     # One tile no wider than the largest bucket.
     assert drafter.extend_graph_plan([16, 32]) == {
@@ -273,9 +283,18 @@ def test_a_split_draft_plans_its_kv_writer_beside_the_decode_steps() -> None:
     }
     wide = drafter.extend_graph_plan([16, 8192])
     assert wide[KV_WRITER_SERIES] == [(2048, 1)]
-    # Attention DP keeps step 0 whole: nothing is recorded.
-    dp, _ = make_eagle(model=ToySplitDraftModel("cpu"), dp_size=2, world_size=2)
+    # Attention-DP ranks kept in step keep step 0 whole: nothing is recorded.
+    dp, _ = make_eagle(
+        model=ToySplitDraftModel("cpu"), mapping=coordinated_dp_mapping()
+    )
     assert dp.extend_graph_plan([16, 32]) == {}
+    # Ranks that advance independently plan like a lone replica.
+    independent, _ = make_eagle(
+        model=ToySplitDraftModel("cpu"), mapping=full_replica_dp_mapping()
+    )
+    assert independent.extend_graph_plan([16, 32]) == drafter.extend_graph_plan(
+        [16, 32]
+    )
 
 
 @pytest.mark.parametrize("final", [True, False])
@@ -289,7 +308,7 @@ def test_a_split_round_drafts_what_the_narrowed_round_drafts(final) -> None:
     hidden = torch.randn(num_tokens, WIDTH, generator=generator)
     rounds = []
     for model in (ToyDraftModel("cpu"), ToySplitDraftModel("cpu")):
-        drafter, backend = make_eagle(model=model)
+        drafter, backend = make_eagle(model=model, mapping=lone_replica_mapping())
         prepare_extend(drafter, backend, lengths, prefixes, final=final, ids=ids)
         window = drafter.draft(
             extend_input(drafter, lengths, sampled=sampled, hidden=hidden)
@@ -353,6 +372,7 @@ def _target_prefill_graph() -> prefill_graph_module.PrefillGraph:
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,
+        requires_forward_coordination=False,
         prefill_graph_max_tokens=32,
         prefill_graph_capture_sizes=[16, 32],
         acl_graph_memory_policy="discard",
@@ -416,7 +436,9 @@ def test_the_prefill_graph_reports_the_rows_a_full_capture_stores(taps) -> None:
 
 
 def _captured(monkeypatch, buckets, *, spec_num_steps=STEPS, model=None):
-    drafter, backend = make_eagle(spec_num_steps=spec_num_steps, model=model)
+    drafter, backend = make_eagle(
+        spec_num_steps=spec_num_steps, model=model, mapping=lone_replica_mapping()
+    )
     capture = capture_input(drafter, backend, buckets, entries=None)
     _capture_without_a_gpu(monkeypatch, drafter, capture, RecordingObserver())
     return drafter

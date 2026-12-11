@@ -46,8 +46,10 @@ token-shaped segments across batch sizes. Inline captures include compatible
 recurrent attention. An indexed GDN scan needs only one request capacity per
 token bucket because unused slots take no tokens. Full attention keeps its
 breaks. Mixed batches, request counts beyond capacity, layerwise transfer and
-DP use the ordinary route subject to its admission rules. Both routes finish
-with the model's eager logits tail.
+attention-DP ranks whose forwards are kept in step use the ordinary route
+subject to its admission rules; attention-DP ranks that advance independently
+(``ModelExecutorConfig.coordinated_dp_size`` 1) select and replay like a lone
+replica. Both routes finish with the model's eager logits tail.
 
 A :class:`NarrowingPrefillModel` drops its row count once, at a fixed layer,
 by a completion-dependent amount (DeepSeek-V4.1's CED decoder runs on each
@@ -564,7 +566,10 @@ class PrefillGraph:
         self.memory_saver_adapter = memory_saver_adapter
         self.drafter = drafter
         self.num_warmup = num_warmup
-        self.dp_size = config.data_parallel_size
+        # Width of the attention-DP group whose forwards are kept in step, and
+        # so must replay rank-uniform graphs. Ranks that advance independently
+        # select, capture and replay like a lone replica.
+        self.coordinated_dp_size = config.coordinated_dp_size
         # The expert load counters' live-row mask (None without load
         # recording): a bucket replay marks the filler rows past each rank's
         # real tokens before the graph runs and clears the mark after.
@@ -587,7 +592,7 @@ class PrefillGraph:
             and self._compute_input_embeddings is not None
             and model_runner.is_generation
             and config.pp_size == 1
-            and self.dp_size == 1
+            and self.coordinated_dp_size == 1
             and not config.model_is_mrope
             else None
         )
@@ -595,7 +600,8 @@ class PrefillGraph:
             raise ValueError(
                 "--enable-eager-prefill-padding applies only to a generation model "
                 "whose prefill fast paths take whole row tiles (Kimi-K3's TP8 Iris "
-                "MoE tail on gfx950), without PP, attention DP or mrope"
+                "MoE tail on gfx950), without PP, attention-DP ranks kept in step "
+                "or mrope"
             )
         if self._eager_row_tile is not None:
             tile, max_rows = self._eager_row_tile
@@ -621,13 +627,17 @@ class PrefillGraph:
             # collectives. Until the DP metadata gather carries a multimodal
             # flag, keep the graph off for multimodal models under DP.
             or (
-                config.data_parallel_size > 1
+                self.coordinated_dp_size > 1
                 and model_runner.model_config.is_multimodal_active
             )
         )
         self._dp_stage_live_counts: torch.Tensor | None = None
         self._dp_stage_group: torch.distributed.ProcessGroup | None = None
-        if not self.disable and self.dp_size > 1 and self._narrowing is not None:
+        if (
+            not self.disable
+            and self.coordinated_dp_size > 1
+            and self._narrowing is not None
+        ):
             if isinstance(self.inner_model, DPNarrowingPrefillModel):
                 self._dp_stage_live_counts = (
                     self.inner_model.dp_prefill_graph_live_counts()
@@ -642,7 +652,9 @@ class PrefillGraph:
         self.decoder_buckets: list[int] = []
         if self._narrowing is not None and not self.disable:
             window = self._narrowing.max_decoder_rows_per_request
-            max_bs = config.max_num_seqs // self.dp_size
+            # A rank's request capacity: max_num_seqs is shared by every
+            # attention-DP rank, whether or not their forwards are kept in step.
+            max_bs = config.max_num_seqs // config.data_parallel_size
             token_budget = (
                 config.chunked_prefill_size
                 if config.chunked_prefill_size > 0
@@ -722,7 +734,7 @@ class PrefillGraph:
             return
         if (
             self._narrowing is not None
-            and self.dp_size > 1
+            and self.coordinated_dp_size > 1
             and self._dp_stage_group is None
         ):
             # The forward thread must not interleave its reductions with the
@@ -798,7 +810,7 @@ class PrefillGraph:
             # Breaks record the ambient dummy ctx; it is rebound live at replay.
             try:
                 with active_forward(self._ctx):
-                    if self.dp_size == 1:
+                    if self.coordinated_dp_size == 1:
                         self.attn_backend.prepare_prefill_metadata(
                             bucket, minimum_bs, self._ctx.forward_mode, capture=False
                         )
@@ -914,7 +926,7 @@ class PrefillGraph:
                 statics = state_buffers.for_rows(rows)
             try:
                 with active_forward(self._ctx):
-                    if self.dp_size == 1:
+                    if self.coordinated_dp_size == 1:
                         self.attn_backend.prepare_prefill_metadata(
                             rows, bs, self._ctx.forward_mode, capture=False
                         )
@@ -984,8 +996,9 @@ class PrefillGraph:
         for bucket in buckets:
             # Retain the ordinary graph for mixed/different-count batches.
             plan.append((bucket, None))
-            # DP admission must be rank-uniform; keep its existing route.
-            if self.dp_size > 1:
+            # Admission across ranks kept in step must be rank-uniform; keep
+            # their existing route.
+            if self.coordinated_dp_size > 1:
                 continue
             plan.extend(
                 (bucket, bs)
@@ -1150,8 +1163,10 @@ class PrefillGraph:
         narrowing model, the token ladder otherwise) from ``spec``'s trailing
         shapes and dtypes, so every capture's output fits a leading slice; a
         later capture whose outputs differ in count, width, dtype or device is
-        an error. The last warmup's outputs were just freed, so the allocation
-        reuses their blocks and adds nothing a capture's memory observer sees.
+        an error. The graphs replay the buffers' addresses, so they live in
+        the persistent region and survive a memory release. Without a memory
+        saver the allocation reuses the blocks the last warmup's outputs just
+        freed and adds nothing a capture's memory observer sees.
         """
         if spec is None:
             raise ValueError("prefill graph capture needs a warmup to size its outputs")
@@ -1447,7 +1462,7 @@ class PrefillGraph:
             gather_ids=gather_ids,
             query_shard=query_shard,
         )
-        if self.dp_size > 1:
+        if self.coordinated_dp_size > 1:
             ctx.global_num_tokens = [num_tokens] * self.config.world_size
             ctx.global_bs = [bs] * self.config.world_size
             ctx.global_num_decodes = [0] * self.config.world_size
@@ -1663,7 +1678,7 @@ class PrefillGraph:
         else:
             cap, output = self._captures[bucket, None]
             route = "ordinary"
-            if self.dp_size == 1 and self.attn_backend.step_counter is None:
+            if self.coordinated_dp_size == 1 and self.attn_backend.step_counter is None:
                 capture_bs = self._merged_capture_bs(bucket, ctx)
                 ready = self.attn_backend.prepare_prefill_metadata(
                     bucket,
@@ -1820,7 +1835,7 @@ class PrefillGraph:
         encoder = self._encoders[bucket] if bucket is not None else None
         if (
             encoder is not None
-            and self.dp_size == 1
+            and self.coordinated_dp_size == 1
             and self.attn_backend.step_counter is None
         ):
             self.attn_backend.prepare_prefill_metadata(
@@ -1879,7 +1894,7 @@ class PrefillGraph:
         context, attention breaks, logits and scheduler see the real count.
         """
         if (
-            self.dp_size != 1
+            self.coordinated_dp_size != 1
             or self.attn_backend.step_counter is not None
             or not ctx.forward_mode.is_extend()
         ):
@@ -1916,7 +1931,7 @@ class PrefillGraph:
         supports_inputs = (
             multimodal_context is None or self._multimodal_input_embeds is not None
         )
-        if self.dp_size > 1 and self._narrowing is not None:
+        if self.coordinated_dp_size > 1 and self._narrowing is not None:
             return self._select_dp_stage_buckets(ctx, supports_inputs)
         if (
             not supports_inputs
@@ -2010,7 +2025,7 @@ class PrefillGraph:
         ``all_extend`` is False whenever any rank is idle and the graph stays off
         (e.g. warmup), correctly falling back to eager.
         """
-        if self.dp_size <= 1 or ctx.global_num_tokens is None:
+        if self.coordinated_dp_size <= 1 or ctx.global_num_tokens is None:
             return self._padded_bucket(ctx.input_num_tokens)
         if not ctx.all_extend:
             return None
@@ -2047,7 +2062,7 @@ class PrefillGraph:
         """
         saved = (ctx.input_num_tokens, ctx.global_num_tokens, ctx.global_bs)
         ctx.input_num_tokens = bucket
-        if self.dp_size > 1 and ctx.global_num_tokens is not None:
+        if self.coordinated_dp_size > 1 and ctx.global_num_tokens is not None:
             ctx.global_num_tokens = [bucket] * self.config.world_size
             ctx.global_bs = [1] * self.config.world_size
         try:
@@ -2066,7 +2081,7 @@ class PrefillGraph:
         logger.info(
             # The replay mode actually taken (mirrors _select_bucket), a DP-debug anchor.
             f"prefill breakable graph ENGAGED ({kind!s}): bucket={bucket:d} dp="
-            f"{self.dp_size > 1 and ctx.global_num_tokens is not None!s} mode="
+            f"{self.coordinated_dp_size > 1 and ctx.global_num_tokens is not None!s} mode="
             f"{ctx.forward_mode!s} "
             "(mixed prefill+decode batches supported)",
         )

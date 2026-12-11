@@ -26,7 +26,10 @@ TOKENSPEED_DRAFT_GRAPH_OVERLAP=0; =1 makes a missed condition a startup error.
 
 import logging
 from test.ci_system.ci_register import register_cuda_ci
-from test.runtime.drafter_prefill_graph_test_utils import make_eagle
+from test.runtime.drafter_prefill_graph_test_utils import (
+    lone_replica_mapping,
+    make_eagle,
+)
 
 import pytest
 from torch import nn
@@ -49,7 +52,7 @@ class OverlapDraft(nn.Module):
 
 
 def _drafter(steps: int) -> Eagle:
-    drafter, _ = make_eagle(spec_num_steps=steps)
+    drafter, _ = make_eagle(spec_num_steps=steps, mapping=lone_replica_mapping())
     drafter.draft_model_runner.model = OverlapDraft(supports_draft_overlap=True)
     return drafter
 
@@ -81,7 +84,7 @@ def test_draft_token_history_cannot_overlap():
 
 
 def test_unaudited_model_cannot_overlap():
-    drafter, _ = make_eagle()
+    drafter, _ = make_eagle(mapping=lone_replica_mapping())
     assert "does not declare support" in drafter.decode_overlap_ineligibility()
 
 

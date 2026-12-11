@@ -131,7 +131,7 @@ The **Target concurrency** option adds the flags in the following table:
 
 - At one or two requests, the decode monokernel runs each layer of the verify
   and draft steps in one launch. It reads the PLE table from device memory,
-  so keep the FP8 table on the GPU, and it refuses MXFP4 draft experts.
+  so keep the FP8 table on the GPU.
 - From four requests up, KV capacity bounds throughput, so keep other device
   memory small: the FP8 PLE table stays in pinned host memory, and from 24
   requests up the KV cache is FP8.
@@ -145,6 +145,12 @@ The **Target concurrency** option adds the flags in the following table:
   recheck it after a ROCm upgrade. `--disable-prefill-graph` frees more but
   costs prefill throughput; a shorter `--prefill-graph-capture-token-sizes`
   ladder sits between the two.
+- Prefill rounds of up to four requests run the GDN, PLE, QSA indexer and
+  attention layers inside the prefill graph. Each bucket has one ordinary
+  capture, with these layers at eager breaks, for larger and mixed rounds.
+  It also has one inline capture for each request count that
+  `--prefill-graph-capture-batch-sizes` sets. Each added count costs one more
+  capture per bucket and its graph memory.
 
 ### Serve on two GPUs
 

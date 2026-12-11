@@ -142,7 +142,12 @@ def test_ple_break_replays_ragged_rows_and_live_state_pages() -> None:
             global_num_tokens=sum(lengths),
             forward_mode=ForwardMode.EXTEND,
             token_to_kv_pool=pool,
-            attn_backend=SimpleNamespace(forward_metadata=metadata),
+            # An ordinary capture: the layer reads the forward's own layout.
+            attn_backend=SimpleNamespace(
+                forward_metadata=metadata,
+                prefill_metadata_is_capture_ready=False,
+                prefill_index=lambda: None,
+            ),
         )
 
     bucket = 8
@@ -222,7 +227,13 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
     )
     backend = Qwen4ExpBackend.__new__(Qwen4ExpBackend)
     backend.uses_logical_qsa_prefill = False
-    backend.indexer_backend = SimpleNamespace(spec_num_tokens=1, is_draft=False)
+    # An ordinary capture: the rows are the forward's own, so the indexer breaks.
+    backend.indexer_backend = SimpleNamespace(
+        spec_num_tokens=1,
+        is_draft=False,
+        rows_are_capture_ready=lambda mode: False,
+        scores_budget_bytes=lambda: 256 << 20,
+    )
     backend.attention_backend = SimpleNamespace(sparse_topk=SparseTopKShare())
 
     def make_ctx(lengths, write_page):
@@ -249,6 +260,7 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
                 qsa_page_table=pool.compressed,
                 full_page_table=pool.compressed,
                 full_kernel_page_size=64,
+                accepted_write_mask=None,
             ),
         )
 

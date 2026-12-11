@@ -784,7 +784,7 @@ def test_eagle_tree_drafting_ranks_full_vocab_logits():
 
     drafter = mock.MagicMock(spec=Eagle)
     drafter.draft_reads_token_history = False
-    drafter.dp_size = 1
+    drafter.coordinated_dp_size = 1
     drafter.device = torch.device("cpu")
     drafter.hot_token_ids = None
     drafter.input_buffers = SimpleNamespace(max_bs=2)

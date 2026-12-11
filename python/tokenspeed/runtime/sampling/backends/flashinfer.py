@@ -160,6 +160,7 @@ def canonical_greedy_verify(
         batch_size=bs,
         num_draft_tokens=n,
         active_mask=greedy_positions.view(bs, n)[:, 0],
+        count_bonus_token=False,
     )
 
 

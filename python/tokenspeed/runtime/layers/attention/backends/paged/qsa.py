@@ -27,6 +27,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.qsa import (
     QSASparseMetadata,
     QSAWorkspace,
@@ -62,6 +63,7 @@ from tokenspeed.runtime.layers.attention.qsa.slot_expansion import (
     physical_slots,
 )
 from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.utils.tensor import select_rows
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -229,6 +231,16 @@ class QSAAttnBackend(MHAAttnBackend):
             else None
         )
 
+    @property
+    def prefill_reads_host_lengths(self) -> bool:
+        """Whether prefill attention sizes work from host request lengths.
+
+        The BF16 prefill scratch copies each call's pages by the host lengths,
+        which a captured graph would freeze; without it the sparse kernels
+        read every row bound on device.
+        """
+        return self._bf16_scratch is not None
+
     def tree_support(self) -> TreeSupport:
         # The sparse layers do not read the tree mask; keep the base blockers
         # instead of the MHA tree cascade.
@@ -244,6 +256,12 @@ class QSAAttnBackend(MHAAttnBackend):
         # The sparse kernel reads activation-dtype queries.
         return activation
 
+    def applies_sigmoid_output_gate(self, layer: PagedAttention) -> bool:
+        # qsa_sparse_attention gates in the kernel that stores the output, or
+        # runs the separate op after where none here can; the BF16 scratch
+        # and the dense fallback run it after.
+        return True
+
     def _sparse_attention(
         self,
         q: torch.Tensor,
@@ -251,12 +269,16 @@ class QSAAttnBackend(MHAAttnBackend):
         token_to_kv_pool: CachePool,
         topk_indices: torch.Tensor | DeferredQSASlots,
         ctx: ForwardContext,
+        sigmoid_output_gate: torch.Tensor | None,
     ) -> torch.Tensor:
         if self.is_mxfp8:
             raise NotImplementedError(
                 "QSA sparse attention does not support MXFP8 KV cache"
             )
-        num_real = current_valid_rows()
+        # Only an eager break narrows a padded forward to its live rows. An
+        # inline forward attends the fixed rows its indexer selected over.
+        inline = ctx.attn_backend.attention_is_capture_ready(layer, ctx.forward_mode)
+        num_real = None if inline else current_valid_rows()
         if isinstance(topk_indices, DeferredQSASlots):
             share = ctx.attn_backend.sparse_topk
             if num_real is not None or ctx.draft_narrowing is not None:
@@ -272,7 +294,15 @@ class QSAAttnBackend(MHAAttnBackend):
             topk_indices.check_owner(share.qsa_selection, share.qsa_metadata)
         if num_real is not None:
             q, topk_indices = slice_to_real_tokens(num_real, q, topk_indices)
+            if sigmoid_output_gate is not None:
+                (sigmoid_output_gate,) = slice_to_real_tokens(
+                    num_real, sigmoid_output_gate
+                )
         q = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+        if sigmoid_output_gate is not None:
+            sigmoid_output_gate = sigmoid_output_gate.view(
+                -1, layer.tp_q_head_num, layer.v_head_dim
+            )
         k_cache, v_cache = token_to_kv_pool.get_kv_buffer(layer.layer_id)
         max_seqlen_q = decode_query_lengths(
             ctx,
@@ -305,7 +335,7 @@ class QSAAttnBackend(MHAAttnBackend):
                 if draft_rows is None:
                     draft_rows = QSADraftRows(
                         selection,
-                        selected_blocks.index_select(0, gather_ids),
+                        select_rows(selected_blocks, gather_ids),
                         request_indices.index_select(0, gather_ids),
                         query_positions.index_select(0, gather_ids),
                     )
@@ -313,7 +343,7 @@ class QSAAttnBackend(MHAAttnBackend):
                     draft_rows = dataclasses.replace(
                         draft_rows,
                         selection=selection,
-                        selected_blocks=selected_blocks.index_select(0, gather_ids),
+                        selected_blocks=select_rows(selected_blocks, gather_ids),
                     )
                 share.qsa_draft_rows = draft_rows
                 selected_blocks = draft_rows.selected_blocks
@@ -329,6 +359,12 @@ class QSAAttnBackend(MHAAttnBackend):
                 if metadata is None:
                     raise RuntimeError("QSA ragged queries require extend metadata")
                 offsets = tuple(metadata.cu_extend_seq_lens_cpu[: ctx.bs + 1])
+                if inline and offsets[-1] < rows:
+                    # A padded inline forward. Its kernels read each row's
+                    # request and position on device, where padding rows
+                    # select no slot. The host offsets only cover the rows:
+                    # the last request's span takes the padding rows.
+                    offsets = (*offsets[:-1], rows)
                 cu_query_lens = metadata.cu_extend_seq_lens[: ctx.bs + 1]
             else:
                 offsets = tuple(range(0, rows + 1, max_seqlen_q))
@@ -368,7 +404,10 @@ class QSAAttnBackend(MHAAttnBackend):
                     sparse_metadata=sparse_metadata,
                 )
                 if output is not None:
-                    return output.reshape(rows, -1)
+                    output = output.reshape(rows, -1)
+                    if sigmoid_output_gate is not None:
+                        output = sigmoid_mul(output.contiguous(), sigmoid_output_gate)
+                    return output
         if k_cache.dtype == torch.uint8:
             # Inline FP4 carries the E4M3 bytes in the payload rows.
             k_scale, v_scale = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
@@ -392,9 +431,25 @@ class QSAAttnBackend(MHAAttnBackend):
             override=None,
             solution=None,
             sparse_metadata=sparse_metadata,
+            output_gate=sigmoid_output_gate,
             q_scale=1.0 if fp8_query else None,
         )
         return output.reshape(q.shape[0], -1)
+
+    @staticmethod
+    def _gated(
+        output: torch.Tensor, sigmoid_output_gate: torch.Tensor | None
+    ) -> torch.Tensor:
+        """A dense MHA output times ``sigmoid(gate)``; MHA kernels do not gate.
+
+        MHA attends the live rows of a padded replay, so the gate follows them.
+        """
+        if sigmoid_output_gate is None:
+            return output
+        (sigmoid_output_gate,) = slice_to_real_tokens(
+            output.shape[0], sigmoid_output_gate
+        )
+        return sigmoid_mul(output.contiguous(), sigmoid_output_gate)
 
     def forward_decode(
         self,
@@ -409,14 +464,20 @@ class QSAAttnBackend(MHAAttnBackend):
         # Both are required; explicit topk_indices=None selects dense MHA.
         topk_indices: torch.Tensor | DeferredQSASlots | None,
         ctx: ForwardContext,
+        sigmoid_output_gate: torch.Tensor | None = None,
         **kwargs,
     ):
         if topk_indices is None:
             self._reject_dense_fp4()
-            return super().forward_decode(
-                q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
+            return self._gated(
+                super().forward_decode(
+                    q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
+                ),
+                sigmoid_output_gate,
             )
-        return self._sparse_attention(q, layer, token_to_kv_pool, topk_indices, ctx)
+        return self._sparse_attention(
+            q, layer, token_to_kv_pool, topk_indices, ctx, sigmoid_output_gate
+        )
 
     def forward_extend(
         self,
@@ -431,14 +492,20 @@ class QSAAttnBackend(MHAAttnBackend):
         # Both are required; explicit topk_indices=None selects dense MHA.
         topk_indices: torch.Tensor | DeferredQSASlots | None,
         ctx: ForwardContext,
+        sigmoid_output_gate: torch.Tensor | None = None,
         **kwargs,
     ):
         if topk_indices is None:
             self._reject_dense_fp4()
-            return super().forward_extend(
-                q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
+            return self._gated(
+                super().forward_extend(
+                    q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
+                ),
+                sigmoid_output_gate,
             )
-        return self._sparse_attention(q, layer, token_to_kv_pool, topk_indices, ctx)
+        return self._sparse_attention(
+            q, layer, token_to_kv_pool, topk_indices, ctx, sigmoid_output_gate
+        )
 
     def _reject_dense_fp4(self) -> None:
         if self.kv_cache_dtype is torch.float4_e2m1fn_x2:

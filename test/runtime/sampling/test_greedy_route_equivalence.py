@@ -312,7 +312,9 @@ def test_canonical_overlay_preserves_mixed_outputs(device, dtype, width):
             torch.full_like(initial[1], -1),
             torch.empty_like(initial[2]),
         ]
-        _verify_chain_greedy(*greedy, candidates, target, bs, width)
+        _verify_chain_greedy(
+            *greedy, candidates, target, bs, width, count_bonus_token=False
+        )
         expected = [
             torch.where(
                 (selected == 1).repeat_interleave(width), greedy[0], initial[0]
@@ -343,4 +345,5 @@ def test_masked_greedy_rejects_inconsistent_explicit_width():
             2,
             7,
             active_mask=mask,
+            count_bonus_token=False,
         )

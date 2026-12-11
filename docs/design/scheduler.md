@@ -1531,7 +1531,7 @@ cache depends on it).
 either copy has run. Both legs are stream-ordered: their tickets pin only the
 Host destinations, and the runtime fences the **forward thread's stream** on
 the D2H copies' completion ahead of everything else the plan does to those
-pages — that stream carries the zeroing, fences the forwards, and gates a
+pages — the zeroing and the forwards wait on that stream, and it gates a
 granted remote prefill's RDMA trigger (see `DeviceHandle.execute` and
 `event-loop.md`) — so the copies read the old bytes whatever the scheduler
 does with the pages. The Host write-back policy's eviction stores (§3.1) are

@@ -20,13 +20,32 @@
 
 from __future__ import annotations
 
+from test.runtime.test_hyperconnection_kernel_boundary import (
+    _qwen4_exp_backend_without_ple,
+)
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 import tokenspeed.runtime.models.qwen4_exp as qwen4_exp_module
+from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.models.qwen4_exp import Qwen4ExpModel
+
+
+def _forward_context() -> ForwardContext:
+    """A one-request prefill context over the model's real composite backend."""
+    return ForwardContext(
+        attn_backend=_qwen4_exp_backend_without_ple(),
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=2,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=ForwardOutputLayout(1, 1, 0, 1),
+    )
 
 
 class _RecordingPLE:
@@ -34,7 +53,7 @@ class _RecordingPLE:
         self.layer_id = layer_id
         self.events = events
 
-    def start_prefetch(self, input_ids: torch.Tensor, ctx: object) -> None:
+    def start_prefetch(self, input_ids: torch.Tensor, ctx: ForwardContext) -> None:
         self.events.append(("prefetch", self.layer_id, ctx))
 
 
@@ -46,7 +65,7 @@ class _RecordingLayer(torch.nn.Module):
         self.events = events
         self.comm_manager = SimpleNamespace(needs_final_all_gather=lambda: False)
 
-    def prefetches_ple(self, rows: int, ctx: object) -> bool:
+    def prefetches_ple(self, rows: int, ctx: ForwardContext) -> bool:
         return self.ple is not None
 
     def forward(self, positions, hidden_states, residual, ctx, input_ids):
@@ -94,7 +113,7 @@ def test_qwen4_exp_prefetch_starts_at_preceding_layer(
         "current",
         classmethod(lambda cls: capture),
     )
-    ctx = object()
+    ctx = _forward_context()
     live_ctx = [ctx]
     monkeypatch.setattr(qwen4_exp_module, "current_forward_ctx", lambda: live_ctx[0])
     input_ids = torch.arange(2)
@@ -118,7 +137,7 @@ def test_qwen4_exp_prefetch_starts_at_preceding_layer(
 
     if capture is not None:
         assert len(capture.callbacks) == len(ple_layer_ids)
-        replay_ctx = object()
+        replay_ctx = _forward_context()
         live_ctx[0] = replay_ctx
         events.clear()
         for callback in capture.callbacks:

@@ -997,6 +997,22 @@ class ModelConfig:
                     "--ple-table-layout requires a Qwen4-Exp target with PLE layers"
                 )
             self.hf_text_config.ple_table_layout = server_args.ple_table_layout
+        elif (
+            not is_draft_worker
+            and is_qwen4_exp(self.hf_config)
+            and self.hf_text_config.ple_layer_ids
+            and server_args.mapping.attn.has_dp
+            and not server_args.mapping.requires_forward_coordination
+        ):
+            # A global_sharded table's lookup gathers the token ids of every
+            # attention-DP rank, which needs the ranks' forwards in step.
+            raise ValueError(
+                "--ple-table-layout global_sharded shards the PLE table across "
+                "the attention-DP ranks, but no other layer is split across "
+                "them and their forwards are not kept in step. Pass "
+                "--ple-table-layout attn_tp_sharded to hold the table on every "
+                "rank."
+            )
         if server_args.decode_monokernel and not is_draft_worker:
             # The model reads the switch from its text config. ServerArgs
             # accepts it only for DECODE_MONOKERNEL_ARCHITECTURES, whose

@@ -538,7 +538,7 @@ def kernels(monkeypatch):
     monkeypatch.setattr(
         qsa_leaf,
         "qsa_sparse_attention",
-        lambda *args, override, solution, sparse_metadata, q_scale=None, **kwargs: (
+        lambda *args, override, solution, sparse_metadata, output_gate, q_scale=None, **kwargs: (
             fp8_path(*args, **kwargs)
         ),
     )
@@ -731,6 +731,7 @@ class _Forward:
             full_page_table=table,
             full_kernel_page_size=PAGE,
             reset_draft_tags=None,
+            accepted_write_mask=None,
         )
         self.selection = QSASelection(
             self.topk, torch.full((self.rows, 512), -1, dtype=torch.int32), 4

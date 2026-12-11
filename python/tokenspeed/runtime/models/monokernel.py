@@ -37,6 +37,7 @@ from __future__ import annotations
 import torch
 
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.layers.moe.deferred_output import DeferredSharedGateMoEOutput
 
 
 class MonokernelState:
@@ -119,6 +120,16 @@ def unserved_error(name: str, unserved: dict[int, list[str]]) -> str:
     )
 
 
+def _forward_rows(hidden_states: torch.Tensor | DeferredSharedGateMoEOutput) -> int:
+    """The token rows of a forward, from a layer's input: a tensor, or the
+    MoE output that a regular layer before it hands over pending, whose rows
+    are its MoE input's. (A launch never gets pending state: the runtime
+    seam refuses it.)"""
+    if isinstance(hidden_states, DeferredSharedGateMoEOutput):
+        return hidden_states.moe_input.shape[0]
+    return hidden_states.shape[0]
+
+
 class MonokernelLayer:
     """A decoder layer that runs a decode step that its kernels serve as one
     monokernel launch, and every other forward with its regular code.
@@ -142,7 +153,7 @@ class MonokernelLayer:
         raise NotImplementedError
 
     def forward(self, *, hidden_states: torch.Tensor, ctx: ForwardContext, **kwargs):
-        chain = self.launch_chain(hidden_states.shape[0], ctx)
+        chain = self.launch_chain(_forward_rows(hidden_states), ctx)
         if chain is None:
             return super().forward(hidden_states=hidden_states, ctx=ctx, **kwargs)
         if self.monokernel_state is None:

@@ -77,7 +77,9 @@ A model calls the ops from its runtime seam,
 
   `MonokernelLayer.forward` runs the regular layer's code when
   `launch_chain` returns `None` (prefill, or a row count or chain length past
-  the kernels' plans). It fails when a launch comes before packing, and
+  the kernels' plans); in such a forward a regular layer may hand the next
+  one its MoE output still pending (`DeferredSharedGateMoEOutput`), whose
+  rows are its MoE input's. It fails when a launch comes before packing, and
   otherwise runs `_decode`.
 - **After loading.** The seam packs every layer once the weights load and
   the quantization post-processing gives their final layout (the model's

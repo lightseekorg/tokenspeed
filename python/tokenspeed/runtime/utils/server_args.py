@@ -243,6 +243,13 @@ def _checkpoint_architectures(
     return list(architectures) if isinstance(architectures, list) else []
 
 
+# Qwen4-Exp and Qwen4 MoE target architectures (the Qwen4-Exp runtime).
+QWEN4_TARGET_ARCHITECTURES = (
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+)
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
@@ -250,32 +257,30 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForConditionalGeneration",
+    *QWEN4_TARGET_ARCHITECTURES,
 )
+# Checkpoint architectures that serve startup requests by default
+# (--enable-startup-requests): their request bookkeeping and sparse-attention
+# helper kernels compile on the first client request otherwise.
+STARTUP_REQUESTS_ARCHITECTURES = QWEN4_TARGET_ARCHITECTURES
 # Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
 DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 # Target architectures whose MTP drafts take --speculative-draft-lm-head-
 # quantization and --speculative-draft-moe-quantization. Qwen4 MoE targets
 # run the Qwen4-Exp runtime and share its MTP draft.
-DRAFT_QUANTIZATION_ARCHITECTURES = (
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4MoeForCausalLM",
-    "Qwen4MoeForConditionalGeneration",
-)
+DRAFT_QUANTIZATION_ARCHITECTURES = QWEN4_TARGET_ARCHITECTURES
 # Draft architectures with decode monokernels, and the target architectures
 # whose drafts they serve. Under --decode-monokernel such a draft of such a
 # target takes the switch too; any other draft (a Qwen3.8 target's DFlash2
 # draft, a Muse Spark target's other drafts) keeps its regular layers.
+# The architecture hf_transformers_utils gives the MTP draft of a Qwen4-Exp
+# family target.
+MTP_DRAFT_ARCHITECTURE = "Qwen4ExpForCausalLMNextN"
 DRAFT_MONOKERNEL_TARGETS = {
     "DFlash2DraftModel": ("MuseSparkForConditionalGeneration",),
-    # The MTP draft of a Qwen3.8 target (hf_transformers_utils renames the
-    # draft's architecture to it).
-    "Qwen4ExpForCausalLMNextN": (
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-    ),
+    # The MTP draft of a Qwen3.8 or Qwen4 MoE target (hf_transformers_utils
+    # renames the draft's architecture to it).
+    MTP_DRAFT_ARCHITECTURE: QWEN4_TARGET_ARCHITECTURES,
 }
 
 
@@ -892,7 +897,7 @@ class ServerArgs:
     speculative_draft_model_path: str | None = None
     speculative_draft_model_revision: str | None = None
     speculative_draft_model_quantization: str | None = "unquant"
-    # Draft-only quantization of an MTP draft's LM head and routed experts
+    # Draft-only quantization of an MTP draft's LM head and experts
     # (docs/configuration/server.md); "none" keeps them as loaded.
     speculative_draft_lm_head_quantization: str = "none"
     speculative_draft_moe_quantization: str = "none"
@@ -958,7 +963,7 @@ class ServerArgs:
     enable_dp_local_cuda_graph: bool = False
     disable_cuda_graph_padding: bool = False
     disable_autotune: bool = False
-    enable_startup_requests: bool = False
+    enable_startup_requests: bool | None = None
     enable_cudagraph_gc: bool = False
     disable_nccl_nvls: bool = False
     disable_symm_mem: bool = False
@@ -1492,6 +1497,14 @@ class ServerArgs:
         self._beam_checkpoint = (
             None if architectures is None else "BeamForCausalLM" in architectures
         )
+        if self.enable_startup_requests is None and (
+            architectures is not None or download
+        ):
+            self.enable_startup_requests = (
+                architectures is not None
+                and any(a in STARTUP_REQUESTS_ARCHITECTURES for a in architectures)
+                and self.startup_requests_refusal() is None
+            )
         if self._beam_checkpoint and not self.disable_tf32:
             self.disable_tf32 = True
             logger.info(
@@ -2802,15 +2815,6 @@ class ServerArgs:
                     f"{flag} {value} is not batch-invariant: it cannot run "
                     f"under --numerics {self.numerics}"
                 )
-        if self.speculative_draft_moe_quantization != "none" and self.decode_monokernel:
-            # The monokernel reads MXFP4 routed experts only next to an MXFP4
-            # shared expert, and the draft's shared expert stays BF16.
-            raise ValueError(
-                f"--speculative-draft-moe-quantization "
-                f"{self.speculative_draft_moe_quantization} cannot run with "
-                "--decode-monokernel: the draft layer's monokernel reads MXFP4 "
-                "routed experts only with an MXFP4 shared expert"
-            )
         _require_choice(
             "--dense-fp8-small-m",
             self.dense_fp8_small_m,
@@ -3123,25 +3127,30 @@ class ServerArgs:
                 "unset --disable-kvstore"
             )
 
-    def validate_startup_requests(self):
-        if not self.enable_startup_requests:
-            return
+    def startup_requests_refusal(self) -> str | None:
+        """Why this configuration cannot serve startup requests, or None."""
         # A disaggregated node's requests need a peer node, dropping the
         # startup prefixes would delete an L3 store's shared namespace, and it
         # would leave them in a shared L2 pool.
         if self.disaggregation_mode != "null":
-            raise ValueError(
+            return (
                 "--enable-startup-requests is not supported with --disaggregation-mode"
             )
         if self.kvstore_storage_backend is not None:
-            raise ValueError(
+            return (
                 "--enable-startup-requests is not supported with "
                 "--kvstore-storage-backend"
             )
         if self.shared_l2_config is not None:
-            raise ValueError(
-                "--enable-startup-requests is not supported with --shared-l2-config"
-            )
+            return "--enable-startup-requests is not supported with --shared-l2-config"
+        return None
+
+    def validate_startup_requests(self):
+        if not self.enable_startup_requests:
+            return
+        refusal = self.startup_requests_refusal()
+        if refusal is not None:
+            raise ValueError(refusal)
 
     def validate_peer_prefix_options(self):
         """``--peer-prefix-port`` and its settings: what peer prefix sharing
@@ -5958,9 +5967,10 @@ class ServerArgs:
             default=ServerArgs.speculative_draft_moe_quantization,
             choices=["none", "mxfp4"],
             help="Qwen3.8 and Qwen4 MoE MTP: quantize the draft layer's BF16 "
-            "routed experts to MXFP4 at load, with the Quark scheme of the "
-            "target's experts (mxfp4), so the draft runs the target's MXFP4 MoE "
-            "kernels. A draft numerics change. none keeps them BF16.",
+            "routed and shared experts to MXFP4 at load, with the Quark scheme "
+            "of the target's experts (mxfp4), so the draft runs the target's "
+            "MXFP4 MoE kernels and, under --decode-monokernel, its MXFP4 decode "
+            "monokernel. A draft numerics change. none keeps them BF16.",
         )
         parser.add_argument(
             "--speculative-num-steps",
@@ -6192,12 +6202,14 @@ class ServerArgs:
         )
         parser.add_argument(
             "--enable-startup-requests",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             default=ServerArgs.enable_startup_requests,
             help="Before registering with the frontend, serve a few requests of "
             "the engine's own (one short, one of a full prefill chunk, then a "
             "full batch) through the ordinary serving path, so the first client "
-            "requests do not compile what that path reaches. Not supported with "
+            "requests do not compile what that path reaches. On by default for "
+            f"{', '.join(STARTUP_REQUESTS_ARCHITECTURES)} where supported; "
+            "--no-enable-startup-requests turns it off. Not supported with "
             "--disaggregation-mode, --kvstore-storage-backend or "
             "--shared-l2-config.",
         )

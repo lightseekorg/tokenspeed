@@ -660,10 +660,6 @@ class TestPrefillGraphSharedOutputs:
             return out, a @ w2
 
         graph = PrefillGraph.__new__(PrefillGraph)
-        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-            TorchMemorySaverAdapter,
-        )
-
         graph.memory_saver_adapter = TorchMemorySaverAdapter.create(
             False, device="cuda"
         )
@@ -1411,6 +1407,19 @@ def test_breakable_graph_storage_growth_survives_memory_release(case):
             # Their process-global BLAS workspace has no graph-buffer owner.
             env={**os.environ, "CUBLAS_WORKSPACE_CONFIG": ":0:0"},
         )
+
+
+def test_memory_release_scripts_build_their_executor_config():
+    """The scripts' shared executor config builds on every platform.
+
+    The memory-release test that runs the scripts needs native CUDA hooks.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    from test.runtime.execution.breakable_graph_memory import prefill_config
+
+    config = prefill_config()
+    assert not config.requires_forward_coordination
+    assert config.coordinated_dp_size == 1
 
 
 @break_point

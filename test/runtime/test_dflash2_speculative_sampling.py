@@ -548,6 +548,7 @@ def _executor_config(spec_algo: str) -> ModelExecutorConfig:
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,
+        requires_forward_coordination=False,
         spec_algo=spec_algo,
         spec_num_tokens=N,
         acl_graph_memory_policy="discard",

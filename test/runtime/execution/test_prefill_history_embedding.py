@@ -213,6 +213,7 @@ def _config():
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,
+        requires_forward_coordination=False,
         disable_prefill_graph=False,
         prefill_graph_max_tokens=32,
         prefill_graph_capture_sizes=[16, 32],
@@ -324,6 +325,7 @@ def test_history_model_without_embedding_seam_stays_eager():
 def test_dp_multimodal_restriction_follows_active_model(active):
     config = _config()
     config.data_parallel_size = 2
+    config.requires_forward_coordination = True
     runner = _Runner(_HistoryModel(), _ModelConfig(True, active), is_multimodal=True)
     owner = PrefillGraph(
         runner,
@@ -334,6 +336,48 @@ def test_dp_multimodal_restriction_follows_active_model(active):
         memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False, device="cpu"),
     )
     assert bool(owner.capture_plan) is not active
+
+
+@pytest.mark.parametrize(
+    "data_parallel_size,requires_forward_coordination,expected",
+    [(1, False, 1), (2, False, 1), (2, True, 2), (4, True, 4)],
+)
+def test_coordinated_dp_size_counts_only_ranks_kept_in_step(
+    data_parallel_size, requires_forward_coordination, expected
+):
+    config = _config()
+    config.data_parallel_size = data_parallel_size
+    config.requires_forward_coordination = requires_forward_coordination
+
+    assert config.coordinated_dp_size == expected
+
+
+def _multimodal_owner(config):
+    return PrefillGraph(
+        _Runner(_HistoryModel(), _ModelConfig(True, True), is_multimodal=True),
+        _NoAttention(),
+        _pool(),
+        InputBuffers(2, 32, 4),
+        config,
+        memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False, device="cpu"),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_independent_dp_ranks_plan_prefill_graphs_like_a_lone_replica():
+    """A multimodal model's attention-DP ranks that advance independently keep
+    the prefill graph a lone replica captures, at the rank's own share of
+    ``max_num_seqs``; ranks kept in step capture none."""
+    lone = _multimodal_owner(_config())
+    assert lone.capture_plan
+
+    config = _config()
+    config.max_num_seqs *= 2
+    config.data_parallel_size = 2
+    assert _multimodal_owner(config).capture_plan == lone.capture_plan
+
+    config.requires_forward_coordination = True
+    assert _multimodal_owner(config).capture_plan == {}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
