@@ -159,6 +159,24 @@ class CommBackend(ABC):
         """
         self.all_gather_single(output, input, group)
 
+    def all_gather_float_words_rider(
+        self,
+        output: torch.Tensor,
+        rows_out: torch.Tensor,
+        input: torch.Tensor,
+        group: Group,
+        row_bytes: int,
+    ) -> bool:
+        """Gather float words whose trailing rows land token-major, or return False.
+
+        Each rank's ``input`` is a head of words, then rows of ``row_bytes``.
+        The heads land in ``output`` in rank order; row ``t`` of rank ``r`` at
+        ``rows_out[t, r * row_bytes :]``, and the bytes of ``rows_out`` past the
+        ranks' rows are zero. False leaves both untouched for the caller's
+        gather.
+        """
+        return False
+
     def try_shard_exchange(
         self, tensor: torch.Tensor, group: Group, inverse: bool
     ) -> torch.Tensor | None:

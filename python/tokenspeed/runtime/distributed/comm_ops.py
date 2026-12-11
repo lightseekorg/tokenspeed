@@ -987,6 +987,28 @@ def all_gather_float_words_single(
     backend.all_gather_float_words_single(output, input, group)
 
 
+def all_gather_float_words_rider(
+    output: torch.Tensor,
+    rows_out: torch.Tensor,
+    input: torch.Tensor,
+    group: Group,
+    row_bytes: int,
+    backend: CommBackend | None = None,
+) -> bool:
+    """:func:`all_gather_float_words_single` of a head plus rows, the rows token-major.
+
+    Each rank's ``input`` is a head of words, then rows of ``row_bytes``. The
+    heads land in ``output`` in rank order; row ``t`` of rank ``r`` at
+    ``rows_out[t, r * row_bytes :]``, the rest of ``rows_out`` zero. False where
+    the backend does not, leaving both for the caller's gather.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.all_gather_float_words_rider(
+        output, rows_out, input, group, row_bytes
+    )
+
+
 def all_gather_single_async(
     output: torch.Tensor,
     input: torch.Tensor,

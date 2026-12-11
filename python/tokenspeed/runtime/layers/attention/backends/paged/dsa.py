@@ -1104,6 +1104,25 @@ class DSABackend(PagedAttentionBackend):
         q_view = self._decode_query_view(q, layer, heads)
         return q_view.reshape(q.shape[0], -1).contiguous().view(torch.uint8)
 
+    def dcp_decode_query_pitch(self, layer, q: torch.Tensor) -> int | None:
+        """Bytes per row of the token-major query ``forward_sparse_decode``
+        reads, when the owned top-k's gather may land
+        :meth:`dcp_decode_query_rider`'s rows there directly
+        (``gathered_query`` of ``[rows, pitch]``); None where it takes the
+        rows rank-major. Host sizes and boot configuration only."""
+        if self._dcp_decode_records_core or not self.takes_owned_decode_topk(layer):
+            return None
+        heads = self._query_heads(q, layer)
+        if self._query_holds_every_head(heads):
+            return None
+        dtype = self.data_type if self.data_type == torch.float8_e4m3fn else q.dtype
+        head_bytes = layer.head_dim * dtype.itemsize
+        gathered_heads = heads * len(self.kvp_group)
+        core_heads = gathered_heads
+        if self._dcp_padded_decode_query:
+            core_heads = trtllm_sparse_mla_query_heads(gathered_heads)
+        return head_bytes * core_heads
+
     def _rank_major_query(
         self, gathered_query: torch.Tensor, q_view: torch.Tensor
     ) -> torch.Tensor:
@@ -2762,7 +2781,18 @@ class DSABackend(PagedAttentionBackend):
                 core_heads = trtllm_sparse_mla_query_heads(gathered_heads)
             if core_heads != gathered_heads:
                 live_heads = gathered_heads
-            if gathered_query is not None:
+            if gathered_query is not None and gathered_query.dim() == 2:
+                # Every rank's heads, landed token-major by the owned top-k's score gather.
+                pitch = core_heads * q_view.shape[-1] * q_view.element_size()
+                if gathered_query.shape != (num_tokens, pitch):
+                    raise ValueError(
+                        f"token-major gathered query {tuple(gathered_query.shape)} "
+                        f"is not {num_tokens} rows of {core_heads} heads"
+                    )
+                q_view = gathered_query.view(q_view.dtype).view(
+                    num_tokens, core_heads, q_view.shape[-1]
+                )
+            elif gathered_query is not None:
                 # Every rank's heads, from the owned top-k's score gather.
                 q_view = token_major_query_heads(
                     self._rank_major_query(gathered_query, q_view), core_heads

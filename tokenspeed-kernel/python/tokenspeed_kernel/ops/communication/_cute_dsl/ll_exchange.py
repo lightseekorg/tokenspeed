@@ -42,6 +42,11 @@ count lives in device memory: the last CTA of a call publishes it, so graph
 replays need no host state. Every wait is bounded by ``%globaltimer``; a
 timeout traps, as a hung NCCL kernel would end the group.
 
+A float gather with a rider (``RiderGather``) moves the same units, but each
+receiver stores a payload's leading units rank-major and the rest, the
+rider's rows, token-major into a padded matrix, rank ``r``'s row ``t`` at
+``[t][r * row units]``; it also zeroes the matrix past every rank's row.
+
 A broadcast (``LLBroadcast``) has its own workspace, slots and call count:
 only the root stores, so its peers ack each call into the root's workspace,
 and the root waits for the acks of call ``n - 1`` at the end of call ``n``
@@ -191,6 +196,12 @@ def _poll_float_unit(slot, out, deadline, *, loc=None, ip=None):
         f"st.global.v4.b32 [$0], {{{SENTINEL}, {SENTINEL}, {SENTINEL}, {SENTINEL}}}; }}"
     )
     _asm(code, "l,l,l", [slot, out, deadline], loc, ip)
+
+
+@dsl_user_op
+def _store_zero_unit(dst, *, loc=None, ip=None):
+    """Store 16 zero bytes at ``dst``."""
+    _asm("st.global.v4.b32 [$0], {0, 0, 0, 0};", "l", [dst], loc, ip)
 
 
 @dsl_user_op
@@ -357,6 +368,98 @@ class LLExchange:
             _push_unit(src, dst, epoch)
 
 
+class RiderGather:
+    """One float gather whose payload's tail rows land token-major in a padded matrix."""
+
+    def __init__(self, ranks: int, multicast: bool):
+        self.ranks = ranks
+        self.multicast = multicast
+
+    @cute.jit
+    def __call__(self, src: Int64, out: Int64, rows_out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, lead: Int32, row_units: Int32, pitch: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, stream: cuda.CUstream):  # fmt: skip
+        self.kernel(
+            src,
+            out,
+            rows_out,
+            peers,
+            ctrl,
+            units,
+            lead,
+            row_units,
+            pitch,
+            cap,
+            rank,
+            grid,
+            multicast,
+            timeout,
+        ).launch(  # fmt: skip
+            grid=(grid, 1, 1), block=(THREADS, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(self, src: Int64, out: Int64, rows_out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, lead: Int32, row_units: Int32, pitch: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64):  # fmt: skip
+        """Push as the float gather does; unit ``j`` of rank ``s`` lands at ``out`` below ``lead``, else in ``rows_out``."""
+        tid, _, _ = cute.arch.thread_idx()
+        block, _, _ = cute.arch.block_idx()
+        deadline = _globaltimer() + timeout
+        count = _load_count(ctrl) + Uint64(1)
+        parity = Int64(count & Uint64(1))
+        sender_row = (parity * self.ranks + Int64(rank)) * Int64(cap)
+        total = Int64(self.ranks) * Int64(units)
+        start = Int64(block) * THREADS + Int64(tid)
+        stride = Int64(grid) * THREADS
+        i = start
+        if cutlass.const_expr(self.multicast):
+            while i < Int64(units):
+                _push_float_unit(src + i * UNIT, multicast + (sender_row + i) * UNIT)
+                i = i + stride
+        else:
+            while i < total:
+                d = i // Int64(units)
+                j = i - d * Int64(units)
+                _push_float_unit(src + j * UNIT, peers[Int32(d)] + (sender_row + j) * UNIT)  # fmt: skip
+                i = i + stride
+        mine = peers[rank]
+        parity_row = parity * self.ranks
+        # 32-bit indices: a call moves at most 2**31 units, and 64-bit divides dominate the loop.
+        rows = (units - lead) // row_units
+        width = pitch - Int32(self.ranks) * row_units
+        k = Int32(block) * THREADS + Int32(tid)
+        step = grid * THREADS
+        while k < Int32(self.ranks) * units:
+            s = k // units
+            j = k - s * units
+            slot = mine + ((parity_row + Int64(s)) * Int64(cap) + Int64(j)) * UNIT
+            target = out + Int64(s * lead + j) * UNIT
+            if j >= lead:
+                t = (j - lead) // row_units
+                w = j - lead - t * row_units
+                target = (
+                    rows_out
+                    + (Int64(t) * Int64(pitch) + Int64(s * row_units + w)) * UNIT
+                )
+            _poll_float_unit(slot, target, deadline)
+            k = k + step
+        # Past every rank's row, the padded matrix is zero.
+        k = Int32(block) * THREADS + Int32(tid)
+        while k < rows * width:
+            t = k // width
+            _store_zero_unit(rows_out + (Int64(t) * Int64(pitch) + Int64(Int32(self.ranks) * row_units + k - t * width)) * UNIT)  # fmt: skip
+            k = k + step
+        cute.arch.sync_threads()
+        if tid == 0:
+            _finish(ctrl, Uint32(grid), count)
+
+
+@functools.cache
+def _compiled_rider(ranks: int, multicast: bool, device_index: int):
+    with torch.cuda.device(device_index):
+        peers = make_fake_compact_tensor(cutlass.Int64, (ranks,), assumed_align=8)
+        args = (Int64(0), Int64(0), Int64(0), peers, Int64(0), Int32(1), Int32(0))
+        args += (Int32(1), Int32(1), Int32(1), Int32(0), Int32(1), Int64(0), Int64(1))
+        return cute.compile(RiderGather(ranks, multicast), *args, make_fake_stream())
+
+
 @functools.cache
 def _compiled(ranks: int, gather: bool, multicast: bool, floats: bool, device_index: int):  # fmt: skip
     with torch.cuda.device(device_index):
@@ -433,6 +536,7 @@ class LLExchangeState:
                     True,
                     device.index,
                 )
+                _compiled_rider(self.ranks, self.float_multicast_ptr != 0, device.index)
             torch.cuda.synchronize(device)
         # Every rank's workspaces are set before any peer stores into them.
         dist.barrier(group=group)
@@ -458,6 +562,41 @@ class LLExchangeState:
         """
         cap = self.float_cap_bytes if floats else self.cap_bytes
         return 0 < payload_bytes <= cap and payload_bytes % UNIT == 0
+
+    def launch_rider(
+        self,
+        src: torch.Tensor,
+        out: torch.Tensor,
+        rows_out: torch.Tensor,
+        lead_bytes: int,
+        row_bytes: int,
+    ) -> None:
+        """Run one float gather with a rider; the public entry validates the tensors first.
+
+        Each rank's first ``lead_bytes`` land rank-major in ``out``; its
+        ``row_bytes`` rows after them land token-major in ``rows_out``.
+        """
+        payload = src.numel() * src.element_size()
+        units = payload // UNIT
+        cap = self.sms if payload >= WIDE_FLOAT_BYTES else MAX_CTAS
+        grid = max(1, min(cap, -(-self.ranks * units // THREADS)))
+        _compiled_rider(self.ranks, self.float_multicast_ptr != 0, self.device.index)(
+            Int64(src.data_ptr()),
+            Int64(out.data_ptr()),
+            Int64(rows_out.data_ptr()),
+            self.float_peers_view,
+            Int64(self.float_ctrl.data_ptr()),
+            Int32(units),
+            Int32(lead_bytes // UNIT),
+            Int32(row_bytes // UNIT),
+            Int32(rows_out.shape[-1] * rows_out.element_size() // UNIT),
+            Int32(self.float_cap_units),
+            Int32(self.rank),
+            Int32(grid),
+            Int64(self.float_multicast_ptr),
+            Int64(self.timeout_ns),
+            cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream),
+        )
 
     def launch(
         self, src: torch.Tensor, out: torch.Tensor, *, gather: bool, floats: bool

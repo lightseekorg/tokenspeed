@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.communication.cute_dsl import (
     create_ll_exchange_state,
     cute_dsl_ll_all_gather,
     cute_dsl_ll_all_gather_floats,
+    cute_dsl_ll_all_gather_floats_rider,
     cute_dsl_ll_all_to_all,
 )
 from utils import assert_no_cute_compile, kernel_supported
@@ -294,6 +295,79 @@ def test_graph_replays_fresh_inputs(tmp_path):
 
 def test_epochs_skip_the_zeroed_workspace_past_32_bits(tmp_path):
     _spawn(_epochs_skip_zero, tmp_path)
+
+
+def _rider_rows_land_token_major(rank, size, rendezvous):
+    device, group = _init(rank, size, rendezvous)
+    state = create_ll_exchange_state(
+        group,
+        device,
+        cap_bytes=CAP_BYTES,
+        float_cap_bytes=8 * CAP_BYTES,
+        timeout_ns=TIMEOUT_NS,
+        eligible=True,
+    )
+    generator = torch.Generator(device=device).manual_seed(5000 + rank)
+    # (rows, head bytes, row bytes, pitch): K3.1's 8 rows of 12 x 576 FP8 heads
+    # behind 2048 FP32 scores, a 512-row call wide enough for every SM, and a
+    # pitch with no padding.
+    cases = (
+        (8, 8 * 8192, 6912, 128 * 576),
+        (512, 512 * 8192, 6912, 128 * 576),
+        (5, 48, 64, size * 64),
+    )
+    inputs, outs, rows_outs = [], [], []
+    for rows, head, row_bytes, pitch in cases:
+        inputs.append(_bytes(head + rows * row_bytes, generator, device))
+        outs.append(torch.empty(size * head, dtype=torch.uint8, device=device))
+        rows_outs.append(torch.full((rows, pitch), 7, dtype=torch.uint8, device=device))
+    small = _bytes(4096, generator, device)
+    small_out = torch.empty(size * 4096, dtype=torch.uint8, device=device)
+
+    def calls():
+        for (rows, head, row_bytes, pitch), x, out, rows_out in zip(cases, inputs, outs, rows_outs):  # fmt: skip
+            cute_dsl_ll_all_gather_floats_rider(state, x, out, rows_out, row_bytes)
+            cute_dsl_ll_all_gather_floats(state, small, small_out)
+
+    def check():
+        for (rows, head, row_bytes, pitch), x, out, rows_out in zip(cases, inputs, outs, rows_outs):  # fmt: skip
+            gathered = torch.empty(size * x.numel(), dtype=torch.uint8, device=device)
+            dist.all_gather_into_tensor(gathered, x)
+            words = gathered.view(torch.int32)
+            words[words == -1] = 0x7FFFFFFF
+            gathered = gathered.view(size, -1)
+            assert torch.equal(out.view(size, head), gathered[:, :head]), rows
+            expected = torch.zeros(rows, pitch, dtype=torch.uint8, device=device)
+            ranks_rows = gathered[:, head:].view(size, rows, row_bytes).transpose(0, 1)
+            expected[:, : size * row_bytes] = ranks_rows.reshape(rows, -1)
+            assert torch.equal(rows_out, expected), rows
+
+    with assert_no_cute_compile():
+        for _ in range(2):
+            for x in inputs:
+                x.random_(0, 256, generator=generator)
+            calls()
+            torch.cuda.synchronize()
+            check()
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+            calls()
+        for _ in range(3):
+            for x in inputs:
+                x.random_(0, 256, generator=generator)
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            check()
+    del graph
+    dist.destroy_process_group()
+
+
+def test_rider_rows_land_token_major(tmp_path):
+    _spawn(_rider_rows_land_token_major, tmp_path)
 
 
 def _exchange_without_multicast(rank, size, rendezvous):

@@ -70,6 +70,7 @@ cute_dsl_gemm_reduce_scatter = error_fn
 cute_dsl_paged_row_all_gather = error_fn
 cute_dsl_ll_all_gather = error_fn
 cute_dsl_ll_all_gather_floats = error_fn
+cute_dsl_ll_all_gather_floats_rider = error_fn
 cute_dsl_ll_all_to_all = error_fn
 cute_dsl_ll_broadcast = error_fn
 
@@ -1087,6 +1088,67 @@ if current_platform().is_nvidia:
         _check_ll_tensors(state, input, out, gather=True, floats=True)
         state.launch(input, out, gather=True, floats=True)
         return out
+
+    @register_kernel(
+        "communication",
+        "ll_all_gather_floats_rider",
+        name="cute_dsl_ll_all_gather_floats_rider",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(10, 0),
+            max_arch_version=ArchVersion(10, 7),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=format_signatures(("input",), "dense", {torch.uint8}),
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_ll_all_gather_floats_rider(
+        state: "LLExchangeState",
+        input: torch.Tensor,
+        out: torch.Tensor,
+        rows_out: torch.Tensor,
+        row_bytes: int,
+    ) -> None:
+        """``cute_dsl_ll_all_gather_floats`` whose trailing rows land token-major.
+
+        Each rank's payload is a head of ``ranks``-major words, then rows of
+        ``row_bytes``. The heads land in ``out`` in rank order; row ``t`` of
+        rank ``r`` lands at ``rows_out[t, r * row_bytes :]``, and every byte of
+        ``rows_out`` past the ranks' rows is zero. One launch, so a padded
+        token-major matrix needs no relayout after the gather.
+
+        Args:
+            state: From ``create_ll_exchange_state``.
+            input: Contiguous 16-byte aligned float words; ``state.serves`` its
+                byte size with ``floats``, equal on every rank.
+            out: Contiguous 16-byte aligned ``ranks`` times the head's bytes.
+            rows_out: Contiguous 16-byte aligned uint8 ``[rows, pitch]``,
+                ``pitch`` a multiple of 16 of at least ``ranks * row_bytes``.
+            row_bytes: Bytes per row, a positive multiple of 16.
+        """
+        payload = input.numel() * input.element_size()
+        rows = rows_out.shape[0]
+        lead = payload - rows * row_bytes
+        if (
+            input.device != state.device
+            or out.device != state.device
+            or rows_out.device != state.device
+            or rows_out.dtype != torch.uint8
+            or rows_out.dim() != 2
+            or not (input.is_contiguous() and out.is_contiguous())
+            or not rows_out.is_contiguous()
+            or (input.data_ptr() | out.data_ptr() | rows_out.data_ptr()) % 16
+            or not state.serves(payload, floats=True)
+            or row_bytes <= 0
+            or row_bytes % 16
+            or lead < 0
+            or lead % 16
+            or out.numel() * out.element_size() != state.ranks * lead
+            or rows_out.shape[1] % 16
+            or rows_out.shape[1] < state.ranks * row_bytes
+        ):
+            raise ValueError("the LL rider gather does not serve these tensors")
+        state.launch_rider(input, out, rows_out, lead, row_bytes)
 
     @register_kernel(
         "communication",

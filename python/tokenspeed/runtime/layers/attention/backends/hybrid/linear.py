@@ -208,6 +208,9 @@ class HybridLinearAttnBackend(AttentionBackend):
     def dcp_decode_query_rider(self, layer, q):
         return self._backend_for_layer(layer.layer_id).dcp_decode_query_rider(layer, q)
 
+    def dcp_decode_query_pitch(self, layer, q):
+        return self._backend_for_layer(layer.layer_id).dcp_decode_query_pitch(layer, q)
+
     def reads_fp8_kv_scales(self, layer):
         return self._backend_for_layer(layer.layer_id).reads_fp8_kv_scales(layer)
 

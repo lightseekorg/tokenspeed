@@ -329,6 +329,14 @@ class CachePoolBinding:
         that decode gathers its query itself."""
         return None
 
+    def dcp_decode_query_pitch(
+        self, layer: PagedAttention, q: torch.Tensor
+    ) -> int | None:
+        """Bytes per row of a token-major query that ``layer``'s sparse decode
+        reads ``dcp_decode_query_rider``'s gathered rows as, or None where it
+        takes them rank-major."""
+        return None
+
     def reads_fp8_kv_scales(self, layer: PagedAttention) -> bool:
         """Whether ``layer``'s reads apply the per-tensor scales its FP8 cache
         was written at (``PagedAttention.fp8_kv_scales``)."""

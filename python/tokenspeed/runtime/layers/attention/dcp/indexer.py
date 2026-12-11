@@ -47,6 +47,7 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather,
+    all_gather_float_words_rider,
     all_gather_float_words_single,
     all_gather_single,
     all_to_all_single,
@@ -794,6 +795,7 @@ def select_owned_dsa_topk(
     query_group_size: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
+    rider_pitch: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """This rank's share of :func:`select_dsa_topk`'s selection over
     ``metadata``'s rows, as local cache slots, for rows that
@@ -832,14 +834,19 @@ def select_owned_dsa_topk(
             as in :func:`select_dsa_topk`.
         out: Preallocated int32 ``[rows, topk]`` local slots.
         lens_out: Preallocated int32 ``[rows]`` counts.
+        rider_pitch: Bytes per row of a token-major matrix the rider may land
+            in instead, a multiple of 16 of at least ``ranks * width``; None
+            for rank-major rows only.
 
     Returns:
         ``out``: int32 ``[rows, topk]`` local slots, this rank's selected
         candidates first and ``-1`` after; ``lens_out``: int32 ``[rows]``
         counts, bit for bit what compacting :func:`select_dsa_topk`'s
         selection to this rank's owned slots gives; and every rank's rider
-        rows ``[ranks, rows, width]`` (a view of the gathered buffer; None
-        without a rider).
+        rows: ``[ranks, rows, width]`` (a view of the gathered buffer), or
+        with ``rider_pitch`` possibly uint8 ``[rows, rider_pitch]``, rank
+        ``r``'s row at ``[:, r * width :]`` and zeros past the ranks' rows;
+        None without a rider.
     """
     rows = q.shape[0]
     if metadata.query_requests.shape != (rows,):
@@ -906,15 +913,31 @@ def select_owned_dsa_topk(
         send[score_bytes:].view(rows, -1).copy_(rider)
     gathered_rider = None
     if len(group) > 1:
-        gathered = torch.empty(
-            (len(group), send.numel()), device=q.device, dtype=torch.uint8
-        )
-        # FP32 scores and the query's float words.
-        all_gather_float_words_single(gathered.flatten(), send, group)
+        gathered = None
+        token_major = None
+        if rider is not None and rider_pitch is not None:
+            gathered = torch.empty(
+                (len(group), score_bytes), device=q.device, dtype=torch.uint8
+            )
+            token_major = torch.empty(
+                (rows, rider_pitch), device=q.device, dtype=torch.uint8
+            )
+            if not all_gather_float_words_rider(
+                gathered, token_major, send, group, rider.shape[1]
+            ):
+                gathered = token_major = None
+        if gathered is None:
+            gathered = torch.empty(
+                (len(group), send.numel()), device=q.device, dtype=torch.uint8
+            )
+            # FP32 scores and the query's float words.
+            all_gather_float_words_single(gathered.flatten(), send, group)
         scores = (
             gathered[:, :score_bytes].view(torch.float32).view(len(group), rows, topk)
         )
-        if rider is not None:
+        if token_major is not None:
+            gathered_rider = token_major
+        elif rider is not None:
             gathered_rider = gathered[:, score_bytes:].view(len(group), rows, -1)
     else:
         scores = local.unsqueeze(0)

@@ -854,11 +854,13 @@ class GlmDsaSparseAttentionMixin:
         logical_num_tokens: int | None = None,
         query_rider: torch.Tensor | None = None,
         rider_ready: Callable[[], None] | None = None,
+        query_pitch: int | None = None,
     ) -> GlmDsaDecodeTopK | None:
         """The decode rows' top-k. ``query_rider`` (the backend's
         ``dcp_decode_query_rider``) rides an owned top-k's score gather,
-        every rank's rows coming back as ``gathered_query``; a top-k
-        selected otherwise leaves the query to its core's own gather.
+        every rank's rows coming back as ``gathered_query``, token-major at
+        ``query_pitch`` bytes per row where the gather can land them so;
+        a top-k selected otherwise leaves the query to its core's own gather.
         ``rider_ready`` orders the current stream after the rider's producer
         once the scores are enqueued, or is None when the rider is ordered or
         absent."""
@@ -903,6 +905,7 @@ class GlmDsaSparseAttentionMixin:
             topk=topk,
             query_rider=query_rider,
             rider_ready=rider_ready,
+            query_pitch=query_pitch,
         )
 
     def _compute_decode_topk_indices_portable(
@@ -919,6 +922,7 @@ class GlmDsaSparseAttentionMixin:
         topk: int,
         query_rider: torch.Tensor | None = None,
         rider_ready: Callable[[], None] | None = None,
+        query_pitch: int | None = None,
     ) -> GlmDsaDecodeTopK:
         quantized = indexer_output.quantized_query
         if quantized is None:
@@ -1049,6 +1053,7 @@ class GlmDsaSparseAttentionMixin:
                     local_tokens=0,
                     rider=query_rider,
                     rider_ready=rider_ready,
+                    rider_pitch=query_pitch,
                     q_scales=q_scales,
                     query_group_size=q_len_per_req,
                     out=topk_slice,
@@ -2032,6 +2037,7 @@ class GlmDsaSparseAttentionMixin:
         # An owned decode top-k's score gather can carry the absorbed query
         # to the sparse decode, which then skips its own gather.
         q = decode_query = query_rider = gathered_query = folded_prologue = None
+        query_pitch = None
         if (
             should_compute_indexer
             and num_prefill_tokens == 0
@@ -2066,6 +2072,9 @@ class GlmDsaSparseAttentionMixin:
                         decode_locs,
                     )
                     query_rider = backend.dcp_decode_query_rider(
+                        self.attn_mqa, decode_query
+                    )
+                    query_pitch = backend.dcp_decode_query_pitch(
                         self.attn_mqa, decode_query
                     )
         if should_compute_indexer:
@@ -2262,6 +2271,7 @@ class GlmDsaSparseAttentionMixin:
                         rider_ready=(
                             None if query_rider is None else self.decode_topk_fork.join
                         ),
+                        query_pitch=query_pitch,
                     )
                 if decode_topk is not None and decode_topk.gathered_query is not None:
                     gathered_query = decode_topk.gathered_query

@@ -942,6 +942,29 @@ class AutoBackend(CommBackend):
         if target is not output:
             output.copy_(target)
 
+    def all_gather_float_words_rider(
+        self,
+        output: torch.Tensor,
+        rows_out: torch.Tensor,
+        input: torch.Tensor,
+        group: Group,
+        row_bytes: int,
+    ) -> bool:
+        state = self._small_exchanges.get(group)
+        # Only the size decides, which every rank of a call shares.
+        if state is None or not state.serves(
+            input.numel() * input.element_size(), floats=True
+        ):
+            return False
+        from tokenspeed_kernel.ops.communication.cute_dsl import (
+            cute_dsl_ll_all_gather_floats_rider,
+        )
+
+        cute_dsl_ll_all_gather_floats_rider(
+            state, _aligned(input), output, rows_out, row_bytes
+        )
+        return True
+
     def _small_exchange(
         self, output: torch.Tensor, input: torch.Tensor, group: Group, gather: bool
     ) -> object | None:
