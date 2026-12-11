@@ -463,6 +463,20 @@ class MLAMetadataBackend(PagedMLABackend):
     # Metadata
     # ------------------------------------------------------------------
 
+    def warmup_prefill_kernels(self) -> None:
+        """Compile the cached-prefix chunk planning an extend over a prefix
+        runs (``build_chunked_prefill_metadata_arrays``); the startup's
+        extends carry no prefix. One request's one-token prefix resolves the
+        null page's slot into a scratch index list."""
+        super().warmup_prefill_kernels()
+        prefix_lens = torch.ones(1, dtype=torch.int32, device=self.device)
+        build_chunked_prefill_metadata_arrays(
+            prefix_lens,
+            prefix_lens.cpu(),
+            torch.zeros((1, 1), dtype=torch.int32, device=self.device),
+            self.kernel_page_size,
+        )
+
     def _init_prefill_metadata(
         self,
         seq_lens: torch.Tensor,

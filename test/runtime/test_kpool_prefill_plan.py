@@ -39,6 +39,7 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 from tokenspeed.runtime.layers.attention.kpool import (  # noqa: E402
     _DECODE_SPLIT_MIN_ROWS,
     _PREFILL_SPLIT_MIN_ROW_POOLS,
+    _warm_prefill_tail_write,
     build_kpool_prefill_plan,
     build_kpool_row_share,
     splits_decode_pages,
@@ -249,3 +250,51 @@ def test_plan_matches_the_token_by_token_reference(seed):
         assert getattr(plan.write, name).tolist() == values, name
     assert plan.pool_workspace_slots.tolist() == workspace
     assert plan.write.request_slots.tolist() == slots.tolist()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_tail_write_warmup_compiles_the_served_binary_and_writes_nothing():
+    """The startup's extends fill whole pools, so warmup writes the tail over
+    one inactive row: it must leave every tail as it was and compile the
+    binary a plan with tails launches."""
+    from unittest.mock import patch
+
+    from tokenspeed_kernel.ops.attention.kpool import kpool_prefill_tail_write
+    from tokenspeed_kernel.ops.attention.kpool._triton.cache import (
+        _kpool_prefill_tail_write_kernel,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    tokens, slots, tail_size = 25, 4, 7
+    key = torch.randn((tokens, 128), device="cuda", generator=generator).bfloat16()
+    gate = torch.randn((tokens, 128), device="cuda", generator=generator).bfloat16()
+    tail_k = torch.randn(
+        (slots, tail_size, 128), device="cuda", generator=generator
+    ).bfloat16()
+    tail_gate = torch.randn_like(tail_k)
+    before = (tail_k.clone(), tail_gate.clone())
+
+    _kpool_prefill_tail_write_kernel.device_caches.clear()
+    _warm_prefill_tail_write(key, gate, tail_k, tail_gate, _KPOOL)
+    torch.cuda.synchronize()
+    assert torch.equal(tail_k, before[0]) and torch.equal(tail_gate, before[1])
+
+    write = build_kpool_prefill_plan(**_inputs("cuda")).write
+    assert write.tail_write_counts.numel() > 0
+    with patch.object(
+        _kpool_prefill_tail_write_kernel,
+        "_do_compile",
+        wraps=_kpool_prefill_tail_write_kernel._do_compile,
+    ) as compiles:
+        kpool_prefill_tail_write(
+            key,
+            gate,
+            tail_k,
+            tail_gate,
+            write.tail_chunk_src,
+            write.request_slots.index_select(0, write.tail_req_ids.to(torch.int64)),
+            write.tail_dst_positions,
+            write.tail_write_counts,
+            pool_size=_KPOOL,
+        )
+    assert compiles.call_count == 0
