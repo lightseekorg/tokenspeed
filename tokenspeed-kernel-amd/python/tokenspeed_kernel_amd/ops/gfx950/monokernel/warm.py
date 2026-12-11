@@ -34,7 +34,7 @@ CTA's next task. Put it on CTAs whose next task starts late.
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon
+from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace
 
 # int32 words a lane loads per step (16 bytes).
@@ -60,11 +60,11 @@ def warm_stage(mb, task, words_ptr, quads, TASKS: gl.constexpr, STAGE: gl.conste
         o = offsets + i
         # The mask holds for a lane's whole 16-byte load. Default caching: a
         # non-temporal load would not fill the MALL.
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             sink, words_ptr, o, mask=o // _LANE_WORDS < quads
         )
     mb.stamp(STAGE, trace.READY)
-    cdna4_async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     mb.stamp(STAGE, trace.COMPUTED)
     mb.stamp(STAGE, trace.END)
 
