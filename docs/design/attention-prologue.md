@@ -411,10 +411,14 @@ derives the logical head width from the format so norm and RoPE keep their
 full-width contract. The QSA indexer's compressed keys and raw-key tail stay
 BF16. With `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX_SCORE=1`, target layers also
 publish an unscaled E4M3 copy of each completed index key into the same FlatKV
-cache group. The copy has the same atom size and page IDs. Target verify uses
-it when the indexer materializes scores, rounding Q to E4M3 in the scorer
-and accumulating in FP32. This can change selected blocks and generated tokens.
-Prefill, streaming selection and the draft continue reading BF16.
+cache group. The copy has the same atom size and page IDs. In a decode-only
+batch, target verify reads this copy on the logits path, rounds Q to E4M3
+and accumulates in FP32. With automatic top-k selection, batch geometry and
+the logits memory limit can switch a request between FP8 logits scoring and
+BF16 streaming selection. Forcing the streaming path still reserves and writes
+the FP8 copy, but always scores in BF16. Mixed prefill/verify batches score all
+rows in BF16, including the verify rows. Prefill and draft scoring also use BF16.
+The precision used for scoring can change selected blocks and generated tokens.
 
 Checkpoint per-tensor KV scales are incompatible with FP4 KV.
 
