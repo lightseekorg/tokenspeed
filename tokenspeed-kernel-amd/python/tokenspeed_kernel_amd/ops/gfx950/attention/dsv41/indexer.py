@@ -1564,6 +1564,28 @@ def _group_tile(qa0, sa0, qb0, sb0, w0, qa1, sa1, qb1, sb1, w1, qa2, sa2, qb2, s
 
 
 @gluon.jit
+def _group_wait_vmcnt(x, N: gl.constexpr):
+    # s_waitcnt vmcnt(N), returning x so that later uses keep it in place.
+    if N == 5:
+        r = gl.inline_asm_elementwise(
+            "s_waitcnt vmcnt(5)", "=v,0", [x], dtype=gl.int32, is_pure=False, pack=1
+        )
+    else:
+        r = gl.inline_asm_elementwise(
+            "s_waitcnt vmcnt(11)", "=v,0", [x], dtype=gl.int32, is_pure=False, pack=1
+        )
+    return r
+
+
+@gluon.jit
+def _group_pick6(k, x0, x1, x2, x3, x4, x5):
+    return gl.where(
+        k == 0, x0,
+        gl.where(k == 1, x1, gl.where(k == 2, x2, gl.where(k == 3, x3, gl.where(k == 4, x4, x5)))),
+    )  # fmt: skip
+
+
+@gluon.jit
 def _group_issue(cache, page, num_pages, page_stride_bytes, values, scales, value_layout: gl.constexpr, scale_layout: gl.constexpr):  # fmt: skip
     # One page into an LDS stage: 64 rows of 64 value bytes, then 64 x 4 scales.
     ok = (page >= 0) & (page < num_pages)
@@ -1680,10 +1702,9 @@ def gluon_dsv41_index_grouped_gfx950(
         gl.uint8, [_GROUP_STAGES * _GROUP_TILE, _SCALE_DIM], ring_layout
     )
     for head in range(_GROUP_ROWS):
-        head_id = gl.load(request_ids + gl.minimum(first_row + head, rows - 1))
-        prev_id = gl.load(
-            request_ids + gl.minimum(first_row + gl.maximum(head - 1, 0), rows - 1)
-        )
+        # The rows' request ids are loaded once (id0 .. id5); pick by row.
+        head_id = _group_pick6(head, id0, id1, id2, id3, id4, id5)
+        prev_id = _group_pick6(gl.maximum(head - 1, 0), id0, id1, id2, id3, id4, id5)
         head_in = (first_row + head < rows) & ((head == 0) | (head_id != prev_id))
         l0 = in0 & (id0 == head_id) & (head <= 0)
         l1 = in1 & (id1 == head_id) & (head <= 1)
@@ -1741,12 +1762,19 @@ def gluon_dsv41_index_grouped_gfx950(
                             value_layout,
                             scale_layout,
                         )
-                        cdna4_async_copy.wait_group(_GROUP_STAGES - 1)
+                        # Wait for tile i's copy. Issued after it, in the in-order
+                        # vmcnt: tile i + 1's copy (5 instructions) and, past an
+                        # unmasked tile, that tile's 6 buffer stores. wait_group
+                        # counts only the copies, so it would wait for the stores.
+                        if (i > 0) & ((start + i) * _GROUP_TILE <= full):
+                            lanes = _group_wait_vmcnt(columns, 11)
+                        else:
+                            lanes = _group_wait_vmcnt(columns, 5)
                         ok = (page_0 >= 0) & (page_0 < num_pages)
                         page_0 = page_1
                         page_1 = page_2
                         page_2 = gl.load(table_row + gl.minimum(start + i + 3, end - 1))
-                        positions = (start + i) * _GROUP_TILE + columns
+                        positions = (start + i) * _GROUP_TILE + lanes
                         stage_values = value_ring.slice(
                             stage * _GROUP_TILE, _GROUP_TILE, dim=0
                         )
