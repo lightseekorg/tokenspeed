@@ -30,6 +30,7 @@ id this module computes at startup.
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import fnmatch
 import functools
 import glob
@@ -40,7 +41,6 @@ import os
 import re
 import secrets
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 _HF_COMMIT_HASH_RE = re.compile(r"[0-9a-f]{40}")
@@ -1010,19 +1010,21 @@ def _hash_local_checkpoint(
         and os.path.isfile(path := os.path.join(model_dir, name))
     ]
     weight_paths += [path for _, path in extra_weight_files]
-    weight_digests = dict(zip(weight_paths, _file_digests(weight_paths)))
+    # Code files first: an unreadable code directory fails before any weight
+    # is read. Their bytes still enter the hash ahead of the weight digests.
     for rel, path in _local_checkpoint_code_files(model_dir, onerror):
         hasher.update(rel.encode())
         _update_file_digest(hasher, path)
+    weight_digests = dict(zip(weight_paths, _file_digests(weight_paths)))
     for name in names:
         path = os.path.join(model_dir, name)
-        if not os.path.isfile(path):
-            continue
         if name in _CHECKPOINT_METADATA_FILES:
-            hasher.update(name.encode())
-            _update_file_digest(hasher, path)
+            if os.path.isfile(path):
+                hasher.update(name.encode())
+                _update_file_digest(hasher, path)
             continue
-        if name in selected_weights:
+        # The weights hashed above, not a second listing of the directory.
+        if name in selected_weights and path in weight_digests:
             hasher.update(name.encode())
             hasher.update(weight_digests[path].encode())
     for rel, path in extra_weight_files:
@@ -1163,7 +1165,7 @@ def _file_digests(paths: Sequence[str]) -> list[str]:
     if len(paths) <= 1:
         return [_file_digest(path) for path in paths]
     workers = min(_WEIGHT_DIGEST_WORKERS, len(paths), os.cpu_count() or 1)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(_file_digest, paths))
 
 
