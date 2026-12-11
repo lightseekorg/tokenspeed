@@ -55,7 +55,10 @@ from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
     ModelExecutorConfig,
 )
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
-from tokenspeed.runtime.layers.logits_processor import LogitsProcessor  # noqa: E402
+from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
 from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     SamplingBackendConfig,
     SpeculativeSamplingPools,
@@ -65,6 +68,9 @@ from tokenspeed.runtime.sampling.backends.flashinfer import (  # noqa: E402
 )
 from tokenspeed.runtime.sampling.backends.triton import (  # noqa: E402
     TritonSamplingBackend,
+)
+from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
+    SamplingBatchInfo,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ  # noqa: E402
@@ -743,6 +749,161 @@ def test_a_mixed_batch_walks_the_best_lane_and_records_no_proposal():
     assert out.tolist() == best
     for slot in pool_slots:
         assert states.future_draft_q.slot[slot].tolist() == [-1] * N
+
+
+def _cuda_walker() -> tuple[RuntimeStates, DFlash2, TritonSamplingBackend]:
+    """A DFlash2 bound to a triton verifier with speculative sampling, both on
+    the GPU over one RuntimeStates."""
+    device = "cuda"
+    states = RuntimeStates(
+        req_pool_size=POOL,
+        input_vocab_size=VOCAB,
+        vocab_size=VOCAB,
+        output_length=N,
+        device=device,
+    )
+    drafter = _dflash2(states)
+    backend = _triton_backend(enable_speculative_sampling=True, device=device)
+    drafter.bind_sampling_backend(backend)
+    drafter.draft_vocab_size = VOCAB
+    drafter.input_buffers = InputBuffers(
+        max_bs=MAX_BS,
+        max_num_tokens=MAX_BS * N,
+        state_write_padding_pool_index=POOL,
+        device=device,
+    )
+    states.valid_cache_lengths[: POOL + 1] = torch.arange(
+        30, 30 + 7 * (POOL + 1), 7, dtype=states.valid_cache_lengths.dtype
+    )
+    return states, drafter, backend
+
+
+def _step(
+    backend: TritonSamplingBackend, batch: dict[int, tuple[int, SamplingParams]]
+) -> list[int]:
+    """Prepare a step for ``batch`` (pool slot -> (admission id, params));
+    returns its pool slots in batch order."""
+    slots = list(batch)
+    backend.prepare_step(
+        [batch[slot][0] for slot in slots], slots, [batch[slot][1] for slot in slots]
+    )
+    return slots
+
+
+def _walk_batch(drafter: DFlash2, slots: list[int]) -> torch.Tensor:
+    """One walk over random selector scores for the prepared batch at
+    ``slots``; returns its ``[bs, N]`` chains (anchor first)."""
+    bs, device = len(slots), "cuda"
+    drafter.input_buffers.req_pool_indices_buf[:bs] = torch.tensor(slots)
+    drafter.input_buffers.state_write_req_pool_indices_buf[:bs] = torch.tensor(slots)
+    candidate_ids = torch.randint(VOCAB, (bs, STEPS, K), device=device)
+    scores = torch.randn(bs, STEPS, K, K, device=device)
+    anchors = torch.randint(VOCAB, (bs,), device=device)
+    out = torch.empty(bs, N, dtype=torch.int32, device=device)
+    drafter._walk(candidate_ids, scores, anchors, out)
+    return out
+
+
+def _verify_chains(
+    backend: TritonSamplingBackend,
+    states: RuntimeStates,
+    slots: list[int],
+    candidates: torch.Tensor,
+    draft_q: DraftTreeQ | None,
+) -> tuple[list[int], list[int]]:
+    """Verify ``candidates`` against target logits that favour each next
+    draft; returns the emitted tokens and the accepted lengths."""
+    bs = len(slots)
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    logits = torch.randn(bs, N, VOCAB, device="cuda", generator=gen)
+    favoured = torch.roll(candidates.long(), -1, dims=1)
+    logits.scatter_add_(2, favoured[:, :, None], torch.full_like(logits[..., :1], 5.0))
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.tensor(slots, dtype=torch.int64, device="cuda"),
+        valid_cache_lengths=states.valid_cache_lengths,
+        vocab_size=VOCAB,
+        device="cuda",
+        draft_q=draft_q,
+    )
+    predict, accept = backend.verify(
+        LogitsProcessorOutput(next_token_logits=logits.view(bs * N, VOCAB)),
+        info,
+        candidates,
+        tree=None,
+    )
+    return predict.tolist(), accept.tolist()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_best_lane_chains_meet_a_q_reading_verify_by_the_target_only_rule():
+    """The flag lags the route by one step. Three no-filter requests walk with
+    a greedy one beside them (a mixed batch: best lane, slot -1); the greedy
+    one then leaves, and the next verify takes the no-filter route, which
+    reads the recorded q. Their slot -1 rows must verify by exact match, as
+    if no q were recorded, not by stale q from an earlier sampled walk."""
+    torch.manual_seed(3)
+    states, drafter, backend = _cuda_walker()
+    sampled = {
+        slot: (1 + i, _params(f"a{i}", temperature=1.0, top_k=-1, top_p=1.0))
+        for i, slot in enumerate([2, 5, 1])
+    }
+    greedy = {4: (4, _params("b", temperature=0.0, top_k=-1, top_p=1.0))}
+    # Alone, the sampled requests record their q (left stale below).
+    slots = _step(backend, sampled)
+    assert drafter._walk_pools.verify_reads_draft_q.tolist() == [1]
+    _walk_batch(drafter, slots)
+    assert all(
+        states.future_draft_q.slot[s].tolist()[1:] != [-1] * STEPS for s in slots
+    )
+    # Beside the greedy request they walk the best lane.
+    slots = _step(backend, {**sampled, **greedy})
+    assert drafter._walk_pools.verify_reads_draft_q.tolist() == [0]
+    chains = _walk_batch(drafter, slots)[:3]
+    assert all(
+        states.future_draft_q.slot[s].tolist()[1:] == [-1] * STEPS for s in slots[:3]
+    )
+    # The greedy request leaves: the next verify reads the recorded q.
+    slots = _step(backend, sampled)
+    assert drafter._walk_pools.verify_reads_draft_q.tolist() == [1]
+
+    exact = _verify_chains(backend, states, slots, chains, None)
+    lagged = _verify_chains(backend, states, slots, chains, states.future_draft_q)
+
+    assert lagged == exact
+    assert max(exact[1]) > 1  # some drafts accepted, so the rule is exercised
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_sampled_chains_meet_a_mixed_verify_by_the_target_only_rule():
+    """The reverse lag: three no-filter requests alone walk with sampled
+    proposals and record their q; a greedy request then joins, so the next
+    verify takes the mixed batch's generic route, which ignores the recorded
+    q and keeps each draft iff it equals the target's own draw. Handing that
+    verify the recorded q must change nothing: this pins the route gate that
+    keeps the generic route off the q."""
+    torch.manual_seed(4)
+    states, drafter, backend = _cuda_walker()
+    sampled = {
+        slot: (1 + i, _params(f"a{i}", temperature=1.0, top_k=-1, top_p=1.0))
+        for i, slot in enumerate([2, 5, 1])
+    }
+    slots = _step(backend, sampled)
+    chains = _walk_batch(drafter, slots)
+    assert all(
+        states.future_draft_q.slot[s].tolist()[1:] != [-1] * STEPS for s in slots
+    )
+    greedy = {4: (4, _params("b", temperature=0.0, top_k=-1, top_p=1.0))}
+    slots = _step(backend, {**sampled, **greedy})
+    assert drafter._walk_pools.verify_reads_draft_q.tolist() == [0]
+    chains = torch.cat(
+        (chains, torch.randint(VOCAB, (1, N), dtype=torch.int32, device="cuda"))
+    )
+
+    exact = _verify_chains(backend, states, slots, chains, None)
+    lagged = _verify_chains(backend, states, slots, chains, states.future_draft_q)
+
+    assert lagged == exact
+    assert max(exact[1][:3]) > 1  # some sampled drafts accepted
 
 
 class _HeadlessDraftModel(torch.nn.Module):
