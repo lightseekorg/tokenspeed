@@ -3210,13 +3210,16 @@ def _check_cublaslt_projection_on_cuda():
         ).to(device="cuda", dtype=torch.bfloat16)
         weight = gdn.in_proj_qkvzba.weight
         weight.detach().zero_().diagonal().fill_(1)
-        x = torch.randn((160, 2560), device="cuda", dtype=weight.dtype)
+        x = torch.randn((288, 2560), device="cuda", dtype=weight.dtype)
     pointers = (weight.data_ptr(), x.data_ptr())
     expected = x.cpu()
-    with torch.no_grad(), kernel_warmup(enabled=True), gdn_projection_warmup([160]):
+    with torch.no_grad(), kernel_warmup(enabled=True), gdn_projection_warmup(
+        [160, 288]
+    ):
         gdn._forward_input_proj(x, None)
     assert {r[1] for r in torch.cuda.tunable.get_results()} == {
-        "tn_16480_160_2560_ld_2560_2560_16480"
+        "tn_16480_160_2560_ld_2560_2560_16480",
+        "tn_16480_288_2560_ld_2560_2560_16480",
     }
     for _ in range(2):
         torch.cuda.synchronize()

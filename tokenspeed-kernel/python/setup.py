@@ -610,6 +610,11 @@ KERNEL_GROUPS = [
         [],
     ),
     (
+        "cublaslt_candidates",
+        [CUDA_CSRC_DIR / "cublaslt_candidates.cu"],
+        ["-lcublasLt"],
+    ),
+    (
         "cublaslt_fp4_gemm",
         [
             CUDA_CSRC_DIR / "cublaslt_fp4_gemm.cu",
@@ -1158,10 +1163,10 @@ setup(
             "_cuda/*.cuh",
         ],
         # Committed TunableOp results (tuned BLAS solutions), one per GPU.
-        "tokenspeed_kernel.ops.gemm": ["_cublaslt/configs/*.csv"],
         "tokenspeed_kernel.ops.gemm._hipblaslt": ["configs/*.csv"],
         "tokenspeed_kernel.thirdparty.cuda": [
             "objs/**/*.so",
+            "csrc/cublaslt_candidates.cu",
             "csrc/full_vocab_scoring.cu",
             "csrc/full_vocab_scoring_topk.cuh",
             "csrc/full_vocab_scoring_LICENSE",
