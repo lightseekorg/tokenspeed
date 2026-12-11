@@ -413,17 +413,20 @@ def _store_chunk(
     scale,
     CHUNK: gl.constexpr,
     base,
+    row_offsets,
     mask,
     cosine,
     sine,
     ROPE_DIM: gl.constexpr,
     LAYOUT: gl.constexpr,
 ):
-    """Store a chunk tile [BLOCK_H, 128] times scale [BLOCK_H] at base + head dim as BF16.
+    """Store a chunk tile [BLOCK_H, 128] times scale [BLOCK_H] as BF16 at base +
+    row_offsets + head dim.
 
-    base is [BLOCK_H, 1] row pointers (output or split partials) and mask
-    [BLOCK_H] the stored heads; RoPE rotates the chunk by its _chunk_rope
-    tables (cosine, sine) if it holds rope dims.
+    base is the scalar base (output or split partials), row_offsets the
+    [BLOCK_H, 1] element offsets of the heads and mask [BLOCK_H] the stored
+    heads; a buffer store masks without a branch. RoPE rotates the chunk by
+    its _chunk_rope tables (cosine, sine) if it holds rope dims.
     """
     cols = gl.arange(0, 128, layout=gl.SliceLayout(0, LAYOUT))
     dims = 128 * (cols // 32) + 32 * CHUNK + cols % 32
@@ -432,7 +435,10 @@ def _store_chunk(
         if 3 * 128 + 32 * CHUNK + 31 >= 512 - ROPE_DIM:
             values = _rope_chunk(values.to(gl.float32), cosine, sine)
             values = gl.convert_layout(values.to(gl.bfloat16), LAYOUT)
-    gl.store(base + dims[None, :], values, mask=mask[:, None])
+    offsets = row_offsets + dims[None, :]
+    gl.amd.cdna4.buffer_store(
+        values, base, offsets, mask=gl.broadcast(mask[:, None], offsets)[0]
+    )
 
 
 @gluon.jit
@@ -855,31 +861,56 @@ def gluon_dsv41_selected_attention_gfx950(
             denominator = gl.sum(partial_sum, axis=1)
             denominator += gl.exp2(sink * log2e - max_value)
             scale = gl.where(denominator > 0.0, 1.0 / denominator, 0.0)
-            rows = (
-                out
-                + token_idx.to(tl.int64) * stride_o_t
-                + score_heads[:, None].to(tl.int64) * stride_o_h
-            )
-            _store_chunk(acc0, scale, 0, rows, valid_heads, None, None, ROPE_DIM, mfma)
-            _store_chunk(acc1, scale, 1, rows, valid_heads, None, None, ROPE_DIM, mfma)
+            base = out + token_idx.to(tl.int64) * stride_o_t
+            rows = (score_heads * stride_o_h).to(gl.int32)[:, None]
             _store_chunk(
-                acc2, scale, 2, rows, valid_heads, rope_cos2, rope_sin2, ROPE_DIM, mfma
+                acc0, scale, 0, base, rows, valid_heads, None, None, ROPE_DIM, mfma
             )
             _store_chunk(
-                acc3, scale, 3, rows, valid_heads, rope_cos3, rope_sin3, ROPE_DIM, mfma
+                acc1, scale, 1, base, rows, valid_heads, None, None, ROPE_DIM, mfma
+            )
+            _store_chunk(
+                acc2,
+                scale,
+                2,
+                base,
+                rows,
+                valid_heads,
+                rope_cos2,
+                rope_sin2,
+                ROPE_DIM,
+                mfma,
+            )
+            _store_chunk(
+                acc3,
+                scale,
+                3,
+                base,
+                rows,
+                valid_heads,
+                rope_cos3,
+                rope_sin3,
+                ROPE_DIM,
+                mfma,
             )
         else:
             denominator = gl.sum(partial_sum, axis=1)
             # Partial maxima are stored in base-2 units.
-            stats = part_stats + (part_row * num_heads + score_heads) * 2
-            gl.store(stats, max_value, mask=valid_heads)
-            gl.store(stats + 1, denominator, mask=valid_heads)
+            part_base = part_row * num_heads
+            stats = part_stats + part_base * 2
+            gl.amd.cdna4.buffer_store(
+                max_value, stats, score_heads * 2, mask=valid_heads
+            )
+            gl.amd.cdna4.buffer_store(
+                denominator, stats, score_heads * 2 + 1, mask=valid_heads
+            )
             one = gl.full([BLOCK_H], 1.0, dtype=gl.float32, layout=head_layout)
-            rows = part_acc + (part_row * num_heads + score_heads[:, None]) * HEAD_DIM
-            _store_chunk(acc0, one, 0, rows, valid_heads, None, None, 0, mfma)
-            _store_chunk(acc1, one, 1, rows, valid_heads, None, None, 0, mfma)
-            _store_chunk(acc2, one, 2, rows, valid_heads, None, None, 0, mfma)
-            _store_chunk(acc3, one, 3, rows, valid_heads, None, None, 0, mfma)
+            base = part_acc + part_base * HEAD_DIM
+            rows = score_heads[:, None] * HEAD_DIM
+            _store_chunk(acc0, one, 0, base, rows, valid_heads, None, None, 0, mfma)
+            _store_chunk(acc1, one, 1, base, rows, valid_heads, None, None, 0, mfma)
+            _store_chunk(acc2, one, 2, base, rows, valid_heads, None, None, 0, mfma)
+            _store_chunk(acc3, one, 3, base, rows, valid_heads, None, None, 0, mfma)
 
 
 @gluon.jit
