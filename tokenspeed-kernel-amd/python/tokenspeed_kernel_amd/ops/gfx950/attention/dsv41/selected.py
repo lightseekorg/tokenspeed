@@ -177,15 +177,35 @@ def _load_global_scales(rows, RAW_LAYOUT: gl.constexpr):
 
 
 @gluon.jit
-def _global_scale(low, high, CHUNK: gl.constexpr, RAW_LAYOUT: gl.constexpr):
-    """E4M3 scale bytes [TILE_K, 4, 4] of chunk CHUNK's words: word w takes byte 2 CHUNK + w // 2."""
-    words = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, RAW_LAYOUT)))
-    shift = 8 * ((2 * CHUNK + words // 2) % 4)
+def _global_scale(low, high, CHUNK: gl.constexpr):
+    """FP32 scales [TILE_K, 4] of chunk CHUNK as an int64 pair: the low half is
+    E4M3 byte 2 CHUNK (words 0-1), the high half byte 2 CHUNK + 1 (words 2-3).
+
+    One v_cvt_pk_f32_fp8 converts the two bytes (SDWA picks the high word).
+    """
     if CHUNK < 2:
         scales = low
     else:
         scales = high
-    return ((scales[:, :, None] >> shift[None, None, :]) & 0xFF).to(gl.uint8)
+    if CHUNK % 2 == 0:
+        pair = gl.inline_asm_elementwise(
+            "v_cvt_pk_f32_fp8 $0, $1",
+            "=v,v",
+            [scales],
+            dtype=gl.int64,
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        pair = gl.inline_asm_elementwise(
+            "v_cvt_pk_f32_fp8_sdwa $0, $1 src0_sel:WORD_1",
+            "=v,v",
+            [scales],
+            dtype=gl.int64,
+            is_pure=True,
+            pack=1,
+        )
+    return pair
 
 
 @gluon.jit
@@ -198,22 +218,25 @@ def _f32_pair(pair):
 
 @gluon.jit
 def _dequant_global_chunk(values, scales):
-    """E2M1 words (even dim in the low nibble) times E4M3 into BF16 [TILE_K, 4, 32].
+    """E2M1 words [TILE_K, 4, 4] (even dim in the low nibble) times their
+    _global_scale pair into BF16 [TILE_K, 4, 32].
 
     Both factors convert exactly to FP32, so their product is exact before the
     single BF16 rounding.
     """
-    scale = scales.to(tl.float8e4nv, bitcast=True).to(gl.float32)
-    # The scale sits in the low half of an int64 register pair, the operand
-    # shape of v_pk_mul_f32, whose op_sel_hi:[1,0] reads that low half for both
-    # products.
-    scale = scale.to(gl.int32, bitcast=True).to(gl.int64)
+    rows: gl.constexpr = values.shape[0]
+    # [rows, g, w // 2, w % 2] -> [rows, g, w % 2, w // 2]: split by scale.
+    first, second = values.reshape([rows, 4, 2, 2]).permute([0, 1, 3, 2]).split()
+    pair = gl.convert_layout(scales, gl.SliceLayout(2, first.type.layout))[:, :, None]
     # Each v_cvt_scalef32_pk_f32_fp4 turns one byte (op_sel picks it from the
     # word) into an FP32 pair at unit scale, and one v_pk_mul_f32 scales the
-    # pair; results return as int64. Inline asm because Gluon has no FP4 dtype
-    # and its scaled upcast yields only BF16/FP16, which would need unpacking
-    # to FP32 for the E4M3 multiply.
-    byte0, byte1, byte2, byte3 = gl.inline_asm_elementwise(
+    # pair by one half of the scale pair: op_sel_hi:[1,0] reads its low half
+    # for both products (words 0-1); with the pair as the first operand,
+    # op_sel:[1,0] reads its high half (words 2-3).
+    # Results return as int64. Inline asm because Gluon has no FP4 dtype and
+    # its scaled upcast yields only BF16/FP16, which would need unpacking to
+    # FP32 for the E4M3 multiply.
+    first0, first1, first2, first3 = gl.inline_asm_elementwise(
         "v_cvt_scalef32_pk_f32_fp4 $0, $4, 1.0\n"
         "v_cvt_scalef32_pk_f32_fp4 $1, $4, 1.0 op_sel:[1,0,0]\n"
         "v_cvt_scalef32_pk_f32_fp4 $2, $4, 1.0 op_sel:[0,1,0]\n"
@@ -223,11 +246,31 @@ def _dequant_global_chunk(values, scales):
         "v_pk_mul_f32 $2, $2, $5 op_sel_hi:[1,0]\n"
         "v_pk_mul_f32 $3, $3, $5 op_sel_hi:[1,0]",
         "=&v,=&v,=&v,=&v,v,v",
-        [values, scale],
+        [first, pair],
         dtype=(gl.int64, gl.int64, gl.int64, gl.int64),
         is_pure=True,
         pack=1,
     )
+    second0, second1, second2, second3 = gl.inline_asm_elementwise(
+        "v_cvt_scalef32_pk_f32_fp4 $0, $4, 1.0\n"
+        "v_cvt_scalef32_pk_f32_fp4 $1, $4, 1.0 op_sel:[1,0,0]\n"
+        "v_cvt_scalef32_pk_f32_fp4 $2, $4, 1.0 op_sel:[0,1,0]\n"
+        "v_cvt_scalef32_pk_f32_fp4 $3, $4, 1.0 op_sel:[1,1,0]\n"
+        "v_pk_mul_f32 $0, $5, $0 op_sel:[1,0]\n"
+        "v_pk_mul_f32 $1, $5, $1 op_sel:[1,0]\n"
+        "v_pk_mul_f32 $2, $5, $2 op_sel:[1,0]\n"
+        "v_pk_mul_f32 $3, $5, $3 op_sel:[1,0]",
+        "=&v,=&v,=&v,=&v,v,v",
+        [second, pair],
+        dtype=(gl.int64, gl.int64, gl.int64, gl.int64),
+        is_pure=True,
+        pack=1,
+    )
+    # Back to [rows, g, w] per byte.
+    byte0 = gl.join(first0, second0).permute([0, 1, 3, 2]).reshape([rows, 4, 4])
+    byte1 = gl.join(first1, second1).permute([0, 1, 3, 2]).reshape([rows, 4, 4])
+    byte2 = gl.join(first2, second2).permute([0, 1, 3, 2]).reshape([rows, 4, 4])
+    byte3 = gl.join(first3, second3).permute([0, 1, 3, 2]).reshape([rows, 4, 4])
     low0, high0 = _f32_pair(byte0)
     low1, high1 = _f32_pair(byte1)
     low2, high2 = _f32_pair(byte2)
@@ -758,10 +801,10 @@ def gluon_dsv41_selected_attention_gfx950(
                     ),
                     global_page_stride,
                 )
-                gc0 = _global_scale(g_low, g_high, 0, global_raw_layout)
-                gc1 = _global_scale(g_low, g_high, 1, global_raw_layout)
-                gc2 = _global_scale(g_low, g_high, 2, global_raw_layout)
-                gc3 = _global_scale(g_low, g_high, 3, global_raw_layout)
+                gc0 = _global_scale(g_low, g_high, 0)
+                gc1 = _global_scale(g_low, g_high, 1)
+                gc2 = _global_scale(g_low, g_high, 2)
+                gc3 = _global_scale(g_low, g_high, 3)
                 g_low, g_high = _load_global_scales(n_scale_rows, global_raw_layout)
                 scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma)
                 kv = _dequant_global_chunk(gv0, gc0)
