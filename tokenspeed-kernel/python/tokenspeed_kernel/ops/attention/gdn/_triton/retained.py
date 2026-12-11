@@ -237,19 +237,119 @@ def apply_gdn_history(
     return state
 
 
-@triton.jit(do_not_specialize=["batch", "slot_stride", "layer_stride"])
+@triton.jit
+def _fold_retained_tile(
+    source_page,
+    destination_page,
+    has_source,
+    slot_records,
+    length,
+    tile,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+    SINGLE_HISTORY_TILE: tl.constexpr,
+):
+    NK: tl.constexpr = tl.cdiv(K, BK)
+    NV: tl.constexpr = tl.cdiv(V, BV)
+    value_head = tile // (NK * NV)
+    key_head = value_head // (HV // H)
+    keys = (tile % NK) * BK + tl.arange(0, BK)
+    values = (tile // NK % NV) * BV + tl.arange(0, BV)
+    offset = value_head * V * K + values[:, None] * K + keys[None, :]
+    mask = (values < V)[:, None] & (keys < K)[None, :]
+    if SINGLE_HISTORY_TILE and length > 0:
+        # Prepare history operands before allocating the dense state tile.
+        corrections, normalized_keys, base_decay = load_gdn_history_updates(
+            slot_records,
+            length,
+            tl.full((), 0, tl.int32),
+            key_head,
+            value_head,
+            keys,
+            values,
+            H,
+            HV,
+            K,
+            V,
+        )
+        state = tl.load(source_page + offset, mask & has_source, 0.0).to(tl.float32)
+        state = tl.where(base_decay > 0, state * base_decay, 0.0)
+        state = gdn_history_dot(corrections, normalized_keys, state, DOT_PRECISION)
+    else:
+        state = tl.load(source_page + offset, mask & has_source, 0.0).to(tl.float32)
+        if not SINGLE_HISTORY_TILE:
+            state = apply_gdn_history(
+                state,
+                slot_records,
+                length,
+                key_head,
+                value_head,
+                keys,
+                values,
+                H,
+                HV,
+                K,
+                V,
+                DOT_PRECISION,
+            )
+    tl.store(destination_page + offset, state, mask)
+
+
+@triton.jit
+def _write_retained_taps(
+    ring_slot,
+    conv_page,
+    channel_stride,
+    tap_stride,
+    head,
+    tile,
+    CHANNELS: tl.constexpr,
+    TAPS: tl.constexpr,
+    RING_ROWS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    channel = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    destination = conv_page + channel * channel_stride
+    for tap in tl.static_range(TAPS):
+        row = head - 1 - TAPS + tap
+        row = tl.where(row < 0, row + RING_ROWS, row)
+        value = tl.load(
+            ring_slot + row.to(tl.int64) * CHANNELS + channel,
+            mask=channel < CHANNELS,
+            other=0.0,
+        )
+        tl.store(destination + tap * tap_stride, value, channel < CHANNELS)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "slot_stride",
+        "layer_stride",
+        "read_stride",
+        "write_stride",
+    ]
+)
 def gdn_retained_commit_kernel(
     records,
     slots,
     lengths,
     state_addresses,
     state_strides,
+    group_indices,
     read_indices,
     write_indices,
     selected,
     batch,
     slot_stride,
     layer_stride,
+    read_stride,
+    write_stride,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -259,6 +359,7 @@ def gdn_retained_commit_kernel(
     STATE_DTYPE: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
     SINGLE_HISTORY_TILE: tl.constexpr,
+    GROUPED: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
@@ -273,7 +374,7 @@ def gdn_retained_commit_kernel(
         base = tl.load(state_addresses + layer).to(tl.pointer_type(STATE_DTYPE))
         stride = tl.load(state_strides + layer)
         layer_records = records + layer * layer_stride
-        table = layer * batch
+        group = tl.load(group_indices + layer) if GROUPED else layer
         for work in tl.range(
             tl.program_id(0).to(tl.int64),
             count * TILES,
@@ -282,59 +383,319 @@ def gdn_retained_commit_kernel(
         ):
             tile = (work % TILES).to(tl.int32)
             row = tl.load(selected + work // TILES)
-            source = tl.load(read_indices + table + row).to(tl.int64)
-            destination = tl.load(write_indices + table + row).to(tl.int64)
-            if destination > 0:
+            source = tl.load(read_indices + group * read_stride + row).to(tl.int64)
+            destination = tl.load(write_indices + group * write_stride + row).to(
+                tl.int64
+            )
+            length = tl.load(lengths + row)
+            if (destination > 0) & ((source != destination) | (length > 0)):
                 slot = tl.load(slots + row).to(tl.int64)
-                length = tl.load(lengths + row)
-                value_head = tile // (NK * NV)
-                key_head = value_head // (HV // H)
-                keys = (tile % NK) * BK + tl.arange(0, BK)
-                values = (tile // NK % NV) * BV + tl.arange(0, BV)
-                offset = value_head * V * K + values[:, None] * K + keys[None, :]
-                mask = (values < V)[:, None] & (keys < K)[None, :]
-                source_tile = base + source * stride + offset
-                slot_records = layer_records + slot * slot_stride
-                if SINGLE_HISTORY_TILE and length > 0:
-                    # Prepare the history operands before allocating the state tile
-                    # in registers. A single tile needs no replay loop.
-                    corrections, normalized_keys, base_decay = load_gdn_history_updates(
-                        slot_records,
-                        length,
-                        tl.full((), 0, tl.int32),
-                        key_head,
-                        value_head,
-                        keys,
-                        values,
-                        H,
-                        HV,
-                        K,
-                        V,
-                    )
-                    state = tl.load(source_tile, mask & (source > 0), 0.0).to(
-                        tl.float32
-                    )
-                    scaled = tl.where(base_decay > 0, state * base_decay, 0.0)
-                    state = gdn_history_dot(
-                        corrections, normalized_keys, scaled, DOT_PRECISION
-                    )
-                else:
-                    state = tl.load(source_tile, mask & (source > 0), 0.0).to(
-                        tl.float32
-                    )
-                    if not SINGLE_HISTORY_TILE:
-                        state = apply_gdn_history(
-                            state,
-                            slot_records,
-                            length,
-                            key_head,
-                            value_head,
-                            keys,
-                            values,
-                            H,
-                            HV,
-                            K,
-                            V,
-                            DOT_PRECISION,
-                        )
-                tl.store(base + destination * stride + offset, state, mask)
+                _fold_retained_tile(
+                    base + source * stride,
+                    base + destination * stride,
+                    source > 0,
+                    layer_records + slot * slot_stride,
+                    length,
+                    tile,
+                    H,
+                    HV,
+                    K,
+                    V,
+                    BK,
+                    BV,
+                    DOT_PRECISION,
+                    SINGLE_HISTORY_TILE,
+                )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "slot_count",
+        "request_count",
+        "read_stride",
+        "write_stride",
+        "record_slot_stride",
+        "record_layer_stride",
+        "ring_slot_stride",
+        "ring_layer_stride",
+    ],
+    do_not_specialize_on_alignment=["accepted", "request_slots"],
+)
+def gdn_retained_round_kernel(
+    records,
+    ring,
+    slot_state,
+    slots,
+    read_pages,
+    write_pages,
+    request_slots,
+    stopped,
+    accepted,
+    prepared_lengths,
+    prepared_heads,
+    state_addresses,
+    state_strides,
+    conv_addresses,
+    conv_strides,
+    group_indices,
+    slot_count,
+    request_count,
+    read_stride,
+    write_stride,
+    record_slot_stride,
+    record_layer_stride,
+    ring_slot_stride,
+    ring_layer_stride,
+    GROUPS: tl.constexpr,
+    GROUP_BLOCK: tl.constexpr,
+    WIDTH: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    TAPS: tl.constexpr,
+    CONV_BLOCK: tl.constexpr,
+    ACCEPT: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    STATE_DTYPE: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+    SINGLE_HISTORY_TILE: tl.constexpr,
+):
+    """Prepare live pages or publish acceptance in one cross-layer launch."""
+    row = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1).to(tl.int64)
+    split = tl.program_id(2)
+    slot = tl.load(slots + row).to(tl.int64)
+    owned = (slot > 0) & (slot < slot_count - 1)
+    group = tl.load(group_indices + layer)
+    destination = tl.load(write_pages + group * write_stride + row).to(tl.int64)
+    if ACCEPT:
+        request = tl.load(request_slots + row).to(tl.int64)
+        owned &= (request > 0) & (request < request_count - 1)
+        ended = tl.load(stopped + request, owned, False)
+        keep = tl.maximum(1, tl.minimum(WIDTH, tl.load(accepted + row)))
+        length = tl.load(prepared_lengths + row) + keep
+        previous_head = tl.load(prepared_heads + row)
+        head = (tl.where(previous_head > 0, previous_head - 1, TAPS) + keep) % (
+            WIDTH + TAPS
+        ) + 1
+        if (layer == 0) & (split == 0) & owned:
+            # Write slot metadata once. Fold programs read the prepared
+            # counts and heads while acceptance publishes the new state.
+            groups = tl.arange(0, GROUP_BLOCK).to(tl.int64)
+            pages = tl.load(
+                write_pages + groups * write_stride + row, groups < GROUPS, -1
+            )
+            if tl.sum((pages > 0).to(tl.int32), 0) > 0:
+                tl.store(slot_state + slot * 2, tl.where(ended, 0, length))
+                tl.store(slot_state + slot * 2 + 1, tl.where(ended, 0, head))
+        source = destination
+        fold = owned & ended & (destination > 0)
+    else:
+        source = tl.load(read_pages + group * read_stride + row).to(tl.int64)
+        count = tl.load(slot_state + slot * 2, owned, 0)
+        overflow = count > CAPACITY - WIDTH
+        if (layer == 0) & (split == 0):
+            head = tl.load(slot_state + slot * 2 + 1, owned, 0)
+            tl.store(prepared_lengths + row, tl.where(overflow, 0, count))
+            tl.store(prepared_heads + row, head)
+        length = tl.where(overflow, count, 0)
+        fold = owned & (destination > 0) & ((source != destination) | overflow)
+
+    if fold:
+        base = tl.load(state_addresses + layer).to(tl.pointer_type(STATE_DTYPE))
+        stride = tl.load(state_strides + layer)
+        slot_records = records + layer * record_layer_stride + slot * record_slot_stride
+        tiles: tl.constexpr = HV * tl.cdiv(K, BK) * tl.cdiv(V, BV)
+        for tile in tl.range(split, tiles, tl.num_programs(2), num_stages=1):
+            _fold_retained_tile(
+                base + source * stride,
+                base + destination * stride,
+                source > 0,
+                slot_records,
+                length,
+                tile,
+                H,
+                HV,
+                K,
+                V,
+                BK,
+                BV,
+                DOT_PRECISION,
+                SINGLE_HISTORY_TILE,
+            )
+        if ACCEPT and TAPS > 0:
+            conv = tl.load(conv_addresses + layer).to(
+                tl.pointer_type(ring.dtype.element_ty)
+            )
+            strides = conv_strides + layer * 3
+            page_stride = tl.load(strides)
+            channel_stride = tl.load(strides + 1)
+            tap_stride = tl.load(strides + 2)
+            ring_slot = ring + layer * ring_layer_stride + slot * ring_slot_stride
+            for tile in tl.range(
+                split, tl.cdiv(CHANNELS, CONV_BLOCK), tl.num_programs(2)
+            ):
+                _write_retained_taps(
+                    ring_slot,
+                    conv + destination * page_stride,
+                    channel_stride,
+                    tap_stride,
+                    head,
+                    tile,
+                    CHANNELS,
+                    TAPS,
+                    WIDTH + TAPS,
+                    CONV_BLOCK,
+                )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "slots_count",
+        "ring_slot_stride",
+        "ring_layer_stride",
+        "page_stride",
+    ]
+)
+def gdn_retained_conv_writeback_kernel(
+    ring,
+    slots,
+    heads,
+    pages,
+    selected,
+    conv_addresses,
+    conv_strides,
+    group_indices,
+    batch,
+    slots_count,
+    ring_slot_stride,
+    ring_layer_stride,
+    page_stride,
+    CHANNELS: tl.constexpr,
+    TAPS: tl.constexpr,
+    RING_ROWS: tl.constexpr,
+    CONV_DTYPE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    TILES: tl.constexpr = tl.cdiv(CHANNELS, BLOCK)
+    layer = tl.program_id(1).to(tl.int64)
+    count = tl.load(selected + batch).to(tl.int64)
+    if count > 0:
+        base = tl.load(conv_addresses + layer).to(tl.pointer_type(CONV_DTYPE))
+        stride = conv_strides + layer * 3
+        group = tl.load(group_indices + layer)
+        conv_page_stride = tl.load(stride)
+        channel_stride = tl.load(stride + 1)
+        tap_stride = tl.load(stride + 2)
+        for work in tl.range(
+            tl.program_id(0).to(tl.int64), count * TILES, tl.num_programs(0)
+        ):
+            row = tl.load(selected + work // TILES).to(tl.int64)
+            page = tl.load(pages + group * page_stride + row).to(tl.int64)
+            slot = tl.load(slots + row).to(tl.int64)
+            head = tl.load(heads + row)
+            if (page > 0) & (slot > 0) & (slot < slots_count - 1) & (head > 0):
+                _write_retained_taps(
+                    ring + layer * ring_layer_stride + slot * ring_slot_stride,
+                    base + page * conv_page_stride,
+                    channel_stride,
+                    tap_stride,
+                    head,
+                    work % TILES,
+                    CHANNELS,
+                    TAPS,
+                    RING_ROWS,
+                    BLOCK,
+                )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "slot_count",
+        "record_slot_stride",
+        "ring_slot_stride",
+        "initial_stride",
+        "conv_page_stride",
+        "conv_channel_stride",
+        "conv_tap_stride",
+    ],
+)
+def gdn_retained_prefill_kernel(
+    records,
+    ring,
+    slot_state,
+    slots,
+    initial,
+    has_history,
+    conv,
+    live_pages,
+    slot_count,
+    record_slot_stride,
+    ring_slot_stride,
+    initial_stride,
+    conv_page_stride,
+    conv_channel_stride,
+    conv_tap_stride,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+    SINGLE_HISTORY_TILE: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    TAPS: tl.constexpr,
+    RING_ROWS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
+    slot = tl.load(slots + row).to(tl.int64)
+    page = tl.load(live_pages + row).to(tl.int64)
+    if (slot > 0) & (slot < slot_count - 1) & (page > 0):
+        length = tl.load(slot_state + slot * 2)
+        head = tl.load(slot_state + slot * 2 + 1)
+        if (length > 0) | (head > 0):
+            if split == 0:
+                tl.store(has_history + row, True)
+        if length > 0:
+            base = initial + row * initial_stride
+            slot_records = records + slot * record_slot_stride
+            tiles: tl.constexpr = HV * tl.cdiv(K, BK) * tl.cdiv(V, BV)
+            for tile in tl.range(split, tiles, tl.num_programs(1), num_stages=1):
+                _fold_retained_tile(
+                    base,
+                    base,
+                    True,
+                    slot_records,
+                    length,
+                    tile,
+                    H,
+                    HV,
+                    K,
+                    V,
+                    BK,
+                    BV,
+                    DOT_PRECISION,
+                    SINGLE_HISTORY_TILE,
+                )
+        if TAPS > 0 and head > 0:
+            for tile in tl.range(split, tl.cdiv(CHANNELS, BLOCK), tl.num_programs(1)):
+                _write_retained_taps(
+                    ring + slot * ring_slot_stride,
+                    conv + page * conv_page_stride,
+                    conv_channel_stride,
+                    conv_tap_stride,
+                    head,
+                    tile,
+                    CHANNELS,
+                    TAPS,
+                    RING_ROWS,
+                    BLOCK,
+                )

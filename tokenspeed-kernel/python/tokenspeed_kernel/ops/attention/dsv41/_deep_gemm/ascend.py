@@ -23,17 +23,29 @@
 import deep_gemm
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.dsv41._metadata import INDEX_LOGIT_BYTES
+from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend_dense import (
+    pack_dense_histories,
+)
+from tokenspeed_kernel.ops.attention.dsv41._inputs import IndexQueryInput
+from tokenspeed_kernel.ops.attention.dsv41._metadata import (
+    INDEX_LOGIT_BYTES,
+    index_logit_rows,
+)
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_topk_outputs,
     cache_pack,
-    prepare_native_block_scores,
+    write_global_slots,
 )
+from tokenspeed_kernel.ops.attention.mla._triton.page_table import resolve_group_slot
 from tokenspeed_kernel.thirdparty.deep_select import (
     deep_select_alignment,
     deep_select_api,
     is_deep_select_available,
+    require_ascend_deep_select,
 )
+
+# Ascend DeepSelect takes strictly fewer than 2M columns per score row.
+_DEEPSELECT_COLUMN_LIMIT = 2 * 1024 * 1024
 
 
 def _select(scores, ids, dest, lengths):
@@ -51,25 +63,101 @@ def _select(scores, ids, dest, lengths):
 
 
 def _pack_queries(q, weights):
-    tokens, heads, _ = q.shape
-    packed = cache_pack(q.reshape(-1, 128), "index", None)
-    codes = packed[:, :64].contiguous().view(torch.int8).view(tokens, heads, 64)
-    scales = packed[:, 64:].contiguous().view(torch.int16)
-    # Ascend MQA loads BF16 weights on a 16-byte row stride.
+    if isinstance(q, IndexQueryInput):
+        from tokenspeed_kernel.ops.attention.dsv41 import index_query_rope_quant
+
+        (data, scales), weights = index_query_rope_quant(
+            q.values,
+            weights,
+            q.positions,
+            q.cos_sin_cache,
+            q.weight_scale,
+            torch.bfloat16,
+        )
+        codes = data.view(torch.int8)
+        scales = scales.view(torch.int16).reshape(-1, 2)
+        heads = weights.shape[1]
+    else:
+        tokens, heads, _ = q.shape
+        packed = cache_pack(q.reshape(-1, 128), "index", None)
+        codes = packed[:, :64].contiguous().view(torch.int8).view(tokens, heads, 64)
+        scales = packed[:, 64:].contiguous().view(torch.int16)
+    # Ascend MQA reads the logical heads on a 16-byte row stride.
     if weights.stride(0) % 8 or weights.stride(1) != 1:
-        aligned = weights.new_empty((tokens, (heads + 7) // 8 * 8))
+        aligned = weights.new_zeros((weights.shape[0], (heads + 7) // 8 * 8))
         aligned[:, :heads].copy_(weights)
         weights = aligned[:, :heads]
     return (codes, scales), weights
 
 
-@triton.jit(do_not_specialize=["S0", "L0", "T0", "T1", "NP", "PAGES"])
-def _mask_unselectable_pages(
-    S, L, T, S0, L0, T0, T1, NP, PAGES, MASK_FUTURE: tl.constexpr, TILE: tl.constexpr
+@triton.jit(
+    do_not_specialize=["PAGES", "CACHE_PAGES", "ROW_STRIDE", "COL_STRIDE", "LEN_STRIDE"]
+)
+def _prepare_paged_mqa_inputs(
+    Table,
+    Lengths,
+    OrderedRequestIds,
+    SafeTable,
+    Ends,
+    RequestIds,
+    PAGES,
+    CACHE_PAGES,
+    ROW_STRIDE,
+    COL_STRIDE,
+    LEN_STRIDE,
+    TILE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    page = tl.program_id(1).to(tl.int64) * TILE + tl.arange(0, TILE)
-    end = tl.load(L + row * L0)
+    chunk = tl.program_id(1)
+    page = chunk * TILE + tl.arange(0, TILE)
+    physical = tl.load(
+        Table + row * ROW_STRIDE + page.to(tl.int64) * COL_STRIDE,
+        page < PAGES,
+        other=0,
+    )
+    safe = tl.where((physical >= 0) & (physical < CACHE_PAGES), physical, 0)
+    tl.store(SafeTable + row * PAGES + page, safe, page < PAGES)
+    if chunk == 0:
+        length = tl.load(Lengths + row * LEN_STRIDE).to(tl.int64)
+        end = tl.minimum(tl.maximum(length, 0), PAGES * 64)
+        tl.store(Ends + row, end)
+        if OrderedRequestIds is None:
+            request = row
+        else:
+            request = tl.load(OrderedRequestIds + row)
+            # The scheduler reads the last length in each adjacent request run.
+            # Give padding its own ID so it cannot truncate live requests.
+            request = tl.where((end > 0) & (request >= 0), request, -2147483648 + row)
+        tl.store(RequestIds + row, request)
+
+
+def _paged_mqa_inputs(table, lengths, cache_pages, ordered_request_ids=None):
+    # DeepGEMM requires valid physical addresses even on inactive pages.
+    # Keep the original table for excluding holes before logical selection.
+    rows, pages = table.shape
+    safe_table = torch.empty((rows, pages), dtype=torch.int32, device=table.device)
+    ends = safe_table.new_empty(rows)
+    requests = safe_table.new_empty(rows)
+    _prepare_paged_mqa_inputs[(rows, triton.cdiv(pages, 512))](
+        table,
+        lengths,
+        ordered_request_ids,
+        safe_table,
+        ends,
+        requests,
+        pages,
+        cache_pages,
+        *table.stride(),
+        lengths.stride(0),
+        512,
+    )
+    return safe_table, ends, requests
+
+
+@triton.jit
+def _mask_index_page_tile(
+    S, T, row, page, end, S0, T0, T1, NP, PAGES, MASK_FUTURE: tl.constexpr
+):
     physical = tl.load(T + row * T0 + page * T1, page < PAGES, other=-1)
     hole = ((physical < 0) | (physical >= NP)) & (page * 64 < end)
     needs_mask = hole
@@ -81,6 +169,60 @@ def _mask_unselectable_pages(
         if MASK_FUTURE:
             invalid = invalid | (col >= end)
         tl.store(S + row * S0 + col, -float("inf"), (page[:, None] < PAGES) & invalid)
+
+
+@triton.jit(do_not_specialize=["S0", "L0", "T0", "T1", "NP", "PAGES"])
+def _mask_unselectable_pages(
+    S,
+    L,
+    T,
+    S0,
+    L0,
+    T0,
+    T1,
+    NP,
+    PAGES,
+    MASK_FUTURE: tl.constexpr,
+    TILE: tl.constexpr,
+    Latest=None,
+):
+    row = tl.program_id(0).to(tl.int64)
+    first_page = tl.program_id(1).to(tl.int64) * TILE
+    end = tl.load(L + row * L0).to(tl.int64)
+    if Latest is not None:
+        if tl.program_id(1) == 0:
+            # An eight-key block belongs to one page. Resolve that page before
+            # reading its score: another shard can mask its logits concurrently.
+            last = tl.maximum(end - 1, 0)
+            page = last // 64
+            physical = tl.load(
+                T + row * T0 + page * T1, (end > 0) & (page < PAGES), other=-1
+            )
+            col = last // 8 * 8 + tl.arange(0, 8)
+            values = tl.load(
+                S + row * S0 + col,
+                (physical >= 0) & (physical < NP) & (col < end),
+                other=-float("inf"),
+            ).to(tl.float32)
+            best = tl.max(values, 0)
+            has_nan = tl.sum((values != values).to(tl.int32), 0) != 0
+            latest = tl.where(
+                has_nan,
+                float("nan"),
+                tl.where(best > -float("inf"), float("inf"), best),
+            )
+            tl.store(Latest + row, latest)
+    if MASK_FUTURE:
+        # The generic TopK path consumes the full logits width.
+        pages = first_page + tl.arange(0, TILE)
+        _mask_index_page_tile(S, T, row, pages, end, S0, T0, T1, NP, PAGES, True)
+    else:
+        # DeepSelect reads only [0, end). Check interior holes through the
+        # last visible page, even when a replay grows beyond the capture length.
+        visible_pages = tl.minimum(PAGES, (tl.maximum(end, 0) + 63) // 64)
+        for first in range(first_page, visible_pages, tl.num_programs(1) * TILE):
+            pages = first + tl.arange(0, TILE)
+            _mask_index_page_tile(S, T, row, pages, end, S0, T0, T1, NP, PAGES, False)
 
 
 @triton.jit(do_not_specialize=["PAGE_STRIDE", "ROW_STRIDE", "BYTE_STRIDE"])
@@ -138,6 +280,171 @@ def _candidate_scores(q, weights, cache, physical, active, direct):
     )
 
 
+@triton.jit(do_not_specialize=["COUNT", "CAP", "C0", "T0", "T1", "TC", "NP", "L0", "K"])
+def _pack_sparse_candidate_blocks(
+    Blocks,
+    Table,
+    Lengths,
+    Logical,
+    Pages,
+    Indices,
+    Requests,
+    Contexts,
+    Ends,
+    LiveRows,
+    COUNT,
+    CAP,
+    C0,
+    T0,
+    T1,
+    TC,
+    NP,
+    L0,
+    K,
+    TILE: tl.constexpr,
+):
+    # Compact valid blocks in ascending order. Only the last causal block
+    # can be partial, so one exclusive end describes all selectable rows.
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, TILE)
+    block = tl.load(Blocks + row * C0 + col, col < COUNT, -1).to(tl.int64)
+    prev = tl.load(Blocks + row * C0 + col - 1, (col > 0) & (col < COUNT), -1)
+    end = tl.minimum(
+        tl.maximum(tl.load(Lengths + row * L0).to(tl.int64), 0), TC.to(tl.int64) * 64
+    )
+    keep = (
+        (col < COUNT)
+        & (block >= 0)
+        & (block <= (end - 1) // 8)
+        & (block != prev)
+        & (end > 0)
+    )
+    page = tl.load(Table + row * T0 + block // 8 * T1, keep, other=-1).to(tl.int64)
+    keep &= (page >= 0) & (page < NP)
+    rank = tl.cumsum(keep.to(tl.int32), 0)
+    blocks = tl.sum(keep.to(tl.int32), 0)
+    dst = tl.where(keep, rank - 1, blocks + col - rank)
+    dest = row * CAP + dst
+    physical = page * 8 + block % 8
+    # The native sparse metadata requires in-bounds source pages even for
+    # unused columns. DeepSelect's end excludes all of these aliases.
+    safe = tl.max(tl.where(keep, physical, 0), 0)
+    physical = tl.where(keep, physical, safe)
+    tl.store(Logical + dest, tl.where(keep, block, -1), col < CAP)
+    tl.store(Pages + dest, (physical // 8).to(tl.int32), col < CAP)
+    tl.store(Indices + dest, dst * 8 + (physical % 8).to(tl.int32), col < CAP)
+    length = tl.sum(tl.where(keep, tl.minimum(end - block * 8, 8), 0).to(tl.int32), 0)
+    active = length > K
+    tl.store(Requests + row, row.to(tl.int32))
+    tl.store(Contexts + row, tl.where(active, CAP * 64, 0))
+    tl.store(Ends + row, tl.where(active, length, 0))
+    tl.store(LiveRows + row, length)
+
+
+def _sparse_candidate_geometry(
+    cache, table, visible, candidates, topk, capacity, paged_mqa
+):
+    n, count = candidates.shape
+    ordered = candidates.sort(dim=1).values.contiguous()
+    # The synthetic sparse page table maps each compact block to one page.
+    logical, pages, indices = torch.empty(
+        (3, n, capacity), device=table.device, dtype=torch.int32
+    ).unbind()
+    requests, contexts, ends, live_rows = pages.new_empty((4, n)).unbind()
+    _pack_sparse_candidate_blocks[(n,)](
+        ordered,
+        table,
+        visible,
+        logical,
+        pages,
+        indices,
+        requests,
+        contexts,
+        ends,
+        live_rows,
+        count,
+        capacity,
+        ordered.stride(0),
+        *table.stride(),
+        table.size(1),
+        cache.size(0),
+        visible.stride(0),
+        topk,
+        triton.next_power_of_2(capacity),
+    )
+    meta = (
+        deep_gemm.get_paged_sparse_mqa_logits_metadata(
+            contexts, pages, requests, 64, indices, torch.int8, 8
+        )
+        if paged_mqa
+        else None
+    )
+    return logical, pages, indices, ends, live_rows, meta
+
+
+def _deepselect_sparse(
+    index_q,
+    weights,
+    cache,
+    table,
+    visible,
+    candidates,
+    rows,
+    lengths,
+    capacity,
+    paged_mqa,
+    index_metadata,
+):
+    topk = rows.size(1)
+    reuse = (
+        paged_mqa
+        and index_metadata is not None
+        and index_metadata.immutable_index_keys.get(id(cache)) is cache
+    )
+    if reuse:
+        # Owners can share a page table but have different key values.
+        # Pack once per owner and stream. Each layer still supplies its own Q.
+        key = (
+            id(cache),
+            torch.npu.current_stream(cache.device).npu_stream,
+            topk,
+            tuple(
+                (t.data_ptr(), t.shape, t.stride())
+                for t in (table, visible, candidates)
+            ),
+        )
+        saved = index_metadata.sparse.get(key)
+    else:
+        saved = None
+    if saved is None:
+        geometry = _sparse_candidate_geometry(
+            cache, table, visible, candidates, topk, capacity, paged_mqa
+        )
+        if reuse:
+            # Keep the candidate view alive so its address cannot be recycled.
+            index_metadata.sparse[key] = (candidates, geometry)
+    else:
+        _, geometry = saved
+    logical, pages, indices, ends, live_rows, meta = geometry
+    q, w = _pack_queries(index_q, weights)
+    if paged_mqa:
+        scores = deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
+            (q[0].unsqueeze(1), q[1]), cache.unsqueeze(2), w, meta, capacity, 8
+        )
+    else:
+        physical = pages.to(torch.int64) * 8 + indices % 8
+        scores = _candidate_scores(q, w, cache, physical, ends > 0, False)
+    _deepselect(
+        scores,
+        ends,
+        rows.size(1),
+        rows,
+        lengths,
+        candidate_blocks=logical,
+        candidate_counts=live_rows,
+    )
+
+
 def _reindex(
     index_q,
     weights,
@@ -149,20 +456,41 @@ def _reindex(
     lengths,
     chunk_size,
     paged,
-    workspace_bytes,
+    prefill,
+    index_metadata,
 ):
     count = candidates.size(1)
     if not count:
         return
     # Paged sparse MQA takes a multiple of eight blocks (one 64-row page).
     capacity = (count + 7) // 8 * 8
-    direct = paged and index_q.size(1) <= 32
-    tile = (
-        min(chunk_size, max(1, workspace_bytes // (capacity * 8 * 68))) if direct else 1
-    )
-    offsets = torch.arange(8, device=cache.device)
-    for start in range(0, len(index_q), tile):
-        stop = min(start + tile, len(index_q))
+    direct = paged and weights.size(1) <= 32
+    tile = chunk_size if direct else 1
+    if prefill:
+        tile = min(tile, max(1, INDEX_LOGIT_BYTES // (capacity * 8 * 68)))
+        use_deep_select = is_deep_select_available()
+    else:
+        # Decode requires the same native selection contract in Full and Reindex.
+        require_ascend_deep_select()
+        use_deep_select = True
+    offsets = None if use_deep_select else torch.arange(8, device=cache.device)
+    for start in range(0, len(weights), tile):
+        stop = min(start + tile, len(weights))
+        if use_deep_select:
+            _deepselect_sparse(
+                index_q[start:stop],
+                weights[start:stop],
+                cache,
+                table[start:stop],
+                visible[start:stop],
+                candidates[start:stop],
+                rows[start:stop],
+                lengths[start:stop],
+                capacity,
+                direct,
+                index_metadata,
+            )
+            continue
         end = visible[start:stop].clamp(0, table.size(1) * 64)
         blocks = torch.nn.functional.pad(
             candidates[start:stop].long(), (0, capacity - count), value=-1
@@ -196,7 +524,23 @@ def _reindex(
         )
 
 
-@triton.jit(do_not_specialize=["N", "K", "VALUE_STRIDE", "INDEX_STRIDE"])
+@triton.jit(
+    do_not_specialize=[
+        "CAP",
+        "N",
+        "K",
+        "PICK_COUNT",
+        "VALUE_STRIDE",
+        "INDEX_STRIDE",
+        "TR",
+        "TC",
+        "T0",
+        "T1",
+        "PS",
+        "RS",
+        "NP",
+    ]
+)
 def _write_sorted_picks(
     Values,
     Picks,
@@ -204,37 +548,100 @@ def _write_sorted_picks(
     Counts,
     N,
     K,
+    PICK_COUNT,
     VALUE_STRIDE,
     INDEX_STRIDE,
     ROWS: tl.constexpr,
     COLS: tl.constexpr,
+    Logical=None,
+    Starts=None,
+    CandidateBlocks=None,
+    CandidateCounts=None,
+    CAP=0,
+    SlotOut=None,
+    Pos=None,
+    Req=None,
+    Table=None,
+    TR=0,
+    TC=0,
+    T0=0,
+    T1=0,
+    PS=0,
+    RS=0,
+    NP=0,
+    RATIO: tl.constexpr = 1,
+    EmptyBlockCounts=None,
 ):
     row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     col = tl.arange(0, COLS)
     mask = (row[:, None] < N) & (col[None, :] < K)
+    read = mask & (col[None, :] < PICK_COUNT)
     value = tl.load(
-        Values + row[:, None] * VALUE_STRIDE + col[None, :], mask, other=-float("inf")
+        Values + row[:, None] * VALUE_STRIDE + col[None, :], read, other=-float("inf")
     )
-    pick = tl.load(Picks + row[:, None] * INDEX_STRIDE + col[None, :], mask, other=-1)
+    pick = tl.load(Picks + row[:, None] * INDEX_STRIDE + col[None, :], read, other=-1)
     live = (pick >= 0) & (value > -float("inf"))
+    if Logical is not None:
+        start = tl.load(Starts + row, row < N, 0).to(tl.int64)
+        page = tl.load(Logical + start[:, None] // 64 + pick // 64, mask & live, 0)
+        pick = page * 64 + pick % 64
+    if CandidateBlocks is not None:
+        count = tl.load(CandidateCounts + row, row < N, 0)
+        short = (count <= K)[:, None]
+        pick = tl.where(short, col[None, :], pick)
+        live = tl.where(short, mask & (col[None, :] < count[:, None]), live)
+        block = tl.load(
+            CandidateBlocks + row[:, None] * CAP + pick // 8, mask & live, 0
+        )
+        pick = block * 8 + pick % 8
     count = tl.sum(live.to(tl.int32), 1)
     tl.store(Counts + row, count, row < N)
-    dst = Dest + row[:, None] * K
-    # A short row can include masked pages interspersed with valid IDs.
-    # Compact only if some valid ID lies beyond the output prefix.
-    misplaced = live & (col[None, :] >= count[:, None])
-    if tl.sum(tl.sum(misplaced.to(tl.int32), 1), 0):
+    if EmptyBlockCounts is not None:
+        tl.store(EmptyBlockCounts + row, 0, row < N)
+    if SlotOut is not None:
+        pos = tl.load(Pos + row * PS, row < N, -1).to(tl.int64)
+        req = tl.load(Req + row * RS, row < N, -1).to(tl.int64)
+        causal = live & (pick < ((pos + 1) // RATIO)[:, None])
+        # Picks already index compressed rows, one per entry of a 64-row page.
+        logical = tl.where(causal, pick.to(tl.int64), -1)
+        physical = resolve_group_slot(
+            Table, logical, req[:, None], TR, TC, T0, T1, 64, 1, 1, NP
+        ).to(tl.int32)
+    dst = row[:, None] * K
+    if tl.min(tl.where(row < N, count, K), 0) == K:
+        # DeepSelect returns increasing IDs. A full row can be stored contiguously.
+        tl.store(Dest + dst + col[None, :], pick, mask)
+        if SlotOut is not None:
+            tl.store(SlotOut + dst + col[None, :], physical, mask)
+    else:
+        # A short row can have -inf scores interspersed with its live IDs.
         prefix = tl.cumsum(live.to(tl.int32), 1)
         slot = tl.where(live, prefix - 1, count[:, None] + col[None, :] - prefix)
-        tl.store(dst + slot, tl.where(live, pick, -1), mask)
-    else:
-        tl.store(dst + col[None, :], tl.where(live, pick, -1), mask)
+        tl.store(Dest + dst + slot, tl.where(live, pick, -1), mask)
+        if SlotOut is not None:
+            tl.store(SlotOut + dst + slot, physical, mask)
 
 
-def _deepselect(scores, ends, k, dest, counts):
+def _deepselect(
+    scores,
+    ends,
+    k,
+    dest,
+    counts,
+    *,
+    logical_pages=None,
+    starts=None,
+    slots=None,
+    candidate_blocks=None,
+    candidate_counts=None,
+    empty_block_counts=None,
+):
+    # A prefill window can contain fewer keys or blocks than the model's
+    # output capacity. Select only available columns and pad the same output.
+    pick_count = min(k, scores.shape[1])
     values, picks = deep_select_api().topk(
         scores,
-        k,
+        pick_count,
         end=ends,
         indices_type=torch.int32,
         sorted=False,
@@ -244,9 +651,15 @@ def _deepselect(scores, ends, k, dest, counts):
         value_oob_fill_value=-float("inf"),
     )
     # The scan and scatter share the vector core's on-chip buffer. Cap a tile
-    # at 4096 entries, including when the candidate width grows to 2048.
+    # at 4096 entries. index_topk validates row and block capacities (512/2048).
     cols = triton.next_power_of_2(k)
-    rows = min(8, 4096 // cols)
+    # Each decode row resolves its own physical page table. A small verify
+    # batch has enough independent rows to give each one a vector core.
+    rows = (
+        1
+        if slots is not None and len(scores) <= 64 and cols <= 512
+        else min(8, 4096 // cols)
+    )
     _write_sorted_picks[(triton.cdiv(len(scores), rows),)](
         values,
         picks,
@@ -254,22 +667,108 @@ def _deepselect(scores, ends, k, dest, counts):
         counts,
         len(scores),
         k,
+        pick_count,
         values.stride(0),
         picks.stride(0),
         rows,
         cols,
+        logical_pages,
+        starts,
+        CandidateBlocks=candidate_blocks,
+        CandidateCounts=candidate_counts,
+        EmptyBlockCounts=empty_block_counts,
+        CAP=candidate_blocks.size(1) if candidate_blocks is not None else 0,
+        **(
+            {
+                "SlotOut": slots.out,
+                "Pos": slots.positions,
+                "Req": slots.requests,
+                "Table": slots.table,
+                "TR": slots.table.size(0),
+                "TC": slots.table.size(1),
+                "T0": slots.table.stride(0),
+                "T1": slots.table.stride(1),
+                "PS": slots.positions.stride(0),
+                "RS": slots.requests.stride(0),
+                "NP": slots.pages,
+                "RATIO": slots.ratio,
+            }
+            if slots is not None
+            else {}
+        ),
     )
 
 
-def _select_visible_logits(scores, ends, topk, candidate_topk, out):
+def _prepare_candidate_blocks(scores, ends, table, num_pages, alignment_bytes):
+    from tokenspeed_kernel.thirdparty.ascend.candidate_blocks import candidate_block_max
+
+    rows, pages = table.shape
+    width = pages * 64
+    if scores.dtype != torch.bfloat16 or scores.stride(1) != 1:
+        raise ValueError(
+            "Ascend candidate reduction requires BF16 logits with contiguous columns"
+        )
+    if scores.shape[0] != rows or scores.shape[1] < width:
+        raise ValueError("Candidate logits must cover the supplied page table")
+    # DeepSelect only reads [0, counts[row]); the graph can reserve a wider row.
+    blocks = width // 8
+    alignment = alignment_bytes // scores.element_size()
+    stride = triton.cdiv(blocks, alignment) * alignment
+    maxima = scores.new_empty((rows, stride))
+    counts = ends.new_empty(triton.cdiv(rows, 4) * 4, dtype=torch.int32)
+    latest = scores.new_empty(rows, dtype=torch.float32)
+    _mask_unselectable_pages[(rows, min(8, triton.cdiv(pages, 64)))](
+        scores,
+        ends,
+        table,
+        scores.stride(0),
+        ends.stride(0),
+        *table.stride(),
+        num_pages,
+        pages,
+        False,
+        64,
+        Latest=latest,
+    )
+    candidate_block_max(
+        scores[:, :width], ends.contiguous(), latest, maxima[:, :blocks], counts
+    )
+    return maxima, counts[:rows]
+
+
+def _select_visible_logits(
+    scores, ends, table, num_pages, topk, candidate_topk, out, slots=None
+):
     rows, counts, blocks, block_counts = out
-    _deepselect(scores, ends, topk, rows, counts)
     if candidate_topk:
         input_alignment, _ = deep_select_alignment()
-        maxima, block_ends = prepare_native_block_scores(
-            scores, ends, 8, input_alignment // 4
+        maxima, block_ends = _prepare_candidate_blocks(
+            scores, ends, table, num_pages, input_alignment
         )
         _deepselect(maxima, block_ends, candidate_topk, blocks, block_counts)
+    else:
+        shards = min(8, triton.cdiv(table.size(1), 64))
+        _mask_unselectable_pages[(len(ends), shards)](
+            scores,
+            ends,
+            table,
+            scores.stride(0),
+            ends.stride(0),
+            *table.stride(),
+            num_pages,
+            table.size(1),
+            False,
+            64,
+        )
+    _deepselect(
+        scores,
+        ends,
+        topk,
+        rows,
+        counts,
+        slots=slots,
+        empty_block_counts=block_counts if not candidate_topk else None,
+    )
 
 
 def ascend_deep_gemm_dsv41_index_topk(
@@ -287,11 +786,13 @@ def ascend_deep_gemm_dsv41_index_topk(
     process_group,
     out,
     index_metadata,
+    slots,
 ):
     from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import _pack_index_keys
 
+    values = index_q.values if isinstance(index_q, IndexQueryInput) else index_q
     out = _index_topk_outputs(
-        index_q,
+        values,
         weights,
         index_cache,
         page_table,
@@ -308,14 +809,8 @@ def ascend_deep_gemm_dsv41_index_topk(
     if weights.dtype != torch.bfloat16 or process_group is not None:
         raise ValueError("Ascend MQA requires replicated heads and BF16 head weights")
     rows, lengths, blocks, block_lengths = out
-    rows.fill_(-1)
-    lengths.zero_()
-    blocks.fill_(-1)
-    block_lengths.zero_()
-    tokens, heads, _ = index_q.shape
+    tokens, heads, _ = values.shape
     width = page_table.size(1) * 64
-    if not tokens or not width or not index_cache.shape[0]:
-        return out
     paged = (
         index_cache.stride()[1:] == (68, 1)
         and index_cache.stride(0) >= 64 * 68
@@ -324,9 +819,36 @@ def ascend_deep_gemm_dsv41_index_topk(
         and index_cache.size(0) <= (2**32 - 1) // 64
     )
     runs = index_metadata.history_rows if index_metadata is not None else None
-    # Prefill can use the configured logits budget. Decode retains its graph's
-    # original tile size, including when it scores a broadcast page table.
-    workspace_bytes = INDEX_LOGIT_BYTES if runs is not None else 32 << 20
+    use_deep_select = False
+    if tokens and index_cache.size(0) and width and candidate_blocks is None:
+        if runs is None:
+            if width >= _DEEPSELECT_COLUMN_LIMIT:
+                raise ValueError(
+                    f"Ascend Full decode requires fewer than {_DEEPSELECT_COLUMN_LIMIT} "
+                    f"logit columns per query for DeepSelect, got {width}"
+                )
+            # Ascend Full decode uses bounded rows and needs both values and IDs.
+            # Fail before allocating or scoring the full logits matrix.
+            require_ascend_deep_select()
+            use_deep_select = True
+        else:
+            use_deep_select = (
+                width < _DEEPSELECT_COLUMN_LIMIT and is_deep_select_available()
+            )
+    # Full decode scores paged K in place. DeepSelect consumes those logits
+    # under the same per-query visible bounds as dense prefill logits.
+    native_dense = use_deep_select and paged and runs is not None
+    # Paged Full writes every output row, including empty rows and an empty
+    # candidate pool's count. Other paths may write only a prefix of each row.
+    if not (use_deep_select and paged):
+        rows.fill_(-1)
+        lengths.zero_()
+        blocks.fill_(-1)
+        block_lengths.zero_()
+    if not tokens or not width or not index_cache.size(0):
+        if slots is not None:
+            slots.out.fill_(-1)
+        return out
     if candidate_blocks is not None:
         _reindex(
             index_q,
@@ -339,39 +861,61 @@ def ascend_deep_gemm_dsv41_index_topk(
             lengths,
             query_chunk_size,
             paged,
-            workspace_bytes,
+            runs is not None,
+            index_metadata,
         )
+        if slots is not None:
+            write_global_slots(
+                rows,
+                slots.positions,
+                slots.requests,
+                slots.table,
+                slots.ratio,
+                slots.pages,
+                slots.out,
+            )
         return out
 
-    # Ascend DeepSelect reads only [0, end), even if the score tail is unwritten.
-    use_deep_select = (
-        runs is not None
-        and 0 < topk <= min(width, 4096)
-        and candidate_topk <= min(width // 8, 4096)
-        and width < 2**23
-        and is_deep_select_available()
-    )
     paged_full = paged and runs is None
     if width > torch.iinfo(torch.int32).max:
         raise ValueError("Ascend MQA history exceeds its int32 length range")
     # The packed data and scales use 68 bytes per key. Absolute K range
     # endpoints passed to DeepGEMM must also fit its int32 interface.
-    histories_per_batch = min(
-        max(1, workspace_bytes // (width * 68)),
-        torch.iinfo(torch.int32).max // width,
-    )
-    if runs is None:
+    if runs is not None:
+        histories_per_batch = min(
+            max(1, INDEX_LOGIT_BYTES // (width * 68)),
+            torch.iinfo(torch.int32).max // width,
+        )
+        tile = min(
+            query_chunk_size, index_logit_rows(width, budget_bytes=INDEX_LOGIT_BYTES)
+        )
+    else:
+        tile = query_chunk_size
         runs = (tokens,) if paged_full or page_table.stride(0) == 0 else (1,) * tokens
         histories_per_batch = 1
-    tile = min(query_chunk_size, max(1, workspace_bytes // (width * 4)))
-    block_ids = torch.arange(width // 8, dtype=torch.int32, device=index_q.device)[
-        None, :
-    ]
+    if candidate_topk and not use_deep_select:
+        block_ids = torch.arange(width // 8, dtype=torch.int32, device=values.device)[
+            None, :
+        ]
+    ordered_request_ids = (
+        index_metadata.source.acquire()[2]
+        if paged_full and index_metadata is not None
+        else None
+    )
     base = 0
     for first in range(0, len(runs), histories_per_batch):
         batch = runs[first : first + histories_per_batch]
         count = sum(batch)
-        if not paged_full:
+        if native_dense:
+            keys, starts, stops, select_ends, logical_pages = pack_dense_histories(
+                index_cache,
+                page_table[base : base + count],
+                visible_lens[base : base + count],
+                batch,
+                None if candidate_topk else block_lengths[base : base + count],
+                compact_pages=not candidate_topk,
+            )
+        elif not paged_full:
             (data, scales), _, origins = _pack_index_keys(
                 index_cache, page_table[base : base + count], batch
             )
@@ -379,13 +923,47 @@ def ascend_deep_gemm_dsv41_index_topk(
         for start in range(base, base + count, tile):
             stop = min(start + tile, base + count)
             q, w = _pack_queries(index_q[start:stop], weights[start:stop])
-            ends = visible_lens[start:stop].clamp(0, width).int().contiguous()
+            if native_dense:
+                chunk = slice(start - base, stop - base)
+                scores = deep_gemm.fp8_fp4_mqa_logits(
+                    q, keys, w, starts[chunk], stops[chunk], width
+                )
+                chunk_slots = None if slots is None else slots[start:stop]
+                if candidate_topk:
+                    _select_visible_logits(
+                        scores,
+                        select_ends[chunk],
+                        page_table[start:stop],
+                        index_cache.size(0),
+                        topk,
+                        candidate_topk,
+                        tuple(t[start:stop] for t in out),
+                        chunk_slots,
+                    )
+                else:
+                    _deepselect(
+                        scores,
+                        select_ends[chunk],
+                        topk,
+                        rows[start:stop],
+                        lengths[start:stop],
+                        logical_pages=logical_pages,
+                        starts=starts[chunk],
+                        slots=chunk_slots,
+                    )
+                # Release this tile before DeepGEMM allocates the next one.
+                del scores
+                continue
             if paged_full:
-                table = page_table[start:stop]
-                valid_pages = (table >= 0) & (table < index_cache.size(0))
-                safe_table = table.masked_fill(~valid_pages, 0).int().contiguous()
-                requests = torch.arange(
-                    stop - start, dtype=torch.int32, device=index_q.device
+                safe_table, ends, requests = _paged_mqa_inputs(
+                    page_table[start:stop],
+                    visible_lens[start:stop],
+                    index_cache.size(0),
+                    (
+                        None
+                        if ordered_request_ids is None
+                        else ordered_request_ids[start:stop]
+                    ),
                 )
                 context = ends[:, None]
                 meta = deep_gemm.get_paged_mqa_logits_metadata(
@@ -403,11 +981,25 @@ def ascend_deep_gemm_dsv41_index_topk(
                     use_ascend_kv_layout=False,
                 )
             else:
+                ends = visible_lens[start:stop].clamp(0, width).int().contiguous()
                 origins_tile = origins[start - base : stop - base]
                 scores = deep_gemm.fp8_fp4_mqa_logits(
                     q, keys, w, origins_tile, origins_tile + ends, width
                 )
             table = page_table[start:stop]
+            if use_deep_select:
+                _select_visible_logits(
+                    scores,
+                    ends,
+                    table,
+                    index_cache.size(0),
+                    topk,
+                    candidate_topk,
+                    tuple(t[start:stop] for t in out),
+                    None if slots is None else slots[start:stop],
+                )
+                del scores
+                continue
             pages = table.size(1)
             _mask_unselectable_pages[(stop - start, triton.cdiv(pages, 64))](
                 scores,
@@ -418,18 +1010,9 @@ def ascend_deep_gemm_dsv41_index_topk(
                 *table.stride(),
                 index_cache.size(0),
                 pages,
-                not use_deep_select,
+                True,
                 64,
             )
-            if use_deep_select:
-                _select_visible_logits(
-                    scores,
-                    ends,
-                    topk,
-                    candidate_topk,
-                    tuple(t[start:stop] for t in out),
-                )
-                continue
             if candidate_topk:
                 maxima = scores.unflatten(-1, (-1, 8)).amax(-1)
                 maxima.masked_fill_(
@@ -438,5 +1021,16 @@ def ascend_deep_gemm_dsv41_index_topk(
                 )
                 _select(maxima, None, blocks[start:stop], block_lengths[start:stop])
             _select(scores, None, rows[start:stop], lengths[start:stop])
+            del scores
         base += count
+    if slots is not None and not use_deep_select:
+        write_global_slots(
+            rows,
+            slots.positions,
+            slots.requests,
+            slots.table,
+            slots.ratio,
+            slots.pages,
+            slots.out,
+        )
     return out

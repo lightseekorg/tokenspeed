@@ -263,6 +263,22 @@ decode batch replayed from a captured graph and an eager call of the same
 shape after serving starts can differ in the last bits. Repeated TGV calls on
 the same inputs, eager or replayed, agree bit for bit.
 
+## Startup tuning of cuBLASLt projections (NVIDIA)
+
+Set `TOKENSPEED_CUBLASLT_TUNED=1` to tune a merged, unquantized BF16 GDN
+input projection on SM107 during startup. The normal warmup forward supplies
+the layer and its layout. A rank searches only 160 and 192 rows present in its
+decode graph plan. These rows were measured at K=2560 and N=16480. At 128
+rows the default remains in use.
+`--enforce-eager` and `--disable-autotune` both skip this warmup.
+
+Each key requests up to eight cuBLASLt heuristics, with at most six iterations
+and 30 ms per candidate. After warmup, Torch only looks up exact GEMM keys.
+Other shapes keep the default implementation. The tuner stores its choices in
+CPU memory. They apply to matching GEMMs in this rank regardless of caller.
+There is no tuning file. An externally configured PyTorch TunableOp takes
+precedence, including disabled tuning and an existing default results file.
+
 ## Offline-tuned BLAS solutions with TunableOp (ROCm)
 
 Dense BF16/FP16 projections that no registered kernel claims run `torch.mm`,
@@ -409,18 +425,29 @@ BF16-rounded result with packed scales in that same layout, which
 `fp8_projection` (a dense E4M3 GEMM, `prepare_fp8_projection` for its weight
 scales) reads directly, so no quantization kernel runs between the two.
 
-On Ascend 950, DeepGEMM-Ascend reads the grouped and dense weight scales as
-int16 views of the canonical UE8M0 bytes. After inverse RoPE, CANN quantizes
+On Ascend 950, preparation exposes the canonical UE8M0 bytes as int16
+pairs. V4.1 stores MN-major copies for its grouped and dense output GEMMs
+at weight load and refreshes them in place after weight updates. After
+inverse RoPE, CANN quantizes
 32-channel activation blocks. The grouped FP8 einsum writes E4M3 output and
 int16 scales directly to the dense FP8 GEMM. The dense projection returns
-BF16. The two projections share the scale layout through
+BF16. For V4.1 Flash decode, a full 32-core Ascend partition can execute
+both projections and the intermediate cast in one DeepGEMM launch. The native
+ABI supports eight 4096-wide groups, rank 1024, and hidden size 5120. It uses
+the same MN-major weight scales and the packed activation scales returned
+by MegaAttn. The two projections share the scale layout through
 `prepare_fp8_projection(..., upstream_scales=...)`. This path exercises the
 one-token and maximum-token shapes at warmup. Standalone V4.1 dense
 projections use the same registered operation. A BF16 input is quantized
 in 32-channel groups, while a prequantized input passes its existing scale
 bytes. Main and index Q can share one GEMM when both consume the same
-normalized query rows. The combined operand stores the two canonical
-checkpoint weights and scales in adjacent rows.
+normalized query rows. The main Q linear prepares its own MN-major scale
+buffer under head TP 1, including on layers without an indexer. Its weight
+update copies the new exponents into the same buffer. Once both linears are
+ready, the combined projection keeps their checkpoint weights in adjacent
+rows and refreshes a separate MN-major scale buffer at its original address.
+A reload that changes a prepared joint projection's scale format requires a
+new model instance.
 
 On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every

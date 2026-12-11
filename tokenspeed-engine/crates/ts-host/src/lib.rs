@@ -366,6 +366,23 @@ struct TraceConfig {
     provider: Option<ts_control::trace::TraceProvider>,
 }
 
+/// Parse the optional active CPU collective budget.
+fn collective_timeout(value: &Bound<'_, PyAny>) -> PyResult<Option<Duration>> {
+    value
+        .extract::<Option<f64>>()?
+        .map(|seconds| {
+            Duration::try_from_secs_f64(seconds)
+                .ok()
+                .filter(|value| !value.is_zero())
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "CPU collective timeout must be finite and positive",
+                    )
+                })
+        })
+        .transpose()
+}
+
 /// What `rust_host.HostConfig` carries.
 struct HostConfig {
     handshake_address: String,
@@ -390,6 +407,7 @@ struct HostConfig {
     pp_ranks: Option<Vec<usize>>,
     dp_ranks: Option<Vec<usize>>,
     collective_bind_host: String,
+    cpu_collective_timeout: Option<Duration>,
     controls: ControlConfig,
     metrics: Metrics,
     batch_log: BatchLogConfig,
@@ -546,6 +564,8 @@ struct Metrics {
     /// The L3 metrics' extra labels: the attention-TP rank and the role.
     tp_rank: i64,
     engine_role: String,
+    /// Sorted positive `new_tokens` upper bounds for prefill execution time buckets.
+    prefill_execution_time_new_tokens_buckets: Vec<u64>,
 }
 
 impl Metrics {
@@ -569,6 +589,9 @@ impl Metrics {
             },
             tp_rank: config.getattr("attn_tp_rank")?.extract()?,
             engine_role: config.getattr("engine_role")?.extract()?,
+            prefill_execution_time_new_tokens_buckets: config
+                .getattr("prefill_execution_time_new_tokens_buckets")?
+                .extract()?,
         })
     }
 
@@ -705,6 +728,9 @@ impl HostConfig {
             pp_ranks: config.getattr("pp_ranks")?.extract()?,
             dp_ranks: config.getattr("dp_ranks")?.extract()?,
             collective_bind_host: config.getattr("collective_bind_host")?.extract()?,
+            cpu_collective_timeout: collective_timeout(
+                &config.getattr("cpu_collective_timeout_seconds")?,
+            )?,
             controls: ControlConfig {
                 memory_saver: config.getattr("memory_saver")?.extract()?,
                 replica_memory_transitions,
@@ -921,6 +947,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         return result;
     }
 
+    let mut pd_shutdown = pd::Shutdown::default();
     let (bootstrap, mut scheduler, config, data_plane, role, peers, peer_sharing, exporter) =
         Python::attach(|py| {
             let built = (|| {
@@ -947,9 +974,9 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                         });
                 let peers = pd::start(
                     py,
-                    bootstrap.getattr("transfer_peer")?,
-                    bootstrap.getattr("epd_receive")?,
+                    &bootstrap,
                     outbox.get(),
+                    &mut pd_shutdown,
                     transfer_metrics,
                 )?;
                 let role = peers.role;
@@ -1006,7 +1033,8 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             .and_then(|addresses| addresses.extract(py))
             .map_err(|error| python_error(py, error))
     })?;
-    let mesh = Mesh::connect(config.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
+    let mut mesh = Mesh::connect(config.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
+    mesh.set_operation_timeout(config.cpu_collective_timeout)?;
     let mut ranks = Ranks {
         mesh,
         replica: Group::new(REPLICA_GROUP, config.replica_ranks.clone(), config.rank)?,
@@ -1070,7 +1098,15 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let metrics = exporter
         .as_ref()
         .filter(|_| config.metrics.engine)
-        .map(|exporter| EngineMetrics::new(exporter, &config.metrics.labels));
+        .map(|exporter| {
+            EngineMetrics::new(exporter, &config.metrics.labels)
+                .with_prefill_execution_time_new_tokens_buckets(
+                    config
+                        .metrics
+                        .prefill_execution_time_new_tokens_buckets
+                        .clone(),
+                )
+        });
     let trace = config
         .trace
         .as_ref()
@@ -1172,6 +1208,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let scheduler = Arc::new(parking_lot::Mutex::new(scheduler));
     let mut peer = peer_sharing
         .map(|settings| {
+            let cache_owner = Arc::new(Python::attach(|py| bootstrap.clone_ref(py)));
             peer::start(
                 settings,
                 &mut ranks.mesh,
@@ -1180,6 +1217,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                 peer_outbox.get(),
                 disk.as_ref(),
                 config.controls.replica_memory_transitions,
+                cache_owner,
             )
         })
         .transpose()
@@ -1259,6 +1297,12 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             // Startup is not generation serving: its failure reaches the
             // final error handler after cleanup.
             drop(event_loop);
+            pd_shutdown.wait();
+            if ts_mooncake::teardown_failed() {
+                tracing::warn!(
+                    "Mooncake native unregister failed during teardown; affected registrations were quarantined"
+                );
+            }
             if let Err(close_error) = call("close") {
                 tracing::error!(%close_error, "rank cleanup also failed");
             }
@@ -1268,6 +1312,12 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     finish_serving(served, launcher, || {
         // Stops the forward thread and tells the frontend the engine is gone.
         drop(event_loop);
+        pd_shutdown.wait();
+        if ts_mooncake::teardown_failed() {
+            tracing::warn!(
+                "Mooncake native unregister failed during teardown; affected registrations were quarantined"
+            );
+        }
         call("close")
     })
 }
@@ -1349,6 +1399,7 @@ fn cache_event_protocol() -> String {
 /// The rank's native control loop and its single scheduler implementation.
 #[pymodule]
 fn _host(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
+    module.add("epd_http_rvq_v1", true)?;
     module.add("scheduler", ts_scheduler::python_module(module.py())?)?;
     module.add_function(wrap_pyfunction!(run_host, module)?)?;
     module.add_function(wrap_pyfunction!(

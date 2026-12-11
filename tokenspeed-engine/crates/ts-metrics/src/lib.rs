@@ -655,6 +655,9 @@ pub struct EngineMetrics {
     cache_hit_tokens: Metric,
     /// Per-request latency, with the role's own boundaries.
     time_to_first_token: Metric,
+    prefill_execution_time: Metric,
+    prefill_execution_time_by_new_tokens: Metric,
+    prefill_new_tokens_buckets: Vec<u64>,
     classified_request: [Metric; 3],
     request_time: Metric,
     decode_time: Metric,
@@ -1063,6 +1066,22 @@ impl EngineMetrics {
                 names,
                 TTFT_BUCKETS,
             ),
+            prefill_execution_time: Metric::histogram(
+                exporter,
+                "tokenspeed:prefill_execution_time_seconds",
+                "First prefill forward dispatch to final prompt chunk commit, once per request.",
+                names,
+                TTFT_BUCKETS,
+            ),
+            prefill_execution_time_by_new_tokens: Metric::histogram(
+                exporter,
+                "tokenspeed:prefill_execution_time_by_new_tokens_seconds",
+                "First prefill forward dispatch to final prompt chunk commit, bucketed by \
+                 uncached prompt tokens (prompt_tokens - cached_tokens).",
+                &["model_name", "app_key", "dp_rank", "new_tokens_bucket"],
+                TTFT_BUCKETS,
+            ),
+            prefill_new_tokens_buckets: Vec::new(),
             request_time: Metric::histogram(
                 exporter,
                 "tokenspeed:request_time_seconds",
@@ -1464,10 +1483,50 @@ impl EngineMetrics {
         }
     }
 
+    /// Configure positive `new_tokens` upper bounds (`<= bound`, plus `> max`)
+    /// for `tokenspeed:prefill_execution_time_by_new_tokens_seconds`.
+    pub fn with_prefill_execution_time_new_tokens_buckets(mut self, mut buckets: Vec<u64>) -> Self {
+        assert!(
+            buckets.iter().all(|&bound| bound > 0),
+            "prefill execution time new_tokens bucket bounds must be positive"
+        );
+        buckets.sort_unstable();
+        buckets.dedup();
+        self.prefill_new_tokens_buckets = buckets;
+        self
+    }
+
     /// One request's time to its first token on this role.
     pub fn observe_time_to_first_token(&self, seconds: f64) {
         if seconds >= 0.0 && seconds.is_finite() {
             self.time_to_first_token.observe(&self.labels(), seconds);
+        }
+    }
+
+    /// One request's pure prefill execution time (first dispatch to final
+    /// prompt chunk commit), plus its configured `new_tokens` bucket when set.
+    pub fn observe_prefill_execution_time(&self, seconds: f64, new_tokens: u64) {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return;
+        }
+        self.prefill_execution_time.observe(&self.labels(), seconds);
+        if let Some(&max_bound) = self.prefill_new_tokens_buckets.last() {
+            let bucket = match self
+                .prefill_new_tokens_buckets
+                .iter()
+                .find(|&&bound| new_tokens <= bound)
+            {
+                Some(&bound) => format!("le_{bound}"),
+                None => format!("gt_{max_bound}"),
+            };
+            let labels = [
+                &self.labels[0][..],
+                &self.labels[1][..],
+                &self.labels[2][..],
+                &bucket,
+            ];
+            self.prefill_execution_time_by_new_tokens
+                .observe(&labels, seconds);
         }
     }
 
@@ -1844,6 +1903,7 @@ pub struct KvTransferMetrics {
     timeouts: Metric,
     failures: Metric,
     retirement_errors: Metric,
+    decode_kv_timeout_releases: Metric,
 }
 
 impl KvTransferMetrics {
@@ -1912,6 +1972,12 @@ impl KvTransferMetrics {
                 "Failed deregistration attempts or periodic stalled-retirement reports, per rank.",
                 &["model_name", "app_key", "protocol", "stage", "rank"],
             ),
+            decode_kv_timeout_releases: Metric::counter(
+                exporter,
+                "tokenspeed:decode_kv_timeout_releases",
+                "Decode rooms released on timeout without a confirmed remote-write fence.",
+                &["model_name", "app_key", "protocol"],
+            ),
             failures: Metric::counter(
                 exporter,
                 "tokenspeed:kv_transfer_failures",
@@ -1934,6 +2000,12 @@ impl KvTransferMetrics {
             ],
             1.0,
         );
+    }
+
+    /// One timeout release decision, emitted by the decode replica's first member.
+    pub fn record_decode_kv_timeout_release(&self, protocol: &str) {
+        self.decode_kv_timeout_releases
+            .inc(&[&self.labels[0], &self.labels[1], protocol], 1.0);
     }
 
     /// One terminal handoff, emitted by the prefill replica's first member.
@@ -2409,6 +2481,8 @@ pub struct DiskExecutorStats {
     pub write_bytes: f64,
     /// Jobs that failed, cumulative.
     pub failed_jobs: f64,
+    /// Bytes copied through bounce buffers, cumulative.
+    pub actual_bounce_io_bytes_total: f64,
 }
 
 /// Each Disk executor job's time on this rank, with the L3 metrics' labels.
@@ -2457,6 +2531,7 @@ pub struct DiskMetrics {
     io_bytes: Metric,
     queued_bytes: Metric,
     failed_jobs: Metric,
+    bounce_bytes: Metric,
     /// Counter totals already exported, by counter and extra labels.
     exported: HashMap<(&'static str, Vec<String>), f64>,
 }
@@ -2527,6 +2602,12 @@ impl DiskMetrics {
                 "Executor jobs that failed on this rank.",
                 &L3_LABELS,
             ),
+            bounce_bytes: Metric::counter(
+                exporter,
+                "tokenspeed:disk_actual_bounce_io_bytes",
+                "Bytes this rank copied between caller memory and bounce buffers.",
+                &L3_LABELS,
+            ),
             exported: HashMap::new(),
         }
     }
@@ -2546,13 +2627,16 @@ impl DiskMetrics {
 
     /// Export a cumulative counter's growth since its last export.
     fn increment(&mut self, counter: &'static str, value: f64, extra: &[&str]) {
+        let first_export =
+            counter == "bounce_bytes" && !self.exported.contains_key(&(counter, Vec::new()));
         let delta = counter_growth(&mut self.exported, counter, value, extra);
-        if delta > 0.0 {
+        if delta > 0.0 || first_export {
             let metric = match counter {
                 "blocks" => &self.blocks,
                 "expirations" => &self.expirations,
                 "io_bytes" => &self.io_bytes,
                 "failed_jobs" => &self.failed_jobs,
+                "bounce_bytes" => &self.bounce_bytes,
                 _ => unreachable!("a Disk counter"),
             };
             metric.inc(&self.label_values(extra), delta);
@@ -2586,6 +2670,7 @@ impl DiskMetrics {
         self.increment("io_bytes", io.read_bytes, &["read"]);
         self.increment("io_bytes", io.write_bytes, &["write"]);
         self.increment("failed_jobs", io.failed_jobs, &[]);
+        self.increment("bounce_bytes", io.actual_bounce_io_bytes_total, &[]);
         for (state, value) in [
             ("queued_read", io.queued_read_bytes),
             ("queued_write", io.queued_write_bytes),

@@ -33,6 +33,10 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_decode_mtp,
     gdn_replay_commit,
     gdn_retained_commit,
+    gdn_retained_conv_update,
+    gdn_retained_conv_writeback,
+    gdn_retained_replay_supported,
+    gdn_retained_round,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
     gdn_chain_verify_kernel,
@@ -42,6 +46,7 @@ from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify_gluon import (
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
     gdn_retained_commit_kernel,
+    gdn_retained_round_kernel,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import ArchVersion, current_platform
@@ -59,6 +64,8 @@ _STATE_TOLERANCES = {
 @pytest.mark.parametrize(
     "state_dtype,far_slot,far_checkpoint,verify_width,capacity,initial_accept,geometry,offsets",
     [
+        (torch.float32, False, False, 1, 16, 1, (2, 1, 2), (0, 0)),
+        (torch.bfloat16, False, False, 1, 16, 1, (2, 1, 2), (0, 0)),
         (torch.float32, False, False, 4, 28, 3, (2, 1, 2), (0, 0)),
         (torch.float32, True, False, 4, 28, 3, (2, 1, 2), (0, 0)),
         (torch.float16, False, False, 4, 16, 3, (2, 1, 2), (0, 0)),
@@ -74,6 +81,11 @@ _STATE_TOLERANCES = {
         (torch.bfloat16, False, False, 4, 16, 3, (64, 8, 24), (0, 0)),
         (torch.bfloat16, False, False, 4, 16, 4, (64, 8, 24), (1, 0)),
         (torch.bfloat16, False, False, 4, 16, 4, (64, 8, 24), (0, 1)),
+        # Chains wider than 16 tokens, where the chunked tree verify holds them (gfx950).
+        (torch.bfloat16, False, False, 17, 68, 16, (2, 1, 2), (0, 0)),
+        (torch.float32, False, False, 24, 72, 5, (2, 1, 2), (0, 0)),
+        (torch.bfloat16, False, False, 32, 96, 31, (2, 1, 2), (0, 0)),
+        (torch.bfloat16, False, False, 32, 64, 1, (32, 8, 24), (0, 0)),
     ],
 )
 def test_gdn_retained_history_matches_recurrence_across_rounds(
@@ -86,6 +98,10 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
     geometry,
     offsets,
 ):
+    if not gdn_retained_replay_supported(
+        torch.bfloat16, state_dtype=state_dtype, verify_width=verify_width
+    ):
+        pytest.skip(f"no retained verify of {verify_width} tokens on this platform")
     batch_size, heads, value_heads = geometry
     record_offset, value_offset = offsets
     full_rounds = (capacity - initial_accept - verify_width) // verify_width
@@ -296,6 +312,151 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
             expected = torch.where(actual == neighbor, neighbor, expected)
         torch.testing.assert_close(actual, expected, atol=1e-4, rtol=6e-3)
     torch.testing.assert_close(base[2:], before[2:], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_retained_round_reuses_kernels_for_different_batch_sizes():
+    def round_state(batch, *, far_pages):
+        width, capacity, taps, dim, channels = 4, 9, 3, 32, 96
+        slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int64)
+        slot_state = torch.zeros((batch + 2, 2), device="cuda", dtype=torch.int32)
+        slot_state[1 : batch + 1, 0] = 3
+        slot_state[1 : batch + 1, 1] = 7
+        # The second row's previous history needs folding to make room.
+        if batch > 1:
+            slot_state[2, 0] = 6
+            slot_state[2, 1] = 3
+        read = torch.ones((1, batch + 31), device="cuda", dtype=torch.int32)[:, :batch]
+        write = torch.empty_like(read, memory_format=torch.contiguous_format)
+        write[0].copy_(slots + 1)
+        stopped = torch.zeros(batch + 2, device="cuda", dtype=torch.bool)
+        stopped[-2] = True
+        reqs = slots.to(torch.int32)
+        accepted = torch.full_like(reqs, 2)
+        lengths = torch.empty_like(reqs)
+        heads = torch.empty_like(reqs)
+        page_count = batch + 2
+        page_span = dim * dim + channels * taps
+        # The last recurrent and convolution pages are past int32 element offsets.
+        stride = 2**29 + page_span if far_pages else page_span
+        if far_pages:
+            assert (page_count - 1) * stride > 2**31
+        storage = torch.empty(
+            (page_count - 1) * stride + page_span, device="cuda", dtype=torch.bfloat16
+        )
+        states = storage.as_strided(
+            (page_count, 1, dim, dim), (stride, dim * dim, dim, 1)
+        )
+        conv = storage.as_strided(
+            (page_count, channels, taps), (stride, taps, 1), storage_offset=dim * dim
+        )
+        states[1].fill_(3)
+        conv.zero_()
+        records = torch.zeros(1, batch + 2, capacity, 2 * dim + 1, device="cuda")
+        ring = torch.ones(
+            1, batch + 2, width + taps, channels, device="cuda", dtype=torch.bfloat16
+        )
+
+        def address(tensor):
+            return torch.tensor([tensor.data_ptr()], device="cuda", dtype=torch.uint64)
+
+        args = dict(
+            slot_state=slot_state,
+            slots=slots,
+            write_pages=write,
+            request_slots=reqs,
+            prepared_lengths=lengths,
+            prepared_heads=heads,
+            state_addresses=address(states),
+            state_strides=torch.tensor([states.stride(0)], device="cuda"),
+            conv_addresses=address(conv),
+            conv_strides=torch.tensor([conv.stride()], device="cuda"),
+            group_indices=torch.zeros(1, device="cuda", dtype=torch.int64),
+            geometry=(1, 1, dim, dim),
+            state_dtype=states.dtype,
+            verify_width=width,
+            taps=taps,
+        )
+        gdn_retained_round(
+            records, ring, read_pages=read, stopped=None, accepted=None, **args
+        )
+        gdn_retained_round(
+            records, ring, read_pages=write, stopped=stopped, accepted=accepted, **args
+        )
+        return lengths, slot_state, states, conv
+
+    round_state(1, far_pages=False)
+    with assert_no_triton_compile(gdn_retained_round_kernel):
+        lengths, slot_state, states, conv = round_state(3, far_pages=True)
+    assert lengths.tolist() == [3, 0, 3]
+    assert slot_state[1:4].tolist() == [[5, 2], [2, 5], [0, 0]]
+    torch.testing.assert_close(states[2:], torch.full_like(states[2:], 3))
+    torch.testing.assert_close(conv[:4], torch.zeros_like(conv[:4]))
+    torch.testing.assert_close(conv[4], torch.ones_like(conv[4]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+@pytest.mark.parametrize("width", [4, 17])
+def test_retained_convolution_seeds_and_writes_back_a_far_page(width):
+    channels, taps = 32, 3
+    page_stride = 2**30 + 64
+    storage = torch.empty(
+        2 * page_stride + channels * taps, device="cuda", dtype=torch.bfloat16
+    )
+    conv_state = storage.as_strided((3, channels, taps), (page_stride, 1, channels))
+    generator = torch.Generator(device="cuda").manual_seed(4103)
+    initial = torch.randn(channels, taps, device="cuda", generator=generator).bfloat16()
+    raw = torch.randn(width, channels, device="cuda", generator=generator).bfloat16()
+    weights = torch.randn(
+        channels, taps + 1, device="cuda", generator=generator
+    ).bfloat16()
+    conv_state[1].zero_()
+    conv_state[2].copy_(initial)
+    ring = torch.empty((1, 3, taps + width, channels), device="cuda", dtype=raw.dtype)
+    slots = torch.tensor([1], device="cuda", dtype=torch.int64)
+    page = torch.tensor([2], device="cuda", dtype=torch.int32)
+    actual = gdn_retained_conv_update(
+        raw,
+        weights,
+        conv_state=conv_state,
+        ring=ring[0],
+        heads=torch.zeros_like(page),
+        slots=slots,
+        read_indices=page,
+        write_indices=page,
+        query_start_loc=torch.tensor([0, width], device="cuda", dtype=torch.int32),
+        verify_width=width,
+        activation="silu",
+        bias=None,
+    )
+    inputs = torch.cat((initial.T, raw))
+    expected = torch.nn.functional.conv1d(
+        inputs.T[None].float(), weights[:, None].float(), groups=channels
+    )
+    expected = torch.nn.functional.silu(expected[0].T).to(raw.dtype)
+    torch.testing.assert_close(actual, expected, rtol=8e-3, atol=1e-4)
+    torch.testing.assert_close(conv_state[2], initial, atol=0, rtol=0)
+
+    accepted = 2
+    gdn_retained_conv_writeback(
+        ring,
+        slots=slots,
+        heads=torch.tensor([taps + accepted + 1], device="cuda", dtype=torch.int32),
+        pages=page[None],
+        selected=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        conv_addresses=torch.tensor(
+            [conv_state.data_ptr()], device="cuda", dtype=torch.uint64
+        ),
+        conv_strides=torch.tensor(
+            [conv_state.stride()], device="cuda", dtype=torch.int64
+        ),
+        group_indices=torch.zeros(1, device="cuda", dtype=torch.int64),
+        taps=taps,
+    )
+    torch.testing.assert_close(
+        conv_state[2], inputs[accepted : accepted + taps].T, atol=0, rtol=0
+    )
+    torch.testing.assert_close(conv_state[1], torch.zeros_like(initial), atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")

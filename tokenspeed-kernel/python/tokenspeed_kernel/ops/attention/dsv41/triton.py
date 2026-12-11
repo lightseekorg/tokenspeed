@@ -21,8 +21,15 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import libdevice, tl, triton
 from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
+from tokenspeed_kernel.ops.attention.dsv41._triton.ascend import (
+    _ascend_e4m3_to_fp32,
+    _ascend_load_global_history,
+    _ascend_swa_prefill_rows,
+    _ascend_swa_square,
+)
 from tokenspeed_kernel.ops.attention.mla._triton.page_table import resolve_group_slot
 from tokenspeed_kernel.ops.embedding.triton import (
     MLARopeSetKVBufferLaunch,
@@ -48,6 +55,7 @@ from tokenspeed_kernel.platform import (
     pdl_enabled,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
@@ -74,6 +82,7 @@ _PAGED_FORMATS = {
     "index": {68: "index", 132: "index_v4"},
 }
 _CAPABILITY = CapabilityRequirement(vendors=frozenset({"nvidia", "amd"}))
+_ASCEND_DSPARK = tl.constexpr(current_platform().is_ascend_950)
 _CACHE_CAPABILITY = (
     CapabilityRequirement(vendors=frozenset({"ascend"}))
     if current_platform().is_ascend_950
@@ -110,6 +119,17 @@ def _global_e4m3_scale(amax):
     # The global codec rounds its group scales to E4M3, unlike index scales.
     return (
         tl.div_rn(tl.maximum(amax, 6 * 2.0**-9), 6.0).to(tl.float8e4nv).to(tl.float32)
+    )
+
+
+@triton.jit
+def _decode_positive_e4m3(byte):
+    bits = byte.to(tl.int32)
+    exponent, mantissa = bits >> 3, bits & 7
+    return tl.where(
+        exponent == 0,
+        mantissa.to(tl.float32) * 2.0**-9,
+        (((exponent + 120) << 23) | (mantissa << 20)).to(tl.float32, bitcast=True),
     )
 
 
@@ -170,15 +190,7 @@ def _pack_kernel(
             if ASCEND:
                 # Decode the byte that will be stored. The Ascend compiler can
                 # elide an FP32 -> E4M3 -> FP32 pair in the normalization path.
-                bits = scale_byte.to(tl.int32)
-                exponent, mantissa = bits >> 3, bits & 7
-                scale = tl.where(
-                    exponent == 0,
-                    mantissa.to(tl.float32) * (2.0**-9),
-                    (((exponent + 120) << 23) | (mantissa << 20)).to(
-                        tl.float32, bitcast=True
-                    ),
-                )
+                scale = _decode_positive_e4m3(scale_byte)
         else:
             if FORMAT == "index":
                 scaled_max = tl.maximum(amax, 6 * 2.0**-126) * (1.0 / 6.0)
@@ -491,6 +503,67 @@ def _gather(cache, slots, cache_format, out):
             num_warps=4,
         )
     return out
+
+
+@register_kernel(
+    "attention",
+    "dsv41_load_global_history",
+    name="ascend_dsv41_load_global_history",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+    signatures=_BYTE_SIGNATURES,
+    priority=Priority.SPECIALIZED,
+)
+def ascend_dsv41_load_global_history(cache, table, out):
+    """Read a request's page-planar global FP4 history directly into BF16 rows."""
+    _cache(cache, "global")
+    if table.ndim != 1 or table.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Expected one request's integer page table")
+    if out.ndim != 2 or out.size(1) != 512 or out.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 [history rows, 512] output")
+    _same_device(cache, (table, out))
+    if out.size(0):
+        _ascend_load_global_history[(triton.cdiv(out.size(0), 16),)](
+            cache,
+            table,
+            out,
+            out.size(0),
+            table.stride(0),
+            table.numel(),
+            *cache.stride(),
+            cache.size(0),
+            *out.stride(),
+            16,
+        )
+
+
+@register_kernel(
+    "attention",
+    "dsv41_load_global_histories",
+    name="ascend_triton_load_global_histories",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+    signatures=_BYTE_SIGNATURES,
+    traits={"compact_page": frozenset({False, True})},
+    priority=Priority.PORTABLE,
+)
+def ascend_triton_load_global_histories(cache, table, spans, out, max_rows):
+    from tokenspeed_kernel.ops.attention.dsv41._triton.ascend import (
+        _ascend_load_strided_histories,
+    )
+
+    _ascend_load_strided_histories[(triton.cdiv(max_rows, 16), spans.size(0))](
+        cache,
+        table,
+        spans,
+        out,
+        *table.shape,
+        *table.stride(),
+        *cache.stride(),
+        cache.size(0),
+        *out.stride(),
+        16,
+    )
 
 
 @register_kernel(
@@ -1593,11 +1666,18 @@ def _swa_rope_insert(
     HAS_OUT: tl.constexpr,
     enable_pdl: tl.constexpr,
     PREFILL_COUNTS=None,
+    SRC=None,
+    DST=None,
+    ASCEND: tl.constexpr = False,
+    RSTD=None,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    token = row if SRC is None else tl.load(SRC + row).to(tl.int64)
+    target = row if DST is None else tl.load(DST + row).to(tl.int64)
     _swa_rope_insert_row(
-        tl.program_id(0).to(tl.int64),
+        token,
         X,
         W,
         EPS,
@@ -1623,6 +1703,9 @@ def _swa_rope_insert(
         SCALE_BYTES,
         HAS_OUT,
         PREFILL_COUNTS,
+        target,
+        ASCEND,
+        RSTD,
     )
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
@@ -1656,6 +1739,9 @@ def _swa_rope_insert_row(
     SCALE_BYTES: tl.constexpr,
     HAS_OUT: tl.constexpr,
     PREFILL_COUNTS,
+    target=None,
+    ASCEND: tl.constexpr = False,
+    RSTD=None,
 ):
     """Token ``token``'s SWA row of :func:`_swa_rope_insert`."""
     if PREFILL_COUNTS is not None:
@@ -1674,7 +1760,10 @@ def _swa_rope_insert_row(
     x = tl.load(X + token * X0 + d * X1).to(tl.float32)
     normalized = x
     if HAS_NORM:
-        rstd = tl.rsqrt(tl.sum(x * x, 0) / 512 + EPS)
+        if RSTD is None:
+            rstd = tl.rsqrt(tl.sum(x * x, 0) / 512 + EPS)
+        else:
+            rstd = tl.load(RSTD + token)
         normalized = (
             (x * rstd * tl.load(W + d).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
         )
@@ -1683,13 +1772,18 @@ def _swa_rope_insert_row(
     rope = d >= 448
     cosine = tl.load(CS + position * CS0 + pair, rope & position_valid, 1.0)
     sine = tl.load(CS + position * CS0 + 32 + pair, rope & position_valid, 0.0)
-    rotated = tl.where(
-        rope,
-        _rotate_interleaved(normalized, partner, cosine, sine, (d & 1) != 0).to(
-            tl.bfloat16
-        ),
-        normalized.to(tl.bfloat16),
-    )
+    if ASCEND:
+        # Complex64 multiplication on NPU accumulates the signed cross term
+        # before the final BF16 rounding, including values near a midpoint.
+        signed_sine = tl.where((d & 1) != 0, sine, -sine)
+        rotation = tl.where(
+            (d & 1) != 0,
+            tl.fma(partner, signed_sine, normalized * cosine),
+            tl.fma(normalized, cosine, partner * signed_sine),
+        )
+    else:
+        rotation = _rotate_interleaved(normalized, partner, cosine, sine, (d & 1) != 0)
+    rotated = tl.where(rope, rotation.to(tl.bfloat16), normalized.to(tl.bfloat16))
     # The V4 row stores only the 448 NoPE dims as E4M3; its RoPE tail -- exactly
     # the dims rotated above -- travels as raw BF16 in a plane of its own. The
     # reduction still covers all 512 so one divide serves both layouts; the
@@ -1708,12 +1802,19 @@ def _swa_rope_insert_row(
         if PREFILL_COUNTS is not None:
             write_out = token < tl.load(PREFILL_COUNTS)
         if write_out:
-            restored = quantized.to(tl.float32) * tl.reshape(
+            if ASCEND:
+                # Decode the actual E4M3 bits. The Ascend compiler can fold
+                # an FP32 -> E4M3 -> FP32 round-trip into the original value.
+                decoded = _ascend_e4m3_to_fp32(quantized)
+            else:
+                decoded = quantized.to(tl.float32)
+            restored = decoded * tl.reshape(
                 tl.broadcast_to(scale[:, None], (GROUPS, GROUP)), (512,)
             )
             if ROPE_BYTES > 0:
                 restored = tl.where(d < VALUES, restored, rotated.to(tl.float32))
-            tl.store(OUT + token * O0 + d * O1, restored.to(tl.bfloat16))
+            out_row = token if target is None else target
+            tl.store(OUT + out_row * O0 + d * O1, restored.to(tl.bfloat16))
     page = tl.maximum(slot, 0) // P
     row = tl.maximum(slot, 0) % P
     tl.store(
@@ -1736,10 +1837,66 @@ def _swa_rope_insert_row(
 
 @register_kernel(
     "attention",
+    "dsv41_swa_prefill_rows",
+    name="triton_dsv41_swa_prefill_rows",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+    signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
+    traits={"simd_input": frozenset({False, True})},
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_swa_prefill_rows(
+    values,
+    weight,
+    eps,
+    positions,
+    table,
+    slots,
+    cache,
+    out,
+    src,
+    dst,
+    group_size,
+    value_bytes,
+    scale_bytes,
+):
+    block = 4
+    _ascend_swa_prefill_rows[(triton.cdiv(values.shape[0], block),)](
+        values,
+        weight,
+        eps,
+        positions,
+        table,
+        slots,
+        cache,
+        out,
+        src,
+        dst,
+        values.shape[0],
+        cache.shape[0],
+        values.stride(0),
+        out.stride(0),
+        values.stride(1),
+        positions.stride(0),
+        table.stride(0),
+        slots.stride(0),
+        cache.stride(0),
+        table.shape[0],
+        group_size,
+        value_bytes,
+        scale_bytes,
+        block,
+        enable_fp_fusion=False,
+        debug=True,
+    )
+
+
+@register_kernel(
+    "attention",
     "dsv41_swa_rope_scatter",
     name="triton_dsv41_swa_rope_scatter",
     solution="triton",
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
     traits={},
     priority=Priority.PORTABLE,
@@ -1755,6 +1912,8 @@ def triton_dsv41_swa_rope_scatter(
     norm_weight,
     norm_eps,
     prefill_counts=None,
+    *,
+    out_rows=None,
 ):
     if prefill_counts is not None and (
         prefill_counts.shape != (2,)
@@ -1787,8 +1946,19 @@ def triton_dsv41_swa_rope_scatter(
         raise ValueError("SWA RoPE table must be FP32 [positions,64]")
     if cache.stride(1) != row_bytes or cache.stride(2) != 1:
         raise ValueError("Fused SWA requires contiguous page bytes")
+    src = dst = None
+    if out_rows is not None:
+        if out is None or prefill_counts is not None:
+            raise ValueError("Mapped SWA rows require a prefill workspace")
+        src, dst = out_rows
+        _same_device(values, (src, dst))
+        for indices in (src, dst):
+            _integers(indices, values.shape[:1], "out_rows")
+            if not indices.is_contiguous():
+                raise ValueError("SWA workspace row maps must be contiguous")
     if out is not None:
-        _output(out, values.shape, torch.bfloat16, values.device)
+        shape = values.shape if dst is None else (out.shape[0], 512)
+        _output(out, shape, torch.bfloat16, values.device)
     page_size = 64
     cache = cache.as_strided(
         (cache.shape[0], page_size * row_bytes), (cache.stride(0), 1)
@@ -1796,6 +1966,87 @@ def triton_dsv41_swa_rope_scatter(
     if values.shape[0] == 0:
         return
     enable_pdl = pdl_enabled()
+    if values.device.type == "npu" and src is not None and norm_weight is not None:
+        # Ascend vector transfers read contiguous channels. A projection slice
+        # normally has unit channel stride even when its row stride is padded.
+        if values.stride(1) != 1:
+            values = values.contiguous()
+        kernel = select_kernel(
+            "attention",
+            "dsv41_swa_prefill_rows",
+            format_signature(x=dense_tensor_format(values.dtype)),
+            features=None,
+            platform=None,
+            traits={
+                "simd_input": (
+                    norm_weight.dtype == torch.bfloat16 and norm_eps >= 2.0**-126
+                )
+            },
+            solution=None,
+            override=None,
+        )
+        kernel(
+            values,
+            norm_weight,
+            norm_eps,
+            positions,
+            cos_sin_cache,
+            slots,
+            cache,
+            out,
+            src,
+            dst,
+            group,
+            value_bytes,
+            _scale_bytes(cache_format),
+        )
+        return
+    if (
+        out is None
+        and prefill_counts is None
+        and norm_weight is not None
+        and values.device.type == "npu"
+        and current_platform().is_ascend_950
+        and values.stride(1) == 1
+        and norm_weight.dtype == torch.bfloat16
+        and norm_eps >= 2.0**-126
+        and has_optional_package("tile_kernels")
+    ):
+        kernel = select_kernel(
+            "attention",
+            "dsv41_swa_decode_rows",
+            format_signature(x=dense_tensor_format(values.dtype)),
+            features=None,
+            platform=None,
+            traits={"simd_input": True},
+            solution=None,
+            override=None,
+        )
+        kernel(
+            values,
+            norm_weight,
+            norm_eps,
+            positions,
+            cos_sin_cache,
+            slots,
+            cache,
+            group,
+            value_bytes,
+            _scale_bytes(cache_format),
+        )
+        return
+    # Keep NPU's FP32 reduction order. A one-ULP rstd change can move
+    # the normalized KV across BF16 and subsequently FP8 midpoints.
+    rstd = None
+    if norm_weight is not None and values.device.type == "npu":
+        if out is None:
+            squares = values.new_empty(values.shape, dtype=torch.float32)
+            _ascend_swa_square[(values.shape[0],)](
+                values, squares, values.stride(0), values.stride(1)
+            )
+        else:
+            squares = values.float().square()
+        rstd = torch.rsqrt(squares.mean(-1) + norm_eps)
     _swa_rope_insert[(values.shape[0],)](
         values,
         norm_weight,
@@ -1823,6 +2074,10 @@ def triton_dsv41_swa_rope_scatter(
         out is not None,
         enable_pdl=enable_pdl,
         PREFILL_COUNTS=prefill_counts,
+        SRC=src,
+        DST=dst,
+        ASCEND=values.device.type == "npu",
+        RSTD=rstd,
         num_warps=4,
         enable_fp_fusion=False,
         debug=True,
@@ -2457,9 +2712,14 @@ def _dspark_row_value(
     exponent = _ue8m0_exponent(amax * (1.0 / 448.0))
     scale = (exponent << 23).to(tl.float32, bitcast=True)
     quantized = tl.div_rn(values, scale[:, None]).to(tl.float8e4nv)
-    restored = tl.reshape(quantized.to(tl.float32) * scale[:, None], (512,)).to(
-        tl.bfloat16
-    )
+    if _ASCEND_DSPARK:
+        # Decode the stored E4M3 bits so the compiler preserves the FP8 rounding.
+        bits = quantized.to(tl.uint8, bitcast=True)
+        magnitude = _decode_positive_e4m3(bits & 127)
+        decoded = tl.where((bits & 128) != 0, -magnitude, magnitude)
+    else:
+        decoded = quantized.to(tl.float32)
+    restored = tl.reshape(decoded * scale[:, None], (512,)).to(tl.bfloat16)
     return restored
 
 
@@ -2528,7 +2788,7 @@ def _dspark_rows_kernel(
     "dsv41_dspark_rows",
     name="triton_dsv41_dspark_rows",
     solution="triton",
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
     traits={},
     priority=Priority.PORTABLE,
@@ -2706,7 +2966,7 @@ def _dspark_workspace_kernel(
     "dsv41_dspark_workspace",
     name="triton_dsv41_dspark_workspace",
     solution="triton",
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
     traits={},
     priority=Priority.PORTABLE,
@@ -2868,7 +3128,7 @@ def _dspark_anchors_kernel(
     "dsv41_dspark_anchors",
     name="triton_dsv41_dspark_anchors",
     solution="triton",
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     signatures=_INTEGER_SIGNATURES,
     traits={},
     priority=Priority.PORTABLE,
@@ -2980,7 +3240,7 @@ def _dspark_block_kernel(
     "dsv41_dspark_block",
     name="triton_dsv41_dspark_block",
     solution="triton",
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     signatures=_INTEGER_SIGNATURES,
     traits={},
     priority=Priority.PORTABLE,
@@ -4887,7 +5147,24 @@ def finish_write_selection(rows, pool, out, slots, short_rows_unscored):
     )
 
 
-@triton.jit(do_not_specialize=["BS", "ACTUAL", "EXTENDS", "TOKENS"])
+@triton.jit(
+    do_not_specialize=[
+        "BS",
+        "ACTUAL",
+        "EXTENDS",
+        "TOKENS",
+        "SW_ROWS",
+        "SW_COLS",
+        "SW_RS",
+        "SW_CS",
+        "SW_PAGES",
+        "TAIL_ROWS",
+        "TAIL_COLS",
+        "TAIL_RS",
+        "TAIL_CS",
+        "TAIL_PAGES",
+    ]
+)
 def _decode_rows_kernel(
     Seq,
     Req,
@@ -4904,6 +5181,28 @@ def _decode_rows_kernel(
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
     enable_pdl: tl.constexpr,
+    Swa=None,
+    SwaWrite=None,
+    SwaRead=None,
+    WindowLen=None,
+    Rope=None,
+    Tail=None,
+    Active=None,
+    PairPositions=None,
+    PairRequests=None,
+    Previous=None,
+    TailRead=None,
+    TailWrite=None,
+    SW_ROWS=0,
+    SW_COLS=0,
+    SW_RS=0,
+    SW_CS=0,
+    SW_PAGES=0,
+    TAIL_ROWS=0,
+    TAIL_COLS=0,
+    TAIL_RS=0,
+    TAIL_CS=0,
+    TAIL_PAGES=0,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
@@ -4931,6 +5230,68 @@ def _decode_rows_kernel(
     tl.store(Positions + token, tl.where(valid_request, position, -1), token < TOKENS)
     tl.store(Requests + token, tl.where(valid_request, row, -1), token < TOKENS)
 
+    if Swa is not None:
+        pos = tl.where(valid_request, position, -1)
+        req = tl.where(valid_request, row, -1)
+        lane = tl.arange(0, 128)
+        wanted = tl.maximum(pos - 127, 0)[:, None] + lane[None, :]
+        wanted = tl.where(wanted <= pos[:, None], wanted, -1)
+        read = resolve_group_slot(
+            Swa,
+            wanted,
+            req[:, None],
+            SW_ROWS,
+            SW_COLS,
+            SW_RS,
+            SW_CS,
+            64,
+            1,
+            1,
+            SW_PAGES,
+        )
+        write = resolve_group_slot(
+            Swa, pos, req, SW_ROWS, SW_COLS, SW_RS, SW_CS, 64, 1, 1, SW_PAGES
+        )
+        tl.store(
+            SwaRead + token[:, None] * 128 + lane[None, :],
+            read,
+            token[:, None] < TOKENS,
+        )
+        tl.store(SwaWrite + token, write, token < TOKENS)
+        tl.store(
+            WindowLen + token, tl.minimum(tl.maximum(pos + 1, 0), 128), token < TOKENS
+        )
+        tl.store(Rope + token, tl.maximum(pos, 0), token < TOKENS)
+
+        active = (pos >= 0) & ((pos % 2) == 1)
+        pair = tl.where(active, pos - 1, -1)
+        pair_req = tl.where(active, req, -1)
+        # Consecutive rows within one request share a predecessor even when
+        # the packed prefix crosses a tile boundary.
+        previous = tl.where(active & (offset > 0), token - 1, -1)
+        tail_read = resolve_group_slot(
+            Tail,
+            pair,
+            pair_req,
+            TAIL_ROWS,
+            TAIL_COLS,
+            TAIL_RS,
+            TAIL_CS,
+            2,
+            1,
+            1,
+            TAIL_PAGES,
+        )
+        tail_write = resolve_group_slot(
+            Tail, pos, req, TAIL_ROWS, TAIL_COLS, TAIL_RS, TAIL_CS, 2, 1, 1, TAIL_PAGES
+        )
+        tl.store(Active + token, active, token < TOKENS)
+        tl.store(PairPositions + token, pair, token < TOKENS)
+        tl.store(PairRequests + token, pair_req, token < TOKENS)
+        tl.store(Previous + token, previous, token < TOKENS)
+        tl.store(TailRead + token, tail_read, token < TOKENS)
+        tl.store(TailWrite + token, tail_write, token < TOKENS)
+
     # Request vectors have their own extent; clear them even when graph token
     # capacity is smaller than the padded request capacity.
     live_request = token < ACTUAL
@@ -4953,7 +5314,7 @@ def _decode_rows_kernel(
     name="triton_dsv41_decode_rows",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
 def decode_rows(
@@ -4967,12 +5328,47 @@ def decode_rows(
     num_extends,
     width,
     query_start_loc,
+    *,
+    cache_addresses=None,
 ):
     """Refresh request vectors and packed token coordinates, including padding."""
     extent = max(positions.numel(), lengths.numel())
     if extent:
         enable_pdl = pdl_enabled()
-        _decode_rows_kernel[(triton.cdiv(extent, 256),)](
+        address_args = {}
+        block = 256
+        if cache_addresses is not None:
+            plan = cache_addresses
+            swa, tail = plan.swa_table, plan.tail_table
+            active, pair_pos, pair_req, previous, tail_read, tail_write = (
+                plan.compressor
+            )
+            address_args = dict(
+                Swa=swa,
+                SwaWrite=plan.swa_write,
+                SwaRead=plan.swa_read,
+                WindowLen=plan.swa_lens,
+                Rope=plan.rope_positions,
+                Tail=tail,
+                Active=active,
+                PairPositions=pair_pos,
+                PairRequests=pair_req,
+                Previous=previous,
+                TailRead=tail_read,
+                TailWrite=tail_write,
+                SW_ROWS=swa.shape[0],
+                SW_COLS=swa.shape[1],
+                SW_RS=swa.stride(0),
+                SW_CS=swa.stride(1),
+                SW_PAGES=plan.swa_pages,
+                TAIL_ROWS=tail.shape[0],
+                TAIL_COLS=tail.shape[1],
+                TAIL_RS=tail.stride(0),
+                TAIL_CS=tail.stride(1),
+                TAIL_PAGES=plan.tail_pages,
+            )
+            block = 16
+        _decode_rows_kernel[(triton.cdiv(extent, block),)](
             seq_lens,
             request_pool_indices,
             positions,
@@ -4986,14 +5382,27 @@ def decode_rows(
             num_extends,
             RAGGED=query_start_loc is not None,
             WIDTH=width,
-            BLOCK=256,
+            BLOCK=block,
+            **address_args,
             enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
 
 
 @triton.jit(
-    do_not_specialize=["SW", "SS", "SC", "TABLE_ROWS", "SWA_PAGES"],
+    do_not_specialize=[
+        "SW",
+        "SS",
+        "SC",
+        "TABLE_ROWS",
+        "SWA_PAGES",
+        "PS",
+        "RS",
+        "WS",
+        "READ_ROW",
+        "READ_COL",
+        "LS",
+    ],
     do_not_specialize_on_alignment=["Positions", "Requests", "Write"],
 )
 def _decode_window_kernel(
@@ -5007,16 +5416,21 @@ def _decode_window_kernel(
     SS,
     SC,
     TABLE_ROWS,
-    PS: tl.constexpr,
-    RS: tl.constexpr,
+    PS,
+    RS,
+    WS,
+    READ_ROW,
+    READ_COL,
+    LS,
     SWA_PAGES,
     enable_pdl: tl.constexpr,
+    RoPE=None,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     pos = tl.load(Positions + row * PS).to(tl.int64)
-    req = tl.load(Requests + row * RS)
+    req = tl.load(Requests + row * RS).to(tl.int64)
     offsets = tl.arange(0, 128)
     wanted = tl.maximum(pos - 127, 0) + offsets
     wanted = tl.where(wanted <= pos, wanted, -1)
@@ -5026,9 +5440,11 @@ def _decode_window_kernel(
     write = resolve_group_slot(
         Swa, pos, req, TABLE_ROWS, SW, SS, SC, 64, 1, 1, SWA_PAGES
     )
-    tl.store(Write + row, write)
-    tl.store(Read + row * 128 + offsets, slots)
-    tl.store(ReadLen + row, tl.minimum(tl.maximum(pos + 1, 0), 128))
+    tl.store(Write + row * WS, write)
+    tl.store(Read + row * READ_ROW + offsets.to(tl.int64) * READ_COL, slots)
+    tl.store(ReadLen + row * LS, tl.minimum(tl.maximum(pos + 1, 0), 128))
+    if RoPE is not None:
+        tl.store(RoPE + row, tl.maximum(pos, 0).to(tl.int32))
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -5039,7 +5455,7 @@ def _decode_window_kernel(
     name="triton_dsv41_decode_window",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
 def decode_window(
@@ -5050,6 +5466,8 @@ def decode_window(
     read_lens,
     swa_table,
     swa_pages,
+    *,
+    rope_positions=None,
 ):
     """Write SWA addresses for consecutive, possibly ragged request spans.
 
@@ -5072,11 +5490,83 @@ def decode_window(
             swa_table.shape[0],
             positions.stride(0),
             requests.stride(0),
+            write_slots.stride(0),
+            read_slots.stride(0),
+            read_slots.stride(1),
+            read_lens.stride(0),
             swa_pages,
             enable_pdl=enable_pdl,
+            RoPE=rope_positions,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
+
+
+@triton.jit(do_not_specialize=["N", "TR", "TC", "T0", "T1", "PS", "RS", "FS", "PAGES"])
+def _global_write_slots_kernel(
+    P,
+    R,
+    T,
+    Floor,
+    Out,
+    N,
+    TR,
+    TC,
+    T0,
+    T1,
+    PS,
+    RS,
+    FS,
+    PAGES,
+    RATIO: tl.constexpr,
+    B: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    pos = tl.load(P + i * PS, i < N, -1).to(tl.int64)
+    req = tl.load(R + i * RS, i < N, -1).to(tl.int64)
+    slot = resolve_group_slot(T, pos, req, TR, TC, T0, T1, 64, RATIO, 1, PAGES)
+    if Floor is not None:
+        floor = tl.load(Floor + req * FS, (req >= 0) & (req < TR), 0)
+        slot = tl.where(pos + RATIO - 1 < floor, -1, slot)
+    tl.store(Out + i, slot, i < N)
+
+
+@register_kernel(
+    "attention",
+    "dsv41_global_write_slots",
+    name="triton_dsv41_global_write_slots",
+    solution="triton",
+    signatures=_INTEGER_SIGNATURES,
+    capability=_CACHE_CAPABILITY,
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_global_write_slots(positions, requests, table, ratio, pages, floor):
+    """Resolve global writes and skip the prefix already resident in shared pages."""
+    if positions.shape != requests.shape or positions.ndim != 1:
+        raise ValueError("Global writes require one request for each position")
+    if floor is not None and (floor.ndim != 1 or floor.size(0) < table.size(0)):
+        raise ValueError("Write floors must cover all page-table requests")
+    slots = torch.empty_like(
+        positions, dtype=torch.int64, memory_format=torch.contiguous_format
+    )
+    if positions.numel():
+        _global_write_slots_kernel[(triton.cdiv(positions.numel(), 256),)](
+            positions,
+            requests,
+            table,
+            floor,
+            slots,
+            positions.numel(),
+            *table.shape,
+            *table.stride(),
+            positions.stride(0),
+            requests.stride(0),
+            floor.stride(0) if floor is not None else 0,
+            pages,
+            ratio,
+            256,
+        )
+    return slots
 
 
 @triton.jit(
@@ -5106,13 +5596,13 @@ def _global_slots_kernel(
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     row = i // K
     logical = tl.load(Rows + row * LS0 + i % K * LS1, i < N, other=-1)
     pos = tl.load(P + row * PS, i < N, other=-1)
     req = tl.load(Req + row * RS, i < N, other=-1)
     raw = tl.where(
-        (logical >= 0) & (logical < (pos + 1) // RATIO),
+        (logical >= 0) & (logical < (pos.to(tl.int64) + 1) // RATIO),
         logical.to(tl.int64) * RATIO,
         -1,
     )
@@ -5128,7 +5618,7 @@ def _global_slots_kernel(
     name="triton_dsv41_global_slots",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
 def global_slots(rows, positions, requests, table, ratio, pages):
@@ -5166,7 +5656,18 @@ def write_global_slots(rows, positions, requests, table, ratio, pages, out):
 
 
 @triton.jit(
-    do_not_specialize=["Q", "ROW0", "SS0", "LS0", "GS0"],
+    do_not_specialize=[
+        "Q",
+        "ROW0",
+        "SS0",
+        "LS0",
+        "GS0",
+        "T",
+        "RS0",
+        "BS0",
+        "POS_STRIDE",
+        "SWA_OFFSET",
+    ],
     do_not_specialize_on_alignment=["Rows", "Logical", "Slots"],
 )
 def _prefill_indices_kernel(
@@ -5181,37 +5682,214 @@ def _prefill_indices_kernel(
     SS0,
     LS0,
     GS0,
+    T,
+    RS0,
+    BS0,
     W: tl.constexpr,
     K: tl.constexpr,
     BLOCK_W: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
     HAS_ROWS: tl.constexpr,
+    POS=None,
+    POS_OUT=None,
+    POS_STRIDE=1,
+    SWA_OFFSET=None,
 ):
-    q = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    live = q < Q
-    # Row and query offsets grow with the step's token count: compute in int64.
-    q64 = q.to(tl.int64)
+    q64 = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    live = q64 < Q
     if HAS_ROWS:
-        row = tl.load(Rows + q64, live, other=0).to(tl.int64)
+        row = tl.load(Rows + q64 * RS0, live, other=0).to(tl.int64)
+        row = tl.where(row < 0, row + T, row)
     else:
         row = q64 + ROW0
+    if POS_OUT is not None:
+        if tl.program_id(1) == 0:
+            position = tl.load(POS + row * POS_STRIDE, live, other=0)
+            tl.store(POS_OUT + q64, tl.maximum(position, 0).to(tl.int32), live)
     out_row = Out + q64[:, None] * (W + K)
 
-    w = tl.arange(0, BLOCK_W)
+    w = tl.program_id(1) * BLOCK_W + tl.arange(0, BLOCK_W)
     w_mask = live[:, None] & (w[None, :] < W)
     swa = tl.load(Swa + q64[:, None] * SS0 + w[None, :], w_mask, other=-1)
+    if SWA_OFFSET is not None:
+        swa = tl.where(swa >= 0, swa.to(tl.int64) + SWA_OFFSET, swa)
     tl.store(out_row + w[None, :], swa.to(tl.int32), w_mask)
 
-    k = tl.arange(0, BLOCK_K)
+    k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
     k_mask = live[:, None] & (k[None, :] < K)
     selected = tl.load(Logical + row[:, None] * LS0 + k[None, :], k_mask, other=-1)
     slots = tl.load(Slots + row[:, None] * GS0 + k[None, :], k_mask, other=-1)
-    base = tl.load(Base + q64, live, other=0).to(tl.int64)
+    base = tl.load(Base + q64 * BS0, live, other=0).to(tl.int64)
     rows = tl.where(
         (selected >= 0) & (slots >= 0), selected.to(tl.int64) + base[:, None], -1
     )
     tl.store(out_row + W + k[None, :], rows.to(tl.int32), k_mask)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "first_request",
+        "first_row",
+        "rows",
+        "prefix_rows",
+        "request_stride",
+        "pos_stride",
+    ]
+)
+def _prefill_workspace_rows_kernel(
+    Requests,
+    Spans,
+    Prefix,
+    Current,
+    Indices,
+    Bases,
+    Pos,
+    Rope,
+    pos_stride,
+    first_request,
+    first_row,
+    rows,
+    prefix_rows,
+    request_stride,
+    RATIOS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    valid = row < rows
+    if Rope is not None:
+        pos = tl.load(Pos + row * pos_stride, valid, 0)
+        tl.store(Rope + row, tl.maximum(pos, 0).to(tl.int32), valid)
+    request = tl.load(Requests + row * request_stride, valid, other=first_request).to(
+        tl.int64
+    )
+    span = Spans + (request - first_request) * (4 + RATIOS)
+    start = tl.load(span, valid, other=0)
+    before = tl.load(span + 1, valid, other=0)
+    count = tl.load(span + 3, valid, other=0)
+    tl.store(Current + row, first_row + row, valid)
+    tl.store(Current + rows + row, row + before + count, valid)
+    col = tl.arange(0, BLOCK_W)
+    local = (row - start + count)[:, None] + (col + 1 - WINDOW)[None, :]
+    indices = tl.where(local >= 0, local + (start + before)[:, None], -1)
+    tl.store(
+        Indices + row[:, None] * WINDOW + col[None, :],
+        indices.to(tl.int32),
+        valid[:, None] & (col[None, :] < WINDOW),
+    )
+    source = tl.load(span + 2, valid, other=0)
+    address = before[:, None] + col[None, :]
+    write = (valid & (row == start))[:, None] & (col[None, :] < count[:, None])
+    tl.store(Prefix + address, source[:, None] + col[None, :], write)
+    tl.store(
+        Prefix + prefix_rows + address, (start + before)[:, None] + col[None, :], write
+    )
+    for i in tl.static_range(RATIOS):
+        base = tl.load(span + 4 + i, valid, other=0)
+        tl.store(Bases + i * rows.to(tl.int64) + row, base.to(tl.int32), valid)
+
+
+@register_kernel(
+    "attention",
+    "dsv41_prefill_workspace_rows",
+    name="triton_dsv41_prefill_workspace_rows",
+    solution="triton",
+    signatures=_INTEGER_SIGNATURES,
+    capability=_CACHE_CAPABILITY,
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_prefill_workspace_rows(
+    requests, spans, first_request, first_row, prefix_rows, window, *, rope_io=None
+):
+    rows = requests.numel()
+    ratios = spans.size(1) - 4
+    prefix = spans.new_empty((2, prefix_rows))
+    current = spans.new_empty((2, rows))
+    indices = spans.new_empty((rows, window), dtype=torch.int32)
+    bases = spans.new_empty((ratios, rows), dtype=torch.int32)
+    if rows:
+        block = 16
+        kernel_launcher(_prefill_workspace_rows_kernel, (triton.cdiv(rows, block),))(
+            requests,
+            spans,
+            prefix if prefix_rows else current,
+            current,
+            indices,
+            bases,
+            None if rope_io is None else rope_io[0],
+            None if rope_io is None else rope_io[1],
+            0 if rope_io is None else rope_io[0].stride(0),
+            first_request,
+            first_row,
+            rows,
+            prefix_rows,
+            requests.stride(0),
+            RATIOS=ratios,
+            WINDOW=window,
+            BLOCK_M=block,
+            BLOCK_W=triton.next_power_of_2(window),
+        )
+    return prefix, current, indices, bases
+
+
+@triton.jit(do_not_specialize=["rows", "pos_stride", "req_stride", "begin_stride"])
+def _prefill_swa_indices_kernel(
+    Positions,
+    Requests,
+    Begins,
+    Out,
+    rows,
+    pos_stride,
+    req_stride,
+    begin_stride,
+    WINDOW: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    live = row < rows
+    pos = tl.load(Positions + row * pos_stride, live, other=0).to(tl.int64)
+    req = tl.load(Requests + row * req_stride, live, other=0).to(tl.int64)
+    begin = tl.load(Begins + req * begin_stride, live, other=0).to(tl.int64)
+    col = tl.arange(0, BLOCK_W)
+    local = (pos - begin)[:, None] + (col + 1 - WINDOW)[None, :]
+    tl.store(
+        Out + row[:, None] * WINDOW + col[None, :],
+        tl.maximum(local, -1).to(tl.int32),
+        live[:, None] & (col[None, :] < WINDOW),
+    )
+
+
+@register_kernel(
+    "attention",
+    "dsv41_prefill_swa_indices",
+    name="triton_dsv41_prefill_swa_indices",
+    solution="triton",
+    signatures=_INTEGER_SIGNATURES,
+    capability=_CACHE_CAPABILITY,
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_prefill_swa_indices(positions, requests, prefix_begins, window):
+    rows = positions.numel()
+    out = torch.empty((rows, window), dtype=torch.int32, device=positions.device)
+    if rows:
+        block_m = 16
+        kernel_launcher(_prefill_swa_indices_kernel, (triton.cdiv(rows, block_m),))(
+            positions,
+            requests,
+            prefix_begins,
+            out,
+            rows,
+            positions.stride(0),
+            requests.stride(0),
+            prefix_begins.stride(0),
+            WINDOW=window,
+            BLOCK_M=block_m,
+            BLOCK_W=triton.next_power_of_2(window),
+        )
+    return out
 
 
 @register_kernel(
@@ -5220,19 +5898,37 @@ def _prefill_indices_kernel(
     name="triton_dsv41_prefill_indices",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
-def prefill_indices(swa_indices, logical_rows, global_slots, rows, history_base):
+def prefill_indices(
+    swa_indices,
+    logical_rows,
+    global_slots,
+    rows,
+    history_base,
+    *,
+    positions=None,
+    swa_offset,
+):
     """Join SWA and selected-history workspace rows into int32 attention indices."""
     queries, window = swa_indices.shape
     width = logical_rows.shape[1]
     out = torch.empty(
         (queries, window + width), dtype=torch.int32, device=swa_indices.device
     )
+    selected_positions = out.new_empty((queries,)) if positions is not None else None
     if queries:
         has_rows = not isinstance(rows, slice)
-        kernel_launcher(_prefill_indices_kernel, (triton.cdiv(queries, 8),))(
+        block_w = triton.next_power_of_2(window)
+        block_k = triton.next_power_of_2(width)
+        if swa_indices.device.type == "npu":
+            # Bound the eight-row tile in Ascend's vector-core local memory.
+            block_w, block_k = min(block_w, 256), min(block_k, 256)
+        column_tiles = max(triton.cdiv(window, block_w), triton.cdiv(width, block_k))
+        kernel_launcher(
+            _prefill_indices_kernel, (triton.cdiv(queries, 8), column_tiles)
+        )(
             swa_indices,
             logical_rows,
             global_slots,
@@ -5240,23 +5936,30 @@ def prefill_indices(swa_indices, logical_rows, global_slots, rows, history_base)
             history_base,
             out,
             queries,
-            0 if has_rows else rows.start,
+            0 if has_rows else rows.indices(logical_rows.shape[0])[0],
             swa_indices.stride(0),
             logical_rows.stride(0),
             global_slots.stride(0),
+            logical_rows.shape[0],
+            rows.stride(0) if has_rows else 1,
+            history_base.stride(0),
             W=window,
             K=width,
-            BLOCK_W=triton.next_power_of_2(window),
-            BLOCK_K=triton.next_power_of_2(width),
+            BLOCK_W=block_w,
+            BLOCK_K=block_k,
             BLOCK_M=8,
             HAS_ROWS=has_rows,
+            POS=positions,
+            SWA_OFFSET=swa_offset if swa_offset else None,
+            POS_OUT=selected_positions,
+            POS_STRIDE=positions.stride(0) if positions is not None else 1,
             num_warps=4,
         )
-    return out
+    return out if selected_positions is None else (out, selected_positions)
 
 
 @triton.jit(
-    do_not_specialize=["N", "TC", "TR", "TS0", "TS1"],
+    do_not_specialize=["N", "TC", "TR", "TS0", "TS1", "PS", "RS"],
     do_not_specialize_on_alignment=["Table", "P", "Req"],
 )
 def _selection_table_kernel(
@@ -5270,20 +5973,22 @@ def _selection_table_kernel(
     TR,
     TS0,
     TS1,
-    PS: tl.constexpr,
-    RS: tl.constexpr,
+    PS,
+    RS,
     RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    req = tl.load(Req + row * RS)
-    pos = tl.load(P + row * PS)
+    req = tl.load(Req + row * RS).to(tl.int64)
+    pos = tl.load(P + row * PS).to(tl.int64)
     live = (req >= 0) & (req < TR)
-    page = tl.load(Table + req * TS0 + col * TS1, live & (col < TC), other=-1)
+    page = tl.load(
+        Table + req * TS0 + col.to(tl.int64) * TS1, live & (col < TC), other=-1
+    )
     tl.store(Out + row * TC + col, tl.where(page > 0, page, -1), col < TC)
     if tl.program_id(1) == 0:
         tl.store(Lens + row, tl.maximum((pos + 1) // RATIO, 0))
@@ -5297,7 +6002,7 @@ def _selection_table_kernel(
     name="triton_dsv41_selection_table",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
 def selection_table(positions, requests, table, ratio):
@@ -5307,8 +6012,9 @@ def selection_table(positions, requests, table, ratio):
     lengths = torch.empty(n, dtype=torch.int32, device=table.device)
     if n:
         enable_pdl = pdl_enabled()
+        block = 2048 if current_platform().is_ascend_950 else 256
         kernel_launcher(
-            _selection_table_kernel, (n, max(1, triton.cdiv(table.shape[1], 256)))
+            _selection_table_kernel, (n, max(1, triton.cdiv(table.shape[1], block)))
         )(
             positions,
             requests,
@@ -5322,7 +6028,7 @@ def selection_table(positions, requests, table, ratio):
             positions.stride(0),
             requests.stride(0),
             ratio,
-            BLOCK=256,
+            BLOCK=block,
             enable_pdl=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
@@ -5358,7 +6064,7 @@ def _compressor_metadata(
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     position = tl.load(Positions + row * P0, row < N, -1).to(tl.int64)
     request = tl.load(Requests + row * R0, row < N, -1).to(tl.int64)
     active = (position >= 0) & (position % 2 == 1)
@@ -5397,7 +6103,7 @@ def _compressor_metadata(
     name="triton_dsv41_compressor_metadata",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
 def compressor_metadata(
@@ -5449,6 +6155,180 @@ def compressor_metadata(
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "KEPT_ROWS",
+        "BS",
+        "EXTENDS",
+        "TR0",
+        "TR1",
+        "TC",
+        "SR0",
+        "SR1",
+        "SC",
+        "TAIL_PAGES",
+        "SWA_PAGES",
+    ]
+)
+def _prefill_addresses(
+    Plan,
+    SeqLens,
+    Tail,
+    Swa,
+    Positions,
+    Requests,
+    WriteSwa,
+    Active,
+    PairPos,
+    PairReq,
+    Previous,
+    ReadTail,
+    WriteTail,
+    Kept,
+    KEPT_ROWS,
+    BS,
+    EXTENDS,
+    TR0,
+    TR1,
+    TC,
+    SR0,
+    SR1,
+    SC,
+    TAIL_PAGES,
+    SWA_PAGES,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Binary search once per tile. The exclusive tile ends omit empty spans,
+    # so a short request never pays for the longest request's grid.
+    tile = tl.program_id(0).to(tl.int64)
+    plane_stride = BS.to(tl.int64)
+    lo = 0
+    hi = BS
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        if tile >= tl.load(Plan + mid):
+            lo = mid + 1
+        else:
+            hi = mid
+    req = lo.to(tl.int64)
+    first_tile = tl.load(Plan + req - 1, req > 0, 0)
+    start = tl.load(Plan + BS + req - 1, req > 0, 0)
+    end = tl.load(Plan + BS + req)
+    prefix = tl.load(Plan + 2 * plane_stride + req)
+    if req >= EXTENDS:
+        prefix = tl.maximum(tl.load(SeqLens + req).to(tl.int64), WIDTH) - WIDTH
+    local = (tile - first_tile) * BLOCK + tl.arange(0, BLOCK)
+    i = start + local
+    live = i < end
+    pos = prefix + local
+    active = (pos >= 0) & ((pos & 1) == 1)
+    pair = tl.where(active, pos - 1, -1)
+    pair_req = tl.where(active, req, -1)
+    tail_read = resolve_group_slot(
+        Tail, pair, pair_req, BS, TC, TR0, TR1, 2, 1, 1, TAIL_PAGES
+    )
+    tail_write = resolve_group_slot(
+        Tail, pos, req, BS, TC, TR0, TR1, 2, 1, 1, TAIL_PAGES
+    )
+    swa_write = resolve_group_slot(Swa, pos, req, BS, SC, SR0, SR1, 64, 1, 1, SWA_PAGES)
+    tl.store(Positions + i, pos, live)
+    tl.store(Requests + i, req, live)
+    tl.store(WriteSwa + i, swa_write, live)
+    tl.store(Active + i, active, live)
+    tl.store(PairPos + i, pair, live)
+    tl.store(PairReq + i, pair_req, live)
+    tl.store(Previous + i, tl.where(active & (local > 0), i - 1, -1), live)
+    tl.store(ReadTail + i, tail_read, live)
+    tl.store(WriteTail + i, tail_write, live)
+    if Kept is not None:
+        keep_end = tl.load(Plan + 4 * plane_stride + req)
+        keep_start = tl.load(Plan + 4 * plane_stride + req - 1, req > 0, 0)
+        dst = keep_end - (end - i)
+        retained = live & (dst >= keep_start)
+        tl.store(Kept + dst, i, retained)
+        tl.store(Kept + KEPT_ROWS + dst, pos, retained)
+        tl.store(Kept + 2 * KEPT_ROWS.to(tl.int64) + dst, req, retained)
+        tl.store(Kept + 3 * KEPT_ROWS.to(tl.int64) + dst, swa_write, retained)
+
+
+@register_kernel(
+    "attention",
+    "dsv41_prefill_addresses",
+    name="triton_dsv41_prefill_addresses",
+    solution="triton",
+    signatures=_INTEGER_SIGNATURES,
+    capability=_CACHE_CAPABILITY,
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_prefill_addresses(
+    counts,
+    prefixes,
+    floors,
+    seq_lens,
+    width,
+    tail,
+    swa,
+    tail_pages,
+    swa_pages,
+    compressor,
+    kept_counts,
+):
+    """Expand request spans into token coordinates, pair metadata and LCM slots."""
+    from itertools import accumulate
+
+    bs = len(counts)
+    extends = len(prefixes)
+    block = 256
+    ends = list(accumulate(counts))
+    tiles = list(accumulate(triton.cdiv(count, block) for count in counts))
+    pad = [0] * (bs - extends)
+    planes = [tiles, ends, prefixes + pad, floors + pad]
+    kept = None
+    kept_rows = 0
+    if kept_counts is not None:
+        if len(kept_counts) != bs or any(
+            k < 0 or k > n for k, n in zip(kept_counts, counts, strict=True)
+        ):
+            raise ValueError("decoder keep counts must fit each request span")
+        planes.append(list(accumulate(kept_counts)))
+        kept_rows = sum(kept_counts)
+        kept = torch.empty((4, kept_rows), dtype=torch.int64, device=seq_lens.device)
+    descriptors = torch.tensor(
+        planes,
+        dtype=torch.int64,
+        device="cpu",
+        pin_memory=True,
+    ).to(seq_lens.device, non_blocking=True)
+    total = ends[-1] if bs else 0
+    rows = torch.empty((3, total), dtype=torch.int64, device=seq_lens.device)
+    positions, requests, write_slots = rows.unbind()
+    if total:
+        _prefill_addresses[(tiles[-1],)](
+            descriptors,
+            seq_lens,
+            tail,
+            swa,
+            positions,
+            requests,
+            write_slots,
+            *compressor,
+            kept if kept_rows else None,
+            kept_rows,
+            bs,
+            extends,
+            *tail.stride(),
+            tail.shape[1],
+            *swa.stride(),
+            swa.shape[1],
+            tail_pages,
+            swa_pages,
+            width,
+            block,
+        )
+    return positions, requests, write_slots, descriptors[3], kept
 
 
 @triton.jit

@@ -22,10 +22,17 @@ from __future__ import annotations
 
 import functools
 import logging
+from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
-from tokenspeed_kernel.ops.moe import EplbDispatch, MegaMoEStagingBuffers, moe_topk
+from tokenspeed_kernel.ops.moe import (
+    EplbDispatch,
+    ExpertDispatch,
+    MaskedGateRouting,
+    MegaMoEStagingBuffers,
+    moe_topk,
+)
 from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
@@ -83,6 +90,27 @@ def _random_expert_ids(
         param.shape[0], num_experts, generator=generator, device=param.device
     )
     param.data.copy_(scores.topk(param.shape[1], dim=1).indices)
+
+
+@dataclass(frozen=True)
+class V41GateRows:
+    """Per-stage inputs shared by the V4.1 layers using masked MegaGate."""
+
+    valid: torch.Tensor
+    random_rank: int | None
+    single_replica_counts: torch.Tensor | None
+
+    def routing(
+        self, placement: ExpertLocationDispatchInfo | None
+    ) -> MaskedGateRouting:
+        dispatch = None
+        if placement is not None:
+            # Static EP dispatch has already chosen the nearest physical copy for
+            # this rank. Expose exactly one choice, including for redundant experts.
+            physical = placement.partial_logical_to_rank_dispatch_physical_map
+            assert physical is not None and self.single_replica_counts is not None
+            dispatch = ExpertDispatch(physical.unsqueeze(1), self.single_replica_counts)
+        return MaskedGateRouting(self.valid, self.random_rank, dispatch)
 
 
 class DeepseekV4MoEGate(nn.Module):
@@ -464,17 +492,25 @@ class DeepseekV4MoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
+        *,
+        out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> TopKOutput:
         router_logits, correction_bias, hash_indices_table, routing_input_ids = (
             self._routing_inputs(hidden_states, input_ids)
         )
-        return self.topk(
+        result = self.topk(
             hidden_states,
             router_logits,
             routing_correction_bias=correction_bias,
             hash_indices_table=hash_indices_table,
             input_ids=routing_input_ids,
         )
+        if out is None:
+            return result
+        weights, ids = out
+        weights.copy_(result.topk_weights)
+        ids.copy_(result.topk_ids)
+        return result._replace(topk_weights=weights, topk_ids=ids)
 
     def _compute_staged_topk_output(
         self,
@@ -498,7 +534,8 @@ class DeepseekV4MoE(nn.Module):
         max_num_tokens_per_gpu: int,
         do_finalize: bool,
         *,
-        x_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        low_latency: bool | None,
+        x_quantized: tuple[torch.Tensor, ...] | None,
         routing_staged: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run the routed experts with optional pre-staged MegaMoE inputs.
@@ -511,17 +548,19 @@ class DeepseekV4MoE(nn.Module):
             dispatch, row_mask = self.eplb_routing
             routing_prepared = dispatch, row_mask.rows(topk_output.topk_ids.shape[0])
         elif self.static_dispatch is not None:
-            ids = topk_ids_logical_to_physical(
-                topk_output.topk_ids, self.static_dispatch
-            )
-            record_expert_load(self.static_dispatch.load, ids)
-            topk_output = topk_output._replace(topk_ids=ids)
+            if not routing_staged:
+                ids = topk_ids_logical_to_physical(
+                    topk_output.topk_ids, self.static_dispatch
+                )
+                topk_output = topk_output._replace(topk_ids=ids)
+            record_expert_load(self.static_dispatch.load, topk_output.topk_ids)
         return self.experts(
             hidden_states=hidden_states,
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             do_finalize=do_finalize,
+            low_latency=low_latency,
             routing_prepared=routing_prepared,
             x_quantized=x_quantized,
             routing_staged=routing_staged,
@@ -554,15 +593,16 @@ class DeepseekV4MoE(nn.Module):
         ctx: ForwardContext,
         comm_manager: CommManager,
         staging: MegaMoEStagingBuffers | None,
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        gate_rows: V41GateRows | None = None,
     ) -> torch.Tensor:
         """MegaMoE over ``hidden_states``, the shared expert included.
 
         ``staging`` holds this forward's ``mega_moe_staging_buffers`` when
         the producer of ``hidden_states`` already wrote their FP8 codes and
-        scales there. A fused router then writes the routing there too,
-        unless an expert placement maps the router's logical ids afterwards:
-        EPLB staging and static dispatch map and count them as without
-        staging.
+        scales there. The masked gate can write physical IDs directly into
+        the routing buffers for static placement. EPLB handles its own
+        replica selection and load counts.
         """
         if staging is not None and not self.shared_expert_fused:
             raise ValueError("Pre-staged MegaMoE inputs require a fused shared expert")
@@ -574,16 +614,52 @@ class DeepseekV4MoE(nn.Module):
             else None
         )
         with nvtx_range("moe_select_experts"):
-            topk_output = (
-                None
-                if routing_out is None
-                else self._compute_staged_topk_output(
+            if (
+                (x_quantized is not None or gate_rows is not None)
+                and (self.static_dispatch is None or gate_rows is not None)
+                and self.eplb_routing is None
+            ):
+                _, _, ids, weights = self.experts.input_buffers(
+                    hidden_states.shape[0], max_num_tokens_per_gpu
+                )
+                routing_out = weights, ids
+            topk_output = None
+            if gate_rows is not None:
+                config = self.topk.topk_config
+                weights, ids = moe_topk(
+                    None,
+                    config.top_k,
+                    "sqrt_softplus",
+                    "topk",
+                    config.renormalize,
+                    config.routed_scaling_factor,
+                    correction_bias=self.gate.e_score_correction_bias,
+                    hidden_states=hidden_states,
+                    gate_weight=self.gate.weight,
+                    prepared_routing=gate_rows.routing(self.static_dispatch),
+                    topk_indices_dtype=torch.int64,
+                    topk_weights_dtype=torch.float32,
+                    out=routing_out,
+                )
+                topk_output = StandardTopKOutput(weights, ids, None)
+            elif routing_out is not None:
+                topk_output = self._compute_staged_topk_output(
                     hidden_states, input_ids, routing_out
                 )
-            )
-            routing_staged = topk_output is not None
+            routing_staged = topk_output is not None and routing_out is not None
             if topk_output is None:
                 topk_output = self._compute_topk_output(hidden_states, input_ids)
+        decode = ctx is not None and (
+            ctx.all_decode_or_idle
+            if self.mapping.attn.has_dp
+            else ctx.forward_mode is not None and ctx.forward_mode.is_decode_or_idle()
+        )
+        row_limit = self.experts.plan["decode_low_latency_rows"]
+        low_latency = (
+            max_num_tokens_per_gpu <= row_limit
+            if decode and row_limit is not None
+            else None
+        )
         if self.shared_expert_fused:
             # The routed output already includes the shared expert.
             with nvtx_range("moe_mega_experts"):
@@ -593,7 +669,8 @@ class DeepseekV4MoE(nn.Module):
                     num_global_tokens,
                     max_num_tokens_per_gpu,
                     do_finalize=True,
-                    x_quantized=None if staging is None else staging.x_quantized,
+                    low_latency=low_latency,
+                    x_quantized=x_quantized if staging is None else staging.x_quantized,
                     routing_staged=routing_staged,
                 )
         shared = None
@@ -605,8 +682,9 @@ class DeepseekV4MoE(nn.Module):
                     num_global_tokens,
                     max_num_tokens_per_gpu,
                     do_finalize=True,
-                    x_quantized=None,
-                    routing_staged=False,
+                    low_latency=low_latency,
+                    x_quantized=x_quantized,
+                    routing_staged=routing_staged,
                 )
             with fork.branch():
                 shared = self._forward_shared_experts(
@@ -645,6 +723,7 @@ class DeepseekV4MoE(nn.Module):
                     num_global_tokens,
                     max_num_tokens_per_gpu,
                     do_finalize=not deferred_finalize,
+                    low_latency=None,
                     x_quantized=None,
                     routing_staged=False,
                 )
@@ -677,6 +756,8 @@ class DeepseekV4MoE(nn.Module):
         comm_manager: CommManager | None = None,
         out: torch.Tensor | None = None,
         staging: MegaMoEStagingBuffers | None = None,
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        gate_rows: V41GateRows | None = None,
     ) -> torch.Tensor:
         """The MoE output; ``staging`` is ``forward_mega_moe``'s."""
         if self.use_mega_moe:
@@ -690,8 +771,10 @@ class DeepseekV4MoE(nn.Module):
                 ctx,
                 comm_manager,
                 staging,
+                x_quantized=x_quantized,
+                gate_rows=gate_rows,
             )
-        if staging is not None:
+        if staging is not None or x_quantized is not None or gate_rows is not None:
             raise ValueError("Pre-staged MoE inputs require MegaMoE")
         return self.forward_normal(
             hidden_states, input_ids, num_global_tokens, max_num_tokens_per_gpu, out

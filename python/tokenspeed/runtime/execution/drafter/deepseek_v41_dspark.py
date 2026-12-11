@@ -215,29 +215,6 @@ class _PendingVerifyFeedback:
         return result
 
 
-class DSparkVerifyProvider:
-    """Keep device allocation and graph storage with the DSpark drafter."""
-
-    def __init__(self, drafter: DeepseekV41DSpark):
-        self.drafter = drafter
-
-    def allocate(self, packet, *, graph_bs, query_capacity):
-        d = self.drafter
-        buffers = d._verify_budget_buffers[graph_bs]
-        buffers.packet.copy_(packet, non_blocking=True)
-        for slot, host in enumerate(buffers.packet_hosts):
-            if host is packet:
-                # The ring slot stays busy until its upload has completed.
-                event = torch.cuda.Event()
-                event.record()
-                buffers.packet_events[slot] = event
-        d.prepare_verify_budget_layout(
-            buffers.packet[3:].view(graph_bs, d.block_size),
-            batch_size=graph_bs,
-            query_capacity=query_capacity,
-        )
-
-
 class _ScratchWindows:
     """One scratch page standing in for every stage's window during warmup.
 
@@ -290,10 +267,14 @@ class DeepseekV41DSpark(BaseDrafter):
         self.target_model: torch.nn.Module | None = None
         self.lm_head: torch.nn.Module | None = None
         self.tp_group: tuple[int, ...] | None = None
-        self.block_size = int(self.model.block_size)
         validate_block_widths(
-            "DSPARK", self.block_size, spec_num_steps, spec_num_tokens
+            "DSPARK",
+            self.model.block_size,
+            spec_num_steps,
+            spec_num_tokens,
+            allow_shorter=True,
         )
+        self.block_size = spec_num_steps
         self.target_layer_ids = list(self.model.target_layer_ids)
         self.hidden_width = len(self.target_layer_ids) * int(self.model.hidden_size)
         max_bs = int(self.input_buffers.max_bs)
@@ -376,7 +357,22 @@ class DeepseekV41DSpark(BaseDrafter):
             policy=policy,
             feedback=VerifyFeedback(draft_width=self.block_size),
             costs=VerifyCostTable(),
-            provider=DSparkVerifyProvider(self),
+        )
+
+    def _allocate_verify_budget(self, packet, *, graph_bs, query_capacity):
+        """Upload the host decision and publish the drafter-owned device layout."""
+        buffers = self._verify_budget_buffers[graph_bs]
+        buffers.packet.copy_(packet, non_blocking=True)
+        for slot, host in enumerate(buffers.packet_hosts):
+            if host is packet:
+                # The ring slot stays busy until its upload has completed.
+                event = torch.cuda.Event()
+                event.record()
+                buffers.packet_events[slot] = event
+        self.prepare_verify_budget_layout(
+            buffers.packet[3:].view(graph_bs, self.block_size),
+            batch_size=graph_bs,
+            query_capacity=query_capacity,
         )
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
@@ -948,7 +944,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 packet[3 : 3 + actual_bs * self.block_size].copy_(
                     torch.tensor(scores, dtype=torch.float32).flatten()
                 )
-            self.adaptive_verify.provider.allocate(
+            self._allocate_verify_budget(
                 packet, graph_bs=batch_size, query_capacity=selected
             )
         self._record_verify_budget(
@@ -1059,7 +1055,7 @@ class DeepseekV41DSpark(BaseDrafter):
             )
             selected = int(packet[0].item())
         if selected != full:
-            self.adaptive_verify.provider.allocate(
+            self._allocate_verify_budget(
                 packet,
                 graph_bs=padded_bs,
                 query_capacity=selected,

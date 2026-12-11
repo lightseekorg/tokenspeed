@@ -99,11 +99,17 @@ def test_public_argument_defaults():
         assert fn.__doc__, name
         for parameter in inspect.signature(fn).parameters.values():
             if (name, parameter.name) in {
+                ("decode_rows", "cache_addresses"),
+                ("decode_window", "rope_positions"),
+                ("index_logit_rows", "budget_bytes"),
                 ("index_topk", "index_metadata"),
                 ("index_topk", "slots"),
                 ("index_query_rope_quant", "num_live_rows"),
+                ("new_index_metadata", "immutable_index_k"),
                 ("selected_attention_fp8", "out"),
+                ("prefill_workspace_rows", "rope_io"),
                 ("swa_rope_scatter", "prefill_counts"),
+                ("swa_rope_scatter", "out_rows"),
             }:
                 assert parameter.default is None
                 continue
@@ -2210,6 +2216,8 @@ def test_selection_slots_slices_keep_out_a_view():
         1,
         2,
     )
+    assert slots[:] is slots
+    assert slots[0:4].out is out
     part = slots[1:3]
     part.out.fill_(7)
     assert out[1:3].eq(7).all() and out[0].eq(0).all() and out[3].eq(0).all()

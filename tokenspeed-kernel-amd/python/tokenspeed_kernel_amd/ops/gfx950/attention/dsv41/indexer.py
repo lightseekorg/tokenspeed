@@ -1029,6 +1029,38 @@ def _select_gather_launch_metadata(grid, kernel, args):
 
 
 @gluon.jit
+def _select_load(ptr, offsets, mask, other, CACHE: gl.constexpr):
+    """Load the selection's logits or ids.
+
+    ``ptr[offsets]``; with ``CACHE`` a buffer load with that cache policy
+    (a plain load's ``.cv`` would be volatile: one element at a time).
+    """
+    if CACHE == "":
+        return gl.load(ptr + offsets, mask=mask, other=other)
+    return gl.amd.cdna4.buffer_load(ptr, offsets, mask=mask, other=other, cache=CACHE)
+
+
+@gluon.jit
+def _select_store(ptr, values, mask, CACHE: gl.constexpr):
+    """Store the selection's outputs.
+
+    With ``CACHE``, the stores write through (``.wt``): a reader in the same
+    launch loads them past the caches.
+    """
+    if CACHE == "":
+        gl.store(ptr, values, mask=mask)
+    else:
+        gl.store(ptr, values, mask=mask, cache_modifier=".wt")
+
+
+@gluon.jit
+def _select_values(row, col, mask, floor, CACHE: gl.constexpr):
+    """A row's logits at ``col``: -inf when masked or below ``floor``."""
+    values = _select_load(row, col, mask, -float("inf"), CACHE)
+    return gl.where(values >= floor, values, -float("inf"))
+
+
+@gluon.jit
 def _select_order_key(values):
     # Monotone map from FP32 to uint32: larger value -> larger key.
     bits = values.to(gl.uint32, bitcast=True)
@@ -1058,6 +1090,8 @@ def _select_radix_pass(
     BINS: gl.constexpr,
     L: gl.constexpr,
     LBIN: gl.constexpr,
+    CACHE: gl.constexpr,
+    floor,
 ):
     """Histogram one key digit of the live keys matching ``prefix``."""
     # Earlier readers of the histogram finish before it is cleared, and the
@@ -1067,7 +1101,7 @@ def _select_radix_pass(
     gl.barrier()
     for c0 in range(0, width, BLOCK):
         col = c0 + gl.arange(0, BLOCK, layout=L)
-        values = gl.load(row + col, mask=col < width, other=-float("inf"))
+        values = _select_values(row, col, col < width, floor, CACHE)
         key = _select_order_key(values)
         live = values > -float("inf")
         if not FIRST:
@@ -1104,6 +1138,8 @@ def _select_top_digit_pass(
     L: gl.constexpr,
     LBIN: gl.constexpr,
     VEC: gl.constexpr,
+    CACHE: gl.constexpr,
+    floor,
 ):
     """Histogram the top key digit of the live columns; return the pivot digit."""
     hist_smem.store(gl.zeros([BINS], gl.int32, layout=LBIN))
@@ -1114,7 +1150,7 @@ def _select_top_digit_pass(
         # Masking whole 4-column groups keeps the load vectorized when the row
         # capacity is a multiple of four; the tail is masked by value.
         group = (c0 + (lane // 4) * 4) if VEC else col
-        values = gl.load(row + col, mask=group < width, other=-float("inf"))
+        values = _select_values(row, col, group < width, floor, CACHE)
         values = gl.where(col < width, values, -float("inf"))
         key = _select_order_key(values)
         hist_smem.atomic_scatter_add(
@@ -1209,6 +1245,72 @@ def gluon_dsv41_index_topk_select_gfx950(
     SEGMENT: gl.constexpr,  # columns per warp per step
     VEC: gl.constexpr,  # the row capacity is a multiple of four columns
 ):
+    """:func:`select_program` for program ``gl.program_id(0)``."""
+    select_program(
+        gl.program_id(0).to(gl.int64),
+        logits,
+        candidates,
+        row_limits,
+        row_out,
+        row_lens,
+        logits_stride,
+        cand_stride,
+        out_stride,
+        row_limits_stride,
+        width,
+        topk,
+        take,
+        ids,
+        ids_stride,
+        chunk_width,
+        row_chunks,
+        TOPK,
+        HAS_CANDIDATES,
+        HAS_LIMITS,
+        HAS_IDS,
+        SPLIT,
+        RADIX_BITS,
+        NUM_WARPS,
+        REGION,
+        SEGMENT,
+        VEC,
+        "",
+        -float("inf"),
+    )
+
+
+@gluon.jit
+def select_program(
+    pid,
+    logits,
+    candidates,
+    row_limits,
+    row_out,
+    row_lens,
+    logits_stride,
+    cand_stride,
+    out_stride,
+    row_limits_stride,
+    width,
+    topk,
+    take,
+    ids,
+    ids_stride,
+    chunk_width,
+    row_chunks,
+    TOPK: gl.constexpr,
+    HAS_CANDIDATES: gl.constexpr,
+    HAS_LIMITS: gl.constexpr,
+    HAS_IDS: gl.constexpr,
+    SPLIT: gl.constexpr,
+    RADIX_BITS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    REGION: gl.constexpr,
+    SEGMENT: gl.constexpr,
+    VEC: gl.constexpr,
+    CACHE: gl.constexpr,  # the loads' cache modifier of the logits and ids
+    floor,  # logits below it count as -inf
+):
     """Top-``take`` finite logits of one query row as position-sorted ids.
 
     One pass histograms the top key digit and finds the pivot digit of the
@@ -1224,6 +1326,44 @@ def gluon_dsv41_index_topk_select_gfx950(
     (columns ``s chunk_width ..``) of row ``q`` and writes its row ``q row_chunks
     + s`` of ``row_out`` and ``row_lens`` with chunk-local columns. With
     ``HAS_IDS``, a picked column ``c`` is written as ``ids[q, c]``.
+
+    Args:
+        pid: The program: query row ``pid // row_chunks`` (and its chunk
+            ``pid % row_chunks`` with ``SPLIT``); it writes row ``pid`` of
+            ``row_out`` and ``row_lens``.
+        logits: FP32 ``[Q, width]`` scores, -inf for unscored columns.
+        candidates: With ``HAS_CANDIDATES``, int32 or int64 ``[Q, blocks]``
+            candidate block ids (column ``c`` is logical row ``8
+            candidates[q, c // 8] + c % 8``); else unused.
+        row_limits: With ``HAS_LIMITS``, a row's live width (columns at or
+            past it are -inf); else unused.
+        row_out: Written: int32 ``[programs, out_stride]``; row ``pid`` gets
+            the picks' ids (logical rows with candidates or ``ids``, else
+            columns) in ascending order, then -1 up to ``topk``.
+        row_lens: Written: int32 ``[programs]``, the picks of row ``pid``
+            (``min(take, finite count)``).
+        logits_stride, cand_stride, out_stride, row_limits_stride,
+            ids_stride: Row strides of the operands, in elements.
+        width: Columns of a logits row.
+        topk: Columns of ``row_out`` the program fills (its picks, then -1).
+        take: Picks at most, ``min(topk, width)`` for a whole row.
+        ids: With ``HAS_IDS``, int32 ``[Q, width]`` the id each column
+            writes; else unused.
+        chunk_width: With ``SPLIT``, the columns of a chunk.
+        row_chunks: With ``SPLIT``, the programs (chunks) a query row, else 1.
+        TOPK: A power-of-two capacity, at least ``topk`` and 512.
+        HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT: The operands above that
+            are live.
+        RADIX_BITS: Bits of a radix digit.
+        NUM_WARPS: Warps of the program.
+        REGION: LDS entries a warp holds, a power of two above ``SEGMENT``.
+        SEGMENT: Columns a warp scans a step.
+        VEC: The row capacity is a multiple of four columns (vector loads).
+        CACHE: The cache modifier of the loads of ``logits`` and ``ids``
+            ("" or ".cv": past the caches, for scores written in the same
+            launch). With ".cv" the stores of ``row_out`` and ``row_lens``
+            write through, for a reader in the same launch.
+        floor: Logits below it count as -inf.
     """
     BLOCK: gl.constexpr = 4 * 64 * NUM_WARPS
     BINS: gl.constexpr = 1 << RADIX_BITS
@@ -1237,7 +1377,6 @@ def gluon_dsv41_index_topk_select_gfx950(
     # Free picked-id slots hold the int64 maximum, so they rank after all ids.
     EMPTY_ID: gl.constexpr = 0x7FFFFFFFFFFFFFFF
 
-    pid = gl.program_id(0).to(gl.int64)
     q = pid // row_chunks
     row = logits + q * logits_stride
     if HAS_LIMITS:
@@ -1254,7 +1393,20 @@ def gluon_dsv41_index_topk_select_gfx950(
     ones = gl.full([BLOCK], 1, gl.int32, layout=L)
     d = gl.arange(0, BINS, layout=LBIN)
     pivot, above, remaining, pivot_size = _select_top_digit_pass(
-        row, width, take, hist_smem, ones, d, TOP, BLOCK, BINS, L, LBIN, VEC
+        row,
+        width,
+        take,
+        hist_smem,
+        ones,
+        d,
+        TOP,
+        BLOCK,
+        BINS,
+        L,
+        LBIN,
+        VEC,
+        CACHE,
+        floor,
     )
     count = above + remaining
     FLAT: gl.constexpr = NUM_WARPS * REGION
@@ -1284,6 +1436,8 @@ def gluon_dsv41_index_topk_select_gfx950(
             BINS,
             L,
             LBIN,
+            CACHE,
+            floor,
         )
         hist = hist_smem.load(LBIN)
         bin_size = gl.sum(gl.where(d == (prefix & (BINS - 1)).to(gl.int32), hist, 0), 0)
@@ -1312,7 +1466,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     for c0 in range(0, seg, SEGMENT):
         col = start + c0 + lane
         group = (start + c0 + (lane // 4) * 4) if VEC else col
-        values = gl.load(row + col, mask=group < end, other=-float("inf"))
+        values = _select_values(row, col, group < end, floor, CACHE)
         values = gl.where(col < end, values, -float("inf"))
         key = _select_order_key(values)
         hit = (values > -float("inf")) & ((key >> shift) >= prefix)
@@ -1337,7 +1491,7 @@ def gluon_dsv41_index_topk_select_gfx950(
         for c0 in range(0, seg, SEGMENT):
             col = start + c0 + lane
             group = (start + c0 + (lane // 4) * 4) if VEC else col
-            values = gl.load(row + col, mask=group < end, other=-float("inf"))
+            values = _select_values(row, col, group < end, floor, CACHE)
             values = gl.where(col < end, values, -float("inf"))
             key = _select_order_key(values)
             hit = (values > -float("inf")) & ((key >> shift) >= prefix)
@@ -1409,7 +1563,7 @@ def gluon_dsv41_index_topk_select_gfx950(
         rank = gl.cumsum(picked, 0) - picked
         if HAS_CANDIDATES or HAS_IDS:
             if HAS_IDS:
-                logical = gl.load(ids + q * ids_stride + col, mask=pick, other=-1).to(
+                logical = _select_load(ids + q * ids_stride, col, pick, -1, CACHE).to(
                     gl.int64
                 )
             else:
@@ -1429,7 +1583,7 @@ def gluon_dsv41_index_topk_select_gfx950(
                 axis=0,
             )
         else:
-            gl.store(out + rank, col, mask=pick)
+            _select_store(out + rank, col, pick, CACHE)
     else:
         # Fallback: three-pass MSD radix select over the row. After each pass,
         # ``prefix`` holds the fixed high bits of the K-th key, ``remaining``
@@ -1452,6 +1606,8 @@ def gluon_dsv41_index_topk_select_gfx950(
             BINS,
             L,
             LBIN,
+            CACHE,
+            floor,
         )
         prefix, above, remaining = _select_radix_pass(
             row,
@@ -1470,6 +1626,8 @@ def gluon_dsv41_index_topk_select_gfx950(
             BINS,
             L,
             LBIN,
+            CACHE,
+            floor,
         )
         threshold = prefix
         # Column-order compaction: keys above the threshold plus the first
@@ -1482,7 +1640,7 @@ def gluon_dsv41_index_topk_select_gfx950(
         n_ties = 0
         for c0 in range(0, width, BLOCK):
             col = c0 + gl.arange(0, BLOCK, layout=L)
-            values = gl.load(row + col, mask=col < width, other=-float("inf"))
+            values = _select_values(row, col, col < width, floor, CACHE)
             key = _select_order_key(values)
             live = values > -float("inf")
             is_above = live & (key > threshold)
@@ -1493,8 +1651,8 @@ def gluon_dsv41_index_topk_select_gfx950(
             take_it = is_above | (is_tie & (ties_before < remaining))
             slot = n_above + (before & 0xFFFF) + gl.minimum(ties_before, remaining)
             if HAS_IDS:
-                logical = gl.load(
-                    ids + q * ids_stride + col, mask=take_it, other=-1
+                logical = _select_load(
+                    ids + q * ids_stride, col, take_it, -1, CACHE
                 ).to(gl.int64)
             elif HAS_CANDIDATES:
                 block = gl.load(
@@ -1536,13 +1694,14 @@ def gluon_dsv41_index_topk_select_gfx950(
                     (gl.expand_dims(other, 0) < gl.expand_dims(mine, 1)).to(gl.int32),
                     axis=1,
                 )
-        gl.store(out + rank, mine.to(gl.int32), mask=i < count)
-    gl.store(
+        _select_store(out + rank, mine.to(gl.int32), i < count, CACHE)
+    _select_store(
         out + i,
         gl.full([TOPK], -1, gl.int32, layout=LR),
-        mask=(i >= count) & (i < topk),
+        (i >= count) & (i < topk),
+        CACHE,
     )
-    gl.store(row_lens + pid, count)
+    _select_store(row_lens + pid, count, None, CACHE)
 
 
 def launch_gluon_dsv41_index_topk_select_gfx950(

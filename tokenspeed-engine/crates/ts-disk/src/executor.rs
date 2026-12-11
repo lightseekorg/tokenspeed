@@ -22,9 +22,10 @@
 //! the chosen backend.
 
 use std::{
+    collections::BTreeMap,
     io,
     os::fd::{FromRawFd, OwnedFd},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -44,6 +45,9 @@ pub(crate) const PIECE_BYTES: usize = 1 << 30;
 // Apply io_uring's fixed-buffer limit at startup so both backends accept
 // the same piece tables.
 const MAX_PIECES: usize = 16_384;
+// Default read request split cap (1 MiB) so single-stream reads keep multiple
+// NVMe flash dies active while writes coalesce up to `config.max_io_bytes`.
+const DEFAULT_READ_MAX_IO_BYTES: usize = 1 << 20;
 
 /// How jobs reach the device. Chosen explicitly: io_uring needs a kernel and
 /// a seccomp policy that allow it.
@@ -53,6 +57,18 @@ pub enum Backend {
     IoUring,
     /// A pool of threads calling `pread`/`pwrite`.
     Psync,
+}
+
+/// How the ring registered its buffers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RegistrationMode {
+    /// The caller's buffers were registered directly.
+    Fixed,
+    /// A separate anonymous mapping was registered to stage requests.
+    BounceFixed,
+    /// No fixed buffers (psync or ordinary O_DIRECT).
+    #[default]
+    Unregistered,
 }
 
 /// Which way a job moves bytes.
@@ -204,6 +220,10 @@ pub struct Stats {
     pub failed_jobs: u64,
     /// Jobs cancelled.
     pub cancelled_jobs: u64,
+    /// Fixed buffer registration selected at startup.
+    pub uring_registration_mode: RegistrationMode,
+    /// Bytes actually copied to or from a bounce buffer.
+    pub actual_bounce_io_bytes_total: u64,
 }
 
 /// How the executor runs. Every field is explicit.
@@ -378,19 +398,46 @@ impl Pieces {
         (address < end).then_some((index, end))
     }
 
-    /// Cut `io` into requests of at most `max_io_bytes` that each stay in
-    /// one piece; None when part of it is not registered.
-    pub(crate) fn split(
+    /// Append requests of at most `max_io_bytes` that each stay in one piece,
+    /// coalescing contiguous `(file_offset, address)` spans across consecutive
+    /// whole `Io`s in the same piece; returns `None` when part of `io` is
+    /// outside registered memory.
+    pub(crate) fn split_into(
         &self,
         io: Io,
         io_index: usize,
         direction: Direction,
         max_io_bytes: usize,
-    ) -> Option<Vec<Chunk>> {
-        let mut chunks = Vec::new();
+        chunks: &mut Vec<Chunk>,
+        coalesced_spans: &mut BTreeMap<usize, usize>,
+    ) -> Option<()> {
+        let (first_piece_idx, first_end) = self.find(io.address)?;
+        let first_piece = u16::try_from(first_piece_idx).expect("pieces fit u16");
+        // Coalesce `io` into `prev` only when both `prev` and `io` are whole
+        // `Io` rows in the same registered piece and fit within `max_io_bytes`.
+        // This keeps every coalesced chunk aligned to exact `Job::ios` row
+        // boundaries so a failed coalesced read can split back per row.
+        let prev_is_whole = chunks.len() < 2
+            || chunks[chunks.len() - 2].io_index != chunks[chunks.len() - 1].io_index;
+        if prev_is_whole && io.len <= first_end - io.address {
+            if let Some(prev) = chunks.last_mut() {
+                let prev_count = coalesced_spans.get(&prev.io_index).copied().unwrap_or(1);
+                if prev.io_index + prev_count == io_index
+                    && prev.piece == first_piece
+                    && io.len <= max_io_bytes - prev.len
+                    && prev.file_offset + prev.len as u64 == io.file_offset
+                    && prev.address + prev.len == io.address
+                {
+                    prev.len += io.len;
+                    coalesced_spans.insert(prev.io_index, prev_count + 1);
+                    return Some(());
+                }
+            }
+        }
         let (mut file_offset, mut address, mut remaining) = (io.file_offset, io.address, io.len);
         while remaining > 0 {
             let (index, end) = self.find(address)?;
+            let piece = u16::try_from(index).expect("pieces fit u16");
             let len = remaining.min(end - address).min(max_io_bytes);
             chunks.push(Chunk {
                 job: 0,
@@ -399,12 +446,35 @@ impl Pieces {
                 file_offset,
                 address,
                 len,
-                piece: u16::try_from(index).expect("pieces fit u16"),
+                piece,
             });
             file_offset += len as u64;
             address += len;
             remaining -= len;
         }
+        Some(())
+    }
+
+    /// Cut `io` into requests of at most `max_io_bytes` that each stay in
+    /// one piece; None when part of it is not registered.
+    #[cfg(test)]
+    pub(crate) fn split(
+        &self,
+        io: Io,
+        io_index: usize,
+        direction: Direction,
+        max_io_bytes: usize,
+    ) -> Option<Vec<Chunk>> {
+        let mut chunks = Vec::new();
+        let mut spans = BTreeMap::new();
+        self.split_into(
+            io,
+            io_index,
+            direction,
+            max_io_bytes,
+            &mut chunks,
+            &mut spans,
+        )?;
         Some(chunks)
     }
 }
@@ -414,7 +484,9 @@ pub struct Executor {
     shared: Arc<Shared>,
     pieces: Pieces,
     file_size: u64,
-    max_io_bytes: usize,
+    read_max_io_bytes: usize,
+    write_max_io_bytes: usize,
+    registration_mode: RegistrationMode,
     lifecycle: Arc<Lifecycle>,
 }
 
@@ -441,6 +513,19 @@ struct LifecycleState {
 #[cfg(test)]
 thread_local! {
     static FAIL_SPAWN_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_spawn_name(name: Option<String>) {
+    FAIL_SPAWN_NAME.with(|target| *target.borrow_mut() = name);
+}
+
+#[cfg(test)]
+pub(crate) fn check_fail_spawn(name: &str) -> io::Result<()> {
+    if FAIL_SPAWN_NAME.with(|target| target.borrow().as_deref() == Some(name)) {
+        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    Ok(())
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -489,6 +574,11 @@ impl Executor {
                 "write_bytes_per_second must be positive",
             ));
         }
+        let read_max_io_bytes = resolve_read_max_io_bytes(config.max_io_bytes)?;
+        let bounce_workers = match config.backend {
+            Backend::IoUring => crate::bounce::worker_count()?,
+            Backend::Psync => 0,
+        };
         let pieces = Pieces::new(memory)?;
         if pieces
             .iter()
@@ -505,16 +595,17 @@ impl Executor {
             Backend::IoUring => Some(new_eventfd().map_err(StartError::Ring)?),
             Backend::Psync => None,
         };
-        let executor = Self::new(
+        let mut executor = Self::with_split_limits(
             Arc::new(Shared::new(limits, eventfd)),
             pieces,
             file.size(),
+            read_max_io_bytes,
             config.max_io_bytes,
         );
         // Spawn the pacer first so thread exhaustion fails before registering
         // fixed buffers. On any failure below, zero jobs have been submitted,
         // so join already-spawned threads directly instead of spawning a reaper.
-        let started = (|| -> Result<(), StartError> {
+        let started = (|| -> Result<RegistrationMode, StartError> {
             let rate = config.write_bytes_per_second;
             let max_io_bytes = config.max_io_bytes;
             executor.spawn("ts-disk-pacer".to_owned(), move |shared| {
@@ -522,30 +613,46 @@ impl Executor {
             })?;
             match config.backend {
                 Backend::IoUring => {
-                    let ring = uring::Ring::new(
+                    let mut ring = uring::Ring::new_with_workers(
                         &file,
                         &executor.pieces,
                         config.queue_depth,
                         config.max_io_bytes,
+                        bounce_workers,
                     )
                     .map_err(StartError::Ring)?;
+                    ring.ensure_copy_pool(&executor.shared)
+                        .map_err(StartError::Thread)?;
+                    let mode = ring.registration_mode();
                     executor.spawn_ring(file, ring)?;
+                    Ok(mode)
                 }
                 Backend::Psync => {
                     let max_io_bytes = config.max_io_bytes;
                     for index in 0..config.queue_depth {
                         let file = file.clone();
                         executor.spawn(format!("ts-disk-io-{index}"), move |shared| {
-                            psync::run(shared, &file, max_io_bytes);
+                            let file = RingFile {
+                                file: Some(file),
+                                shared,
+                            };
+                            psync::run(
+                                shared,
+                                file.file.as_ref().expect("worker holds disk file"),
+                                max_io_bytes,
+                            );
                         })?;
                     }
+                    Ok(RegistrationMode::Unregistered)
                 }
             }
-            Ok(())
         })();
-        if let Err(error) = started {
-            executor.abort_start();
-            return Err(error);
+        match started {
+            Ok(mode) => executor.registration_mode = mode,
+            Err(error) => {
+                executor.abort_start();
+                return Err(error);
+            }
         }
         Ok(executor)
     }
@@ -597,17 +704,36 @@ impl Executor {
         state.leases.push(Box::new(lease));
     }
 
+    #[cfg(test)]
     pub(super) fn new(
         shared: Arc<Shared>,
         pieces: Pieces,
         file_size: u64,
         max_io_bytes: usize,
     ) -> Self {
+        Self::with_split_limits(
+            shared,
+            pieces,
+            file_size,
+            max_io_bytes.min(DEFAULT_READ_MAX_IO_BYTES),
+            max_io_bytes,
+        )
+    }
+
+    fn with_split_limits(
+        shared: Arc<Shared>,
+        pieces: Pieces,
+        file_size: u64,
+        read_max_io_bytes: usize,
+        write_max_io_bytes: usize,
+    ) -> Self {
         Self {
             shared,
             pieces,
             file_size,
-            max_io_bytes,
+            read_max_io_bytes,
+            write_max_io_bytes,
+            registration_mode: RegistrationMode::Unregistered,
             lifecycle: Arc::new(Lifecycle::default()),
         }
     }
@@ -635,11 +761,7 @@ impl Executor {
         run: impl FnOnce(&Arc<Shared>) + Send + 'static,
     ) -> Result<(), StartError> {
         #[cfg(test)]
-        if FAIL_SPAWN_NAME.with(|target| target.borrow().as_deref() == Some(name.as_str())) {
-            return Err(StartError::Thread(io::Error::from_raw_os_error(
-                libc::EAGAIN,
-            )));
-        }
+        check_fail_spawn(&name).map_err(StartError::Thread)?;
         let shared = self.shared.clone();
         let lifecycle = self.lifecycle.clone();
         let mut state = self.lifecycle.state.lock();
@@ -666,13 +788,25 @@ impl Executor {
         job: Job,
         done: impl FnOnce(JobReport) + Send + 'static,
     ) -> Result<JobId, SubmitError> {
-        let chunks = self.split_job(&job)?;
+        let (chunks, coalesced_spans) = self.split_job(&job)?;
+        let coalesced_ios = if !coalesced_spans.is_empty() {
+            job.ios
+        } else {
+            Vec::new()
+        };
         let mut queues = self.shared.queues.lock();
         if queues.closing() {
             drop(queues);
             return Err(SubmitError::Closed);
         }
-        let id = queues.admit(job.direction, chunks, Box::new(done), Instant::now());
+        let id = queues.admit_with_coalescing(
+            job.direction,
+            chunks,
+            coalesced_ios,
+            coalesced_spans,
+            Box::new(done),
+            Instant::now(),
+        );
         drop(queues);
         self.shared.wake();
         Ok(JobId(id))
@@ -697,8 +831,19 @@ impl Executor {
         let prepared = jobs
             .into_iter()
             .map(|(job, done)| {
-                let chunks = self.split_job(&job)?;
-                Ok((job.direction, chunks, Box::new(done) as dispatch::Done))
+                let (chunks, coalesced_spans) = self.split_job(&job)?;
+                let coalesced_ios = if !coalesced_spans.is_empty() {
+                    job.ios
+                } else {
+                    Vec::new()
+                };
+                Ok((
+                    job.direction,
+                    chunks,
+                    coalesced_ios,
+                    coalesced_spans,
+                    Box::new(done) as dispatch::Done,
+                ))
             })
             .collect::<Result<Vec<_>, SubmitError>>()?;
         if prepared.is_empty() {
@@ -711,19 +856,31 @@ impl Executor {
             return Err(SubmitError::Closed);
         }
         let now = Instant::now();
-        for (direction, chunks, done) in prepared {
-            submitted.push(JobId(queues.admit(direction, chunks, done, now)));
+        for (direction, chunks, coalesced_ios, coalesced_spans, done) in prepared {
+            submitted.push(JobId(queues.admit_with_coalescing(
+                direction,
+                chunks,
+                coalesced_ios,
+                coalesced_spans,
+                done,
+                now,
+            )));
         }
         drop(queues);
         self.shared.wake();
         Ok(submitted)
     }
 
-    fn split_job(&self, job: &Job) -> Result<Vec<Chunk>, SubmitError> {
+    fn split_job(&self, job: &Job) -> Result<(Vec<Chunk>, BTreeMap<usize, usize>), SubmitError> {
         if job.ios.is_empty() {
             return Err(SubmitError::Empty);
         }
+        let max_io_bytes = match job.direction {
+            Direction::Read => self.read_max_io_bytes,
+            Direction::Write => self.write_max_io_bytes,
+        };
         let mut chunks = Vec::with_capacity(job.ios.len());
+        let mut coalesced_spans = BTreeMap::new();
         for (io_index, &io) in job.ios.iter().enumerate() {
             if io.len == 0
                 || io.file_offset % ALIGNMENT as u64 != 0
@@ -739,13 +896,18 @@ impl Executor {
             {
                 return Err(SubmitError::PastFile(io));
             }
-            let split = self
-                .pieces
-                .split(io, io_index, job.direction, self.max_io_bytes)
+            self.pieces
+                .split_into(
+                    io,
+                    io_index,
+                    job.direction,
+                    max_io_bytes,
+                    &mut chunks,
+                    &mut coalesced_spans,
+                )
                 .ok_or(SubmitError::Unregistered(io))?;
-            chunks.extend(split);
         }
-        Ok(chunks)
+        Ok((chunks, coalesced_spans))
     }
 
     /// Issue no more of `job`. It still reports, with
@@ -789,7 +951,11 @@ impl Executor {
 
     /// What the executor did so far.
     pub fn stats(&self) -> Stats {
-        self.shared.queues.lock().stats()
+        Stats {
+            uring_registration_mode: self.registration_mode,
+            actual_bounce_io_bytes_total: self.shared.bounce_bytes.load(Ordering::Relaxed),
+            ..self.shared.queues.lock().stats()
+        }
     }
 
     /// Whether the executor stopped accepting I/O due to a Disk fault.
@@ -1230,6 +1396,35 @@ impl Drop for Executor {
             }
         }
     }
+}
+
+fn resolve_read_max_io_bytes(max_io_bytes: usize) -> Result<usize, StartError> {
+    parse_read_max_io_bytes(
+        max_io_bytes,
+        std::env::var_os("TOKENSPEED_DISK_READ_MAX_IO_BYTES").as_deref(),
+    )
+}
+
+fn parse_read_max_io_bytes(
+    max_io_bytes: usize,
+    raw: Option<&std::ffi::OsStr>,
+) -> Result<usize, StartError> {
+    let Some(value) = raw else {
+        return Ok(max_io_bytes.min(DEFAULT_READ_MAX_IO_BYTES));
+    };
+    let bytes = value
+        .to_str()
+        .and_then(|text| text.parse::<usize>().ok())
+        .filter(|&bytes| bytes > 0 && bytes <= PIECE_BYTES && bytes % ALIGNMENT == 0)
+        .ok_or(StartError::Config(
+            "TOKENSPEED_DISK_READ_MAX_IO_BYTES must be a positive multiple of 4096 up to 1 GiB",
+        ))?;
+    if bytes > max_io_bytes {
+        return Err(StartError::Config(
+            "TOKENSPEED_DISK_READ_MAX_IO_BYTES must not exceed max_io_bytes",
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn new_eventfd() -> io::Result<OwnedFd> {
@@ -1738,10 +1933,13 @@ mod tests {
         let dir = std::env::var_os("TS_DISK_TEST_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let path = dir.join(format!("ts-disk-start-hole-{}", std::process::id()));
-        let files = [Backend::IoUring, Backend::Psync]
-            .map(|backend| (backend, DiskFile::create(&path, ALIGNMENT as u64).unwrap()));
-        std::fs::remove_file(&path).unwrap();
+        let files =
+            [(Backend::IoUring, "uring"), (Backend::Psync, "psync")].map(|(backend, tag)| {
+                let path = dir.join(format!("ts-disk-start-hole-{tag}-{}", std::process::id()));
+                let file = DiskFile::create(&path, ALIGNMENT as u64).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                (backend, file)
+            });
         // SAFETY: this is the upper half of the reservation we own.
         assert_eq!(
             unsafe { libc::munmap(base.cast::<u8>().add(HALF).cast(), HALF) },
@@ -1788,13 +1986,111 @@ mod tests {
             let file = DiskFile::create(&path, ALIGNMENT as u64).unwrap();
             std::fs::remove_file(&path).unwrap();
             let _reset = ResetHook;
-            FAIL_SPAWN_NAME.with(|target| *target.borrow_mut() = Some(fail_on.to_owned()));
+            set_fail_spawn_name(Some(fail_on.to_owned()));
             let mut config = start_config(backend);
             config.queue_depth = queue_depth;
             let err = Executor::start(file, &[(memory.address(), memory.size())], config)
                 .err()
                 .expect("start must fail on injected thread EAGAIN");
             assert!(matches!(err, StartError::Thread(_)));
+        }
+
+        // Eager `CopyPool` startup when a piece requires bounce I/O at
+        // registration: failing mid-CopyPool or on `ts-disk-uring` afterwards
+        // joins already-spawned threads and releases `DiskFile`'s exclusive flock.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let bounce_mem = crate::memory::Memory::map(page_size.max(ALIGNMENT)).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::mprotect(
+                    bounce_mem.address() as *mut libc::c_void,
+                    bounce_mem.size(),
+                    libc::PROT_READ,
+                )
+            },
+            0
+        );
+        let bounce_path = dir.join(format!(
+            "ts-disk-start-bounce-rollback-{}",
+            std::process::id()
+        ));
+        for fail_on in ["ts-disk-copy-1", "ts-disk-uring"] {
+            use std::os::fd::{FromRawFd, OwnedFd};
+
+            let _fixed = crate::uring::FIXED_BUFFER_TESTS.lock();
+            let file = DiskFile::create(&bounce_path, ALIGNMENT as u64).unwrap();
+            // Simulate a fork-only child inheriting the open file description.
+            // SAFETY: `file.raw_fd()` is a live open descriptor.
+            let dup_fd = unsafe { libc::dup(file.raw_fd()) };
+            assert!(dup_fd >= 0);
+            // SAFETY: `dup` returned a new owned descriptor.
+            let _inherited = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+            let _reset = ResetHook;
+            set_fail_spawn_name(Some(fail_on.to_owned()));
+            let mut config = start_config(Backend::IoUring);
+            config.queue_depth = 2;
+            let err = Executor::start(file, &[(bounce_mem.address(), bounce_mem.size())], config)
+                .err()
+                .expect("start must fail on injected bounce/ring thread EAGAIN");
+            assert!(matches!(err, StartError::Thread(_)));
+            // Re-acquiring the exclusive flock on the same path while `_inherited`
+            // stays open proves rollback dropped `Ring`, `CopyPool`, and `DiskFile`
+            // and explicitly executed `flock(LOCK_UN)`.
+            let relocked = DiskFile::create(&bounce_path, ALIGNMENT as u64).unwrap();
+            drop(relocked);
+            drop(_inherited);
+        }
+        let _ = std::fs::remove_file(&bounce_path);
+
+        // Clean proven-retirement close unlocks even while an inherited open
+        // file description stays open; unretired RingFile teardown preserves
+        // the exclusive lock so another instance cannot reopen the backing file.
+        {
+            use std::os::fd::{FromRawFd, OwnedFd};
+
+            let clean_path = dir.join(format!(
+                "ts-disk-clean-unlock-inherited-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&clean_path);
+            let file = DiskFile::create(&clean_path, ALIGNMENT as u64).unwrap();
+            // SAFETY: `file.raw_fd()` is a live open descriptor.
+            let dup_fd = unsafe { libc::dup(file.raw_fd()) };
+            assert!(dup_fd >= 0);
+            // SAFETY: `dup` returned a new owned descriptor.
+            let _inherited = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+            let executor = Executor::start(
+                file,
+                &[(memory.address(), memory.size())],
+                start_config(Backend::Psync),
+            )
+            .unwrap();
+            assert_eq!(executor.close(Duration::from_secs(5)), Ok(()));
+            // Clean close unlocked the open file description even with `_inherited` open.
+            let reopened = DiskFile::create(&clean_path, ALIGNMENT as u64).unwrap();
+            drop(reopened);
+            drop(_inherited);
+
+            // Unretired teardown preserves the lock on the leaked DiskFile.
+            let unretired_file = Arc::new(DiskFile::create(&clean_path, ALIGNMENT as u64).unwrap());
+            let shared = Arc::new(Shared::new(
+                Limits {
+                    depth: 1,
+                    write_depth: 1,
+                },
+                None,
+            ));
+            shared.mark_unretired();
+            let guard = RingFile {
+                file: Some(unretired_file),
+                shared: &shared,
+            };
+            drop(guard);
+            assert!(matches!(
+                DiskFile::create(&clean_path, ALIGNMENT as u64),
+                Err(crate::FileError::Lock { .. })
+            ));
+            let _ = std::fs::remove_file(&clean_path);
         }
 
         // Also verify abort_start joins directly even when reaper spawn would fail.
@@ -1908,5 +2204,267 @@ mod tests {
             "reaper waited on CloseOnDrop: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn split_job_coalesces_adjacent_ios_within_piece_and_caps_reads_at_one_mib() {
+        const MIB: usize = 1 << 20;
+        const Q: usize = 256 * 1024;
+        const BLOCK: usize = 16 * 1024;
+        let base = 1 << 30;
+        let pieces = Pieces::new(&[(base, 16 * MIB)]).unwrap();
+        let shared = Arc::new(Shared::new(
+            Limits {
+                depth: 4,
+                write_depth: 2,
+            },
+            None,
+        ));
+        let executor = Executor::new(shared, pieces, (16 * MIB) as u64, 4 * MIB);
+        let io = |off: usize, addr: usize, len: usize| Io {
+            file_offset: off as u64,
+            address: addr,
+            len,
+        };
+        let shape = |chunks: &[Chunk]| {
+            chunks
+                .iter()
+                .map(|c| (c.io_index, c.file_offset, c.address - base, c.len))
+                .collect::<Vec<_>>()
+        };
+
+        // 256 x 16 KiB adjacent `Io`s via `split_job` coalesce into 4 x 1 MiB
+        // read chunks and 1 x 4 MiB write chunk, tracking exact row spans.
+        let small_ios: Vec<_> = (0..256)
+            .map(|i| io(i * BLOCK, base + i * BLOCK, BLOCK))
+            .collect();
+        let (read_chunks, read_spans) = executor
+            .split_job(&Job {
+                direction: Direction::Read,
+                ios: small_ios.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            shape(&read_chunks),
+            (0..4)
+                .map(|i| (i * 64, (i * MIB) as u64, i * MIB, MIB))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read_spans,
+            BTreeMap::from([(0, 64), (64, 64), (128, 64), (192, 64)])
+        );
+
+        let (write_chunks, write_spans) = executor
+            .split_job(&Job {
+                direction: Direction::Write,
+                ios: small_ios,
+            })
+            .unwrap();
+        assert_eq!(shape(&write_chunks), vec![(0, 0, 0, 4 * MIB)]);
+        assert_eq!(write_spans, BTreeMap::from([(0, 256)]));
+
+        // Single-row reads split at 1 MiB while writes split at `write_max_io_bytes` (4 MiB).
+        let (single_read, spans) = executor
+            .split_job(&Job {
+                direction: Direction::Read,
+                ios: vec![io(0, base, 2 * MIB + 2 * Q)],
+            })
+            .unwrap();
+        assert_eq!(
+            shape(&single_read),
+            vec![
+                (0, 0, 0, MIB),
+                (0, MIB as u64, MIB, MIB),
+                (0, (2 * MIB) as u64, 2 * MIB, 2 * Q),
+            ]
+        );
+        assert!(spans.is_empty());
+        let (single_write, spans) = executor
+            .split_job(&Job {
+                direction: Direction::Write,
+                ios: vec![io(0, base, 6 * MIB)],
+            })
+            .unwrap();
+        assert_eq!(
+            shape(&single_write),
+            vec![(0, 0, 0, 4 * MIB), (0, (4 * MIB) as u64, 4 * MIB, 2 * MIB)]
+        );
+        assert!(spans.is_empty());
+
+        // Split-row tail does not merge with a following adjacent `Io`, and
+        // disjoint offsets never coalesce.
+        let (after_split, spans) = executor
+            .split_job(&Job {
+                direction: Direction::Read,
+                ios: vec![
+                    io(0, base, MIB + Q),
+                    io(MIB + Q, base + MIB + Q, Q),
+                    io(MIB + 2 * Q, base + MIB + 2 * Q, Q),
+                ],
+            })
+            .unwrap();
+        assert_eq!(
+            shape(&after_split),
+            vec![
+                (0, 0, 0, MIB),
+                (0, MIB as u64, MIB, Q),
+                (1, (MIB + Q) as u64, MIB + Q, 2 * Q),
+            ]
+        );
+        assert_eq!(spans, BTreeMap::from([(1, 2)]));
+
+        let (disjoint, spans) = executor
+            .split_job(&Job {
+                direction: Direction::Write,
+                ios: vec![
+                    io(0, base, ALIGNMENT),
+                    io(2 * ALIGNMENT, base + ALIGNMENT, ALIGNMENT),
+                ],
+            })
+            .unwrap();
+        assert_eq!(disjoint.len(), 2);
+        assert!(spans.is_empty());
+
+        // Adjacent `Io`s across a 1 GiB piece boundary stay split across pieces.
+        let two_base = 1 << 40;
+        let two_pieces = Pieces::new(&[(two_base, PIECE_BYTES + MIB)]).unwrap();
+        let mut cross = Vec::new();
+        let mut cross_spans = BTreeMap::new();
+        for (idx, (off, addr_off, len)) in
+            [(0, PIECE_BYTES - 2 * Q, 2 * Q), (2 * Q, PIECE_BYTES, 2 * Q)]
+                .into_iter()
+                .enumerate()
+        {
+            two_pieces
+                .split_into(
+                    io(off, two_base + addr_off, len),
+                    idx,
+                    Direction::Read,
+                    MIB,
+                    &mut cross,
+                    &mut cross_spans,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            cross
+                .iter()
+                .map(|c| (c.io_index, c.piece, c.file_offset, c.len))
+                .collect::<Vec<_>>(),
+            vec![(0, 0, 0, 2 * Q), (1, 1, (2 * Q) as u64, 2 * Q)]
+        );
+        assert!(cross_spans.is_empty());
+
+        assert_eq!(parse_read_max_io_bytes(4 * MIB, None).unwrap(), MIB);
+        assert_eq!(
+            parse_read_max_io_bytes(4 * MIB, Some(std::ffi::OsStr::new("2097152"))).unwrap(),
+            2 * MIB
+        );
+        assert!(matches!(
+            parse_read_max_io_bytes(MIB, Some(std::ffi::OsStr::new("4194304"))),
+            Err(StartError::Config(
+                "TOKENSPEED_DISK_READ_MAX_IO_BYTES must not exceed max_io_bytes"
+            ))
+        ));
+        assert!(parse_read_max_io_bytes(4 * MIB, Some(std::ffi::OsStr::new("500"))).is_err());
+    }
+
+    #[test]
+    fn coalesced_read_isolates_middle_efault_row_across_backends() {
+        const MIB: usize = 1 << 20;
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let block = (16 * 1024).max(page_size);
+        let row_count = MIB / block;
+        let bad_row = row_count / 2;
+        let bad_off = bad_row * block;
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+
+        for backend in [Backend::IoUring, Backend::Psync] {
+            let _fixed =
+                (backend == Backend::IoUring).then(|| crate::uring::FIXED_BUFFER_TESTS.lock());
+            let path = dir.join(format!(
+                "ts-disk-coalesce-efault-{backend:?}-{}",
+                std::process::id()
+            ));
+            let file = DiskFile::create(&path, MIB as u64).unwrap();
+            let expected: Vec<u8> = (0..MIB)
+                .map(|i| (i.wrapping_mul(37).wrapping_add(i >> 11)) as u8)
+                .collect();
+            std::fs::write(&path, &expected).unwrap();
+            let memory = crate::memory::Memory::map(MIB).unwrap();
+            let base = memory.address();
+            // Protect the middle row before `Executor::start` so `io_uring`
+            // probes the mixed RW/RO piece onto bounce (instead of pinning RW
+            // pages beforehand) and both backends surface real `EFAULT` on it.
+            assert_eq!(
+                unsafe {
+                    libc::mprotect(
+                        (base + bad_off) as *mut libc::c_void,
+                        block,
+                        libc::PROT_READ,
+                    )
+                },
+                0
+            );
+            let executor = Executor::start(
+                file,
+                &[(base, memory.size())],
+                ExecutorConfig {
+                    backend,
+                    queue_depth: 8,
+                    write_queue_depth: 4,
+                    max_io_bytes: MIB,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap();
+
+            let ios: Vec<_> = (0..row_count)
+                .map(|i| Io {
+                    file_offset: (i * block) as u64,
+                    address: base + i * block,
+                    len: block,
+                })
+                .collect();
+            let (tx, rx) = mpsc::channel();
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Read,
+                        ios,
+                    },
+                    move |rep| tx.send(rep).unwrap(),
+                )
+                .unwrap();
+            let rep = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(
+                unsafe {
+                    libc::mprotect(
+                        (base + bad_off) as *mut libc::c_void,
+                        block,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    )
+                },
+                0
+            );
+            assert_eq!(rep.outcome, Err(IoError::Os(libc::EFAULT)));
+            assert!(!executor.degraded());
+            let mut want = vec![RowOutcome::Ok; row_count];
+            want[bad_row] = RowOutcome::Skipped;
+            assert_eq!(rep.rows, want);
+            let mut actual = vec![0u8; MIB];
+            memory.read_at(0, &mut actual);
+            for row in 0..row_count {
+                if row != bad_row {
+                    let lo = row * block;
+                    assert_eq!(&actual[lo..lo + block], &expected[lo..lo + block]);
+                }
+            }
+            executor.close(Duration::from_secs(30)).unwrap();
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

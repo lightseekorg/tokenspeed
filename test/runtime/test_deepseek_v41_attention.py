@@ -893,7 +893,131 @@ def test_attention_model_query_shards(monkeypatch, layer, lengths):
 
 
 @pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+@pytest.mark.parametrize("release", [False, True], ids=["reload", "release_resume"])
+def test_dense_projection_scale_reload_replays_gemm(release, monkeypatch):
+    from tokenspeed_kernel.ops.gemm import (
+        fp8_projection,
+        quantize_grouped_fp8_projection_input,
+    )
+
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    if release:
+        if os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1":
+            pytest.skip("requires an exclusively assigned Ascend memory saver")
+        pytest.importorskip("torch_npu_memory_saver")
+    monkeypatch.setitem(global_server_args_dict, "enable_memory_saver", release)
+    config = _config()
+    # The joint Q/KV projection requires N % 64 == 0 on Ascend.
+    config.q_lora_rank = 64
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            0,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.0.attn",
+            aux_stream=None,
+        )
+    layer = attn.wq_a_wkv
+    method = layer.quant_method
+    saver = TorchMemorySaverAdapter.create(release, device="npu")
+    with torch.no_grad():
+        layer.weight.fill_(1)
+        layer.weight_scale_inv.fill_(127)
+        # Mirror WeightLoader's outer region during the initial post-load hook.
+        # A second nested allocation scope fails on NPU memory saver.
+        with saver.region(tag="weights", enable_cpu_backup=True):
+            method.prepare_weight_scales(layer)
+        cached = method.projection_weight_scales
+        rows, width = layer.weight.shape
+        assert cached.stride() == (1, rows)
+        address = cached.data_ptr()
+        x = torch.ones((3, 1, width), dtype=torch.bfloat16, device="npu")
+        codes, sf = quantize_grouped_fp8_projection_input(x)
+        codes, sf = codes.squeeze(1), sf.squeeze(1)
+
+        def project():
+            return fp8_projection(
+                codes, sf, layer.weight, cached, None, plan=method.fp8_projection_plan
+            )
+
+        project()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            result = project()
+        try:
+            for exponent in (126, 128):
+                layer.weight_scale_inv.data = torch.full_like(
+                    layer.weight_scale_inv, exponent
+                )
+                method.prepare_weight_scales(layer)
+                assert method.projection_weight_scales.data_ptr() == address
+                if release:
+                    torch.npu.synchronize()
+                    saver.pause("weights")
+                    (region,) = (
+                        block
+                        for block in saver.stats()["blocks"]
+                        if 0 <= address - int(block["ptr"], 16) < block["aligned_bytes"]
+                    )
+                    assert region["backup_valid"] and not region["physical_live"]
+                    saver.resume("weights")
+                graph.replay()
+                expected = torch.full(
+                    (3, rows), width * 2.0 ** (exponent - 127), dtype=torch.bfloat16
+                )
+                torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+        finally:
+            if release:
+                saver.resume()
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+@pytest.mark.parametrize("layer_id", [0, 24])
+def test_standalone_query_refreshes_scales_without_a_joint_projection(layer_id):
+    config = _config()
+    config.q_lora_rank = 128
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            layer_id,
+            20,
+            v41_mxfp8_config(_quant()),
+            f"layers.{layer_id}.attn",
+            aux_stream=None,
+        )
+    # Layer 0 has no indexer. Layer 24's index projection is still unprepared.
+    main = attn.wq_b
+    method = main.quant_method
+    latent = torch.ones((3, config.q_lora_rank), dtype=torch.bfloat16, device="npu")
+    with torch.no_grad():
+        main.weight.copy_(torch.ones(main.weight.shape).to(torch.float8_e4m3fn))
+        main.weight_scale_inv.fill_(127)
+        method.prepare_weight_scales(main)
+        scales = method.projection_weight_scales
+        assert scales.stride() == (1, main.weight.shape[0])
+        attn.prepare_joint_query()
+        assert attn.joint_q_weight is None and attn.joint_q_scales is None
+        for exponent in (125, 128):
+            main.weight_scale_inv.data = torch.full_like(
+                main.weight_scale_inv, exponent
+            )
+            method.prepare_weight_scales(main)
+            assert method.projection_weight_scales.data_ptr() == scales.data_ptr()
+            projected, _ = main(latent, block_scale=None, output_dtype=None)
+            expected = torch.full_like(
+                projected, config.q_lora_rank * 2 ** (exponent - 127)
+            )
+            torch.testing.assert_close(projected.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
 def test_joint_query_matches_independent_projections_after_weight_reload():
+    from tokenspeed_kernel.ops.gemm import quantize_grouped_fp8_projection_input
+
     config = _config()
     config.q_lora_rank = 128
     with torch.device("npu"):
@@ -920,9 +1044,12 @@ def test_joint_query_matches_independent_projections_after_weight_reload():
         scale_ptr = attn.joint_q_scales.data_ptr()
         for exponent in (127, 125):
             # Simulate a loader replacing canonical storage on a later update.
+            layers[0].weight_scale_inv.fill_(exponent + 1)
             layers[1].weight_scale_inv.data = torch.full_like(
                 layers[1].weight_scale_inv, exponent
             )
+            for layer in layers:
+                layer.quant_method.prepare_weight_scales(layer)
             attn.prepare_joint_query()
             assert attn.joint_q_weight.data_ptr() == weight_ptr
             assert attn.joint_q_scales.data_ptr() == scale_ptr
@@ -933,11 +1060,26 @@ def test_joint_query_matches_independent_projections_after_weight_reload():
                     .npu()
                 )
                 main, index = attn._project_joint_query(latent)
+                codes, scale = quantize_grouped_fp8_projection_input(
+                    latent.unsqueeze(1)
+                )
+                prequantized = attn._project_joint_query(
+                    codes.squeeze(1), scale.squeeze(1).view(torch.uint8)
+                )
+                for got, expected in zip(prequantized, (main, index), strict=True):
+                    torch.testing.assert_close(
+                        got.cpu(), expected.cpu(), rtol=0, atol=0
+                    )
                 for layer, combined in zip(layers, (main, index), strict=True):
                     expected, _ = layer(latent, block_scale=None, output_dtype=None)
                     torch.testing.assert_close(
                         combined.cpu(), expected.cpu(), rtol=0, atol=0
                     )
+
+        # A rebuilt indexer with a different method cannot reuse a captured joint GEMM.
+        layers[1].quant_method = UnquantizedLinearMethod()
+        with pytest.raises(ValueError, match="joint Q projection layout changed"):
+            attn.prepare_joint_query()
 
 
 @pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")

@@ -71,6 +71,10 @@ from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
     plan_qsa_bf16_scratch,
 )
 from tokenspeed.runtime.layers.attention.qsa.metadata import QSALayout, QSASelection
+from tokenspeed.runtime.layers.attention.qsa.slot_expansion import (
+    physical_slots,
+    slots_for_attention,
+)
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 
 # Executed as a script by run_ci_suite: the test dir must be importable.
@@ -223,7 +227,7 @@ def _recipe(
         if speculative
         else None
     )
-    return recipe_class(
+    recipe_args = dict(
         server_args=SimpleNamespace(
             kv_offload_config=None,
             block_size=64,
@@ -235,7 +239,6 @@ def _recipe(
             mamba_ssm_dtype="float32",
             disaggregation_mode=role,
             enable_qsa_prefill_bf16_scratch=enabled,
-            qwen4_exp_flat_kv=False,
             chunked_prefill_size=chunk,
         ),
         model_config=SimpleNamespace(
@@ -255,6 +258,9 @@ def _recipe(
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "0")
+        return recipe_class(**recipe_args)
 
 
 @pytest.mark.parametrize(
@@ -557,10 +563,12 @@ def kernels(monkeypatch):
 
 def test_leaf_allocates_the_reserved_plan_once(kernels):
     root, router = _root(_config())
+    assert not root.uses_logical_qsa_prefill
     leaf = router.leaves[FULL_ATTENTION]
     plan = _plan(reads_fp8_cache=False)
     # Exactly the reserved bytes: the page map takes none of its own.
     assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes
+    assert not root.uses_logical_qsa_prefill
     scratch = leaf._bf16_scratch
     k_address = scratch.k.data_ptr()
     # Padded slots address scratch page 0, which the copy never writes.
@@ -577,7 +585,7 @@ def test_startup_checks_the_planned_bytes_against_the_allocation(kernels):
     root, _ = _root(_config())
     plan = _plan(reads_fp8_cache=False)
     kwargs = dict(
-        server_args=SimpleNamespace(speculative_num_draft_tokens=1),
+        verify_width=1,
         config=SimpleNamespace(
             max_bs=4, max_resident_requests=4, qcp_size=1, kvp_size=1
         ),
@@ -827,7 +835,9 @@ def test_direct_route_attends_the_fp8_cache_without_a_copy(kernels):
     root, router = _root(_config(heads=heads))
     plan = _plan(reads_fp8_cache=True, heads=heads)
     # Only the output is reserved.
+    assert not root.uses_logical_qsa_prefill
     assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes == 4096 * 24 * 256 * 2
+    assert root.uses_logical_qsa_prefill
     scratch = router.leaves[FULL_ATTENTION]._bf16_scratch
     forward = _Forward(router, [(1000, 1400), (0, 600), (37, 100)], seed=1, heads=heads)
     output = forward.run(root)
@@ -1273,6 +1283,7 @@ def test_direct_route_matches_the_scratch_route_bitwise(requests, shared):
 @pytest.mark.parametrize("heads", [(16, 2), (24, 2)])
 def test_large_logical_prefill_uses_grouped_attention_on_the_reserved_output(heads):
     from tokenspeed_kernel.ops.attention.qsa import QSASparseMetadata, QSAWorkspace
+    from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
 
     call = _GpuCall(
         _SEVERAL_REQUESTS, page_size=64, pool_pages=320, heads=heads, shared=7, seed=31
@@ -1296,12 +1307,26 @@ def test_large_logical_prefill_uses_grouped_attention_on_the_reserved_output(hea
         cu_query_lens=torch.tensor(call.offsets, dtype=torch.int32, device="cuda"),
     )
 
-    def attend(metadata):
+    slots = slots_for_attention(
+        call.selected_blocks,
+        ((call.positions + 1) // 4).to(torch.int32),
+        call.positions,
+        call.owners,
+        reserved,
+        call.page_size,
+        4,
+        2048,
+        enable_pdl=False,
+        defer_slots=True,
+        expand=qwen4_exp_qsa_selected_slots,
+    )
+
+    def attend(metadata, selected_slots):
         return scratch.attention(
             call.q,
             call.k,
             call.v,
-            call.selected,
+            selected_slots,
             page_table=reserved,
             seq_lens=call.seq_lens,
             lengths=call.lengths,
@@ -1310,7 +1335,7 @@ def test_large_logical_prefill_uses_grouped_attention_on_the_reserved_output(hea
         )
 
     with kernel_warmup(enabled=True):
-        assert attend(logical) is None
+        assert attend(logical, call.selected) is None
     torch.cuda.synchronize()
     live_bytes = torch.cuda.memory_allocated()
     with (
@@ -1319,18 +1344,31 @@ def test_large_logical_prefill_uses_grouped_attention_on_the_reserved_output(hea
             activities=[torch.profiler.ProfilerActivity.CUDA]
         ) as profile,
     ):
-        output = attend(logical)
+        output = attend(logical, slots)
         torch.cuda.synchronize()
     assert output is not None and output.data_ptr() == scratch.output.data_ptr()
     assert torch.cuda.memory_allocated() == live_bytes
     assert any(
         "_qsa_build_byte_union_kernel" in event.name for event in profile.events()
     )
+    assert not any("qwen4_exp_qsa_selected_slot" in e.name for e in profile.events())
     expected = call.bf16_reference()
     torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
     # Without logical offsets only 24 query heads have a physical-slot tactic.
-    with _kernel_test_utils().assert_no_cute_compile():
-        physical = attend(replace(logical, cu_query_lens=None))
+    physical_metadata = replace(logical, cu_query_lens=None)
+    with (
+        _kernel_test_utils().assert_no_cute_compile(),
+        torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as profile,
+    ):
+        physical = attend(physical_metadata, slots)
+        # A later consumer of the same layer must reuse the expansion.
+        materialized = physical_slots(slots)
+        torch.cuda.synchronize()
+    assert sum("qwen4_exp_qsa_selected_slot" in e.name for e in profile.events()) == 1
+    # The fixture exercises several padding sentinels in its preexpanded copy.
+    assert torch.equal(materialized.clamp_min(0), call.selected.clamp_min(0))
     if heads == (24, 2):
         assert torch.equal(_bits(physical), _bits(expected))
     else:

@@ -71,6 +71,7 @@ class Qwen4ExpBackend(AttentionBackend):
         self.attention_backend = attention_backend
         self.ple_backend = ple_backend
         self.indexer_backend = indexer_backend
+        self.uses_logical_qsa_prefill = False
 
     @classmethod
     def from_cache_view(
@@ -163,16 +164,17 @@ class Qwen4ExpBackend(AttentionBackend):
         )
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
-        """Preallocate target verify consumers and return their total byte count."""
-        if self.is_draft or self.spec_num_tokens <= 1:
+        """Reserve attention history and verify staging and return the total bytes."""
+        if self.is_draft:
             return 0
-        return sum(
+        attention_bytes = self.attention_backend.preallocate_verify_workspace(
+            max_bs, draft_token_num
+        )
+        if self.spec_num_tokens <= 1:
+            return attention_bytes
+        return attention_bytes + sum(
             consumer.preallocate_verify_workspace(max_bs, draft_token_num)
-            for consumer in (
-                self.attention_backend,
-                self.ple_backend,
-                self.indexer_backend,
-            )
+            for consumer in (self.ple_backend, self.indexer_backend)
             if consumer is not None
         )
 
@@ -207,7 +209,9 @@ class Qwen4ExpBackend(AttentionBackend):
                 "the QSA BF16 prefill scratch needs one QSA attention leaf, "
                 f"found {len(leaves)}"
             )
-        return leaves[0].preallocate_bf16_scratch(plan)
+        allocated = leaves[0].preallocate_bf16_scratch(plan)
+        self.uses_logical_qsa_prefill = plan.reads_fp8_cache
+        return allocated
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
         for backend in self.child_backends():

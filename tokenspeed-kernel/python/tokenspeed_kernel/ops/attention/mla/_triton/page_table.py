@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import current_platform
 
 
 @triton.jit
@@ -60,7 +61,19 @@ def resolve_group_slot(
 # Table geometry follows the batch and pool bounds change on rebind; neither
 # needs a new specialization when it hits 1 or a multiple of 16.
 @triton.jit(
-    do_not_specialize=["N", "TR", "TC", "TS0", "TS1", "page_count"],
+    do_not_specialize=[
+        "N",
+        "W",
+        "PS0",
+        "PS1",
+        "RS0",
+        "RS1",
+        "TR",
+        "TC",
+        "TS0",
+        "TS1",
+        "page_count",
+    ],
     do_not_specialize_on_alignment=["Table"],
 )
 def _group_slots_kernel(
@@ -69,11 +82,11 @@ def _group_slots_kernel(
     Table,
     Out,
     N,
-    W: tl.constexpr,
-    PS0: tl.constexpr,
-    PS1: tl.constexpr,
-    RS0: tl.constexpr,
-    RS1: tl.constexpr,
+    W,
+    PS0,
+    PS1,
+    RS0,
+    RS1,
     TR,
     TC,
     TS0,
@@ -82,11 +95,17 @@ def _group_slots_kernel(
     STRIDE: tl.constexpr,
     first_page,
     page_count,
+    VECTOR: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    pos = tl.load(P + i // W * PS0 + i % W * PS1, i < N, other=-1)
-    req = tl.load(R + i // W * RS0 + i % W * RS1, i < N, other=-1)
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    if VECTOR:
+        po, ro = i * PS0, i * RS0
+    else:
+        row, col = i // W, i % W
+        po, ro = row * PS0 + col * PS1, row * RS0 + col * RS1
+    pos = tl.load(P + po, i < N, other=-1).to(tl.int64)
+    req = tl.load(R + ro, i < N, other=-1).to(tl.int64)
     slot = resolve_group_slot(
         Table, pos, req, TR, TC, TS0, TS1, ROWS, STRIDE, first_page, page_count
     )
@@ -112,11 +131,13 @@ def bounded_group_slots(
         raise ValueError("positions and requests require equal 1-D/2-D shapes")
     if rows_per_page <= 0 or entry_stride <= 0:
         raise ValueError("group row geometry must be positive")
-    if not positions.is_cuda:
+    if not table.numel():
+        return torch.full_like(positions, -1, dtype=torch.int64)
+    if not positions.is_cuda and not (
+        positions.device.type == "npu" and current_platform().is_ascend_950
+    ):
         logical = positions.to(torch.int64) // entry_stride
         col = logical // rows_per_page
-        if not table.numel():
-            return torch.full_like(positions, -1, dtype=torch.int64)
         page = table[
             requests.clamp(0, table.shape[0] - 1), col.clamp(0, table.shape[1] - 1)
         ].to(torch.int64)
@@ -148,6 +169,7 @@ def bounded_group_slots(
             entry_stride,
             first_page,
             page_count,
+            VECTOR=positions.ndim == 1,
             BLOCK=256,
         )
     return out
@@ -206,20 +228,23 @@ def copy_page_table(source: torch.Tensor, out: torch.Tensor, live_rows: int) -> 
         or source.shape[1] > out.shape[1]
     ):
         raise ValueError("page table copy exceeds capacity")
-    if not out.is_cuda:
+    ascend = out.device.type == "npu" and current_platform().is_ascend_950
+    if source.device != out.device or not (out.is_cuda or ascend):
         out.zero_()
         out[:live_rows, : source.shape[1]].copy_(source[:live_rows])
         return
     if out.numel():
-        blocks = triton.cdiv(out.shape[1], _COPY_BLOCK)
+        # Large Ascend tables need long vector transfers to saturate HBM.
+        block = 8192 if ascend else _COPY_BLOCK
+        blocks = triton.cdiv(out.shape[1], block)
         programs = min(blocks, max(1, triton.cdiv(_COPY_PROGRAMS, out.shape[0])))
         _copy_page_table_kernel[(out.shape[0], programs)](
-            source,
+            source if source.numel() else out,
             out,
             live_rows,
             source.shape[1],
             source.stride(0),
             out.shape[1],
             out.stride(0),
-            BLOCK=_COPY_BLOCK,
+            BLOCK=block,
         )

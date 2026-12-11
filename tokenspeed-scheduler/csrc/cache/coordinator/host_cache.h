@@ -286,6 +286,9 @@ private:
     std::deque<StoreCandidate> pending_stores_;
     // Accounting only.
     std::uint64_t store_candidates_dropped_by_flush_{0};
+    // Reusable scratch buffer for CleanReserveStatus's monotonic arena to avoid
+    // repeated large mmap/munmap allocations on deep 64K-token chains.
+    mutable std::vector<std::byte> clean_reserve_scratch_;
 };
 
 }  // namespace tokenspeed

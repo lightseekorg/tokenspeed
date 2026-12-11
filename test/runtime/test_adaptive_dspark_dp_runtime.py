@@ -20,7 +20,9 @@
 
 """Distributed adaptive verification agreement and CED count exchange."""
 
+import gc
 import os
+import weakref
 from contextlib import contextmanager
 
 import pytest
@@ -590,6 +592,15 @@ def test_local_graph_budgets_allow_independent_fallback_and_padding():
         assert counts[-1] == 1
         assert sum(counts) == 12
     torch.distributed.barrier()
+    gc_was_enabled = gc.isenabled()
+    try:
+        gc.disable()
+        layout_graph = weakref.ref(drafter._verify_budget_graphs[(2, 8)])
+        del drafter
+        assert layout_graph() is None
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 @pytest.mark.skipif(
