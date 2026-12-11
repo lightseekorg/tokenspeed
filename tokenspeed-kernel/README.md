@@ -410,3 +410,25 @@ Shared modules may define GPU kernels during import. The Ascend Triton adapter
 accepts Gluon JIT and constexpr helper decorators without loading the GPU
 provider; calling these decorated functions still raises an explicit error.
 Capability selection must exclude them on Ascend.
+
+### T-HEAD PPU source installation
+
+Use the SDK image's PyTorch, Triton and TVM FFI. Keep `ppu-smi` on `PATH`
+for Triton device discovery. The MXFP4 and per-channel FP8 kernels require
+[DeepGEMM for SAIL](https://github.com/t-head/DeepGEMM-for-sail).
+From the repository root, install the
+[PPU package](../tokenspeed-kernel-ppu) and the shared registry together.
+
+```bash
+TOKENSPEED_KERNEL_BACKEND=ppu python3 -m pip install --no-build-isolation \
+    ./tokenspeed-kernel-ppu ./tokenspeed-kernel/python
+```
+
+For a full source install, the following script also builds the engine and
+installs the Python runtime. It includes both kernel packages.
+
+```bash
+python3 -m venv --system-site-packages .venv
+source .venv/bin/activate
+bash test/ci_system/install_deps_ppu.sh
+```
