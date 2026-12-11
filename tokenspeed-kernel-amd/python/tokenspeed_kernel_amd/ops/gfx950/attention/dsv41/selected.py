@@ -986,7 +986,7 @@ def _cache(cache, row_bytes, name):
         cache.stride(2) != 1
         or cache.stride(1) != row_bytes
         or cache.stride(0) % 16 != 0
-        or cache.stride(0) >= 2**31
+        or not 0 <= cache.stride(0) < 2**31
         or cache.data_ptr() % 16 != 0
     ):
         raise ValueError(
