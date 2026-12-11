@@ -106,6 +106,7 @@ __all__ = [
     "scatter_attention_output_fp8",
     "prepare_fused_decode_weights",
     "selected_attention_rope",
+    "selected_prefill_attention_rope",
     "new_attention_schedule",
     "index_score",
     "index_topk",
@@ -902,6 +903,83 @@ def selected_attention_rope(
         positions,
         cos_sin_cache,
     )
+
+
+def selected_prefill_attention_rope(
+    q: torch.Tensor,
+    swa_cache: torch.Tensor,
+    global_cache: torch.Tensor | None,
+    attn_sink: torch.Tensor,
+    softmax_scale: float,
+    out: torch.Tensor | None,
+    query_chunk_size: int,
+    prefill_kv: torch.Tensor,
+    prefill_indices: torch.Tensor,
+    positions: torch.Tensor,
+    query_cos_sin: torch.Tensor | None,
+    out_cos_sin: torch.Tensor | None,
+) -> torch.Tensor:
+    """Prefill ``selected_attention`` between ``rope_inplace`` on q and on out.
+
+    Arguments follow the workspace form of ``selected_attention`` and
+    ``rope_inplace``. With ``query_cos_sin``, q's RoPE tail is not yet rotated;
+    with ``out_cos_sin`` (inverse sine signs), the output is rotated back. A
+    kernel that does both in its prologue and epilogue is used when one serves
+    the shape; otherwise the three ops run back to back, and the first rotates
+    q's tail in place.
+    """
+    try:
+        kernel = select_kernel(
+            "attention",
+            "dsv41_selected_prefill_attention_rope",
+            dense_format_signature(("x",), (q.dtype,)),
+            features=None,
+            platform=None,
+            traits={},
+            solution=None,
+            override=None,
+        )
+    except NoKernelFoundError:
+        kernel = None
+    if kernel is not None:
+        result = kernel(
+            q,
+            swa_cache,
+            global_cache,
+            attn_sink,
+            softmax_scale,
+            out,
+            query_chunk_size,
+            prefill_kv,
+            prefill_indices,
+            positions,
+            query_cos_sin,
+            out_cos_sin,
+        )
+        if result is not None:
+            return result
+    if query_cos_sin is not None:
+        rope_inplace(q, positions, query_cos_sin, None)
+    result = selected_attention(
+        q,
+        swa_cache,
+        None,
+        None,
+        global_cache,
+        None,
+        None,
+        attn_sink,
+        softmax_scale,
+        out,
+        query_chunk_size,
+        None,
+        prefill_kv,
+        prefill_indices,
+        lse=None,
+    )
+    if out_cos_sin is not None:
+        rope_inplace(result, positions, out_cos_sin, None)
+    return result
 
 
 def index_score(

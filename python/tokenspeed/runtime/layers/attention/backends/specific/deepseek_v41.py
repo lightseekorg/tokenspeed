@@ -3676,11 +3676,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
         swa_prefix_snapshot: torch.Tensor | None = None,
         prefill_query_rope_cache: torch.Tensor | None = None,
+        query_rope_cache: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Joint SWA/global attention; returns BF16 [T,Hlocal,512].
 
         The output is BEFORE inverse RoPE unless out_rope_cache (the inverse
         FP32 [positions,64] table) is given; then it is rotated with it.
+        With query_rope_cache (pure prefill without a model query shard), q is
+        not yet rotated: its RoPE tail is rotated with that table, inside the
+        attention kernel where one serves it and otherwise in place.
 
         With fused_decode_groups, q instead uses the prepared weight's unrotated
         layout. Local decode, prefill and mixed batches return grouped FP8
@@ -3710,11 +3714,21 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         """
         from tokenspeed_kernel.ops.attention import dsv41
 
+        if query_rope_cache is not None and (
+            not forward_mode.is_extend()
+            or forward_mode.is_mixed()
+            or key_rows is not None
+            or fused_decode_groups is not None
+        ):
+            raise ValueError(
+                "A deferred query RoPE requires pure prefill without a query "
+                "shard or fused output"
+            )
         if prefill_query_rope_cache is not None and (
             not forward_mode.is_extend() or fused_decode_groups is None
         ):
             raise ValueError("A separate query RoPE table requires fused prefill")
-        query_rope_cache = (
+        fused_query_rope_cache = (
             swa_rope_cache
             if prefill_query_rope_cache is None
             else prefill_query_rope_cache
@@ -3728,7 +3742,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         if fused_decode_groups is not None and (
             not (forward_mode.is_decode() or forward_mode.is_extend_or_mixed())
             or not self.supports_fused_attention
-            or query_rope_cache is None
+            or fused_query_rope_cache is None
             or out_rope_cache is not None
         ):
             raise ValueError(
@@ -4310,7 +4324,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         if prepared_positions is None
                         else prepared_positions
                     ),
-                    query_rope_cache,
+                    fused_query_rope_cache,
                     fused_decode_groups,
                     workspace[:, None, :],
                     indices.contiguous(),
@@ -4336,6 +4350,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         f"local_heads={batch_q.shape[1]}"
                     )
                     self._attention_exchange_layers.add(layer_id)
+                if query_rope_cache is not None:
+                    dsv41.rope_inplace(batch_q, positions[rows], query_rope_cache, None)
                 result = selected_prefill_with_head_exchange(
                     batch_q,
                     workspace[:, None, :],
@@ -4346,8 +4362,27 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     group=group,
                     rank=self.spec.attention_query_rank,
                 )
+                if out_rope_cache is not None:
+                    dsv41.rope_inplace(result, positions[rows], out_rope_cache, None)
                 if output is not None:
                     output.copy_(result)
+            elif query_rope_cache is not None or out_rope_cache is not None:
+                # Each batch rotates its own rows, inside the kernel where
+                # one serves the shape.
+                result = dsv41.selected_prefill_attention_rope(
+                    batch_q,
+                    cache,
+                    global_cache,
+                    attn_sink,
+                    softmax_scale,
+                    output,
+                    query_chunk,
+                    workspace[:, None, :],
+                    indices.contiguous(),
+                    positions[rows],
+                    query_rope_cache,
+                    out_rope_cache,
+                )
             else:
                 result = dsv41.selected_attention(
                     batch_q,
@@ -4375,8 +4410,6 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             del workspace, indices
         if swa_rope_cache is None:
             dsv41.cache_scatter(swa_kv, cache, locations, self.swa_format)
-        if out_rope_cache is not None:
-            dsv41.rope_inplace(out, positions, out_rope_cache, None)
         return out
 
     def forward_decode(self, *args, **kwargs):

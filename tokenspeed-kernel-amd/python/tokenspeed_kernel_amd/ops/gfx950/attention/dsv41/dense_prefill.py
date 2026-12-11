@@ -30,7 +30,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_sparse impor
     gluon_dsv41_dense_prefill_sparse_gfx950,
 )
 
-__all__ = ["launch_gluon_dsv41_dense_prefill_gfx950"]
+__all__ = ["fuses_rope", "launch_gluon_dsv41_dense_prefill_gfx950"]
 
 
 def _use_sparse_prefill(q: torch.Tensor, indices: torch.Tensor) -> bool:
@@ -38,9 +38,18 @@ def _use_sparse_prefill(q: torch.Tensor, indices: torch.Tensor) -> bool:
     return q.shape[1] in (64, 128) and indices.shape[1] > 128
 
 
+def fuses_rope(q: torch.Tensor, indices: torch.Tensor) -> bool:
+    """Whether the launch rotates q and the output itself for this shape.
+
+    The generic kernel does; the compact H=64/128 kernel does not.
+    """
+    return not _use_sparse_prefill(q, indices) and indices.shape[1] % _TILE_K == 0
+
+
 _LOG2E = 1.4426950408889634
 _BLOCK_H = 16
 _TILE_K = 32
+_ROPE_DIM = 64
 _NUM_WARPS = 4
 _NUM_XCDS = 8
 # A row whose byte offset (2^21 rows x 1 KiB = 2^31) lies past every buffer
@@ -65,6 +74,87 @@ def _prefill_launch_metadata(grid, kernel, args):
     }
 
 
+@gluon.jit
+def _product(x, y):
+    # One v_mul_f32 that cannot contract into an FMA: rope_inplace compiles
+    # without FP fusion, so each product is rounded on its own.
+    return gl.inline_asm_elementwise(
+        asm="v_mul_f32 $0, $1, $2",
+        constraints="=v,v,v",
+        args=[x, y],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _rotate(even, odd, cosine, sine, rotated):
+    # rope_inplace's arithmetic, bit for bit: two FP32 products, their
+    # difference or sum, one BF16 rounding. Other pairs pass through.
+    rotated_even = _product(even, cosine) - _product(odd, sine)
+    rotated_odd = _product(odd, cosine) + _product(even, sine)
+    return gl.join(
+        gl.where(rotated, rotated_even, even).to(gl.bfloat16),
+        gl.where(rotated, rotated_odd, odd).to(gl.bfloat16),
+    )
+
+
+@gluon.jit
+def _rope_query(
+    q,
+    cos_sin_row,
+    NUM_WARPS: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    SPLIT_D: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+):
+    """Rotate the RoPE tail of a [split, head, channel] query operand.
+
+    Each lane holds whole (even, odd) channel pairs, so the rotation stays in
+    registers. The tail is the last split's last ROPE_DIM channels.
+    """
+    PAIRS: gl.constexpr = SPLIT_D // 2
+    ROPE_PAIRS: gl.constexpr = ROPE_DIM // 2
+    gl.static_assert(PAIRS % ROPE_PAIRS == 0)
+    even, odd = gl.split(gl.reshape(q.to(gl.float32), [NUM_WARPS, BLOCK_H, PAIRS, 2]))
+    layout: gl.constexpr = even.type.layout
+    split = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, layout)))
+    column = gl.arange(0, PAIRS, layout=gl.SliceLayout(0, gl.SliceLayout(1, layout)))
+    # Unmasked, vectorizable loads: every column reads some table pair, and
+    # the tail's columns read their own.
+    table = column % ROPE_PAIRS
+    cosine = gl.load(cos_sin_row + table)[None, None, :]
+    sine = gl.load(cos_sin_row + ROPE_PAIRS + table)[None, None, :]
+    rotated = (split[:, None, None] == NUM_WARPS - 1) & (
+        column[None, None, :] >= PAIRS - ROPE_PAIRS
+    )
+    rope = _rotate(even, odd, cosine, sine, rotated)
+    return gl.reshape(rope, [NUM_WARPS, BLOCK_H, SPLIT_D])
+
+
+@gluon.jit
+def _rope_output(
+    out,
+    cos_sin_row,
+    BLOCK_H: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+):
+    """Rotate the RoPE tail of a BF16 [head, channel] output tile back."""
+    PAIRS: gl.constexpr = HEAD_DIM // 2
+    ROPE_PAIRS: gl.constexpr = ROPE_DIM // 2
+    gl.static_assert(PAIRS % ROPE_PAIRS == 0)
+    even, odd = gl.split(gl.reshape(out.to(gl.float32), [BLOCK_H, PAIRS, 2]))
+    layout: gl.constexpr = even.type.layout
+    pair = gl.arange(0, PAIRS, layout=gl.SliceLayout(0, layout))
+    table = pair % ROPE_PAIRS
+    cosine = gl.load(cos_sin_row + table)[None, :]
+    sine = gl.load(cos_sin_row + ROPE_PAIRS + table)[None, :]
+    rope = _rotate(even, odd, cosine, sine, (pair >= PAIRS - ROPE_PAIRS)[None, :])
+    return gl.reshape(rope, [BLOCK_H, HEAD_DIM])
+
+
 @gluon.jit(
     launch_metadata=_prefill_launch_metadata,
     do_not_specialize=("num_heads", "num_kv_rows"),
@@ -76,9 +166,17 @@ def gluon_dsv41_dense_prefill_gfx950(
     lens,
     attn_sink,
     out,
+    rope_positions,
+    query_rope,
+    out_rope,
+    stride_query_rope,
+    stride_out_rope,
     qk_scale_log2: tl.float32,
     num_heads,
     num_kv_rows,
+    QUERY_ROPE: gl.constexpr,
+    OUT_ROPE: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
     SELECTED_WIDTH: gl.constexpr,
     BLOCK_H: gl.constexpr,
     TILE_K: gl.constexpr,
@@ -179,6 +277,9 @@ def gluon_dsv41_dense_prefill_gfx950(
     )
     head_offset = gl.program_id(axis=1) * BLOCK_H
     valid_len = gl.load(lens + token_idx).to(tl.int32)
+    if QUERY_ROPE or OUT_ROPE:
+        # Negative (padding) positions use the identity row 0, as rope_inplace.
+        position = gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
     effective_len = gl.minimum(gl.maximum(valid_len, 0), SELECTED_WIDTH)
     num_tiles = gl.cdiv(effective_len, TILE_K)
 
@@ -218,6 +319,18 @@ def gluon_dsv41_dense_prefill_gfx950(
         mask=(q_heads < num_heads)[None, :, None],
         other=0.0,
     )
+    if QUERY_ROPE:
+        q_dot = gl.convert_layout(
+            _rope_query(
+                q_dot,
+                query_rope + position * stride_query_rope,
+                NUM_WARPS,
+                BLOCK_H,
+                SPLIT_D,
+                ROPE_DIM,
+            ),
+            q_dot_layout,
+        )
 
     # Online softmax in the log2 domain. The sink seeds the running max with a
     # unit weight; denominators stay per column until after the loop.
@@ -323,11 +436,24 @@ def gluon_dsv41_dense_prefill_gfx950(
         0, BLOCK_H, layout=gl.SliceLayout(1, mfma_value)
     )
     out_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, mfma_value))
+    result = accumulator.to(out.dtype.element_ty)
+    if OUT_ROPE:
+        # Rotated after the BF16 rounding, as rope_inplace reads the output.
+        result = gl.convert_layout(
+            _rope_output(
+                result,
+                out_rope + position * stride_out_rope,
+                BLOCK_H,
+                HEAD_DIM,
+                ROPE_DIM,
+            ),
+            mfma_value,
+        )
     out_offsets = (token_idx * num_heads + out_heads[:, None]) * HEAD_DIM + out_dims[
         None, :
     ]
     gl.amd.cdna4.buffer_store(
-        stored_value=accumulator.to(out.dtype.element_ty),
+        stored_value=result,
         ptr=out,
         offsets=out_offsets,
         mask=(out_heads < num_heads)[:, None],
@@ -425,6 +551,9 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
     attn_sink: torch.Tensor,
     softmax_scale: float,
     out: torch.Tensor | None = None,
+    rope_positions: torch.Tensor | None = None,
+    query_rope_cos_sin: torch.Tensor | None = None,
+    out_rope_cos_sin: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run dense-workspace selected attention for DeepSeek V4.1 on GFX950.
 
@@ -438,6 +567,15 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
             per query head.
         softmax_scale: Scale applied to query-key dot products.
         out: Optional exact contiguous BF16 output shaped like `q`.
+        rope_positions: Int32/int64 token positions shaped `[tokens]`, with
+            either RoPE table; negative positions use row 0.
+        query_rope_cos_sin: Optional FP32 `[positions, 64]` cosine/sine table.
+            The kernel rotates each query's interleaved 64-channel tail with
+            it as it loads q, as `rope_inplace` would before the call; q itself
+            is not modified.
+        out_rope_cos_sin: Optional FP32 `[positions, 64]` table (inverse sine
+            signs) that rotates the output tail back, as `rope_inplace` would
+            after the call.
 
     Returns:
         The BF16 selected-attention output shaped `[tokens, heads, 512]`.
@@ -464,6 +602,27 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
         output.zero_()
         return output
 
+    rope = query_rope_cos_sin is not None or out_rope_cos_sin is not None
+    if rope:
+        if not fuses_rope(q, indices):
+            raise ValueError("this prefill shape does not fuse RoPE")
+        if (
+            rope_positions is None
+            or rope_positions.shape != (q.shape[0],)
+            or rope_positions.dtype not in (torch.int32, torch.int64)
+            or rope_positions.device != q.device
+            or not rope_positions.is_contiguous()
+        ):
+            raise ValueError("rope_positions must be contiguous int32/int64 [tokens]")
+        for table in (query_rope_cos_sin, out_rope_cos_sin):
+            if table is not None and (
+                table.ndim != 2
+                or table.shape[1] != _ROPE_DIM
+                or table.dtype != torch.float32
+                or table.stride(1) != 1
+                or table.device != q.device
+            ):
+                raise ValueError(f"RoPE tables must be FP32 [positions, {_ROPE_DIM}]")
     if _use_sparse_prefill(q, indices):
         return gluon_dsv41_dense_prefill_sparse_gfx950(
             q=q,
@@ -490,9 +649,17 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
         lens,
         attn_sink.reshape(-1),
         output,
+        rope_positions if rope else lens,
+        query_rope_cos_sin if query_rope_cos_sin is not None else attn_sink,
+        out_rope_cos_sin if out_rope_cos_sin is not None else attn_sink,
+        0 if query_rope_cos_sin is None else query_rope_cos_sin.stride(0),
+        0 if out_rope_cos_sin is None else out_rope_cos_sin.stride(0),
         scale * _LOG2E,
         q.shape[1],
         kv_rows.shape[0],
+        QUERY_ROPE=query_rope_cos_sin is not None,
+        OUT_ROPE=out_rope_cos_sin is not None,
+        ROPE_DIM=_ROPE_DIM,
         SELECTED_WIDTH=width,
         BLOCK_H=_BLOCK_H,
         TILE_K=_TILE_K,

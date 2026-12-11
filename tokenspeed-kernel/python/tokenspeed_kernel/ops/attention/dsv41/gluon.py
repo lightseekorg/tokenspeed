@@ -42,6 +42,9 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        dense_prefill as gfx950_dense_prefill,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_dense_prefill_gfx950 as _dsv41_dense_prefill_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
@@ -55,6 +58,7 @@ if current_platform().is_amd:
     )
 
     _SIGNATURES = frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))})
+    _GFX950_PREFILL_WIDTHS = frozenset({128, 384, 512, 640, 768, 1024, 1152})
     _INDEX_TRAITS = {
         "index_heads": frozenset(range(1, 33)),
         "index_k_format": frozenset({"mxfp4"}),
@@ -90,7 +94,7 @@ if current_platform().is_amd:
         priority=Priority.SPECIALIZED,
         traits={
             "head_dim": frozenset({512}),
-            "selected_width": frozenset({128, 384, 512, 640, 768, 1024, 1152}),
+            "selected_width": _GFX950_PREFILL_WIDTHS,
             "cache_layout": frozenset({"dense_workspace"}),
             "metadata_dtypes": frozenset({torch.int32}),
             "sinks": frozenset({True}),
@@ -190,6 +194,63 @@ if current_platform().is_amd:
             None,
             positions,
             cos_sin_cache,
+        )
+
+    @register_kernel(
+        "attention",
+        "dsv41_selected_prefill_attention_rope",
+        name="gluon_dsv41_selected_prefill_attention_rope_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_dsv41_selected_prefill_attention_rope_gfx950(
+        q,
+        swa_cache,
+        global_cache,
+        attn_sink,
+        softmax_scale,
+        out,
+        query_chunk_size,
+        prefill_kv,
+        prefill_indices,
+        positions,
+        query_cos_sin,
+        out_cos_sin,
+    ):
+        """Workspace prefill attention with both RoPEs in the gfx950 kernel.
+
+        Returns None, writing nothing, for shapes the kernel does not fuse.
+        """
+        if (
+            q.shape[0] == 0
+            or prefill_indices.dtype != torch.int32
+            or prefill_indices.shape[-1] not in _GFX950_PREFILL_WIDTHS
+            or not gfx950_dense_prefill.fuses_rope(q, prefill_indices)
+            or (out is not None and not out.is_contiguous())
+        ):
+            return None
+        return _dsv41_dense_prefill_gfx950(
+            q.contiguous(),
+            prefill_kv,
+            prefill_indices.contiguous(),
+            torch.full(
+                (q.shape[0],),
+                prefill_indices.shape[-1],
+                dtype=torch.int32,
+                device=q.device,
+            ),
+            attn_sink[: q.shape[1]].contiguous(),
+            softmax_scale,
+            out,
+            positions.contiguous(),
+            query_cos_sin,
+            out_cos_sin,
         )
 
     @register_kernel(
