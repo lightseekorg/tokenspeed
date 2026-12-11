@@ -506,9 +506,17 @@ latent serves 65 to 192 rows: there cuBLASLt runs a split-K GEMM plus a
 the two projections started together on one GPU took 12.0 us against 15.3 us
 at 192 rows. At 256 rows the latent alone was faster in situ (10.6 us against
 7.0 + 5.9 us) but started the routed experts 5.3 us later beside cuBLASLt's
-whole-K shared gate/up, so it keeps cuBLASLt there. The shared gate/up serves 65 to 128
-rows, 7.5 + 3.1 us against 9.5 us at 128 rows; at 256 rows cuBLASLt already
-runs it whole-K.
+whole-K shared gate/up, so it keeps cuBLASLt there. Re-checked beside the
+split-K shared gate/up, cuBLASLt's latent GEMM and reduce (8.4 us from their
+start) still end before the split-K latent would (at least 9.5 us). The shared
+gate/up serves 65 to 512 rows. To 128 rows it is faster: 7.5 + 3.1 us against 9.5 us at 128 rows. Past
+128 rows it is slower alone (10.0 against 8.8 us at 256 rows, 15.9 against 9.9
+us at 512) but holds half the SMs. It runs on the fork's branch beside the
+latent's reduce, Lamport gather and MXFP8 quantize/route. cuBLASLt's pick there
+puts one 255-register, 256-thread CTA on each of 192 SMs, so those main-stream
+kernels get the other 20 SMs; the split-K's 96 CTAs leave them 116. Where
+cuBLASLt runs whole-K (256, 448 and 512 rows) the two outputs are bitwise
+equal.
 
 Other rows keep cuBLASLt, and weights wider than 1536 rows were not measured.
 
