@@ -100,25 +100,25 @@ def _weights(
     return w
 
 
-def _shared_expert(seed: int, inter: int = SHARED_INTER):
+def _shared_expert(seed: int, inter: int = SHARED_INTER, hidden: int = HIDDEN):
     """Checkpoint-order MXFP4 shared expert: kernel banks and dense weights."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     gate_up = torch.randint(
-        0, 256, (2 * inter, HIDDEN // 2), device="cuda", dtype=torch.uint8, generator=g
+        0, 256, (2 * inter, hidden // 2), device="cuda", dtype=torch.uint8, generator=g
     )
     gate_up_scale = torch.randint(
         118,
         124,
-        (2 * inter, HIDDEN // 32),
+        (2 * inter, hidden // 32),
         device="cuda",
         dtype=torch.uint8,
         generator=g,
     )
     down = torch.randint(
-        0, 256, (HIDDEN, inter // 2), device="cuda", dtype=torch.uint8, generator=g
+        0, 256, (hidden, inter // 2), device="cuda", dtype=torch.uint8, generator=g
     )
     down_scale = torch.randint(
-        118, 124, (HIDDEN, inter // 32), device="cuda", dtype=torch.uint8, generator=g
+        118, 124, (hidden, inter // 32), device="cuda", dtype=torch.uint8, generator=g
     )
     dense = (
         prepare_mxfp4_linear(gate_up, gate_up_scale, swiglu=False),
@@ -130,7 +130,7 @@ def _shared_expert(seed: int, inter: int = SHARED_INTER):
     return bank, dense, (gate_up, gate_up_scale, down, down_scale)
 
 
-def _plan(solution: str | None, inter: int = INTER) -> dict:
+def _plan(solution: str | None, inter: int = INTER, hidden: int = HIDDEN) -> dict:
     return moe_plan(
         "mxfp4",
         input_dtype=torch.bfloat16,
@@ -139,7 +139,7 @@ def _plan(solution: str | None, inter: int = INTER) -> dict:
         ispp=inter,
         internal_activation_dtype="mxfp4",
         solution=solution,
-        hidden=HIDDEN,
+        hidden=hidden,
         swiglu_form=None,
         activation_clamped=False,
         expert_id_repeats=False,
@@ -318,7 +318,7 @@ def test_swiglu_clamp_above_every_value_changes_nothing(
     moe_process_weights(_plan(None), w)
     x, topk_weights, topk_ids = _routes(m)
     if stream:
-        monkeypatch.setattr(mxfp4_gemm, "_DECODE_RESIDENT_MAX_HIDDEN", 0)
+        _stream_stage1(monkeypatch)
 
     def run(swiglu_limit: float) -> torch.Tensor:
         return _launch(w, x, topk_weights, topk_ids, swiglu_limit=swiglu_limit)
@@ -326,6 +326,13 @@ def test_swiglu_clamp_above_every_value_changes_nothing(
     torch.testing.assert_close(run(1e30), run(0.0), atol=0, rtol=0)
     with pytest.raises(ValueError, match="non-negative"):
         run(-1.0)
+
+
+def _stream_stage1(monkeypatch) -> None:
+    """Every decode route set streams its stage-1 weights over 16-route
+    blocks."""
+    monkeypatch.setattr(mxfp4_gemm, "_DECODE_RESIDENT_MAX_HIDDEN", 0)
+    monkeypatch.setattr(mxfp4_gemm, "_DECODE_WIDE_RESIDENT_MAX_HIDDEN", 0)
 
 
 def _skewed_routes(m: int, hot: int, seed: int, hidden: int = HIDDEN):
@@ -370,7 +377,7 @@ def test_decode_stages_match_the_block_stages(
     else:
         x, topk_weights, topk_ids = _routes(m, seed=m)
     if stream:
-        monkeypatch.setattr(mxfp4_gemm, "_DECODE_RESIDENT_MAX_HIDDEN", 0)
+        _stream_stage1(monkeypatch)
 
     decode = _launch(w, x, topk_weights, topk_ids, shared=shared)
     # Every route set takes gluon_moe_sorting and the block stages instead.
@@ -399,6 +406,104 @@ def test_decode_stages_at_qwen38_widths(m: int, monkeypatch) -> None:
     torch.testing.assert_close(
         decode, _launch(w, x, topk_weights, topk_ids), atol=0, rtol=0
     )
+
+
+# GLM-5.3-Flash's widths: H = 4096 (a resident stage-1 wave holds 256 VGPRs
+# of W13 fragments) at TP4 (I 512) and TP8 (I 256). Both decode stage-1
+# schedules match the block stages bit for bit, with hot experts that run
+# many 16-route tiles (96 rows: 6 tiles) and with the shared expert, and the
+# FP32 reference within rounding.
+@pytest.mark.parametrize("inter", [512, 256], ids=["tp4", "tp8"])
+@pytest.mark.parametrize("with_shared", [False, True])
+@pytest.mark.parametrize("m, hot", [(1, 0), (6, 0), (24, 2), (96, 3)])
+def test_decode_stages_at_glm53_flash_widths(
+    m: int, hot: int, with_shared: bool, inter: int, monkeypatch
+) -> None:
+    hidden = 4096
+    w = _weights(hidden=hidden, inter=inter)
+    reference_w = _weights(hidden=hidden, inter=inter)
+    moe_process_weights(_plan(None, inter=inter, hidden=hidden), w)
+    shared = None
+    if with_shared:
+        shared, dense, _ = _shared_expert(seed=3, inter=inter, hidden=hidden)
+    if hot:
+        x, topk_weights, topk_ids = _skewed_routes(m, hot, seed=m, hidden=hidden)
+    else:
+        x, topk_weights, topk_ids = _routes(m, seed=m, hidden=hidden)
+    assert mxfp4_gemm._use_decode_stages(m * TOP_K, EXPERTS, hidden)
+
+    def run(schedule: str) -> torch.Tensor:
+        with monkeypatch.context() as patch:
+            if schedule == "block":
+                patch.setattr(mxfp4_gemm, "_DECODE_MAX_ROUTES", 0)
+            else:
+                resident = schedule == "resident"
+                patch.setattr(mxfp4_gemm, "_wide_resident_stage1", lambda *_: resident)
+            return _launch(w, x, topk_weights, topk_ids, shared=shared)
+
+    block = run("block")
+    torch.testing.assert_close(run("resident"), block, atol=0, rtol=0)
+    torch.testing.assert_close(run("streamed"), block, atol=0, rtol=0)
+    if not with_shared:
+        expected = _torch_reference(x, reference_w, topk_weights, topk_ids)
+        torch.testing.assert_close(block.float(), expected, atol=3e-2, rtol=2e-2)
+
+
+# GLM-5.3-Flash (288 experts, top-8) on a 256-CU MI355X: the resident stage 1
+# serves the route sets whose waves all fit at once (4 rows at TP4, 8 at
+# TP8) and those from two routes an expert (72 rows); the streamed one the
+# rows between. The decode stages serve up to 12 routes an expert.
+def test_glm53_flash_decode_schedule_selection() -> None:
+    def resident_rows(inter: int) -> list[int]:
+        return [
+            m
+            for m in range(1, 513)
+            if mxfp4_gemm._wide_resident_stage1(m * TOP_K, 288, inter, 256)
+        ]
+
+    assert resident_rows(512) == [1, 2, 3, 4] + list(range(72, 513))
+    assert resident_rows(256) == list(range(1, 9)) + list(range(72, 513))
+    decode_rows = [
+        m for m in range(1, 1025) if mxfp4_gemm._use_decode_stages(m * TOP_K, 288, 4096)
+    ]
+    assert decode_rows == list(range(1, 433))
+    # Wider experts (GLM-5.3) keep streaming up to five routes an expert.
+    assert not mxfp4_gemm._decode_config(8, 256, 6144, 512, 256).s1_resident
+    assert mxfp4_gemm._use_decode_stages(5 * 256, 256, 6144)
+    assert not mxfp4_gemm._use_decode_stages(5 * 256 + 1, 256, 6144)
+
+
+# Batch sizes that cross the GLM-5.3-Flash schedules (resident, streamed,
+# resident again, block stages; 64 experts: 4, 15, 96 rows) compile once
+# per schedule and route-count bucket.
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_glm53_flash_batch_sizes_do_not_recompile(with_shared: bool) -> None:
+    hidden, inter = 4096, 512
+    w = _weights(hidden=hidden, inter=inter)
+    moe_process_weights(_plan(None, inter=inter, hidden=hidden), w)
+    shared = (
+        _shared_expert(seed=3, inter=inter, hidden=hidden)[0] if with_shared else None
+    )
+    kernels = (
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_prep_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_decode_stage2_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_stage1_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_stage2_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_combine_gfx950,
+    )
+
+    def run(m: int) -> None:
+        x, topk_weights, topk_ids = _routes(m, seed=m, hidden=hidden)
+        _launch(w, x, topk_weights, topk_ids, shared=shared, swiglu_limit=10.0)
+
+    # One of each schedule per power-of-two route bucket of the grouping.
+    for m in (1, 6, 24, 33, 65, 128):
+        run(m)
+    with assert_no_triton_compile(*kernels):
+        for m in (2, 3, 4, 5, 9, 15, 16, 17, 31, 32, 40, 64, 70, 96, 97, 120):
+            run(m)
+    torch.cuda.synchronize()
 
 
 # Both block heights agree bit for bit. With 64-row sort blocks the down GEMM
@@ -585,7 +690,7 @@ def test_batch_sizes_do_not_recompile(
     moe_process_weights(_plan(None, inter=SHARED_INTER), w)
     shared = _shared_expert(seed=3)[0] if with_shared else None
     if stream:
-        monkeypatch.setattr(mxfp4_gemm, "_DECODE_RESIDENT_MAX_HIDDEN", 0)
+        _stream_stage1(monkeypatch)
     kernels = (
         mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_prep_gfx950,
         mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950,
@@ -601,10 +706,12 @@ def test_batch_sizes_do_not_recompile(
 
     # The decode stages take every route count as a runtime argument; only
     # the prep launch's grouping specializes, on the route count rounded up
-    # to a power of two (512 to 8192 routes: one compilation per bucket),
-    # and the streamed stage 1 on up to 256 routes (half-width tiles) or
-    # more. Every width of the prefill blocks shares one specialization.
-    for m in (1, 100, 200, 400, 600, 1100):
+    # to a power of two (512 to 8192 routes: one compilation per bucket and
+    # block height, each warmed here so the test does not depend on the
+    # tests before it), and the streamed stage 1 on up to 256 routes
+    # (half-width tiles) or more. Every width of the prefill blocks shares one
+    # specialization.
+    for m in (1, 50, 100, 200, 300, 400, 600, 1100):
         run(m)
     with assert_no_triton_compile(*kernels):
         for m in (2, 3, 7, 16, 17, 32, 64, 65, 128, 129, 256, 257, 512, 513, 1000):

@@ -44,8 +44,11 @@ then runs the group's routes 16 at a time against them. Nothing reuses the
 decode stages' weights, so they load them non-temporally (``.cg``).
 ``..._decode_stage1`` does the same for the gate/up GEMM where a wave's
 fragments over the whole hidden width fit its registers (a tile's
-activations staged in LDS that the waves share); wider experts stream their
-weights through the 16-route block stage 1 instead. Larger sets (prefill)
+activations staged in LDS that the waves share): always up to
+``_DECODE_RESIDENT_MAX_HIDDEN``, and up to
+``_DECODE_WIDE_RESIDENT_MAX_HIDDEN`` (one wave a SIMD) for the route sets of
+``_wide_resident_stage1``. Other route sets stream their weights through
+the 16-route block stage 1 instead. Larger sets (prefill)
 run a block-tiled gate/up GEMM whose 32- or 64-route blocks share
 activations through LDS, and a down GEMM that holds 512 W2 columns in
 registers over chunks of up to 128 sorted rows of one expert (512 for the
@@ -76,6 +79,7 @@ contiguous 1 KiB load. This is the E2M1-activation counterpart of
 from __future__ import annotations
 
 import dataclasses
+import functools
 from dataclasses import dataclass
 
 import torch
@@ -2508,9 +2512,28 @@ class _A4W4DecodeConfig:
 # 64 columns) measured within noise, and 256-column down tiles slower.
 _DECODE_CONFIG = _A4W4DecodeConfig(True, 64, 4, 0, 128, 4, "")
 # A stage-1 wave's W13 fragments over the whole K take H / 16 VGPRs a lane:
-# 160 at H 2560, 384 at GLM-5.3's 6144, where the resident stage 1 ran
-# slower than streaming 16-route blocks. Past this width stage 1 streams.
+# 160 at H 2560. Up to this width every decode route set runs the resident
+# stage 1.
 _DECODE_RESIDENT_MAX_HIDDEN = 3072
+# 256 VGPRs at GLM-5.3-Flash's 4096 still fit one wave a SIMD without
+# spills (380 in all); 384 at GLM-5.3's 6144 spill, and there the resident
+# stage 1 ran slower than streaming 16-route blocks. Up to this width the
+# resident stage 1 serves the route sets of _wide_resident_stage1 (half-width
+# tiles measured as fast as 64-column ones); past it stage 1 streams.
+_DECODE_WIDE_RESIDENT_MAX_HIDDEN = 4096
+_DECODE_WIDE_RESIDENT_CONFIG = _A4W4DecodeConfig(True, 32, 2, 0, 128, 4, "")
+# The SIMDs of a compute unit, each running one resident stage-1 wave.
+_SIMDS_PER_CU = 4
+# Routes per expert from which the resident stage 1 of the widths above
+# beats the streamed one again (see _wide_resident_stage1).
+_WIDE_RESIDENT_MIN_ROUTES_PER_EXPERT = 2
+# With the resident stage 1 of the widths above, routes per expert up to
+# which the decode stages beat the block stages. GLM-5.3-Flash (288 experts)
+# on routing recorded from AgentX traffic, TP4 and TP8, with and without the
+# shared expert: 2-9% faster through 384 rows (10.7 routes an expert), 0-3%
+# at 448 (12.4), 1.5% faster to 1.2% slower at 512 (14.2); on uniform
+# routing at most 1% slower through 448 rows and up to 5% slower at 512.
+_DECODE_WIDE_MAX_ROUTES_PER_EXPERT = 12
 # Streaming stage 1: route sets this small hit too few experts to fill the
 # GPU with 64-column tiles; half-width tiles double the programs and a
 # second 256-K step in flight keeps enough weight bytes outstanding. With
@@ -2519,17 +2542,58 @@ _DECODE_RESIDENT_MAX_HIDDEN = 3072
 _TINY_ROUTES = 256
 _DECODE_STREAM_TINY_CONFIG = _A4W4DecodeConfig(False, 32, 2, 2, 128, 4, ".cg")
 _DECODE_STREAM_CONFIG = _A4W4DecodeConfig(False, 64, 4, 1, 128, 4, ".cg")
-# With a streamed stage 1, routes per expert up to which the decode stages
-# beat the block stages on both skewed and uniform routing. At 6 routes an
-# expert skewed routing loses where uniform routing still gains: a popular
+# Past _DECODE_WIDE_RESIDENT_MAX_HIDDEN, where stage 1 always streams,
+# routes per expert up to which the decode stages beat the block stages on
+# both skewed and uniform routing (GLM-5.3, H 6144). At 6 routes an expert
+# skewed routing loses where uniform routing still gains: a popular
 # expert's weights are re-read by each of its 16-route panels.
 _DECODE_STREAM_MAX_ROUTES_PER_EXPERT = 5
 
 
-def _decode_config(num_routes: int, hidden: int) -> _A4W4DecodeConfig:
-    """Pick the decode-stage launch shape for a route set and width ``H``."""
+@functools.lru_cache(maxsize=None)
+def _num_cus(device: torch.device) -> int:
+    """Compute units of ``device`` (queried once a device: every launch
+    selects its schedule with it)."""
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _wide_resident_stage1(
+    num_routes: int, num_experts: int, inter: int, num_cus: int
+) -> bool:
+    """Whether a decode route set of experts past
+    ``_DECODE_RESIDENT_MAX_HIDDEN`` wide (up to
+    ``_DECODE_WIDE_RESIDENT_MAX_HIDDEN``) runs the resident stage 1.
+
+    Its waves take 16 intermediate columns of one route group each and run
+    one a SIMD. While every routed group's waves fit the GPU at once, reading
+    each expert's weights once over the whole K wins. Past that, the waves of
+    mostly single-tile experts run in rounds, and the streamed stage 1, which
+    keeps several waves a SIMD, wins until experts average
+    ``_WIDE_RESIDENT_MIN_ROUTES_PER_EXPERT`` routes and the resident stage 1
+    reads each popular expert's weights once for all its tiles.
+    GLM-5.3-Flash (288 experts, 256 CUs) on routing recorded from AgentX
+    traffic: the resident stage 1 is 3-6% faster through 4 rows at TP4
+    (I 512) and 8 rows at TP8 (I 256), the streamed one 5-6% faster at 8-32
+    rows (TP4) and 1-6% at 12-64 rows (TP8), and the resident one again up
+    to 9% faster from 72 rows (within 0.5% at 96-128 rows at TP8).
+    """
+    num_groups = min(num_routes, num_experts)
+    if num_groups * (inter // 16) <= _SIMDS_PER_CU * num_cus:
+        return True
+    return num_routes >= _WIDE_RESIDENT_MIN_ROUTES_PER_EXPERT * num_experts
+
+
+def _decode_config(
+    num_routes: int, num_experts: int, hidden: int, inter: int, num_cus: int
+) -> _A4W4DecodeConfig:
+    """Pick the decode-stage launch shape for a route set, the widths ``H``
+    and ``I`` and the device's compute units."""
     if hidden <= _DECODE_RESIDENT_MAX_HIDDEN:
         return _DECODE_CONFIG
+    if hidden <= _DECODE_WIDE_RESIDENT_MAX_HIDDEN and _wide_resident_stage1(
+        num_routes, num_experts, inter, num_cus
+    ):
+        return _DECODE_WIDE_RESIDENT_CONFIG
     if num_routes <= _TINY_ROUTES:
         return _DECODE_STREAM_TINY_CONFIG
     return _DECODE_STREAM_CONFIG
@@ -2546,19 +2610,27 @@ def _use_decode_stages(num_routes: int, num_experts: int, hidden: int) -> bool:
         return False
     if hidden <= _DECODE_RESIDENT_MAX_HIDDEN:
         return True
+    if hidden <= _DECODE_WIDE_RESIDENT_MAX_HIDDEN:
+        # The streamed stage 1 serves these widths only below
+        # _WIDE_RESIDENT_MIN_ROUTES_PER_EXPERT (_wide_resident_stage1).
+        return num_routes <= _DECODE_WIDE_MAX_ROUTES_PER_EXPERT * num_experts
     # A streamed stage 1 re-reads a popular expert's weights for every
     # 16-route block; the block stages share them over 32 or 64 routes.
     return num_routes <= _DECODE_STREAM_MAX_ROUTES_PER_EXPERT * num_experts
 
 
-def _reads_block_view(num_routes: int, num_experts: int, hidden: int) -> bool:
+def _reads_block_view(
+    num_routes: int, num_experts: int, hidden: int, inter: int, num_cus: int
+) -> bool:
     """Whether a route set's stages read the grouping's block-sort view
     (panel experts, padding ids, row count): every block stage-1 launch does
     (the block stages and the streamed decode stage 1), the
     register-resident decode stages do not."""
     if not _use_decode_stages(num_routes, num_experts, hidden):
         return True
-    return not _decode_config(num_routes, hidden).s1_resident
+    return not _decode_config(
+        num_routes, num_experts, hidden, inter, num_cus
+    ).s1_resident
 
 
 def _route_panel(num_routes: int, num_experts: int, hidden: int, inter: int) -> int:
@@ -2642,6 +2714,7 @@ def prepare_gluon_mxfp4_a4w4_moe_routing_gfx950(
     return _grouped_routing(
         num_tokens,
         hidden,
+        inter,
         top_k,
         num_experts,
         _route_panel(num_routes, num_experts, hidden, inter),
@@ -2652,6 +2725,7 @@ def prepare_gluon_mxfp4_a4w4_moe_routing_gfx950(
 def _grouped_routing(
     num_tokens: int,
     hidden: int,
+    inter: int,
     top_k: int,
     num_experts: int,
     panel: int,
@@ -2669,7 +2743,9 @@ def _grouped_routing(
         num_experts=num_experts,
         hidden=hidden,
         panel=panel,
-        block_view=_reads_block_view(num_routes, num_experts, hidden),
+        block_view=_reads_block_view(
+            num_routes, num_experts, hidden, inter, _num_cus(device)
+        ),
         xq=torch.empty((num_tokens, hidden // 2), dtype=torch.uint8, device=device),
         xs=torch.empty((num_tokens, hidden // 32), dtype=torch.uint8, device=device),
         sorted_ids=torch.empty((padded_rows,), dtype=torch.int32, device=device),
@@ -2911,7 +2987,7 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     routing = prepared
     if routing is None and shape.num_routes <= _GROUPED_MAX_ROUTES:
         routing = _grouped_routing(
-            num_tokens, hidden, shape.top_k, num_experts, panel, device
+            num_tokens, hidden, inter, shape.top_k, num_experts, panel, device
         )
         _run_grouped_prep(x, topk_ids, route_out, routing, shape, not do_finalize)
     shared_weights = shared if shared is not None else (w13, w13_scale, w2, w2_scale)
@@ -3098,7 +3174,9 @@ def _run_decode_stage1(
     """The decode stage 1 over grouped routes."""
     num_tokens, hidden = shape.num_tokens, shape.hidden
     device = routing.xq.device
-    cfg = _decode_config(shape.num_routes, hidden)
+    cfg = _decode_config(
+        shape.num_routes, shape.num_experts, hidden, shape.inter, _num_cus(device)
+    )
     # Rows of both stages: the shared expert's, then the grouped ones.
     tile = _DECODE_TILE.value
     shared_rows = triton.cdiv(num_tokens, tile) * tile if shape.has_shared else 0
