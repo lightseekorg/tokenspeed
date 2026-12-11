@@ -28,7 +28,7 @@ use std::ffi::CString;
 use pyo3::{prelude::*, types::PyDict};
 use ts_wire::{EngineRequest, SamplingParams, TokenizedGenerateReqInput};
 
-use crate::{FrontendListener, runtime};
+use crate::{runtime, FrontendListener};
 
 #[test]
 fn python_abort_and_cancel_end_streams_with_a_silent_engine() {

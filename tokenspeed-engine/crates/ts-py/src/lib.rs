@@ -49,12 +49,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pyo3::{
-    IntoPyObjectExt, create_exception,
+    create_exception,
     exceptions::PyException,
     prelude::*,
     types::{PyBytes, PyDict, PyList},
+    IntoPyObjectExt,
 };
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use ts_client::{
     ClientConfig, ClientListener, EngineClient, LoadBalance, OutputChunk, Routing, StreamError,
 };
