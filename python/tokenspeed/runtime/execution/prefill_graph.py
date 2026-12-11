@@ -565,6 +565,7 @@ class PrefillGraph:
         self.drafter = drafter
         self.num_warmup = num_warmup
         self.dp_size = config.data_parallel_size
+        self.dp_forward_coordination = config.dp_forward_coordination
         # The expert load counters' live-row mask (None without load
         # recording): a bucket replay marks the filler rows past each rank's
         # real tokens before the graph runs and clears the mark after.
@@ -621,13 +622,17 @@ class PrefillGraph:
             # collectives. Until the DP metadata gather carries a multimodal
             # flag, keep the graph off for multimodal models under DP.
             or (
-                config.data_parallel_size > 1
+                self.dp_forward_coordination
                 and model_runner.model_config.is_multimodal_active
             )
         )
         self._dp_stage_live_counts: torch.Tensor | None = None
         self._dp_stage_group: torch.distributed.ProcessGroup | None = None
-        if not self.disable and self.dp_size > 1 and self._narrowing is not None:
+        if (
+            not self.disable
+            and self.dp_forward_coordination
+            and self._narrowing is not None
+        ):
             if isinstance(self.inner_model, DPNarrowingPrefillModel):
                 self._dp_stage_live_counts = (
                     self.inner_model.dp_prefill_graph_live_counts()
@@ -722,7 +727,7 @@ class PrefillGraph:
             return
         if (
             self._narrowing is not None
-            and self.dp_size > 1
+            and self.dp_forward_coordination
             and self._dp_stage_group is None
         ):
             # The forward thread must not interleave its reductions with the
@@ -1447,7 +1452,7 @@ class PrefillGraph:
             gather_ids=gather_ids,
             query_shard=query_shard,
         )
-        if self.dp_size > 1:
+        if self.dp_forward_coordination:
             ctx.global_num_tokens = [num_tokens] * self.config.world_size
             ctx.global_bs = [bs] * self.config.world_size
             ctx.global_num_decodes = [0] * self.config.world_size
@@ -1916,7 +1921,7 @@ class PrefillGraph:
         supports_inputs = (
             multimodal_context is None or self._multimodal_input_embeds is not None
         )
-        if self.dp_size > 1 and self._narrowing is not None:
+        if self.dp_forward_coordination and self._narrowing is not None:
             return self._select_dp_stage_buckets(ctx, supports_inputs)
         if (
             not supports_inputs

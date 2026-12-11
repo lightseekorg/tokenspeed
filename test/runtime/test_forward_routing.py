@@ -372,6 +372,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         spec_algo="eagle_harness",
         spec_num_tokens=3,
         grammar_backend="none",
+        dp_forward_coordination=False,
     )
     executor.forward_step = _ForwardStep()
     executor.drafter = _Drafter()

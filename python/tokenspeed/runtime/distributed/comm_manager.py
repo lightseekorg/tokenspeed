@@ -416,11 +416,15 @@ class CommManager:
     def dense_tp_group_scattered_num_tokens(self, ctx: ForwardContext) -> list[int]:
         counts = self.scattered_num_tokens(ctx)
         if ctx.collective_global_num_tokens is None and ctx.global_num_tokens is None:
-            if self.mapping.dense.tp_group != self.mapping.attn.tp_group:
+            attn_tp = self.mapping.attn.tp_size
+            if attn_tp % self.mapping.dense.tp_size != 0:
                 raise ValueError(
                     "Different dense/attention groups require global token counts"
                 )
-            return counts
+            return [
+                counts[self.mapping.attn.scatter_index(rank) % attn_tp]
+                for rank in self.mapping.dense.tp_group
+            ]
         start = self.mapping.dense.tp_size * self.mapping.dense.dp_rank
         return counts[start : start + self.mapping.dense.tp_size]
 
@@ -431,9 +435,7 @@ class CommManager:
             if ctx.collective_global_num_tokens is not None
             else ctx.global_num_tokens
         )
-        # Without DP, all ranks share the batch and the scattered table needs
-        # no global metadata, so the lookup below stays valid.
-        if global_counts is not None or not self.mapping.attn.has_dp:
+        if global_counts is not None:
             # After post_attn_comm reduce-scatter, each rank holds its
             # scattered share of its attn dp group's tokens, not the raw
             # global count; MoE collectives must size from those rows.
@@ -442,8 +444,18 @@ class CommManager:
                 scattered[self.mapping.attn.scatter_index(rank)]
                 for rank in self.mapping.moe.tp_ep_group
             ]
-        # With DP but no gathered metadata, other dp groups' counts are
-        # unknown; only the local rank's contribution can be reported.
+        # When the MoE group lies inside one attention-DP replica, every rank in
+        # the group shares this replica's batch and needs no cross-DP metadata.
+        attn_tp = self.mapping.attn.tp_size
+        if attn_tp % tp_ep_size == 0:
+            scattered = self.scattered_num_tokens(ctx)
+            return [
+                scattered[self.mapping.attn.scatter_index(rank) % attn_tp]
+                for rank in self.mapping.moe.tp_ep_group
+            ]
+        # With DP and a cross-replica MoE group but no gathered metadata, other
+        # dp groups' counts are unknown; only the local rank's contribution can
+        # be reported.
         num_tokens = (
             ctx.collective_num_tokens
             if ctx.collective_num_tokens is not None

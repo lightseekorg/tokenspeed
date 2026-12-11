@@ -388,3 +388,492 @@ def test_dense_weights_reject_a_different_storage_group():
 def test_dense_weights_require_eager_prefill(execution):
     with pytest.raises(ValueError, match="eager prefill"):
         prepare_server_args(BASE + ["--dense-weight-sharing-size", "16", *execution])
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        # Replica-local EP8/TP8 under DP2 (e.g., 16-card prefill EP8 DP2).
+        (
+            {
+                "world_size": 16,
+                "attn_tp_size": 8,
+                "attn_dp_size": 2,
+                "dense_tp_size": 1,
+                "moe_tp_size": 1,
+                "moe_ep_size": 8,
+            },
+            False,
+        ),
+        (
+            {
+                "world_size": 16,
+                "attn_tp_size": 8,
+                "attn_dp_size": 2,
+                "dense_tp_size": 8,
+                "moe_tp_size": 2,
+                "moe_ep_size": 4,
+            },
+            False,
+        ),
+        # Strictly narrower groups dividing attn_tp stay inside one DP replica.
+        (
+            {
+                "world_size": 16,
+                "attn_tp_size": 8,
+                "attn_dp_size": 2,
+                "dense_tp_size": 4,
+                "moe_tp_size": 1,
+                "moe_ep_size": 4,
+            },
+            False,
+        ),
+        # Cross-DP attention head TP requires lockstep even when dense/MoE are local.
+        (
+            {
+                "world_size": 4,
+                "attn_tp_size": 1,
+                "attn_dp_size": 4,
+                "attn_head_tp_size": 2,
+                "dense_tp_size": 1,
+                "moe_tp_size": 1,
+                "moe_ep_size": 1,
+            },
+            True,
+        ),
+        # Cross-DP MoE, dense, linear_attn, lm_head, or PP still require lockstep.
+        (
+            {
+                "world_size": 16,
+                "attn_tp_size": 8,
+                "attn_dp_size": 2,
+                "dense_tp_size": 1,
+                "moe_tp_size": 1,
+                "moe_ep_size": 16,
+            },
+            True,
+        ),
+        (
+            {
+                "world_size": 16,
+                "attn_tp_size": 8,
+                "attn_dp_size": 2,
+                "dense_tp_size": 16,
+                "moe_tp_size": 1,
+                "moe_ep_size": 8,
+            },
+            True,
+        ),
+        (
+            {
+                "world_size": 16,
+                "attn_tp_size": 8,
+                "attn_dp_size": 2,
+                "dense_tp_size": 1,
+                "moe_tp_size": 1,
+                "moe_ep_size": 8,
+                "lm_head_tp_size": 8,
+            },
+            True,
+        ),
+        (
+            {
+                "world_size": 16,
+                "attn_tp_size": 8,
+                "attn_dp_size": 2,
+                "dense_tp_size": 1,
+                "moe_tp_size": 1,
+                "moe_ep_size": 8,
+                "linear_attn_tp_size": 16,
+            },
+            True,
+        ),
+        # Misaligned widths cross a DP replica boundary even when smaller than world.
+        (
+            {
+                "world_size": 12,
+                "attn_tp_size": 4,
+                "attn_dp_size": 3,
+                "dense_tp_size": 6,
+                "moe_tp_size": 1,
+                "moe_ep_size": 4,
+            },
+            True,
+        ),
+        (
+            {
+                "world_size": 16,
+                "pp_size": 2,
+                "attn_tp_size": 4,
+                "attn_dp_size": 2,
+                "dense_tp_size": 1,
+                "moe_tp_size": 1,
+                "moe_ep_size": 4,
+            },
+            True,
+        ),
+    ],
+)
+def test_forward_coordination_tracks_cross_dp_collectives(kwargs, expected):
+    mapping = Mapping(rank=0, **kwargs)
+    assert mapping.requires_forward_coordination is expected
+    assert dp_coordination_ranks(
+        mapping,
+        requires_forward_coordination=mapping.requires_forward_coordination,
+        shared_l3=False,
+    ) == (tuple(range(kwargs["world_size"])) if expected else None)
+    assert dp_coordination_ranks(
+        mapping,
+        requires_forward_coordination=mapping.requires_forward_coordination,
+        shared_l3=True,
+    ) == tuple(range(kwargs["world_size"]))
+
+
+@pytest.mark.parametrize("rank", [0, 5, 8, 15])
+@pytest.mark.parametrize(
+    "dense_tp,moe_ep",
+    [(1, 8), (8, 8), (4, 4)],
+)
+def test_replica_local_dp_comm_counts_without_global_metadata(rank, dense_tp, moe_ep):
+    mapping = Mapping(
+        rank=rank,
+        world_size=16,
+        attn_tp_size=8,
+        attn_dp_size=2,
+        dense_tp_size=dense_tp,
+        moe_tp_size=1,
+        moe_ep_size=moe_ep,
+    )
+    assert not mapping.requires_forward_coordination
+    manager = CommManager(mapping, 0, True, False, False, query_sharded=False)
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=19,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=None,
+        global_num_tokens=None,
+    )
+    ctx.apply_dp_metadata(None, required=mapping.requires_forward_coordination)
+    # 19 tokens scattered across 8 attention-TP ranks: [3, 3, 3, 2, 2, 2, 2, 2].
+    expected_attn = [3, 3, 3, 2, 2, 2, 2, 2]
+    assert manager.attn_tp_group_scattered_num_tokens(ctx) == expected_attn
+    assert manager.dense_tp_group_scattered_num_tokens(ctx) == [
+        expected_attn[r % 8] for r in mapping.dense.tp_group
+    ]
+    assert manager.moe_tp_ep_group_scattered_num_tokens(ctx) == [
+        expected_attn[r % 8] for r in mapping.moe.tp_ep_group
+    ]
+
+
+def test_weight_update_cpu_group_matches_independent_multi_rank_replica(monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution import model_runner as mr_mod
+    from tokenspeed.runtime.execution.model_runner import ModelRunner
+
+    requested = []
+    monkeypatch.setattr(
+        mr_mod.pg_manager,
+        "get_process_group",
+        lambda backend, ranks: requested.append((backend, ranks)) or (backend, ranks),
+    )
+
+    def _query(mapping, *, shared_l3=False):
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.mapping = mapping
+        runner.server_args = SimpleNamespace(
+            kvstore_storage_backend="mooncake" if shared_l3 else None
+        )
+        return runner._weight_update_cpu_group([SimpleNamespace()])
+
+    # Independent multi-rank DP replica uses its attn TP group, not None or world.
+    ep8_dp2_r10 = Mapping(
+        rank=10,
+        world_size=16,
+        attn_tp_size=8,
+        attn_dp_size=2,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=8,
+    )
+    assert _query(ep8_dp2_r10) == ("gloo", tuple(range(8, 16)))
+    assert _query(ep8_dp2_r10, shared_l3=True) == ("gloo", tuple(range(16)))
+
+    # Single-rank independent DP replica (DWDP) still needs no CPU group.
+    assert _query(_mapping(3, sharing_size=16)) is None
+
+    # Coupled DP layout keeps the world group.
+    ep16_dp2 = Mapping(
+        rank=10,
+        world_size=16,
+        attn_tp_size=8,
+        attn_dp_size=2,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=16,
+    )
+    assert _query(ep16_dp2) == ("gloo", tuple(range(16)))
+
+
+def test_independent_dp_decode_graph_and_deepep_mode_without_global_metadata(
+    monkeypatch,
+):
+    from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.moe import utils as moe_utils
+
+    runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner.disable = False
+    runner.dp_size = 2
+    runner.dp_forward_coordination = False
+    runner.disable_padding = False
+    runner.dp_local_graph = False
+    runner.capture_bs = [1, 2, 4]
+    runner.max_capture_bs = 4
+    runner.graphs = {("default", bs) for bs in [1, 2, 4]}
+    runner.max_tokens_per_req = 1
+
+    decode_ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=2,
+        num_extends=0,
+        output_layout=ForwardOutputLayout(0, 0, 2, 1),
+        input_num_tokens=2,
+        forward_mode=ForwardMode.DECODE,
+        global_num_tokens=None,
+        all_decode_or_idle=False,
+    )
+    assert runner.can_run(2, decode_ctx)
+    assert runner.padded_bs(2, decode_ctx) == 2
+
+    monkeypatch.setattr(moe_utils, "get_deepep_mode", lambda: moe_utils.DeepEPMode.AUTO)
+    assert moe_utils.use_deepep_low_latency(decode_ctx, attn_dp_size=2) is True
+    extend_ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=1,
+        output_layout=ForwardOutputLayout(1, 1, 0, 1),
+        input_num_tokens=16,
+        forward_mode=ForwardMode.EXTEND,
+        global_num_tokens=None,
+        all_decode_or_idle=False,
+    )
+    assert moe_utils.use_deepep_low_latency(extend_ctx, attn_dp_size=2) is False
+
+
+def test_global_sharded_ple_requires_forward_coordination(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from tokenspeed.runtime.execution import model_runner as mr_mod
+    from tokenspeed.runtime.execution.model_runner import (
+        ModelRunner,
+        model_requires_forward_coordination,
+    )
+    from tokenspeed.runtime.layers.ple_lookup import PLELookup
+
+    ep8_dp2 = Mapping(
+        rank=10,
+        world_size=16,
+        attn_tp_size=8,
+        attn_dp_size=2,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=8,
+    )
+    assert not ep8_dp2.requires_forward_coordination
+
+    global_ple = PLELookup(
+        ep8_dp2,
+        vocab_size=64,
+        ngram_heads=2,
+        head_dim=4,
+        storage_dtype=None,
+        output_dtype=torch.float32,
+        offload=False,
+        table_layout="global_sharded",
+        enable_hot_cache=False,
+        prefix="",
+    )
+    local_ple = PLELookup(
+        ep8_dp2,
+        vocab_size=64,
+        ngram_heads=2,
+        head_dim=4,
+        storage_dtype=None,
+        output_dtype=torch.float32,
+        offload=False,
+        table_layout="attn_tp_sharded",
+        enable_hot_cache=False,
+        prefix="",
+    )
+    global_model = torch.nn.Sequential(global_ple)
+    local_model = torch.nn.Sequential(local_ple)
+
+    assert model_requires_forward_coordination(ep8_dp2, global_model) is True
+    assert model_requires_forward_coordination(ep8_dp2, local_model) is False
+
+    monkeypatch.setattr(
+        mr_mod.pg_manager,
+        "get_process_group",
+        lambda backend, ranks: (backend, ranks),
+    )
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.mapping = ep8_dp2
+    runner.server_args = SimpleNamespace(kvstore_storage_backend=None)
+    assert runner._weight_update_cpu_group([global_model]) == (
+        "gloo",
+        tuple(range(16)),
+    )
+    assert runner._weight_update_cpu_group([local_model]) == (
+        "gloo",
+        tuple(range(8, 16)),
+    )
+
+
+def test_agree_peer_checkpoint_id_scopes_to_contributing_ranks(monkeypatch):
+    import torch
+
+    from tokenspeed.runtime.execution import model_runner as mr_mod
+    from tokenspeed.runtime.execution.model_runner import ModelRunner
+    from tokenspeed.runtime.layers.ple_lookup import PLELookup
+
+    gathered_groups = []
+    monkeypatch.setattr(
+        mr_mod.pg_manager,
+        "get_process_group",
+        lambda backend, ranks: (backend, ranks),
+    )
+
+    def _fake_all_gather_object(peers, local, group):
+        gathered_groups.append(group)
+        for i in range(len(peers)):
+            peers[i] = f"{local}-peer-{i}"
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather_object)
+
+    def _run(mapping, model=None):
+        gathered_groups.clear()
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.mapping = mapping
+        runner.model = torch.nn.Identity() if model is None else model
+        runner.peer_checkpoint_id = "local-ckpt"
+        runner.agree_peer_checkpoint_id()
+        return runner.peer_checkpoint_id, list(gathered_groups)
+
+    # Independent multi-rank DP replica agrees within its attn.tp_group.
+    ep8_dp2 = Mapping(
+        rank=10,
+        world_size=16,
+        attn_tp_size=8,
+        attn_dp_size=2,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=8,
+    )
+    cid, groups = _run(ep8_dp2)
+    assert cid.startswith("forward-")
+    assert groups == [("gloo", tuple(range(8, 16)))]
+
+    # Single-rank DWDP replica and non-DP layouts stay local.
+    cid_dwdp, groups_dwdp = _run(_mapping(3, sharing_size=16))
+    assert cid_dwdp == "local-ckpt"
+    assert groups_dwdp == []
+
+    no_dp = Mapping(rank=0, world_size=8, attn_tp_size=8, attn_dp_size=1, moe_ep_size=8)
+    cid_nodp, groups_nodp = _run(no_dp)
+    assert cid_nodp == "local-ckpt"
+    assert groups_nodp == []
+
+    # Coupled DP or global-sharded PLE agrees over the full world.
+    global_ple = torch.nn.Sequential(
+        PLELookup(
+            ep8_dp2,
+            vocab_size=64,
+            ngram_heads=2,
+            head_dim=4,
+            storage_dtype=None,
+            output_dtype=torch.float32,
+            offload=False,
+            table_layout="global_sharded",
+            enable_hot_cache=False,
+            prefix="",
+        )
+    )
+    cid_ple, groups_ple = _run(ep8_dp2, model=global_ple)
+    assert cid_ple.startswith("forward-")
+    assert groups_ple == [("gloo", tuple(range(16)))]
+
+
+def test_eagle_multi_step_decode_keeps_global_tokens_none_for_independent_dp(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    import torch
+
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
+    from tokenspeed.runtime.layers.moe import utils as moe_utils
+
+    captured_ctxs = []
+
+    def _run_case(*, dp_forward_coordination: bool):
+        captured_ctxs.clear()
+        drafter = Eagle.__new__(Eagle)
+        drafter.lanes_per_request = 1
+        drafter.spec_num_steps = 2
+        drafter.tree_lanes = None
+        drafter.draft_reads_token_history = False
+        drafter.decode_overlap = None
+        drafter.dp_size = 2
+        drafter.world_size = 16
+        drafter.dp_forward_coordination = dp_forward_coordination
+        drafter.draft_seq_lens_buf = torch.zeros(4, dtype=torch.int32)
+        drafter.hot_token_ids = None
+        drafter.token_to_kv_pool = None
+        drafter.attn_backend = SimpleNamespace(
+            publish_draft_step_locations=lambda **kwargs: None,
+        )
+        drafter._attach_dsa_topk = lambda topk: None
+        drafter._extract_dsa_topk = lambda topk: topk
+        drafter._map_hot = lambda ids: ids
+        drafter.sample_draft_step = lambda out, *, step: torch.zeros(
+            2, dtype=torch.int32
+        )
+
+        def _forward(*, ctx, **kwargs):
+            captured_ctxs.append(ctx)
+            return SimpleNamespace(hidden_states=torch.zeros(2, 4))
+
+        drafter.draft_model_runner = SimpleNamespace(forward=_forward)
+        next_tokens = torch.zeros(2, 3, dtype=torch.int32)
+        drafter._run_multi_step_decode(
+            bs=2,
+            draft_ids=torch.zeros(2, dtype=torch.int32),
+            hidden=torch.zeros(2, 4),
+            next_tokens=next_tokens,
+            dsa_topk=(None, None),
+            frontier=torch.tensor([4, 5], dtype=torch.int32),
+            global_num_tokens=None,
+            global_bs=None,
+            all_decode_or_idle=False,
+            first_input_ids=None,
+        )
+        assert len(captured_ctxs) == 1
+        return captured_ctxs[0]
+
+    monkeypatch.setattr(moe_utils, "get_deepep_mode", lambda: moe_utils.DeepEPMode.AUTO)
+
+    independent_ctx = _run_case(dp_forward_coordination=False)
+    assert independent_ctx.global_num_tokens is None
+    assert moe_utils.use_deepep_low_latency(independent_ctx, attn_dp_size=2) is True
+
+    coordinated_ctx = _run_case(dp_forward_coordination=True)
+    assert coordinated_ctx.global_num_tokens == [2] * 16
+    assert moe_utils.use_deepep_low_latency(coordinated_ctx, attn_dp_size=2) is False

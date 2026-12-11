@@ -692,6 +692,7 @@ def test_outer_graph_replays_lengths_pages_and_states(
     )
     owner.disable = False
     owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None
+    owner.dp_forward_coordination = False
     owner.capture_buckets, owner.decoder_buckets = [bucket], []
     owner._handoff_storage, owner._outputs = {}, None
     owner._captures = {}
@@ -1027,6 +1028,7 @@ def test_outer_owner_selects_matching_graph_and_refreshes_before_replay(
     if not captured:
         del owner._captures[8, capture_bs]
     owner.dp_size = 1
+    owner.dp_forward_coordination = False
     owner.attn_backend = SimpleNamespace(
         step_counter=object() if transfer else None,
         prepare_prefill_metadata=prepare,
@@ -1122,6 +1124,7 @@ def test_replay_waits_for_the_whole_host_load_before_the_first_segment(consumers
         (8, 1): (capture("inline"), CapturedForward(torch.ones(8, 4), None)),
     }
     owner.dp_size = 1
+    owner.dp_forward_coordination = False
     owner.attn_backend = SimpleNamespace(
         step_counter=None,
         prepare_prefill_metadata=prepare,
@@ -1197,6 +1200,7 @@ def test_request_bucket_selection_reserves_dummy_scan_tokens(bs, tokens, expecte
     owner._narrowing = None
     owner.disable = False
     owner.dp_size = 1
+    owner.dp_forward_coordination = False
     owner.attn_backend = SimpleNamespace(
         step_counter=None, prefill_graph_allows_empty_slots=False
     )
@@ -1274,6 +1278,7 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
     )
     owner.disable = False
     owner.dp_size = 1
+    owner.dp_forward_coordination = False
     owner.capture_buckets = [8]
     owner._captures = {}
     owner.input_buffers = SimpleNamespace(input_ids_buf=torch.ones(8))
@@ -1506,6 +1511,7 @@ def kimi_host_cache():
     owner._decoders = {}
     owner._captured_load_tracker = None
     owner.dp_size = 1
+    owner.dp_forward_coordination = False
     owner.attn_backend = hybrid
     owner.token_to_kv_pool = pool
     owner.config = SimpleNamespace(

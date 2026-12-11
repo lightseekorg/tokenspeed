@@ -171,6 +171,7 @@ def _capture(backend, bucket, batch_sizes, forward, dummy):
     )
     owner.disable = False
     owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None
+    owner.dp_forward_coordination = False
     owner.capture_buckets, owner.decoder_buckets = [bucket], []
     owner._handoff_storage, owner._outputs = {}, None
     owner._captures = {}

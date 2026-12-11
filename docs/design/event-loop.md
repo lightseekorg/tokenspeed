@@ -2143,11 +2143,14 @@ keeps selecting until then. An encode server publishes no load at all.
 ## Independent execution with shared weights
 
 The device build exports `requires_forward_coordination` as an immutable
-capability derived from execution groups. The host hands the control plane a
-DP coordination group only when forwards span workers, or when a shared L3
-namespace needs agreed flushes. Without one, fully local workers omit the
-per-round DP metadata exchange, peer-induced idle forwards and the DP
-rendezvous for cache flushes while retaining their DP routing identities.
+capability derived from execution groups and model-level cross-DP layers (such
+as global-sharded `PLELookup`). The host hands the control plane a DP
+coordination group only when forwards cross attention-DP replica boundaries, or
+when a shared L3 namespace needs agreed flushes. Without one, replica-local
+attention-DP replicas (single-worker DWDP or multi-rank replicas whose forward
+collectives stay within `attn.tp_group`) omit cross-DP per-round metadata
+exchange, peer-induced idle forwards, and the cross-DP rendezvous for cache
+flushes while retaining their DP routing identities.
 Sharing immutable expert weights alone does not require forward coordination.
 Weight-copy streams and readiness/release events remain behind the model on
 the data plane; see [distributed immutable weights](distributed-weights.md).

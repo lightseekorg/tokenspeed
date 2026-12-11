@@ -50,6 +50,9 @@ from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
 )
+from tokenspeed.runtime.execution.model_runner import (
+    model_requires_forward_coordination,
+)
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
     TreeDraftInputs,
@@ -230,6 +233,9 @@ class Eagle(HiddenStateDrafter):
         # For constructing fallback global_num_tokens during CUDA graph capture.
         self.dp_size = draft_model_runner.mapping.attn.dp_size
         self.world_size = draft_model_runner.mapping.world_size
+        self.dp_forward_coordination = model_requires_forward_coordination(
+            draft_model_runner.mapping, draft_model_runner.model
+        )
 
         # Draft-side request-token history (e.g. a draft with its own n-gram
         # over-embedding). The drafter owns the per-slot write frontier: it
@@ -630,12 +636,11 @@ class Eagle(HiddenStateDrafter):
             # target model's total tokens (which may be bs * spec_num_tokens).
             step_global_num_tokens = global_num_tokens
 
-            if self.dp_size > 1:
-                if global_bs is not None:
-                    step_global_num_tokens = global_bs
-                else:
-                    # CUDA graph capture path: uniform batch size across ranks.
-                    step_global_num_tokens = [bs] * self.world_size
+            if global_bs is not None:
+                step_global_num_tokens = global_bs
+            elif self.dp_forward_coordination:
+                # CUDA graph capture path: uniform batch size across ranks.
+                step_global_num_tokens = [bs] * self.world_size
 
             ctx = ForwardContext(
                 bs=bs,
@@ -874,7 +879,10 @@ class Eagle(HiddenStateDrafter):
         if self.spec_num_steps <= 1:
             return self._draft_window(bs, next_tokens)
 
-        if self.input_buffers.all_extends_mid_chunk and self.dp_size == 1:
+        if (
+            self.input_buffers.all_extends_mid_chunk
+            and not self.dp_forward_coordination
+        ):
             # Skip multi-step when the whole batch is mid-chunk EXTEND:
             # no request completes a target-side speculative verification
             # after this forward, so any speculative tokens would be discarded.

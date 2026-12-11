@@ -107,13 +107,16 @@ The reader waits on the host until the worker has enqueued the ready write,
 then enqueues its flag wait.
 
 The host receives only `DeviceSpecs.requires_forward_coordination`, derived
-from execution groups, and hands the control plane a DP coordination group only
-when execution spans workers or a shared L3 namespace needs agreed flushes.
-The control plane continues using the same scheduler and submission path. When
-execution is fully local, it does not gather per-round DP metadata, dispatch an
-idle forward for another worker, or rendezvous across DP for a cache flush. The
-executor uses the same execution-group requirement when accepting forward
-metadata. Startup cache capacity agreement remains collective; local cache-copy
+from execution groups and model-level cross-DP layers (such as global-sharded
+`PLELookup`), and hands the control plane a DP coordination group only when
+execution crosses attention-DP replica boundaries or a shared L3 namespace needs
+agreed flushes. The control plane continues using the same scheduler and
+submission path. When execution stays within each attention-DP replica (whether
+single-worker DWDP or a multi-rank replica whose forward collectives stay
+within `attn.tp_group`), it does not gather cross-DP per-round metadata,
+dispatch an idle forward for another replica, or rendezvous across DP for a
+cache flush. The executor uses the same forward-coordination requirement when
+accepting forward metadata. Startup cache capacity agreement remains collective; local cache-copy
 completion stays local. The initial DWDP configuration rejects shared L3 and
 online expert rebalancing; Host L2 remains supported. Paused workers use the
 same coordination group as normal rounds.
