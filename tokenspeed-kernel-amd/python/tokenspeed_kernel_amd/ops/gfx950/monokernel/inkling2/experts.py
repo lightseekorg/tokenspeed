@@ -64,9 +64,7 @@ regular route fold (``_fold_routes_kernel``) bit for bit as well.
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._triton import aggregate
-from tokenspeed_kernel_amd._triton import cdna4_async_copy as async_copy
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe import block_scaled
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import mix, projection, quant
@@ -359,19 +357,19 @@ def _issue(ring, slot, block, ops, K: gl.constexpr, NVFP4: gl.constexpr):
         x_layout: gl.constexpr = block_scaled._ring_layouts(16 * NW, BK, NW, True)[2]
         xc = block * BK + gl.arange(0, BK, gl.SliceLayout(0, x_layout))
         # The bounds fall on whole 16-byte (4-byte for scales) lane copies.
-        async_copy.global_load_to_shared(
+        gl.amd.cdna4.async_copy.global_load_to_shared(
             w_ring.index(slot),
             ops[0] + block * W_STEP,
             mask=(wc < K * W_STEP // BK)[None, :],
             cache_modifier=".cg",
         )
-        async_copy.global_load_to_shared(
+        gl.amd.cdna4.async_copy.global_load_to_shared(
             s_ring.index(slot),
             ops[1] + block * S_STEP,
             mask=(sc < K * S_STEP // BK)[None, :],
             cache_modifier=".cg",
         )
-        async_copy.global_load_to_shared(
+        gl.amd.cdna4.async_copy.global_load_to_shared(
             x_ring.index(slot),
             ops[2] + block * BK,
             mask=ops[3] & (xc < K)[None, :],
@@ -508,7 +506,7 @@ def _run_tiles(
         # Mailbox words of another XCD's producer: read past both caches.
         for s in gl.static_range(DEPTH - 1):
             _issue(ring, s, min(s, blocks - 1), cur, K, NVFP4)
-            async_copy.commit_group()
+            gl.amd.cdna4.async_copy.commit_group()
         step = 0
         while tile < end:
             later = tile + G
@@ -540,11 +538,11 @@ def _run_tiles(
             # This tile's blocks past the prologue, then the next tile's
             # first DEPTH - 1 (this tile's last again past the last tile).
             for i in range(blocks - DEPTH + 1):
-                async_copy.wait_group(DEPTH - 2)
+                gl.amd.cdna4.async_copy.wait_group(DEPTH - 2)
                 gl.barrier()
                 slot = (step + DEPTH - 1) % DEPTH
                 _issue(ring, slot, i + DEPTH - 1, cur, K, NVFP4)
-                async_copy.commit_group()
+                gl.amd.cdna4.async_copy.commit_group()
                 if WIDE:
                     acc0, acc1 = block_scaled.ring_block_pair(
                         acc0, acc1, ring, halves, step % DEPTH, BN, BK
@@ -555,12 +553,12 @@ def _run_tiles(
                     )
                 step += 1
             for i in gl.static_range(DEPTH - 1):
-                async_copy.wait_group(DEPTH - 2)
+                gl.amd.cdna4.async_copy.wait_group(DEPTH - 2)
                 gl.barrier()
                 slot = (step + DEPTH - 1) % DEPTH
                 block = gl.where(more, i, blocks - 1)
                 _issue(ring, slot, block, nxt, K, NVFP4)
-                async_copy.commit_group()
+                gl.amd.cdna4.async_copy.commit_group()
                 # The last step multiplies the tile's last K block.
                 if (LIVE < BK) & (i == DEPTH - 2):
                     if WIDE:
@@ -594,7 +592,7 @@ def _run_tiles(
             cur = nxt
             tile = later
         # The ring is free again for the stage's next tiles.
-        async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         gl.barrier()
     return tile
 
