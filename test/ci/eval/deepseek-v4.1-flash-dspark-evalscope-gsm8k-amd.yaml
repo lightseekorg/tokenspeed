@@ -18,8 +18,6 @@ env:
   CI: "true"
 install:
   - bash test/ci_system/install_deps_rocm.sh
-# The server flags are the MI355X TP4 command tuned on the AgentX benchmark,
-# with its 32-request settings, the CI checkpoint, and a loopback address.
 server:
   command: >-
     ts serve
