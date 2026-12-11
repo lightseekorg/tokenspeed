@@ -1716,7 +1716,19 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
     )
 
 
+def _mhc_shifted_finish_metadata(grid, kernel, args):
+    tokens = args["num_tokens"]
+    hidden = args["HIDDEN_SIZE"]
+    return {
+        "name": kernel.name,
+        # Split partials in; the collapse read and written; codes and scales.
+        "bytes": tokens * (args["n_splits"] * 26 * 4 + 16 * 4 + hidden * 4)
+        + (tokens * hidden * 33 // 32 if args["QUANT"] else 0),
+    }
+
+
 @gluon.jit(
+    launch_metadata=_mhc_shifted_finish_metadata,
     do_not_specialize=("num_tokens", "n_splits"),
 )
 def gluon_mhc_shifted_post_pre_norm_finish_gfx950(
@@ -1871,14 +1883,17 @@ def gluon_mhc_shifted_post_pre_norm_finish_gfx950(
     columns = gl.arange(0, NORM_BLOCK, layout=gl.SliceLayout(0, norm_layout))
     norm_offsets = norm_tokens[:, None] * HIDDEN_SIZE + columns[None, :]
     for start in gl.static_range(0, HIDDEN_SIZE, NORM_BLOCK):
-        values = cdna4.buffer_load(
-            collapse, norm_offsets + start, mask=norm_live[:, None]
-        ).to(gl.float32)
-        weight = cdna4.buffer_load(norm_weight, columns + start).to(gl.float32)
-        normed = (values * norm_scale * weight[None, :]).to(gl.bfloat16)
-        cdna4.buffer_store(
-            normed, collapse, norm_offsets + start, mask=norm_live[:, None]
+        # The last pass masks the columns past H (H need not divide by it).
+        live_columns = columns + start < HIDDEN_SIZE
+        live = norm_live[:, None] & live_columns[None, :]
+        values = cdna4.buffer_load(collapse, norm_offsets + start, mask=live).to(
+            gl.float32
         )
+        weight = cdna4.buffer_load(norm_weight, columns + start, mask=live_columns).to(
+            gl.float32
+        )
+        normed = (values * norm_scale * weight[None, :]).to(gl.bfloat16)
+        cdna4.buffer_store(normed, collapse, norm_offsets + start, mask=live)
         if QUANT:
             # Group-32 E4M3 codes with UE8M0 scales of the BF16 output, rounded
             # like gluon_mhc_apply_pre_gfx950's QUANT path.
@@ -1894,9 +1909,7 @@ def gluon_mhc_shifted_post_pre_norm_finish_gfx950(
                 ),
                 norm_layout,
             )
-            cdna4.buffer_store(
-                quantized, codes, norm_offsets + start, mask=norm_live[:, None]
-            )
+            cdna4.buffer_store(quantized, codes, norm_offsets + start, mask=live)
             scale_tokens = gl.program_id(0) * TOKENS + gl.arange(
                 0, TOKENS, layout=gl.SliceLayout(1, exponent.type.layout)
             )
@@ -1909,7 +1922,8 @@ def gluon_mhc_shifted_post_pre_norm_finish_gfx950(
                 scale_tokens[:, None] * (HIDDEN_SIZE // 32)
                 + start // 32
                 + scale_groups[None, :],
-                mask=(scale_tokens < num_tokens)[:, None],
+                mask=(scale_tokens < num_tokens)[:, None]
+                & (start // 32 + scale_groups < HIDDEN_SIZE // 32)[None, :],
             )
 
 

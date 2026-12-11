@@ -3805,6 +3805,20 @@ def _v41_hc_post_pre(
     return pending.finish(residual), None, None, None
 
 
+def _refresh(
+    current: torch.Tensor | None, prepared: torch.Tensor | None
+) -> torch.Tensor | None:
+    """Refresh a prepared mixer buffer, or return the first one.
+
+    Copies ``prepared`` into ``current`` when both exist, so captured graphs
+    keep reading one address; otherwise returns ``prepared``.
+    """
+    if current is not None and prepared is not None:
+        current.copy_(prepared)
+        return current
+    return prepared
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     """Consume the previous HC post and leave this FFN's post to the next input.
 
@@ -3914,21 +3928,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
         ):
             return
-        for name in ("attn", "ffn"):
-            prepared = prepare_mhc_shifted_weight(getattr(self, f"hc_{name}_fn"))
-            current = getattr(self, f"hc_{name}_shifted_weight")
-            if current is not None and prepared is not None:
-                current.copy_(prepared)
-            else:
-                setattr(self, f"hc_{name}_shifted_weight", prepared)
-
-    def _hc_weights(self, name: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """The shifted join's (mixer, scale, base) for the attn or ffn mixes."""
-        prepared = getattr(self, f"hc_{name}_shifted_weight")
-        return (
-            getattr(self, f"hc_{name}_fn") if prepared is None else prepared,
-            getattr(self, f"hc_{name}_scale"),
-            getattr(self, f"hc_{name}_base"),
+        self.hc_attn_shifted_weight = _refresh(
+            self.hc_attn_shifted_weight, prepare_mhc_shifted_weight(self.hc_attn_fn)
+        )
+        self.hc_ffn_shifted_weight = _refresh(
+            self.hc_ffn_shifted_weight, prepare_mhc_shifted_weight(self.hc_ffn_fn)
         )
 
     def prepare_decode_mhc_weights(self) -> None:
@@ -4110,7 +4114,15 @@ class DeepseekV41DecoderLayer(nn.Module):
                 comb,
                 self.attn.mapping.attn.head_tp_group if defer_attn else None,
             ),
-            hc_weights=self._hc_weights("ffn"),
+            hc_weights=(
+                (
+                    self.hc_ffn_fn
+                    if self.hc_ffn_shifted_weight is None
+                    else self.hc_ffn_shifted_weight
+                ),
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+            ),
             packed_weight=ffn_packed_weight,
             norm=self.ffn_norm,
             hc_norm_eps=self.norm_eps,
@@ -4458,7 +4470,15 @@ class DeepseekV41DecoderLayer(nn.Module):
             hidden_states,
             pre_mix,
             pending_post,
-            hc_weights=self._hc_weights("attn"),
+            hc_weights=(
+                (
+                    self.hc_attn_fn
+                    if self.hc_attn_shifted_weight is None
+                    else self.hc_attn_shifted_weight
+                ),
+                self.hc_attn_scale,
+                self.hc_attn_base,
+            ),
             packed_weight=(
                 self.hc_attn_packed_weight
                 if decode_hc and hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS

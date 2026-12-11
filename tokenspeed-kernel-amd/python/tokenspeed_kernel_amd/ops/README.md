@@ -4668,6 +4668,53 @@ keep ordinary caching so the next pre-mapping can read the new streams from
 cache. The collapse runs one token per CTA so the optional RMSNorm reduces the
 whole row once.
 
+### gfx950 shifted mHC boundary (prefill)
+
+`mhc_shifted_post_pre_norm` and `mhc_shifted_post_pre_norm_quantize_fp8` run
+DeepSeek V4.1's whole hc=4 sublayer boundary for prefill-sized batches: the
+post-mapping, the collapse of the new streams with the previous pre-mix and
+its RMSNorm, and the next sublayer's pre/post/combination coefficients. The
+unfused operations above read the new residual three times; this reads x and
+the old residual once.
+
+#### Contract
+
+- The gfx950 kernels take the mixer as two BF16 terms `[2, 24, 4 * H]` from
+  `prepare_mhc_shifted_weight` (the rounded weight and the rounded remainder,
+  16 significant bits of each FP32 weight; the unfused mixes keep all 24).
+  That signature selects them; the FP32 mixer selects the CUDA kernels.
+- Inputs: contiguous BF16 x `[T, H]` and residual `[T, 4, H]`, FP32 pre and
+  post `[T, 4]` and combination `[T, 4, 4]`, `H % 128 == 0`, fewer than 2^31
+  residual elements. Outputs: the new BF16 residual, the normalized BF16
+  input, FP32 next pre, post and combination; the quantized variant adds
+  group-32 E4M3 codes `[T, H]` and uint8 UE8M0 scales `[T, H / 32]`, rounded
+  like `mhc_apply_pre_fp8_group32`.
+- Fewer than `SHIFTED_MIN_TOKENS` (4096) rows return None: there the boundary
+  is latency bound and the unfused path overlaps its mixes with the sublayer.
+- The new residual and the collapse round like `mhc_post` and
+  `mhc_apply_pre` (only the RMS reduction order differs, a rare one-ulp BF16
+  difference); the coefficients are within 1e-4 of the unfused mixes.
+
+#### Algorithm
+
+`gluon_mhc_shifted_post_pre_norm_gfx950` gives a CTA 32 rows and one split of
+the hidden columns of all four streams (splits keep at least 1024 CTAs and an
+even tile count). Each 64-column K tile loads x and the four streams in a
+blocked layout with 128-byte row segments, prefetching the next tile; the
+MFMA operand layout scatters each row's accesses and streams far slower. It
+writes the four new streams and the BF16 collapse, keeps the squared sums per
+lane (one cross-lane reduction at the end), and converts each new stream to
+the MFMA operand layout right after forming it for the 24-output projection.
+The weight terms are copied asynchronously into a double LDS buffer, so they
+never occupy registers; the loop runs tile pairs so the buffer indices stay
+static. MFMA warps are 2 x 2, which leaves one blocked-layout row a lane (232
+VGPRs, two waves a SIMD). Above 2048 rows x and the residual use streaming
+(`.cs`) accesses, which leave the collapse in cache for the finish.
+`gluon_mhc_shifted_post_pre_norm_finish_gfx950` sums the split partials, forms
+the gates and Sinkhorn coefficients (the mixes reduction's arithmetic) and
+applies the collapse RMSNorm in place, four tokens a CTA, with the optional
+group-32 codes.
+
 ### gfx950 Qwen4 hyper-connection mix
 
 `gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for the

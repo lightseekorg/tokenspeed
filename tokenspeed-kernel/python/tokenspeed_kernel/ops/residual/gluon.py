@@ -503,7 +503,15 @@ if current_platform().is_amd:
     }
 
     def _shifted_post_pre_norm_gfx950(args, quantize):
-        if args[0].shape[0] < SHIFTED_MIN_TOKENS:
+        tokens, hidden = args[0].shape
+        # Declined batches and shapes fall back to the unfused path.
+        if (
+            tokens < SHIFTED_MIN_TOKENS
+            or hidden == 0
+            or hidden % 128
+            or args[5].shape != (2, 24, 4 * hidden)
+            or not args[5].is_contiguous()
+        ):
             return None
         return launch_gluon_mhc_shifted_post_pre_norm_gfx950(*args, quantize)
 
@@ -554,7 +562,20 @@ if current_platform().is_amd:
         priority=Priority.SPECIALIZED,
     )
     def gluon_mhc_shifted_weight_gfx950(weight):
-        """Split an FP32 mixer into the GFX950 shifted boundary's BF16 terms."""
+        """Split an FP32 mixer into the GFX950 shifted boundary's BF16 terms.
+
+        Returns None for mixers the shifted kernels do not serve.
+        """
+        if not (
+            weight.is_cuda
+            and weight.dim() == 2
+            and weight.shape[0] == 24
+            and weight.shape[1] > 0
+            # 4 * H with H % 128 == 0.
+            and weight.shape[1] % 512 == 0
+            and weight.is_contiguous()
+        ):
+            return None
         return prepare_gluon_mhc_shifted_weight_gfx950(weight)
 
     @register_kernel(
