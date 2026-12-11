@@ -3625,6 +3625,8 @@ dense, and larger batches advance columns within each expert tile.
 The packed-large gate/up projection loads neighboring activation and weight
 scales together. It copies activation tiles directly into two alternating LDS
 buffers and overlaps each copy with weight loads and matrix instructions.
+In temporal cache mode, the gate/up projection prefetches the next gate
+weight and delays its up weight until after the current tile's compute.
 The existing tile transition waits for the copy before reading the next buffer.
 
 The small matrix schedule stages down-projection activations in 512-column

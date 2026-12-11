@@ -207,6 +207,7 @@ _LARGE_CASES = [
     (65, 1, 0, True, 4096, 512),
     (65, 4, 3, False, 4096, 2048),
     (128, 1, 0, False, 4096, 512),
+    (97, 1, 0, False, 512, 512),  # One temporal pair and its drain.
 ]
 _FULL_CASES = [
     (schedule, *case)

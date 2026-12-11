@@ -59,7 +59,7 @@ def _load_weights(
     k_tile,
     K: gl.constexpr,
     N: gl.constexpr,
-    STAGE1: gl.constexpr,
+    LOAD_UP: gl.constexpr,
     USE_NT: gl.constexpr,
     DOT_B: gl.constexpr,
 ):
@@ -69,7 +69,7 @@ def _load_weights(
     gate = gl.amd.cdna4.buffer_load(base, offsets + k_tile * 2048, cache=cache).to(
         gl.float8e4nv, bitcast=True
     )
-    if STAGE1:
+    if LOAD_UP:
         up = gl.amd.cdna4.buffer_load(
             base + N * K, offsets + k_tile * 2048, cache=cache
         ).to(gl.float8e4nv, bitcast=True)
@@ -391,9 +391,15 @@ def _packed_large_product(
                     other=0,
                 )
                 gl.amd.cdna4.async_copy.commit_group()
-            gate1, up1 = _load_weights(
-                weight_base, weight_offsets, tile + 1, K, N, STAGE1, USE_NT, dot_b
-            )
+            # Keep only the next gate operand live during the current tile.
+            if STAGE1 and not USE_NT:
+                gate1, _ = _load_weights(
+                    weight_base, weight_offsets, tile + 1, K, N, False, USE_NT, dot_b
+                )
+            else:
+                gate1, up1 = _load_weights(
+                    weight_base, weight_offsets, tile + 1, K, N, STAGE1, USE_NT, dot_b
+                )
             if not STAGE1:
                 next_shared.store(pending_a)
                 pending_a = gl.amd.cdna4.buffer_load(
@@ -435,6 +441,17 @@ def _packed_large_product(
                 STAGE1,
                 False,
             )
+            if STAGE1 and not USE_NT:
+                up1, _ = _load_weights(
+                    weight_base + N * K,
+                    weight_offsets,
+                    tile + 1,
+                    K,
+                    N,
+                    False,
+                    USE_NT,
+                    dot_b,
+                )
             gs0, us0 = _combine_scales(sa1, sb1, sbu1, STAGE1)
             gate0, up0 = gate1, up1
             sa1, sb1, sbu1 = sa2, sb2, sbu2
