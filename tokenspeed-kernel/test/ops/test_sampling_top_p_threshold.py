@@ -159,6 +159,43 @@ def test_rare_rows_past_the_histogram_slots_take_the_per_row_search(device) -> N
     assert int((got != want).sum(-1).max()) <= 2
 
 
+def _searched_rows(row: torch.Tensor, top_p: float, device: str):
+    """``row`` repeated past the histogram slots, so some copies take the
+    per-row search; every copy must keep the reference nucleus."""
+    rows = topp_threshold._MAX_RARE_ROWS + 3
+    logits = row.expand(rows, -1).contiguous().to(device)
+    thresholds = _Thresholds(rows, row.numel(), device)
+    got = thresholds.kept(
+        logits,
+        torch.ones(rows, device=device),
+        torch.full((rows,), top_p, device=device),
+    )
+    assert thresholds.rare.tolist().count(topp_threshold._RARE_SEARCH) == 3
+    want = _reference_kept(logits, 1.0, top_p)
+    assert int((got != want).sum(-1).max()) <= 2
+
+
+def test_the_per_row_search_counts_the_lowest_value_of_a_large_magnitude_row(
+    device,
+) -> None:
+    """Scaled logits past 2**24 apart by less than 1: ``row_min - 1`` rounds
+    back to ``row_min``, so the search's first lower pivot must lie strictly
+    below it for the total to count the row's lowest tokens."""
+    _searched_rows(torch.full((8192,), 3.0e7), 0.5, device)
+
+
+def test_the_per_row_search_bracket_keeps_its_lowest_value_inside(device) -> None:
+    """Where fp32 spacing is 2, the first round brackets (M - 14, M - 10] around
+    a boundary among many tokens at M - 12 and one at M - 10. Halving the gap
+    below M - 12 rounds (to even) onto M - 12 itself, which would drop those
+    tokens from the bracket; the bracket's low end must stay strictly below
+    its lowest value."""
+    top = 1.5 * 2**24
+    row = torch.full((8192,), top - 4096)
+    row[0], row[1], row[2:5002] = top, top - 10, top - 12
+    _searched_rows(row, 0.99, device)
+
+
 def test_rare_path_thresholds_repeat_bitwise(device) -> None:
     """The histograms add in integers, so the order programs add in does not
     change the result."""

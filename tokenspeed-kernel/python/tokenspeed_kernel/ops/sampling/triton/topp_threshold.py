@@ -89,6 +89,14 @@ def _from_ordered_bits(ordered):
 
 
 @triton.jit
+def _next_below(s):
+    """The largest fp32 strictly below finite ``s`` (``s - 1`` is ``s`` itself
+    past 2**24, and -0.0 equals +0.0)."""
+    below = _from_ordered_bits(_ordered_bits(s) - 1)
+    return tl.where(below == s, _from_ordered_bits(_ordered_bits(s) - 2), below)
+
+
+@triton.jit
 def _rank_key(s, ids):
     """uint64 rank key: ordered fp32 bits above the inverted token id."""
     inverted_ids = ~(ids.to(tl.uint32))
@@ -348,7 +356,8 @@ def _top_p_threshold_exact_kernel(
         hi = row_max
         hi_mass = tl.full((), 0.0, tl.float32)
         hi_count = tl.full((), 0, tl.int32)
-        lo = row_min - 1.0
+        below_min = _next_below(row_min)
+        lo = below_min
         lo_mass = tl.full((), 0.0, tl.float32)
         lo_count = tl.full((), 0, tl.int32)
         target = tl.full((), 0.0, tl.float32)
@@ -360,7 +369,7 @@ def _top_p_threshold_exact_kernel(
             # rounds: evenly inside the bracket.
             gap = 0.25 * tl.exp(pivot_ids.to(tl.float32) * 0.3716)
             first_pivots = tl.where(
-                pivot_ids == NUM_PIVOTS - 1, row_min - 1.0, row_max - gap
+                pivot_ids == NUM_PIVOTS - 1, below_min, row_max - gap
             )
             step = (hi - lo) / (NUM_PIVOTS + 1)
             even_pivots = hi - step * (pivot_ids + 1).to(tl.float32)
@@ -422,7 +431,9 @@ def _top_p_threshold_exact_kernel(
                 if in_min == in_max:
                     state = 2
                 else:
-                    lo = in_min - (in_min - lo) * 0.5
+                    # Halfway down to in_min, but strictly below it: one
+                    # step above lo, the halfway point rounds onto in_min.
+                    lo = tl.minimum(in_min - (in_min - lo) * 0.5, _next_below(in_min))
             rounds += 1
 
         threshold = hi
