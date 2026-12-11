@@ -23,14 +23,14 @@ saves), and larger windows where a share would hold more than the sixteen
 windows the signal slots cover. `K3AttnComm.row_windows` hands out windows only
 for a partial that `mix_rows` will take.
 
-**Bits.** A windowed partial is bit-identical to the unwindowed one: each row's
-sum, mix and stores run on the same owner rank in the same order, and each
-row's GEMM output is one dot product per column over the whole `K`. That rests
-on the window GEMMs and the unwindowed projection (the registry's `mm` for the
-o-projection, `addmm_` for the latent up) reducing `K` in the same order, which
-cuBLAS does where neither splits `K`. Tests check it on the GPU they run on, at
-the GPU's own window, with a window across the shorter last share and with the
-most windows.
+**Bit-identical projection.** A windowed partial is bit-identical to the
+unwindowed one: each row's sum, mix and stores run on the same owner rank in the
+same order, and each row's GEMM output is one dot product per column over the
+whole `K`. That rests on the window GEMMs and the unwindowed projection (the
+registry's `mm` for the o-projection, `addmm_` for the latent up) reducing `K`
+in the same order, which cuBLAS does where neither splits `K`. Tests check it on
+the GPU they run on, at the GPU's own window, with a window across the shorter
+last share and with the most windows.
 
 **A launch accepts only its own round.** On each rank the producer stream opens
 a round (`window_open`: a one-thread kernel that advances the rank's 64-bit
