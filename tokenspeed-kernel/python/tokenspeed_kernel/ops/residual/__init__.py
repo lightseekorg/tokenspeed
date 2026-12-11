@@ -1124,8 +1124,9 @@ def prepare_mhc_shifted_weight(weight: _torch.Tensor) -> _torch.Tensor | None:
 
     Returns:
         The BF16 weight terms the device's join kernels read in place of the
-        FP32 weight, or None when the device's join, if any, reads the FP32
-        weight itself.
+        FP32 weight, or None when the device has no prepared-weight join
+        (its join, if any, reads the FP32 weight itself) or its join does not
+        support this mixer.
     """
     try:
         kernel = select_kernel(
