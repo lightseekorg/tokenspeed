@@ -1026,314 +1026,30 @@ def _group_leaves(heads):
     )
 
 
-@gluon.jit
-def _dpp_mul(w, x, Q: gl.constexpr):
-    # w broadcast from lane Q of each 16-lane row, times x.
-    r = x
-    if Q == 0:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:0",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 1:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:1",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 2:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:2",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 3:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:3",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 4:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:4",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 5:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:5",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 6:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:6",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 7:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:7",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 8:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:8",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 9:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:9",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 10:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:10",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 11:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:11",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 12:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:12",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 13:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:13",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 14:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:14",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 15:
-        r = gl.inline_asm_elementwise(
-            "v_mul_f32_dpp $0, $1, $2 row_newbcast:15",
-            "=v,v,v",
-            [w, x],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    return r
-
-
-@gluon.jit
-def _dpp_fmac(w, x, s, Q: gl.constexpr):
-    # s + w broadcast from lane Q of each 16-lane row, times x.
-    r = s
-    if Q == 0:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:0",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 1:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:1",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 2:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:2",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 3:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:3",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 4:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:4",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 5:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:5",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 6:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:6",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 7:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:7",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 8:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:8",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 9:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:9",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 10:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:10",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 11:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:11",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 12:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:12",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 13:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:13",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 14:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:14",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    elif Q == 15:
-        r = gl.inline_asm_elementwise(
-            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:15",
-            "=v,v,v,0",
-            [w, x, s],
-            dtype=gl.float32,
-            is_pure=True,
-            pack=1,
-        )
-    return r
+@gluon.constexpr_function
+def _dpp_asm(op, q):
+    return f"v_{op}_f32_dpp $0, $1, $2 row_newbcast:{q}"
 
 
 @gluon.jit
 def _dpp_leaf(w, x, s, Q: gl.constexpr, FIRST: gl.constexpr):
+    # w broadcast from lane Q of each 16-lane row, times x, plus s unless FIRST.
+    # Inline asm: Gluon has no ALU operand read from another lane. A weight per
+    # MFMA output register would be 16 replicated registers a row; the DPP
+    # row_newbcast operand reads a row's 16 weights from one register.
     if FIRST:
-        r = _dpp_mul(w, x, Q)
+        r = gl.inline_asm_elementwise(
+            _dpp_asm("mul", Q), "=v,v,v", [w, x], dtype=gl.float32, is_pure=True, pack=1
+        )
     else:
-        r = _dpp_fmac(w, x, s, Q)
+        r = gl.inline_asm_elementwise(
+            _dpp_asm("fmac", Q),
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
     return r
 
 
@@ -1465,18 +1181,20 @@ def _group_tile(qa0, sa0, qb0, sb0, w0, qa1, sa1, qb1, sb1, w1, qa2, sa2, qb2, s
     _group_store(s_a, s_b, ok, logits, row + 5, l5, v5, positions, logits_stride, width, MASKED)  # fmt: skip
 
 
+@gluon.constexpr_function
+def _vmcnt_asm(n):
+    return f"s_waitcnt vmcnt({n})"
+
+
 @gluon.jit
 def _group_wait_vmcnt(x, N: gl.constexpr):
     # s_waitcnt vmcnt(N), returning x so that later uses keep it in place.
-    if N == 5:
-        r = gl.inline_asm_elementwise(
-            "s_waitcnt vmcnt(5)", "=v,0", [x], dtype=gl.int32, is_pure=False, pack=1
-        )
-    else:
-        r = gl.inline_asm_elementwise(
-            "s_waitcnt vmcnt(11)", "=v,0", [x], dtype=gl.int32, is_pure=False, pack=1
-        )
-    return r
+    # Inline asm: Gluon's wait_group counts only async copies, so it also waits
+    # for the logit stores issued after the awaited copy; vmcnt counts every
+    # vector memory instruction, so N is the number issued after that copy.
+    return gl.inline_asm_elementwise(
+        _vmcnt_asm(N), "=v,0", [x], dtype=gl.int32, is_pure=False, pack=1
+    )
 
 
 @gluon.jit
