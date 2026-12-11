@@ -23,9 +23,9 @@
 Under ``--query-context-parallel-size N`` the ranks of the attention TP
 group split one extend forward's rows between them, request by request in
 zigzag: every request's new rows are cut into ``2N`` near-equal segments
-(``zigzag_segment_lengths``) and rank ``r`` computes segments ``r`` and
-``2N - 1 - r`` of every request. Every rank so holds an early and a late
-part of every request -- under causal attention the two cost about the same
+(``zigzag_segment_lengths``). For request ``i``, rank ``r`` computes
+segments ``s`` and ``2N - 1 - s``, where ``s = (r - i) % N``. Every rank so
+holds an early and a late part of every request -- under causal attention the two cost about the same
 in total on every rank for sufficiently long requests. Short requests may
 leave some ranks empty; those ranks still join every history collective.
 This avoids assigning whole long requests to individual ranks and serializing
@@ -84,9 +84,10 @@ def zigzag_segment_lengths(length: int, size: int) -> list[int]:
     """Cut one request's ``length`` new rows into ``2 * size`` segments.
 
     The first segments are one row longer when ``length`` does not divide
-    evenly; segment ``j`` belongs to rank ``j`` for ``j < size`` and to rank
-    ``2 * size - 1 - j`` otherwise. Uses the same CPU segment calculation
-    as ``QueryShardPlan.from_forward``, for a single request.
+    evenly. For the first request, segment ``j`` belongs to rank ``j`` for
+    ``j < size`` and to rank ``2 * size - 1 - j`` otherwise; subsequent
+    requests rotate these owners by their request index modulo ``size``. Uses
+    the same CPU segment calculation as ``QueryShardPlan.from_forward``, for a single request.
     """
     lengths = torch.tensor([length], dtype=torch.int64)
     return _segment_lengths(lengths, 2 * size)[0].tolist()
@@ -222,16 +223,15 @@ class QueryShardPlan:
         seg_starts = (_exclusive_cumsum(lengths).unsqueeze(1)) + (
             torch.cumsum(seg_lens, dim=1) - seg_lens
         )
-        # Rank r's segments, in gather order: per request, segment r then
-        # segment 2N - 1 - r.
-        ranks = torch.arange(size)
-        own = torch.stack((ranks, segments - 1 - ranks), dim=1)  # [N, 2]
-        per_rank_lens = seg_lens[:, own]  # [bs, N, 2]
-        row_counts = per_rank_lens.sum(dim=(0, 2))
-        order = (
-            torch.arange(bs).view(1, bs, 1) * segments + own.view(size, 1, 2)
-        ).reshape(-1)
+        # Rotate the symmetric segment pair per request. This spreads retained
+        # decoder tails across ranks without moving rows at the CED boundary.
+        ranks = torch.arange(size).view(size, 1)
+        requests = torch.arange(bs).view(1, bs)
+        pair = (ranks - requests) % size  # [N, bs]
+        own = torch.stack((pair, segments - 1 - pair), dim=2)  # [N, bs, 2]
+        order = (requests.unsqueeze(2) * segments + own).reshape(-1)
         ordered_lens = seg_lens.reshape(-1)[order]
+        row_counts = ordered_lens.view(size, bs, 2).sum(dim=(1, 2))
         ordered_starts = seg_starts.reshape(-1)[order]
         rank_major_rows = torch.repeat_interleave(
             ordered_starts - _exclusive_cumsum(ordered_lens),
