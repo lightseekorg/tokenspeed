@@ -55,6 +55,7 @@ from cutlass._mlir.dialects import cute_nvgpu as nv_ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.experimental.primitives import mbarrier_inval
 
 
 # Ported from NVIDIA/TensorRT-LLM at 2f2250fb9d72695aeec990aac62b4eda24514309:
@@ -2925,6 +2926,25 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 c_pipeline.producer_tail()
 
     @cute.jit
+    def _invalidate_pass_barriers(self):
+        # Both CTAs have finished the pass before reusing these shared addresses.
+        tidx, _, _ = cute.arch.thread_idx()
+        if tidx == 0:
+            storage = self.shared_storage(cute.arch.get_dyn_smem(cutlass.Int8, 1024))
+            barrier_ranges = (
+                (storage.tmem_dealloc_mbar_ptr, int(self.use_2cta_instrs)),
+                (storage.ab_mbar_ptr.data_ptr(), 2 * self.num_ab_stage),
+                (storage.acc_mbar_ptr.data_ptr(), 2 * self.num_acc_stage),
+                (storage.tile_info_mbar_ptr.data_ptr(), 2 * self.num_tile_stage),
+                (storage.overlap_mbar_ptr.data_ptr(), 2),
+            )
+            for group in cutlass.range_constexpr(len(barrier_ranges)):
+                barrier_ptr, count = barrier_ranges[group]
+                for index in cutlass.range_constexpr(count):
+                    mbarrier_inval(barrier_ptr + index)
+        self.cta_sync_barrier.arrive_and_wait()
+
+    @cute.jit
     def _store_situ(
         self,
         up_values,
@@ -3571,6 +3591,7 @@ class DynamicRouteTiles:
                 if cutlass.const_expr(i < 3):
                     cute.arch.cluster_arrive()
                     cute.arch.cluster_wait()
+                    self.geometries[i]._invalidate_pass_barriers()
         # Later tile passes still allocate TMEM in the same CTA.
         if cute.arch.warp_idx() == self.geometries[0].epilog_warp_id[0]:
             cute.arch.relinquish_tmem_alloc_permit(
