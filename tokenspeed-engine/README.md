@@ -127,6 +127,12 @@ failure closes the connection, including failure at the first engine: a
 timed-out send may still deliver frames, and late replies cannot safely be
 assigned to a subsequent operation.
 
+`--cpu-collective-timeout-seconds` also bounds every encode exchange.
+Its ingress waits at most 50 ms even without requests, so idle encode ranks
+still rendezvous; this differs from the language-model loop's indefinite
+wait for external input. Configure the budget above that polling interval
+and the longest expected encode step.
+
 ## Building
 
 The native crates target Linux and need a C++ compiler, CMake, OpenSSL
