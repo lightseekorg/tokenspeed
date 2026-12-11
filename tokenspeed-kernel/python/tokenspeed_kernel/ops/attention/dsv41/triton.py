@@ -2642,7 +2642,7 @@ def rmsnorm_quantize_fp8_group32_swa_scatter(
         m,
     )
     if m:
-        _rmsnorm_fp8_group32_swa_insert[(rows, 2)](
+        kernel_launcher(_rmsnorm_fp8_group32_swa_insert, (rows, 2))(
             values,
             weight,
             normalized if normalized is not None else values,
@@ -2682,6 +2682,12 @@ def rmsnorm_quantize_fp8_group32_swa_scatter(
             debug=True,
         )
     return normalized, quantized, scales
+
+
+register_triton_warmup(
+    _rmsnorm_fp8_group32_swa_insert,
+    variants=({"RETURN_NORMALIZED": (False, True)},),
+)
 
 
 @triton.jit

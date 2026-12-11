@@ -2902,10 +2902,31 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         ``rmsnorm_quantize_fp8_group32`` in one launch (see
         ``dsv41.rmsnorm_quantize_fp8_group32_swa_scatter``).
 
-        Returns the normalized rows (or None), codes and scales, or None when
-        the rows are not the refreshed decode window: then it wrote nothing,
-        and the caller normalizes the latent and forward_v41 writes the rows
-        as before."""
+        Args:
+            layer_id: The layer whose SWA cache gets the rows.
+            swa_kv: [N, 512] BF16 SWA rows of the decode tokens, not yet
+                normalized or rotated; forward_v41 must receive the same tensor.
+            q_latent: [N, K] BF16 q latent rows, K a multiple of 32.
+            q_norm_weight: [K] BF16 q norm weight.
+            q_norm_eps: Positive q norm epsilon.
+            scale_layout: Scale layout of the q latent's group-32 scales:
+                "canonical", "swizzled", "packed" or "packed_int16", as
+                rmsnorm_quantize_fp8_group32 takes it.
+            return_normalized: Whether to also return the BF16 normalized q
+                latent rows; when False, the first element is None.
+            positions: [N] token positions of the decode rows.
+            request_indices: [N] request index of each row.
+            forward_mode: The decode forward mode.
+            swa_rope_cache: SWA RoPE cos/sin cache, indexed by position.
+            swa_norm_weight: SWA (kv) norm weight, applied before the RoPE.
+            swa_norm_eps: SWA (kv) norm epsilon.
+
+        Returns:
+            The normalized rows (or None), codes and scales, or None when
+            the rows are not the refreshed decode window: then it wrote
+            nothing, and the caller normalizes the latent and forward_v41
+            writes the rows as before.
+        """
         from tokenspeed_kernel.ops.attention import dsv41
 
         if not forward_mode.is_decode():

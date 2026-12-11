@@ -1833,8 +1833,19 @@ def rmsnorm_fp8_group32_buffers(
     eps: float,
     scale_layout: str,
     return_normalized: bool,
-):
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, int, int]:
     """Check the inputs of ``triton_rmsnorm_fp8_group32_ue8m0`` and allocate its outputs.
+
+    Args:
+        x: BF16 [M, K] rows with unit column stride, K a multiple of 32.
+        weight: Contiguous BF16 [K] norm weight on the device of x.
+        eps: Positive norm epsilon.
+        scale_layout: "canonical" (uint8 [M, K/32]), "swizzled" (1-D F8_128x4
+            bytes, M padded to a multiple of 128), "packed" (int32 [M, K/128]
+            words, K a multiple of 128) or "packed_int16" (int16 [M, K/64],
+            K a multiple of 64).
+        return_normalized: Whether to allocate the BF16 normalized rows; when
+            False, the first element is None.
 
     Returns:
         The normalized rows (or None), the E4M3 codes and the scales, as
