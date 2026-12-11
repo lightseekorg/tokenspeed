@@ -51,6 +51,7 @@ fn shared(native: &NativeLibrary) -> Shared {
             ib_device: String::new(),
             regions: vec![],
             engine_rank: 0,
+            memory_owner: None,
             metrics: None,
         },
         incoming,

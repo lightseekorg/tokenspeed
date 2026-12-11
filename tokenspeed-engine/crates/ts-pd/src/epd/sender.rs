@@ -815,6 +815,7 @@ impl Sender {
         metrics: Option<Arc<ts_metrics::EncoderTransferMetrics>>,
         http_rvq: bool,
     ) -> Result<Self, StartError> {
+        let starting;
         let (incoming, messages) = mpsc::channel::<Vec<Bytes>>();
         let transport = if http_rvq {
             DataTransport::Http {
@@ -824,6 +825,14 @@ impl Sender {
         } else {
             DataTransport::Mooncake(Transport::start(&config.peer, incoming)?)
         };
+        starting = match &transport {
+            DataTransport::Mooncake(transport) => Some(crate::StartingPeer::new(transport)),
+            DataTransport::Http { .. } => None,
+        };
+        let stop = starting
+            .as_ref()
+            .map(|guard| guard.stop.clone())
+            .unwrap_or_default();
         let port = transport.sockets().port();
         let shared = Arc::new(Shared {
             transport,
@@ -845,7 +854,6 @@ impl Sender {
             queues.push(queue);
         }
         let queues = Arc::new(queues);
-        let stop = Arc::new(AtomicBool::new(false));
         {
             let shared = shared.clone();
             let queues = queues.clone();
@@ -900,11 +908,23 @@ impl Sender {
             );
         }
         tracing::info!(port, http_rvq, "EPD embedding sender up");
+        if let Some(starting) = starting {
+            starting.started();
+        }
         Ok(Self {
             shared,
             queues,
             stop,
         })
+    }
+
+    /// Completes after every sender worker and its native transport have stopped.
+    /// HTTP delivery has no native registered memory to wait for.
+    pub fn shutdown_completion(&self) -> Option<mpsc::Receiver<()>> {
+        match &self.shared.transport {
+            DataTransport::Mooncake(transport) => Some(transport.shutdown_completion()),
+            DataTransport::Http { .. } => None,
+        }
     }
 
     /// The control socket's port.

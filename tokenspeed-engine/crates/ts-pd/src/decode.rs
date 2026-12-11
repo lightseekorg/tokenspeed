@@ -147,6 +147,13 @@ struct Cancellation {
     last_send_at: Option<Instant>,
 }
 
+/// Cancellation delivery can outlive the request and its landing pages.
+struct Retiring {
+    cancellation: Cancellation,
+    targets: Arc<Vec<Target>>,
+    addr: String,
+}
+
 #[derive(Default)]
 struct State {
     /// Changes whenever the cache is restored, even if its address is reused.
@@ -170,6 +177,7 @@ struct State {
     attached_caches: HashMap<u64, String>,
     waiting_since: HashMap<u64, Instant>,
     cancellations: HashMap<u64, Cancellation>,
+    retiring: HashMap<u64, Retiring>,
     /// Bootstrap address -> the rooms reading from it.
     addr_rooms: HashMap<String, HashSet<u64>>,
     /// Bootstrap address -> its route; the addresses the heartbeat watches.
@@ -347,6 +355,21 @@ impl State {
     }
 
     fn acknowledge_cancellation(&mut self, room: u64, cache_id: &str, rank: i64) {
+        if let Some(retiring) = self.retiring.get_mut(&room) {
+            if retiring.cancellation.cache_id == cache_id
+                && retiring.targets.iter().any(|target| target.rank == rank)
+            {
+                retiring.cancellation.acknowledged.insert(rank);
+                if retiring
+                    .targets
+                    .iter()
+                    .all(|target| retiring.cancellation.acknowledged.contains(&target.rank))
+                {
+                    self.retiring.remove(&room);
+                }
+            }
+            return;
+        }
         if !self
             .targets
             .get(&room)
@@ -384,6 +407,7 @@ impl State {
         self.connections
             .retain(|(connected, _, _), _| connected != addr);
         self.routes.remove(addr);
+        self.retiring.retain(|_, retiring| retiring.addr != addr);
         let rooms = self.addr_rooms.remove(addr).unwrap_or_default();
         let mut affected = 0;
         for room in rooms {
@@ -404,6 +428,25 @@ impl State {
     }
 
     fn clear(&mut self, room: u64, addr: &str) {
+        if let (Some(cancellation), Some(targets)) =
+            (self.cancellations.remove(&room), self.targets.remove(&room))
+        {
+            if cancellation.cache_id == self.cache_id
+                && self.routes.contains_key(addr)
+                && targets
+                    .iter()
+                    .any(|target| !cancellation.acknowledged.contains(&target.rank))
+            {
+                self.retiring.insert(
+                    room,
+                    Retiring {
+                        cancellation,
+                        targets,
+                        addr: addr.to_owned(),
+                    },
+                );
+            }
+        }
         self.rooms.remove(room);
         self.tracked.remove(&room);
         self.expected.remove(&room);
@@ -415,7 +458,6 @@ impl State {
         self.attached_caches.remove(&room);
         self.admissions.remove(&room);
         self.waiting_since.remove(&room);
-        self.cancellations.remove(&room);
         self.announced.remove(&room);
         self.notices.remove(&room);
         if let Some(rooms) = self.addr_rooms.get_mut(addr) {
@@ -639,6 +681,17 @@ impl Shared {
                 ..Cancellation::default()
             });
         let Some(targets) = targets else { return };
+        self.send_cancellation(room, cancellation, &targets);
+    }
+
+    fn retry_cancellations(&self) {
+        let mut state = self.state();
+        for (&room, retiring) in &mut state.retiring {
+            self.send_cancellation(room, &mut retiring.cancellation, &retiring.targets);
+        }
+    }
+
+    fn send_cancellation(&self, room: u64, cancellation: &mut Cancellation, targets: &[Target]) {
         if cancellation
             .last_send_at
             .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
@@ -650,7 +703,10 @@ impl Shared {
         cancellation.last_send_at = Some(now);
         let acknowledged = cancellation.acknowledged.len();
         let frames = wire::cancellation_frames(room, &cancellation.cache_id);
-        for target in targets.iter() {
+        for target in targets
+            .iter()
+            .filter(|target| !cancellation.acknowledged.contains(&target.rank))
+        {
             // A full queue is retried on the next cancellation poll.
             let _ =
                 self.transport
@@ -658,7 +714,6 @@ impl Shared {
                     .send_coalesced(&target.host, target.port, frames.clone());
         }
         let target_count = targets.len();
-        drop(state);
         tracing::debug!(
             room,
             acknowledged,
@@ -966,6 +1021,7 @@ impl DecodeOutbox {
         let mut state = self.shared.state();
         self.shared.transport.restore_regions(true)?;
         state.cache_id = cache_id;
+        state.retiring.clear();
         state.connections.clear();
         Ok(())
     }
@@ -1329,6 +1385,7 @@ impl DecodePeer {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
+                    shared.retry_cancellations();
                 })?;
         }
         let (heartbeat_stop, stopped) = mpsc::channel();
@@ -1462,6 +1519,11 @@ impl TransferPeer for DecodePeer {
         let addr = join_host_port(&bootstrap.host, bootstrap.port);
         {
             let mut state = self.shared.state();
+            if state.retiring.contains_key(&room) {
+                return Err(PdError::Peer(format!(
+                    "bootstrap room {room} still awaits cancellation acknowledgments"
+                )));
+            }
             state.tracked.insert(room);
             state.rooms_by_rid.insert(rid.to_owned(), room);
             state.rooms.update(room, TransferPoll::Bootstrapping);

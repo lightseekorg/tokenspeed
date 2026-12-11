@@ -61,6 +61,7 @@ fn peer(library: PathBuf, regions: Vec<(usize, usize)>, engine_rank: i64) -> Pee
         ib_device: String::new(),
         regions,
         engine_rank,
+        memory_owner: None,
         metrics: None,
     }
 }

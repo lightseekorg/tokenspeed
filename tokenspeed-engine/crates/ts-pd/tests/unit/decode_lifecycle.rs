@@ -47,6 +47,7 @@ fn setup_with_retirement_timeout(
             ib_device: String::new(),
             regions: Vec::new(),
             engine_rank: 0,
+            memory_owner: None,
             metrics: None,
         },
         arena_base: 0x1000,
@@ -608,6 +609,7 @@ fn a_timeout_release_allows_the_drained_cache_to_sleep_and_wake() {
             ib_device: String::new(),
             regions: vec![(cache.as_ptr() as usize, cache.len())],
             engine_rank: 0,
+            memory_owner: None,
             metrics: None,
         },
         arena_base: cache.as_ptr() as u64,
@@ -637,9 +639,11 @@ fn a_timeout_release_allows_the_drained_cache_to_sleep_and_wake() {
         ],
     );
     assert_eq!(peer.cache_id(), cache_id);
+    assert!(peer.shared.state().retiring.contains_key(&42));
     outbox.release_registration().unwrap();
     outbox.restore_registration().unwrap();
     assert_ne!(peer.cache_id(), cache_id);
+    assert!(peer.shared.state().retiring.is_empty());
     peer.register("next", &bootstrap(server.port(), 43))
         .unwrap();
     event(
@@ -839,4 +843,148 @@ fn cancellation_ack_prevents_retirement_timeout_and_next_request_can_start() {
         &group,
         PdEvent::Stopped("next".into()),
     );
+}
+
+#[test]
+fn timed_out_receive_retries_only_missing_targets_until_their_ack() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) = setup_with_retirement_timeout(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(Duration::from_secs(60)),
+        "tcp",
+    );
+    let (writer, received, server) = prefill_node(None);
+    let (other, other_received) = answering_prefill(acknowledge);
+    admit_for_retirement(&mut peer, &outbox, &mut mesh, &group, &server);
+    {
+        let mut state = peer.shared.state();
+        let mut targets = state.targets[&42].as_ref().clone();
+        targets.push(Target {
+            host: "127.0.0.1".into(),
+            port: other.port(),
+            rank: 1,
+            is_dummy: true,
+        });
+        state.targets.insert(42, Arc::new(targets));
+    }
+    peer.cancel("retiring");
+    until(|| {
+        received
+            .try_iter()
+            .any(|frame| wire::is_cancellation(&frame))
+    });
+    until(|| {
+        other_received
+            .try_iter()
+            .any(|frame| wire::is_cancellation(&frame))
+    });
+    let cache = peer.cache_id();
+    writer
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            wire::cancellation_ack_frames(42, &cache, 0),
+        )
+        .unwrap();
+    until(|| {
+        peer.shared.state().cancellations[&42]
+            .acknowledged
+            .contains(&0)
+    });
+    peer.shared
+        .state()
+        .cancellations
+        .get_mut(&42)
+        .unwrap()
+        .last_send_at = None;
+    peer.poll(&mut mesh, &group).unwrap();
+    until(|| {
+        other_received
+            .try_iter()
+            .any(|frame| wire::is_cancellation(&frame))
+    });
+    assert!(
+        received.recv_timeout(Duration::from_millis(100)).is_err(),
+        "already acknowledged rank was retried"
+    );
+
+    peer.shared
+        .state()
+        .cancellations
+        .get_mut(&42)
+        .unwrap()
+        .first_send_at = Some(Instant::now() - Duration::from_secs(61));
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Stopped("retiring".into()),
+    );
+    assert!(!peer.has_in_flight());
+    assert!(peer.shared.state().admissions.is_empty());
+    assert!(peer.shared.state().retiring.contains_key(&42));
+    assert!(peer
+        .register("reuse", &bootstrap(server.port(), 42))
+        .is_err());
+    outbox.release_registration().unwrap();
+    // No scheduler poll: the background control receiver owns further delivery.
+    peer.shared
+        .state()
+        .retiring
+        .get_mut(&42)
+        .unwrap()
+        .cancellation
+        .last_send_at = None;
+    until(|| {
+        other_received
+            .try_iter()
+            .any(|frame| wire::is_cancellation(&frame))
+    });
+    assert!(received.recv_timeout(Duration::from_millis(100)).is_err());
+    other
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            wire::cancellation_ack_frames(42, &cache, 1),
+        )
+        .unwrap();
+    until(|| peer.shared.state().retiring.is_empty());
+    writer
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            StatusMessage::bare(42, TransferPoll::Success, 0).to_frames(),
+        )
+        .unwrap();
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+}
+
+#[test]
+fn losing_a_node_discards_only_its_slotless_cancellations() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) = setup_with_retirement_timeout(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(Duration::from_millis(1)),
+        "tcp",
+    );
+    let (_writer, _received, server) = prefill_node(None);
+    admit_for_retirement(&mut peer, &outbox, &mut mesh, &group, &server);
+    peer.cancel("retiring");
+    until_stopped(
+        &mut peer,
+        &mut mesh,
+        &group,
+        "retiring",
+        Duration::from_secs(3),
+    );
+    assert!(peer.shared.state().retiring.contains_key(&42));
+    peer.shared.lose_node("127.0.0.1:1");
+    assert!(peer.shared.state().retiring.contains_key(&42));
+    peer.shared
+        .lose_node(&format!("127.0.0.1:{}", server.port()));
+    assert!(peer.shared.state().retiring.is_empty());
 }

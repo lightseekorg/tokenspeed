@@ -446,6 +446,7 @@ mod tests {
                         ib_device: String::new(),
                         regions: Vec::new(),
                         engine_rank: 0,
+                        memory_owner: None,
                         metrics: None,
                     },
                     bootstrap_url: format!("http://127.0.0.1:{}/route", bootstrap.port()),
