@@ -1050,11 +1050,12 @@ def triton_gqa_prologue(
             and all(x.data_ptr() % 4 == 0 and x.stride(0) % 2 == 0 for x in (q, k))
             and (q.dim() != 3 or q.stride(1) % 2 == 0)
         )
-        # Keep fused norm's reduction layout independent of batch size.
-        # Materialized and parallel FP4 norms already use a fixed order.
+        # Materialized and FP4 norms already reduce each head in a fixed order.
         norm_tokens = (
             0
-            if norm is not None and not norm.round_before_rope and not parallel
+            if norm is not None
+            and norm.batch_invariant
+            and not (norm.round_before_rope or fp4)
             else num_tokens
         )
         block_t = _block_tokens(norm_tokens, triton.next_power_of_2(head_dim))

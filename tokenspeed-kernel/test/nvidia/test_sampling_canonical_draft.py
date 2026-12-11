@@ -57,9 +57,7 @@ def _reference(
         logits = logits + bias.to(logits.dtype)
     logits = logits.contiguous()
     greedy = (top_k[slots] == 1)[:, None]
-    probs = softmax(
-        logits, temperature=temperatures[slots, None], batch_invariant=False
-    )
+    probs = softmax(logits, temperature=temperatures[slots, None])
     invalid = ~torch.isfinite(probs).all(1, keepdim=True)
     canonical = argmax(logits).long().clamp_min_(0)[:, None]
     probs.masked_fill_(greedy, 0)

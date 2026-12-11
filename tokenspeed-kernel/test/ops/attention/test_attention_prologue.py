@@ -245,7 +245,9 @@ def test_fused_norm_rope_is_batch_invariant(head_dim, dtype, return_kv):
             + 1
             for _ in range(2)
         ]
-        norm = HeadNorm(*weights, 0.0, 1e-6, round_before_rope=False)
+        norm = HeadNorm(
+            *weights, 0.0, 1e-6, round_before_rope=False, batch_invariant=True
+        )
         reference = None
         for tokens in (8, 64, 72, 256, 512):
             actual = run_gqa(
@@ -424,7 +426,9 @@ def test_a_zero_offset_keeps_negative_zero_weights(solution):
         q.clone(),
         k.clone(),
         v,
-        norm=HeadNorm(weight, weight, 0.0, 1e-6, round_before_rope=False),
+        norm=HeadNorm(
+            weight, weight, 0.0, 1e-6, round_before_rope=False, batch_invariant=False
+        ),
         rotary=None,
         cache=HeadKVCache(k_cache, v_cache, None, slots(tokens, 8, seed=61)),
         query_dtype=q.dtype,

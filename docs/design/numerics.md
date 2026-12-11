@@ -153,9 +153,8 @@ numerics.mode                       --numerics {auto, rl-bitwise}
 │                                   Greedy rows keep the canonical argmax
 │                                   with a one-hot q.
 ├── invariance.batch                per-row-independent reductions
-│   ├── sampling softmax            FlashInfer and FlashInfer-full normalize
-│   │                               at most 128 rows per launch to preserve
-│   │                               the small-batch reduction order
+│   ├── speculative softmax         FlashInfer chain verify and canonical
+│   │                               draft preserve the single-row reduction
 │   ├── no split-KV attention       decode kernels whose split count scales
 │   │                               with batch/SM occupancy are excluded by
 │   │                               the batch_invariant feature

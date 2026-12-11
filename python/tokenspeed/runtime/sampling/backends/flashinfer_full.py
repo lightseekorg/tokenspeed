@@ -109,6 +109,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         super().__init__(config)
 
         if config.max_req_pool_size <= 0 or config.vocab_size <= 0:
+
             raise ValueError(
                 "FlashInferFullSamplingBackend requires max_req_pool_size > 0 and "
                 f"vocab_size > 0; got max_req_pool_size={config.max_req_pool_size}, "
@@ -318,12 +319,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
                     offsets=self._prepare_sampling_offsets(sampling_info),
                 )
             )
-            probs = softmax(
-                logits,
-                temperature=temperatures.view(-1, 1),
-                batch_invariant=global_server_args_dict["numerics"]
-                in BITWISE_ENVELOPES,
-            )
+            probs = softmax(logits, temperature=temperatures.view(-1, 1))
 
             if _FUSED_TOPK_TOPP_AVAILABLE:
                 # Fused replacement for the back-to-back top_k_renorm_prob +
@@ -447,10 +443,8 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             n=num_tokens_per_req,
         )
 
-        target_probs = softmax(
-            logits,
-            temperature=temperatures.view(-1, 1),
-            batch_invariant=global_server_args_dict["numerics"] in BITWISE_ENVELOPES,
+        target_probs = self._verify_softmax(
+            logits, temperature=temperatures.view(-1, 1)
         )
         if _FUSED_TOPK_TOPP_AVAILABLE:
             # Fused replacement for the back-to-back top_k_renorm_prob +

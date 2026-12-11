@@ -134,7 +134,7 @@ def _full_probability_verify(backend, logits, tokens, parents, draft_q, req):
     temperatures = pools.temperature[req].repeat_interleave(n)
     top_ks = pools.top_k[req].repeat_interleave(n)
     top_ps = pools.top_p[req].repeat_interleave(n)
-    probs = softmax(logits, temperature=temperatures, batch_invariant=True)
+    probs = softmax(logits, temperature=temperatures)
     cut = fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=False)
     uncut = (top_ks >= logits.shape[1]) & (top_ps >= 1.0)
     target = torch.where(uncut[:, None], probs, cut)
