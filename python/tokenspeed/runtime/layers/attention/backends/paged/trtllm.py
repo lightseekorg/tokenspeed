@@ -316,9 +316,9 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
         for_graph_replay: bool = False,
     ) -> None:
         if self.block_decode_active:
-            # DFLASH draft block: replicate the page table to each request's
-            # block positions. Under replay the seq_lens are re-derived
-            # in-graph; eager (and the capture seeding) fills them here.
+            # Causal drafts use one page-table row per request. Bidirectional
+            # drafts repeat it for each block position. Replay derives seq_lens
+            # in the graph. Eager execution and capture seed them here.
             expansion = self.block_decode_expansion
             self.page_table_buf[: bs * expansion].view(
                 bs, expansion, self.max_num_pages
