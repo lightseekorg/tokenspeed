@@ -1117,6 +1117,7 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
             full_page_size=layout.full_kernel_page_size,
             complete_blocks=layout.complete_blocks,
             queries_per_request=layout.queries_per_request,
+            defer_slots=False,
             live_page_counts=backend.page_counts_for_topk(
                 ctx, query.shape[0], layout.queries_per_request
             ),
