@@ -1666,7 +1666,46 @@ def _rmsnorm_fp8_group32_ue8m0(
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    row = tl.program_id(0).to(tl.int64)
+    _rmsnorm_fp8_group32_ue8m0_row(
+        tl.program_id(0).to(tl.int64),
+        X,
+        W,
+        N,
+        Q,
+        S,
+        M,
+        X0,
+        SA,
+        K,
+        EPS,
+        BLOCK,
+        LAYOUT,
+        PADDED_GROUPS,
+        RETURN_NORMALIZED,
+        RSTD,
+    )
+
+
+@triton.jit
+def _rmsnorm_fp8_group32_ue8m0_row(
+    row,
+    X,
+    W,
+    N,
+    Q,
+    S,
+    M,
+    X0,
+    SA,
+    K: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LAYOUT: tl.constexpr,
+    PADDED_GROUPS: tl.constexpr,
+    RETURN_NORMALIZED: tl.constexpr,
+    RSTD,
+):
+    """Row ``row`` of :func:`_rmsnorm_fp8_group32_ue8m0` (a padding row too)."""
     col = tl.arange(0, BLOCK)
     groups = tl.arange(0, BLOCK // 32)
     k_tiles: tl.constexpr = (K + 127) // 128
@@ -1788,38 +1827,20 @@ def triton_gated_fp8_quantize(
     return values, scales
 
 
-@register_kernel(
-    "quantization",
-    "rmsnorm_fp8_group32_ue8m0",
-    name="triton_rmsnorm_fp8_group32_ue8m0",
-    solution="triton",
-    capability=(
-        CapabilityRequirement(vendors=frozenset({"ascend"}))
-        if current_platform().is_ascend_950
-        else CapabilityRequirement(vendors=frozenset({"amd", "nvidia"}))
-    ),
-    signatures=format_signatures("x", "dense", {torch.bfloat16}),
-    traits={"ascend_tile_norm_geometry": frozenset({False, True})},
-    priority=Priority.PORTABLE,
-)
-def triton_rmsnorm_fp8_group32_ue8m0(
+def rmsnorm_fp8_group32_buffers(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-    *,
     scale_layout: str,
     return_normalized: bool,
-) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
-    """Normalize BF16 rows, quantize to FP8, and emit group-32 UE8M0 scales.
-
-    The scales follow ``scale_layout``: ``"canonical"`` uint8 ``[M, K/32]``,
-    ``"swizzled"`` the 1-D F8_128x4 bytes ``mm(prepacked_scales=True)`` reads,
-    or ``"packed"`` int32 ``[M, K/128]`` words that ``fp8_projection`` reads.
-    When ``return_normalized`` is ``False``, the BF16 normalized tensor is
-    neither allocated nor stored, and ``None`` is returned in its slot.
+):
+    """Check the inputs of ``triton_rmsnorm_fp8_group32_ue8m0`` and allocate its outputs.
 
     Returns:
-        Tuple of normalized BF16 rows (or ``None``), E4M3 codes, and scales.
+        The normalized rows (or None), the E4M3 codes and the scales, as
+        ``triton_rmsnorm_fp8_group32_ue8m0`` returns them, then the number of
+        row programs to launch and the scale row stride
+        ``_rmsnorm_fp8_group32_ue8m0`` takes.
     """
     if scale_layout not in ("canonical", "swizzled", "packed", "packed_int16"):
         raise ValueError(f"unsupported group-32 scale layout: {scale_layout!r}")
@@ -1870,6 +1891,46 @@ def triton_rmsnorm_fp8_group32_ue8m0(
         ).as_strided((m, k // 128), (1, scale_stride))
     else:
         scales = torch.empty((m, k // 32), dtype=torch.uint8, device=x.device)
+    return normalized, quantized, scales, rows, scale_stride
+
+
+@register_kernel(
+    "quantization",
+    "rmsnorm_fp8_group32_ue8m0",
+    name="triton_rmsnorm_fp8_group32_ue8m0",
+    solution="triton",
+    capability=(
+        CapabilityRequirement(vendors=frozenset({"ascend"}))
+        if current_platform().is_ascend_950
+        else CapabilityRequirement(vendors=frozenset({"amd", "nvidia"}))
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={"ascend_tile_norm_geometry": frozenset({False, True})},
+    priority=Priority.PORTABLE,
+)
+def triton_rmsnorm_fp8_group32_ue8m0(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    scale_layout: str,
+    return_normalized: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Normalize BF16 rows, quantize to FP8, and emit group-32 UE8M0 scales.
+
+    The scales follow ``scale_layout``: ``"canonical"`` uint8 ``[M, K/32]``,
+    ``"swizzled"`` the 1-D F8_128x4 bytes ``mm(prepacked_scales=True)`` reads,
+    or ``"packed"`` int32 ``[M, K/128]`` words that ``fp8_projection`` reads.
+    When ``return_normalized`` is ``False``, the BF16 normalized tensor is
+    neither allocated nor stored, and ``None`` is returned in its slot.
+
+    Returns:
+        Tuple of normalized BF16 rows (or ``None``), E4M3 codes, and scales.
+    """
+    normalized, quantized, scales, rows, scale_stride = rmsnorm_fp8_group32_buffers(
+        x, weight, eps, scale_layout, return_normalized
+    )
+    m, k = x.shape
     if m:
         # Match the Ascend reference's reduction order and reciprocal square
         # root. A different FP32 statistic can change a BF16 midpoint.

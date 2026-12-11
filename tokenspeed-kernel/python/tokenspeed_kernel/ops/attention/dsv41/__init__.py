@@ -134,6 +134,7 @@ __all__ = [
     "rope_weights_inplace",
     "rope_pad_query",
     "rope_pad_query_swa_scatter",
+    "rmsnorm_quantize_fp8_group32_swa_scatter",
     "rope_quantize_fp8_grouped",
     "verify_layout",
     "select_verify_budget",
@@ -1727,6 +1728,65 @@ def rope_pad_query_swa_scatter(
         norm_weight,
         norm_eps,
         heads_out,
+    )
+
+
+def rmsnorm_quantize_fp8_group32_swa_scatter(
+    values: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    scale_layout: str,
+    return_normalized: bool,
+    swa: torch.Tensor,
+    swa_positions: torch.Tensor,
+    swa_cos_sin_cache: torch.Tensor,
+    swa_cache: torch.Tensor,
+    slots: torch.Tensor,
+    cache_format: str,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    solution: str | None,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """``rmsnorm_quantize_fp8_group32`` of the decode tokens' q latent and
+    :func:`swa_rope_scatter` (without ``out``) of their SWA rows in one launch,
+    each bit for bit its op's portable Triton kernel.
+
+    Args:
+        values, weight, eps, scale_layout, return_normalized: As
+            ``rmsnorm_quantize_fp8_group32``'s ``x``, ``weight``, ``eps``,
+            ``scale_layout`` and ``return_normalized``.
+        swa, swa_positions, swa_cos_sin_cache, swa_cache, slots, cache_format,
+        norm_weight, norm_eps: As :func:`swa_rope_scatter`'s ``values``,
+            ``positions``, ``cos_sin_cache``, ``cache``, ``slots``,
+            ``cache_format``, ``norm_weight`` and ``norm_eps``; a SWA row a
+            row of ``values``.
+        solution: Optional registered implementation restriction.
+
+    Returns:
+        ``rmsnorm_quantize_fp8_group32``'s normalized rows (or None), E4M3
+        codes and scales.
+    """
+    kernel = select_kernel(
+        "attention",
+        "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+        dense_format_signature(("values",), (values.dtype,)),
+        traits={},
+        solution=solution,
+    )
+    return kernel(
+        values,
+        weight,
+        eps,
+        scale_layout,
+        return_normalized,
+        swa,
+        swa_positions,
+        swa_cos_sin_cache,
+        swa_cache,
+        slots,
+        cache_format,
+        norm_weight,
+        norm_eps,
     )
 
 

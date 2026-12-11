@@ -2881,6 +2881,69 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
         return padded
 
+    def write_decode_swa_with_q_norm(
+        self,
+        layer_id: int,
+        swa_kv: torch.Tensor,
+        q_latent: torch.Tensor,
+        q_norm_weight: torch.Tensor,
+        q_norm_eps: float,
+        scale_layout: str,
+        return_normalized: bool,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        swa_rope_cache: torch.Tensor,
+        swa_norm_weight: torch.Tensor,
+        swa_norm_eps: float,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None:
+        """:meth:`write_decode_swa` (with the deferred norm) and the q latent's
+        ``rmsnorm_quantize_fp8_group32`` in one launch (see
+        ``dsv41.rmsnorm_quantize_fp8_group32_swa_scatter``).
+
+        Returns the normalized rows (or None), codes and scales, or None when
+        the rows are not the refreshed decode window: then it wrote nothing,
+        and the caller normalizes the latent and forward_v41 writes the rows
+        as before."""
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        if not forward_mode.is_decode():
+            raise ValueError("write_decode_swa_with_q_norm takes decode rows only")
+        n = positions.numel()
+        if (
+            not 0 <= layer_id < len(self.spec.kv_owners)
+            or request_indices.shape != positions.shape
+            or swa_kv.ndim != 2
+            or swa_kv.shape[0] != n
+            or q_latent.shape[0] != n
+        ):
+            raise ValueError("V4.1 SWA rows disagree with the decode window")
+        window = self._window(positions, request_indices, forward_mode)
+        if window is None or n == 0:
+            return None
+        key = (layer_id, forward_mode, id(positions), id(request_indices))
+        if key in self._prepared_swa_writes:
+            raise RuntimeError(f"V4.1 layer {layer_id} already wrote its SWA rows")
+        result = dsv41.rmsnorm_quantize_fp8_group32_swa_scatter(
+            q_latent,
+            q_norm_weight,
+            q_norm_eps,
+            scale_layout,
+            return_normalized,
+            swa_kv,
+            positions,
+            swa_rope_cache,
+            self.cache_pool.swa(layer_id),
+            window[0].swa_write_slots,
+            self.swa_format,
+            swa_norm_weight,
+            swa_norm_eps,
+            None,
+        )
+        self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
+        return result
+
     def decode_swa_slots(
         self,
         positions: torch.Tensor,
@@ -3717,9 +3780,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         The output is BEFORE inverse RoPE unless out_rope_cache (the inverse
         FP32 [positions,64] table) is given; then it is rotated with it.
-        With query_rope_cache (pure prefill without a model query shard), q is
-        not yet rotated: its RoPE tail is rotated with that table, inside the
-        attention kernel where one serves it and otherwise in place.
+        With query_rope_cache (pure prefill or decode without a model query
+        shard), q is not yet rotated: its RoPE tail is rotated with that table,
+        inside the attention kernel where one serves it and otherwise in place.
 
         With fused_decode_groups, q instead uses the prepared weight's unrotated
         layout. Local decode, prefill and mixed batches return grouped FP8
@@ -3750,14 +3813,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         from tokenspeed_kernel.ops.attention import dsv41
 
         if query_rope_cache is not None and (
-            not forward_mode.is_extend()
+            not (forward_mode.is_extend() or forward_mode.is_decode())
             or forward_mode.is_mixed()
             or key_rows is not None
             or fused_decode_groups is not None
         ):
             raise ValueError(
-                "A deferred query RoPE requires pure prefill without a query "
-                "shard or fused output"
+                "A deferred query RoPE requires pure prefill or decode without a "
+                "query shard or fused output"
             )
         if prefill_query_rope_cache is not None and (
             not forward_mode.is_extend() or fused_decode_groups is None
@@ -3997,6 +4060,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 if canonical
                 else self.window_slots(V41_SWA_GROUP_ID, positions, request_indices)
             )
+            if query_rope_cache is not None and (
+                out_rope_cache is None or (self.kvp_size > 1 and owner >= 0)
+            ):
+                # Only selected_attention_rope rotates a deferred query.
+                dsv41.rope_inplace(q, positions, query_rope_cache, None)
+                query_rope_cache = None
             if fused_decode_groups is not None:
                 return dsv41.selected_attention_fp8(
                     q,
@@ -4078,7 +4147,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     self._decode_schedule(swa_lens, global_lens),
                     positions,
                     out_rope_cache,
-                    None,
+                    query_rope_cache,
                 )
             return dsv41.selected_attention(
                 q,

@@ -2953,17 +2953,54 @@ class DeepseekV41Attention(nn.Module):
         ):
             # Write the scales in a layout every projection sharing them reads
             # as given. Narrowing forces canonical: only it selects by row.
-            qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
-                qr,
-                self.q_norm.weight,
-                self.q_norm.variance_epsilon,
-                scale_layout=scale_layout,
-                return_normalized=need_normalized,
-                override=None,
-                solution=None if canonical_attention else "triton",
-                plan=self._q_norm_quant_plan,
-            )
+            normalized = None
+            write_with_q_norm = getattr(backend, "write_decode_swa_with_q_norm", None)
+            if (
+                write_with_q_norm is not None
+                and mode.is_decode()
+                and not fused_decode
+                and not canonical_attention
+                and current_platform().is_cdna4
+                and swa.is_cuda
+                and self.head_dim == 512
+                and self.rotary_emb.dim == 64
+                and rows.keep_rows is None
+                and query_gather is None
+            ):
+                # This step's SWA rows are written in the q latent's norm
+                # launch, and the gfx950 attention rotates the query itself.
+                self.rotary_emb._prepare_cache(swa.device)
+                normalized = write_with_q_norm(
+                    self.layer_id,
+                    swa,
+                    qr,
+                    self.q_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    scale_layout,
+                    need_normalized,
+                    positions,
+                    requests,
+                    mode,
+                    swa_rope_cache=self.rotary_emb.cos_sin_cache,
+                    swa_norm_weight=self.kv_norm.weight,
+                    swa_norm_eps=self.kv_norm.variance_epsilon,
+                )
+            decode_query_rope = normalized is not None
+            if decode_query_rope:
+                qr, q_input, q_scale = normalized
+            else:
+                qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
+                    qr,
+                    self.q_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    scale_layout=scale_layout,
+                    return_normalized=need_normalized,
+                    override=None,
+                    solution=None if canonical_attention else "triton",
+                    plan=self._q_norm_quant_plan,
+                )
         else:
+            decode_query_rope = False
             qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
             q_scale = None
         index_q_input, index_q_scale = qr, None
@@ -3215,9 +3252,10 @@ class DeepseekV41Attention(nn.Module):
                     (0, self.n_local_heads * self.head_dim), dtype=out_dtype
                 )
             q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
-            # Where the attention rotates its output back, pure prefill also
+            # Where the attention rotates its output back, pure prefill (and
+            # decode that wrote its SWA rows with the q latent's norm) also
             # hands it the query unrotated: the kernel rotates both.
-            defer_query_rope = (
+            defer_query_rope = decode_query_rope or (
                 not fused_output
                 and mode.is_extend()
                 and not mode.is_mixed()
@@ -3243,9 +3281,10 @@ class DeepseekV41Attention(nn.Module):
             elif swa.shape[0]:
                 swa = _attention_norm(swa, self.kv_norm)
                 swa = self.rotary_emb.apply_owned(swa, positions, False)
-            swa_written = False
+            swa_written = decode_query_rope
             if (
-                not fused_decode
+                not decode_query_rope
+                and not fused_decode
                 and q.is_cuda
                 and mode.is_decode()
                 and self.head_dim == 512
