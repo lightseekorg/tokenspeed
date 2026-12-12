@@ -1070,6 +1070,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // The writes the finishes started pin their sources already: every
         // plan carries them, as it does a finish's Host store, so a round
         // without forwards does not hold them back.
+        for (SharedL2WriteOperation& write : TakeCompletedSharedL2Writes()) {
+            shared_l2_operations.emplace_back(std::move(write));
+        }
         for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
             shared_l2_operations.emplace_back(std::move(write));
         }

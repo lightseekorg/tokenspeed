@@ -366,6 +366,7 @@ struct FakeDevice {
     released: Arc<Mutex<Vec<(String, i32)>>>,
     /// Every plan run, in order.
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    launch_gate: Arc<Gate>,
     forward_gate: Arc<Gate>,
     /// Every prefill row's request ID and matching prefix length.
     prefill_prefixes: Arc<Mutex<Vec<(String, i32)>>>,
@@ -565,6 +566,7 @@ struct Wire {
 
 #[derive(Default)]
 struct WireRoom {
+    completion_gate: Option<Arc<Gate>>,
     /// One-shot observation made while the transport is polling this room.
     on_poll: Option<Box<dyn FnOnce() + Send>>,
     /// The decode engine connected to the room.
@@ -690,7 +692,12 @@ impl TransferPeer for FakePeer {
                                 Role::Prefill => room.sent_by.contains(&rank),
                                 _ => room.sent_by.len() == prefill_ranks,
                             };
-                        if sent {
+                        if sent
+                            && room
+                                .completion_gate
+                                .as_ref()
+                                .is_none_or(|gate| *gate.open.lock().unwrap())
+                        {
                             TransferPoll::Success
                         } else {
                             TransferPoll::Bootstrapped
@@ -1134,6 +1141,14 @@ impl DataPlane for FakeDevice {
         Ok(Some(result))
     }
 
+    fn wait_for_launch(
+        &self,
+        _: &ForwardResult,
+        timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        Ok(self.launch_gate.wait(timeout))
+    }
+
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
         self.forward_gate.pass();
         *self.commits.lock().unwrap() += 1;
@@ -1477,6 +1492,15 @@ impl Gate {
         let open = self.open.lock().unwrap();
         drop(self.opened.wait_while(open, |open| !*open).unwrap());
     }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let open = self.open.lock().unwrap();
+        let (open, _) = self
+            .opened
+            .wait_timeout_while(open, timeout, |open| !*open)
+            .unwrap();
+        *open
+    }
 }
 
 /// A remote store shared by the ranks, with observable namespace contents.
@@ -1787,6 +1811,7 @@ struct Rank {
     scheduler: Arc<Mutex<Option<SharedScheduler>>>,
     released: Arc<Mutex<Vec<(String, i32)>>>,
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    launch_gate: Arc<Gate>,
     forward_gate: Arc<Gate>,
     /// What the rank's cache acknowledgments wait on.
     ack_gate: Arc<Gate>,
@@ -1944,6 +1969,7 @@ impl Drop for Engine {
         // A store query still waiting would hold its executor's close.
         for rank in &self.ranks {
             rank.storage_gate.open();
+            rank.launch_gate.open();
             rank.forward_gate.open();
         }
         for rank in &mut self.ranks {
@@ -2539,6 +2565,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
             .as_ref()
             .map(|dir| dir.join(rank.to_string())),
         last_admission: 0,
+        launch_gate: Gate::opened(),
         forward_gate: Gate::opened(),
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
@@ -2628,6 +2655,7 @@ async fn start_ranks_with(
                 scheduler: Arc::default(),
                 released: device.released.clone(),
                 plans: device.plans.clone(),
+                launch_gate: device.launch_gate.clone(),
                 forward_gate: device.forward_gate.clone(),
                 ack_gate: device.ack_gate.clone(),
                 acknowledged: device.acknowledged.clone(),
@@ -3640,6 +3668,75 @@ async fn shared_l2_cached_work_reaches_frontend_before_forward_completion() {
 #[tokio::test(flavor = "multi_thread")]
 async fn uncached_work_reaches_frontend_before_forward_completion() {
     assert_pending_work_reported_before_forward_completion(start_engine(0).await, 33).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingress_progresses_during_launch_without_an_extra_forward() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        let engine = start_ranks(layout, 0, Tiers::DeviceOnly).await;
+        for rank in &engine.ranks {
+            *rank.launch_gate.open.lock().unwrap() = false;
+            *rank.forward_gate.open.lock().unwrap() = false;
+        }
+        let first = engine
+            .client
+            .generate(request("issuing", 1, budget(1)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if engine.ranks.iter().all(|rank| {
+                    rank.plans
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(_, rids, _)| rids == &["issuing"])
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first forward was not dispatched");
+        let second = engine
+            .client
+            .generate(request("waiting", 33, budget(1)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let loads = engine.client.fresh_loads(Duration::from_secs(3));
+                if loads.iter().any(|(_, load)| {
+                    load.num_running + load.num_waiting == 2
+                        && load
+                            .num_waiting_uncached_tokens
+                            .is_some_and(|work| work >= 33)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("new ingress was hidden behind forward issuing");
+        for rank in &engine.ranks {
+            let plans = rank.plans.lock().unwrap();
+            let batches: Vec<_> = plans
+                .iter()
+                .filter(|(_, rids, _)| !rids.is_empty())
+                .map(|(_, rids, _)| rids.as_slice())
+                .collect();
+            assert_eq!(batches, [&["issuing".to_owned()][..]]);
+        }
+        for rank in &engine.ranks {
+            rank.launch_gate.open();
+            rank.forward_gate.open();
+        }
+        assert_eq!(tokens(&collect(first).await), [1000]);
+        assert_eq!(tokens(&collect(second).await), [1000]);
+        engine.settle().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5548,6 +5645,91 @@ fn disaggregated(
         bootstrap_port: Some(8998),
         bootstrap_room: Some(room),
         ..request(rid, prompt_len, budget(max_new_tokens))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completed_transfer_is_reported_while_another_forward_is_issuing() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        let (prefill, decode, wire) =
+            start_pd_pair(0, layout, Tiers::DeviceOnly, Setup::default()).await;
+        let completion_gate = Arc::new(Gate::default());
+        wire.lock()
+            .unwrap()
+            .rooms
+            .entry(70)
+            .or_default()
+            .completion_gate = Some(completion_gate.clone());
+        let first_p = prefill
+            .client
+            .generate(disaggregated("first", 70, 16, 1))
+            .await
+            .unwrap();
+        let first_d = decode
+            .client
+            .generate(disaggregated("first", 70, 16, 1))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if wire
+                    .lock()
+                    .unwrap()
+                    .rooms
+                    .get(&70)
+                    .is_some_and(|room| room.sent.is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first transfer was not sent");
+        for rank in &prefill.ranks {
+            *rank.launch_gate.open.lock().unwrap() = false;
+            *rank.forward_gate.open.lock().unwrap() = false;
+        }
+        let second_p = prefill
+            .client
+            .generate(disaggregated("second", 71, 33, 1))
+            .await
+            .unwrap();
+        let second_d = decode
+            .client
+            .generate(disaggregated("second", 71, 33, 1))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if prefill.ranks.iter().all(|rank| {
+                    rank.plans
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(_, rids, _)| rids == &["second"])
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the second forward was not dispatched");
+        completion_gate.open();
+        let first_p = tokio::time::timeout(Duration::from_secs(2), collect(first_p))
+            .await
+            .expect("transfer completion waited behind another forward");
+        assert_eq!(tokens(&first_p), [1000]);
+        for rank in &prefill.ranks {
+            rank.launch_gate.open();
+            rank.forward_gate.open();
+        }
+        assert_eq!(tokens(&collect(first_d).await), [1000]);
+        assert_eq!(tokens(&collect(second_p).await), [1000]);
+        assert_eq!(tokens(&collect(second_d).await), [1000]);
+        prefill.settle().await;
+        decode.settle().await;
     }
 }
 

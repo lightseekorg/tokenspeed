@@ -420,6 +420,14 @@ public:
     // completion. progress.completed_pages must be present.
     void CacheCompletedBlocks(std::span<BlockTable> tables, const RequestProgress& progress,
                               std::uint64_t access_epoch);
+    struct PinnedStoreSource {
+        CacheKey key;
+        CacheBlockRef block;
+    };
+    // Capture the finishing owner's sources before cache deduplication can
+    // replace them. The caller has already fenced the owner's GPU work.
+    std::vector<PinnedStoreSource> PinCompletedStoreSources(std::span<BlockTable> tables,
+                                                            const RequestProgress& progress);
     // The first page of completed.prefix_hashes publishing `completed`
     // registers an entry under: the first new page, or a page below it --
     // the deepest one, where a State checkpoint lands when no page is new,

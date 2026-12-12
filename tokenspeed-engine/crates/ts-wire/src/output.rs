@@ -109,6 +109,10 @@ wire_struct! {
         pub request_timing: Vec<Option<RequestTiming>> = Vec::new(),
         /// Packed little-endian full-vocabulary rows for each request.
         pub output_full_vocab_topk: Vec<Bytes> = Vec::new(),
+        /// Estimated token-work remaining in dispatched prefill forwards.
+        pub estimated_running_prefill_tokens: Option<f64> = None,
+        /// Tokens per second for aging that estimate after this sample.
+        pub estimated_prefill_token_rate: Option<f64> = None,
     }
 }
 

@@ -278,6 +278,86 @@ def test_a_waiting_prompt_is_admitted_only_after_its_lookup():
     assert not reader_rt.lookups
 
 
+@pytest.mark.parametrize("early_prefix", [0, 3])
+def test_a_lookup_during_a_forward_is_refreshed_before_planning(early_prefix):
+    pool = owner()
+    writer, reader = scheduler(), scheduler()
+    writer_rt, reader_rt = Runtime(pool, 1), Runtime(pool, 2)
+    prompt = list(range(9))
+    if early_prefix:
+        publish(writer, writer_rt, "initial", prompt[:early_prefix])
+    writer_rt.complete_writes = False
+    publish(writer, writer_rt, "producer", prompt)
+
+    reader.submit_requests([_spec("busy", list(range(100, 109)))])
+    [busy] = list(reader_rt.plan(reader).forward)
+    assert list(busy.request_ids) == ["busy"]
+    reader.submit_requests([_spec("next", prompt + [50, 51])])
+    [lookup] = reader.start_shared_l2_work_estimates()
+    answer = reader_rt.answer(lookup)
+    assert answer[2] == early_prefix
+    reader_rt.apply(reader, [answer])
+
+    writer.advance(writer_rt.finish_writes())
+    _advance(reader, "busy", [1000])
+    for _ in range(4):
+        plan = reader_rt.plan(reader)
+        forwards = [batch for batch in plan.forward if "next" in batch.request_ids]
+        if forwards:
+            [batch] = forwards
+            break
+    else:
+        pytest.fail("the refreshed request was never scheduled")
+    assert list(batch.extend_prefix_lens) == [len(prompt)]
+
+
+def test_provisional_lookups_are_refreshed_before_filling_a_batch():
+    pool = owner()
+    s, rt = scheduler(chunk=8), Runtime(pool, 1)
+    s.submit_requests([_spec("ready", [1, 2, 3, 4])])
+    rt.lookup(s)
+    s.submit_requests([_spec("early", [101, 102, 103, 104])])
+    [estimate] = s.start_shared_l2_work_estimates()
+    rt.apply(s, [rt.answer(estimate)])
+
+    [refresh] = s.start_shared_l2_lookups()
+    assert refresh[0] == "early"
+    rt.apply(s, [rt.answer(refresh)])
+    [batch] = list(rt.plan(s, lookup=False).forward)
+    assert list(batch.request_ids) == ["ready", "early"]
+    assert list(batch.input_lengths) == [4, 4]
+
+
+def test_completed_writes_publish_without_planning_another_forward():
+    pool = owner()
+    writer, reader = scheduler(), scheduler()
+    wrt, rrt = Runtime(pool, 1), Runtime(pool, 2)
+    prompt = list(range(9))
+    spec = _spec("parent", prompt)
+    spec.max_new_tokens = 1
+    writer.submit_requests([spec])
+    [parent] = list(wrt.plan(writer).forward)
+    assert list(parent.request_ids) == ["parent"]
+    assert not writer.take_completed_shared_l2_writes()
+    _finish(writer, "parent")
+    assert not writer.take_completed_shared_l2_writes()
+    _advance(writer, "parent", [1000])
+    writer.submit_requests([_spec("unrelated", list(range(100, 104)))])
+
+    writes = writer.take_completed_shared_l2_writes()
+    assert writes
+    assert not writer.take_completed_shared_l2_writes()
+    for op in writes:
+        wrt.write(op)
+        writer.advance(_event_write_done(op.op_id))
+
+    batch = prefill(reader, rrt, "child", prompt + [50, 51])
+    assert list(batch.extend_prefix_lens) == [len(prompt)]
+    [unrelated] = list(wrt.plan(writer).forward)
+    assert list(unrelated.request_ids) == ["unrelated"]
+    assert not writer.take_completed_shared_l2_writes()
+
+
 def test_the_pool_pins_a_hit_until_its_load_completes():
     pool = owner()
     writer, reader = scheduler(), scheduler()

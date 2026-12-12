@@ -50,14 +50,36 @@ std::vector<HostCache::StoreCandidate> HostCache::TakePendingStores(std::size_t 
     std::vector<StoreCandidate> pending(std::make_move_iterator(pending_stores_.begin()),
                                         std::make_move_iterator(past_end));
     pending_stores_.erase(pending_stores_.begin(), past_end);
-    std::erase_if(pending, [this](const StoreCandidate& candidate) {
+    return filterEndedStoreCandidates(std::move(pending));
+}
+
+std::vector<HostCache::StoreCandidate> HostCache::TakePendingStoresForKeys(
+    const std::unordered_set<CacheKey, CacheKeyHash>& keys, std::size_t max_candidates) {
+    std::vector<StoreCandidate> candidates;
+    if (max_candidates == 0 || keys.empty()) return candidates;
+    auto kept = pending_stores_.begin();
+    for (auto it = pending_stores_.begin(); it != pending_stores_.end(); ++it) {
+        if (candidates.size() < max_candidates && keys.contains(it->key)) {
+            candidates.push_back(std::move(*it));
+        } else {
+            if (kept != it) *kept = std::move(*it);
+            ++kept;
+        }
+    }
+    pending_stores_.erase(kept, pending_stores_.end());
+    return filterEndedStoreCandidates(std::move(candidates));
+}
+
+std::vector<HostCache::StoreCandidate> HostCache::filterEndedStoreCandidates(
+    std::vector<StoreCandidate> candidates) const {
+    std::erase_if(candidates, [this](const StoreCandidate& candidate) {
         const auto& index = store_.Groups()[candidate.key.group_id].Index();
         auto location = store_.LocationOf(store_.DevicePool(), candidate.key.group_id, candidate.key);
         if (!location) return false;
         auto metadata = index.MetadataFor(store_.DevicePool(), *location);
         return metadata && metadata->session && metadata->session->ended;
     });
-    return pending;
+    return candidates;
 }
 
 void HostCache::QueueCachedBlocksForStore(std::span<const std::string> content_hashes) {

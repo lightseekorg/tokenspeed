@@ -149,6 +149,9 @@ public:
         bool apply_prefill_watermark;
     };
     ExecutionPlan NextExecutionPlan(PlanOptions options);
+    // These writes pin the finished owner's sources before cache deduplication.
+    // Their GPU work has landed, independently of other requests' forwards.
+    std::vector<SharedL2WriteOperation> TakeCompletedSharedL2Writes();
 
     // What the control plane's prefill-delay vote reads from every
     // attention-DP rank before deciding a plan. Read-only.
@@ -172,9 +175,10 @@ public:
     // runtime starts the lookups, asks the pool's owner about all of them in
     // one request, waits for its reply and applies the answers.
     //
-    // The waiting prompts' lookups not handed out yet, each once. A prompt
-    // whose Device prefix already covers what it may reuse asks nothing.
+    // Admission lookups, including refreshes requested by a first attempt.
     std::vector<SharedL2Lookup> StartSharedL2Lookups();
+    // Early queued-work estimates, refreshed when admission is attempted.
+    std::vector<SharedL2Lookup> StartSharedL2WorkEstimates();
     // Mirrors the pool's answers into the proxy Host tier, each for the
     // request it names; returns the proxy blocks created, each with the pool
     // page a load-back from it reads. An answer the scheduler cannot take --
@@ -425,6 +429,7 @@ public:
     }
 
 private:
+    std::vector<SharedL2Lookup> startSharedL2Lookups(bool provisional);
     friend struct SchedulerTestAccess;
     bool clearCache(bool include_host);
     bool cacheIsClearable(bool include_host) const;
@@ -1024,6 +1029,7 @@ private:
     std::unique_ptr<SharedL2Proxy> shared_l2_proxy_;
     // Pool writes started at a request's finish, for the next plan.
     std::vector<SharedL2WriteOperation> finish_shared_l2_writes_;
+    std::vector<SharedL2WriteOperation> completed_shared_l2_writes_;
     // Peer prefix sharing, when configured: the holder's leases, the peer
     // clock, the reader's lease counter and what goes out to other replicas.
     std::unique_ptr<PeerExports> peer_exports_;

@@ -1060,11 +1060,21 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             },
             nb::call_guard<nb::gil_scoped_release>())
         .def("advance", &tokenspeed::Scheduler::Advance, nb::arg("event"))
+        .def("take_completed_shared_l2_writes", &tokenspeed::Scheduler::TakeCompletedSharedL2Writes)
         .def("start_shared_l2_lookups",
              // [(request_id, prefix_hashes, tokens, max_tokens)].
              [](tokenspeed::Scheduler& s) {
                  nb::list lookups;
                  for (const tokenspeed::SharedL2Lookup& lookup : s.StartSharedL2Lookups()) {
+                     lookups.append(nb::make_tuple(lookup.request_id, lookup.prefix_hashes,
+                                                   SharedL2TokenBytes(lookup.tokens), lookup.max_tokens));
+                 }
+                 return lookups;
+             })
+        .def("start_shared_l2_work_estimates",
+             [](tokenspeed::Scheduler& s) {
+                 nb::list lookups;
+                 for (const tokenspeed::SharedL2Lookup& lookup : s.StartSharedL2WorkEstimates()) {
                      lookups.append(nb::make_tuple(lookup.request_id, lookup.prefix_hashes,
                                                    SharedL2TokenBytes(lookup.tokens), lookup.max_tokens));
                  }

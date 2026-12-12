@@ -335,6 +335,73 @@ TEST(CacheOperationTest, DeviceRequestLimitDoesNotDependOnHostCapacity) {
     EXPECT_EQ(small_host.MaxSingleRequestTokens(), large_host.MaxSingleRequestTokens());
 }
 
+TEST(CacheOperationTest, CompletedSharedL2WriteKeepsOwnedSourceAcrossDeduplication) {
+    BlockPool device_pool{4, {1}};
+    BlockPool host_pool{4, {1}};
+    const std::array specs{CacheGroupSpec{
+        .attn_kind = AttnKind::kFull,
+        .cache_blocks_per_lcm_block = 1,
+        .block_granularity = 2,
+    }};
+    auto coordinator = MakeCoordinator(specs, 2, device_pool, false, &host_pool, nullptr, nullptr, false, false, 0);
+    TierTransferManager transfers{coordinator};
+    std::vector<BlockTable> completed(1), canonical(1), unrelated(1);
+    const auto admit = [&](std::vector<BlockTable>& tables) {
+        const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{2}}};
+        return coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {}, std::nullopt,
+                                 std::nullopt, {}, {});
+    };
+    auto own_admission = admit(completed);
+    auto canonical_admission = admit(canonical);
+    auto other_admission = admit(unrelated);
+    ASSERT_TRUE(own_admission);
+    ASSERT_TRUE(canonical_admission);
+    ASSERT_TRUE(other_admission);
+    const auto source_id = [&](const std::vector<BlockTable>& tables) {
+        return coordinator.Allocator(0).ResolveCacheBlockId(*tables[0].Blocks()[0]);
+    };
+    const auto owned_source = source_id(completed);
+    const auto canonical_source = source_id(canonical);
+    const auto unrelated_source = source_id(unrelated);
+    ASSERT_NE(owned_source, canonical_source);
+    const std::array<std::string, 1> hashes{"ready"}, other_hashes{"pending"};
+    coordinator.CacheFullBlocks(canonical, hashes, canonical_admission->access_epoch, 0, CacheBoundaryKind::kChunk);
+    coordinator.CacheFullBlocks(unrelated, other_hashes, other_admission->access_epoch, 0, CacheBoundaryKind::kChunk);
+    const RequestProgress progress{
+        .completed_pages =
+            CompletedPages{
+                .prefix_hashes = hashes,
+                .first_new_prefix_page = 0,
+                .publish_state = false,
+                .boundary_kind = CacheBoundaryKind::kChunk,
+                .stream_completed_to_host = false,
+            },
+        .num_computed_tokens = 2,
+    };
+    auto sources = coordinator.PinCompletedStoreSources(completed, progress);
+    ASSERT_EQ(sources.size(), 1u);
+    coordinator.CacheCompletedBlocks(completed, progress, own_admission->access_epoch);
+    EXPECT_EQ(source_id(completed), canonical_source);
+    coordinator.Host().QueueCachedBlocksForStore(other_hashes);
+    coordinator.Host().QueueCachedBlocksForStore(hashes);
+    const SharedL2Config limits{.max_writes_in_flight = 1, .max_keys_per_write = 8};
+    auto ready = transfers.StartCompletedSharedL2Writes(limits, std::move(sources));
+    ASSERT_EQ(ready.size(), 1u);
+    EXPECT_EQ(ready[0].device_blocks, (std::vector<std::int32_t>{owned_source}));
+    EXPECT_EQ(ready[0].keys.front().content_hash, ContentHash{"ready"});
+    EXPECT_TRUE(coordinator.Host().HasPendingStores());
+    EXPECT_TRUE(transfers.StartSharedL2Writes(limits).empty());
+    transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{ready[0].op_id});
+    auto ordinary = transfers.StartSharedL2Writes(limits);
+    ASSERT_EQ(ordinary.size(), 1u);
+    EXPECT_EQ(ordinary[0].device_blocks, (std::vector<std::int32_t>{unrelated_source}));
+    EXPECT_EQ(ordinary[0].keys.front().content_hash, ContentHash{"pending"});
+    transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{ordinary[0].op_id});
+    coordinator.Free(completed);
+    coordinator.Free(canonical);
+    coordinator.Free(unrelated);
+}
+
 TEST(CacheOperationTest, StreamOrderedStorePinsNoDeviceSource) {
     BlockPool device_pool{2, {1}};
     BlockPool host_pool{1, {1}};

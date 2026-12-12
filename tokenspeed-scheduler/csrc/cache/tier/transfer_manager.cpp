@@ -153,6 +153,37 @@ TierTransferManager::StoreSources TierTransferManager::acquireStoreSources(
     return sources;
 }
 
+SharedL2WriteOperation TierTransferManager::startSharedL2Write(StoreSources sources) {
+    WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kPublication)];
+    SharedL2WriteOperation write{.op_id = nextOpId(), .keys = sources.keys, .buckets = std::move(sources.buckets)};
+    write.device_blocks.reserve(sources.keys.size());
+    const auto write_carries_checkpoint = [&write](const ContentHash& hash) {
+        return std::ranges::any_of(write.checkpoints, [&](const CheckpointTree::Checkpoint& checkpoint) {
+            return (checkpoint.tail ? checkpoint.tail->hash : ContentHash{checkpoint.prefix_hashes.back()}) == hash;
+        });
+    };
+    for (std::size_t i = 0; i < sources.keys.size(); ++i) {
+        const CacheKey& key = sources.keys[i];
+        write.device_blocks.push_back(coordinator_.Allocator(static_cast<std::int32_t>(key.group_id))
+                                          .ResolveCacheBlockId(*sources.device_block_refs[i]));
+        ++stats.blocks[key.group_id];
+        // A checkpoint rides with its State block, once per
+        // write: the owner records it when the block is registered.
+        if (!coordinator_.GroupIsState(key.group_id) || write_carries_checkpoint(key.content_hash)) {
+            continue;
+        }
+        if (std::optional<CheckpointTree::Checkpoint> checkpoint =
+                coordinator_.Checkpoints().CheckpointOf(key.content_hash)) {
+            write.checkpoints.push_back(std::move(*checkpoint));
+        }
+    }
+    shared_l2_writes_.emplace(write.op_id,
+                              InFlightSharedL2Write{.keys = std::move(sources.keys),
+                                                    .device_block_refs = std::move(sources.device_block_refs)});
+    ++stats.ops;
+    return write;
+}
+
 std::vector<SharedL2WriteOperation> TierTransferManager::StartSharedL2Writes(const SharedL2Config& limits) {
     ProfileSpan profile_span{"TierTransferManager::StartSharedL2Writes"};
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kPublication)];
@@ -162,38 +193,51 @@ std::vector<SharedL2WriteOperation> TierTransferManager::StartSharedL2Writes(con
     }
     std::vector<SharedL2WriteOperation> writes;
     while (shared_l2_writes_.size() < static_cast<std::size_t>(limits.max_writes_in_flight)) {
-        StoreSources sources =
-            acquireStoreSources(stats, storing_keys, static_cast<std::size_t>(limits.max_keys_per_write));
-        if (sources.keys.empty()) {
-            break;
-        }
-        SharedL2WriteOperation write{.op_id = nextOpId(), .keys = sources.keys, .buckets = std::move(sources.buckets)};
-        write.device_blocks.reserve(sources.keys.size());
-        const auto write_carries_checkpoint = [&write](const ContentHash& hash) {
-            return std::ranges::any_of(write.checkpoints, [&](const CheckpointTree::Checkpoint& checkpoint) {
-                return (checkpoint.tail ? checkpoint.tail->hash : ContentHash{checkpoint.prefix_hashes.back()}) == hash;
-            });
-        };
-        for (std::size_t i = 0; i < sources.keys.size(); ++i) {
-            const CacheKey& key = sources.keys[i];
-            write.device_blocks.push_back(coordinator_.Allocator(static_cast<std::int32_t>(key.group_id))
-                                              .ResolveCacheBlockId(*sources.device_block_refs[i]));
-            ++stats.blocks[key.group_id];
-            // A checkpoint rides with its State block, once per
-            // write: the owner records it when the block is registered.
-            if (!coordinator_.GroupIsState(key.group_id) || write_carries_checkpoint(key.content_hash)) {
+        auto sources = acquireStoreSources(stats, storing_keys, static_cast<std::size_t>(limits.max_keys_per_write));
+        if (sources.keys.empty()) break;
+        writes.push_back(startSharedL2Write(std::move(sources)));
+    }
+    return writes;
+}
+
+std::vector<SharedL2WriteOperation> TierTransferManager::StartCompletedSharedL2Writes(
+    const SharedL2Config& limits, std::vector<CacheCoordinator::PinnedStoreSource> sources) {
+    std::unordered_map<CacheKey, CacheBlockRef, CacheKeyHash> ready;
+    std::unordered_set<CacheKey, CacheKeyHash> keys;
+    for (auto& source : sources) {
+        keys.insert(source.key);
+        ready.try_emplace(std::move(source.key), std::move(source.block));
+    }
+    std::unordered_set<CacheKey, CacheKeyHash> storing_keys;
+    for (const auto& [op_id, write] : shared_l2_writes_) {
+        storing_keys.insert(write.keys.begin(), write.keys.end());
+    }
+    WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kPublication)];
+    std::vector<SharedL2WriteOperation> writes;
+    while (!keys.empty() && shared_l2_writes_.size() < static_cast<std::size_t>(limits.max_writes_in_flight)) {
+        auto candidates =
+            coordinator_.Host().TakePendingStoresForKeys(keys, static_cast<std::size_t>(limits.max_keys_per_write));
+        if (candidates.empty()) break;
+        StoreSources batch;
+        for (auto& candidate : candidates) {
+            if (coordinator_.Host().ContainsHostCachedBlock(candidate.key)) {
+                ++stats.host_cached;
                 continue;
             }
-            if (std::optional<CheckpointTree::Checkpoint> checkpoint =
-                    coordinator_.Checkpoints().CheckpointOf(key.content_hash)) {
-                write.checkpoints.push_back(std::move(*checkpoint));
+            if (!storing_keys.insert(candidate.key).second) {
+                ++stats.in_flight;
+                continue;
             }
+            auto source = ready.extract(candidate.key);
+            _assert(!source.empty() && source.mapped(), "a completed write has its owner's pinned source");
+            const auto group = candidate.key.group_id;
+            batch.group_ids.push_back(group);
+            batch.buckets.push_back(
+                coordinator_.Allocator(static_cast<std::int32_t>(group)).BucketOf(source.mapped()->Location()));
+            batch.keys.push_back(std::move(candidate.key));
+            batch.device_block_refs.push_back(std::move(source.mapped()));
         }
-        shared_l2_writes_.emplace(write.op_id,
-                                  InFlightSharedL2Write{.keys = std::move(sources.keys),
-                                                        .device_block_refs = std::move(sources.device_block_refs)});
-        ++stats.ops;
-        writes.push_back(std::move(write));
+        if (!batch.keys.empty()) writes.push_back(startSharedL2Write(std::move(batch)));
     }
     return writes;
 }

@@ -907,12 +907,19 @@ fn a_commit_does_not_wait_behind_a_later_launch() {
         Python::attach(|py| held.getattr(py, "unblock")?.call_method0(py, "set")).unwrap();
         timed_out
     });
+    assert!(data_plane
+        .wait_for_launch(&first, Duration::from_secs(5))
+        .unwrap());
+    assert!(!data_plane.wait_for_launch(&second, Duration::ZERO).unwrap());
     assert_eq!(data_plane.complete(first).unwrap().output_tokens, [100]);
     cancel.send(()).unwrap();
     assert!(
         !watchdog.join().unwrap(),
         "the commit waited for the launch"
     );
+    assert!(data_plane
+        .wait_for_launch(&second, Duration::from_secs(5))
+        .unwrap());
     assert_eq!(data_plane.complete(second).unwrap().output_tokens, [101]);
 }
 

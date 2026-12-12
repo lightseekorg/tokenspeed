@@ -141,6 +141,17 @@ set to the gateway only while every report is less than three seconds old.
 The gateway converts these allocator counts to capacity ratios; it must not
 interpret an LCM block as a fixed-size token page.
 
+Prefill load may additionally report estimated running token-work and its
+decay rate. A bounded rank-local fit learns from completed, uncontended
+forwards using their token counts, query/context work and elapsed time. It
+does not sample CUDA or allocate device storage. Queued forwards do not enter
+the timing fit because their dispatch-to-completion interval includes earlier
+work. Running-work projections are immutable between scheduling events; the
+transport samples their clock when encoding a report, so elapsed time alone
+does not cause extra reports. An uncalibrated estimate is absent; an idle
+prefill rank reports zero. Waiting uncached tokens retain their exact,
+separate meaning. Frontends age the running estimate from the sample time.
+
 For EPD encode-mode metric ownership and units, see
 [EPD encode metrics](encoder-metrics.md).
 
@@ -282,8 +293,15 @@ queries — a launched forward's results and the cache acknowledgments — read
 what landed and touch no stream, and the control thread calls them itself,
 taking the GIL for the call. If the queries were queued,
 the round head would wait for every forward still being launched. A commit
-waits for the forward thread to have launched its forward, then on the
-forward's copy event, which releases the GIL while it waits. Taking the GIL
+waits for the forward thread to have launched its forward in bounded intervals.
+Between those waits it services ordinary ingress, cache acknowledgments,
+shared L2 lookups and PD transfers through the same feedback helpers as the
+round, without planning or dispatching another forward. Replica members agree
+on launch readiness before leaving this progress loop. Resource controls and
+the inputs following them remain ordered at the next round boundary. The
+pending batch stays in the in-flight queue until issuing finishes, preserving
+the cache-write dependency count. The commit then waits on the forward's copy
+event, which releases the GIL while it waits. Taking the GIL
 can wait for the forward thread's Python, up to the interpreter's switch
 interval; its launches and NCCL waits release it. A round with nothing for
 the device (no batch, no cache op, no remote prefill: `plan.needs_device()`)
@@ -825,7 +843,7 @@ Consequences:
 
 ## Principle 3: scheduler feedback is explicit and centralized
 
-The scheduler advances at three explicit points in `EventLoop` — never hidden
+The scheduler advances through three explicit feedback paths in `EventLoop` — never hidden
 inside a subsystem. Helpers RETURN their events, or push them into the round's
 `events` list. Reading `EventLoop` must reveal every point where the
 scheduler's state advances, and why:
@@ -841,7 +859,7 @@ scheduler's state advances, and why:
   full round. With a shared L2 pool a finished write is one more kind of
   acknowledgment in the same batch. Its lookups' answers are applied after
   it, right before the plan, in `shared_l2_round`, which `round_with` calls
-  (`apply_shared_l2_answers`, one call). An answer is not an event: the proxy
+  (`apply_shared_l2_answers`). An answer is not an event: the proxy
   blocks it creates go back to the pool's client.
 * **Tail of the round** — forward results and PD transfer events, funneled
   through the round's single `events` list, through `advance`; all events
@@ -854,6 +872,12 @@ scheduler's state advances, and why:
   the next plan or cache clear runs. Single-member replicas in autonomous mode
   apply holder exports directly on the peer worker thread without using this
   point.
+
+The launch-wait progress loop reuses the head and tail feedback helpers and
+the peer round. Each pass relays the same ordinary inputs to all replica
+members and publishes its completed outputs and load. It does not run the
+resource gate, build a plan, or commit the pending forward. The device-result
+copy fence remains a blocking completion boundary.
 
 Anything that produces scheduler events (a new transfer backend, a new async
 op kind) either returns events into one of these points or adds a new
@@ -933,6 +957,10 @@ each replica's leader (attention-TP rank 0 on the first pipeline stage) with a
 publishing backend (`None` or `"zmq"`) enables scheduler KV-event recording and
 draining; non-leader TP/PP ranks and `"null"` mirror the scheduler without
 KV-event tracking.
+
+A launch-wait progress pass has the same publication boundary: one drain after
+its scheduler mutations, so completed transfers need not await an unrelated
+forward. It never drains between individual mutations.
 
 The control thread drains an independent, contiguous event snapshot. The
 publisher takes ownership of that batch; its thread encodes MessagePack, frees
@@ -1459,7 +1487,10 @@ The loop's part:
 * *Ops.* Each plan's shared L2 ops (write, release, touch) go to the
   client when the plan is dispatched, next to the L3 submit; the client
   carries them out on its own threads. A plan that carries shared L2 ops
-  only is not handed to the data plane.
+  only is not handed to the data plane. Finished requests pin their own
+  completed source views before cache deduplication; feedback dispatches
+  those writes without waiting for another plan or unrelated forwards.
+  Ordinary queued publications keep the existing forward fence.
 
 A hit's load is not the loop's: it is a load-back of the plan, which the
 forward thread hands to the client's loader before it puts the load's waits

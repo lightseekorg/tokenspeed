@@ -1050,6 +1050,9 @@ mod ffi {
             allow_prefill: bool,
             apply_prefill_watermark: bool,
         ) -> UniquePtr<ExecutionPlan>;
+        fn take_completed_shared_l2_writes(
+            scheduler: Pin<&mut Scheduler>,
+        ) -> UniquePtr<ExecutionPlan>;
         fn advance(scheduler: Pin<&mut Scheduler>, events: &[ForwardEvent]) -> Result<()>;
         fn advance_head(
             scheduler: Pin<&mut Scheduler>,
@@ -1176,7 +1179,10 @@ mod ffi {
         fn can_clear_l1_cache(scheduler: &Scheduler) -> bool;
         fn can_clear_cache(scheduler: &Scheduler) -> bool;
         fn max_single_request_tokens(scheduler: &Scheduler) -> i32;
-        fn start_shared_l2_lookups(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2LookupView>;
+        fn start_shared_l2_lookups(
+            scheduler: Pin<&mut Scheduler>,
+            provisional: bool,
+        ) -> Vec<SharedL2LookupView>;
         fn apply_shared_l2_answers(
             scheduler: Pin<&mut Scheduler>,
             answers: &[SharedL2AnswerView],
@@ -1447,6 +1453,16 @@ impl Scheduler {
         ))
     }
 
+    /// Take writes whose finished owners have already fenced their GPU sources.
+    pub fn take_completed_shared_l2_writes(&mut self) -> Option<ExecutionPlan> {
+        let plan = ffi::take_completed_shared_l2_writes(self.pinned());
+        if plan.is_null() {
+            None
+        } else {
+            Some(ExecutionPlan(plan))
+        }
+    }
+
     /// Feed forward results back. Fails, applying none of `events`' later
     /// entries, on an event the request's state does not allow.
     pub fn advance(&mut self, events: &[ForwardEvent]) -> Result<(), cxx::Exception> {
@@ -1475,13 +1491,17 @@ impl Scheduler {
         )
     }
 
-    /// With a shared L2 pool: the lookups of the waiting prompts not handed
-    /// out yet, each once. A prompt is admitted only once its lookup is
-    /// answered; one whose Device prefix covers what it may reuse asks
-    /// nothing.
+    /// Admission lookups, including a refresh of an earlier work estimate.
+    /// A prompt whose Device prefix covers what it may reuse asks nothing.
     pub fn start_shared_l2_lookups(&mut self) -> Vec<SharedL2LookupView> {
         let _span = profile::span("Scheduler::start_shared_l2_lookups");
-        ffi::start_shared_l2_lookups(self.pinned())
+        ffi::start_shared_l2_lookups(self.pinned(), false)
+    }
+
+    /// Estimate queued work while a forward is issuing; refresh these answers at admission.
+    pub fn start_shared_l2_work_estimates(&mut self) -> Vec<SharedL2LookupView> {
+        let _span = profile::span("Scheduler::start_shared_l2_work_estimates");
+        ffi::start_shared_l2_lookups(self.pinned(), true)
     }
 
     /// Settle the lookups with the pool's answers, in order. Returns the
