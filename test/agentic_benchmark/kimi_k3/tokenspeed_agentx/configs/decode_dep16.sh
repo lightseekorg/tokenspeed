@@ -77,5 +77,6 @@ exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --speculative-num-steps 3 --speculative-num-draft-tokens 4 --speculative-eagle-topk 1 \
     --drafter-attention-backend tokenspeed_mla --sampling-backend greedy \
     --synthetic-acceptance-length 3.0 \
-    --seed 42 --host 0.0.0.0 --port 18447 \
+    --host 0.0.0.0 --port 18447 \
+    --enable-metrics --metrics-host 0.0.0.0 --metrics-port 19091 \
     --enable-log-request-stats
