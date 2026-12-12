@@ -159,6 +159,7 @@ __all__ = [
     "prepare_fp8_channel_weight",
     "mm_has_kernel_with_features",
     "prepare_mxfp8_weight_scales",
+    "prepare_shuffled_mxfp8_weight_scales",
     "prepare_nvfp4_a16_weights",
 ]
 
@@ -459,10 +460,6 @@ def prepare_mxfp8_weight_scales(
     and any forced ``gemm``/``mm`` or ``quantization``/``fp8_with_scale``
     kernel, so callers keep their canonical path when this returns None.
 
-    On CDNA4 this also keeps (or refreshes in place) a shuffled copy of
-    ``weight_scales`` that the native gfx950 GEMM reads whenever it is given
-    these scales; the canonical scales stay the ones callers pass.
-
     Args:
         weight: E4M3 weight ``[N, K]`` with unit inner stride.
         weight_scales: Canonical uint8 UE8M0 scales ``[N, K // 32]``; left
@@ -481,10 +478,6 @@ def prepare_mxfp8_weight_scales(
         or weight_scales.device != weight.device
     ):
         raise ValueError("1x32 FP8 weights require canonical UE8M0 [N, K/32] scales")
-    if _platform.is_cdna4 and gfx950_mxfp8_mm.supports_shuffled_mxfp8_weight_scales(
-        weight_scales
-    ):
-        gfx950_mxfp8_mm.prepare_mxfp8_weight_scales_gfx950(weight_scales)
     if not (
         has_flashinfer_mxfp8()
         and weight.is_cuda
@@ -496,6 +489,38 @@ def prepare_mxfp8_weight_scales(
     ):
         return None
     return swizzle_mxfp8_scale(weight_scales, *weight.shape)
+
+
+def prepare_shuffled_mxfp8_weight_scales(
+    weight: torch.Tensor, weight_scales: torch.Tensor
+) -> torch.Tensor | None:
+    """Shuffle 1x32 UE8M0 weight scales once for ``mm(shuffled_B_scales=...)``.
+
+    The native gfx950 MXFP8 GEMM reads its weight scales one dword per row
+    from the shuffled copy; every other kernel keeps reading the canonical
+    scales, which callers still pass as B_scales.
+
+    Args:
+        weight: E4M3 weight ``[N, K]``.
+        weight_scales: Canonical uint8 UE8M0 scales ``[N, K // 32]``; left
+            unchanged.
+
+    Returns:
+        New uint8 ``[N, K // 32]`` scales, or None when no kernel reads them
+        (not CDNA4, or K not divisible by 256).
+    """
+    if (
+        weight.ndim != 2
+        or weight_scales.dtype != torch.uint8
+        or tuple(weight_scales.shape) != (weight.shape[0], weight.shape[1] // 32)
+        or weight_scales.device != weight.device
+    ):
+        raise ValueError("1x32 FP8 weights require canonical UE8M0 [N, K/32] scales")
+    if not (
+        _platform.is_cdna4 and supports_shuffled_mxfp8_weight_scales(weight_scales)
+    ):
+        return None
+    return shuffle_mxfp8_weight_scales(weight_scales)
 
 
 def _mm_mxfp8_prepacked(
@@ -906,6 +931,7 @@ def mm(
     override: str | None = None,
     solution: str | None = None,
     prepacked_scales: bool = False,
+    shuffled_B_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dense matrix multiply with automatic kernel selection.
 
@@ -952,6 +978,9 @@ def mm(
             also be E4M3 codes with UE8M0 ``A_scales``, canonical
             ``[M, K/32]`` or already in the 1-D F8_128x4 layout (such as
             ``rmsnorm_quantize_fp8_group32(scale_layout="swizzled")`` writes).
+        shuffled_B_scales: Optional ``prepare_shuffled_mxfp8_weight_scales``
+            copy of the canonical ``B_scales``. The native gfx950 MXFP8 GEMM
+            reads it instead; other kernels ignore it.
     """
     if plan is not None and prepacked_scales:
         raise ValueError("A GEMM plan cannot use prepacked online quantization")
@@ -1203,6 +1232,8 @@ def mm(
 
     if kernel.name in _KERNELS_WITH_PDL:
         kernel_kwargs["enable_pdl"] = enable_pdl
+    if shuffled_B_scales is not None and kernel.name == "gluon_mm_mxfp8_gfx950":
+        kernel_kwargs["shuffled_B_scales"] = shuffled_B_scales
 
     shape_params = {"M": M, "N": N, "K": K}
     ShapeCapture.get().record(
@@ -3351,7 +3382,6 @@ def linear_attnres_partials(
 # it beats hipBLASLt.
 
 if _platform.is_amd:
-    import tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm as gfx950_mxfp8_mm
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.decode_gemv import (
         prefers_gluon_rowcta_bf16_gemv_gfx950,
     )
@@ -3361,6 +3391,10 @@ if _platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         supports_gluon_mm_a16w16_decode_add3_gfx950,
         supports_gluon_mm_a16w16_decode_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        shuffle_mxfp8_weight_scales,
+        supports_shuffled_mxfp8_weight_scales,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         use_gluon_largem_gfx1250,

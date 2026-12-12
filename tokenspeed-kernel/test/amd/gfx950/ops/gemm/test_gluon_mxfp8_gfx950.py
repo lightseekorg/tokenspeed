@@ -33,9 +33,10 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-import tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm as mxfp8_mm  # noqa: E402
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
-from tokenspeed_kernel.ops.gemm import prepare_mxfp8_weight_scales  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+    prepare_shuffled_mxfp8_weight_scales,
+)
 from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
     _mxfp8_launch_metadata,
@@ -140,40 +141,32 @@ def test_mxfp8_gemm_shuffled_weight_scales_match_dequantized_reference(
     m: int, n: int, k: int
 ) -> None:
     a, b, a_scales, b_scales = _inputs(m, n, k)
+    # Scales that differ from B_scales show the kernel reads the shuffled copy.
+    changed = b_scales + 1
+    shuffled = prepare_shuffled_mxfp8_weight_scales(b, changed)
 
-    def run() -> torch.Tensor:
-        return launch_gluon_mm_mxfp8_gfx950(
-            a,
-            b,
-            a_scales,
-            b_scales,
-            torch.bfloat16,
-            alpha=None,
-            block_size=[1, 32],
-            out=None,
-        )
-
-    mxfp8_mm.prepare_mxfp8_weight_scales_gfx950(b_scales)
+    actual = kernel_mm(
+        a,
+        b,
+        A_scales=a_scales,
+        B_scales=b_scales,
+        out_dtype=torch.bfloat16,
+        quant="mxfp8",
+        block_size=[1, 32],
+        override="gluon_mm_mxfp8_gfx950",
+        shuffled_B_scales=shuffled,
+    )
     expected = torch_mm_fp8_blockscale(
-        a, b, a_scales, b_scales, torch.bfloat16, block_size=[1, 32]
+        a, b, a_scales, changed, actual.dtype, block_size=[1, 32]
     )
-    torch.testing.assert_close(run(), expected, atol=0, rtol=0)
 
-    # The GEMM reads the prepared copy until a repeated call refreshes it.
-    b_scales.add_(1)
-    torch.testing.assert_close(run(), expected, atol=0, rtol=0)
-    mxfp8_mm.prepare_mxfp8_weight_scales_gfx950(b_scales)
-    refreshed = torch_mm_fp8_blockscale(
-        a, b, a_scales, b_scales, torch.bfloat16, block_size=[1, 32]
-    )
-    torch.testing.assert_close(run(), refreshed, atol=0, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-def test_prepare_weight_scales_skips_unshuffleable_k() -> None:
+def test_shuffled_weight_scales_skip_unshuffleable_k() -> None:
     weight = torch.zeros((64, 576), device="cuda", dtype=torch.float8_e4m3fn)
     scales = torch.zeros((64, 18), device="cuda", dtype=torch.uint8)
-    # K = 576 has no shuffled copy; preparation must skip it, not raise.
-    prepare_mxfp8_weight_scales(weight, scales)
+    assert prepare_shuffled_mxfp8_weight_scales(weight, scales) is None
 
 
 @pytest.mark.parametrize("k", [5120, 576])
