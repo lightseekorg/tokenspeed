@@ -169,33 +169,66 @@ def fused_gate_sigmoid_mul_add(
 
 
 @triton.jit
-def _moe_finalize_gate_add_kernel(
+def moe_finalize_gate_add_columns(
     gemm2_out,
     permuted_idx,
     expert_weights,
     hidden_states_ptr,
     gate_weight_ptr,
     shared_output_ptr,
-    out_ptr,
+    token_id,
+    ccols,
     hidden_dim: tl.constexpr,
     gemm2_row_stride: tl.constexpr,
     TOPK: tl.constexpr,
     BLOCK: tl.constexpr,
-    CHUNK: tl.constexpr,
     TOKEN_ORDER: tl.constexpr,
     GATED: tl.constexpr,
     HAS_SHARED: tl.constexpr,
-    ENABLE_PDL: tl.constexpr,
 ):
-    token_id = tl.program_id(0).to(tl.int64)
+    """Return one token's finalized BF16 values at columns ``ccols``.
+
+    The arithmetic of ``moe_finalize_gate_add``. Kernels that fuse the
+    finalize with a consumer call this to reproduce it bit for bit.
+
+    Args:
+        gemm2_out: Pointer to the BF16 ``[routes, >= hidden_dim]`` per-route
+            expert outputs, with unit column stride.
+        permuted_idx: Pointer to the INT32 ``[tokens * TOPK]`` route row map.
+            Entry ``token * TOPK + k`` holds the ``gemm2_out`` row of route
+            ``k``, or -1 when the route is not local. Not read when
+            ``TOKEN_ORDER`` is set.
+        expert_weights: Pointer to the contiguous FP32 or BF16
+            ``[tokens, TOPK]`` route weights.
+        hidden_states_ptr: Pointer to the contiguous BF16
+            ``[tokens, hidden_dim]`` MoE input, the gate's input. Read only
+            when ``GATED`` is set.
+        gate_weight_ptr: Pointer to the BF16 ``[hidden_dim]`` shared-expert
+            gate weight. Read only when ``GATED`` is set.
+        shared_output_ptr: Pointer to the contiguous BF16
+            ``[tokens, hidden_dim]`` shared-expert output. Read only when
+            ``HAS_SHARED`` is set.
+        token_id: The int64 scalar token index.
+        ccols: The int32 vector of output column indices to compute. Columns
+            at or past ``hidden_dim`` are masked.
+        hidden_dim: Output width in elements.
+        gemm2_row_stride: Row stride of ``gemm2_out`` in elements.
+        TOPK: Routes per token.
+        BLOCK: ``hidden_dim`` rounded up to a power of two, the width of the
+            gate dot product.
+        TOKEN_ORDER: Whether row ``token * TOPK + k`` holds route ``k`` and
+            every row is defined, in place of ``permuted_idx``.
+        GATED: Whether to scale the shared output by
+            ``sigmoid(hidden_states . gate_weight)``.
+        HAS_SHARED: Whether to add the shared output.
+
+    Returns:
+        A BF16 vector shaped like ``ccols``. Values at masked columns are
+        undefined.
+    """
     row_offset = token_id * hidden_dim
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden_dim
-
-    if ENABLE_PDL:
-        # Wait for the predecessor's stores; release dependents immediately.
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
 
     if GATED:
         # Same code as _fused_gate_sigmoid_mul_add_kernel, so the same
@@ -208,10 +241,9 @@ def _moe_finalize_gate_add_kernel(
         gate_val = tl.sigmoid(tl.sum(acc, axis=0))
 
     # The TRT-LLM finalize's arithmetic: fp32 sum over k in order, one bf16
-    # rounding; every gather of a CHUNK of columns is issued at once.
-    ccols = tl.program_id(1) * CHUNK + tl.arange(0, CHUNK)
+    # rounding; every gather of a chunk of columns is issued at once.
     cmask = ccols < hidden_dim
-    routed = tl.zeros([CHUNK], dtype=tl.float32)
+    routed = tl.zeros(ccols.shape, dtype=tl.float32)
     for k in tl.static_range(TOPK):
         if TOKEN_ORDER:
             # Every route row is defined, at token * TOPK + k.
@@ -236,9 +268,64 @@ def _moe_finalize_gate_add_kernel(
             result = routed.to(tl.float32) + gate_val * s.to(tl.float32)
         else:
             result = routed.to(tl.float32) + s.to(tl.float32)
-        tl.store(out_ptr + row_offset + ccols, result.to(tl.bfloat16), mask=cmask)
-    else:
-        tl.store(out_ptr + row_offset + ccols, routed, mask=cmask)
+        return result.to(tl.bfloat16)
+    return routed
+
+
+@triton.jit
+def _moe_finalize_gate_add_kernel(
+    gemm2_out,
+    permuted_idx,
+    expert_weights,
+    hidden_states_ptr,
+    gate_weight_ptr,
+    shared_output_ptr,
+    out_ptr,
+    hidden_dim: tl.constexpr,
+    gemm2_row_stride: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHUNK: tl.constexpr,
+    TOKEN_ORDER: tl.constexpr,
+    GATED: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    token_id = tl.program_id(0).to(tl.int64)
+
+    if ENABLE_PDL:
+        # Wait for the predecessor's stores; release dependents immediately.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+
+    ccols = tl.program_id(1) * CHUNK + tl.arange(0, CHUNK)
+    out = moe_finalize_gate_add_columns(
+        gemm2_out,
+        permuted_idx,
+        expert_weights,
+        hidden_states_ptr,
+        gate_weight_ptr,
+        shared_output_ptr,
+        token_id,
+        ccols,
+        hidden_dim,
+        gemm2_row_stride,
+        TOPK,
+        BLOCK,
+        TOKEN_ORDER,
+        GATED,
+        HAS_SHARED,
+    )
+    tl.store(out_ptr + token_id * hidden_dim + ccols, out, mask=ccols < hidden_dim)
+
+
+def moe_finalize_num_warps(hidden_dim: int) -> int:
+    """Return the finalize warp count, which fixes the gate reduction order.
+
+    The gate dot's bits depend on that order.
+    """
+    block = triton.next_power_of_2(hidden_dim)
+    return 4 if block <= 2048 else (8 if block <= 4096 else 16)
 
 
 @functools.cache
@@ -384,7 +471,7 @@ def _moe_finalize(
     expert_weights = expert_weights[:num_tokens].contiguous()
     expanded_idx_to_permuted_idx = expanded_idx_to_permuted_idx.reshape(-1).contiguous()
     BLOCK = triton.next_power_of_2(hidden_dim)
-    num_warps = 4 if BLOCK <= 2048 else (8 if BLOCK <= 4096 else 16)
+    num_warps = moe_finalize_num_warps(hidden_dim)
     columns = triton.cdiv(hidden_dim, 1024)
     floor = _FINALIZE_ROW_PROGRAM_MIN_PROGRAMS_PER_SM * _sm_count(
         gemm2_out.device.index

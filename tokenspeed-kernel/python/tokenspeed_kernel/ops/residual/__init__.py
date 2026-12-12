@@ -23,6 +23,8 @@ from __future__ import annotations
 import math
 
 import torch as _torch
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
+from tokenspeed_kernel.ops.layernorm import gated_residual_combine_norm
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill import (
     gated_residual_prefill_packed_rows,
@@ -691,6 +693,150 @@ def gated_residual_combine(
             hidden_size,
         )
     return result.reshape(residual.shape)
+
+
+def gated_residual_finalize_combine_norm(
+    route_outputs: _torch.Tensor,
+    route_rows: _torch.Tensor | None,
+    route_weights: _torch.Tensor,
+    moe_input: _torch.Tensor,
+    shared_gate_weight: _torch.Tensor,
+    shared_output: _torch.Tensor,
+    residual: _torch.Tensor,
+    inject_logits: _torch.Tensor,
+    norm_weight: _torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    eps: float,
+) -> tuple[_torch.Tensor, _torch.Tensor]:
+    """Finalize a deferred MoE output and inject it into residual streams.
+
+    Bitwise equal to ``moe_finalize_gate_add`` (the routed experts' FP32
+    top-k slot-order sum plus the sigmoid-gated shared expert) followed by
+    ``gated_residual_combine_norm``. A registered kernel serving the shape
+    does both in one launch; other shapes and platforms run the two.
+
+    Args:
+        route_outputs: BF16 ``[routes, >= hidden_size]`` per-route expert
+            outputs from a ``do_finalize=False`` MoE call.
+        route_rows: INT32 ``[tokens * top_k]`` map from ``token * top_k +
+            slot`` to a ``route_outputs`` row (-1: none), or None when that
+            row holds the route and every row is defined.
+        route_weights: FP32 or BF16 ``[tokens, top_k]`` route weights.
+        moe_input: BF16 ``[tokens, hidden_size]`` MoE input, the shared-expert
+            gate's input.
+        shared_gate_weight: BF16 ``[hidden_size]`` shared-expert gate weight.
+        shared_output: BF16 ``[tokens, hidden_size]`` shared-expert output.
+        residual: BF16 ``[tokens, hc_count * hidden_size]`` residual streams.
+        inject_logits: BF16 ``[tokens, hc_count]`` injection logits; the
+            multiplier is ``2 * sigmoid(logit)``.
+        norm_weight: BF16 Gemma weight offsets ``[hc_count * hidden_size]``
+            or ``[hidden_size]`` (shared across branches).
+        hc_count: Number of residual branches.
+        hidden_size: Width of one branch and of the MoE output.
+        eps: Epsilon added to each branch's mean square.
+
+    Returns:
+        The updated residual streams and their normalization, both shaped
+        like ``residual``.
+    """
+    rows = int(moe_input.shape[0])
+    wide = hc_count * hidden_size
+    if (
+        moe_input.shape != (rows, hidden_size)
+        or shared_output.shape != (rows, hidden_size)
+        or residual.shape != (rows, wide)
+        or inject_logits.shape != (rows, hc_count)
+        or route_weights.ndim != 2
+        or route_weights.shape[0] != rows
+    ):
+        raise ValueError(
+            "gated_residual_finalize_combine_norm operands must share "
+            f"{rows} rows of the stated widths"
+        )
+    # The one-launch kernel takes any other size as a shared weight; refuse
+    # it here as the two-launch path does.
+    if norm_weight.shape not in ((wide,), (hidden_size,)):
+        raise ValueError(
+            f"norm_weight must have shape {(wide,)} or {(hidden_size,)}, "
+            f"got {tuple(norm_weight.shape)}"
+        )
+    # The two-launch path's finalize checks these too. The one-launch kernel
+    # would read a short gate weight past its end.
+    if moe_input.dtype != _torch.bfloat16 or route_outputs.dtype != _torch.bfloat16:
+        raise ValueError(
+            "gated_residual_finalize_combine_norm expects bf16 activations"
+        )
+    if shared_gate_weight.shape != (hidden_size,):
+        raise ValueError(
+            f"shared_gate_weight must have shape {(hidden_size,)}, "
+            f"got {tuple(shared_gate_weight.shape)}"
+        )
+    traits = {"hidden_size": hidden_size}
+    signature = format_signature(
+        route_outputs=dense_tensor_format(route_outputs.dtype),
+        residual=dense_tensor_format(residual.dtype),
+    )
+    try:
+        kernel = select_kernel(
+            "residual",
+            "hyperconnection_finalize_combine_norm",
+            signature,
+            traits=traits,
+        )
+    except NoKernelFoundError:
+        kernel = None
+    if kernel is None or rows == 0:
+        block_output = moe_finalize_gate_add(
+            route_outputs,
+            route_rows,
+            route_weights,
+            moe_input,
+            shared_gate_weight,
+            shared_output,
+        )
+        return gated_residual_combine_norm(
+            block_output,
+            residual,
+            inject_logits,
+            norm_weight,
+            hc_count,
+            hidden_size,
+            eps,
+            preload_residual=True,
+        )
+    ShapeCapture.get().record(
+        "residual",
+        "hyperconnection_finalize_combine_norm",
+        kernel.name,
+        residual.dtype,
+        traits,
+    )
+    if route_outputs.stride(1) != 1:
+        raise ValueError("route_outputs must have unit column stride")
+    with kernel_scope(
+        "residual",
+        "hyperconnection_finalize_combine_norm",
+        residual.dtype,
+        kernel_name=kernel.name,
+        **traits,
+    ):
+        # Row-major operands, as the separate kernels make them (no-ops for
+        # the runtime's contiguous tensors).
+        return kernel(
+            route_outputs,
+            None if route_rows is None else route_rows.reshape(-1).contiguous(),
+            route_weights.contiguous(),
+            moe_input.contiguous(),
+            shared_gate_weight.contiguous(),
+            shared_output.contiguous(),
+            residual.contiguous(),
+            inject_logits.contiguous(),
+            norm_weight.contiguous(),
+            hc_count,
+            hidden_size,
+            eps,
+        )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1593,6 +1739,7 @@ __all__ = [
     "attn_res_fwd_available",
     "boundary_gathers_mailbox",
     "gated_residual_combine",
+    "gated_residual_finalize_combine_norm",
     "gated_residual_mix",
     "gated_residual_prefill_packed_rows",
     "mhc_apply_pre",
