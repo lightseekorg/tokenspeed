@@ -2222,7 +2222,9 @@ _SELECT_WARPS = 16
 _SELECT_UNROLL = gl.constexpr(4)
 _SELECT_SEGMENT = 512
 # Columns a lane of the register select holds.
-_REG_PER = gl.constexpr(16)
+# Warps and row columns of the register select.
+_REG_WARPS = gl.constexpr(16)
+_REG_PER = gl.constexpr(16384)
 
 
 def _select_launch_metadata(grid, kernel, args):
@@ -2412,9 +2414,22 @@ def _select_top_digit_pass(
     hist = gl.where(d < SINK, 0, gl.convert_layout(hist, LBIN))
     remaining = gl.minimum(take, gl.sum(hist, 0))
     at_or_above = gl.cumsum(hist, 0, reverse=True)
-    pick = gl.maximum(gl.sum((at_or_above >= remaining).to(gl.int32), 0) - 1, 0)
-    higher = gl.sum(gl.where(d > pick, hist, 0), 0)
-    pivot_size = gl.sum(gl.where(d == pick, hist, 0), 0)
+    # The largest digit whose keys and those above reach remaining, packed with
+    # the keys above it and its own (each < 2**21: rows of at most 2**20
+    # columns): one reduction.
+    best = gl.max(
+        gl.where(
+            at_or_above >= remaining,
+            (d.to(gl.int64) << 42)
+            | ((at_or_above - hist).to(gl.int64) << 21)
+            | hist.to(gl.int64),
+            0,
+        ),
+        0,
+    )
+    pick = (best >> 42).to(gl.int32)
+    higher = ((best >> 21) & 0x1FFFFF).to(gl.int32)
+    pivot_size = (best & 0x1FFFFF).to(gl.int32)
     return pick.to(gl.uint32), higher, remaining - higher, pivot_size
 
 
@@ -2436,9 +2451,12 @@ def _select_lds_bits(key, live, prefix, keep, hist, SHIFT: gl.constexpr, BITS: g
     counts = hist.load(LW)
     d = gl.arange(0, BINS, layout=LW)
     at_or_above = gl.cumsum(counts, 0, reverse=True)
-    pick = gl.maximum(gl.sum((at_or_above >= keep).to(gl.int32), 0) - 1, 0)
-    higher = gl.sum(gl.where(d > pick, counts, 0), 0)
-    return (prefix << BITS) | pick.to(gl.uint32), keep - higher
+    # The largest digit whose keys and those above reach keep, packed with the
+    # keys above it (the LDS slots, < 2**16): one reduction.
+    best = gl.max(
+        gl.where(at_or_above >= keep, (d << 16) | (at_or_above - counts), 0), 0
+    )
+    return (prefix << BITS) | (best >> 16).to(gl.uint32), keep - (best & 0xFFFF)
 
 
 @gluon.jit(
@@ -2545,8 +2563,13 @@ def _select_regs_pass(key, lane, prefix, keep, count, hist, bins, SHIFT: gl.cons
         keep = count
     d = gl.arange(0, 256, layout=LW)
     at_or_above = gl.cumsum(counts, 0, reverse=True)
-    pick = gl.maximum(gl.sum((at_or_above >= keep).to(gl.int32), 0) - 1, 0)
-    higher = gl.sum(gl.where(d > pick, counts, 0), 0)
+    # The pivot digit is the largest whose keys and those above reach keep;
+    # one reduction finds it packed with the keys above it (< 2**16).
+    best = gl.max(
+        gl.where(at_or_above >= keep, (d << 16) | (at_or_above - counts), 0), 0
+    )  # fmt: skip
+    pick = best >> 16
+    higher = best & 0xFFFF
     if FIRST:
         prefix = pick.to(gl.uint32)
     else:
@@ -2564,7 +2587,7 @@ def _select_regs_flags(key, threshold):
 @gluon.jit
 def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, NUM_WARPS: gl.constexpr, ORDERED: gl.constexpr):  # fmt: skip
     """:func:`select_program`'s selection for a row of at most
-    NUM_WARPS * 64 * _REG_PER live columns, from registers.
+    _REG_PER live columns, from registers.
 
     Lane l of warp w holds PER columns from (64 w + l) * PER on, read once.
     Four 8-bit radix passes over LDS histograms find the take-th largest key
@@ -2572,7 +2595,7 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
     places every pick in column order, ties keeping the lowest columns.
     """
     LANES: gl.constexpr = NUM_WARPS * 64
-    PER: gl.constexpr = _REG_PER
+    PER: gl.constexpr = _REG_PER // LANES
     BLOCK: gl.constexpr = LANES * PER
     L: gl.constexpr = gl.BlockedLayout([PER], [64], [NUM_WARPS], [0])
     L2: gl.constexpr = gl.BlockedLayout([1, PER], [64, 1], [NUM_WARPS, 1], [1, 0])
@@ -2597,7 +2620,26 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
     hist.store(gl.zeros([256 * 16], gl.int32, layout=LZ))
     LZB: gl.constexpr = gl.BlockedLayout([4 * 256 // LANES], [64], [NUM_WARPS], [0])
     bins.store(gl.zeros([4 * 256], gl.int32, layout=LZB))
+    # Set when the row's candidate blocks may be out of order (a valid block
+    # below the one before it, or after a -1): the ids then need a sort.
+    unordered = gl.allocate_shared_memory(gl.int32, [1], SL)
+    LF: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    unordered.store(gl.zeros([1], gl.int32, layout=LF))
     gl.barrier()
+    if HAS_CANDIDATES and not ORDERED:
+        # Checked while the passes run: each thread compares its two blocks
+        # with the next ones.
+        LK: gl.constexpr = gl.BlockedLayout([2], [64], [NUM_WARPS], [0])
+        pair = gl.arange(0, 2 * LANES, layout=LK)
+        blocks = (width + 7) // 8
+        cand_row = candidates + pid * cand_stride
+        first = gl.load(cand_row + pair, mask=pair < blocks, other=-1)
+        second = gl.load(cand_row + pair + 1, mask=pair + 1 < blocks, other=-1)
+        descent = (second >= 0) & ((first < 0) | (second < first))
+        unordered.atomic_scatter_add(
+            descent.to(gl.int32), gl.zeros([2 * LANES], gl.int32, layout=LK), axis=0,
+            mask=descent,
+        )  # fmt: skip
     prefix, keep, count = _select_regs_pass(key, lane, 0, 0, take, hist, bins.slice(0, 256), 24, True, NUM_WARPS)  # fmt: skip
     prefix, keep, count = _select_regs_pass(key, lane, prefix, keep, count, hist, bins.slice(256, 256), 16, False, NUM_WARPS)  # fmt: skip
     prefix, keep, count = _select_regs_pass(key, lane, prefix, keep, count, hist, bins.slice(512, 256), 8, False, NUM_WARPS)  # fmt: skip
@@ -2631,40 +2673,54 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
     taken = i < count
     c = table.slice(0, TOPK).load(LI)
     out = row_out + pid * out_stride
-    if HAS_CANDIDATES and ORDERED:
-        # Ascending candidate blocks keep the ids in column order.
-        block = gl.load(candidates + pid * cand_stride + c // 8, mask=taken, other=-1)
-        ids = (block * 8 + c % 8).to(gl.int32)
-        gl.store(out + i, gl.where(taken, ids, -1), mask=i < topk)
-    elif HAS_CANDIDATES:
-        block = gl.load(candidates + pid * cand_stride + c // 8, mask=taken, other=-1)
-        ids = (block * 8 + c % 8).to(gl.int32)
-        # Ids of candidate blocks listed out of order are sorted by rank: an id
-        # ranks after every smaller picked one (free slots hold the int32
-        # maximum and rank after all).
-        gl.barrier()
-        table.slice(0, TOPK).store(gl.where(taken, ids, 0x7FFFFFFF))
-        gl.barrier()
-        LT: gl.constexpr = gl.BlockedLayout([1, 64], [64, 1], [NUM_WARPS, 1], [1, 0])
-        LR: gl.constexpr = gl.SliceLayout(1, LT)
-        LC: gl.constexpr = gl.SliceLayout(0, LT)
-        j = gl.arange(0, TOPK, layout=LR)
-        mine = table.slice(0, TOPK).load(LR)
-        previous = gl.gather(mine, gl.maximum(j - 1, 0), axis=0)
-        descents = gl.sum(((j > 0) & (j < count) & (mine < previous)).to(gl.int32), 0)
-        rank = j
-        if descents > 0:
-            rank = gl.zeros([TOPK], gl.int32, layout=LR)
-            chunks = table.reinterpret(gl.int32, [2 * TOPK // 64, 64], SL)
-            for k in range(0, gl.cdiv(count, 64)):
-                other = chunks.index(k).load(LC)
-                rank += gl.sum((other[None, :] < mine[:, None]).to(gl.int32), axis=1)
-        gl.store(out + rank, mine, mask=j < count)
-        gl.store(
-            out + j,
-            gl.full([TOPK], -1, gl.int32, layout=LR),
-            mask=(j >= count) & (j < topk),
-        )
+    if HAS_CANDIDATES:
+        sort = False
+        if not ORDERED:
+            sort = gl.sum(unordered.load(LF), 0) > 0
+        if sort:
+            block = gl.load(
+                candidates + pid * cand_stride + c // 8, mask=taken, other=-1
+            )
+            ids = (block * 8 + c % 8).to(gl.int32)
+            # Ids of candidate blocks listed out of order are sorted by rank: an id
+            # ranks after every smaller picked one (free slots hold the int32
+            # maximum and rank after all).
+            gl.barrier()
+            table.slice(0, TOPK).store(gl.where(taken, ids, 0x7FFFFFFF))
+            gl.barrier()
+            LT: gl.constexpr = gl.BlockedLayout(
+                [1, 64], [64, 1], [NUM_WARPS, 1], [1, 0]
+            )
+            LR: gl.constexpr = gl.SliceLayout(1, LT)
+            LC: gl.constexpr = gl.SliceLayout(0, LT)
+            j = gl.arange(0, TOPK, layout=LR)
+            mine = table.slice(0, TOPK).load(LR)
+            previous = gl.gather(mine, gl.maximum(j - 1, 0), axis=0)
+            descents = gl.sum(
+                ((j > 0) & (j < count) & (mine < previous)).to(gl.int32), 0
+            )
+            rank = j
+            if descents > 0:
+                rank = gl.zeros([TOPK], gl.int32, layout=LR)
+                chunks = table.reinterpret(gl.int32, [2 * TOPK // 64, 64], SL)
+                for k in range(0, gl.cdiv(count, 64)):
+                    other = chunks.index(k).load(LC)
+                    rank += gl.sum(
+                        (other[None, :] < mine[:, None]).to(gl.int32), axis=1
+                    )
+            gl.store(out + rank, mine, mask=j < count)
+            gl.store(
+                out + j,
+                gl.full([TOPK], -1, gl.int32, layout=LR),
+                mask=(j >= count) & (j < topk),
+            )
+        else:
+            # Ascending candidate blocks keep the ids in column order.
+            block = gl.load(
+                candidates + pid * cand_stride + c // 8, mask=taken, other=-1
+            )
+            ids = (block * 8 + c % 8).to(gl.int32)
+            gl.store(out + i, gl.where(taken, ids, -1), mask=i < topk)
     else:
         gl.store(out + i, gl.where(taken, c, -1), mask=i < topk)
     gl.store(row_lens + pid, count)
@@ -2680,7 +2736,7 @@ def _select_entry(pid, logits, candidates, row_limits, row_out, row_lens, logits
             limit = gl.load(row_limits + pid * row_limits_stride).to(gl.int64)
             live = gl.minimum(width.to(gl.int64), gl.maximum(limit, 0)).to(gl.int32)
         # A row that fits the lanes' registers is selected from them.
-        if VEC & (NUM_WARPS == 16) & (live <= NUM_WARPS * 64 * _REG_PER):
+        if VEC & (NUM_WARPS == _REG_WARPS) & (live <= _REG_PER):
             _select_regs(pid, logits + pid * logits_stride, live, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, TOPK, HAS_CANDIDATES, NUM_WARPS, ORDERED)  # fmt: skip
         else:
             _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC)  # fmt: skip
@@ -3299,10 +3355,10 @@ def _launch_select(
     # Candidate rows (16384 columns, already their own binary) and many rows
     # take 8 warps a row: fewer collected slots to scan in LDS.
     warps = 8 if queries * chunks >= 256 or candidates is not None else _SELECT_WARPS
-    if queries < 256 and width <= _SELECT_WARPS * 64 * _REG_PER and ids is None:
+    if queries < 256 and width <= _REG_PER and ids is None:
         # Every row fits the register select at 16 warps. From 256 rows, two
         # 8-warp programs a CU on the LDS select are faster.
-        warps = _SELECT_WARPS
+        warps = _REG_WARPS.value
     gluon_dsv41_index_topk_select_gfx950[(queries * chunks,)](
         logits,
         logits if candidates is None else candidates,
