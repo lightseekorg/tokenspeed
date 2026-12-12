@@ -25,7 +25,7 @@ import logging
 from dataclasses import dataclass
 
 import torch
-from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
+from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32, mm_mxfp8_swiglu_quantize_fp8
 from tokenspeed_kernel.ops.moe import (
     EplbDispatch,
     ExpertDispatch,
@@ -42,6 +42,7 @@ from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_step import get_is_capture_mode
+from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.mlp import GatedMLP, gated_activation
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import (
@@ -585,14 +586,44 @@ class DeepseekV4MoE(nn.Module):
             if x_quantized is None or comm_manager is not None:
                 shared = self.shared_experts(hidden_states)
             else:
-                gate_up, _ = self.shared_experts.gate_up_proj(
-                    *x_quantized, hidden_states.dtype
-                )
-                shared, _ = self.shared_experts.down_proj.forward_with_activation(
-                    gate_up, self.shared_experts.act_fn
-                )
+                shared = self._forward_shared_experts_fp8(x_quantized, hidden_states)
         if comm_manager is not None:
             shared, _ = comm_manager.post_dense_comm(shared, None, ctx)
+        return shared
+
+    def _forward_shared_experts_fp8(
+        self, x_quantized: tuple[torch.Tensor, torch.Tensor], hidden_states
+    ) -> torch.Tensor:
+        """The shared expert from its input's group-32 FP8 rows.
+
+        The gate/up GEMM applies SwiGLU and quantizes for the down projection
+        in its epilogue when a kernel serves the shape.
+        """
+        gate_up_proj = self.shared_experts.gate_up_proj
+        down_proj = self.shared_experts.down_proj
+        weight_scales = getattr(gate_up_proj, "weight_scale_inv", None)
+        activated = None
+        if (
+            isinstance(self.shared_experts.act_fn, SiluAndMul)
+            and gate_up_proj.weight.dtype == torch.float8_e4m3fn
+            and weight_scales is not None
+            and weight_scales.dtype == torch.uint8
+            and weight_scales.shape
+            == (gate_up_proj.weight.shape[0], gate_up_proj.weight.shape[1] // 32)
+        ):
+            activated = mm_mxfp8_swiglu_quantize_fp8(
+                *x_quantized,
+                gate_up_proj.weight,
+                weight_scales,
+                self.shared_experts.act_fn.swiglu_limit,
+            )
+        if activated is not None:
+            shared, _ = down_proj(*activated)
+            return shared
+        gate_up, _ = gate_up_proj(*x_quantized, hidden_states.dtype)
+        shared, _ = down_proj.forward_with_activation(
+            gate_up, self.shared_experts.act_fn
+        )
         return shared
 
     def forward_mega_moe(

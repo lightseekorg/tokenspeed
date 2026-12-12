@@ -220,7 +220,16 @@ if platform.is_amd:
         transpose_fp32_router_weight_gfx950 as _transpose_fp32_router_weight,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950 as _mxfp8_swiglu_counters,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         launch_gluon_mm_mxfp8_decode_gfx950 as _mm_mxfp8_decode_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        launch_gluon_mm_mxfp8_decode_swiglu_gfx950 as _mxfp8_swiglu_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        supports_gluon_mm_mxfp8_decode_swiglu_gfx950 as _supports_mxfp8_swiglu,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         launch_gluon_mm_mxfp8_gfx950 as _mm_mxfp8_impl,
@@ -804,6 +813,49 @@ if platform.is_amd:
         )
         return _grouped_decode_impl(x, weight, counters=counters, quantize=True)
 
+    @register_kernel(
+        "gemm",
+        "mxfp8_swiglu_fp8",
+        name="gluon_mm_mxfp8_decode_swiglu_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    x=dense_tensor_format(torch.float8_e4m3fn),
+                    weight=dense_tensor_format(torch.float8_e4m3fn),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            # Shapes with measured SwiGLU-epilogue configs (V4.1 shared expert, TP4).
+            "n": frozenset({1152}),
+            "k": frozenset({5120}),
+        },
+    )
+    def gluon_mm_mxfp8_decode_swiglu_gfx950(
+        x: torch.Tensor,
+        x_scales: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scales: torch.Tensor,
+        swiglu_limit: float | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Decode MXFP8 gate/up GEMM with the SwiGLU + group-32 FP8 epilogue.
+
+        Return None for row counts without a measured config.
+        """
+        m, k = x.shape
+        n = weight.shape[0]
+        if not _supports_mxfp8_swiglu(m, n, k):
+            return None
+        counters = zeroed_state(
+            max(1, _mxfp8_swiglu_counters(m, n, k)), dtype=torch.int32, device=x.device
+        )
+        return _mxfp8_swiglu_impl(
+            x, weight, x_scales, weight_scales, swiglu_limit, counters
+        )
+
     def _gemv_a16w16_filter(m: int, n: int, k: int) -> bool:
         # A row-CTA tile measured for this power-of-two row bucket is finer
         # than the GEMV's 2-4 and 5-16 buckets and keeps those rows.
@@ -1196,10 +1248,19 @@ if platform.is_amd:
         gluon_mm_mxfp8_decode_num_counters_gfx950 as _mm_mxfp8_decode_counters,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950 as _mxfp8_swiglu_counters,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         launch_gluon_mm_mxfp8_decode_gfx950 as _mm_mxfp8_decode_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        launch_gluon_mm_mxfp8_decode_swiglu_gfx950 as _mxfp8_swiglu_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         supports_gluon_mm_mxfp8_decode_gfx950 as _supports_mxfp8_decode_problem,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        supports_gluon_mm_mxfp8_decode_swiglu_gfx950 as _supports_mxfp8_swiglu,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         is_fp32_blockscale_decode_problem as _is_fp32_blockscale_decode_problem,
