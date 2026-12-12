@@ -46,17 +46,17 @@ bridge fills the shared pinned host buffer and uploads the absolute rows.
 `gather_last_accepted_rows` copies each request's last accepted row out of a
 verify batch of `rows_per_request` rows per request: row `r *
 rows_per_request - 1 + accepted`, the accepted count clamped to the request's
-rows and the row clamped into the batch. CUDA runs one Triton launch over
-requests and column tiles; other devices run the same arithmetic as tensor
-ops. A drafter seeds its next proposals from these rows.
+rows and the row clamped into the batch. CUDA/ROCm and Ascend run one Triton launch over requests and column tiles.
+Ascend supports colocated BF16, FP16, FP32, int32 and int64 rows with dense
+columns. Other inputs use the Torch implementation. A drafter seeds its next proposals from these rows.
 
 # K-row lengths
 
 `expand_k_row_lengths` writes a k-token verify's per-token rows from the
 request lengths in one launch: the indexer's context rows (each request's
 length repeated `k` times) and the sparse decode core's causal KV rows (row
-`t` of a request sees `length + t - (k - 1)` tokens, clamped at zero). CUDA
-runs the Triton kernel; other devices run the same integer arithmetic as
+`t` of a request sees `length + t - (k - 1)` tokens, clamped at zero). CUDA/ROCm
+and Ascend run the Triton kernel; other devices run the same integer arithmetic as
 tensor ops.
 
 `expand_k_row_requests` writes the same verify's rows for a KV parallelism
@@ -70,8 +70,9 @@ non-positive end.
 query row of a request has the same cache length. It clamps each request's
 block-end length to `[low, high]` and writes it to the per-request row and to
 each of the request's entries; a block-causal draft's entry `e` of `n` gets
-`n - 1 - e` fewer tokens. CUDA runs one Triton launch for both; other devices
-run a clamp and a copy or subtraction.
+`n - 1 - e` fewer tokens. CUDA/ROCm and Ascend run one Triton launch for both.
+Ascend uses the fast path for int32 and int64 output lengths. Other inputs
+use a clamp and a copy or subtraction.
 
 # Decode tables and write locations
 
