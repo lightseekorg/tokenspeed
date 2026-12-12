@@ -105,6 +105,7 @@ def test_shared_paths_require_every_group(path):
         "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/_triton.py",
         "tokenspeed-kernel-amd/pyproject.toml",
         "tokenspeed-kernel/python/requirements/rocm.txt",
+        "tokenspeed-kernel/python/requirements/rocm-aiter.txt",
         "tokenspeed-kernel/benchmarks/amd/unknown.json",
         "test/ci_system/install_deps_rocm.sh",
         "test/ci_system/install_kernel_deps_rocm.sh",
@@ -112,6 +113,8 @@ def test_shared_paths_require_every_group(path):
         f"{KERNEL}/ops/attention/mha/gluon.py",
         f"{KERNEL}/ops/attention/dsv41/_gluon/indexer.py",
         f"{KERNEL}/ops/moe/gluon.py",
+        f"{KERNEL}/ops/moe/aiter.py",
+        f"{KERNEL}/thirdparty/aiter/mxfp8.py",
         f"{KERNEL}/ops/communication/iris.py",
     ],
 )

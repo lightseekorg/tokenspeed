@@ -340,7 +340,12 @@ def test_minimax_m3_mixed_precision_quant_dispatch(
         MinimaxM3QKVParallelLinearWithIndexer,
     )
 
-    model = _build_model(monkeypatch, quant_config=_mixed_precision_config())
+    config = _tiny_config()
+    # TP4 leaves 64 intermediate channels, a complete AMD weight tile.
+    config.text_config.intermediate_size = 256
+    model = _build_model(
+        monkeypatch, quant_config=_mixed_precision_config(), config=config
+    )
     attn = model.model.layers[3].self_attn
     # Sparse layers fuse q/k/v/index_q/index_k into one projection; its MXFP8
     # dispatch confirms the index members resolved to MXFP8 via the qkv unfuse.
@@ -418,13 +423,20 @@ def test_minimax_m3_mxfp8_nvfp4_quant_dispatch_and_expert_names(
         == "mxfp8_nvfp4"
     )
     quant_config = Mxfp8Nvfp4Config.from_config(hf_quant_config)
-    model = _build_model(monkeypatch, quant_config=quant_config)
+    config = _tiny_config()
+    config.text_config.intermediate_size = 256
+    model = _build_model(monkeypatch, quant_config=quant_config, config=config)
     layer = model.model.layers[3]
     assert isinstance(layer.self_attn.qkv_proj.quant_method, Fp8LinearMethod)
     assert isinstance(
         layer.mlp.shared_experts.gate_up_proj.quant_method, Fp8LinearMethod
     )
     assert layer.mlp.experts._quant_kind == "nvfp4"
+    if torch.version.hip:
+        assert (
+            layer.mlp.experts.plan["apply_kernel_name"]
+            == "aiter_mxfp8_precomputed_moe_apply"
+        )
 
     # compressed-tensors global scales are multipliers; the runtime loads
     # their reciprocals under the ModelOpt names.
@@ -446,6 +458,134 @@ def test_minimax_m3_mxfp8_nvfp4_quant_dispatch_and_expert_names(
     }
     assert renamed[f"{expert}.weight_scale_2"].item() == 0.25
     assert renamed[f"{expert}.input_scale"].item() == 2.0
+
+
+@pytest.mark.parametrize(
+    "vendor,arch,backend,accepted",
+    [
+        ("amd", (9, 5), "auto", True),
+        ("amd", (9, 5), "aiter_mxfp8", True),
+        ("amd", (9, 4), "auto", False),
+        ("amd", (12, 5), "auto", False),
+        ("amd", (9, 5), "flashinfer_trtllm", False),
+        ("nvidia", (9, 0), "aiter_mxfp8", False),
+        ("nvidia", (10, 0), "aiter_mxfp8", False),
+    ],
+)
+def test_mxfp8_nvfp4_provider_hardware_admission(
+    monkeypatch, tmp_path, vendor, arch, backend, accepted
+):
+    from dataclasses import replace
+
+    from tokenspeed_kernel.platform import ArchVersion, Platform, current_platform
+    from tokenspeed_kernel.registry import KernelRegistry
+    from tokenspeed_kernel.selection import NoKernelFoundError
+
+    from tokenspeed.runtime.configs.load_config import LoadConfig
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.layers.moe import utils as moe_utils
+    from tokenspeed.runtime.model_loader.loader import _get_quantization_config
+
+    # Install the provider even for rejection cases so missing dependencies
+    # cannot hide a broken hardware restriction. No expert kernels are run.
+    pytest.importorskip("aiter")
+    config = _tiny_config()
+    config.text_config.intermediate_size = 256
+    config.architectures = ["MiniMaxM3SparseForConditionalGeneration"]
+    config.quantization_config = {
+        "quant_method": "mxfp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [1, 32],
+        "moe_quant_algo": "NVFP4",
+        "moe_quant_format": "nvfp4-pack-quantized",
+        "group_size": 16,
+    }
+    config.save_pretrained(tmp_path)
+    args = ServerArgs(model=str(tmp_path), device="cpu", dtype="bfloat16")
+    model_config = ModelConfig(
+        model_path=str(tmp_path),
+        model_override_args="{}",
+        dtype="bfloat16",
+        server_args=args,
+    )
+    monkeypatch.setattr(moe_utils, "MOE_BACKEND", moe_utils.MoeBackend(backend))
+    original = current_platform()
+    registry = KernelRegistry.get()
+    try:
+        # Substitute only hardware discovery. Exercise the real loader,
+        # model constructor and registry, with meta tensors instead of weights.
+        Platform.override(
+            replace(original, vendor=vendor, arch_version=ArchVersion(*arch))
+        )
+        registry.clear_cache()
+        quant_config = _get_quantization_config(model_config, LoadConfig())
+        if accepted:
+            model = _build_model(monkeypatch, quant_config=quant_config, config=config)
+            assert model.model.layers[3].mlp.experts.plan["apply_kernel_name"] == (
+                "aiter_mxfp8_precomputed_moe_apply"
+            )
+        else:
+            with pytest.raises(NoKernelFoundError, match="moe.*apply"):
+                _build_model(monkeypatch, quant_config=quant_config, config=config)
+    finally:
+        Platform.override(original)
+        registry.clear_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required for norm/RoPE")
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@torch.inference_mode()
+def test_minimax_indexer_shards_and_replicas_match_full_heads(tp):
+    from tokenspeed.runtime.models.minimax_m3 import MiniMaxM3Indexer
+
+    torch.manual_seed(1847)
+    config = _tiny_config().text_config
+    heads, width = config.index_n_heads, config.index_head_dim
+
+    def build_indexer(rank, world_size):
+        with torch.device("cuda"):
+            indexer = MiniMaxM3Indexer(
+                config,
+                Mapping(rank=rank, world_size=world_size, attn_tp_size=world_size),
+            )
+        # Only model weights take BF16; RoPE tables must stay FP32.
+        indexer.q_norm.bfloat16()
+        indexer.k_norm.bfloat16()
+        return indexer
+
+    reference = build_indexer(0, 1)
+    positions = torch.tensor([0, 1, 7, 33], device="cuda")
+    query = torch.randn(4, heads * width, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(4, width, device="cuda", dtype=torch.bfloat16)
+    expected_q, expected_k = reference(positions, query.clone(), key.clone())
+    local_heads = max(1, heads // tp)
+    replicas = max(1, tp // heads)
+    for rank in range(tp):
+        indexer = build_indexer(rank, tp)
+        first_head = (rank // replicas) * local_heads
+        local_query = (
+            query.view(4, heads, width)[:, first_head : first_head + local_heads]
+            .reshape(4, -1)
+            .contiguous()
+        )
+        actual_q, actual_k = indexer(positions, local_query.clone(), key.clone())
+        torch.testing.assert_close(
+            actual_q,
+            expected_q[:, first_head : first_head + local_heads],
+            rtol=0.01,
+            atol=0.01,
+        )
+        torch.testing.assert_close(actual_k, expected_k, rtol=0.01, atol=0.01)
+
+
+def test_minimax_indexer_rejects_invalid_head_partition():
+    from tokenspeed.runtime.models.minimax_m3 import MiniMaxM3Indexer
+
+    with pytest.raises(ValueError, match="num_attention_heads"):
+        MiniMaxM3Indexer(
+            _tiny_config().text_config,
+            Mapping(rank=0, world_size=3, attn_tp_size=3),
+        )
 
 
 def test_minimax_m3_dspark_draft_layout_and_checkpoint_names() -> None:

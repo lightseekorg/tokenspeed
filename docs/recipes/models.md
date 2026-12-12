@@ -50,7 +50,7 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 ### MiniMax
 
 - [Serve MiniMax M3 with EAGLE3 or DSpark](minimax-m3.md): Run the NVFP4 checkpoint on four NVIDIA GPUs.
-- <a id="minimax-m3-1"></a>[Serve MiniMax M3.1 with DSpark](minimax-m3-1.md): Serve M3.1 Flash on four Blackwell GPUs.
+- <a id="minimax-m3-1"></a>[Serve MiniMax M3.1](minimax-m3-1.md): Serve M3.1 Flash with DSpark on four Blackwell GPUs or the target alone on four/eight AMD MI350X/MI355X GPUs.
 
 ### Kimi
 

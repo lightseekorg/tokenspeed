@@ -145,3 +145,20 @@ rows to BF16 before group-32 E4M3 quantization. The dense projection can read
 MN-major int16 exponent pairs directly. A row selection requests canonical
 scale bytes instead. Different FP32 reduction orders can round a normalized
 element to adjacent BF16 values.
+
+
+## NVFP4 expert conversion on load
+
+`nvfp4_to_mxfp8` consumes canonical, low-nibble-first E2M1 expert weights,
+linear E4M3 scales per 16 columns, and FP32 decode multipliers per row shard.
+Separate gate/up multipliers remain separate. It multiplies block and global
+scales in FP32, dequantizes, rounds to BF16, then quantizes groups of 32 to
+E4M3 with UE8M0 ceiling scales. It does not use checkpoint input calibration
+scales because execution dynamically quantizes activations.
+
+The Triton conversion writes the new weights and scales directly, without a
+full BF16 staging tensor. Its outputs are row-major; provider-specific weight
+shuffling is a separate load step. The registered `aiter_mxfp8` MoE provider
+uses this conversion in its weight-preparation hook before shuffling for
+gfx950 execution. See [MoE ops](../moe/README.md#experimental-amd-nvfp4-checkpoint-experts)
+for the provider's supported activation, routing, and parallelism contract.
