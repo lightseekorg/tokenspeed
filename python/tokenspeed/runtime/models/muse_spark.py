@@ -3315,12 +3315,6 @@ class MuseSparkModel(BaseTransformerModel):
             quant_config=quant_config,
             prefix=prefix,
         )
-        self.norm = MuseSparkRMSNorm(
-            hidden_size=config.hidden_size,
-            eps=config.rms_norm_eps,
-            has_weight=True,
-            weight_offset=OUTPUT_GAIN_OFFSET,
-        )
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
@@ -3331,6 +3325,14 @@ class MuseSparkModel(BaseTransformerModel):
         # set by prepare_monokernel_state once the Iris collectives exist.
         # None with the regular layers.
         self.monokernel_state: MuseSparkMonokernelState | None = None
+
+    def resolve_norm(self, config: MuseSparkConfig) -> nn.Module:
+        return MuseSparkRMSNorm(
+            hidden_size=config.hidden_size,
+            eps=config.rms_norm_eps,
+            has_weight=True,
+            weight_offset=OUTPUT_GAIN_OFFSET,
+        )
 
     def resolve_layers(
         self,

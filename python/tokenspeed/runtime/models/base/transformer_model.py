@@ -83,7 +83,7 @@ class BaseTransformerModel(nn.Module):
 
         self.embed_tokens = self.resolve_embed(config, prefix)
         self.layers = self.resolve_layers(config, quant_config, prefix)
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm = self.resolve_norm(config)
         self.layers_to_capture: list[int] = []
         # DFLASH: each capture layer's positional tap index (the draft
         # concatenates taps in this order); set_dflash_layers_to_capture().
@@ -117,13 +117,19 @@ class BaseTransformerModel(nn.Module):
             prefix=add_prefix("layers", prefix),
         )
 
+    def resolve_norm(self, config: PretrainedConfig) -> nn.Module:
+        return RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
     def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         ctx: ForwardContext,
         input_embeds: torch.Tensor | None = None,
+        input_deepstack_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
+        """``input_deepstack_embeds`` holds visual deepstack features, one
+        hidden-width slice per early layer, added to that layer's output."""
 
         hidden_states = input_embeds
         residual = None
@@ -144,6 +150,11 @@ class BaseTransformerModel(nn.Module):
                 residual = torch.zeros_like(hidden_states)
 
         aux_hidden_states: list[torch.Tensor] = []
+        deepstack = (
+            ()
+            if input_deepstack_embeds is None or input_deepstack_embeds.numel() == 0
+            else input_deepstack_embeds.split(self.config.hidden_size, dim=-1)
+        )
 
         for i, layer in enumerate(self.layers):
 
@@ -164,6 +175,10 @@ class BaseTransformerModel(nn.Module):
                     i,
                     aux_hidden_states,
                 )
+
+            if i < len(deepstack):
+                # The residual: under fused all-reduce, hidden_states is a partial sum.
+                residual = residual + deepstack[i]
 
         if not ctx.forward_mode.is_idle():
 

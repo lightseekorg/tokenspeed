@@ -94,12 +94,7 @@ class _DeferredReduceLayer:
         self.final_norm_comm = comm
         self.input_stream: torch.Tensor | None = None
 
-    def __call__(self, *args, aux_hidden_states=None, **kwargs):
-        # Qwen3.5 passes keywords; DeepSeek-V3 and LongCat pass (positions, hidden, ctx, residual).
-        if args:
-            _, hidden_states, _, residual = args
-        else:
-            hidden_states, residual = kwargs["hidden_states"], kwargs["residual"]
+    def __call__(self, positions, hidden_states, ctx, residual, aux_hidden_states=None):
         stream = hidden_states * TP + (0 if residual is None else residual)
         self.input_stream = stream.clone()
         capture_layer_input(self.comm_manager, stream, None, aux_hidden_states)
@@ -357,14 +352,6 @@ def _stub_layer(cls, takes_group_fp8_rows: bool = False):
 
 
 def _call(layer, hidden_states, residual, ctx, aux):
-    if isinstance(layer, (Qwen3_5LinearDecoderLayer, Qwen3_5AttentionDecoderLayer)):
-        return layer(
-            positions=None,
-            hidden_states=hidden_states,
-            residual=residual,
-            ctx=ctx,
-            aux_hidden_states=aux,
-        )
     return layer(None, hidden_states, ctx, residual, aux_hidden_states=aux)
 
 
@@ -506,8 +493,16 @@ def test_capture_is_accepted_where_forward_returns_taps(model_cls):
     assert lm.model.layers_to_capture == [2, 6]
 
 
-@pytest.mark.parametrize("model_cls", [DeepseekV3ForCausalLM, GlmMoeDsaForCausalLM])
-def test_deepseek_v3_family_taps_the_last_layer_at_the_final_norm(model_cls):
+@pytest.mark.parametrize(
+    "model_cls",
+    [
+        DeepseekV3ForCausalLM,
+        GlmMoeDsaForCausalLM,
+        Qwen3_5ForConditionalGeneration,
+        Qwen3_5MoeForCausalLM,
+    ],
+)
+def test_last_layer_is_tapped_at_the_final_norm(model_cls):
     # The base loop taps the last layer's output at the final norm (num_layers + 1).
     lm = _bare(model_cls)
     lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
@@ -517,23 +512,9 @@ def test_deepseek_v3_family_taps_the_last_layer_at_the_final_norm(model_cls):
     assert lm.model.layers_to_capture == [2, 5]
     assert lm.model._dflash_capture_idx_map == {2: 0, 5: 1}
 
+    lm.set_eagle3_layers_to_capture([0, 4])
 
-@pytest.mark.parametrize(
-    "model_cls", [Qwen3_5ForConditionalGeneration, Qwen3_5MoeForCausalLM]
-)
-def test_qwen35_refuses_last_layer_ids(model_cls):
-    # Qwen3.5's forward has no post-loop final-norm tap, so an id naming the
-    # last layer would silently yield one tap fewer than the draft expects.
-    lm = _bare(model_cls)
-    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
-
-    with pytest.raises(ValueError, match=r"got ids \[3, 4\]"):
-        lm.set_eagle3_layers_to_capture([1, 3, 4])
-    with pytest.raises(ValueError, match=r"invalid ids \[3\]"):
-        lm.set_dflash_layers_to_capture([1, 3])
-
-    lm.set_eagle3_layers_to_capture([0, 2])
-    assert lm.model.layers_to_capture == [1, 3]
+    assert lm.model.layers_to_capture == [1, 5]
 
 
 if __name__ == "__main__":
