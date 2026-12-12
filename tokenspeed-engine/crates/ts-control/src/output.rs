@@ -523,14 +523,23 @@ fn finish(rid: &str, publishable: bool) -> ForwardEvent {
     event(kind, rid, Vec::new(), 0)
 }
 
-/// Which finish lines a processor logs.
+/// Per-request logging at admission and completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FinishLog {
-    /// This rank logs them: the attention-TP group's first rank.
-    pub enabled: bool,
-    /// `--enable-log-request-stats`: the timing summary replaces the
-    /// accept-length line.
-    pub request_stats: bool,
+pub struct RequestLogConfig {
+    /// Attention-TP rank zero emits the lifecycle events for its group.
+    pub is_reporting_rank: bool,
+    /// `--enable-log-request-stats` includes detailed statistics in the finish event.
+    pub include_finish_stats: bool,
+}
+
+impl RequestLogConfig {
+    /// Select the reporting rank independently of the requested finish detail.
+    pub fn for_rank(attn_tp_rank: i64, include_finish_stats: bool) -> Self {
+        Self {
+            is_reporting_rank: attn_tp_rank == 0,
+            include_finish_stats,
+        }
+    }
 }
 
 /// Per-request latency samples and token totals since the last drain.
@@ -588,7 +597,7 @@ pub struct OutputProcessor {
     defers_decode_state: bool,
     /// Actual DP and attention-TP identity; unknown until supplied by the host.
     timing_ranks: Option<(i64, i64)>,
-    finish_log: FinishLog,
+    request_log: RequestLogConfig,
     /// When the last commit ran, for the request stats' decode steps.
     last_commit_at: f64,
     /// Identities allocated so far, before data-plane admission.
@@ -620,8 +629,7 @@ pub struct OutputProcessor {
 impl OutputProcessor {
     /// A processor for `spec_num_tokens`-wide verify (or none), the
     /// server's `stream_interval` and the engine's `role`, whose cache
-    /// `defers_decode_state` or not, logging the finish lines `finish_log`
-    /// selects.
+    /// `defers_decode_state` or not. `request_log` controls lifecycle logging.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         spec_num_tokens: Option<usize>,
@@ -629,7 +637,7 @@ impl OutputProcessor {
         physical_context_len: Option<i64>,
         role: Role,
         defers_decode_state: bool,
-        finish_log: FinishLog,
+        request_log: RequestLogConfig,
         metrics_enabled: bool,
         trace: Option<Arc<crate::trace::TracePublisher>>,
     ) -> Self {
@@ -642,7 +650,7 @@ impl OutputProcessor {
             role,
             defers_decode_state,
             timing_ranks: None,
-            finish_log,
+            request_log,
             last_commit_at: 0.0,
             admissions: 0,
             metrics_enabled,
@@ -716,9 +724,13 @@ impl OutputProcessor {
         }
     }
 
+    fn needs_request_timings(&self) -> bool {
+        self.request_log.include_finish_stats || self.trace.is_some()
+    }
+
     /// Stamp the first dispatch of `rids` for request stats, prefill timing, and PD phases.
     pub fn mark_scheduled(&mut self, rids: &[String]) {
-        let stats = self.finish_log.request_stats || self.trace.is_some();
+        let stats = self.needs_request_timings();
         let track_prefill = self.metrics_enabled && self.role != Role::Decode;
         if !stats && !track_prefill && self.role == Role::Plain {
             return;
@@ -839,11 +851,11 @@ impl OutputProcessor {
 
     /// Log the completion boundary already sampled by the response lifecycle.
     fn log_finished(&self, rid: &str, state: &RequestState, finished_at: f64) {
-        if self.finish_log.enabled && tracing::enabled!(tracing::Level::INFO) {
+        if self.request_log.is_reporting_rank && tracing::enabled!(tracing::Level::INFO) {
             let stats = state
                 .timings
                 .as_ref()
-                .filter(|_| self.finish_log.request_stats)
+                .filter(|_| self.request_log.include_finish_stats)
                 .map(|timings| {
                     request_stats::stats_line(
                         rid,
@@ -1077,10 +1089,10 @@ impl OutputProcessor {
             // The prompt was computed on the prefill node.
             state.computed_length = state.prompt_len;
         }
-        if self.finish_log.request_stats || self.trace.is_some() {
+        if self.needs_request_timings() {
             state.timings = Some(RequestTimings::default());
         }
-        if self.finish_log.enabled {
+        if self.request_log.is_reporting_rank {
             tracing::info!(
                 rid,
                 role = ?self.role,
@@ -1728,19 +1740,18 @@ impl OutputProcessor {
 
         // The request stats' clock: a decode step lasts from the previous
         // commit, and a round with prefill rows interrupts the decodes in it.
-        let (stats_now, step, prefilling_others) =
-            if self.finish_log.request_stats || self.trace.is_some() {
-                let now = wall_seconds();
-                let step = if self.last_commit_at > 0.0 {
-                    now - self.last_commit_at
-                } else {
-                    0.0
-                };
-                self.last_commit_at = now;
-                (now, step, batch.num_extends > 0)
+        let (stats_now, step, prefilling_others) = if self.needs_request_timings() {
+            let now = wall_seconds();
+            let step = if self.last_commit_at > 0.0 {
+                now - self.last_commit_at
             } else {
-                (0.0, 0.0, false)
+                0.0
             };
+            self.last_commit_at = now;
+            (now, step, batch.num_extends > 0)
+        } else {
+            (0.0, 0.0, false)
+        };
 
         if let Some(plan) = input_logprobs {
             self.record_input_logprobs(batch, plan, result)?;
@@ -2042,7 +2053,8 @@ impl OutputProcessor {
                     } else {
                         0.0
                     });
-                    if self.finish_log.enabled && !self.finish_log.request_stats {
+                    if self.request_log.is_reporting_rank && !self.request_log.include_finish_stats
+                    {
                         tracing::info!("{}", request_stats::accept_length_line(rid, state));
                     }
                     break;
@@ -2413,7 +2425,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         );
@@ -2446,7 +2458,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -2486,7 +2498,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         );
@@ -2565,9 +2577,9 @@ mod tests {
         }
     }
 
-    const NO_FINISH_LOG: FinishLog = FinishLog {
-        enabled: false,
-        request_stats: false,
+    const NO_REQUEST_LOG: RequestLogConfig = RequestLogConfig {
+        is_reporting_rank: false,
+        include_finish_stats: false,
     };
 
     fn processor(spec_num_tokens: Option<usize>) -> OutputProcessor {
@@ -2577,7 +2589,7 @@ mod tests {
             Some(4096),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         )
@@ -2945,7 +2957,7 @@ mod tests {
                             None,
                             role,
                             false,
-                            NO_FINISH_LOG,
+                            NO_REQUEST_LOG,
                             metrics_enabled,
                             None,
                         );
@@ -3105,7 +3117,7 @@ mod tests {
         for role in [Role::Prefill, Role::Decode] {
             for cancelled in [false, true] {
                 let mut p =
-                    OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, true, None);
+                    OutputProcessor::new(None, 1, None, role, false, NO_REQUEST_LOG, true, None);
                 let mut state =
                     RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
                 state.pd_timings = request_stats::PdTimings::new(role, Instant::now());
@@ -3168,7 +3180,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3230,9 +3242,9 @@ mod tests {
                     None,
                     role,
                     false,
-                    FinishLog {
-                        enabled: true,
-                        request_stats: false,
+                    RequestLogConfig {
+                        is_reporting_rank: true,
+                        include_finish_stats: false,
                     },
                     false,
                     None,
@@ -3334,7 +3346,7 @@ mod tests {
                     Some(4096),
                     role,
                     false,
-                    NO_FINISH_LOG,
+                    NO_REQUEST_LOG,
                     true,
                     None,
                 );
@@ -3367,7 +3379,7 @@ mod tests {
             Some(4096),
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3440,7 +3452,7 @@ mod tests {
             (Role::Prefill, true),
         ] {
             let mut p =
-                OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, enabled, None);
+                OutputProcessor::new(None, 1, None, role, false, NO_REQUEST_LOG, enabled, None);
             register(&mut p, "r", 4, 8, &[]);
             p.states.get_mut("r").unwrap().output_ids.push(10);
             stream_at(&mut p, "r", 100.0).unwrap();
@@ -3463,7 +3475,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3497,7 +3509,7 @@ mod tests {
                 None,
                 Role::Decode,
                 false,
-                NO_FINISH_LOG,
+                NO_REQUEST_LOG,
                 true,
                 None,
             );
@@ -3627,7 +3639,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3664,7 +3676,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3710,7 +3722,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         );
@@ -3727,7 +3739,7 @@ mod tests {
             Some(4096),
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3762,9 +3774,9 @@ mod tests {
             None,
             Role::Decode,
             false,
-            FinishLog {
-                enabled: true,
-                request_stats: true,
+            RequestLogConfig {
+                is_reporting_rank: true,
+                include_finish_stats: true,
             },
             false,
             None,
@@ -3798,7 +3810,7 @@ mod tests {
             Some(4096),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         );
@@ -4211,7 +4223,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4247,7 +4259,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4302,7 +4314,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4329,7 +4341,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4374,7 +4386,7 @@ mod tests {
                     None,
                     Role::Prefill,
                     false,
-                    NO_FINISH_LOG,
+                    NO_REQUEST_LOG,
                     true,
                     None,
                 );
@@ -4402,7 +4414,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4447,7 +4459,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4504,7 +4516,7 @@ mod tests {
                 None,
                 Role::Prefill,
                 false,
-                NO_FINISH_LOG,
+                NO_REQUEST_LOG,
                 true,
                 None,
             );
@@ -4535,8 +4547,16 @@ mod tests {
 
     #[test]
     fn ngram_windows_follow_the_committed_tokens() {
-        let mut p =
-            OutputProcessor::new(None, 1, None, Role::Plain, false, NO_FINISH_LOG, true, None);
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Plain,
+            false,
+            NO_REQUEST_LOG,
+            true,
+            None,
+        );
         register_state(
             &mut p,
             "r".to_owned(),
@@ -4597,7 +4617,7 @@ mod tests {
             Some(4096),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             Some(trace),
         );
@@ -4636,7 +4656,7 @@ mod tests {
             Some(4096),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             Some(trace),
         );
@@ -4658,7 +4678,7 @@ mod tests {
                 Some(4096),
                 Role::Decode,
                 false,
-                NO_FINISH_LOG,
+                NO_REQUEST_LOG,
                 metrics_enabled,
                 Some(trace),
             );
@@ -4727,7 +4747,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             Some(trace),
         );
@@ -4750,7 +4770,7 @@ mod tests {
             Some(4096),
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             Some(trace),
         );
@@ -4922,7 +4942,7 @@ mod tests {
         for role in [Role::Plain, Role::Decode] {
             for has_row in [false, true] {
                 let mut p =
-                    OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, false, None);
+                    OutputProcessor::new(None, 1, None, role, false, NO_REQUEST_LOG, false, None);
                 register_full_vocab(&mut p, 0, &[]);
                 let done = if role == Role::Decode {
                     p.remote_prefill_done(
@@ -4986,7 +5006,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         );
@@ -5130,7 +5150,7 @@ mod tests {
             Some(4096),
             Role::Plain,
             true,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         )
@@ -5275,7 +5295,7 @@ mod tests {
             Some(8),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -5442,7 +5462,8 @@ mod tests {
     #[test]
     fn prefill_execution_samples_record_uncached_tokens_once_on_final_chunk() {
         for role in [Role::Plain, Role::Prefill] {
-            let mut p = OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, true, None);
+            let mut p =
+                OutputProcessor::new(None, 1, None, role, false, NO_REQUEST_LOG, true, None);
             register(&mut p, "r", 10, 4, &[]);
             p.mark_scheduled(&["r".to_owned()]);
             // Chunk 1: prefix hit 4, compute 3 (mid-chunk, 7 < 10).
@@ -5493,7 +5514,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -5513,7 +5534,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );

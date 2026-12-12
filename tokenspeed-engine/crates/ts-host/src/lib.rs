@@ -61,7 +61,7 @@ use ts_control::{
     ingress::{IngressLimits, LogprobServability},
     json_framing::{JsonFraming, MessageBoundary},
     kv_events::{KvEventPublisher, KvEventsConfig},
-    output::{FinishLog, OutputProcessor, Role},
+    output::{OutputProcessor, RequestLogConfig, Role},
     startup,
     transport::{EngineTransport, TransportError},
 };
@@ -411,7 +411,7 @@ struct HostConfig {
     controls: ControlConfig,
     metrics: Metrics,
     batch_log: BatchLogConfig,
-    finish_log: FinishLog,
+    request_log: RequestLogConfig,
     /// OTLP tracing: the endpoint and sample ratio, when tracing is on.
     trace: Option<TraceConfig>,
     /// The scheduler records KV cache events.
@@ -562,7 +562,7 @@ struct Metrics {
     disk: bool,
     labels: EngineLabels,
     /// The L3 metrics' extra labels: the attention-TP rank and the role.
-    tp_rank: i64,
+    attn_tp_rank: i64,
     engine_role: String,
     /// Sorted positive `new_tokens` upper bounds for prefill execution time buckets.
     prefill_execution_time_new_tokens_buckets: Vec<u64>,
@@ -587,7 +587,7 @@ impl Metrics {
                 app_key: config.getattr("metrics_app_key")?.extract()?,
                 dp_rank: config.getattr("dp_rank")?.extract()?,
             },
-            tp_rank: config.getattr("attn_tp_rank")?.extract()?,
+            attn_tp_rank: config.getattr("attn_tp_rank")?.extract()?,
             engine_role: config.getattr("engine_role")?.extract()?,
             prefill_execution_time_new_tokens_buckets: config
                 .getattr("prefill_execution_time_new_tokens_buckets")?
@@ -601,7 +601,7 @@ impl Metrics {
             model_name: self.labels.model_name.clone(),
             app_key: self.labels.app_key.clone(),
             dp_rank: self.labels.dp_rank,
-            tp_rank: self.tp_rank,
+            tp_rank: self.attn_tp_rank,
             engine_role: self.engine_role.clone(),
         }
     }
@@ -650,6 +650,7 @@ impl HostConfig {
         };
         let reasoning = reasoning_grammar(&config.getattr("reasoning")?)?;
         let grammar_enabled = !config.getattr("grammar")?.is_none();
+        let metrics = Metrics::from_python(config)?;
         Ok(Self {
             handshake_address: config.getattr("handshake_address")?.extract()?,
             engine_index: config.getattr("engine_index")?.extract()?,
@@ -791,7 +792,6 @@ impl HostConfig {
                     })
                 }
             },
-            metrics: Metrics::from_python(config)?,
             batch_log: BatchLogConfig {
                 enabled: config.getattr("batch_log")?.extract()?,
                 decode_log_interval: config.getattr("decode_log_interval")?.extract()?,
@@ -802,10 +802,11 @@ impl HostConfig {
                 cache_state_group_ids: config.getattr("cache_state_group_ids")?.extract()?,
                 log_spec_accept_lengths: config.getattr("log_spec_accept_lengths")?.extract()?,
             },
-            finish_log: FinishLog {
-                enabled: config.getattr("finish_log")?.extract()?,
-                request_stats: config.getattr("log_request_stats")?.extract()?,
-            },
+            request_log: RequestLogConfig::for_rank(
+                metrics.attn_tp_rank,
+                config.getattr("log_request_stats")?.extract()?,
+            ),
+            metrics,
             trace: match config
                 .getattr("otlp_traces_endpoint")?
                 .extract::<Option<String>>()?
@@ -1120,9 +1121,8 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             trace.sample_ratio > 0.0
         })
         .and_then(|trace| {
-            // The reporting rank alone traces: the finish line's rank, so a
-            // replicated engine exports one span per request, not one per rank.
-            (config.finish_log.enabled).then(|| {
+            // The request's logging rank also exports its span.
+            config.request_log.is_reporting_rank.then(|| {
                 ts_control::trace::TracePublisher::new(
                     trace.endpoint.clone(),
                     trace.sample_ratio,
@@ -1137,11 +1137,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         Some(config.physical_context_len),
         role,
         scheduler.defers_decode_state(),
-        config.finish_log,
+        config.request_log,
         metrics.is_some(),
         trace,
     )
-    .with_timing_ranks(config.metrics.labels.dp_rank, config.metrics.tp_rank);
+    .with_timing_ranks(config.metrics.labels.dp_rank, config.metrics.attn_tp_rank);
     let loop_config = LoopConfig {
         in_flight_depth: config.in_flight_depth,
         limits: config.limits,

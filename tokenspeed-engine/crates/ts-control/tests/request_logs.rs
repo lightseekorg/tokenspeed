@@ -23,7 +23,7 @@
 use std::collections::BTreeSet;
 use ts_control::{
     ingress::{admit, Admitted, IngressLimits, LogprobServability},
-    output::{FinishLog, OutputProcessor, Role},
+    output::{OutputProcessor, RequestLogConfig, Role},
     request::RequestState,
     request_stats::wall_seconds,
 };
@@ -62,7 +62,7 @@ fn register(p: &mut OutputProcessor, request: TokenizedGenerateReqInput) {
 
 #[test]
 fn request_events_pair_admission_with_completion_and_transfer_failure() {
-    for request_stats in [false, true] {
+    for (attn_tp_rank, include_finish_stats) in [(0, false), (0, true), (1, false), (1, true)] {
         use std::{io::Read, os::unix::net::UnixStream};
 
         let (writer, mut reader) = UnixStream::pair().unwrap();
@@ -78,10 +78,7 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
                 None,
                 Role::Decode,
                 false,
-                FinishLog {
-                    enabled: true,
-                    request_stats,
-                },
+                RequestLogConfig::for_rank(attn_tp_rank, include_finish_stats),
                 false,
                 None,
             );
@@ -173,6 +170,10 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
         });
         let mut log = String::new();
         reader.read_to_string(&mut log).unwrap();
+        if attn_tp_rank != 0 {
+            assert!(log.is_empty(), "{log}");
+            continue;
+        }
         let lines: Vec<_> = log
             .lines()
             .filter(|line| line.contains("event=ts_request_"))
@@ -262,11 +263,14 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
         }
         assert_eq!(
             log.matches("RequestStats(").count(),
-            if request_stats { 3 } else { 0 }
+            if include_finish_stats { 3 } else { 0 }
         );
         for (index, rid) in [(1, "ok"), (3, "failed"), (6, "duplicate")] {
-            assert_eq!(lines[index].contains("request_stats="), request_stats);
-            if request_stats {
+            assert_eq!(
+                lines[index].contains("request_stats="),
+                include_finish_stats
+            );
+            if include_finish_stats {
                 for field in [
                     format!("Req: {rid} Finish! RequestStats("),
                     "queue_ms=".into(),

@@ -261,8 +261,9 @@ is resolved against the prompt length and applies when logprobs are enabled.
 
 These events are enabled for every request at the default `INFO` log level, with
 `WARN` for a failed transfer. They are independent of the request-stats flag.
-Request admission and completion use the same logging ranks as the per-request
-stats. Each PD role records its own completion time. Ingress refusals have a
+Attention-TP rank zero in each group logs request admission and completion.
+`--enable-log-request-stats` adds detail to the completion event. Each PD
+role records its own completion time. Ingress refusals have a
 finish event only. A duplicate-ID refusal logs a finish event for the rejected
 submission with an abort reason; the original request with that ID remains live
 and emits its own finish event later.

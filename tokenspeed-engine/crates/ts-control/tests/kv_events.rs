@@ -900,7 +900,7 @@ fn real_scheduler_kv_events_preserve_prefix_tree_equivalence() {
 
     use pyo3::{prelude::*, types::PyDict};
     use ts_control::{
-        output::{FinishLog, ForwardResult, OutputProcessor, Role},
+        output::{ForwardResult, OutputProcessor, RequestLogConfig, Role},
         request::RequestState,
     };
     use ts_scheduler::{RequestSpec, Scheduler};
@@ -953,9 +953,9 @@ result = ts.Scheduler(cfg)
         None,
         Role::Plain,
         false,
-        FinishLog {
-            enabled: false,
-            request_stats: false,
+        RequestLogConfig {
+            is_reporting_rank: false,
+            include_finish_stats: false,
         },
         false,
         None,
