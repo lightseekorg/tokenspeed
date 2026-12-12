@@ -347,7 +347,7 @@ def _check_index_query(f, x, weights, out, scale):
     q = _regular_mm(f.qc, f.qs, iw, iws).unflatten(-1, (32, 128)).contiguous()
     w = (x.float() @ wp.float().T).bfloat16()
     dsv41.rope_weights_inplace(q, f.positions, f.cos_sin, w, scale, None)
-    want_v, want_s, want_w = _pack_index_q(q, w)
+    want_v, want_s, want_w = _pack_index_q(q, w, None, None)
     # wq_b's sums and weights_proj's add in other orders: a weight sits one
     # BF16 step off, an exponent one off, a code one E2M1 step off.
     torch.testing.assert_close(iqw, want_w, rtol=2**-7, atol=0)

@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
+from tokenspeed_kernel.ops.attention.dsv41 import _inputs
+from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
 from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
@@ -52,7 +53,7 @@ def _score_query_tile(queries: int, width: int, budget: int | None = None) -> in
 
 
 @triton.jit(
-    do_not_specialize=["Q0", "Q1", "Q2", "W0", "W1"],
+    do_not_specialize=["Q0", "Q1", "Q2", "W0", "W1", "P0", "CS0", "MAX_POS"],
 )
 def _pack_index_queries_padded(
     Q,
@@ -61,14 +62,21 @@ def _pack_index_queries_padded(
     S,
     F,
     Z,
+    POS,
+    CS,
     Q0,
     Q1,
     Q2,
     W0,
     W1,
+    P0,
+    CS0,
+    MAX_POS,
     HEADS: tl.constexpr,
     ZERO: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    ROPE: tl.constexpr,
+    SCALE: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     first = tl.program_id(1) * BLOCK_H
@@ -85,6 +93,17 @@ def _pack_index_queries_padded(
         live[:, None],
         0.0,
     ).to(tl.float32)
+    if ROPE:
+        # As index_query_rope_quant: RoPE on dims 64-127, rounded to BF16.
+        partner = tl.gather(x, tl.broadcast_to((d ^ 1)[None, :], (BLOCK_H, 128)), 1)
+        position = tl.maximum(tl.load(POS + token * P0).to(tl.int64), 0)
+        rotary = (d >= 64)[None, :] & (position < MAX_POS)
+        pair = (d - 64) // 2
+        cosine = tl.load(CS + position * CS0 + pair[None, :], rotary, 1.0)
+        sine = tl.load(CS + position * CS0 + 32 + pair[None, :], rotary, 0.0)
+        odd = (d[None, :] & 1) != 0
+        rotated = dsv41_triton._rotate_interleaved(x, partner, cosine, sine, odd)
+        x = tl.where((d >= 64)[None, :], rotated, x).to(tl.bfloat16).to(tl.float32)
     grouped = tl.reshape(x, (BLOCK_H, 4, 32))
     # Match cache_pack(index): multiplication by the rounded reciprocal of six.
     raw = tl.maximum(tl.max(tl.abs(grouped), 2), 6 * 2.0**-126) * (1.0 / 6.0)
@@ -97,13 +116,19 @@ def _pack_index_queries_padded(
     )
     tl.store(S + row, tl.where(live, word, 0))
     weight = tl.load(W + token * W0 + head * W1, live, 0.0).to(tl.float32)
+    if ROPE:
+        # The weight scale in FP32, rounded once to BF16.
+        weight = (weight * tl.full((), SCALE, tl.float32)).to(tl.bfloat16)
+        weight = weight.to(tl.float32)
     tl.store(F + row, weight)
 
 
-def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
+def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero, rope):
     """Write AMD's dense 32-head FP4 planes and FP32 weights without relayouts.
 
-    ``zero`` is None or an int32 [tokens] tensor to fill with zeros.
+    ``zero`` is None or an int32 [tokens] tensor to fill with zeros. ``rope`` is
+    None or the IndexQueryInput of pre-RoPE ``q``: the pack applies its RoPE and
+    weight scale first.
     """
     tokens, heads, _ = q.shape
     if not 1 <= heads <= 32:
@@ -112,6 +137,8 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
     scales = torch.empty((tokens, 32), dtype=torch.int32, device=q.device)
     folded = torch.empty((tokens, 32), dtype=torch.float32, device=q.device)
     if tokens:
+        positions = q if rope is None else rope.positions
+        cos_sin = q if rope is None else rope.cos_sin_cache
         _pack_index_queries_padded[(tokens, 8)](
             q,
             weights,
@@ -119,15 +146,90 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
             scales,
             folded,
             folded if zero is None else zero,
+            positions,
+            cos_sin,
             *q.stride(),
             *weights.stride(),
+            0 if rope is None else positions.stride(0),
+            0 if rope is None else cos_sin.stride(0),
+            0 if rope is None else cos_sin.shape[0],
             heads,
             zero is not None,
             4,
+            rope is not None,
+            1.0 if rope is None else float(rope.weight_scale),
             num_warps=4,
             enable_fp_fusion=False,
         )
     return values, scales, folded
+
+
+@triton.jit(
+    do_not_specialize=[
+        "logits_stride",
+        "blocks_stride",
+        "out_stride",
+        "num_blocks",
+        "width",
+    ]
+)
+def _gather_block_logits(
+    logits,
+    blocks,
+    visible,
+    lens,
+    out,
+    live_widths,
+    logits_stride,
+    blocks_stride,
+    out_stride,
+    num_blocks,
+    width,
+    BLOCKS: tl.constexpr,
+):
+    """Compact each query row's selected blocks into out.
+
+    Program (q, p) handles block slots p * BLOCKS onward of row q. Block slot s
+    of the row (a block id of logits, -1 for padding) fills
+    out[q, s * 8 : s * 8 + 8] with that block's 8 logits. A padding block, or a
+    column at or past the row's visible length (capped at width), stores -inf.
+    Slots at or past num_blocks are neither read nor written.
+
+    Args:
+        logits: FP32 scores, [queries, width].
+        blocks: Selected block ids, [queries, num_blocks] int32.
+        visible: Visible key count of each row, [queries].
+        lens: Selected blocks of each row, [queries].
+        out: FP32 destination, [queries, num_blocks * 8], fully overwritten.
+        live_widths: Int32 destination, [queries]; row q receives the columns that
+            can be finite, 8 for each of its lens[q] selected blocks.
+        logits_stride, blocks_stride, out_stride: Row strides, in elements.
+        num_blocks: Block slots of a row.
+        width: Columns of a logits row.
+        BLOCKS: Block slots a program handles.
+    """
+    query = tl.program_id(0).to(tl.int64)
+    if tl.program_id(1) == 0:
+        selected = tl.minimum(tl.load(lens + query).to(tl.int32), num_blocks)
+        tl.store(live_widths + query, selected * 8)
+    slots = tl.program_id(1) * BLOCKS + tl.arange(0, BLOCKS)
+    in_range = slots < num_blocks
+    block = tl.load(blocks + query * blocks_stride + slots, mask=in_range, other=-1).to(
+        tl.int64
+    )
+    vis = tl.minimum(tl.load(visible + query).to(tl.int64), width)
+    columns = block[:, None] * 8 + tl.arange(0, 8)[None, :]
+    valid_columns = (block[:, None] >= 0) & (columns < vis)
+    values = tl.load(
+        logits + query * logits_stride + columns,
+        mask=valid_columns,
+        other=-float("inf"),
+    )
+    tl.store(
+        out + query * out_stride + slots[:, None] * 8 + tl.arange(0, 8)[None, :],
+        values,
+        mask=in_range[:, None],
+    )
 
 
 def _logical_from_scan(columns: torch.Tensor, candidate_blocks: torch.Tensor | None):
@@ -191,13 +293,16 @@ def run_dsv41_csa2_index_topk(
     select_rows,
     select_blocks,
     legacy_tiles,
+    rows_within_blocks,
+    group_requests,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
     ``index_q`` is the BF16 index query ``[tokens, heads, 128]`` with
     ``weights`` its head weights ``[tokens, heads]`` (the projection's,
-    gathered across ``process_group`` and packed here), or a
-    PreparedIndexQuery: queries packed ahead as the scorer reads them (E2M1
+    gathered across ``process_group`` and packed here), an IndexQueryInput
+    (the same, before RoPE, with unscaled BF16 weights: the pack applies
+    both), or a PreparedIndexQuery: queries packed ahead as the scorer reads them (E2M1
     values ``[tokens, 32, 64]`` and UE8M0 exponent words ``[tokens, 32]``,
     as the decode monokernel's front writes them). A PreparedIndexQuery
     skips the gather and the pack, and its ``weights`` must be the FP32
@@ -211,8 +316,26 @@ def run_dsv41_csa2_index_topk(
     SelectionSlots for every query row, or None; its out receives the
     global_slots of the selected rows. ``legacy_tiles`` keeps the fixed 32MiB
     logits tiles and 256-query chunks instead of tiled_index_logit_rows.
+    ``rows_within_blocks`` makes a candidate source select its rows over its
+    selected blocks only: for finite scores every top-k row lies in one of the
+    best ``candidate_topk`` blocks when ``topk`` is smaller, so the selection
+    reads ``candidate_topk * 8`` columns instead of the whole row.
+    ``group_requests`` passes the metadata's request ids to ``launch_logits``,
+    which then scores the rows of one request together.
     """
-    del index_metadata
+    request_ids = None
+    if (
+        group_requests
+        and index_metadata is not None
+        and index_metadata.history_rows is None
+        and index_metadata.source.tensors[0] is page_table
+        and index_metadata.source.tensors[1] is visible_lens
+    ):
+        request_ids = index_metadata.source.tensors[2]
+    # An IndexQueryInput's RoPE and weight scale are applied by the query pack.
+    rope = index_q if isinstance(index_q, _inputs.IndexQueryInput) else None
+    if rope is not None:
+        index_q = rope.values
     out = _index_topk_outputs(
         index_q,
         weights,
@@ -265,7 +388,7 @@ def run_dsv41_csa2_index_topk(
         budget = _LOGITS_BUDGET_BYTES
         query_chunk_size = min(query_chunk_size, _QUERY_CHUNK_CAP)
     make_blocks = bool(candidate_topk)
-    if isinstance(index_q, PreparedIndexQuery):
+    if isinstance(index_q, _inputs.PreparedIndexQuery):
         # The caller packed every query, with FP32 scaled head weights.
         if weights.dtype != torch.float32:
             raise ValueError("Prepared index queries need FP32 head weights")
@@ -276,7 +399,7 @@ def run_dsv41_csa2_index_topk(
         # Pack every query once; the pack also zeroes unused block lengths.
         q, w, _shards = _index_gather_heads(index_q, weights, process_group)
         values, scales, folded = _pack_index_q(
-            q, w, None if make_blocks else block_lens
+            q, w, None if make_blocks else block_lens, rope
         )
     # Every tile has the same width, so one logits buffer serves them all; a
     # short final tile scores into its leading rows.
@@ -313,6 +436,12 @@ def run_dsv41_csa2_index_topk(
             )
             tile_visible = visible[query_begin:query_end]
             logits = logits_buffer[: query_end - query_begin]
+            grouping = {}
+            if group_requests:
+                tile_requests = None
+                if request_ids is not None:
+                    tile_requests = request_ids[output_begin:output_end]
+                grouping["request_ids"] = tile_requests
             launch_logits(
                 values[output_begin:output_end],
                 scales[output_begin:output_end],
@@ -323,18 +452,27 @@ def run_dsv41_csa2_index_topk(
                 tile_candidates,
                 logits,
                 score_chunk_size,
+                **grouping,
             )
-            select_rows(
-                logits,
-                tile_candidates,
-                # Full selection scores only each query's visible rows; the
-                # rest of its page-table-capacity row is unwritten and must
-                # not be read.
-                tile_visible if tile_candidates is None else None,
-                int(topk),
-                row_out[output_begin:output_end],
-                row_lens[output_begin:output_end],
+            within = (
+                rows_within_blocks
+                and tile_candidates is None
+                and make_blocks
+                and int(topk) < int(candidate_topk)
+                and int(candidate_topk) * 8 < width
             )
+            if not within:
+                select_rows(
+                    logits,
+                    tile_candidates,
+                    # Full selection scores only each query's visible rows; the
+                    # rest of its page-table-capacity row is unwritten and must
+                    # not be read.
+                    tile_visible if tile_candidates is None else None,
+                    int(topk),
+                    row_out[output_begin:output_end],
+                    row_lens[output_begin:output_end],
+                )
             if make_blocks:
                 select_blocks(
                     logits,
@@ -343,6 +481,41 @@ def run_dsv41_csa2_index_topk(
                     block_out[output_begin:output_end],
                     block_lens[output_begin:output_end],
                     visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
+                )
+            if within:
+                blocks = block_out[output_begin:output_end]
+                compact = torch.empty(
+                    (query_end - query_begin, blocks.shape[1] * 8),
+                    dtype=torch.float32,
+                    device=logits.device,
+                )
+                live_widths = torch.empty(
+                    query_end - query_begin, dtype=torch.int32, device=logits.device
+                )
+                _gather_block_logits[
+                    (compact.shape[0], triton.cdiv(blocks.shape[1], 256))
+                ](
+                    logits,
+                    blocks,
+                    tile_visible,
+                    block_lens[output_begin:output_end],
+                    compact,
+                    live_widths,
+                    logits.stride(0),
+                    blocks.stride(0),
+                    compact.stride(0),
+                    blocks.shape[1],
+                    width,
+                    BLOCKS=256,
+                    num_warps=4,
+                )
+                select_rows(
+                    compact,
+                    blocks,
+                    live_widths,
+                    int(topk),
+                    row_out[output_begin:output_end],
+                    row_lens[output_begin:output_end],
                 )
     if slots is not None:
         # One pass over every selected row writes the caller's slots directly.
@@ -359,7 +532,16 @@ def run_dsv41_csa2_index_topk(
 
 
 def launch_gfx950_logits(
-    values, scales, w, cache_2d, table, visible, candidates, logits, score_chunk_size
+    values,
+    scales,
+    w,
+    cache_2d,
+    table,
+    visible,
+    candidates,
+    logits,
+    score_chunk_size,
+    request_ids,
 ):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         dsv41_index_logits_gfx950,
@@ -375,11 +557,20 @@ def launch_gfx950_logits(
         candidates,
         logits,
         score_chunk_size,
+        request_ids,
     )
 
 
 def launch_gfx1250_logits(
-    values, scales, w, cache_2d, table, visible, candidates, logits, score_chunk_size
+    values,
+    scales,
+    w,
+    cache_2d,
+    table,
+    visible,
+    candidates,
+    logits,
+    score_chunk_size,
 ):
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
         dsv41_index_logits_gfx1250,

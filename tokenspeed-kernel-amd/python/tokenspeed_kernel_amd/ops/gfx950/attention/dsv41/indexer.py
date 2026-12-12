@@ -27,6 +27,8 @@ selection.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
@@ -883,6 +885,1024 @@ def gluon_dsv41_index_qtile_gfx950(
         page_ok = next_page_ok
 
 
+_GROUP_ROWS = gl.constexpr(6)
+_GROUP_TILE = gl.constexpr(64)
+_GROUP_HEADS = gl.constexpr(32)
+_GROUP_STAGES = gl.constexpr(2)
+# Per-device resident waves of the grouped and candidate scorers. They come from
+# the register and LDS use of the first compiled launch; later launches reuse
+# them to size the grid.
+_group_slot_cache = {}
+_CAND_STAGES = gl.constexpr(3)
+_candidate_slot_cache = {}
+# A key's two lane-group head sums in one lane, key L in lane L.
+_GROUP_OUT = gl.constexpr(gl.BlockedLayout([2, 1], [1, 64], [1, 1], [0, 1]))
+# [lane group, n-tile, key]: lane 32 n + i, both lane groups in registers.
+_GROUP_JOIN = gl.constexpr(
+    gl.BlockedLayout([2, 1, 1], [1, 2, 32], [1, 1, 1], [2, 1, 0])
+)
+
+
+@gluon.constexpr_function
+def _group_layouts():
+    """Layouts of the grouped and candidate scorers' 32x32x64 scaled FP4 MFMA.
+
+    Returns:
+        A tuple of eight layouts, by position:
+            0 mfma: the MFMA output, [32 heads, 32 keys].
+            1 dot_a: the query operand (A), [32 heads, 64 packed bytes].
+            2 dot_b: the key operand (B), [64 packed bytes, 32 keys].
+            3 a_scale: the query scales of all 128 dims, [32 heads, 4 groups].
+            4 b_scale: the key scales of all 128 dims, [64 keys, 4 groups].
+            5 a_half: the query scales of one half of the dims,
+                [32 heads, 2 groups].
+            6 b_half: the key scales of one half of the dims, [64 keys, 2 groups].
+            7 b_item: the key scales of one 32-key item and one half of the
+                dims, [32 keys, 2 groups].
+    """
+    mfma = gl.amd.cdna4.AMDMFMALayout(
+        version=4, instr_shape=[32, 32, 64], transposed=False, warps_per_cta=[1, 1]
+    )
+    dot_a = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
+    dot_b = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=16)
+    a_scale = gl.amd.cdna4.get_mfma_scale_layout(dot_a, [_GROUP_HEADS, _SCALE_DIM])
+    b_scale = gl.amd.cdna4.get_mfma_scale_layout(dot_b, [_GROUP_TILE, _SCALE_DIM])
+    a_half = gl.amd.cdna4.get_mfma_scale_layout(dot_a, [_GROUP_HEADS, _SCALE_DIM // 2])
+    b_half = gl.amd.cdna4.get_mfma_scale_layout(dot_b, [_GROUP_TILE, _SCALE_DIM // 2])
+    b_item = gl.amd.cdna4.get_mfma_scale_layout(
+        dot_b, [_GROUP_TILE // 2, _SCALE_DIM // 2]
+    )
+    return mfma, dot_a, dot_b, a_scale, b_scale, a_half, b_half, b_item
+
+
+@gluon.jit
+def _group_row_half(q, q_scales, row, half, dot_a: gl.constexpr, a_half: gl.constexpr):  # fmt: skip
+    # Half ``half`` of a row's 128 dims: 32 packed bytes and 2 scale groups a head.
+    heads = gl.arange(0, _GROUP_HEADS, layout=gl.SliceLayout(1, dot_a))[:, None]
+    dims = gl.arange(0, _PACKED_DIM // 2, layout=gl.SliceLayout(0, dot_a))[None, :]
+    values = gl.amd.cdna4.buffer_load(
+        ptr=q,
+        offsets=row * (_GROUP_HEADS * _PACKED_DIM)
+        + heads * _PACKED_DIM
+        + half * (_PACKED_DIM // 2)
+        + dims,
+    )
+    scale_heads = gl.arange(0, _GROUP_HEADS, layout=gl.SliceLayout(1, a_half))[:, None]
+    groups = gl.arange(0, _SCALE_DIM // 2, layout=gl.SliceLayout(0, a_half))[None, :]
+    scales = gl.amd.cdna4.buffer_load(
+        ptr=q_scales,
+        offsets=row * (_GROUP_HEADS * _SCALE_DIM)
+        + scale_heads * _SCALE_DIM
+        + half * (_SCALE_DIM // 2)
+        + groups,
+    )
+    return values, scales
+
+
+@gluon.jit
+def _group_mma(query, query_scale, key, key_scales, acc):
+    return gl.amd.cdna4.mfma_scaled(
+        a=query, a_scale=query_scale, a_format="e2m1",
+        b=key, b_scale=key_scales, b_format="e2m1", acc=acc,
+    )  # fmt: skip
+
+
+@gluon.jit
+def _group_leaves(heads):
+    # [lane group g, keys, b4, b3, b1, b0]: head 16 b4 + 8 b3 + 4 g + 2 b1 + b0.
+    return gl.permute(
+        gl.reshape(heads, [2, 2, 2, 2, 2, heads.shape[1]]), [2, 5, 0, 1, 3, 4]
+    )
+
+
+@gluon.constexpr_function
+def _dpp_asm(op, q):
+    return f"v_{op}_f32_dpp $0, $1, $2 row_newbcast:{q}"
+
+
+@gluon.jit
+def _dpp_leaf(w, x, s, Q: gl.constexpr, FIRST: gl.constexpr):
+    # w broadcast from lane Q of each 16-lane row, times x, plus s unless FIRST.
+    # Inline asm: Gluon has no ALU operand read from another lane. A weight per
+    # MFMA output register would be 16 replicated registers a row; the DPP
+    # row_newbcast operand reads a row's 16 weights from one register.
+    if FIRST:
+        r = gl.inline_asm_elementwise(
+            _dpp_asm("mul", Q), "=v,v,v", [w, x], dtype=gl.float32, is_pure=True, pack=1
+        )
+    else:
+        r = gl.inline_asm_elementwise(
+            _dpp_asm("fmac", Q),
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    return r
+
+
+@gluon.jit
+def _dpp_1(x, w, s, Q: gl.constexpr, FIRST: gl.constexpr):
+    a, b = gl.split(x)
+    return _dpp_leaf(w, b, _dpp_leaf(w, a, s, Q, FIRST), Q + 8, False)
+
+
+@gluon.jit
+def _dpp_2(x, w, s, Q: gl.constexpr, FIRST: gl.constexpr):
+    a, b = gl.split(x)
+    return _dpp_1(b, w, _dpp_1(a, w, s, Q, FIRST), Q + 4, False)
+
+
+@gluon.jit
+def _dpp_3(x, w, s, Q: gl.constexpr, FIRST: gl.constexpr):
+    a, b = gl.split(x)
+    return _dpp_2(b, w, _dpp_2(a, w, s, Q, FIRST), Q + 2, False)
+
+
+@gluon.jit
+def _group_weight(weights, row, mfma: gl.constexpr):
+    # One register a row: the lane of key k in lane group g holds the weight of
+    # output register Q = k % 16 (head 8 (Q // 4) + 4 g + Q % 4), and
+    # row_newbcast:Q hands it to all 16 lanes of the row.
+    h = gl.arange(0, _GROUP_HEADS, layout=gl.SliceLayout(1, mfma))[:, None]
+    q = gl.arange(0, _GROUP_TILE // 2, layout=gl.SliceLayout(0, mfma))[None, :] % 16
+    head = 8 * (q // 4) + 4 * ((h // 4) % 2) + q % 4
+    # The index tensor's leaf is register renames, so the load is one a lane.
+    x = _group_leaves(head)
+    x, _ = gl.split(x)
+    x, _ = gl.split(x)
+    x, _ = gl.split(x)
+    x, _ = gl.split(x)
+    return gl.amd.cdna4.buffer_load(ptr=weights, offsets=row * _GROUP_HEADS + x)
+
+
+@gluon.jit
+def _group_first_half(heads, weight):
+    # The 4 leaves with head bits 0 and 1 clear: a short first part, so the
+    # 12 after it cover the latency of the MFMA that wrote the heads.
+    low, _ = gl.split(_group_leaves(heads))
+    low, _ = gl.split(low)
+    low = gl.maximum(low, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    return _dpp_2(low, weight, 0.0, 0, True)
+
+
+@gluon.jit
+def _group_second_half(heads, weight, partial):
+    # The other 12 leaves, in the same fma order.
+    low, high = gl.split(_group_leaves(heads))
+    _, low = gl.split(low)
+    low = gl.maximum(low, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    high = gl.maximum(high, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    return _dpp_3(high, weight, _dpp_2(low, weight, partial, 2, False), 1, False)
+
+
+@gluon.jit
+def _group_store(s0, s1, ok, logits, row, live, vis, positions, logits_stride, width, MASKED: gl.constexpr):  # fmt: skip
+    # A row's head sums over keys 0-31 (s0) and 32-63 (s1), [lane group, key]
+    # each: one permlane32 swap gives lane L both lane groups' sums of key L,
+    # added locally and stored with no duplicate lanes.
+    x = gl.convert_layout(gl.permute(gl.join(s0, s1), [0, 2, 1]), _GROUP_JOIN)
+    scores = gl.convert_layout(
+        gl.reshape(gl.sum(x, axis=0), [_GROUP_TILE]), gl.SliceLayout(0, _GROUP_OUT)
+    )
+    if MASKED:
+        bound = gl.minimum((vis + 7) // 8 * 8, width)
+        gl.store(
+            logits + row.to(gl.int64) * logits_stride + positions,
+            gl.where(ok & (positions < vis), scores, -float("inf")),
+            mask=live & (positions < bound),
+        )
+    elif ok:
+        gl.amd.cdna4.buffer_store(
+            stored_value=scores,
+            ptr=logits + row.to(gl.int64) * logits_stride,
+            offsets=positions,
+        )
+    else:
+        gl.amd.cdna4.buffer_store(
+            stored_value=gl.full(
+                scores.shape, -float("inf"), gl.float32, scores.type.layout
+            ),
+            ptr=logits + row.to(gl.int64) * logits_stride,
+            offsets=positions,
+        )
+
+
+@gluon.aggregate
+class _Query:
+    """A query row's MFMA A operands and head weights.
+
+    The operands are FP4 values and E8M0 scales of dims 0-63 (a) and 64-127
+    (b); w is the row's head-weight register (_group_weight).
+    """
+
+    qa: gl.tensor
+    sa: gl.tensor
+    qb: gl.tensor
+    sb: gl.tensor
+    w: gl.tensor
+
+    @gluon.jit
+    def load(q, q_scales, weights, row, mfma: gl.constexpr, dot_a: gl.constexpr, a_half: gl.constexpr):  # fmt: skip
+        w = _group_weight(weights, row, mfma)
+        qa, sa = _group_row_half(q, q_scales, row, 0, dot_a, a_half)
+        qb, sb = _group_row_half(q, q_scales, row, 1, dot_a, a_half)
+        return _Query(qa, sa, qb, sb, w)
+
+
+@gluon.aggregate
+class _KeyTile:
+    """A 64-key tile's MFMA B operands from an LDS stage.
+
+    The operands are keys 0-31 (n0) and 32-63 (n1), each split into dims 0-63
+    (a) and 64-127 (b), with their scales.
+    """
+
+    n0a: gl.tensor
+    n0a_s: gl.tensor
+    n0b: gl.tensor
+    n0b_s: gl.tensor
+    n1a: gl.tensor
+    n1a_s: gl.tensor
+    n1b: gl.tensor
+    n1b_s: gl.tensor
+
+    @gluon.jit
+    def load(values, scales, dot_b: gl.constexpr, b_item: gl.constexpr):
+        k: gl.constexpr = _GROUP_TILE // 2
+        d: gl.constexpr = _PACKED_DIM // 2
+        g: gl.constexpr = _SCALE_DIM // 2
+        return _KeyTile(
+            values.slice(0, k, dim=0).slice(0, d, dim=1).permute([1, 0]).load(dot_b),
+            scales.slice(0, k, dim=0).slice(0, g, dim=1).load(b_item),
+            values.slice(0, k, dim=0).slice(d, d, dim=1).permute([1, 0]).load(dot_b),
+            scales.slice(0, k, dim=0).slice(g, g, dim=1).load(b_item),
+            values.slice(k, k, dim=0).slice(0, d, dim=1).permute([1, 0]).load(dot_b),
+            scales.slice(k, k, dim=0).slice(0, g, dim=1).load(b_item),
+            values.slice(k, k, dim=0).slice(d, d, dim=1).permute([1, 0]).load(dot_b),
+            scales.slice(k, k, dim=0).slice(g, g, dim=1).load(b_item),
+        )
+
+
+@gluon.aggregate
+class _GroupRow:
+    """A row of a 6-row group.
+
+    It holds the row's query, request id, visible key count, and whether the
+    row exists.
+    """
+
+    query: _Query
+    request: gl.tensor
+    vis: gl.tensor
+    valid: gl.tensor
+
+
+@gluon.jit
+def _group_load(q, q_scales, weights, visible, request_ids, first_row, rows, capacity, mfma: gl.constexpr, dot_a: gl.constexpr, a_half: gl.constexpr):  # fmt: skip
+    # The group's 6 rows (past the last row: copies of it, not valid). Request
+    # ids and visible counts first, then the query operands.
+    s0 = _group_slot(first_row, rows, visible, request_ids, capacity)
+    s1 = _group_slot(first_row + 1, rows, visible, request_ids, capacity)
+    s2 = _group_slot(first_row + 2, rows, visible, request_ids, capacity)
+    s3 = _group_slot(first_row + 3, rows, visible, request_ids, capacity)
+    s4 = _group_slot(first_row + 4, rows, visible, request_ids, capacity)
+    s5 = _group_slot(first_row + 5, rows, visible, request_ids, capacity)
+    return (
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row, rows - 1), mfma, dot_a, a_half), s0[0], s0[1], s0[2]),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 1, rows - 1), mfma, dot_a, a_half), s1[0], s1[1], s1[2]),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 2, rows - 1), mfma, dot_a, a_half), s2[0], s2[1], s2[2]),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 3, rows - 1), mfma, dot_a, a_half), s3[0], s3[1], s3[2]),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 4, rows - 1), mfma, dot_a, a_half), s4[0], s4[1], s4[2]),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 5, rows - 1), mfma, dot_a, a_half), s5[0], s5[1], s5[2]),  # fmt: skip
+    )
+
+
+@gluon.jit
+def _group_request(group, k):
+    # Row k's request id (k is not a constexpr).
+    r = group[_GROUP_ROWS - 1].request
+    for j in gl.static_range(_GROUP_ROWS - 1):
+        r = gl.where(k == _GROUP_ROWS - 2 - j, group[_GROUP_ROWS - 2 - j].request, r)
+    return r
+
+
+@gluon.jit
+def _group_live(group, head, head_id):
+    # Which rows head's run scores: valid rows from head on with its request.
+    return (
+        group[0].valid & (group[0].request == head_id) & (head <= 0),
+        group[1].valid & (group[1].request == head_id) & (head <= 1),
+        group[2].valid & (group[2].request == head_id) & (head <= 2),
+        group[3].valid & (group[3].request == head_id) & (head <= 3),
+        group[4].valid & (group[4].request == head_id) & (head <= 4),
+        group[5].valid & (group[5].request == head_id) & (head <= 5),
+    )
+
+
+@gluon.jit
+def _group_reach(group, live):
+    # The run's widest visible count.
+    v = (
+        gl.where(live[0], group[0].vis, 0),
+        gl.where(live[1], group[1].vis, 0),
+        gl.where(live[2], group[2].vis, 0),
+        gl.where(live[3], group[3].vis, 0),
+        gl.where(live[4], group[4].vis, 0),
+        gl.where(live[5], group[5].vis, 0),
+    )
+    return gl.maximum(
+        gl.maximum(gl.maximum(v[0], v[1]), gl.maximum(v[2], v[3])),
+        gl.maximum(v[4], v[5]),
+    )
+
+
+@gluon.jit
+def _group_full(group, live):
+    # Columns below every row's visible end (tiles there need no masks); 0
+    # unless the run covers the whole group.
+    whole = live[0] & live[1] & live[2] & live[3] & live[4] & live[5]
+    vmin = gl.minimum(
+        gl.minimum(
+            gl.minimum(group[0].vis, group[1].vis),
+            gl.minimum(group[2].vis, group[3].vis),
+        ),
+        gl.minimum(group[4].vis, group[5].vis),
+    )
+    return gl.where(whole, vmin, 0)
+
+
+@gluon.jit
+def _group_step(prev, w_prev, query, k_a, ks_a, k_b, ks_b, mfma: gl.constexpr):
+    # This item's two K-half MFMAs around the previous item's head-sum halves.
+    zero = gl.zeros([_GROUP_HEADS, _GROUP_TILE // 2], dtype=gl.float32, layout=mfma)
+    gl.amd.hint.sched_barrier()
+    acc = _group_mma(query.qa, query.sa, k_a, ks_a, zero)
+    gl.amd.hint.sched_barrier()
+    partial = _group_first_half(prev, w_prev)
+    gl.amd.hint.sched_barrier()
+    acc = _group_mma(query.qb, query.sb, k_b, ks_b, acc)
+    gl.amd.hint.sched_barrier()
+    return acc, _group_second_half(prev, w_prev, partial)
+
+
+@gluon.jit
+def _group_tile(group, keys, live, ok, logits, first_row, positions, logits_stride, width, mfma: gl.constexpr, MASKED: gl.constexpr):  # fmt: skip
+    # Items in order: (row r, keys 0-31), (row r, keys 32-63), (row r + 1, keys
+    # 0-31), ... Each item's MFMAs run under the previous item's head sum; a
+    # row is stored once both its halves are summed.
+    zero = gl.zeros([_GROUP_HEADS, _GROUP_TILE // 2], dtype=gl.float32, layout=mfma)
+    query = group[0].query
+    acc = _group_mma(query.qa, query.sa, keys.n0a, keys.n0a_s, zero)
+    acc = _group_mma(query.qb, query.sb, keys.n0b, keys.n0b_s, acc)
+    for r in gl.static_range(_GROUP_ROWS):
+        w = group[r].query.w
+        # Keys 32-63 of row r, under the sum of its keys 0-31.
+        acc, sum0 = _group_step(acc, w, group[r].query, keys.n1a, keys.n1a_s, keys.n1b, keys.n1b_s, mfma)  # fmt: skip
+        if r + 1 < _GROUP_ROWS:
+            # Keys 0-31 of row r + 1, under the sum of row r's keys 32-63.
+            acc, sum1 = _group_step(acc, w, group[r + 1].query, keys.n0a, keys.n0a_s, keys.n0b, keys.n0b_s, mfma)  # fmt: skip
+        else:
+            gl.amd.hint.sched_barrier()
+            sum1 = _group_second_half(acc, w, _group_first_half(acc, w))
+        _group_store(sum0, sum1, ok, logits, first_row + r, live[r], group[r].vis, positions, logits_stride, width, MASKED)  # fmt: skip
+
+
+@gluon.constexpr_function
+def _vmcnt_asm(n):
+    return f"s_waitcnt vmcnt({n})"
+
+
+@gluon.jit
+def _group_wait_vmcnt(x, N: gl.constexpr):
+    # s_waitcnt vmcnt(N), returning x so that later uses keep it in place.
+    # Inline asm: Gluon's wait_group counts only async copies, so it also waits
+    # for the logit stores issued after the awaited copy; vmcnt counts every
+    # vector memory instruction, so N is the number issued after that copy.
+    return gl.inline_asm_elementwise(
+        _vmcnt_asm(N), "=v,0", [x], dtype=gl.int32, is_pure=False, pack=1
+    )
+
+
+@gluon.jit
+def _group_issue(cache, page, num_pages, page_stride_bytes, values, scales, value_layout: gl.constexpr, scale_layout: gl.constexpr):  # fmt: skip
+    # One page into an LDS stage: 64 rows of 64 value bytes, then 64 x 4 scales.
+    ok = (page >= 0) & (page < num_pages)
+    base = cache + gl.where(ok, page, 0).to(gl.int64) * page_stride_bytes
+    rows = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, value_layout))[:, None]
+    dims = gl.arange(0, _PACKED_DIM, layout=gl.SliceLayout(0, value_layout))[None, :]
+    # Nontemporal: a decode CTA reads its request's keys once.
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
+        values, base, rows * _PACKED_DIM + dims, cache_modifier=".cg"
+    )
+    scale_rows = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, scale_layout))[
+        :, None
+    ]
+    groups = gl.arange(0, _SCALE_DIM, layout=gl.SliceLayout(0, scale_layout))[None, :]
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
+        scales, base, _GROUP_TILE * _PACKED_DIM + scale_rows * _SCALE_DIM + groups
+    )
+    gl.amd.cdna4.async_copy.commit_group()
+
+
+@gluon.jit
+def _group_slot(row, rows, visible, request_ids, capacity):
+    safe = gl.minimum(row, rows - 1)
+    vis = gl.minimum(gl.maximum(gl.load(visible + safe).to(gl.int64), 0), capacity)
+    vis = vis.to(gl.int32)
+    live = (row < rows) & (vis > 0)
+    # A row that scores nothing gets a distinct negative id, so it cannot share
+    # a run, or its page table, with a live row.
+    request = gl.where(live, gl.load(request_ids + safe), -1 - row % _GROUP_ROWS)
+    return request, vis, live
+
+
+def _group_launch_metadata(grid, kernel, args):
+    rows, width = args["logits"].shape
+    return {
+        "name": kernel.name,
+        "flops4": 2 * rows * 32 * width * 128,
+        "bytes": rows * width * 68 + rows * width * 4,
+    }
+
+
+@gluon.jit(
+    launch_metadata=_group_launch_metadata,
+    do_not_specialize=(
+        "rows",
+        "table_stride",
+        "table_width",
+        "logits_stride",
+        "num_pages",
+        "width",
+        "tiles_per_cta",
+    ),
+)
+def gluon_dsv41_index_grouped_gfx950(
+    q,
+    q_scales,
+    weights,
+    index_k_cache,
+    visible,
+    page_table: tl.const,
+    request_ids,
+    logits,
+    rows,
+    table_stride,
+    table_width,
+    logits_stride,
+    page_stride_bytes,
+    num_pages,
+    width,
+    tiles_per_cta,
+):
+    """Score up to 6 consecutive query rows against the paged FP4 index cache.
+
+    Program (g, s) scores rows 6g..6g+5 over tiles of 64 keys, from tile
+    s * tiles_per_cta on. Consecutive rows with one request id share the first
+    such row's page table, so each key tile is read once for all of them. A row
+    past rows or with no visible key is scored with no other row's table. For
+    every scored row the kernel stores logits[row, key] for each key below the
+    row's visible count, pads with -inf up to the next multiple of 8 (capped at
+    width), and writes nothing else.
+
+    Args:
+        q: Packed E2M1 query values, [rows, 32, 64] uint8.
+        q_scales: E8M0 query scales, [rows, 32] int32 words viewed as uint8.
+        weights: FP32 head weights, [rows, 32].
+        index_k_cache: Page-planar MXFP4 key bytes, [num_pages, page bytes].
+        visible: Visible key count of each row, [rows].
+        page_table: Physical page ids, [rows, table_width] int32.
+        request_ids: Request id of each row, [rows] int32.
+        logits: FP32 destination, [rows, width].
+        rows: Number of query rows.
+        table_stride: Elements between page table rows.
+        table_width: Logical pages a page table row holds.
+        logits_stride: Elements between logits rows.
+        page_stride_bytes: Bytes between cache pages.
+        num_pages: Cache pages; a page id outside [0, num_pages) scores -inf.
+        width: Columns of logits (keys of a row).
+        tiles_per_cta: Tiles of 64 keys a program scores.
+    """
+    first_row = gl.program_id(0) * _GROUP_ROWS
+    split = gl.program_id(1)
+    layouts: gl.constexpr = _group_layouts()
+    mfma: gl.constexpr = layouts[0]
+    dot_a: gl.constexpr = layouts[1]
+    dot_b: gl.constexpr = layouts[2]
+    a_half: gl.constexpr = layouts[5]
+    b_item: gl.constexpr = layouts[7]
+    capacity = gl.minimum(table_width.to(gl.int64) * 64, width.to(gl.int64))
+    group = _group_load(
+        q, q_scales, weights, visible, request_ids, first_row, rows, capacity,
+        mfma, dot_a, a_half,
+    )  # fmt: skip
+    columns = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, _GROUP_OUT))
+    value_layout: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [1, 1], [1, 0])
+    scale_layout: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [1, 1], [1, 0])
+    ring_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    value_ring = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_STAGES * _GROUP_TILE, _PACKED_DIM], ring_layout
+    )
+    scale_ring = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_STAGES * _GROUP_TILE, _SCALE_DIM], ring_layout
+    )
+    for head in range(_GROUP_ROWS):
+        # The run of rows with head's request id, from head on; a later head
+        # of the same request has nothing to score.
+        head_id = _group_request(group, head)
+        prev_id = _group_request(group, gl.maximum(head - 1, 0))
+        head_in = (first_row + head < rows) & ((head == 0) | (head_id != prev_id))
+        live = _group_live(group, head, head_id)
+        reach = _group_reach(group, live)
+        tiles = ((reach + 7) // 8 * 8 + _GROUP_TILE - 1) // _GROUP_TILE
+        start = split * tiles_per_cta
+        end = gl.minimum(start + tiles_per_cta, tiles)
+        if head_in & (start < end):
+            table_row = page_table + (first_row + head).to(gl.int64) * table_stride
+            # Page ids as scalars, read two tiles before their copy is issued: by
+            # then the in-order vmcnt has passed them.
+            page_0 = gl.load(table_row + start)
+            page_1 = gl.load(table_row + gl.minimum(start + 1, end - 1))
+            page_2 = gl.load(table_row + gl.minimum(start + 2, end - 1))
+            full = _group_full(group, live)
+            count = end - start
+            for stage in gl.static_range(_GROUP_STAGES - 1):
+                _group_issue(
+                    index_k_cache,
+                    page_0,
+                    num_pages,
+                    page_stride_bytes,
+                    value_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
+                    scale_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
+                    value_layout,
+                    scale_layout,
+                )
+            for base in range(0, count, _GROUP_STAGES):
+                for stage in gl.static_range(_GROUP_STAGES):
+                    i = base + stage
+                    if i < count:
+                        other: gl.constexpr = (
+                            stage + _GROUP_STAGES - 1
+                        ) % _GROUP_STAGES
+                        _group_issue(
+                            index_k_cache,
+                            page_1,
+                            num_pages,
+                            page_stride_bytes,
+                            value_ring.slice(other * _GROUP_TILE, _GROUP_TILE, dim=0),
+                            scale_ring.slice(other * _GROUP_TILE, _GROUP_TILE, dim=0),
+                            value_layout,
+                            scale_layout,
+                        )
+                        # Wait for tile i's copy. Issued after it, in the in-order
+                        # vmcnt: tile i + 1's copy (5 instructions) and, past an
+                        # unmasked tile, that tile's 6 buffer stores. wait_group
+                        # counts only the copies, so it would wait for the stores.
+                        if (i > 0) & ((start + i) * _GROUP_TILE <= full):
+                            lanes = _group_wait_vmcnt(columns, 11)
+                        else:
+                            lanes = _group_wait_vmcnt(columns, 5)
+                        ok = (page_0 >= 0) & (page_0 < num_pages)
+                        page_0 = page_1
+                        page_1 = page_2
+                        page_2 = gl.load(table_row + gl.minimum(start + i + 3, end - 1))
+                        positions = (start + i) * _GROUP_TILE + lanes
+                        stage_values = value_ring.slice(
+                            stage * _GROUP_TILE, _GROUP_TILE, dim=0
+                        )
+                        stage_scales = scale_ring.slice(
+                            stage * _GROUP_TILE, _GROUP_TILE, dim=0
+                        )
+                        keys = _KeyTile.load(stage_values, stage_scales, dot_b, b_item)
+                        if (start + i + 1) * _GROUP_TILE <= full:
+                            _group_tile(
+                                group, keys, live, ok, logits, first_row, positions,
+                                logits_stride, width, mfma, False,
+                            )  # fmt: skip
+                        else:
+                            _group_tile(
+                                group, keys, live, ok, logits, first_row, positions,
+                                logits_stride, width, mfma, True,
+                            )  # fmt: skip
+            gl.amd.cdna4.async_copy.wait_group(0)
+
+
+def _group_slots(device):
+    # Waves the grouped scorer keeps resident: occupancy x SIMDs, from its register
+    # count (512 VGPRs a lane a SIMD). A grid of exactly that many CTAs spreads them
+    # evenly; one that fills only part of the occupancy leaves some SIMDs with more
+    # waves than others.
+    return _group_slot_cache.get(device, 2 * 4 * _cu_count(device))
+
+
+@functools.cache
+def _cu_count(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, logits):
+    """Score the rows of logits with the request-grouped Full scorer, in place.
+
+    Args:
+        values: Packed E2M1 query values, [rows, 32, 64].
+        scales: E8M0 query scales as int32 words, [rows, 32].
+        w: FP32 head weights, [rows, 32].
+        cache_2d: Page-planar MXFP4 bytes, [pages, page bytes], unit byte stride.
+        table: Physical page ids, [rows, logical_pages].
+        visible: Visible key counts, [rows].
+        request_ids: Contiguous int32 [rows]; consecutive equal ids share a table.
+        logits: FP32 destination, [rows, width]; written as the kernel documents.
+
+    The grid is one program per group of 6 rows and per run of tiles. The runs
+    split the tiles so that the first launch's resident waves (cached per
+    device from the compiled kernel's registers) are all busy.
+    """
+    rows, width = logits.shape
+    groups = triton.cdiv(rows, _GROUP_ROWS)
+    tiles = triton.cdiv(width, 64)
+    splits = max(1, min(tiles, triton.cdiv(_group_slots(logits.device), groups)))
+    tiles_per_cta = triton.cdiv(tiles, splits)
+    kernel = gluon_dsv41_index_grouped_gfx950[
+        (groups, triton.cdiv(tiles, tiles_per_cta))
+    ](
+        values,
+        scales.view(torch.uint8),
+        w,
+        cache_2d,
+        visible,
+        table,
+        request_ids,
+        logits,
+        rows,
+        table.stride(0),
+        int(table.shape[1]),
+        logits.stride(0),
+        int(cache_2d.stride(0)),
+        int(cache_2d.shape[0]),
+        width,
+        tiles_per_cta,
+        num_warps=1,
+        enable_fp_fusion=False,
+        llvm_cl_opts="vectorize-slp=false",
+    )
+    if logits.device not in _group_slot_cache:
+        waves = 512 // max(8, triton.cdiv(kernel.n_regs, 8) * 8)
+        _group_slot_cache[logits.device] = waves * 4 * _cu_count(logits.device)
+
+
+@gluon.jit
+def _pick3(k: gl.constexpr, a, b, c):
+    if k == 0:
+        return a
+    elif k == 1:
+        return b
+    else:
+        return c
+
+
+@gluon.jit
+def _cand_blocks(cand_row, tile, end, rows):
+    # The block id of each LDS row of the tile (row R: block (R % 16) // 2). A
+    # tile past the CTA's run reads the last one again; it is never stored.
+    return gl.load(cand_row + gl.minimum(tile, end - 1) * 8 + (rows % 16) // 2)
+
+
+@gluon.jit
+def _cand_lookup(table_row, table_width, vis, block, rows):
+    # LDS row R's page id and in-page row: key 2 (R // 16) + R % 2 of its
+    # block, or -1 if the block is invalid (it reads table entry 0) or the key
+    # is past the row's visible end.
+    ok = (block >= 0) & (block // 8 < table_width)
+    page = gl.load(table_row + gl.where(ok, block // 8, 0))
+    key = 2 * (rows // 16) + rows % 2
+    return page, gl.where(ok & (block * 8 + key < vis), (block % 8) * 8 + key, -1)
+
+
+@gluon.jit
+def _cand_base(page, within, num_pages, page_stride_bytes, row_bytes, plane_bytes):
+    # Byte offset of a key row; an invalid block or page reads page 0.
+    ok = (within >= 0) & (page >= 0) & (page < num_pages)
+    base = gl.where(ok, page, 0).to(gl.int64) * page_stride_bytes + plane_bytes
+    return base + gl.maximum(within, 0) * row_bytes, ok
+
+
+@gluon.jit
+def _cand_issue(cache, value_page, value_within, scale_page, scale_within, num_pages, page_stride_bytes, values, scales, value_layout: gl.constexpr, scale_layout: gl.constexpr):  # fmt: skip
+    # The tile's 64 key rows into an LDS stage. LDS row R holds the tile's key
+    # 8 ((R % 16) // 2) + 2 (R // 16) + R % 2: a lane's four 16-byte value
+    # copies then all read one block. Returns which scale rows are valid.
+    dims = gl.arange(0, _PACKED_DIM, layout=gl.SliceLayout(0, value_layout))[None, :]
+    value_base, _ = _cand_base(
+        value_page, value_within, num_pages, page_stride_bytes, _PACKED_DIM, 0
+    )
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        values, cache + value_base[:, None] + dims
+    )
+    groups = gl.arange(0, _SCALE_DIM, layout=gl.SliceLayout(0, scale_layout))[None, :]
+    scale_base, ok = _cand_base(
+        scale_page, scale_within, num_pages, page_stride_bytes, _SCALE_DIM,
+        _GROUP_TILE * _PACKED_DIM,
+    )  # fmt: skip
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        scales, cache + scale_base[:, None] + groups
+    )
+    gl.amd.cdna4.async_copy.commit_group()
+    return ok
+
+
+@gluon.jit
+def _cand_score(stage_values, stage_scales, query, mfma: gl.constexpr, dot_b: gl.constexpr, b_item: gl.constexpr):  # fmt: skip
+    # The tile's 64 logits (lane L: LDS row L): keys 32-63's MFMAs under the
+    # head sum of keys 0-31.
+    keys = _KeyTile.load(stage_values, stage_scales, dot_b, b_item)
+    zero = gl.zeros([_GROUP_HEADS, _GROUP_TILE // 2], dtype=gl.float32, layout=mfma)
+    acc = _group_mma(query.qa, query.sa, keys.n0a, keys.n0a_s, zero)
+    acc = _group_mma(query.qb, query.sb, keys.n0b, keys.n0b_s, acc)
+    acc, sum0 = _group_step(acc, query.w, query, keys.n1a, keys.n1a_s, keys.n1b, keys.n1b_s, mfma)  # fmt: skip
+    gl.amd.hint.sched_barrier()
+    sum1 = _group_second_half(acc, query.w, _group_first_half(acc, query.w))
+    x = gl.convert_layout(gl.permute(gl.join(sum0, sum1), [0, 2, 1]), _GROUP_JOIN)
+    return gl.convert_layout(
+        gl.reshape(gl.sum(x, axis=0), [_GROUP_TILE]), gl.SliceLayout(0, _GROUP_OUT)
+    )
+
+
+def _candidates_launch_metadata(grid, kernel, args):
+    rows, width = args["logits"].shape
+    return {
+        "name": kernel.name,
+        "flops4": 2 * rows * 32 * width * 128,
+        "bytes": rows * width * 68 + rows * width * 4,
+    }
+
+
+@gluon.jit(
+    launch_metadata=_candidates_launch_metadata,
+    do_not_specialize=(
+        "rows",
+        "table_stride",
+        "table_width",
+        "cand_stride",
+        "logits_stride",
+        "num_pages",
+        "tiles",
+        "tiles_per_cta",
+    ),
+)
+def gluon_dsv41_index_candidates_gfx950(
+    q,
+    q_scales,
+    weights,
+    index_k_cache,
+    visible,
+    page_table: tl.const,
+    candidates: tl.const,
+    logits,
+    rows,
+    table_stride,
+    table_width,
+    cand_stride,
+    logits_stride,
+    page_stride_bytes,
+    num_pages,
+    tiles,
+    tiles_per_cta,
+):
+    """Score each query row's candidate blocks against the paged FP4 index cache.
+
+    Program (r, s) scores row r over candidate tiles, from tile
+    s * tiles_per_cta on. A tile is 8 consecutive candidates of the row (blocks
+    of 8 keys), so logits[r, 64 * t + 8 * j + k] is key k of block
+    candidates[r, 8 * t + j]. A key scores -inf if its block is negative or
+    outside the page table, or if its position (block * 8 + key) is at or past
+    the row's visible count. The kernel writes every logit of the row's tiles
+    and nothing else.
+
+    Args:
+        q: Packed E2M1 query values, [rows, 32, 64] uint8.
+        q_scales: E8M0 query scales, [rows, 32] int32 words viewed as uint8.
+        weights: FP32 head weights, [rows, 32].
+        index_k_cache: Page-planar MXFP4 key bytes, [num_pages, page bytes].
+        visible: Visible key count of each row, [rows].
+        page_table: Physical page ids, [rows, table_width] int32.
+        candidates: Candidate block ids, [rows, 8 * tiles] int32.
+        logits: FP32 destination, [rows, 64 * tiles].
+        rows: Number of query rows.
+        table_stride: Elements between page table rows.
+        table_width: Logical pages a page table row holds.
+        cand_stride: Elements between candidate rows.
+        logits_stride: Elements between logits rows.
+        page_stride_bytes: Bytes between cache pages.
+        num_pages: Cache pages; a page id outside [0, num_pages) scores -inf.
+        tiles: Tiles of 8 candidates a row holds.
+        tiles_per_cta: Tiles a program scores.
+    """
+    # One query row a CTA over a run of its candidate tiles (8 blocks of 8 keys).
+    # Keys are copied to LDS two tiles ahead; a tile's page ids are read two
+    # tiles before its copy and its block ids two tiles before that, so the
+    # in-order vmcnt has passed them when they are used.
+    row = gl.program_id(0)
+    start = gl.program_id(1) * tiles_per_cta
+    end = gl.minimum(start + tiles_per_cta, tiles)
+    layouts: gl.constexpr = _group_layouts()
+    mfma: gl.constexpr = layouts[0]
+    dot_a: gl.constexpr = layouts[1]
+    dot_b: gl.constexpr = layouts[2]
+    a_half: gl.constexpr = layouts[5]
+    b_item: gl.constexpr = layouts[7]
+    vis = gl.minimum(
+        gl.maximum(gl.load(visible + row).to(gl.int64), 0),
+        table_width.to(gl.int64) * 64,
+    ).to(gl.int32)
+    query = _Query.load(q, q_scales, weights, row, mfma, dot_a, a_half)
+    lanes = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, _GROUP_OUT))
+    value_layout: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [1, 1], [1, 0])
+    scale_layout: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [1, 1], [1, 0])
+    ring_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    # Three stages, each its own allocation (shapes are powers of two).
+    values_0 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _PACKED_DIM], ring_layout
+    )
+    values_1 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _PACKED_DIM], ring_layout
+    )
+    values_2 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _PACKED_DIM], ring_layout
+    )
+    scales_0 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _SCALE_DIM], ring_layout
+    )
+    scales_1 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _SCALE_DIM], ring_layout
+    )
+    scales_2 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _SCALE_DIM], ring_layout
+    )
+    table_row = page_table + row.to(gl.int64) * table_stride
+    cand_row = candidates + row.to(gl.int64) * cand_stride
+    out_row = logits + row.to(gl.int64) * logits_stride
+    count = end - start
+    if count > 0:
+        # Value rows (v) and scale rows (s; also the output lanes) of a tile:
+        # block ids b, page ids p, in-page rows r, logical rows g. Every loaded
+        # value is used exactly one pass (three stages) after its load, so the
+        # unrolled loop never moves a register a load still writes: blocks are
+        # read three tiles before their page ids, page ids three before the
+        # copy, and the copy two before the scores.
+        vr = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, value_layout))
+        sr = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, scale_layout))
+        # The prologue's loads in the loop's order (block ids, page ids, copies):
+        # the loop's waits are the tighter of its own and the prologue's.
+        bv5 = _cand_blocks(cand_row, start + 5, end, vr)
+        bs5 = _cand_blocks(cand_row, start + 5, end, sr)
+        bv6 = _cand_blocks(cand_row, start + 6, end, vr)
+        bs6 = _cand_blocks(cand_row, start + 6, end, sr)
+        bv7 = _cand_blocks(cand_row, start + 7, end, vr)
+        bs7 = _cand_blocks(cand_row, start + 7, end, sr)
+        gl.amd.hint.sched_barrier()
+        pv0, rv0 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start, end, vr), vr)  # fmt: skip
+        ps0, rs0 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start, end, sr), sr)  # fmt: skip
+        pv1, rv1 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 1, end, vr), vr)  # fmt: skip
+        ps1, rs1 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 1, end, sr), sr)  # fmt: skip
+        pv2, rv2 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 2, end, vr), vr)  # fmt: skip
+        ps2, rs2 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 2, end, sr), sr)  # fmt: skip
+        pv3, rv3 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 3, end, vr), vr)  # fmt: skip
+        ps3, rs3 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 3, end, sr), sr)  # fmt: skip
+        pv4, rv4 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 4, end, vr), vr)  # fmt: skip
+        ps4, rs4 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 4, end, sr), sr)  # fmt: skip
+        ok0 = _cand_issue(
+            index_k_cache, pv0, rv0, ps0, rs0, num_pages, page_stride_bytes,
+            values_0, scales_0, value_layout, scale_layout,
+        )  # fmt: skip
+        live0 = ok0
+        ok1 = _cand_issue(
+            index_k_cache, pv1, rv1, ps1, rs1, num_pages, page_stride_bytes,
+            values_1, scales_1, value_layout, scale_layout,
+        )  # fmt: skip
+        live1 = ok1
+        # Output lane L holds the logit of the tile's key 8 ((L % 16) // 2) +
+        # 2 (L // 16) + L % 2.
+        key = 8 * ((lanes % 16) // 2) + 2 * (lanes // 16) + lanes % 2
+        # Slots by stage instead of a rotation: stage k issues the copy off page
+        # slot k, refills it from block slot k, and refills that, so every loaded
+        # register is read one pass after its load and never moved.
+        for base in range(0, count, _CAND_STAGES):
+            # Every stage runs (no branch to merge in-flight registers at); a
+            # stage past the run stores nothing.
+            for stage in gl.static_range(_CAND_STAGES):
+                i = base + stage
+                if stage == 0:
+                    pv, rv, ps, rs, bv, bs = pv2, rv2, ps2, rs2, bv5, bs5
+                elif stage == 1:
+                    pv, rv, ps, rs, bv, bs = pv3, rv3, ps3, rs3, bv6, bs6
+                else:
+                    pv, rv, ps, rs, bv, bs = pv4, rv4, ps4, rs4, bv7, bs7
+                ok2 = _cand_issue(
+                    index_k_cache, pv, rv, ps, rs, num_pages, page_stride_bytes,
+                    _pick3((stage + 2) % _CAND_STAGES, values_0, values_1, values_2),
+                    _pick3((stage + 2) % _CAND_STAGES, scales_0, scales_1, scales_2),
+                    value_layout, scale_layout,
+                )  # fmt: skip
+                live2 = ok2
+                gl.amd.hint.sched_barrier()
+                pv, rv = _cand_lookup(table_row, table_width, vis, bv, vr)
+                ps, rs = _cand_lookup(table_row, table_width, vis, bs, sr)
+                gl.amd.hint.sched_barrier()
+                bv = _cand_blocks(cand_row, start + i + 8, end, vr)
+                bs = _cand_blocks(cand_row, start + i + 8, end, sr)
+                gl.amd.hint.sched_barrier()
+                if stage == 0:
+                    pv2, rv2, ps2, rs2, bv5, bs5 = pv, rv, ps, rs, bv, bs
+                elif stage == 1:
+                    pv3, rv3, ps3, rs3, bv6, bs6 = pv, rv, ps, rs, bv, bs
+                else:
+                    pv4, rv4, ps4, rs4, bv7, bs7 = pv, rv, ps, rs, bv, bs
+                gl.amd.cdna4.async_copy.wait_group(_CAND_STAGES - 1)
+                scores = _cand_score(
+                    _pick3(stage, values_0, values_1, values_2),
+                    _pick3(stage, scales_0, scales_1, scales_2),
+                    query, mfma, dot_b, b_item,
+                )  # fmt: skip
+                gl.amd.cdna4.buffer_store(
+                    stored_value=gl.where(
+                        gl.convert_layout(live0, lanes.type.layout),
+                        scores,
+                        -float("inf"),
+                    ),
+                    ptr=out_row,
+                    offsets=(start + i) * _GROUP_TILE + key,
+                    mask=(i < count) & (key >= 0),
+                )
+                live0 = live1
+                live1 = live2
+        gl.amd.cdna4.async_copy.wait_group(0)
+
+
+def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, logits):
+    """Score each row's candidate blocks into logits, in place.
+
+    Args:
+        values: Packed E2M1 query values, [rows, 32, 64].
+        scales: E8M0 query scales as int32 words, [rows, 32].
+        w: FP32 head weights, [rows, 32].
+        cache_2d: Page-planar MXFP4 bytes, [pages, page bytes], unit byte stride.
+        table: Physical page ids, [rows, logical_pages]; fewer than 2**31
+            logical rows (the scorer forms block * 8 + key in int32).
+        visible: Visible key counts, [rows].
+        candidates: Candidate block ids, [rows, blocks] int32.
+        logits: FP32 destination, [rows, 8 * blocks], fully written.
+
+    The grid is one program per row and per run of tiles of 8 candidates. The
+    run length keeps the resident waves (cached per device from the compiled
+    kernel's registers and LDS) busy.
+    """
+    rows, width = logits.shape
+    # The scorer forms logical rows (block * 8 + key) in int32.
+    if table.shape[1] * 64 >= 2**31:
+        raise ValueError("The candidate scorer needs fewer than 2**31 logical rows")
+    tiles = width // 64
+    device = logits.device
+    slots = _candidate_slot_cache.get(device, 3 * 4 * _cu_count(device))
+    splits = max(1, min(tiles, triton.cdiv(slots, rows)))
+    # A CTA runs whole passes of the three-stage loop. With work for two rounds
+    # of runs of three passes, runs are capped there: short CTAs keep every CU
+    # busy to the end.
+    tiles_per_cta = triton.cdiv(triton.cdiv(tiles, splits), 3) * 3
+    if rows * tiles >= 2 * 9 * slots:
+        tiles_per_cta = min(tiles_per_cta, 9)
+    kernel = gluon_dsv41_index_candidates_gfx950[
+        (rows, triton.cdiv(tiles, tiles_per_cta))
+    ](
+        values,
+        scales.view(torch.uint8),
+        w,
+        cache_2d,
+        visible,
+        table,
+        candidates,
+        logits,
+        rows,
+        table.stride(0),
+        int(table.shape[1]),
+        candidates.stride(0),
+        logits.stride(0),
+        int(cache_2d.stride(0)),
+        int(cache_2d.shape[0]),
+        tiles,
+        tiles_per_cta,
+        num_warps=1,
+        enable_fp_fusion=False,
+        llvm_cl_opts="vectorize-slp=false",
+    )
+    if device not in _candidate_slot_cache:
+        # Resident waves a CU: by registers (512 a SIMD lane) and by LDS (160 KB).
+        waves = 4 * (512 // max(8, triton.cdiv(kernel.n_regs, 8) * 8))
+        waves = min(waves, 160 * 1024 // max(1, kernel.metadata.shared))
+        _candidate_slot_cache[device] = waves * _cu_count(device)
+
+
 def dsv41_index_logits_gfx950(
     values,
     scales,
@@ -893,6 +1913,7 @@ def dsv41_index_logits_gfx950(
     candidates,
     logits,
     score_chunk_size,
+    request_ids: torch.Tensor | None,
 ):
     """Score prepared 32-head MXFP4 queries into caller-owned CSA2 logits.
 
@@ -908,6 +1929,10 @@ def dsv41_index_logits_gfx950(
             a query's visible count (all columns with candidates) is written,
             -inf where no cache row is scored; other columns are untouched.
         score_chunk_size: Positive multiple-of-eight upper bound on rows per CTA.
+        request_ids: Contiguous int32 [T], or None. Consecutive equal IDs mark
+            rows of one request with the same page table; Full scoring then
+            reads each page once for the rows of a six-row group that share
+            an ID.
 
     Returns:
         None. ``logits`` is mutated in place.
@@ -918,6 +1943,31 @@ def dsv41_index_logits_gfx950(
     score_chunk_size = min(score_chunk_size, _CHUNK_N)
     chunk_n = triton.cdiv(score_chunk_size, _BLOCK_N) * _BLOCK_N
     queries, width = logits.shape
+    if (
+        candidates is None
+        and request_ids is not None
+        and values.is_contiguous()
+        and scales.is_contiguous()
+        and w.is_contiguous()
+        and logits.stride(1) == 1
+    ):
+        _launch_grouped(
+            values, scales, w, cache_2d, table, visible, request_ids, logits
+        )
+        return
+    if (
+        candidates is not None
+        and int(candidates.shape[1]) * 8 == width
+        and width % 64 == 0
+        and values.is_contiguous()
+        and scales.is_contiguous()
+        and w.is_contiguous()
+        and logits.stride(1) == 1
+    ):
+        _launch_candidates(
+            values, scales, w, cache_2d, table, visible, candidates, logits
+        )
+        return
     cand = table if candidates is None else candidates
     scale_dim = 4
     if candidates is None and table.stride(0) == 0:
@@ -1008,6 +2058,8 @@ def dsv41_index_logits_gfx950(
 # Radix-select digit split of the 32-bit order key: 11 + 11 + 10 bits.
 _SELECT_RADIX_BITS = 11
 _SELECT_WARPS = 16
+_SELECT_UNROLL = gl.constexpr(4)
+_SELECT_SEGMENT = 512
 
 
 def _select_launch_metadata(grid, kernel, args):
@@ -1054,6 +2106,16 @@ def _select_store(ptr, values, mask, CACHE: gl.constexpr):
 
 
 @gluon.jit
+def _select_buffer(row, col, mask, CACHE: gl.constexpr):
+    """``row[col]`` by a buffer load (32-bit offsets); a masked lane reads 0."""
+    if CACHE == "":
+        values = gl.amd.cdna4.buffer_load(ptr=row, offsets=col, mask=mask)
+    else:
+        values = gl.amd.cdna4.buffer_load(ptr=row, offsets=col, mask=mask, cache=CACHE)
+    return values
+
+
+@gluon.jit
 def _select_values(row, col, mask, floor, CACHE: gl.constexpr):
     """A row's logits at ``col``: -inf when masked or below ``floor``."""
     values = _select_load(row, col, mask, -float("inf"), CACHE)
@@ -1063,13 +2125,9 @@ def _select_values(row, col, mask, floor, CACHE: gl.constexpr):
 @gluon.jit
 def _select_order_key(values):
     # Monotone map from FP32 to uint32: larger value -> larger key.
-    bits = values.to(gl.uint32, bitcast=True)
-    flip = gl.where(
-        (bits >> 31) != 0,
-        gl.full(bits.shape, 0xFFFFFFFF, gl.uint32, bits.type.layout),
-        gl.full(bits.shape, 0x80000000, gl.uint32, bits.type.layout),
-    )
-    return bits ^ flip
+    # Negative values flip every bit, others only the sign bit.
+    bits = values.to(gl.int32, bitcast=True)
+    return (bits ^ ((bits >> 31) | -0x80000000)).to(gl.uint32, bitcast=True)
 
 
 @gluon.jit
@@ -1129,8 +2187,7 @@ def _select_top_digit_pass(
     row,
     width,
     take,
-    hist_smem,
-    ones,
+    copies_smem,
     d,
     SHIFT: gl.constexpr,
     BLOCK: gl.constexpr,
@@ -1140,27 +2197,56 @@ def _select_top_digit_pass(
     VEC: gl.constexpr,
     CACHE: gl.constexpr,
     floor,
+    COPIES: gl.constexpr,
 ):
     """Histogram the top key digit of the live columns; return the pivot digit."""
-    hist_smem.store(gl.zeros([BINS], gl.int32, layout=LBIN))
+    # COPIES interleaved histograms (bin b, copy c at b * COPIES + c), a lane
+    # adding to copy lane % COPIES: lanes hitting one bin spread over as many
+    # addresses and LDS banks.
+    LC: gl.constexpr = gl.BlockedLayout(
+        [BINS * COPIES // (64 * L.warps_per_cta[0])], [64], [L.warps_per_cta[0]], [0]
+    )
+    copies_smem.store(gl.zeros([BINS * COPIES], gl.int32, layout=LC))
     gl.barrier()
-    lane = gl.arange(0, BLOCK, layout=L)
-    for c0 in range(0, width, BLOCK):
-        col = c0 + lane
-        # Masking whole 4-column groups keeps the load vectorized when the row
-        # capacity is a multiple of four; the tail is masked by value.
-        group = (c0 + (lane // 4) * 4) if VEC else col
-        values = _select_values(row, col, group < width, floor, CACHE)
-        values = gl.where(col < width, values, -float("inf"))
-        key = _select_order_key(values)
-        hist_smem.atomic_scatter_add(
-            ones,
-            (key >> SHIFT).to(gl.int32),
-            axis=0,
-            mask=values > -float("inf"),
+    # _SELECT_UNROLL vectors of 4 columns a lane: their loads are in flight
+    # together before the first is histogrammed.
+    LU: gl.constexpr = gl.BlockedLayout([4 * _SELECT_UNROLL], [64], [L.warps_per_cta[0]], [0])  # fmt: skip
+    STEP: gl.constexpr = BLOCK * _SELECT_UNROLL
+    ones = gl.full([STEP], 1, gl.int32, layout=LU)
+    lane = gl.arange(0, STEP, layout=LU)
+    copy = (lane // (4 * _SELECT_UNROLL)) % COPIES
+    # Keys are added unmasked: -inf (and NaN) keys, and those below the floor
+    # as -inf, all land in digits below SINK, which are cleared before the
+    # pivot is chosen. Whole steps need no column bound; the last partial step
+    # reads -inf past the width.
+    full = width // STEP * STEP
+    for c0 in range(0, full, STEP):
+        values = _select_load(row, c0 + lane, None, None, CACHE)
+        key = _select_order_key(gl.where(values >= floor, values, -float("inf")))
+        copies_smem.atomic_scatter_add(
+            ones, (key >> SHIFT).to(gl.int32) * COPIES + copy, axis=0
         )
+    # The tail, in single-vector steps: a short row does not pay a whole step.
+    tail = gl.arange(0, BLOCK, layout=L)
+    tail_ones = gl.full([BLOCK], 1, gl.int32, layout=L)
+    tail_copy = (tail // 4) % COPIES
+    for c0 in range(full, width, BLOCK):
+        col = c0 + tail
+        # Masking whole 4-column groups keeps the load vectorized when the row
+        # capacity is a multiple of four; the column bound masks the add.
+        group = (c0 + (tail // 4) * 4) if VEC else col
+        values = _select_values(row, col, group < width, floor, CACHE)
+        key = _select_order_key(values)
+        copies_smem.atomic_scatter_add(
+            tail_ones, (key >> SHIFT).to(gl.int32) * COPIES + tail_copy, axis=0,
+            mask=col < width,
+        )  # fmt: skip
     gl.barrier()
-    hist = hist_smem.load(LBIN)
+    # The order key of -inf is 0x007FFFFF: digits below SINK hold only -inf
+    # and NaN keys.
+    SINK: gl.constexpr = (0x007FFFFF >> SHIFT) + 1
+    hist = gl.sum(gl.reshape(copies_smem.load(LC), [BINS, COPIES]), 1)
+    hist = gl.where(d < SINK, 0, gl.convert_layout(hist, LBIN))
     remaining = gl.minimum(take, gl.sum(hist, 0))
     at_or_above = gl.cumsum(hist, 0, reverse=True)
     pick = gl.maximum(gl.sum((at_or_above >= remaining).to(gl.int32), 0) - 1, 0)
@@ -1241,7 +2327,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     SPLIT: gl.constexpr,  # row_chunks programs a query row, each a chunk_width chunk
     RADIX_BITS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    REGION: gl.constexpr,  # LDS entries per warp, a power of two > SEGMENT
+    REGION: gl.constexpr,  # LDS entries per warp, a power of two
     SEGMENT: gl.constexpr,  # columns per warp per step
     VEC: gl.constexpr,  # the row capacity is a multiple of four columns
 ):
@@ -1356,7 +2442,9 @@ def select_program(
             are live.
         RADIX_BITS: Bits of a radix digit.
         NUM_WARPS: Warps of the program.
-        REGION: LDS entries a warp holds, a power of two above ``SEGMENT``.
+        REGION: LDS entries a warp holds, a power of two. A step may collect
+            more hits than fit; the overflow slot takes the extra and the
+            exact rewrite handles an overflowed region.
         SEGMENT: Columns a warp scans a step.
         VEC: The row capacity is a multiple of four columns (vector loads).
         CACHE: The cache modifier of the loads of ``logits`` and ``ids``
@@ -1392,12 +2480,16 @@ def select_program(
     hist_smem = gl.allocate_shared_memory(gl.int32, [BINS], SL)
     ones = gl.full([BLOCK], 1, gl.int32, layout=L)
     d = gl.arange(0, BINS, layout=LBIN)
+    SL2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    key_smem = gl.allocate_shared_memory(gl.uint32, [NUM_WARPS, REGION], SL2)
+    col_smem = gl.allocate_shared_memory(gl.int32, [NUM_WARPS, REGION], SL2)
+    # The collect's key regions hold the first pass's histogram copies.
+    COPIES: gl.constexpr = NUM_WARPS * REGION // BINS
     pivot, above, remaining, pivot_size = _select_top_digit_pass(
         row,
         width,
         take,
-        hist_smem,
-        ones,
+        key_smem.reinterpret(gl.int32, [BINS * COPIES], SL),
         d,
         TOP,
         BLOCK,
@@ -1407,10 +2499,12 @@ def select_program(
         VEC,
         CACHE,
         floor,
+        COPIES,
     )
     count = above + remaining
     FLAT: gl.constexpr = NUM_WARPS * REGION
-    FLAT_CAPACITY: gl.constexpr = FLAT - NUM_WARPS * SEGMENT
+    # Misses write one dump slot, the last of the flat buffer.
+    FLAT_CAPACITY: gl.constexpr = FLAT - 1
     # Collect the keys whose bits from ``shift`` up are >= ``prefix``. When the
     # pivot digit is too large to collect, refine it with the next digit.
     prefix = pivot
@@ -1444,20 +2538,17 @@ def select_program(
         shift = LOW_BITS
 
     # Collect: warp w scans columns [w * seg, (w + 1) * seg) in column order.
-    # Lanes without a hit write the region's last SEGMENT slots.
+    # Lanes without a hit write the region's last slot (column -1).
     L2: gl.constexpr = gl.BlockedLayout(
         [1, SEGMENT // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
     )
     LI: gl.constexpr = gl.BlockedLayout(
         [1, REGION // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
     )
-    SL2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    CAPACITY: gl.constexpr = REGION - SEGMENT
-    key_smem = gl.allocate_shared_memory(gl.uint32, [NUM_WARPS, REGION], SL2)
-    col_smem = gl.allocate_shared_memory(gl.int32, [NUM_WARPS, REGION], SL2)
+    CAPACITY: gl.constexpr = REGION - 1
     col_smem.store(gl.full([NUM_WARPS, REGION], -1, gl.int32, layout=LI))
     gl.barrier()
-    seg = gl.cdiv(width, NUM_WARPS * SEGMENT) * SEGMENT
+    seg = gl.cdiv(gl.cdiv(width, NUM_WARPS), 256) * 256
     warp = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, L2))[:, None]
     lane = gl.arange(0, SEGMENT, layout=gl.SliceLayout(0, L2))[None, :]
     start = warp * seg
@@ -1466,14 +2557,16 @@ def select_program(
     for c0 in range(0, seg, SEGMENT):
         col = start + c0 + lane
         group = (start + c0 + (lane // 4) * 4) if VEC else col
-        values = _select_values(row, col, group < end, floor, CACHE)
-        values = gl.where(col < end, values, -float("inf"))
+        # A masked lane reads 0; the column bound masks its hit.
+        values = _select_buffer(row, col, group < end, CACHE)
         key = _select_order_key(values)
-        hit = (values > -float("inf")) & ((key >> shift) >= prefix)
+        # A -inf key never reaches the pivot digit (its digits are cleared in
+        # the first pass), so the column bound and the floor mask a hit.
+        hit = (col < end) & (values >= floor) & ((key >> shift) >= prefix)
         h = hit.to(gl.int32)
         slot = found[:, None] + gl.cumsum(h, 1) - h
         hit = hit & (slot < CAPACITY)
-        slot = gl.where(hit, slot, CAPACITY + lane)
+        slot = gl.where(hit, slot, CAPACITY)
         key_smem.scatter(key, slot, axis=1)
         col_smem.scatter(gl.where(hit, col, -1), slot, axis=1)
         found += gl.sum(h, 1)
@@ -1486,15 +2579,15 @@ def select_program(
     col_flat = col_smem.reshape([FLAT])
     if exact:
         written = gl.cumsum(found[:, None], 0) - found[:, None]
-        dump = FLAT - NUM_WARPS * SEGMENT + warp * SEGMENT + lane
+        dump = FLAT - 1
         gl.barrier()
         for c0 in range(0, seg, SEGMENT):
             col = start + c0 + lane
             group = (start + c0 + (lane // 4) * 4) if VEC else col
-            values = _select_values(row, col, group < end, floor, CACHE)
-            values = gl.where(col < end, values, -float("inf"))
+            # A masked lane reads 0; the column bound masks its hit.
+            values = _select_buffer(row, col, group < end, CACHE)
             key = _select_order_key(values)
-            hit = (values > -float("inf")) & ((key >> shift) >= prefix)
+            hit = (col < end) & (values >= floor) & ((key >> shift) >= prefix)
             h = hit.to(gl.int32)
             slot = gl.reshape(
                 gl.where(hit, written + gl.cumsum(h, 1) - h, dump),
@@ -1836,6 +2929,9 @@ def _launch_select(
     chunk_width,
 ):
     queries, width = logits.shape
+    # Candidate rows (16384 columns, already their own binary) and many rows
+    # take 8 warps a row: fewer collected slots to scan in LDS.
+    warps = 8 if queries * chunks >= 256 or candidates is not None else _SELECT_WARPS
     gluon_dsv41_index_topk_select_gfx950[(queries * chunks,)](
         logits,
         logits if candidates is None else candidates,
@@ -1859,11 +2955,11 @@ def _launch_select(
         HAS_IDS=ids is not None,
         SPLIT=chunks > 1,
         RADIX_BITS=_SELECT_RADIX_BITS,
-        NUM_WARPS=_SELECT_WARPS,
+        NUM_WARPS=warps,
         REGION=512,
-        SEGMENT=256,
+        SEGMENT=_SELECT_SEGMENT,
         VEC=width % 4 == 0,
-        num_warps=_SELECT_WARPS,
+        num_warps=warps,
     )
 
 
