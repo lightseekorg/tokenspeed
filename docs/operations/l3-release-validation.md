@@ -41,7 +41,7 @@ current status:
 | --- | --- | --- | --- |
 | G1 CPU/native protocol baseline | The executor's protocol against a live master: byte round trips, objects outliving their writer, KVP owner relocation, tenant isolation, recovery after master restart — repeated, fail-closed | Automated: the `Mooncake L3 Master Test` workflow runs `test/ci_system/l3_native_release_validation.py` | Required for every merge touching L3 |
 | G2 GPU byte gate | Packed-byte D2H → PUT → GET → H2D round trips through the native store, byte-exact, writer process gone before the reader starts | Manual, on separately provisioned GPU hosts: `test/runtime/test_l3_flat_kv_e2e.py` with `MOONCAKE_GPU_TEST_CONFIG` | Required before L3 is enabled on any shared environment |
-| G3 Native model serving gate | Model outputs with L3 match recomputation; prefix actually reused on every owning rank | Not yet established | **Pending — no evidence exists** |
+| G3 Native model serving gate | Model outputs with L3 match recomputation; prefix actually reused on every owning rank | [Single-rank TCP serving harness](native-l3-validation.md), pending GPU validation | **Pending — no evidence exists** |
 | G4 Long mixed-workload soak | Hours of mixed read/write load with pressure, retraction, and cancellation against the native store | Not yet established | **Pending — no evidence exists** |
 | G5 Production rollout approval | G1–G4 evidence reviewed and accepted | Manual sign-off | **Pending until G1–G4 evidence exists** |
 
@@ -58,8 +58,9 @@ failure; a later result cannot waive an earlier failure.
 2. Before enabling L3 on a shared environment, run G2 on the target GPU and
    interconnect.
 3. For production rollout, obtain G3 and G4 evidence, and then request G5
-   sign-off. The procedures for G3 and G4 are not established, so production
-   rollout remains pending.
+   sign-off. The initial single-rank TCP harness for G3 still requires GPU
+   validation, and the G4 procedure is not established. Production rollout
+   remains pending.
 4. Assemble the minimum evidence manifest.
 5. Apply the Stop/Go criteria before merging, deploying, or expanding.
 
@@ -245,7 +246,8 @@ and interconnect.
   processes and empty local caches, verify successful `GET` operations on
   every owning rank and the prefix actually reused, and compare outputs with a
   recomputation run. Prompts must require information in the restored prefix.
-  Not yet established; **pending**.
+  An initial single-rank TCP harness is implemented; GPU acceptance and
+  broader topology coverage remain **pending**.
 - **G4 long mixed-workload soak** — run hours of mixed read/write load with
   memory pressure, retraction, and client cancellation against the native
   store, watching the L3 pressure, health, and quarantine gauges. Not yet
