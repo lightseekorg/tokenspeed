@@ -88,11 +88,11 @@ if platform.is_hopper_plus:
 @functools.cache
 def _warn_rubin_unavailable(operation: str) -> None:
     """Log once why SM107 runs the portable GDN kernels instead of FlashInfer's Rubin ones."""
-    from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
+    from tokenspeed_kernel.thirdparty.flashinfer import gdn_compat
 
     logger.warning(
         f"FlashInfer Rubin GDN {operation} is unavailable, the portable kernels "
-        f"run: {compatibility_error(operation)}"
+        f"run: {gdn_compat.compatibility_error(operation)}"
     )
 
 
