@@ -55,11 +55,12 @@ _PDL_SOURCES = {
     "gdn_kernels.gdn_decode_bf16_state": "81b2ce5e19433ccb697a648ab216a488ed70b541e2d4851600417e8e7d08c3df",
     "gdn_kernels.gdn_decode_pretranspose": "3c6fd4497b649302172414eb8eb36db32b76b2a851f5c76438f8bdd6208933b6",
 }
-_AUDITED = {
-    f"flashinfer.{name}": digest
-    for sources in (*_SOURCES.values(), _PDL_SOURCES)
-    for name, digest in sources.items()
-}
+_AUDITED = {}
+for _sources in (*_SOURCES.values(), _PDL_SOURCES):
+    for _name, _digest in _sources.items():
+        if f"flashinfer.{_name}" in _AUDITED:
+            raise RuntimeError(f"flashinfer.{_name} is pinned twice")
+        _AUDITED[f"flashinfer.{_name}"] = _digest
 
 
 def source_error(module: ModuleType) -> str | None:
