@@ -534,7 +534,7 @@ class TestDeepseekV4Config:
         with patch.object(
             deepseek_v4_model, "moe_finalize_fuse_shared", side_effect=finalize
         ):
-            actual = moe.forward_normal(hidden_states, input_ids, 2, 2)
+            actual = moe.forward_normal(hidden_states, input_ids, 2, 2, False)
         assert not moe.experts.call_args.kwargs["do_finalize"]
         torch.testing.assert_close(
             actual, (hidden_states + 1) * 2 + hidden_states + 3, atol=0, rtol=0
@@ -559,7 +559,7 @@ class TestDeepseekV4Config:
             "moe_finalize_fuse_shared",
             return_value=(gemm * weights)[:, : hidden_states.shape[-1]].contiguous(),
         ) as finalize:
-            actual = moe.forward_normal(hidden_states, input_ids, 2, 2)
+            actual = moe.forward_normal(hidden_states, input_ids, 2, 2, False)
         assert finalize.call_args.args[3] is None
         assert finalize.call_args.kwargs["hidden_dim"] == hidden_states.shape[-1]
         assert actual.shape == hidden_states.shape
@@ -579,11 +579,38 @@ class TestDeepseekV4Config:
         moe.experts = Mock(return_value=hidden_states * 2)
         moe.experts.supports_deferred_cuda_finalize = False
         with patch.object(deepseek_v4_model, "moe_finalize_fuse_shared") as finalize:
-            actual = moe.forward_normal(hidden_states, input_ids, 2, 2)
+            actual = moe.forward_normal(hidden_states, input_ids, 2, 2, False)
         assert moe.experts.call_args.kwargs["do_finalize"]
         finalize.assert_not_called()
         torch.testing.assert_close(
             actual, hidden_states * 2 + hidden_states + 3, atol=0, rtol=0
+        )
+
+    def test_deepseek_v4_moe_split_shared_returns_unsummed_outputs(self):
+        hidden_states = torch.ones(2, 3, dtype=torch.bfloat16)
+        input_ids = torch.arange(2)
+        moe = self._make_fake_deepseek_v4_moe(
+            hidden_states,
+            input_ids,
+            StreamFork(None),
+            [],
+            norm_topk_prob=True,
+        )
+        moe.experts = Mock(return_value=hidden_states * 2)
+        moe.experts.supports_deferred_cuda_finalize = False
+        routed, shared = moe.forward_normal(hidden_states, input_ids, 2, 2, True)
+        torch.testing.assert_close(routed, hidden_states * 2, atol=0, rtol=0)
+        torch.testing.assert_close(shared, hidden_states + 3, atol=0, rtol=0)
+        with pytest.raises(ValueError, match="without out"):
+            moe.forward_normal(
+                hidden_states, input_ids, 2, 2, True, torch.empty_like(hidden_states)
+            )
+        moe.shared_experts = None
+        torch.testing.assert_close(
+            moe.forward_normal(hidden_states, input_ids, 2, 2, True),
+            hidden_states * 2,
+            atol=0,
+            rtol=0,
         )
 
     @pytest.mark.parametrize("mega_moe", [False, True])

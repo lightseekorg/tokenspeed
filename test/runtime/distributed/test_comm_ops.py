@@ -96,6 +96,43 @@ class TestAutoBackendTopology:
         backend._rsag.all_reduce.assert_not_called()
         backend._iris.all_reduce.assert_not_called()
 
+    @pytest.mark.parametrize("amd", [False, True])
+    @pytest.mark.parametrize("deterministic", [False, True])
+    def test_mhc_post_fusion_follows_the_iris_route(
+        self, backend, monkeypatch, amd, deterministic
+    ):
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        monkeypatch.setattr(
+            auto,
+            "current_platform",
+            lambda: SimpleNamespace(is_amd=amd, is_cdna5=False),
+        )
+        monkeypatch.setitem(
+            global_server_args_dict, "force_deterministic_rsag", deterministic
+        )
+        monkeypatch.setattr(backend, "route", lambda *args: auto.Route.TIERED)
+        monkeypatch.setattr(backend, "_iris_maps_world", lambda: True)
+        x = torch.empty(72, 5120, dtype=torch.bfloat16)
+        group = (0, 1, 2, 3)
+        supported = backend.supports_all_reduce_mhc_post(x, group)
+        if amd and not deterministic:
+            assert supported is backend._iris.supports_all_reduce_mhc_post.return_value
+            backend._iris.supports_all_reduce_mhc_post.assert_called_once_with(x, group)
+        else:
+            assert supported is False
+            backend._iris.supports_all_reduce_mhc_post.assert_not_called()
+        args = (x, Mock(), Mock(), Mock(), group)
+        addend = Mock()
+        result = backend.all_reduce_mhc_post(*args, addend)
+        if amd:
+            assert result is backend._iris.all_reduce_mhc_post.return_value
+            backend._iris.all_reduce_mhc_post.assert_called_once_with(*args, addend)
+        else:
+            assert result is None
+            backend._iris.all_reduce_mhc_post.assert_not_called()
+
     def test_group_spans_nodes(self, backend):
         assert not backend._group_spans_nodes((0, 1, 2, 3))
         assert not backend._group_spans_nodes((4, 5, 6, 7))

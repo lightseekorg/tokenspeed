@@ -470,6 +470,18 @@ def all_reduce_mhc_norm(
     )
 
 
+def supports_all_reduce_mhc_post(x: torch.Tensor, group: Group) -> bool:
+    """Select all_reduce_mhc_post before scheduling the producer's all-reduce.
+
+    ``x`` describes the producer's anticipated [T, H] output. When this
+    returns True, the producer leaves the reduction to its consumer's
+    ``all_reduce_mhc_post``. Its output may be in ``acquire_all_reduce_outputs``
+    memory (the prepared reduction) or in ordinary memory, optionally with an
+    ``addend`` (a reduction that reads the partial locally).
+    """
+    return get_global_backend().supports_all_reduce_mhc_post(x, group)
+
+
 def all_reduce_mhc_post(
     tensor: torch.Tensor,
     residual: torch.Tensor,
@@ -477,15 +489,18 @@ def all_reduce_mhc_post(
     comb: torch.Tensor,
     group: Group,
     backend: CommBackend | None = None,
+    addend: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Fused all-reduce + hc=4 mHC post, or None if the backend has none.
 
     See ``CommBackend.all_reduce_mhc_post``. On None nothing has run, and the
-    caller reduces ``tensor`` and applies the post itself.
+    caller reduces ``tensor`` (plus ``addend``) and applies the post itself.
     """
     if backend is None:
         backend = get_global_backend()
-    return backend.all_reduce_mhc_post(tensor, residual, post, comb, group)
+    if addend is None:
+        return backend.all_reduce_mhc_post(tensor, residual, post, comb, group)
+    return backend.all_reduce_mhc_post(tensor, residual, post, comb, group, addend)
 
 
 def prepare_all_reduce_lane(

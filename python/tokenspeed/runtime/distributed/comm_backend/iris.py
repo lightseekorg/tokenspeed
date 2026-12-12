@@ -545,6 +545,21 @@ class IrisBackend(CommBackend):
             max_bytes=max_bytes,
         )
 
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Whether the prepared Lamport two-shot fuses the mHC post for this spec.
+
+        The fused pull is slower than the pull and a separate post, so only
+        the Lamport two-shot is admitted.
+        """
+        if not current_platform().is_cdna4:
+            return False
+        state = self.state(group, x.dtype)
+        return (
+            state is not None
+            and state.lamport_mhc_post_serves(tuple(x.shape))
+            and self.can_acquire_all_reduce_outputs((tuple(x.shape),), x, group)
+        )
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,
@@ -552,17 +567,25 @@ class IrisBackend(CommBackend):
         post: torch.Tensor,
         comb: torch.Tensor,
         group: Group,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Fuse CDNA4 all-reduce and mHC post when prepared Iris state permits.
 
-        Return None on other platforms, without state, or for ineligible operands.
+        A producer-direct ``tensor`` takes the prepared reduction; a partial in
+        ordinary memory, or one with an ``addend``, takes the Lamport
+        two-shot. Return None on other platforms, without state, or for
+        ineligible operands.
         """
         if not current_platform().is_cdna4:
             return None
         state = self.state(group, tensor.dtype)
-        if state is None or not state.can_reduce_mhc_post(tensor, residual, post, comb):
+        if state is None:
             return None
-        return state.all_reduce_symmetric_mhc_post(tensor, residual, post, comb)
+        if addend is None and state.can_reduce_mhc_post(tensor, residual, post, comb):
+            return state.all_reduce_symmetric_mhc_post(tensor, residual, post, comb)
+        if state.can_reduce_mhc_post_local(tensor, addend, residual, post, comb):
+            return state.all_reduce_mhc_post_local(tensor, addend, residual, post, comb)
+        return None
 
     def can_reduce_outputs(
         self,

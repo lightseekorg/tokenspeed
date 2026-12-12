@@ -570,6 +570,19 @@ class AutoBackend(CommBackend):
             x, residual, post, comb, pre, weight, eps, group
         )
 
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Admit Iris's fused all-reduce and mHC post where all_reduce_mhc_post runs it."""
+        return (
+            current_platform().is_amd
+            and not self._batch_invariant_collectives()
+            and not self._force_deterministic_rsag()
+            and self.route(Collective.ALL_REDUCE, x, group) is Route.TIERED
+            and not self._trtllm_ar.has_trtllm_ar(group)
+            and not self._group_spans_nodes(group)
+            and self._iris_reaches(group)
+            and self._iris.supports_all_reduce_mhc_post(x, group)
+        )
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,
@@ -577,6 +590,7 @@ class AutoBackend(CommBackend):
         post: torch.Tensor,
         comb: torch.Tensor,
         group: Group,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Delegate fused all-reduce and mHC post to Iris when routing permits.
 
@@ -592,7 +606,9 @@ class AutoBackend(CommBackend):
             or not self._iris_reaches(group)
         ):
             return None
-        return self._iris.all_reduce_mhc_post(tensor, residual, post, comb, group)
+        return self._iris.all_reduce_mhc_post(
+            tensor, residual, post, comb, group, addend
+        )
 
     def prepare_all_reduce_lane(self, group: Group, hidden_dim: int) -> bool:
         return self._trtllm_ar.ensure_group_lane(group, hidden_dim)

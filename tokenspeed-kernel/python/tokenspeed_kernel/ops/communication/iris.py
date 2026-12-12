@@ -36,6 +36,9 @@ from tokenspeed_kernel.platform import current_platform
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris import IrisGroup
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        ProducerLamportTwoShot,
+    )
     from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
         QuantizedResidualRMSNorm,
     )
@@ -358,6 +361,56 @@ class IrisAllReduce:
         self.lamport = (
             ProducerLamport(peers, max_numel=lamport_numel) if lamport_numel else None
         )
+        self.lamport_two_shot: "ProducerLamportTwoShot | None" = None
+
+    @staticmethod
+    def lamport_two_shot_heap_bytes(max_numel: int, world_size: int) -> int:
+        """Return the symmetric storage that enable_lamport_two_shot allocates."""
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            ProducerLamportTwoShot,
+        )
+
+        return ProducerLamportTwoShot.heap_bytes(max_numel, world_size)
+
+    @staticmethod
+    def lamport_two_shot_supported(world_size: int, dtype: torch.dtype) -> bool:
+        """Whether enable_lamport_two_shot serves this group size and dtype."""
+        return _platform.is_cdna4 and world_size == 4 and dtype == torch.bfloat16
+
+    def enable_lamport_two_shot(self, max_numel: int) -> None:
+        """Reduce producer-direct payloads up to ``max_numel`` with the Lamport two-shot.
+
+        On CDNA4 TP4 it beat the producer pull at every measured decode size
+        ([6, 768] rows of 5120 BF16, MI355X graph replay). Collective: every
+        rank calls it in the same order, before graph capture, with the heap
+        reserved (lamport_two_shot_heap_bytes). A second call keeps the state.
+        """
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            ProducerLamportTwoShot,
+        )
+
+        if not self.lamport_two_shot_supported(self.world_size, self.dtype):
+            raise RuntimeError(
+                "The Lamport two-shot requires CDNA4, a group of 4 ranks and "
+                f"BF16; got {self.world_size} ranks of {self.dtype}"
+            )
+        if self.lamport_two_shot is not None:
+            if self.lamport_two_shot.max_numel < ProducerLamportTwoShot.capacity(
+                max_numel, self.world_size
+            ):
+                raise RuntimeError("Lamport two-shot was prepared below this capacity")
+            return
+        self.lamport_two_shot = ProducerLamportTwoShot(self.peers, max_numel)
+        self.peers.finish_prepare()
+
+    def lamport_mhc_post_serves(self, shape: tuple[int, ...]) -> bool:
+        """Whether all_reduce_symmetric_mhc_post runs the Lamport two-shot for [T, H]."""
+        return (
+            self.lamport_two_shot is not None
+            and len(shape) == 2
+            and shape[-1] % self.lamport_two_shot.TILE == 0
+            and self.lamport_two_shot.can_run(shape[0] * shape[1])
+        )
 
     def all_reduce(
         self, tensor: torch.Tensor, op=None, safe: bool = True, async_op: bool = False
@@ -426,6 +479,10 @@ class IrisAllReduce:
         output = torch.empty(numel, dtype=self.dtype, device=self.device)
         if use_lamport:
             self.lamport.run(self.producer.data, output)
+        elif self.lamport_two_shot is not None and self.lamport_two_shot.can_run(numel):
+            # FP32 (r0 + r1) + (r2 + r3) at TP4, as the two-shot pull sums;
+            # the one-shot pull it replaces at small sizes sums in rank order.
+            self.lamport_two_shot.run(self.producer.data, output, numel, None, None)
         else:
             self.producer_pull.run(output)
         return self.producer.views(output, shapes)
@@ -476,7 +533,65 @@ class IrisAllReduce:
         if not self.can_reduce_mhc_post(tensor, residual, post, comb):
             raise RuntimeError("Iris producer reduction cannot fuse these operands")
         out = torch.empty_like(residual)
-        self.producer_pull.run(out, (residual, post, comb))
+        if self.lamport_mhc_post_serves(tuple(tensor.shape)):
+            self.lamport_two_shot.run(
+                self.producer.data, out, tensor.numel(), None, (residual, post, comb)
+            )
+        else:
+            self.producer_pull.run(out, (residual, post, comb))
+        return out
+
+    def can_reduce_mhc_post_local(
+        self,
+        tensor: torch.Tensor,
+        addend: torch.Tensor | None,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> bool:
+        """Whether all_reduce_mhc_post_local serves these operands."""
+        rows, hidden = tensor.shape if tensor.ndim == 2 else (0, 0)
+        return (
+            self.lamport_mhc_post_serves(tuple(tensor.shape))
+            and tensor.dtype == residual.dtype == torch.bfloat16
+            and tensor.is_contiguous()
+            and (
+                addend is None
+                or (
+                    addend.dtype == torch.bfloat16
+                    and addend.shape == tensor.shape
+                    and addend.is_contiguous()
+                )
+            )
+            and residual.shape == (rows, 4, hidden)
+            and residual.is_contiguous()
+            and post.dtype == comb.dtype == torch.float32
+            and post.shape == (rows, 4)
+            and post.is_contiguous()
+            and comb.shape == (rows, 4, 4)
+            and comb.is_contiguous()
+        )
+
+    def all_reduce_mhc_post_local(
+        self,
+        tensor: torch.Tensor,
+        addend: torch.Tensor | None,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> torch.Tensor:
+        """all_reduce_symmetric_mhc_post of a partial in ordinary memory.
+
+        The Lamport two-shot reads its input locally, so the partial needs no
+        producer-direct memory. With ``addend``, the partial is tensor +
+        addend, added as a separate BF16 add would.
+        """
+        if not self.can_reduce_mhc_post_local(tensor, addend, residual, post, comb):
+            raise RuntimeError("Iris Lamport reduction cannot fuse these operands")
+        out = torch.empty_like(residual)
+        self.lamport_two_shot.run(
+            tensor, out, tensor.numel(), addend, (residual, post, comb)
+        )
         return out
 
 
