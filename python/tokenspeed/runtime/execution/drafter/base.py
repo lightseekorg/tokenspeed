@@ -541,6 +541,13 @@ class BaseDrafter:
         del admission_id
         unpack_slot_rows(self.slot_state_rows(slot), src, stream)
 
+    def on_remote_spec_candidates_landed(self, slot: int) -> None:
+        """Called on the forward thread after
+        ``ModelExecutor.write_remote_spec_candidate_ids`` writes a remote
+        prefill's (PD decode) candidates into ``slot``: no local round drafted
+        them. Most drafters need no action."""
+        del slot
+
     @abstractmethod
     def run(
         self,
