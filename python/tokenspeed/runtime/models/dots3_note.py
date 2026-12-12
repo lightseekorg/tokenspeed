@@ -50,7 +50,6 @@ from tokenspeed.runtime.layers.moe import (
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.utils import get_layer_id
-from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3DecoderLayer,
@@ -549,29 +548,7 @@ class Dots3NoteDecoderLayer(DeepseekV3DecoderLayer):
 
 
 class Dots3NoteModel(DeepseekV3Model):
-    def __init__(self, config, mapping, quant_config=None, prefix=""):
-        nn.Module.__init__(self)
-        self.mapping = mapping
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size, config.hidden_size
-        )
-        self.alt_stream = torch.cuda.Stream()
-        self.layers = nn.ModuleList(
-            [
-                Dots3NoteDecoderLayer(
-                    config,
-                    i,
-                    mapping,
-                    quant_config,
-                    add_prefix(f"layers.{i}", prefix),
-                    alt_stream=self.alt_stream,
-                )
-                for i in range(config.num_hidden_layers)
-            ]
-        )
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.layers_to_capture = set()
-        self._dflash_capture_idx_map = {}
+    layer_cls = Dots3NoteDecoderLayer
 
 
 class Dots3NoteForCausalLM(DeepseekV3ForCausalLM):

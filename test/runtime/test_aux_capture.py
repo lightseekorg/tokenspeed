@@ -40,10 +40,14 @@ from tokenspeed.runtime.models.base.decoder_layer import (  # noqa: E402
 )
 from tokenspeed.runtime.models.deepseek_v3 import (  # noqa: E402
     DeepseekV3DecoderLayer,
+    DeepseekV3ForCausalLM,
     DeepseekV3Model,
 )
 from tokenspeed.runtime.models.deepseek_v41 import DeepseekV41ForCausalLM  # noqa: E402
-from tokenspeed.runtime.models.glm5 import GlmMoeDsaDecoderLayer  # noqa: E402
+from tokenspeed.runtime.models.glm5 import (  # noqa: E402
+    GlmMoeDsaDecoderLayer,
+    GlmMoeDsaForCausalLM,
+)
 from tokenspeed.runtime.models.gpt_oss import GptOssForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.llama import LlamaForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.longcat_flash import (  # noqa: E402
@@ -429,6 +433,18 @@ def test_capture_is_accepted_where_forward_returns_taps(model_cls):
     lm.set_eagle3_layers_to_capture([1, 5])
 
     assert lm.model.layers_to_capture == [2, 6]
+
+
+@pytest.mark.parametrize("model_cls", [DeepseekV3ForCausalLM, GlmMoeDsaForCausalLM])
+def test_deepseek_v3_family_taps_the_last_layer_at_the_final_norm(model_cls):
+    # The base loop taps the last layer's output at the final norm (num_layers + 1).
+    lm = _bare(model_cls)
+    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
+
+    lm.set_dflash_layers_to_capture([3, 1])
+
+    assert lm.model.layers_to_capture == [2, 5]
+    assert lm.model._dflash_capture_idx_map == {2: 0, 5: 1}
 
 
 @pytest.mark.parametrize(

@@ -126,17 +126,17 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     bind_or_copy,
     default_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM
+from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
 from tokenspeed.runtime.models.base.decoder_layer import (
     BaseDecoderLayer,
     capture_layer_input,
 )
-from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
 from tokenspeed.runtime.utils import (
     LazyValue,
     add_prefix,
     get_colorful_logger,
+    make_layers,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import initialize_communication
@@ -2022,7 +2022,9 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         )
 
 
-class DeepseekV3Model(nn.Module):
+class DeepseekV3Model(BaseTransformerModel):
+    layer_cls = DeepseekV3DecoderLayer
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -2030,70 +2032,32 @@ class DeepseekV3Model(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
-        super().__init__()
-        self.mapping = mapping
-        self.vocab_size = config.vocab_size
-
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-        )
+        # Set before the base constructor, whose resolve_layers() reads it.
         self.alt_stream = torch.cuda.Stream()
-        self.layers = nn.ModuleList(
-            [
-                DeepseekV3DecoderLayer(
-                    config,
-                    layer_id,
-                    mapping=self.mapping,
-                    quant_config=quant_config,
-                    prefix=add_prefix(f"layers.{layer_id}", prefix),
-                    alt_stream=self.alt_stream,
-                )
-                for layer_id in range(config.num_hidden_layers)
-            ]
-        )
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        # For EAGLE3 support: set of layer indices whose *input* hidden states
-        # are captured. Populated by set_eagle3_layers_to_capture().
-        self.layers_to_capture: set = set()
-        # DFLASH: each capture layer's positional tap index.
-        self._dflash_capture_idx_map: dict[int, int] = {}
+        super().__init__(config, mapping, quant_config, prefix)
 
-    def forward(
+    def resolve_embed(self, config: PretrainedConfig, prefix: str) -> nn.Module:
+        # Replicated on every rank.
+        return VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+
+    def resolve_layers(
         self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        ctx: ForwardContext,
-        input_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
-        if input_embeds is not None:
-            hidden_states = input_embeds
-        else:
-            hidden_states = self.embed_tokens(input_ids)
-        residual = None
-        aux_hidden_states = [] if self.layers_to_capture else None
-        for i in range(len(self.layers)):
-            layer = self.layers[i]
-            capture = i in self.layers_to_capture
-            hidden_states, residual = layer(
-                positions,
-                hidden_states,
-                ctx,
-                residual,
-                aux_hidden_states=aux_hidden_states if capture else None,
-            )
-            if capture and ctx.target_capture_sink is not None:
-                notify_target_capture(
-                    ctx.target_capture_sink,
-                    self._dflash_capture_idx_map,
-                    i,
-                    aux_hidden_states,
-                )
-        if not ctx.forward_mode.is_idle():
-            hidden_states, _ = layer.comm_manager.final_norm(
-                hidden_states, residual, ctx, self.norm
-            )
-        return hidden_states, aux_hidden_states
+        config: PretrainedConfig,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> nn.ModuleList:
+        return make_layers(
+            config.num_hidden_layers,
+            lambda idx, prefix: self.layer_cls(
+                config=config,
+                layer_id=idx,
+                mapping=self.mapping,
+                quant_config=quant_config,
+                prefix=prefix,
+                alt_stream=self.alt_stream,
+            ),
+            prefix=add_prefix("layers", prefix),
+        )
 
 
 class DeepseekV3ForCausalLM(BaseCausalLM):
@@ -2114,37 +2078,6 @@ class DeepseekV3ForCausalLM(BaseCausalLM):
     @property
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
-
-    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None):
-        self.require_aux_capture()
-        # layer_ids are 0-indexed from the external API; +1 because a layer
-        # captures the residual entering it, so index i captures layer i-1's output.
-        if layer_ids is None:
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = {2, num_layers // 2, num_layers - 3}
-        else:
-            self.model.layers_to_capture = {val + 1 for val in layer_ids}
-
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
-        self.require_aux_capture()
-        # DFlash checkpoints name 0-indexed target layer outputs. A layer
-        # captures the residual entering it, so capture at i + 1 for layer i's output.
-        num_layers = len(self.model.layers)
-        if len(set(layer_ids)) != len(layer_ids):
-            raise ValueError("DFLASH target_layer_ids must be unique.")
-
-        invalid = [val for val in layer_ids if val < 0 or val + 1 >= num_layers]
-        if invalid:
-            raise ValueError(
-                "DFLASH target_layer_ids must map to capturable target layer "
-                f"outputs. Got invalid ids {invalid}; valid range is "
-                f"[0, {num_layers - 2}] for {num_layers} target layers."
-            )
-        self.model.layers_to_capture = {val + 1 for val in layer_ids}
-        self.model._dflash_capture_idx_map = {
-            layer_idx: i
-            for i, layer_idx in enumerate(sorted(self.model.layers_to_capture))
-        }
 
     def get_param(self, params_dict, name):
         if name in params_dict:
