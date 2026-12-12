@@ -26,6 +26,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.attention.qsa import (
+    qwen4_exp_qsa_block_topk_auto_plan,
+    qwen4_exp_qsa_block_topk_check_plan,
+)
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -33,6 +37,9 @@ from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
     reject_bounded_replay,
     reject_query_shard,
+)
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableSpec,
@@ -43,6 +50,7 @@ from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
 )
+from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
@@ -51,9 +59,12 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     cache_field_layer_id,
 )
 from tokenspeed.runtime.layers.attention.qsa.verify_state import QSAVerifyState
+from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from tokenspeed_kernel.ops.attention.qsa import QSATopKAutoPlan
 
     from tokenspeed.runtime.layers.attention.backends.paged.router import (
         CacheGroupRouter,
@@ -125,6 +136,10 @@ class QSAIndexerBackend(AttentionBackend):
         self.forward_decode_metadata: QSAIndexerMetadata | None = None
         self._active_metadata: QSAIndexerMetadata | None = None
         self._verify_state: QSAVerifyState | None = None
+        self._decode_page_counts: tuple[int, ...] | None = None
+        self._topk_plans: dict[tuple[int, int, int], QSATopKAutoPlan | None] = {}
+        self._qsa_config = config.component(QSAConfig)
+        self._capture_graph_variant: str | None = None
 
     def _table_specs_for(self, cache_pool: CachePool) -> tuple[GroupTableSpec, ...]:
         """Validate this view's indexer groups without publishing any state."""
@@ -136,12 +151,129 @@ class QSAIndexerBackend(AttentionBackend):
 
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         already_bound = self.cache_pool is cache_pool
+        self._topk_plans.clear()
         super()._publish_cache_pool(cache_pool)
         if already_bound:
             return
         self._table_specs = self._table_specs_for(cache_pool)
         if not self.is_draft and self.spec_num_tokens > 1:
             self._verify_state = QSAVerifyState(self._config, cache_pool)
+
+    def _topk_plan(self, bs: int, query_tokens: int) -> QSATopKAutoPlan | None:
+        max_logits_bytes = envs.TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB.get() << 20
+        key = (bs, query_tokens, max_logits_bytes)
+        if key not in self._topk_plans:
+            self._topk_plans[key] = self._compute_topk_plan(
+                bs, query_tokens, max_logits_bytes=max_logits_bytes
+            )
+        return self._topk_plans[key]
+
+    def _compute_topk_plan(
+        self, bs: int, query_tokens: int, *, max_logits_bytes: int
+    ) -> QSATopKAutoPlan | None:
+        qsa = self._qsa_config
+        if (
+            qsa is None
+            or self.cache_pool is None
+            or self.is_draft
+            or self.spec_num_tokens != 4
+            or self.dtype != torch.bfloat16
+            or query_tokens != 4 * bs
+        ):
+            return None
+        table_spec = next(
+            spec
+            for spec in self._table_specs
+            if spec.group_id == QWEN4_EXP_QSA_CACHE_GROUP
+        )
+        num_blocks = table_spec.max_num_pages * qsa.compressed_page_size
+        key_slots = (
+            self.cache_pool.arena.plan.group(QWEN4_EXP_QSA_CACHE_GROUP).page_count
+            * qsa.compressed_page_size
+        )
+        return qwen4_exp_qsa_block_topk_auto_plan(
+            rows=query_tokens,
+            num_q_heads=qsa.index_n_heads,
+            head_dim=qsa.index_head_dim,
+            key_slots=key_slots,
+            num_blocks=num_blocks,
+            page_size=qsa.compressed_page_size,
+            block_topk=qsa.block_topk,
+            queries_per_request=self.spec_num_tokens,
+            max_partial_bytes=32 * 1024 * 1024,
+            max_logits_bytes=max_logits_bytes,
+        )
+
+    def decode_graph_capture_variants(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> tuple[str, ...]:
+        if envs.TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH.get() != "auto":
+            return (variant,)
+        plan = self._topk_plan(bs, query_tokens)
+        if plan is None or not plan.needs_dual_decode_graph():
+            return (variant,)
+        return (variant, f"{variant}:qsa_logits")
+
+    def resolve_topk_capture(
+        self,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        request_indices: torch.Tensor,
+        complete_blocks: torch.Tensor,
+        *,
+        page_size: int,
+        block_topk: int,
+        queries_per_request: int | None,
+        max_partial_bytes: int,
+    ) -> str | None:
+        variant = self._capture_graph_variant
+        if (
+            self.is_draft
+            or variant is None
+            or envs.TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH.get() != "auto"
+        ):
+            return None
+        plan = self._topk_plan(query.shape[0] // 4, query.shape[0])
+        force_logits = variant.endswith(":qsa_logits")
+        if plan is None:
+            if force_logits:
+                raise RuntimeError(f"QSA logits graph {variant!r} was not planned")
+            return None
+        qwen4_exp_qsa_block_topk_check_plan(
+            plan,
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            page_size=page_size,
+            block_topk=block_topk,
+            queries_per_request=queries_per_request,
+            max_partial_bytes=max_partial_bytes,
+        )
+        if plan.needs_dual_decode_graph():
+            return "logits" if force_logits else "stream"
+        if force_logits:
+            raise RuntimeError(f"QSA logits capture is invalid for {variant}")
+        return None
+
+    def decode_graph_replay_variant(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> str:
+        if (
+            envs.TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH.get() != "auto"
+            or not self._decode_page_counts
+        ):
+            return variant
+        plan = self._topk_plan(bs, query_tokens)
+        if (
+            plan is not None
+            and plan.needs_dual_decode_graph()
+            and plan.path(self._decode_page_counts) == "logits"
+        ):
+            return f"{variant}:qsa_logits"
+        return variant
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         """Allocate target staging for this capacity and return its byte count."""
@@ -297,6 +429,28 @@ class QSAIndexerBackend(AttentionBackend):
             bs, seq_lens[:bs].clone(), lengths, max_seq_len, queries_per_request
         )
         self._active_metadata = None
+        self._decode_page_counts = None
+        self._capture_graph_variant = None
+
+    def _live_decode_page_counts(
+        self,
+        bs: int,
+        actual_bs: int,
+        block_tables: Mapping[str, torch.Tensor],
+    ) -> tuple[int, ...] | None:
+        if (
+            envs.TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH.get() != "auto"
+            or actual_bs == 0
+            or not isinstance(block_tables, BatchBlockTables)
+        ):
+            return None
+        plan = self._topk_plan(bs, 4 * bs)
+        if plan is None or not plan.needs_dual_decode_graph():
+            return None
+        spans = block_tables.spans[QWEN4_EXP_QSA_CACHE_GROUP]
+        if spans.shape != (actual_bs, 2) or spans[:, 0].any():
+            raise ValueError("QSA page spans must cover the full live cache history")
+        return tuple(spans[:, 1].tolist())
 
     def refresh_decode_metadata(
         self,
@@ -307,9 +461,11 @@ class QSAIndexerBackend(AttentionBackend):
         *,
         forward_mode: ForwardMode,
         block_tables: Mapping[str, torch.Tensor],
+        cuda_graph_variant: str | None = None,
         **kwargs,
     ) -> None:
         del req_pool_indices, kwargs
+        self._capture_graph_variant = cuda_graph_variant
         if not forward_mode.is_decode_or_idle():
             raise RuntimeError("QSA refresh_decode_metadata serves decode only")
         self._fill_tables(bs, actual_bs, block_tables)
@@ -330,6 +486,28 @@ class QSAIndexerBackend(AttentionBackend):
             self._decode_views[bs] = metadata
         self.forward_decode_metadata = metadata
         self._active_metadata = None
+        self._decode_page_counts = self._live_decode_page_counts(
+            bs, actual_bs, block_tables
+        )
+
+    def page_counts_for_topk(
+        self, ctx, num_rows: int, queries_per_request: int | None
+    ) -> tuple[int, ...] | None:
+        """Live compressed-cache page counts for a complete four-query verify."""
+        counts = self._decode_page_counts
+        if (
+            counts is None
+            or self.is_draft
+            or self.spec_num_tokens != 4
+            or not ctx.forward_mode.is_decode()
+            or ctx.num_extends != 0
+            or ctx.query_shard is not None
+            or ctx.draft_narrowing is not None
+            or queries_per_request != 4
+            or num_rows != 4 * len(counts)
+        ):
+            return None
+        return counts
 
     def metadata_for(self, forward_mode: ForwardMode) -> QSAIndexerMetadata:
         metadata = (

@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import tokenspeed_kernel.ops.moe._triton.relu2  # noqa: F401
 import tokenspeed_kernel.ops.moe._triton.routed_norm  # noqa: F401
 import torch
 from tokenspeed_kernel.import_ref import ImportRef

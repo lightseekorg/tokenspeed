@@ -49,10 +49,6 @@ from tokenspeed.cli.serve_smg import (
     INKLING_TOOL_CALL_PARSER,
     KIMI_K3_REASONING_PARSER,
     KIMI_K3_TOOL_CALL_PARSER,
-    MUSE_SPARK_GATEWAY_PARSER,
-    MUSE_SPARK_GRAMMAR_BACKEND,
-    MUSE_SPARK_REASONING_PARSER,
-    MUSE_SPARK_TOOL_CALL_PARSER,
     EngineLayout,
     ServeConfigError,
     _add_metrics_port,
@@ -69,6 +65,7 @@ from tokenspeed.cli.serve_smg import (
     _gateway_args_with_engine_identity,
     _gateway_args_with_smg_disable_defaults,
     _get_from_args,
+    _is_ergo_model,
     _is_inkling_model,
     _is_kimi_k3_model,
     _is_muse_spark_model,
@@ -423,6 +420,11 @@ def _make_muse_spark_model_dir(tmp_path):
     return str(tmp_path)
 
 
+def _make_ergo_model_dir(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "ergo"}))
+    return str(tmp_path)
+
+
 def _make_kimi_k3_model_dir(tmp_path):
     (tmp_path / "config.json").write_text(
         json.dumps(
@@ -450,6 +452,10 @@ class _ModelFamily(NamedTuple):
 
 
 MUSE_SPARK_MODEL_ID = "meta-models/Muse-Spark-Open-816B-A42B"
+MUSE_SPARK_GATEWAY_PARSER = "symphony"
+MUSE_SPARK_GRAMMAR_BACKEND = "xgrammar"
+MUSE_SPARK_REASONING_PARSER = "muse"
+MUSE_SPARK_TOOL_CALL_PARSER = "muse"
 
 _MODEL_FAMILIES = (
     _ModelFamily(
@@ -461,6 +467,16 @@ _MODEL_FAMILIES = (
         MUSE_SPARK_TOOL_CALL_PARSER,
         extra_engine_args=("--grammar-backend", MUSE_SPARK_GRAMMAR_BACKEND),
         extra_gateway_args=("--parser", MUSE_SPARK_GATEWAY_PARSER),
+    ),
+    _ModelFamily(
+        "ergo",
+        "Amazon-FMR/Ergo",
+        _make_ergo_model_dir,
+        _is_ergo_model,
+        "ergo",
+        "ergo",
+        extra_engine_args=("--grammar-backend", "xgrammar"),
+        extra_gateway_args=("--parser", "symphony"),
     ),
     _ModelFamily(
         "kimi_k3",
@@ -580,6 +596,24 @@ def test_kimi_k3_parser_defaults_fill_missing_parser_only():
         "--reasoning-parser",
         KIMI_K3_REASONING_PARSER,
     ]
+
+
+def test_ergo_bf16_selects_the_named_table_over_the_checkpoint_template(tmp_path):
+    model = "Amazon-FMR/Ergo-bf16"
+    (tmp_path / "tokenizer.json").write_text("{}")
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"response_template": {"fields": {"content": {"repeats": True}}}})
+    )
+    split = split_argv([model])
+    engine, gateway = _args_with_default_model_parsers(split.engine, split.gateway)
+    gateway = _gateway_args_with_defaults(
+        gateway, attn_dp_size=1, tokenizer=str(tmp_path)
+    )
+
+    assert _get_from_args(gateway, "--parser") == "symphony"
+    assert _get_from_args(gateway, "--reasoning-parser") == "ergo"
+    assert _get_from_args(gateway, "--tool-call-parser") == "ergo"
+    assert _get_from_args(engine, "--reasoning-parser") == "ergo"
 
 
 def test_kimi_k3_default_reasoning_parser_survives_gateway_defaults():

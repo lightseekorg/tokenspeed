@@ -82,6 +82,11 @@ _REASONING_PARSER_TO_XGRAMMAR_MODEL: dict[str, str] = {
     "glm45": "glm_4_7",
 }
 
+_DELIMITED_REASONING = {
+    "ergo": ("<ctrl1>", "<ctrl2>"),
+    "longcat_xml": ("<longcat_think>", "</longcat_think>"),
+}
+
 
 def _structural_tag_for_inkling(content_format: Any) -> str:
     """Build Inkling's reasoning/content structural tag.
@@ -119,16 +124,10 @@ def _structural_tag_for_inkling(content_format: Any) -> str:
     return tag.model_dump_json(by_alias=True)
 
 
-def _structural_tag_for_longcat(
-    content_format: Any, *, prompt_opens_reasoning: bool
+def _structural_tag_for_delimited_reasoning(
+    content_format: Any, markers: tuple[str, str], *, prompt_opens_reasoning: bool
 ) -> str:
-    """Constrain LongCat's answer after its free-form reasoning block.
-
-    Continue the block when the prompt opened it; otherwise allow an optional
-    ``<longcat_think>...</longcat_think>`` block before the answer. Standard
-    tag primitives avoid requiring the native LongCat tool-protocol extension;
-    this wrapper does not implement that tool protocol.
-    """
+    """Constrain the answer after a free-form block enclosed by two markers."""
     from xgrammar.structural_tag import (
         AnyTextFormat,
         OptionalFormat,
@@ -138,9 +137,9 @@ def _structural_tag_for_longcat(
     )
 
     reasoning = TagFormat(
-        begin="" if prompt_opens_reasoning else "<longcat_think>",
+        begin="" if prompt_opens_reasoning else markers[0],
         content=AnyTextFormat(),
-        end="</longcat_think>",
+        end=markers[1],
     )
     tag = StructuralTag(
         format=SequenceFormat(
@@ -164,8 +163,8 @@ def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
     builtin template in ``"auto"`` mode, or the model-specific layout.
     Returns ``None`` when neither supplies a pair of markers.
     """
-    if reasoning_parser == "longcat_xml":
-        return ("<longcat_think>", "</longcat_think>")
+    if reasoning_parser in _DELIMITED_REASONING:
+        return _DELIMITED_REASONING[reasoning_parser]
     model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(reasoning_parser)
     if model is None:
         return None
@@ -193,7 +192,7 @@ def structural_tag_for_reasoning_response(
     *,
     prompt_opens_reasoning: bool,
 ) -> str | None:
-    """Build a JSON-serialized xgrammar structural tag for ``reasoning + content``.
+    """Build a JSON-serialized xgrammar tag for reasoning and response content.
 
     ``content_format`` is any xgrammar content Format instance —
     ``JSONSchemaFormat``, ``RegexFormat``, ``GrammarFormat``, etc. It
@@ -202,14 +201,22 @@ def structural_tag_for_reasoning_response(
     ``prompt_opens_reasoning`` says whether the prompt ends inside an open
     reasoning block. If it does, the reply continues that block (xgrammar's
     ``"enabled"`` mode). If not, the reply may open the block itself or
-    answer directly (``"auto"``).
+    answer directly (``"auto"``). Ergo's thinking-off prompt already contains both
+    reasoning markers, so its reply starts directly in the content format.
 
     Returns ``None`` if ``reasoning_parser`` has no supported layout —
     the caller should leave the user's constraint unchanged in that case.
     """
-    if reasoning_parser == "longcat_xml":
-        return _structural_tag_for_longcat(
-            content_format, prompt_opens_reasoning=prompt_opens_reasoning
+    if reasoning_parser in _DELIMITED_REASONING:
+        if reasoning_parser == "ergo" and not prompt_opens_reasoning:
+            # Ergo's thinking-off prompt already includes both markers.
+            from xgrammar.structural_tag import StructuralTag
+
+            return StructuralTag(format=content_format).model_dump_json(by_alias=True)
+        return _structural_tag_for_delimited_reasoning(
+            content_format,
+            _DELIMITED_REASONING[reasoning_parser],
+            prompt_opens_reasoning=prompt_opens_reasoning,
         )
     if reasoning_parser == "inkling":
         return _structural_tag_for_inkling(content_format)

@@ -412,6 +412,7 @@ def test_up_proj_inject_ar_applies_the_next_mix_as_a_row_junction(
         block_write_idx=block_write_idx,
         residual_is_sharded=False,
         scatter_columns=False,
+        window_round=None,
     )
     if served:
         assert output == (rows, hidden, None)

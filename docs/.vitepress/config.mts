@@ -77,6 +77,7 @@ export default defineConfig({
         collapsed: true,
         items: [
           { text: "Model recipes", link: "/recipes/models" },
+          { text: "Amazon Ergo", link: "/recipes/ergo" },
           { text: "Beam", link: "/recipes/beam" },
           {
             text: "DeepSeek V4.1-Flash",
