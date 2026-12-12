@@ -1980,7 +1980,11 @@ one launch for every state group.
 The slot math lives in
 `paged/write_locations.py` as pure functions with one invariant: `slot = table[req, pos // P] * P + pos % P` is page-size
 invariant, so locations computed over the kernel-page stack equal
-raw-table locations bit for bit.
+raw-table locations bit for bit. Decode and window gathers keep inactive lanes
+on a valid request row and select column zero for overflow before addressing
+the table. Overflow still produces dummy slot zero, even if the first page
+is live. A table with zero columns yields zero slots without a page load.
+Only the active output prefix is written.
 
 `CacheBatchMetadata` travels no further than the runner; no backend receives
 it (`cache_metadata` / `forward_batch` kwargs are gone). V4.1 consumes the

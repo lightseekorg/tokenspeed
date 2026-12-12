@@ -69,14 +69,18 @@ def _decode_locs_kernel(
     start = tl.program_id(1).to(tl.int64) * BLOCK
     tok = start + tl.arange(0, BLOCK)  # token-major index into out[g]
     mask = tok < num_tokens
-    req = tok // tokens_per_req
+    # Masked gathers may still form addresses. Keep both the length and
+    # page-table pointers on a live request for the final partial tile.
+    req = tl.where(mask, tok // tokens_per_req, 0)
     step = tok % tokens_per_req
     seq_len = tl.load(seq_lens_ptr + req, mask=mask, other=1).to(tl.int64)
     pos = tl.maximum(seq_len + seq_len_offset - tokens_per_req + step, 0)
     page_size = tl.load(page_sizes_ptr + g).to(tl.int64)
     page_idx = pos // page_size
     overflow = page_idx >= max_num_pages
-    page_idx = tl.minimum(page_idx, max_num_pages - 1)
+    # Reuse the overflow predicate rather than mixing i64 indices and
+    # a narrower table width in a signed minimum on Ascend.
+    page_idx = tl.where(overflow, 0, page_idx)
     page = tl.load(
         tables_ptr + g * stride_g + req * stride_b + page_idx, mask=mask, other=0
     ).to(tl.int64)
@@ -114,14 +118,14 @@ def _decode_locs_npu_kernel(
 ):
     pid = tl.program_id(0).to(tl.int64)
     num_progs = tl.num_programs(0).to(tl.int64)
-    offsets = tl.arange(0, BLOCK_TPR)
+    offsets = tl.arange(0, BLOCK_TPR).to(tl.int64)
     for task_id in range(pid, num_tasks, num_progs):
         g = task_id // bs
         req = task_id - g * bs
         out_row = out_ptr + g * out_stride_g + req * tokens_per_req
         if max_num_pages <= 0:
             for block_start in range(0, tokens_per_req, BLOCK_TPR):
-                steps = block_start.to(tl.int64) + offsets
+                steps = block_start + offsets
                 mask = steps < tokens_per_req
                 tl.store(out_row + steps, tl.zeros((BLOCK_TPR,), tl.int64), mask=mask)
         else:
@@ -132,7 +136,7 @@ def _decode_locs_npu_kernel(
             page_mask = page_size - 1
             is_power_of_two = (page_size > 0) & ((page_size & page_mask) == 0)
             table_row = tables_ptr + g * stride_g + req * stride_b
-            # Clamp before each load because Ascend can access masked addresses.
+            # Select an in-row address even for masked loads on Ascend.
             # Keep the index and its load together for BlockPtrAnalysis.
             if is_power_of_two:
                 # A power of two converts exactly to float32. Its exponent
@@ -141,13 +145,13 @@ def _decode_locs_npu_kernel(
                 page_shift = ((bits >> 23) - 127).to(tl.int64)
                 page_mask_i64 = page_mask.to(tl.int64)
                 for block_start in range(0, tokens_per_req, BLOCK_TPR):
-                    steps = block_start.to(tl.int64) + offsets
+                    steps = block_start + offsets
                     mask = steps < tokens_per_req
                     pos = tl.maximum(start + steps, 0)
                     page_idx = pos >> page_shift
                     page_off = pos & page_mask_i64
                     overflow = page_idx >= max_num_pages
-                    safe_page_idx = tl.minimum(page_idx, max_num_pages - 1)
+                    safe_page_idx = tl.where(overflow, 0, page_idx)
                     page = tl.load(
                         table_row + safe_page_idx, mask=mask & (~overflow), other=0
                     ).to(tl.int64)
@@ -157,13 +161,13 @@ def _decode_locs_npu_kernel(
                     tl.store(out_row + steps, loc, mask=mask)
             else:
                 for block_start in range(0, tokens_per_req, BLOCK_TPR):
-                    steps = block_start.to(tl.int64) + offsets
+                    steps = block_start + offsets
                     mask = steps < tokens_per_req
                     pos = tl.maximum(start + steps, 0)
                     page_idx = pos // page_size_i64
                     page_off = pos - page_idx * page_size_i64
                     overflow = page_idx >= max_num_pages
-                    safe_page_idx = tl.minimum(page_idx, max_num_pages - 1)
+                    safe_page_idx = tl.where(overflow, 0, page_idx)
                     page = tl.load(
                         table_row + safe_page_idx, mask=mask & (~overflow), other=0
                     ).to(tl.int64)
@@ -424,6 +428,10 @@ def _write_locations(
             seq_len_offset,
             BLOCK_TPR=min(triton.next_power_of_2(n), 128),
         )
+        return
+    if tables.shape[2] == 0:
+        # No column can be used as a safe load address.
+        out[:, :num_tokens].zero_()
         return
     if tables.is_cuda:
         block = 128
