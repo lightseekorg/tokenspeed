@@ -53,6 +53,13 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _store_if,
     _unpack_bf16x4,
 )
+from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
+    fake_retained_arguments,
+    load_element,
+    retained_arguments,
+    retained_length,
+    retained_row,
+)
 from tokenspeed_kernel.platform import pdl_enabled
 
 __all__ = ["fused_verify_step", "fused_verify_step_supported"]
@@ -71,15 +78,6 @@ _DTYPES = {
     torch.int32: Int32,
     torch.int64: Int64,
 }
-
-
-from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
-    fake_retained_arguments,
-    load_element,
-    retained_arguments,
-    retained_length,
-    retained_row,
-)
 
 
 @dsl_user_op
@@ -1254,10 +1252,7 @@ def _dense_index_vector(x: torch.Tensor) -> bool:
 
 def _on_device(device: torch.device, *tensors: torch.Tensor) -> bool:
     """Whether every one of ``tensors`` is on ``device``."""
-    for tensor in tensors:
-        if tensor.device != device:
-            return False
-    return True
+    return all(tensor.device == device for tensor in tensors)
 
 
 def _check_output(

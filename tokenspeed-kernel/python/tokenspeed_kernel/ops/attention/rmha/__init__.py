@@ -94,7 +94,7 @@ def _blockscaled_signature_and_scales(
         )
     else:
         signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return signature, {"q_scale": q_scale, "k_scale": k_scale, "v_scale": v_scale}
 
 
 LSE_LN = math.log2(math.e)
@@ -493,7 +493,6 @@ def rel_mha_decode_with_kvcache(
     dimension — unexpanded ``[batch]`` seqlens and ``[batch, W]`` table, one
     KV load per request. Non-uniform multi-query takes the fork varlen path.
     """
-    blockscaled = q_scale is not None
     gated = gate is not None
     if gated != (sink is not None):
         raise ValueError("gate and sink go together")
@@ -598,9 +597,9 @@ def rel_mha_decode_with_kvcache(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.attention.rmha.triton  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.rmha.cuda  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.rmha.cute_dsl  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.rmha.triton  # noqa: E402
+import tokenspeed_kernel.ops.attention.rmha.cuda  # noqa: E402
+import tokenspeed_kernel.ops.attention.rmha.cute_dsl  # noqa: E402
 import tokenspeed_kernel.ops.attention.rmha.gluon  # noqa: E402,F401
 
 # isort: on
@@ -613,10 +612,10 @@ from tokenspeed_kernel.ops.attention.rmha._triton.head_norms import (  # noqa: E
 )
 
 __all__ = [
+    "rel_mha_decode_with_kvcache",
+    "rel_mha_extend_with_kvcache",
     "rel_mha_gate_sink",
     "rel_mha_head_norms",
     "rel_mha_plan",
     "rel_mha_prefill",
-    "rel_mha_extend_with_kvcache",
-    "rel_mha_decode_with_kvcache",
 ]

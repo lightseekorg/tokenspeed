@@ -58,7 +58,9 @@ def can_use_primts_fp4_layout(
         if cache.data_ptr() % 16:
             return False
         span = cache.shape[-1]
-        for stride, extent in sorted(zip(cache.stride()[:2], cache.shape[:2])):
+        for stride, extent in sorted(
+            zip(cache.stride()[:2], cache.shape[:2], strict=True)
+        ):
             if stride <= 0 or stride % 16 or (extent > 1 and stride < span):
                 return False
             span += stride * (extent - 1)

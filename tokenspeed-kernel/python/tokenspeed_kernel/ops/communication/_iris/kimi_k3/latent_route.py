@@ -203,7 +203,7 @@ def _k3_route_row(
     # Every partial row starts on a multiple of four words.
     quad_stride = split_stride >> 2
     logit = gl.zeros([PADDED], gl.float32, sort_layout)
-    for split in range(0, SPLIT_K):
+    for split in range(SPLIT_K):
         logit += gl.load(
             partial_ptr + split * quad_stride * 4 + base + expert,
             mask=valid,

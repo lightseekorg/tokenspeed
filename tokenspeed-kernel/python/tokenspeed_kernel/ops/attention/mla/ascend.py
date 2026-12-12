@@ -124,18 +124,18 @@ def _prepare_mla_prolog_weights(layer, *, group):
         cos_sin = layer.rotary_emb.cos_sin_cache.float().contiguous()
     else:
         cos_sin = torch.zeros((1, 64), dtype=torch.float32, device=down.device)
-    return dict(
-        local_heads=layer.num_local_heads,
-        down=nz(down, 96),
-        qb=nz(qb, 128),
-        uk=torch.cat(pieces, 0),
-        gamma_q=layer.q_a_layernorm.weight.detach().contiguous(),
-        gamma_kv=layer.kv_a_layernorm.weight.detach().contiguous(),
-        eps_q=layer.q_a_layernorm.variance_epsilon,
-        eps_kv=layer.kv_a_layernorm.variance_epsilon,
-        rotary_mode=int(layer.rotary_emb is not None),
-        cos_sin=cos_sin,
-    )
+    return {
+        "local_heads": layer.num_local_heads,
+        "down": nz(down, 96),
+        "qb": nz(qb, 128),
+        "uk": torch.cat(pieces, 0),
+        "gamma_q": layer.q_a_layernorm.weight.detach().contiguous(),
+        "gamma_kv": layer.kv_a_layernorm.weight.detach().contiguous(),
+        "eps_q": layer.q_a_layernorm.variance_epsilon,
+        "eps_kv": layer.kv_a_layernorm.variance_epsilon,
+        "rotary_mode": int(layer.rotary_emb is not None),
+        "cos_sin": cos_sin,
+    }
 
 
 def ascend_mla_prolog(

@@ -422,7 +422,7 @@ def create_paged_row_all_gather_state(
             from tokenspeed_kernel.ops.communication._cute_dsl.paged_row_all_gather import (
                 build_paged_row_all_gather_state,
             )
-        except Exception as exc:  # noqa: BLE001 - local failure is voted on
+        except Exception as exc:
             logger.warning(
                 f"paged_row_all_gather: kernel module import failed: {exc!r}"
             )
@@ -457,7 +457,9 @@ def create_paged_row_all_gather_state(
             f"modes must be distinct, non-empty and drawn from "
             f"{_PAGED_ROW_ALL_GATHER_MODES}, got {modes}"
         )
-    if ok and any(low != -high for low, high in zip(bounds[::2], bounds[1::2])):
+    if ok and any(
+        low != -high for low, high in zip(bounds[::2], bounds[1::2], strict=True)
+    ):
         raise ValueError(
             "paged_row_all_gather: row_bytes, cap_bytes or modes differ across "
             f"ranks {ranks}"
@@ -574,7 +576,7 @@ def create_ll_exchange_state(
             from tokenspeed_kernel.ops.communication._cute_dsl.ll_exchange import (
                 build_ll_exchange_state,
             )
-        except Exception as exc:  # noqa: BLE001 - local failure is voted on
+        except Exception as exc:
             logger.warning(f"ll_exchange: kernel module import failed: {exc!r}")
             local_ok = False
     # MIN over the group; a negated value gives its MAX.
@@ -662,7 +664,7 @@ def create_ll_broadcast_state(
             from tokenspeed_kernel.ops.communication._cute_dsl.ll_exchange import (
                 LLBroadcastState,
             )
-        except Exception as exc:  # noqa: BLE001 - local failure is voted on
+        except Exception as exc:
             logger.warning(f"ll_broadcast: kernel module import failed: {exc!r}")
             local_ok = False
     # MIN over the group; a negated value gives its MAX.

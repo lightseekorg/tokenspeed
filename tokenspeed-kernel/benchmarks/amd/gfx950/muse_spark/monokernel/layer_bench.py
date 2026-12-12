@@ -143,7 +143,7 @@ def _operands(
     slots = torch.cat(
         [
             t[q // 64].long() * 64 + q % 64
-            for t, q in zip(tables, pos.view(requests, rows))
+            for t, q in zip(tables, pos.view(requests, rows), strict=True)
         ]
     )
     width = max(len(t) for t in tables)
@@ -459,7 +459,7 @@ def worker(rank: int, port: int, args) -> None:
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, stream=stream):
             step.add_(1)
-            for lay in range(1, LAUNCHES + 1):
+            for _ in range(1, LAUNCHES + 1):
                 do_flush()
         graphs["flush"] = g
         g = torch.cuda.CUDAGraph()

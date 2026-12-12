@@ -1134,14 +1134,14 @@ if _IS_AMD:
             },
         )(_impl)
     __all__ = [
-        "gluon_kpool_decode_topk_gfx950",
-        "gluon_kpool_decode_topk_gfx1250",
-        "gluon_kpool_prefill_topk_fp8_gfx950",
-        "gluon_kpool_prefill_topk_fp8_gfx1250",
-        "gluon_kpool_prefill_select_pools_fp8_gfx950",
-        "gluon_kpool_prefill_select_pools_fp8_gfx1250",
         "gluon_kpool_decode_select_candidates_gfx950",
         "gluon_kpool_decode_select_candidates_gfx1250",
+        "gluon_kpool_decode_topk_gfx950",
+        "gluon_kpool_decode_topk_gfx1250",
+        "gluon_kpool_prefill_select_pools_fp8_gfx950",
+        "gluon_kpool_prefill_select_pools_fp8_gfx1250",
+        "gluon_kpool_prefill_topk_fp8_gfx950",
+        "gluon_kpool_prefill_topk_fp8_gfx1250",
     ]
 else:
     __all__ = []

@@ -48,7 +48,6 @@ from __future__ import annotations
 import math
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
 
 __all__ = [
     "k8_reduction_tree",

@@ -158,8 +158,8 @@ def cuda_kimi3_sigmoid_bias_topk(
 
 
 __all__ = [
-    "cuda_sqrt_softplus_topk",
     "cuda_kimi3_sigmoid_bias_topk",
+    "cuda_sqrt_softplus_topk",
     "moe_finalize_fuse_shared",
 ]
 

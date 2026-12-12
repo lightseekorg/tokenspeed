@@ -411,7 +411,7 @@ def reload_modules(sources: Sequence[ModuleSource]) -> ReloadReport:
     named_kernels = dict(jit_functions)
 
     def restore_namespaces() -> None:
-        for module, namespace in zip(modules, saved):
+        for module, namespace in zip(modules, saved, strict=True):
             module.__dict__.clear()
             module.__dict__.update(namespace)
         registry.restore(registered)
@@ -423,7 +423,7 @@ def reload_modules(sources: Sequence[ModuleSource]) -> ReloadReport:
     imported = set(sys.modules)
     current = ""
     try:
-        for source, module, code in zip(sources, modules, codes):
+        for source, module, code in zip(sources, modules, codes, strict=True):
             current = source.name
             exec(code, module.__dict__)
     except BaseException as error:
@@ -448,14 +448,14 @@ def reload_modules(sources: Sequence[ModuleSource]) -> ReloadReport:
                 for source in sources
             },
         )
-        for module, namespace in zip(modules, saved):
+        for module, namespace in zip(modules, saved, strict=True):
             patcher.pair(module, namespace)
         patcher.apply()
-        for module, namespace in zip(modules, saved):
+        for module, namespace in zip(modules, saved, strict=True):
             patcher.remove_deleted(module, namespace)
         for module in modules:
             patcher.rebind(module.__dict__)
-        for module, namespace in zip(modules, saved):
+        for module, namespace in zip(modules, saved, strict=True):
             report.reset.extend(_reset_data(module, namespace))
         # A fresh import of a module importing a deleted definition fails; so does this reload.
         for module in modules:
@@ -583,7 +583,7 @@ class _Patcher:
             value.update(elements)
         else:
             elements = [item(element) for element in value]
-            if any(new is not old for new, old in zip(elements, value)):
+            if any(new is not old for new, old in zip(elements, value, strict=True)):
                 return type(value)(elements)
         return value
 
@@ -641,7 +641,9 @@ class _Patcher:
         state = {key: self._translate(value) for key, value in new.__dict__.items()}
         old.__dict__.clear()
         old.__dict__.update(state)
-        for old_cell, new_cell in zip(old.__closure__ or (), new.__closure__ or ()):
+        for old_cell, new_cell in zip(
+            old.__closure__ or (), new.__closure__ or (), strict=False
+        ):
             try:
                 value = new_cell.cell_contents
             except ValueError:
@@ -675,7 +677,7 @@ class _Patcher:
             function.__qualname__ = qualname
             function.__dict__.clear()
             function.__dict__.update(state)
-            for cell, value in zip(cells, values):
+            for cell, value in zip(cells, values, strict=True):
                 if value is not _MISSING:
                     cell.cell_contents = value
 
@@ -729,7 +731,7 @@ class _Patcher:
             return
         function = value
         for name, cell in zip(
-            function.__code__.co_freevars, function.__closure__ or ()
+            function.__code__.co_freevars, function.__closure__ or (), strict=False
         ):
             if name != "__class__":
                 continue

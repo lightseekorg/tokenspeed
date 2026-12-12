@@ -474,7 +474,7 @@ def _cutlass_dsl_version() -> str:
         return ""
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _file_digest(path: str) -> str:
     with open(path, "rb") as source:
         return hashlib.sha256(source.read()).hexdigest()

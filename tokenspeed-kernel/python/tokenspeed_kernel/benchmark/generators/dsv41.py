@@ -48,9 +48,9 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "prepare_dsv41_dense_prefill",
     "prepare_dsv41_index_topk",
     "prepare_dsv41_selected_attention",
-    "prepare_dsv41_dense_prefill",
 ]
 
 

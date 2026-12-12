@@ -72,26 +72,26 @@ def _create_per_token_group_quant_fp8_output_scale(
 
 
 __all__ = [
-    "TrtllmAllGatherState",
-    "TrtllmAllGatherQuantState",
-    "TrtllmReduceScatterState",
-    "trtllm_allgather",
-    "trtllm_allgather_fp8_quantize",
-    "trtllm_reduce_scatter",
+    "MNNVL_TWOSHOT_MAX_TOKEN",
     "AllReduceFusionPattern",
+    "TrtllmAllGatherQuantState",
+    "TrtllmAllGatherState",
+    "TrtllmReduceScatterState",
     "allgather_dual_rmsnorm",
     "allreduce_residual_rmsnorm",
     "allreduce_sandwich_rmsnorm",
+    "armed_workspace_hidden_dim",
+    "ensure_workspace_initialized",
+    "group_spans_nodes",
     "reducescatter_residual_rmsnorm",
+    "trtllm_allgather",
+    "trtllm_allgather_fp8_quantize",
     "trtllm_allreduce_fusion",
     "trtllm_create_ipc_workspace_for_all_reduce_fusion",
+    "trtllm_reduce_scatter",
     "trtllm_workspace_all_gather",
     "trtllm_workspace_all_gather_serves",
     "trtllm_workspace_allreduce",
-    "group_spans_nodes",
-    "armed_workspace_hidden_dim",
-    "ensure_workspace_initialized",
-    "MNNVL_TWOSHOT_MAX_TOKEN",
 ]
 
 platform = current_platform()
@@ -182,7 +182,7 @@ if current_platform().is_nvidia:
             ):
                 return False
             return hasattr(_load_trtllm_comm_module(), "trtllm_mnnvl_allreduce_fusion")
-        except Exception as exc:  # noqa: BLE001 - capability probe must not raise
+        except Exception as exc:
             logger.debug(f"mnnvl capability probe failed: {exc!s}")
             return False
 
@@ -215,7 +215,7 @@ if current_platform().is_nvidia:
             workspace = trtllm_create_mnnvl_workspace_for_all_reduce_fusion(
                 rank, world_size, max_token_num, hidden_dim, group=group
             )
-        except Exception as exc:  # noqa: BLE001 - fall back to the IPC path
+        except Exception as exc:
             logger.warning(f"mnnvl workspace creation failed, using IPC: {exc!s}")
 
         ok = torch.tensor(
@@ -266,7 +266,7 @@ if current_platform().is_nvidia:
             workspace = create_all_reduce_workspace(
                 group=group, hidden_size=hidden_dim, max_num_tokens=max_token_num
             )
-        except Exception as exc:  # noqa: BLE001 - voted on below
+        except Exception as exc:
             logger.warning(f"plain BT all-reduce creation failed: {exc!s}")
         ok = torch.tensor(
             [int(workspace is not None)], dtype=torch.int32, device=device
@@ -299,7 +299,7 @@ if current_platform().is_nvidia:
             names = [None] * world
             dist.all_gather_object(names, socket.gethostname(), group=group)
             return len(set(names)) > 1
-        except Exception:  # noqa: BLE001 -- no distributed context: single node
+        except Exception:
             return False
 
     def group_spans_nodes(group: dist.ProcessGroup) -> bool:
@@ -672,7 +672,7 @@ if current_platform().is_nvidia:
 
     def get_num_tokens_per_rank(world_size: int, total_tokens_in_group: int) -> list:
         token_list_in_group = []
-        for rank in range(0, world_size):
+        for rank in range(world_size):
             num_tokens_per_rank = total_tokens_in_group // world_size + (
                 1 if (rank < total_tokens_in_group % world_size) else 0
             )
@@ -765,7 +765,7 @@ if current_platform().is_nvidia:
             return False
         manager = _manager_for_group(group)
         ws = manager.mnnvl_workspace
-        if (
+        return not (
             not manager.initialized
             or manager.world_size not in _MNNVL_SUPPORTED_WORLD_SIZES
             or manager.use_fp32_lamport
@@ -778,9 +778,7 @@ if current_platform().is_nvidia:
                 AllReduceFusionPattern.kAllReduce,
                 use_oneshot=ws.resolve_use_oneshot(x.shape[0], None, x.shape[1]),
             )
-        ):
-            return False
-        return True
+        )
 
     def allreduce_mhc_post_norm(
         x: torch.Tensor,
@@ -1506,14 +1504,14 @@ if current_platform().is_nvidia:
                 AllReduceFusionPattern.kARSandwichResidualRMSNorm,
                 use_oneshot=use_oneshot,
             )
-            for (start, stop), use_oneshot in zip(slices, strategies)
+            for (start, stop), use_oneshot in zip(slices, strategies, strict=True)
         ):
             return None
         _mark_captured(manager, mnnvl)
         norm_out = torch.empty_like(input_tensor) if norm_out_bf16 else None
         residual_out = torch.empty_like(residual)
         # Rows are independent: a call above the workspace launches per row slice.
-        for (start, stop), use_oneshot in zip(slices, strategies):
+        for (start, stop), use_oneshot in zip(slices, strategies, strict=True):
             fp8_kwargs = (
                 {}
                 if token_fp8_out is None

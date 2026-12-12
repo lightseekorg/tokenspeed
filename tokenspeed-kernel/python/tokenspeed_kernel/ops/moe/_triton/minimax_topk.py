@@ -20,8 +20,6 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 import torch
 from tokenspeed_kernel._triton import tl, triton
 
@@ -121,12 +119,12 @@ def _biased_grouped_topk_reference(
     correction_bias: torch.Tensor,
     topk: int,
     renormalize: bool,
-    num_expert_group: Optional[int] = None,
-    topk_group: Optional[int] = None,
+    num_expert_group: int | None = None,
+    topk_group: int | None = None,
     num_fused_shared_experts: int = 0,
-    routed_scaling_factor: Optional[float] = 1.0,
-    num_token_non_padded: Optional[torch.Tensor] = None,
-    logical_to_physical_map: Optional[torch.Tensor] = None,
+    routed_scaling_factor: float | None = 1.0,
+    num_token_non_padded: torch.Tensor | None = None,
+    logical_to_physical_map: torch.Tensor | None = None,
 ):
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
     assert (
@@ -155,7 +153,7 @@ def _biased_grouped_topk_reference(
         tmp_scores,
         k=topk,
         dim=-1,
-        sorted=(True if num_fused_shared_experts > 0 else False),
+        sorted=num_fused_shared_experts > 0,
     )
     topk_weights = scores.gather(1, topk_ids)
 
@@ -194,12 +192,12 @@ def minimax_biased_grouped_topk(
     correction_bias: torch.Tensor,
     topk: int,
     renormalize: bool,
-    num_expert_group: Optional[int] = None,
-    topk_group: Optional[int] = None,
+    num_expert_group: int | None = None,
+    topk_group: int | None = None,
     num_fused_shared_experts: int = 0,
-    routed_scaling_factor: Optional[float] = 1.0,
-    num_token_non_padded: Optional[torch.Tensor] = None,
-    logical_to_physical_map: Optional[torch.Tensor] = None,
+    routed_scaling_factor: float | None = 1.0,
+    num_token_non_padded: torch.Tensor | None = None,
+    logical_to_physical_map: torch.Tensor | None = None,
     weights_dtype: torch.dtype = torch.float32,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):

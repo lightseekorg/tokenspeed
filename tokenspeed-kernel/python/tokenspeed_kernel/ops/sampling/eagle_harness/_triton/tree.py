@@ -117,7 +117,7 @@ def _work_deltas_kernel(
         pa = tl.zeros([THREADS], dtype=tl.int32)
         pb = tl.zeros([THREADS], dtype=tl.int32)
         total = tl.zeros([THREADS], dtype=tl.float32)
-        for _ in range(0, k):
+        for _ in range(k):
             va = tl.load(head + pa, mask=live & (pa < node_count), other=0.0)
             vb = tl.load(tail + pb, mask=live & (pb < j), other=0.0)
             take_a = va >= vb

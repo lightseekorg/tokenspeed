@@ -94,10 +94,7 @@ def tolerance(
         raise ValueError("GEMM tolerance requires K or inputs['A']")
 
     base = _ATOL[dtype]
-    if dtype in _OUTPUT_CAST_BOUND_DTYPES:
-        scale = 1.0
-    else:
-        scale = math.sqrt(max(K, 1) / 128.0)
+    scale = 1.0 if dtype in _OUTPUT_CAST_BOUND_DTYPES else math.sqrt(max(K, 1) / 128.0)
     if acc_dtype != torch.float32:
         scale *= 8.0
     atol = base * scale

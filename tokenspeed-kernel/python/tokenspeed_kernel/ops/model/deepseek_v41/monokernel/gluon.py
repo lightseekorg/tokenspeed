@@ -190,7 +190,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         if tail is not None:
             _require(tail["rms_eps"] == _dsv41_layer.RMS_EPS, "next norm's rms_eps")
             tail = (tail["hc_fn"], tail["hc_scale"], tail["hc_base"], tail["norm"])
-            for tensor, like in zip(tail, (fn, scale, base, norm)):
+            for tensor, like in zip(tail, (fn, scale, base, norm), strict=True):
                 _require(
                     tensor.dtype == like.dtype
                     and tensor.shape == like.shape
@@ -206,7 +206,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         entry = (t.get("front") or {}).get("entry")
         if entry is not None:
             entry = (entry["hc_fn"], entry["hc_scale"], entry["hc_base"], entry["norm"])
-            for tensor, like in zip(entry, (fn, scale, base, norm)):
+            for tensor, like in zip(entry, (fn, scale, base, norm), strict=True):
                 _require(
                     tensor.dtype == like.dtype
                     and tensor.shape == like.shape

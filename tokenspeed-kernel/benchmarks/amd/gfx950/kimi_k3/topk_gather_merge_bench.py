@@ -176,7 +176,7 @@ def main():
                 rows, rank, device, band
             )
 
-            def stage():
+            def stage(rows=rows, scores=scores):
                 # The current path reads the scores in the pull buffer, where
                 # the query-only pull writes the query.
                 pull.input(rows * TOPK * 4).view(torch.float32).view(rows, TOPK).copy_(

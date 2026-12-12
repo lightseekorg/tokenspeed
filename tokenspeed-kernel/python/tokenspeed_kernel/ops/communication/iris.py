@@ -27,7 +27,7 @@ Fusions can explicitly reuse those buffers when their execution is ordered.
 
 import logging
 import math
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -503,7 +503,7 @@ def create_iris_state(
     Returns:
         A prepared operation. Its implementations own storage and synchronization.
     """
-    assert type(group) == dist.ProcessGroup
+    assert type(group) is dist.ProcessGroup
     assert dist.is_initialized() and _platform.is_amd
     if min(staged_max_numel, producer_direct_max_numel) < 0:
         raise ValueError("Iris all-reduce capacities must be non-negative")
@@ -874,7 +874,7 @@ def fp8_group_quantize_into(
     )
 
 
-class IrisAllReduceResidualRMSNorm(object):
+class IrisAllReduceResidualRMSNorm:
     """Fused all-reduce, residual add and RMSNorm of one group and width.
 
     Where the row-owned Lamport kernel serves the group and width (gfx950,
@@ -893,11 +893,11 @@ class IrisAllReduceResidualRMSNorm(object):
         hidden_dim: int,
         dtype: torch.dtype = torch.bfloat16,
         heap_size: int | None = None,
-        device: torch.device = None,
+        device: torch.device | None = None,
         persistent: bool = False,
     ) -> None:
         assert (
-            type(group) == dist.ProcessGroup
+            type(group) is dist.ProcessGroup
         ), f"Expected dist.ProcessGroup, got {type(group)}"
         assert dist.is_initialized(), (
             "torch.distributed must be initialized before constructing "
@@ -922,7 +922,7 @@ class IrisAllReduceResidualRMSNorm(object):
         from tokenspeed_kernel.ops.communication._iris import get_or_create_context
 
         self._ctx = get_or_create_context(heap_size=heap_size)
-        self._row_owned: "LamportResidualRMSNorm | None" = self._prepare_row_owned()
+        self._row_owned: LamportResidualRMSNorm | None = self._prepare_row_owned()
         self._input_buf: torch.Tensor | None = None
         self._lamport = None
         if self._row_owned is None:
@@ -1042,7 +1042,7 @@ class IrisAllReduceResidualRMSNorm(object):
         *,
         fp8_out: torch.Tensor | None = None,
         fp8_scales_out: torch.Tensor | None = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """``fused`` on the MoE finalize of each rank's deferred routes.
 
         The row-owned kernel computes each rank's partial from its routes as
@@ -1090,7 +1090,7 @@ class IrisAllReduceResidualRMSNorm(object):
         *,
         fp8_out: torch.Tensor | None = None,
         fp8_scales_out: torch.Tensor | None = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(rmsnorm(all_reduce(input) + residual), the new residual)``.
 
         ``fp8_out`` (FP8 E4M3 ``[tokens, hidden]``) and ``fp8_scales_out``
@@ -1167,7 +1167,7 @@ class IrisAllReduceResidualRMSNorm(object):
         eps: float,
         norm_out: torch.Tensor,
         residual_out: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """``fused`` without the row-owned kernel, into its outputs.
 
         Rows of up to the sentinel mailbox's capacity reduce through it, then
@@ -1268,7 +1268,7 @@ def create_iris_ar_rmsnorm_state(
     hidden_dim: int,
     dtype: torch.dtype = torch.bfloat16,
     heap_size: int | None = None,
-    device: torch.device = None,
+    device: torch.device | None = None,
     persistent: bool = False,
 ) -> "IrisAllReduceResidualRMSNorm":
     return IrisAllReduceResidualRMSNorm(
@@ -1294,7 +1294,7 @@ def iris_moe_combine_allreduce_residual_rmsnorm(
     *,
     fp8_out: torch.Tensor | None = None,
     fp8_scales_out: torch.Tensor | None = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     return state.fused_moe_combine(
         route_outputs,
         route_weights,
@@ -1318,7 +1318,7 @@ def iris_allreduce_residual_rmsnorm(
     *,
     fp8_out: torch.Tensor | None = None,
     fp8_scales_out: torch.Tensor | None = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     return state.fused(
         input_tensor=input_tensor,
         residual=residual,

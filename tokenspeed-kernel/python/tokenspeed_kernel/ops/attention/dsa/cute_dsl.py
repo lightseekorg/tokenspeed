@@ -687,7 +687,7 @@ def decode_front_rows_supported(
             and t.dtype == torch.bfloat16
             and t.is_cuda
             and t.stride(1) == 1
-            for t, width in zip(tensors, widths)
+            for t, width in zip(tensors, widths, strict=True)
         )
         and all(t.stride(0) % 8 == 0 and t.data_ptr() % 16 == 0 for t in tensors[:2])
         and index_key.stride(0) % 4 == 0

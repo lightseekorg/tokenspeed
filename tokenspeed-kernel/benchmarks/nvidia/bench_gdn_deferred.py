@@ -163,7 +163,8 @@ def run(args):
         "execution": args.execution,
         "measurements": {},
     }
-    for defer in (False, True):
+
+    def _measure_mode(defer: bool) -> dict[str, float]:
         backend = GdnAttnBackend(
             attn_config,
             spec,
@@ -387,6 +388,10 @@ def run(args):
                 2 * state_bytes / layers / (single * 1e6)
             )
             backend.materialize_recurrent_state(None)
+        return measurements
+
+    for defer in (False, True):
+        measurements = _measure_mode(defer)
         result["measurements"]["deferred" if defer else "immediate"] = measurements
         print(json.dumps(result, indent=2), flush=True)
     if args.output is not None:

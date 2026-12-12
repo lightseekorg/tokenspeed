@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Callable
+from collections.abc import Callable
 
 import torch
 from tokenspeed_kernel.platform import (
@@ -83,7 +83,7 @@ if _cluster_arch():
         )
 
         _CUTE_AVAILABLE = True
-    except Exception as error:  # noqa: BLE001 - a DSL skew must not take Triton down
+    except Exception as error:
         logger.warning(
             "Gated residual cluster kernel unavailable; using Triton: %s",
             error,
@@ -144,11 +144,14 @@ def cluster_boundary_supported(
     if branch_sentinel is None:
         if branch.shape != stream.shape or branch_ranks != 1:
             return False
-    elif branch.ndim != 3 or branch_ranks < 1 or branch.shape[1] != rows:
-        return False
-    elif branch.shape[0] * branch.shape[2] != width * branch_ranks:
-        return False
-    elif not _power_of_two(branch.shape[2]) or _mailbox_capacity(branch) < rows:
+    elif (
+        branch.ndim != 3
+        or branch_ranks < 1
+        or branch.shape[1] != rows
+        or branch.shape[0] * branch.shape[2] != width * branch_ranks
+        or not _power_of_two(branch.shape[2])
+        or _mailbox_capacity(branch) < rows
+    ):
         return False
     # A mailbox needs whole 32-bit words per thread, within one block.
     quantum = CLUSTER_CTAS * CTA_THREADS * (1 if branch_sentinel is None else 2)

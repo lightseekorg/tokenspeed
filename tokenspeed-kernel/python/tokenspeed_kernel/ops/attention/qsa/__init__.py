@@ -86,7 +86,7 @@ def _blockscaled_signature_and_scales(
         )
     else:
         signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return signature, {"q_scale": q_scale, "k_scale": k_scale, "v_scale": v_scale}
 
 
 LSE_LN = math.log2(math.e)
@@ -1215,18 +1215,21 @@ def qwen4_exp_qsa_block_topk(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.attention.qsa.cuda  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.qsa.triton  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.qsa.cute_dsl  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.qsa.flashinfer  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.qsa.flashinfer_prims  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.qsa.flashinfer_sparse  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.qsa.cuda  # noqa: E402
+import tokenspeed_kernel.ops.attention.qsa.triton  # noqa: E402
+import tokenspeed_kernel.ops.attention.qsa.cute_dsl  # noqa: E402
+import tokenspeed_kernel.ops.attention.qsa.flashinfer  # noqa: E402
+import tokenspeed_kernel.ops.attention.qsa.flashinfer_prims  # noqa: E402
+import tokenspeed_kernel.ops.attention.qsa.flashinfer_sparse  # noqa: E402
 import tokenspeed_kernel.ops.attention.qsa.gluon  # noqa: E402,F401
 
 # isort: on
 
 
 __all__ = [
+    "QSASparseMetadata",
+    "QSATopKAutoPlan",
+    "QSAWorkspace",
     "qsa_bf16_kv_scratch",
     "qsa_bf16_scratch_pages",
     "qsa_block_prefill_if_supported",
@@ -1235,9 +1238,6 @@ __all__ = [
     "qsa_block_topk_stream",
     "qsa_prefill_reads_fp8_cache",
     "qsa_sparse_attention",
-    "QSASparseMetadata",
-    "QSATopKAutoPlan",
-    "QSAWorkspace",
     "qwen4_exp_qsa_block_topk",
     "qwen4_exp_qsa_block_topk_auto_plan",
     "qwen4_exp_qsa_block_topk_check_plan",

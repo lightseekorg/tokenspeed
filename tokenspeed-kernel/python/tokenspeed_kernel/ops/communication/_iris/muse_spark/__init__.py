@@ -665,7 +665,7 @@ class MuseIrisState:
         local_elements = triton.cdiv(rows, self.world_size) * _MUSE_BOUNDARY_WIDTH
         return (
             self.row_boundary_supported
-            and _MUSE_OWNED_MIN_ROWS <= rows
+            and rows >= _MUSE_OWNED_MIN_ROWS
             and rows * _MUSE_BOUNDARY_WIDTH <= self.all_reduce.producer_direct_max_numel
             and local_elements <= self.all_reduce.producer_pull.scratch.numel()
             and self.all_reduce.producer_direct_max_numel // 2 + local_elements
@@ -1294,16 +1294,16 @@ class MuseIrisState:
             self.all_reduce.peers.addresses[: self.world_size],
             rows,
         )
-        options = dict(
-            RANK=self.all_reduce.rank_in_group,
-            SLICE_WORDS=slice_width // 8,
-            PANEL_WORDS=slice_width // 4,
-            FLAG_ROWS=_MUSE_INTERMEDIATE_GATHER_PROGRAMS,
-            BLOCK=1024,
-            NUM_WARPS=4,
-            num_warps=4,
-            WAIT_VMEM=self._arch.wait_vmem,
-        )
+        options = {
+            "RANK": self.all_reduce.rank_in_group,
+            "SLICE_WORDS": slice_width // 8,
+            "PANEL_WORDS": slice_width // 4,
+            "FLAG_ROWS": _MUSE_INTERMEDIATE_GATHER_PROGRAMS,
+            "BLOCK": 1024,
+            "NUM_WARPS": 4,
+            "num_warps": 4,
+            "WAIT_VMEM": self._arch.wait_vmem,
+        }
         if compile_only:
             kernel.warmup(*args, grid=(1,), **options)
         else:
@@ -1333,17 +1333,17 @@ class MuseIrisState:
             self.all_reduce.peers.addresses[: self.world_size],
             rows,
         )
-        options = dict(
-            RANK=self.all_reduce.rank_in_group,
-            WIDTH=_MUSE_ROUTE_WIDTH,
-            EPS=eps,
-            WEIGHT_OFFSET=weight_offset,
-            FLAG_ROWS=_MUSE_COLUMN_NORM_PROGRAMS,
-            NUM_WARPS=4,
-            num_warps=4,
-            WAIT_STORES=self._arch.wait_stores,
-            WAIT_VMEM=self._arch.wait_vmem,
-        )
+        options = {
+            "RANK": self.all_reduce.rank_in_group,
+            "WIDTH": _MUSE_ROUTE_WIDTH,
+            "EPS": eps,
+            "WEIGHT_OFFSET": weight_offset,
+            "FLAG_ROWS": _MUSE_COLUMN_NORM_PROGRAMS,
+            "NUM_WARPS": 4,
+            "num_warps": 4,
+            "WAIT_STORES": self._arch.wait_stores,
+            "WAIT_VMEM": self._arch.wait_vmem,
+        }
         if compile_only:
             kernel.warmup(*args, grid=(1,), **options)
         else:
@@ -1835,23 +1835,23 @@ class MuseIrisState:
             self.boundary_epochs,
             self.all_reduce.peers.addresses[: self.world_size],
         )
-        options = dict(
-            RANK=self.all_reduce.rank_in_group,
-            WORLD_SIZE=self.all_reduce.world_size,
-            WIDTH=branch.shape[1],
-            MAX_ROWS=self.boundary_max_rows,
-            POST_EPS=post_eps,
-            POST_WEIGHT_OFFSET=post_weight_offset,
-            PRE_EPS=pre_eps,
-            PRE_WEIGHT_OFFSET=pre_weight_offset,
-            POST_HAS_WEIGHT=post_weight is not None,
-            SENDERS=_MUSE_BOUNDARY_SENDERS,
-            ROTATE_PEERS=rotate_peers,
-            ELEMENTS_PER_THREAD=8,
-            NUM_WARPS=16,
-            PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
-            num_warps=16,
-        )
+        options = {
+            "RANK": self.all_reduce.rank_in_group,
+            "WORLD_SIZE": self.all_reduce.world_size,
+            "WIDTH": branch.shape[1],
+            "MAX_ROWS": self.boundary_max_rows,
+            "POST_EPS": post_eps,
+            "POST_WEIGHT_OFFSET": post_weight_offset,
+            "PRE_EPS": pre_eps,
+            "PRE_WEIGHT_OFFSET": pre_weight_offset,
+            "POST_HAS_WEIGHT": post_weight is not None,
+            "SENDERS": _MUSE_BOUNDARY_SENDERS,
+            "ROTATE_PEERS": rotate_peers,
+            "ELEMENTS_PER_THREAD": 8,
+            "NUM_WARPS": 16,
+            "PEER_SIGNAL_STORE_CACHE": self._arch.peer_signal_store,
+            "num_warps": 16,
+        }
         if compile_only:
             kernel.warmup(*args, grid=(1,), **options)
         else:
@@ -1903,22 +1903,22 @@ class MuseIrisState:
             self.twoshot_boundary_peers,
             rows,
         )
-        options = dict(
-            RANK=self.all_reduce.rank_in_group,
-            WORLD_SIZE=self.world_size,
-            WIDTH=_MUSE_BOUNDARY_WIDTH,
-            MAX_SHARD_ELEMENTS=self.twoshot_boundary_region.shape[-1],
-            MAX_LOCAL_ROWS=self.twoshot_boundary_max_rows // self.world_size,
-            POST_EPS=post_eps,
-            PRE_EPS=pre_eps,
-            PRE_WEIGHT_OFFSET=pre_weight_offset,
+        options = {
+            "RANK": self.all_reduce.rank_in_group,
+            "WORLD_SIZE": self.world_size,
+            "WIDTH": _MUSE_BOUNDARY_WIDTH,
+            "MAX_SHARD_ELEMENTS": self.twoshot_boundary_region.shape[-1],
+            "MAX_LOCAL_ROWS": self.twoshot_boundary_max_rows // self.world_size,
+            "POST_EPS": post_eps,
+            "PRE_EPS": pre_eps,
+            "PRE_WEIGHT_OFFSET": pre_weight_offset,
             # One 16-wave program normalizes a whole row in the Triton
             # boundary's reduce layout (16 warps), which keeps the norms' bits.
-            ELEMENTS_PER_THREAD=_MUSE_BOUNDARY_WIDTH // (64 * 16),
-            NUM_WARPS=16,
-            PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
-            num_warps=16,
-        )
+            "ELEMENTS_PER_THREAD": _MUSE_BOUNDARY_WIDTH // (64 * 16),
+            "NUM_WARPS": 16,
+            "PEER_SIGNAL_STORE_CACHE": self._arch.peer_signal_store,
+            "num_warps": 16,
+        }
         if compile_only:
             kernel.warmup(*args, grid=(1,), **options)
         else:
@@ -2334,7 +2334,7 @@ class MuseIrisState:
             current_platform().is_cdna4
             and self.world_size in (4, 8)
             and self.all_reduce.dtype == torch.bfloat16
-            and 0 < num_tokens
+            and num_tokens > 0
             and (
                 num_tokens <= 16
                 or (
@@ -2633,16 +2633,16 @@ class MuseIrisState:
             self.reduction.lamport_peer_addresses[: self.world_size],
             rows,
         )
-        options = dict(
-            RANK=self.all_reduce.rank_in_group,
-            WIDTH=_MUSE_ROUTE_WIDTH,
-            EPS=eps,
-            WEIGHT_OFFSET=weight_offset,
-            MAX_ELEMENTS=self.reduction.lamport_capacity,
-            PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
-            WAIT_STORES=self._arch.wait_stores,
-            num_warps=8,
-        )
+        options = {
+            "RANK": self.all_reduce.rank_in_group,
+            "WIDTH": _MUSE_ROUTE_WIDTH,
+            "EPS": eps,
+            "WEIGHT_OFFSET": weight_offset,
+            "MAX_ELEMENTS": self.reduction.lamport_capacity,
+            "PEER_SIGNAL_STORE_CACHE": self._arch.peer_signal_store,
+            "WAIT_STORES": self._arch.wait_stores,
+            "num_warps": 8,
+        }
         if compile_only:
             kernel.warmup(*args, grid=(1,), **options)
         else:

@@ -309,9 +309,7 @@ def v2_buffers_ready(
     )
     if (kv_splits, H, D, q.device.index, B, prediction) not in _WORKSPACES:
         return False
-    if (B, page_table.stride(0), q.device.index) not in _OFFSETS:
-        return False
-    return True
+    return (B, page_table.stride(0), q.device.index) in _OFFSETS
 
 
 def is_compiled_for_v2(

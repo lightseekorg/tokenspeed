@@ -27,8 +27,6 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
-    dense_tensor_format,
-    format_signature,
     format_signatures,
 )
 
@@ -175,9 +173,8 @@ def _rmsnorm(
     width = x.shape[-1]
     if not x.is_cuda:
         raise ValueError("x must be a GPU tensor")
-    if weight is not None:
-        if weight.shape != (width,) or weight.device != x.device:
-            raise ValueError("weight must be colocated and match x's final dimension")
+    if weight is not None and (weight.shape != (width,) or weight.device != x.device):
+        raise ValueError("weight must be colocated and match x's final dimension")
     if out_dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError("out_dtype must be BF16, FP16 or FP32")
     values = x.contiguous()

@@ -448,14 +448,14 @@ def triton_mamba2_chunk_scan(
     )
     low, high = dt_limit
     cu_chunks = chunk_metadata.cu_chunk_seqlens
-    blocks = dict(
-        HEAD_DIM=head_dim,
-        D_STATE=d_state,
-        HEADS_PER_GROUP=num_heads // B.shape[1],
-        BLOCK_P=_dot_block(head_dim),
-        BLOCK_N=_dot_block(d_state),
-        BLOCK_K=_SSD_BLOCK_K,
-    )
+    blocks = {
+        "HEAD_DIM": head_dim,
+        "D_STATE": d_state,
+        "HEADS_PER_GROUP": num_heads // B.shape[1],
+        "BLOCK_P": _dot_block(head_dim),
+        "BLOCK_N": _dot_block(d_state),
+        "BLOCK_K": _SSD_BLOCK_K,
+    }
     block_m = min(_SSD_BLOCK_M, chunk)
     _ssd_chunk_state_kernel[(num_chunks, num_heads)](
         x,
@@ -672,14 +672,15 @@ def _mamba2_verify_scan_kernel(
         Bv = B_next.to(tl.float32)
         Cv = C_next.to(tl.float32)
         if HAS_PARENT_INDICES and t > 0:
-            parent = parent_next
+            # Defined on iteration t - 1 during tl.static_range unrolling.
+            parent = parent_next  # noqa: F821
         if t + 1 < T:
             x_next = tl.load(x_row + (t + 1) * stride_x_t, mask=mask_m, other=0.0)
             dt_next = tl.load(dt_row + (t + 1) * stride_dt_t)
             B_next = tl.load(B_row + (t + 1) * stride_B_t, mask=mask_n, other=0.0)
             C_next = tl.load(C_row + (t + 1) * stride_C_t, mask=mask_n, other=0.0)
             if HAS_PARENT_INDICES:
-                parent_next = tl.load(parents_row + t + 1)
+                parent_next = tl.load(parents_row + t + 1)  # noqa: F841
         if HAS_PARENT_INDICES and t > 0:
             if parent != t - 1:
                 # Rebuild the parent's state: its staged row, else replay its ancestors over the read state.

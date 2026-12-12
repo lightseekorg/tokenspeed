@@ -598,12 +598,12 @@ def _merged(
     ranks = pairs.shape[0]
     if ranks & (ranks - 1):
         raise ValueError(f"sonic merges a power-of-two count of ranks, got {ranks}")
-    return dict(
-        cand_ptr=pairs,
-        ranks=ranks,
-        stride_mr=pairs.stride(0),
-        stride_mb=pairs.stride(1),
-    )
+    return {
+        "cand_ptr": pairs,
+        "ranks": ranks,
+        "stride_mr": pairs.stride(0),
+        "stride_mb": pairs.stride(1),
+    }
 
 
 def _draw(

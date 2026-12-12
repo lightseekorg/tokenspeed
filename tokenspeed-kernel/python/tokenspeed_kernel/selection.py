@@ -23,10 +23,11 @@ from __future__ import annotations
 import functools
 import logging
 import os
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Generator
+from typing import Any
 
 from tokenspeed_kernel.platform import PlatformInfo, current_platform
 from tokenspeed_kernel.plugins import list_plugins
@@ -36,23 +37,23 @@ from tokenspeed_kernel.signature import FormatSignature
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "NoKernelFoundError",
-    "SelectedKernel",
-    "KernelPlan",
-    "SelectionStrategy",
-    "ScoreBreakdown",
-    "SelectionOracle",
     "AutotuneParams",
+    "KernelPlan",
+    "NoKernelFoundError",
+    "ScoreBreakdown",
+    "SelectedKernel",
+    "SelectionOracle",
     "SelectionPolicy",
-    "select_kernel",
-    "resolve_kernel_override",
-    "set_selection_policy",
-    "register_oracle",
-    "kernel_override",
+    "SelectionStrategy",
     "explain_selection",
-    "spec_matches_traits",
+    "kernel_override",
     "ref_compatible_with_spec",
+    "register_oracle",
+    "resolve_kernel_override",
+    "select_kernel",
+    "set_selection_policy",
     "spec_matches_shape_traits",
+    "spec_matches_traits",
     "traits_problem_filter",
     "warmup_selection",
 ]
@@ -60,8 +61,6 @@ __all__ = [
 
 class NoKernelFoundError(RuntimeError):
     """Raised when no kernel matches the requested operation."""
-
-    pass
 
 
 class SelectedKernel:
@@ -578,12 +577,9 @@ def spec_matches_shape_traits(spec: KernelSpec, traits: dict[str, Any]) -> bool:
             return False
 
     problem_filters = spec.traits.get("problem_filter")
-    if problem_filters is not None and not any(
+    return problem_filters is None or any(
         problem_filter(traits) for problem_filter in problem_filters
-    ):
-        return False
-
-    return True
+    )
 
 
 def traits_problem_filter(
@@ -1091,9 +1087,8 @@ def explain_selection(
             if missing:
                 reasons.append(f"missing features: {', '.join(missing)}")
             min_arch_version = spec.capability.min_arch_version_for(platform.vendor)
-            if min_arch_version:
-                if not (platform.arch_version >= min_arch_version):
-                    reasons.append(f"arch mismatch (requires {min_arch_version})")
+            if min_arch_version and not (platform.arch_version >= min_arch_version):
+                reasons.append(f"arch mismatch (requires {min_arch_version})")
             if format_signature and not spec.supports_format_signature(
                 format_signature
             ):

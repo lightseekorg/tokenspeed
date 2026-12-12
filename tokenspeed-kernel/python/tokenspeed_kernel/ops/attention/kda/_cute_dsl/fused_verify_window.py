@@ -115,6 +115,13 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _unpack_bf16x4,
     _value_tile_rows,
 )
+from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
+    applied_length,
+    fake_retained_arguments,
+    retained_arguments,
+    retained_count,
+    retained_row,
+)
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 
 __all__ = [
@@ -134,15 +141,6 @@ WIDE_WINDOW_MAX_PAIRS = 192
 NORM_GROUPS = DIM // 32
 # TMEM columns a tensor-core product allocates (the hardware minimum; it uses at most 32).
 PRODUCT_TMEM_COLUMNS = 32
-
-
-from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
-    applied_length,
-    fake_retained_arguments,
-    retained_arguments,
-    retained_count,
-    retained_row,
-)
 
 
 @dsl_user_op
@@ -499,9 +497,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         self.history_channel_start = None
         if self.copy_records:
             pass
-        elif self.history_rows > 0 and value_tile_rows == 32:
-            self.history_channel_start = "gate"
-        elif self.use_tma_s0 and self.history_rows > 0:
+        elif self.history_rows > 0 and (value_tile_rows == 32 or self.use_tma_s0):
             self.history_channel_start = "gate"
         elif value_tile_rows == 64 and self.preload_history_us:
             self.history_channel_start = "rows"

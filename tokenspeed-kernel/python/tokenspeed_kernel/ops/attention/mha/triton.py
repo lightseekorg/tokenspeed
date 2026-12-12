@@ -18,9 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-
 import torch
-from tokenspeed_kernel.ops.attention.mha._triton.context import *  # noqa: F403
+from tokenspeed_kernel.ops.attention.mha._triton.context import (
+    context_attention_fwd as context_attention_fwd,
+)
 from tokenspeed_kernel.ops.attention.mha._triton.decode import (
     _triton_mha_decode_with_kvcache_impl,
 )
@@ -31,7 +32,12 @@ from tokenspeed_kernel.ops.attention.mha._triton.prefill import (
     _triton_mha_extend_with_kvcache_impl,
     _triton_mha_prefill_impl,
 )
-from tokenspeed_kernel.ops.attention.mha._triton.qkv_rotary import *  # noqa: F403
+from tokenspeed_kernel.ops.attention.mha._triton.qkv_rotary import (
+    packed_qkv_complex_rotary as packed_qkv_complex_rotary,
+)
+from tokenspeed_kernel.ops.attention.mha._triton.qkv_rotary import (
+    packed_qkv_neox_rotary as packed_qkv_neox_rotary,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -156,19 +162,19 @@ def triton_mha_extend_with_kvcache(
     )
 
 
-_DECODE = dict(
-    solution="triton",
-    signatures=format_signatures(
+_DECODE = {
+    "solution": "triton",
+    "signatures": format_signatures(
         ("q", "k_cache", "v_cache"), "dense", _PORTABLE_DTYPES
     ),
-    traits={
+    "traits": {
         "logit_cap": frozenset({False, True}),
         "return_lse": frozenset({False, True}),
         "sinks": frozenset({False, True}),
         "sliding_window": frozenset({False, True}),
         "window_sink": frozenset({False, True}),
     },
-)
+}
 
 
 @register_kernel(

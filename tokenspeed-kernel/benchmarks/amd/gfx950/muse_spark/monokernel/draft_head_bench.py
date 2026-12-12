@@ -77,22 +77,22 @@ def worker(rank: int, port: int, args) -> None:
         inputs.HEAD_SCALE,
         inputs.HEAD_SOFTCAP,
     )
-    outs = dict(
-        anchor=torch.empty(1, dtype=torch.int64, device=device),
-        cand_ids=torch.empty(
+    outs = {
+        "anchor": torch.empty(1, dtype=torch.int64, device=device),
+        "cand_ids": torch.empty(
             draft_head.STEPS, inputs.HEAD_TOPK, dtype=torch.int64, device=device
         ),
-        unary=torch.empty(
+        "unary": torch.empty(
             draft_head.STEPS, inputs.HEAD_TOPK, dtype=torch.float32, device=device
         ),
-        scores=torch.empty(
+        "scores": torch.empty(
             draft_head.STEPS,
             inputs.HEAD_TOPK,
             inputs.HEAD_TOPK,
             dtype=torch.float32,
             device=device,
         ),
-    )
+    }
     first = anchor.to(torch.int32)
     step = torch.full((1,), 1, dtype=torch.int32, device=device)
 

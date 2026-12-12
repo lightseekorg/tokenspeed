@@ -1321,7 +1321,7 @@ def _top_k_top_p_qrita_gumbel_kernel(
             # which the compiler does not synchronize. Barrier every hand-off:
             # here, so the previous row's reads finish before it is rewritten.
             tl.debug_barrier()
-            for i in range(0, num_tiles):
+            for i in range(num_tiles):
                 offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
                 mask_n = offs_n < vocab_size
                 logits_blk = tl.load(
@@ -1380,7 +1380,7 @@ def _top_k_top_p_qrita_gumbel_kernel(
                     min_larger_1 = float("inf")
                     num_min_larger_1 = tl.zeros((), dtype=tl.uint32)
 
-                    for i in range(0, search_iters):
+                    for i in range(search_iters):
                         offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(0, BLOCK_SIZE_TRUNC)
                         mask_n_2 = offs_n < search_range
                         logits_blk2 = tl.load(
@@ -1445,7 +1445,7 @@ def _top_k_top_p_qrita_gumbel_kernel(
                     min_larger_1 = float("inf")
                     num_min_larger_1 = tl.zeros((), dtype=tl.uint32)
 
-                    for i in range(0, num_tiles):
+                    for i in range(num_tiles):
                         offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
                         mask_n = offs_n < vocab_size
                         logits_blk2 = tl.load(
@@ -1515,7 +1515,7 @@ def _top_k_top_p_qrita_gumbel_kernel(
                 )
 
                 if num_outliers > k:
-                    for i in range(0, search_iters):
+                    for i in range(search_iters):
                         offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(0, BLOCK_SIZE_TRUNC)
                         mask_n_2 = offs_n < search_range
                         probs_blk = tl.load(
@@ -1539,7 +1539,7 @@ def _top_k_top_p_qrita_gumbel_kernel(
                         probs_blk = tl.exp(probs_blk - max_logit)
                         sum_exp_logits += tl.sum(probs_blk)
 
-                    for i in range(0, search_iters):
+                    for i in range(search_iters):
                         offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(0, BLOCK_SIZE_TRUNC)
                         mask_n_2 = offs_n < search_range
                         probs_blk = tl.load(
@@ -1550,7 +1550,7 @@ def _top_k_top_p_qrita_gumbel_kernel(
                         tl.store(buffer_row + offs_n, probs_blk, mask=mask_n_2)
                 else:
                     num_kept = tl.zeros((), dtype=tl.uint32)
-                    for i in range(0, num_tiles):
+                    for i in range(num_tiles):
                         offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
                         mask_n = offs_n < vocab_size
                         probs_blk = tl.load(
@@ -1583,7 +1583,7 @@ def _top_k_top_p_qrita_gumbel_kernel(
                         (num_outliers_2 + BLOCK_SIZE_TRUNC - 1) // BLOCK_SIZE_TRUNC,
                         tl.int32,
                     )
-                    for i in range(0, search_iters):
+                    for i in range(search_iters):
                         offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(0, BLOCK_SIZE_TRUNC)
                         mask_n_2 = offs_n < search_range
                         probs_blk = tl.load(
@@ -1611,7 +1611,7 @@ def _top_k_top_p_qrita_gumbel_kernel(
                     min_larger_1 = 1.0
                     num_min_larger_1 = tl.zeros((), dtype=tl.uint32)
 
-                    for i in range(0, search_iters):
+                    for i in range(search_iters):
                         offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(0, BLOCK_SIZE_TRUNC)
                         mask_n_2 = offs_n < search_range
                         probs_blk = tl.load(
@@ -1626,7 +1626,7 @@ def _top_k_top_p_qrita_gumbel_kernel(
                         min_larger_0 = tl.minimum(min_larger_0, tl.min(masked_larger_0))
                         min_larger_1 = tl.minimum(min_larger_1, tl.min(masked_larger_1))
 
-                    for i in range(0, search_iters):
+                    for i in range(search_iters):
                         offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(0, BLOCK_SIZE_TRUNC)
                         mask_n_2 = offs_n < search_range
                         probs_blk = tl.load(
@@ -1684,7 +1684,7 @@ def _top_k_top_p_qrita_gumbel_kernel(
         best_score = tl.full((), float("-inf"), tl.float32)
         best_id = tl.full((), 2147483647, tl.int32)
         num_kept = tl.zeros((), dtype=tl.uint32)
-        for i in range(0, num_tiles):
+        for i in range(num_tiles):
             offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask_n = offs_n < vocab_size
             logits_blk = tl.load(

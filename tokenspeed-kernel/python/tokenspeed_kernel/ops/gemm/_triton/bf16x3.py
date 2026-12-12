@@ -189,7 +189,7 @@ def _bf16x3_gemm_kernel(
         # One flat loop so the loads pipeline over num_stages. The drain is a
         # branch on the loop-carried ``part`` rather than ``acc + tl.dot(.., 0)``,
         # which Triton would fold into one MMA accumulator.
-        for i in range(0, KS // BK):
+        for i in range(KS // BK):
             part = _bf16x3_block(
                 x_desc, w_desc, a0, b0, k_begin + i * BK, part, N, SWAP
             )

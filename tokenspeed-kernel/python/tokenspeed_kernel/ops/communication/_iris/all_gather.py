@@ -163,20 +163,20 @@ class IrisAllGather:
             self.ready_flags,
             self.producer.peers.addresses,
         )
-        options = dict(
-            RANK=self.producer.peers.rank,
-            WORLD_SIZE=world_size,
-            LOCAL_WORDS=local_words,
-            LOCAL_HIDDEN_WORDS=local_hidden_size // elements_per_word,
-            TOTAL_HIDDEN_WORDS=local_hidden_size * world_size // elements_per_word,
-            BLOCK_WORDS=block_words,
-            NUM_WARPS=num_warps,
-            WORDS_PER_LANE=4,
-            INPUT_PUBLISHED=published_input,
-            PEER_PAYLOAD_LOAD_CACHE=policy.peer_payload_load,
-            PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
-            num_warps=num_warps,
-        )
+        options = {
+            "RANK": self.producer.peers.rank,
+            "WORLD_SIZE": world_size,
+            "LOCAL_WORDS": local_words,
+            "LOCAL_HIDDEN_WORDS": local_hidden_size // elements_per_word,
+            "TOTAL_HIDDEN_WORDS": local_hidden_size * world_size // elements_per_word,
+            "BLOCK_WORDS": block_words,
+            "NUM_WARPS": num_warps,
+            "WORDS_PER_LANE": 4,
+            "INPUT_PUBLISHED": published_input,
+            "PEER_PAYLOAD_LOAD_CACHE": policy.peer_payload_load,
+            "PEER_SIGNAL_STORE_CACHE": policy.peer_signal_store,
+            "num_warps": num_warps,
+        }
         return min(triton.cdiv(local_words, block_words), 84), args, options
 
     def warmup(self, local_hidden_size: int) -> None:

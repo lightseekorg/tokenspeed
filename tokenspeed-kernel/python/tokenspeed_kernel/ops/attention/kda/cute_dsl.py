@@ -442,7 +442,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         traits={
             # A bound, so callers that do not state the window never select it.
             "head_dim": frozenset({128}),
-            "head_dim": frozenset({128}),
             "spec_query_len_max": frozenset({1}),
             "paged_state": frozenset({True}),
             "recurrent_layout": frozenset({"v_major"}),

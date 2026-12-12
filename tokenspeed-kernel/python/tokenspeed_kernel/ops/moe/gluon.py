@@ -878,9 +878,7 @@ if platform.is_amd:
         del num_tokens_global, max_num_tokens_per_gpu, do_finalize, enable_pdl
         if topk_weights is None or topk_ids is None:
             scores = torch.softmax(router_logits.float(), dim=-1)
-            topk_weights, topk_ids = torch.topk(
-                scores, k=getattr(w, "top_k"), dim=-1, sorted=False
-            )
+            topk_weights, topk_ids = torch.topk(scores, k=w.top_k, dim=-1, sorted=False)
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
         return gluon_bf16_moe(
             x,
@@ -1619,7 +1617,7 @@ def _select_gfx950_grouped_block_m(
 def _use_gfx1250_moe_decode(num_routed_rows: int, num_experts: int) -> bool:
     # Compare the average batch per expert without a division or device sync.
     return (
-        0 < num_routed_rows
+        num_routed_rows > 0
         and num_routed_rows <= _GFX1250_DECODE_MAX_AVERAGE_BPE * num_experts
     )
 
@@ -1926,9 +1924,9 @@ if platform.is_amd:
             raise ValueError("deferred_out requires do_finalize=False")
         if topk_weights is None or topk_ids is None:
             raise ValueError("gfx950 dynamic A4W4 EP requires precomputed top-k")
-        num_local_experts = int(getattr(w, "num_local_experts"))
-        expert_start = int(getattr(w, "ep_rank")) * num_local_experts
-        global_num_experts = int(getattr(w, "num_experts"))
+        num_local_experts = int(w.num_local_experts)
+        expert_start = int(w.ep_rank) * num_local_experts
+        global_num_experts = int(w.num_experts)
         swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
         w13_precision_config = w.w13_precision_config
         w2_precision_config = w.w2_precision_config
@@ -2518,8 +2516,8 @@ if platform.is_amd:
                 do_finalize=do_finalize,
                 out=out,
             )
-        num_local_experts = int(getattr(w, "num_local_experts"))
-        global_num_experts = int(getattr(w, "num_experts"))
+        num_local_experts = int(w.num_local_experts)
+        global_num_experts = int(w.num_experts)
         if hasattr(w, "w13_weight_triton_tensor"):
             # Widths outside full K256/N128 cells retain the existing bank and
             # A8 implementation; they do not materialize a second layout.
@@ -2935,7 +2933,7 @@ if platform.is_amd:
     ):
         del num_tokens_global, max_num_tokens_per_gpu
         del do_finalize, enable_pdl
-        top_k = getattr(w, "top_k")
+        top_k = w.top_k
         swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
         w13_precision_config = w.w13_precision_config
         w2_precision_config = w.w2_precision_config
@@ -3054,7 +3052,7 @@ if platform.is_amd:
             w13_mx_scale=w13_precision_config.b_mx_scale,
             w2_mx_scale=w2_precision_config.b_mx_scale,
             expert_start=0,
-            global_num_experts=int(getattr(w, "num_experts")),
+            global_num_experts=int(w.num_experts),
             do_finalize=True,
             x_quantized=None,
             out_dtype=w2_precision_config.out_dtype or torch.bfloat16,
@@ -3333,7 +3331,7 @@ if platform.is_amd:
     ):
         del topk_weights, topk_ids, num_tokens_global, max_num_tokens_per_gpu
         del do_finalize, enable_pdl
-        top_k = getattr(w, "top_k")
+        top_k = w.top_k
         swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
         w13_precision_config = w.w13_precision_config
         w2_precision_config = w.w2_precision_config

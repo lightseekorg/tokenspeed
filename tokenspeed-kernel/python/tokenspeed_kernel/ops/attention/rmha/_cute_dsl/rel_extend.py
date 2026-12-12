@@ -439,10 +439,15 @@ def rel_mha_varlen_tsmha(
     )
     if blockscaled:
         # fp8 goes as uint8 via TVM-FFI; SFQ stays flat (interleaved SFQ forbidden with varlen q).
-        data = lambda t: t.view(torch.uint8)
+        def data(t):
+            return t.view(torch.uint8)
+
         sf_args = (q_scale, k_scale, v_scale)
     else:
-        data = lambda t: t
+
+        def data(t):
+            return t
+
         sf_args = (None, None, None)
     fwd(
         data(q),

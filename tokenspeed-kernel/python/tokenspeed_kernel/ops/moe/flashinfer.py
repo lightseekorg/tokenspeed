@@ -193,9 +193,7 @@ if platform.is_nvidia:
             _warn_pdl_forced_off()
         if topk_weights is None or topk_ids is None:
             scores = torch.softmax(router_logits.float(), dim=-1)
-            topk_weights, topk_ids = torch.topk(
-                scores, k=getattr(w, "top_k"), dim=-1, sorted=False
-            )
+            topk_weights, topk_ids = torch.topk(scores, k=w.top_k, dim=-1, sorted=False)
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
             topk_weights = topk_weights.to(x.dtype)
         ep_size = getattr(w, "ep_size", 1)
@@ -381,12 +379,12 @@ if platform.is_nvidia:
                 return x
             return (
                 x,
-                x.new_empty((0, getattr(w, "top_k")), dtype=torch.bfloat16),
+                x.new_empty((0, w.top_k), dtype=torch.bfloat16),
                 x.new_empty((0,), dtype=torch.int32),
             )
 
         local_experts = getattr(w, "num_local_experts", w.w13_weight.shape[0])
-        intermediate_size = getattr(w, "intermediate_size") // getattr(w, "tp_size", 1)
+        intermediate_size = w.intermediate_size // getattr(w, "tp_size", 1)
         # Sizes the stock launcher rejects run on the 64-aligned private one.
         bf16_moe, bf16_routed_moe = (
             (ispp64_launcher.trtllm_bf16_moe, ispp64_launcher.trtllm_bf16_routed_moe)
@@ -396,20 +394,20 @@ if platform.is_nvidia:
         if fp32_correction_bias and not ispp64_launcher.stock_routing_keeps_fp32_bias():
             bf16_moe = ispp64_launcher.trtllm_bf16_fp32_routing_bias_moe
         # GEMM and sizing arguments shared by both kernel entry points.
-        common_kwargs = dict(
-            hidden_states=x,
-            gemm1_weights=w.w13_weight,
-            gemm2_weights=w.w2_weight,
-            num_experts=getattr(w, "num_experts"),
-            top_k=getattr(w, "top_k"),
-            intermediate_size=intermediate_size,
-            local_expert_offset=getattr(w, "ep_rank", 0) * local_experts,
-            local_num_experts=local_experts,
-            do_finalize=do_finalize,
-            enable_pdl=enable_pdl,
-            tune_max_num_tokens=get_autotune_max_num_tokens(),
-            activation_type=int(activation_type),
-        )
+        common_kwargs = {
+            "hidden_states": x,
+            "gemm1_weights": w.w13_weight,
+            "gemm2_weights": w.w2_weight,
+            "num_experts": w.num_experts,
+            "top_k": w.top_k,
+            "intermediate_size": intermediate_size,
+            "local_expert_offset": getattr(w, "ep_rank", 0) * local_experts,
+            "local_num_experts": local_experts,
+            "do_finalize": do_finalize,
+            "enable_pdl": enable_pdl,
+            "tune_max_num_tokens": get_autotune_max_num_tokens(),
+            "activation_type": int(activation_type),
+        }
 
         if routed:
             # Preserve the packed path's BF16 rounding without constructing
@@ -429,11 +427,14 @@ if platform.is_nvidia:
             routing_config = getattr(w, "routing_config", {})
             if not isinstance(routing_config, dict):
                 routing_config = {}
-            routing_value = lambda name, default: (
-                routing_config[name]
-                if name in routing_config
-                else getattr(w, name, default)
-            )
+
+            def routing_value(name, default):
+                return (
+                    routing_config[name]
+                    if name in routing_config
+                    else getattr(w, name, default)
+                )
+
             routing_method_type = routing_value("routing_method_type", 1)
             routing_logits_dtype = (
                 torch.float32 if int(routing_method_type) in {2, 7} else torch.bfloat16
@@ -772,9 +773,7 @@ if platform.is_nvidia:
     ):
         if topk_weights is None or topk_ids is None:
             scores = torch.softmax(router_logits.float(), dim=-1)
-            topk_weights, topk_ids = torch.topk(
-                scores, k=getattr(w, "top_k"), dim=-1, sorted=False
-            )
+            topk_weights, topk_ids = torch.topk(scores, k=w.top_k, dim=-1, sorted=False)
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
         topk_weights = topk_weights.to(torch.float32)
         output = torch.empty(x.shape[0], x.shape[1], dtype=x.dtype, device=x.device)
@@ -962,7 +961,7 @@ if platform.is_nvidia:
             expert_weights = (
                 topk_weights
                 if topk_weights is not None
-                else x.new_empty((0, getattr(w, "top_k")), dtype=torch.bfloat16)
+                else x.new_empty((0, w.top_k), dtype=torch.bfloat16)
             )
             return (
                 empty_output,
@@ -1004,27 +1003,27 @@ if platform.is_nvidia:
 
         intermediate_size = w.intermediate_size_per_partition
 
-        common_kwargs = dict(
-            hidden_states=x_fp8,
-            hidden_states_scale=x_scale,
-            gemm1_weights=w.w13_weight,
-            gemm1_weights_scale=w.w13_weight_scale_inv,
-            gemm2_weights=w.w2_weight,
-            gemm2_weights_scale=w.w2_weight_scale_inv,
-            num_experts=num_experts,
-            top_k=getattr(w, "top_k"),
-            intermediate_size=intermediate_size,
-            local_expert_offset=getattr(w, "ep_rank", 0) * local_experts,
-            local_num_experts=local_experts,
-            do_finalize=do_finalize,
-            enable_pdl=enable_pdl,
-            use_shuffled_weight=True,
-            weight_layout=int(WeightLayout.BlockMajorK),
-            tune_max_num_tokens=get_autotune_max_num_tokens(),
-            gemm1_alpha=getattr(w, "gemm1_alpha", None),
-            gemm1_beta=getattr(w, "gemm1_beta", None),
-            gemm1_clamp_limit=getattr(w, "gemm1_clamp_limit", None),
-        )
+        common_kwargs = {
+            "hidden_states": x_fp8,
+            "hidden_states_scale": x_scale,
+            "gemm1_weights": w.w13_weight,
+            "gemm1_weights_scale": w.w13_weight_scale_inv,
+            "gemm2_weights": w.w2_weight,
+            "gemm2_weights_scale": w.w2_weight_scale_inv,
+            "num_experts": num_experts,
+            "top_k": w.top_k,
+            "intermediate_size": intermediate_size,
+            "local_expert_offset": getattr(w, "ep_rank", 0) * local_experts,
+            "local_num_experts": local_experts,
+            "do_finalize": do_finalize,
+            "enable_pdl": enable_pdl,
+            "use_shuffled_weight": True,
+            "weight_layout": int(WeightLayout.BlockMajorK),
+            "tune_max_num_tokens": get_autotune_max_num_tokens(),
+            "gemm1_alpha": getattr(w, "gemm1_alpha", None),
+            "gemm1_beta": getattr(w, "gemm1_beta", None),
+            "gemm1_clamp_limit": getattr(w, "gemm1_clamp_limit", None),
+        }
         if topk_weights is not None and topk_ids is not None:
             result = trtllm_fp8_block_scale_routed_moe(
                 topk_ids=(
@@ -1338,24 +1337,24 @@ if platform.is_nvidia:
             return output, expert_weights, x.new_empty((0,), dtype=torch.int32)
         x_fp8, x_scale = quantize_fp8_with_scale(x.contiguous(), granularity="token")
         scalars = w.fp8_channel_output_scales.data
-        common = dict(
-            hidden_states=x_fp8,
-            hidden_states_scale=x_scale.reshape(-1, 1).contiguous(),
-            gemm1_weights=w.w13_weight.data,
-            gemm1_per_channel_weight_scale=w.w13_weight_scale.data,
-            output1_scale_scalar=scalars,
-            output1_scale_gate_scalar=scalars,
-            gemm2_weights=w.w2_weight.data,
-            gemm2_per_channel_weight_scale=w.w2_weight_scale.data,
-            output2_scale_scalar=scalars,
-            num_experts=spec.num_experts,
-            top_k=spec.top_k,
-            intermediate_size=w.intermediate_size_per_partition,
-            local_expert_offset=spec.ep_rank * spec.num_local_experts,
-            local_num_experts=spec.num_local_experts,
-            enable_pdl=enable_pdl,
-            tune_max_num_tokens=get_autotune_max_num_tokens(),
-        )
+        common = {
+            "hidden_states": x_fp8,
+            "hidden_states_scale": x_scale.reshape(-1, 1).contiguous(),
+            "gemm1_weights": w.w13_weight.data,
+            "gemm1_per_channel_weight_scale": w.w13_weight_scale.data,
+            "output1_scale_scalar": scalars,
+            "output1_scale_gate_scalar": scalars,
+            "gemm2_weights": w.w2_weight.data,
+            "gemm2_per_channel_weight_scale": w.w2_weight_scale.data,
+            "output2_scale_scalar": scalars,
+            "num_experts": spec.num_experts,
+            "top_k": spec.top_k,
+            "intermediate_size": w.intermediate_size_per_partition,
+            "local_expert_offset": spec.ep_rank * spec.num_local_experts,
+            "local_num_experts": spec.num_local_experts,
+            "enable_pdl": enable_pdl,
+            "tune_max_num_tokens": get_autotune_max_num_tokens(),
+        }
         if not routed:
             result = trtllm_fp8_per_channel_scale_moe(
                 routing_logits=router_logits.to(w._routing_logits_dtype),
@@ -2282,7 +2281,7 @@ if platform.is_nvidia:
                 f"got {w.w13_weight.shape[0]} weight batches"
             )
         local_expert_offset = getattr(w, "ep_rank", 0) * local_experts
-        num_experts = getattr(w, "num_experts")
+        num_experts = w.num_experts
         if local_expert_offset < 0 or local_expert_offset + local_experts > num_experts:
             raise RuntimeError(
                 f"invalid local expert range [{local_expert_offset}, "
@@ -2321,10 +2320,10 @@ if platform.is_nvidia:
             output1_scale_gate_scalar=None,
             output2_scale_scalar=None,
             num_experts=num_experts,
-            top_k=getattr(w, "top_k"),
+            top_k=w.top_k,
             n_group=None,
             topk_group=None,
-            intermediate_size=getattr(w, "intermediate_size_per_partition"),
+            intermediate_size=w.intermediate_size_per_partition,
             local_expert_offset=local_expert_offset,
             local_num_experts=local_experts,
             routed_scaling_factor=None,
@@ -2377,10 +2376,10 @@ if platform.is_nvidia:
             output1_scale_gate_scalar=None,
             output2_scale_scalar=None,
             num_experts=num_experts,
-            top_k=getattr(w, "top_k"),
+            top_k=w.top_k,
             n_group=None,
             topk_group=None,
-            intermediate_size=getattr(w, "intermediate_size_per_partition"),
+            intermediate_size=w.intermediate_size_per_partition,
             local_expert_offset=local_expert_offset,
             local_num_experts=local_experts,
             routed_scaling_factor=None,
@@ -2607,10 +2606,10 @@ if platform.is_nvidia:
             output1_scale_gate_scalar=None,
             output2_scale_scalar=None,
             num_experts=num_experts,
-            top_k=getattr(w, "top_k"),
+            top_k=w.top_k,
             n_group=_routing_value(w, "n_group", 0),
             topk_group=_routing_value(w, "topk_group", 0),
-            intermediate_size=getattr(w, "intermediate_size_per_partition"),
+            intermediate_size=w.intermediate_size_per_partition,
             local_expert_offset=local_expert_offset,
             local_num_experts=local_experts,
             routed_scaling_factor=_routing_value(w, "routed_scaling_factor", 1.0),
@@ -2654,7 +2653,7 @@ if platform.is_nvidia:
             w.w13_weight_scale.view(torch.float8_e4m3fn),
             num_experts,
             top_k,
-            getattr(w, "intermediate_size_per_partition"),
+            w.intermediate_size_per_partition,
             local_experts,
             do_finalize=do_finalize,
             activation_type=ActivationType.Situ,
@@ -2789,7 +2788,7 @@ if platform.is_nvidia:
                 return x.new_empty((0, hidden_original))
             return (
                 x.new_empty((0, hidden_padded)),
-                x.new_empty((0, getattr(w, "top_k")), dtype=torch.bfloat16),
+                x.new_empty((0, w.top_k), dtype=torch.bfloat16),
                 x.new_empty((0,), dtype=torch.int32),
             )
         if x.shape[-1] > hidden_padded:
@@ -3285,9 +3284,7 @@ if platform.is_nvidia:
     ):
         if topk_weights is None or topk_ids is None:
             scores = torch.softmax(router_logits.float(), dim=-1)
-            topk_weights, topk_ids = torch.topk(
-                scores, k=getattr(w, "top_k"), dim=-1, sorted=False
-            )
+            topk_weights, topk_ids = torch.topk(scores, k=w.top_k, dim=-1, sorted=False)
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
             topk_weights = topk_weights.to(x.dtype)
         output = torch.empty(
@@ -3685,40 +3682,40 @@ if platform.is_nvidia:
         enable_pdl: bool,
     ) -> dict:
         """Keyword arguments the flashinfer runner takes beside its tensor inputs."""
-        return dict(
-            routing_input_mode=_fi_core.RoutingInputMode.UnpackedPrecomputed,
-            num_experts=spec.num_experts,
-            routing_bias=None,
-            gemm1_weights=w.gemm1_weights_fp4_shuffled.data,
-            gemm1_weights_scale=w.gemm1_scales_fp4_shuffled.data.view(
+        return {
+            "routing_input_mode": _fi_core.RoutingInputMode.UnpackedPrecomputed,
+            "num_experts": spec.num_experts,
+            "routing_bias": None,
+            "gemm1_weights": w.gemm1_weights_fp4_shuffled.data,
+            "gemm1_weights_scale": w.gemm1_scales_fp4_shuffled.data.view(
                 torch.float8_e4m3fn
             ),
-            gemm1_bias=None,
-            gemm1_alpha=getattr(w, "gemm1_alpha", None),
-            gemm1_beta=getattr(w, "gemm1_beta", None),
-            gemm1_clamp_limit=getattr(w, "gemm1_clamp_limit", None),
-            gemm2_weights=w.gemm2_weights_fp4_shuffled.data,
-            gemm2_weights_scale=w.gemm2_scales_fp4_shuffled.data.view(
+            "gemm1_bias": None,
+            "gemm1_alpha": getattr(w, "gemm1_alpha", None),
+            "gemm1_beta": getattr(w, "gemm1_beta", None),
+            "gemm1_clamp_limit": getattr(w, "gemm1_clamp_limit", None),
+            "gemm2_weights": w.gemm2_weights_fp4_shuffled.data,
+            "gemm2_weights_scale": w.gemm2_scales_fp4_shuffled.data.view(
                 torch.float8_e4m3fn
             ),
-            gemm2_bias=None,
-            output1_scale_scalar=w.g1_scale_c.data,
-            output1_scale_gate_scalar=w.g1_alphas.data,
-            output2_scale_scalar=w.g2_alphas.data,
+            "gemm2_bias": None,
+            "output1_scale_scalar": w.g1_scale_c.data,
+            "output1_scale_gate_scalar": w.g1_alphas.data,
+            "output2_scale_scalar": w.g2_alphas.data,
             # flashinfer's runner reads this key unconditionally; there is no per-token scale.
-            per_token_scale=None,
-            n_group=None,
-            topk_group=None,
-            local_expert_offset=spec.ep_rank * spec.num_local_experts,
-            routed_scaling_factor=None,
-            routing_method_type=0,
-            enable_pdl=enable_pdl and device_support_pdl(w.g1_alphas.device),
-            do_finalize=False,
-            activation_type=activation_type,
-            num_fused_shared_experts=0,
-            norm_topk_prob=True,
-            routing_replay_out=None,
-        )
+            "per_token_scale": None,
+            "n_group": None,
+            "topk_group": None,
+            "local_expert_offset": spec.ep_rank * spec.num_local_experts,
+            "routed_scaling_factor": None,
+            "routing_method_type": 0,
+            "enable_pdl": enable_pdl and device_support_pdl(w.g1_alphas.device),
+            "do_finalize": False,
+            "activation_type": activation_type,
+            "num_fused_shared_experts": 0,
+            "norm_topk_prob": True,
+            "routing_replay_out": None,
+        }
 
     def _nvfp4_runner_inputs(
         output: torch.Tensor,
@@ -4038,34 +4035,34 @@ if platform.is_nvidia:
             )
 
         # GEMM and scale arguments shared by both kernel entry points.
-        common_kwargs = dict(
-            hidden_states=hs_fp4,
-            hidden_states_scale=hs_scale.view(torch.float8_e4m3fn),
-            gemm1_weights=w.gemm1_weights_fp4_shuffled.data,
-            gemm1_weights_scale=w.gemm1_scales_fp4_shuffled.data.view(
+        common_kwargs = {
+            "hidden_states": hs_fp4,
+            "hidden_states_scale": hs_scale.view(torch.float8_e4m3fn),
+            "gemm1_weights": w.gemm1_weights_fp4_shuffled.data,
+            "gemm1_weights_scale": w.gemm1_scales_fp4_shuffled.data.view(
                 torch.float8_e4m3fn
             ),
-            gemm1_bias=None,
-            gemm1_alpha=getattr(w, "gemm1_alpha", None),
-            gemm1_beta=getattr(w, "gemm1_beta", None),
-            gemm1_clamp_limit=getattr(w, "gemm1_clamp_limit", None),
-            gemm2_weights=w.gemm2_weights_fp4_shuffled.data,
-            gemm2_weights_scale=w.gemm2_scales_fp4_shuffled.data.view(
+            "gemm1_bias": None,
+            "gemm1_alpha": getattr(w, "gemm1_alpha", None),
+            "gemm1_beta": getattr(w, "gemm1_beta", None),
+            "gemm1_clamp_limit": getattr(w, "gemm1_clamp_limit", None),
+            "gemm2_weights": w.gemm2_weights_fp4_shuffled.data,
+            "gemm2_weights_scale": w.gemm2_scales_fp4_shuffled.data.view(
                 torch.float8_e4m3fn
             ),
-            gemm2_bias=None,
-            output1_scale_scalar=w.g1_scale_c.data,
-            output1_scale_gate_scalar=w.g1_alphas.data,
-            output2_scale_scalar=w.g2_alphas.data,
-            num_experts=_spec.num_experts,
-            top_k=_spec.top_k,
-            intermediate_size=w.intermediate_size_per_partition,
-            local_expert_offset=_spec.ep_rank * _spec.num_local_experts,
-            local_num_experts=_spec.num_local_experts,
-            do_finalize=do_finalize,
-            enable_pdl=enable_pdl,
-            tune_max_num_tokens=get_autotune_max_num_tokens(),
-        )
+            "gemm2_bias": None,
+            "output1_scale_scalar": w.g1_scale_c.data,
+            "output1_scale_gate_scalar": w.g1_alphas.data,
+            "output2_scale_scalar": w.g2_alphas.data,
+            "num_experts": _spec.num_experts,
+            "top_k": _spec.top_k,
+            "intermediate_size": w.intermediate_size_per_partition,
+            "local_expert_offset": _spec.ep_rank * _spec.num_local_experts,
+            "local_num_experts": _spec.num_local_experts,
+            "do_finalize": do_finalize,
+            "enable_pdl": enable_pdl,
+            "tune_max_num_tokens": get_autotune_max_num_tokens(),
+        }
 
         if activation_type is not None:
             common_kwargs["activation_type"] = activation_type

@@ -80,7 +80,7 @@ def _blockscaled_signature_and_scales(
         )
     else:
         signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return signature, {"q_scale": q_scale, "k_scale": k_scale, "v_scale": v_scale}
 
 
 LSE_LN = math.log2(math.e)
@@ -383,8 +383,8 @@ def msa_extend_with_kvcache(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.attention.msa.cute_dsl  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.msa.cuda  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.msa.cute_dsl  # noqa: E402
+import tokenspeed_kernel.ops.attention.msa.cuda  # noqa: E402
 import tokenspeed_kernel.ops.attention.msa.triton  # noqa: E402,F401
 
 # isort: on

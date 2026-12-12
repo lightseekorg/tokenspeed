@@ -145,7 +145,7 @@ def _fused_qkv_split_kernel(
     configs=_autotune_configs(), key=["ENABLE_PDL", "qkv_dim", "HAS_REPLAY_PAYLOAD"]
 )
 @triton.jit
-def _fused_qkv_split_l2norm_kernel(  # noqa: E501
+def _fused_qkv_split_l2norm_kernel(
     q,
     k,
     v,

@@ -482,7 +482,7 @@ def _k3moe_mfma_send(
         gl.amd.cdna4.async_copy.commit_group()
     gl.static_assert(CHUNK == 64)
     staged_weights = ()
-    for step in gl.static_range(STEPS):
+    for _ in gl.static_range(STEPS):
         staged_weights += (
             gl.allocate_shared_memory(
                 weight_ptr.dtype.element_ty,

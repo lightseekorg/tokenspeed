@@ -257,5 +257,5 @@ def tree_decode_attention(
         )
 
 
-import tokenspeed_kernel.ops.attention.tree.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.tree.gluon  # noqa: E402
 import tokenspeed_kernel.ops.attention.tree.triton  # noqa: E402,F401

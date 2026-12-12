@@ -122,10 +122,13 @@ class QSASparseMetadata:
             or not offsets
             or offsets[0] != 0
             or offsets[-1] != rows
-            or any(end < begin for begin, end in zip(offsets, offsets[1:]))
+            or any(
+                end < begin for begin, end in zip(offsets, offsets[1:], strict=False)
+            )
         ):
             raise ValueError("QSA query offsets must cover the requests and query rows")
         if query_width is not None and any(
-            end - begin != query_width for begin, end in zip(offsets, offsets[1:])
+            end - begin != query_width
+            for begin, end in zip(offsets, offsets[1:], strict=False)
         ):
             raise ValueError("QSA query offsets must match the uniform decode width")

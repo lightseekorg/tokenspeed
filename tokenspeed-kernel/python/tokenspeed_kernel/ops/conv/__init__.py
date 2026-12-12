@@ -87,8 +87,8 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 __all__ = [
     "PAD_SLOT_ID",
     "PREFILL_QKV_CHANNEL_MULTIPLE",
-    "InklingCommitTable",
     "BankedConvReplayPayload",
+    "InklingCommitTable",
     "causal_conv1d_fn",
     "causal_conv1d_qkv_fn",
     "causal_conv1d_qkv_l2norm_supported",
@@ -569,7 +569,9 @@ def inkling_commit_tables(
 
     tables = []
     for dtype, rows in entries.items():
-        offsets, widths, addresses, page_strides, row_strides, groups = zip(*rows)
+        offsets, widths, addresses, page_strides, row_strides, groups = zip(
+            *rows, strict=True
+        )
         tables.append(
             InklingCommitTable(
                 src_offsets=device(offsets, torch.int64),

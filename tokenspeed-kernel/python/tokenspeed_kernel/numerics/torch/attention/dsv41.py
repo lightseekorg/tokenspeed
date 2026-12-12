@@ -116,7 +116,10 @@ def torch_dsv41_compressor_pairs(
         write_slots)`` per token; inactive pairs and unmapped slots are -1.
     """
     positions, requests, table = positions.cpu(), requests.cpu(), table.cpu()
-    sources = {(int(r), int(p)): i for i, (p, r) in enumerate(zip(positions, requests))}
+    sources = {
+        (int(r), int(p)): i
+        for i, (p, r) in enumerate(zip(positions, requests, strict=True))
+    }
 
     def slot(p: int, r: int) -> int:
         if p < 0 or not 0 <= r < table.shape[0] or p // 2 >= table.shape[1]:

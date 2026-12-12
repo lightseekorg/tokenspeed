@@ -52,31 +52,49 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_chain_verify_supported,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
-    CAUSAL_CONV1D_BLOCK_M,
-    CausalConv1dPrefillMetadata,
-    build_causal_conv1d_capacity_metadata,
-    build_causal_conv1d_prefill_metadata,
-    refresh_causal_conv1d_capacity_metadata,
+    CAUSAL_CONV1D_BLOCK_M as CAUSAL_CONV1D_BLOCK_M,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
+    CausalConv1dPrefillMetadata as CausalConv1dPrefillMetadata,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
+    build_causal_conv1d_capacity_metadata as build_causal_conv1d_capacity_metadata,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
+    build_causal_conv1d_prefill_metadata as build_causal_conv1d_prefill_metadata,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
+    refresh_causal_conv1d_capacity_metadata as refresh_causal_conv1d_capacity_metadata,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
-    gdn_chain_verify_warm_batch_sizes,
+    gdn_chain_verify_warm_batch_sizes as gdn_chain_verify_warm_batch_sizes,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
     launch_gdn_chain_verify,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chunk import (
     chunk_gated_delta_rule,
 )
-from tokenspeed_kernel.ops.attention.gdn._triton.chunk_delta_h import CHUNK_SIZE
+from tokenspeed_kernel.ops.attention.gdn._triton.chunk_delta_h import (
+    CHUNK_SIZE as CHUNK_SIZE,
+)
 from tokenspeed_kernel.ops.attention.gdn._triton.index import (
-    prepare_chunk_indices,
-    set_total_chunks_hint,
-    set_total_chunks_hint_uniform,
+    prepare_chunk_indices as prepare_chunk_indices,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+    set_total_chunks_hint as set_total_chunks_hint,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+    set_total_chunks_hint_uniform as set_total_chunks_hint_uniform,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.prefill_state_inputs import (
-    prepare_prefill_state_inputs,
+    prepare_prefill_state_inputs as prepare_prefill_state_inputs,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.qkv_split import (
-    fused_qkv_split_gdn_prefill,
-    pack_gdn_projection,
+    fused_qkv_split_gdn_prefill as fused_qkv_split_gdn_prefill,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.qkv_split import (
+    pack_gdn_projection as pack_gdn_projection,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
     GDN_HISTORY_TILE,
@@ -331,7 +349,7 @@ def _fused_gdn_decode_update_kernel(
     n_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
     n_b = tl.load(p_b).to(tl.float32)
     n_a = tl.load(p_a).to(tl.float32)
-    for step_idx in range(0, T):
+    for step_idx in range(T):
         b_q = n_q
         b_k = n_k
         b_v = n_v
@@ -1426,18 +1444,18 @@ def _retained_fold_tiles(geometry, state_dtype, capacity):
     return (
         tiles,
         cta_budget,
-        dict(
-            H=heads,
-            HV=value_heads,
-            K=key_dim,
-            V=value_dim,
-            BK=bk,
-            BV=bv,
-            DOT_PRECISION=(
+        {
+            "H": heads,
+            "HV": value_heads,
+            "K": key_dim,
+            "V": value_dim,
+            "BK": bk,
+            "BV": bv,
+            "DOT_PRECISION": (
                 "bf16" if use_bf16_dot else "tf32x3" if platform.is_nvidia else "ieee"
             ),
-            SINGLE_HISTORY_TILE=single_history_tile,
-        ),
+            "SINGLE_HISTORY_TILE": single_history_tile,
+        },
     )
 
 

@@ -38,7 +38,6 @@ there is no global GEMM completion barrier before row reduction.
 """
 
 from dataclasses import dataclass
-from typing import Tuple, Type, Union
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -251,15 +250,15 @@ def _pick_i32(index: Int32, values: tuple) -> Int32:
 
 def _compute_stages(
     tiled_mma: cute.TiledMma,
-    mma_tiler_mnk: Tuple[int, int, int],
-    a_dtype: Type[cutlass.Numeric],
-    b_dtype: Type[cutlass.Numeric],
-    c_dtype: Type[cutlass.Numeric],
+    mma_tiler_mnk: tuple[int, int, int],
+    a_dtype: type[cutlass.Numeric],
+    b_dtype: type[cutlass.Numeric],
+    c_dtype: type[cutlass.Numeric],
     smem_capacity: int,
     occupancy: int,
     use_tma_store: bool,
-    c_smem_layout: Union[cute.Layout, None],
-) -> Tuple[int, int, int]:
+    c_smem_layout: cute.Layout | None,
+) -> tuple[int, int, int]:
     """Return (accumulator, A/B, C) stage counts that fill shared memory."""
     num_acc_stage = 2
     num_c_stage = 2 if use_tma_store else 0
@@ -396,7 +395,7 @@ class Bf16TPProjectionKernel:
         self.world_size = world_size
         self.column_control: ColumnControlLayout | None = None
         self.epilogue_op = lambda value: value
-        self.acc_dtype: Type[cutlass.Numeric] = cutlass.Float32
+        self.acc_dtype: type[cutlass.Numeric] = cutlass.Float32
         self.use_2cta_instrs = True
         self.cluster_shape_mn = (2, 1)
         # K is set in _setup_attributes.
@@ -520,7 +519,7 @@ class Bf16TPProjectionKernel:
     @staticmethod
     def _compute_num_tmem_alloc_cols(
         tiled_mma: cute.TiledMma,
-        mma_tiler: Tuple[int, int, int],
+        mma_tiler: tuple[int, int, int],
         num_acc_stage: int,
         arch: str,
     ) -> int:
@@ -535,10 +534,10 @@ class Bf16TPProjectionKernel:
         weight: cute.Tensor,
         inputs: cute.Tensor,
         receives: tuple,
-        control: Union[cute.Tensor, None],
+        control: cute.Tensor | None,
         input_source: cute.Tensor,
-        row_comm: Union[tuple, None],
-        output: Union[cute.Tensor, None],
+        row_comm: tuple | None,
+        output: cute.Tensor | None,
         owner_rows: tuple,
         stream: cuda.CUstream,
     ):
@@ -646,10 +645,10 @@ class Bf16TPProjectionKernel:
         tma_atom_b: cute.CopyAtom,
         mB: cute.Tensor,
         destinations: tuple,
-        control: Union[cute.Tensor, None],
+        control: cute.Tensor | None,
         input_source: cute.Tensor,
-        row_comm: Union[tuple, None],
-        output: Union[cute.Tensor, None],
+        row_comm: tuple | None,
+        output: cute.Tensor | None,
         owner_rows: tuple,
         cluster_layout_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1009,7 +1008,7 @@ class Bf16TPProjectionKernel:
             acc_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_acc_stage
             )
-            for t in cutlass.range(cluster_id, total, num_clusters, unroll=1):
+            for _ in cutlass.range(cluster_id, total, num_clusters, unroll=1):
                 tCtAcc = tCtAcc_base[(None, None, None, acc_producer_state.index)]
                 ab_consumer.reset()
                 peek = cutlass.Boolean(1)

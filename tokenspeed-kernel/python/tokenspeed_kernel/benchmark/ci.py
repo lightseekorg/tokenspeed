@@ -404,7 +404,7 @@ def _collect_environment() -> dict[str, Any]:
     }
     try:
         detected = current_platform()
-    except Exception as error:  # noqa: BLE001 - reported as environment data
+    except Exception as error:
         environment["detection_error"] = {
             "type": type(error).__name__,
             "message": str(error),
@@ -508,7 +508,7 @@ def run_suite(
 
     try:
         environment = dict(environment_provider())
-    except Exception as error:  # noqa: BLE001 - reported as environment data
+    except Exception as error:
         environment = {
             "vendor": "",
             "arch": "",
@@ -525,7 +525,7 @@ def run_suite(
     if mismatch is None:
         try:
             harness = harness_factory(suite.timer)
-        except Exception as error:  # noqa: BLE001 - returned for every case
+        except Exception as error:
             harness_error = error
 
     case_payloads: list[dict[str, Any]] = []
@@ -559,7 +559,7 @@ def run_suite(
                 result_payload = _result_payload(
                     harness.run(case.request, **run_options)
                 )
-            except Exception as error:  # noqa: BLE001 - benchmark failures are data
+            except Exception as error:
                 result_payload = _failure_payload(
                     BenchmarkStatus.EXECUTION_FAILURE,
                     "runner",

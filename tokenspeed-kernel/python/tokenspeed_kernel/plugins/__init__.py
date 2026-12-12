@@ -47,13 +47,13 @@ ENTRY_POINT_GROUP = "tokenspeed_kernel.plugins"
 DISABLE_ENV_VAR = "TOKENSPEED_KERNEL_DISABLE_PLUGINS"
 
 __all__ = [
-    "PluginInfo",
-    "ENTRY_POINT_GROUP",
     "DISABLE_ENV_VAR",
-    "discover_plugins",
-    "list_plugins",
+    "ENTRY_POINT_GROUP",
+    "PluginInfo",
     "disable_plugin",
+    "discover_plugins",
     "enable_plugin",
+    "list_plugins",
     "reset_plugins",
 ]
 

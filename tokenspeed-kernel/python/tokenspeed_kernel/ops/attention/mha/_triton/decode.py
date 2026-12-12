@@ -238,7 +238,7 @@ def _fwd_folded_kernel_stage2(
     e_max = -float("inf")
     e_sum = 0.0
     acc = tl.zeros([BLOCK_DV], dtype=tl.float32)
-    for split_kv_id in range(0, kv_splits):
+    for split_kv_id in range(kv_splits):
         lse = tl.load(
             Mid_Lse + cur_q * stride_lse_b + cur_head * stride_lse_h + split_kv_id
         )
@@ -293,22 +293,22 @@ def _folded_tiles(folded_rows: int, head_dim: int) -> dict:
     that sets the key-split count."""
     block_n = 32 if head_dim > 128 else 64
     if folded_rows > 64:
-        return dict(
-            block_m=128,
-            block_n=block_n,
-            num_warps=8,
-            num_stages=2,
-            waves_per_eu=1,
-            programs_per_cu=1,
-        )
-    return dict(
-        block_m=max(triton.next_power_of_2(folded_rows), 16),
-        block_n=block_n,
-        num_warps=4,
-        num_stages=2,
-        waves_per_eu=2,
-        programs_per_cu=2,
-    )
+        return {
+            "block_m": 128,
+            "block_n": block_n,
+            "num_warps": 8,
+            "num_stages": 2,
+            "waves_per_eu": 1,
+            "programs_per_cu": 1,
+        }
+    return {
+        "block_m": max(triton.next_power_of_2(folded_rows), 16),
+        "block_n": block_n,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "programs_per_cu": 2,
+    }
 
 
 def _folded_kv_splits(bs: int, programs_per_split: int, programs_per_cu: int) -> int:

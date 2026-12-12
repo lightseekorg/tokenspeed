@@ -177,7 +177,7 @@ def _plan_for_batch(
     positions = torch.cat(
         [
             torch.arange(k - q, k, dtype=torch.int32)
-            for q, k in zip(query_lens, seq_lens)
+            for q, k in zip(query_lens, seq_lens, strict=True)
         ]
     )
     num_valid_pages_tok = (positions // _PAGE_SIZE + 1).to(device)

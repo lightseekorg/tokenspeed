@@ -33,6 +33,10 @@ from tokenspeed_kernel.ops.communication._cuda.symmetric_memory import (
 from tokenspeed_kernel.ops.communication._cute_dsl.fused_tp_projection_kernel import (
     FusedTPProjectionKernel,
 )
+from tokenspeed_kernel.ops.communication._cute_dsl.tp_projection_communication import (
+    _row_bucket,
+)
+from tokenspeed_kernel.platform import pdl_enabled
 
 
 def _dynamic_row_tensor(tensor: torch.Tensor):
@@ -41,12 +45,6 @@ def _dynamic_row_tensor(tensor: torch.Tensor):
     return from_dlpack(tensor, assumed_align=16).mark_compact_shape_dynamic(
         mode=0, stride_order=tensor.dim_order()
     )
-
-
-from tokenspeed_kernel.ops.communication._cute_dsl.tp_projection_communication import (
-    _row_bucket,
-)
-from tokenspeed_kernel.platform import pdl_enabled
 
 
 class FusedTPProjectionState:
@@ -170,7 +168,7 @@ class FusedTPProjectionState:
                 )
                 for peer in range(self.world_size)
             )
-            for handle, tensor in zip(self.handles, tensors)
+            for handle, tensor in zip(self.handles, tensors, strict=True)
         )
         self.input_peers = tuple(
             from_dlpack(t.unsqueeze(-1), assumed_align=16) for t in self.peer_tensors[0]

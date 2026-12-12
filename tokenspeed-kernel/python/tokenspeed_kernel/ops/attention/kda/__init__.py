@@ -101,7 +101,7 @@ def _blockscaled_signature_and_scales(
         )
     else:
         signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return signature, {"q_scale": q_scale, "k_scale": k_scale, "v_scale": v_scale}
 
 
 LSE_LN = math.log2(math.e)
@@ -342,7 +342,7 @@ def _elements_are_disjoint(tensor: torch.Tensor) -> bool:
     for size, stride in sorted(
         (
             (size, stride)
-            for size, stride in zip(tensor.shape, tensor.stride())
+            for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
             if size > 1
         ),
         key=lambda dim: dim[1],
@@ -1218,46 +1218,46 @@ def kda_retained_supported(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.attention.kda.triton  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.kda.vllm_recoverssm  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.kda.triton  # noqa: E402
+import tokenspeed_kernel.ops.attention.kda.vllm_recoverssm  # noqa: E402
 
 if has_optional_package("flash_kda"):
-    import tokenspeed_kernel.ops.attention.kda.cuda  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.kda.cute_dsl  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.kda.cudnn  # noqa: E402,F401
+    import tokenspeed_kernel.ops.attention.kda.cuda
+import tokenspeed_kernel.ops.attention.kda.cute_dsl  # noqa: E402
+import tokenspeed_kernel.ops.attention.kda.cudnn  # noqa: E402
 import tokenspeed_kernel.ops.attention.kda.gluon  # noqa: E402,F401
 
 # isort: on
 
 __all__ = [
+    "KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS",
+    "KDA_STATE_CHECKPOINT_GRANULARITY",
+    "KdaFusesProducersMemo",
     "KdaOutputNorm",
     "KdaPrefillConv",
     "KdaPrefillPlan",
     "KdaPrefillResult",
-    "apply_kda_output_norm",
-    "kda_fused_paged_verify_fuses_producers",
-    "KdaFusesProducersMemo",
-    "KdaRetainedHistory",
     "KdaQkvRing",
+    "KdaRetainedHistory",
     "KdaRetainedRecords",
-    "check_kda_output_norm",
-    "KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS",
-    "kda_materialize_retained_state",
-    "kda_reset_retained_length",
-    "resolve_kda_batched_retained_commit",
-    "resolve_kda_batched_retained_materialize",
-    "resolve_kda_batched_retained_prepare",
-    "kda_retained_supported",
+    "apply_kda_output_norm",
     "build_kda_prefill_plan",
-    "kda_prefill_takes_plan",
-    "refresh_kda_prefill_plan",
-    "kda_recurrent_layout",
+    "check_kda_output_norm",
+    "kda_fused_paged_verify",
+    "kda_fused_paged_verify_fuses_producers",
+    "kda_fused_paged_verify_uses_split_producers",
+    "kda_materialize_retained_state",
     "kda_paged_prefill",
     "kda_paged_prefill_fuses_conv",
     "kda_paged_prefill_stores_state_checkpoints",
     "kda_paged_prefill_supports_capacity",
-    "KDA_STATE_CHECKPOINT_GRANULARITY",
-    "kda_fused_paged_verify",
-    "kda_fused_paged_verify_uses_split_producers",
+    "kda_prefill_takes_plan",
+    "kda_recurrent_layout",
+    "kda_reset_retained_length",
+    "kda_retained_supported",
     "kda_verify_conv_update",
+    "refresh_kda_prefill_plan",
+    "resolve_kda_batched_retained_commit",
+    "resolve_kda_batched_retained_materialize",
+    "resolve_kda_batched_retained_prepare",
 ]

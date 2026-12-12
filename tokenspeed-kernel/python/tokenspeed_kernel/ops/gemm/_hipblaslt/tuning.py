@@ -69,7 +69,7 @@ import math
 import os
 import tempfile
 import time
-from typing import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 
 import torch
 

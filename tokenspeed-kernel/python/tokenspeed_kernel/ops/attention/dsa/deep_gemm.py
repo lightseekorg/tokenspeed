@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import functools
 from collections.abc import Callable
 
@@ -56,12 +57,10 @@ platform = current_platform()
 
 _dcp_deep_select = None
 if platform.is_hopper:
-    try:
+    with contextlib.suppress(ImportError):
         from tokenspeed_kernel.ops.attention.dsa._cute_dsl import (
             deep_select as _dcp_deep_select,
         )
-    except ImportError:
-        pass
 
 _LOGITS_DTYPES = (
     frozenset({torch.float32, torch.bfloat16})
@@ -176,7 +175,7 @@ def _dcp_topk_supports_lengths(scores: torch.Tensor, topk: int) -> bool:
     alignment = selector.SCORE_ALIGNMENT
     padded_width = (width + alignment - 1) // alignment * alignment
     storage_end = scores.storage_offset() + (rows - 1) * scores.stride(0) + padded_width
-    if (
+    return not (
         rows == 0
         or width == 0
         or scores.stride(1) != 1
@@ -184,10 +183,7 @@ def _dcp_topk_supports_lengths(scores: torch.Tensor, topk: int) -> bool:
         or scores.stride(0) % alignment
         or scores.data_ptr() % (alignment * scores.element_size())
         or storage_end * scores.element_size() > scores.untyped_storage().nbytes()
-    ):
-        return False
-
-    return True
+    )
 
 
 def _dcp_ragged_rows(scores: torch.Tensor, topk: int) -> torch.Tensor | None:
@@ -972,7 +968,6 @@ if _HAS_DEEP_GEMM:
         local_tokens: int = 0,
         batch_invariant: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-
         q = q.contiguous()
         q, weights = _pad_index_heads(q, weights)
         q_fp8, scaled_weights = quantize_index_query_weights(

@@ -14,8 +14,8 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
 import math
-from typing import Optional
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
@@ -113,7 +113,7 @@ def _flatten_to_2d(x: torch.Tensor):
 def fp8_quantize(
     x: torch.Tensor,
     scale: float | torch.Tensor | None = None,
-    out: Optional[torch.Tensor] = None,
+    out: torch.Tensor | None = None,
     fp8_dtype: torch.dtype = torch.float8_e4m3fn,
     enable_pdl: bool | None = None,
 ) -> torch.Tensor:
@@ -161,10 +161,7 @@ def fp8_quantize(
     out_M, _, out_row_stride = _flatten_to_2d(out)
     assert out_M == M
 
-    if fp8_dtype is torch.float8_e4m3fn:
-        fp8_dtype_const = tl.float8e4nv
-    else:
-        fp8_dtype_const = tl.float8e5
+    fp8_dtype_const = tl.float8e4nv if fp8_dtype is torch.float8_e4m3fn else tl.float8e5
 
     # Block-size heuristic — picked from per-shape best configs in an
     # nsys-driven sweep on B200 (kv_a [s,512] and v [s,h,128] for K2.5).
@@ -1227,8 +1224,8 @@ def _mxfp4_quantize_kernel(
 
 def mxfp4_quantize(
     x: torch.Tensor,
-    out: Optional[torch.Tensor] = None,
-    scales: Optional[torch.Tensor] = None,
+    out: torch.Tensor | None = None,
+    scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a BF16/FP16 tensor to packed MXFP4.
 
@@ -1500,9 +1497,9 @@ __all__ = [
     "fp8_quantize",
     "mxfp4_quantize",
     "triton_quantize_fp8_roundtrip",
+    "triton_quantize_fp8_with_scale",
     "triton_quantize_mxfp4",
     "triton_rmsnorm_nvfp4_quant",
-    "triton_quantize_fp8_with_scale",
 ]
 
 

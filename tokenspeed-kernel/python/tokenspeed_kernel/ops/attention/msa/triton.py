@@ -86,7 +86,6 @@ def _sparse_prefill_kernel(
     if query_offset >= query_len:
         return
 
-    seq_len = tl.load(seq_lens + request)
     prefix_len = tl.load(prefix_lens + request)
     query_position = prefix_len + query_offset
     token = query_start + query_offset

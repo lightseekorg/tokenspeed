@@ -222,8 +222,8 @@ if _HAS_DEEP_EP_GEMM:
                 "deepep_low_latency_max_num_tokens_per_gpu"
             )
         config = SimpleNamespace(
-            top_k=getattr(w, "top_k"),
-            num_experts=getattr(w, "num_experts"),
+            top_k=w.top_k,
+            num_experts=w.num_experts,
             low_latency_max_num_tokens_per_gpu=capacity,
             hidden_size=x.shape[1],
             world_size=getattr(w, "ep_size", group.size()),
@@ -576,9 +576,7 @@ if _HAS_DEEP_EP_GEMM:
         """
         if topk_weights is None or topk_ids is None:
             scores = torch.softmax(router_logits.float(), dim=-1)
-            topk_weights, topk_ids = torch.topk(
-                scores, k=getattr(w, "top_k"), dim=-1, sorted=False
-            )
+            topk_weights, topk_ids = torch.topk(scores, k=w.top_k, dim=-1, sorted=False)
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
 
         dispatcher = _deep_gemm_fp8_get_dispatcher(plan, w, x)
@@ -664,8 +662,8 @@ def _marlin_mxfp4_get_dispatcher(
             "deepep_low_latency_max_num_tokens_per_gpu"
         )
     config = SimpleNamespace(
-        top_k=getattr(w, "top_k"),
-        num_experts=getattr(w, "num_experts"),
+        top_k=w.top_k,
+        num_experts=w.num_experts,
         low_latency_max_num_tokens_per_gpu=capacity,
         hidden_size=x.shape[1],
         world_size=getattr(w, "ep_size", group.size()),
@@ -989,9 +987,7 @@ if platform.is_nvidia and has_optional_package("deep_ep"):
             )
         if topk_weights is None or topk_ids is None:
             scores = torch.softmax(router_logits.float(), dim=-1)
-            topk_weights, topk_ids = torch.topk(
-                scores, k=getattr(w, "top_k"), dim=-1, sorted=False
-            )
+            topk_weights, topk_ids = torch.topk(scores, k=w.top_k, dim=-1, sorted=False)
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
 
         dispatcher = plan.get("_deepep_dispatcher")
@@ -1006,8 +1002,8 @@ if platform.is_nvidia and has_optional_package("deep_ep"):
                     "deepep_low_latency_max_num_tokens_per_gpu"
                 )
             config = SimpleNamespace(
-                top_k=getattr(w, "top_k"),
-                num_experts=getattr(w, "num_experts"),
+                top_k=w.top_k,
+                num_experts=w.num_experts,
                 low_latency_max_num_tokens_per_gpu=capacity,
                 hidden_size=x.shape[1],
                 world_size=getattr(w, "ep_size", group.size()),

@@ -24,7 +24,6 @@ import functools
 import math
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import List, Optional
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
@@ -36,7 +35,7 @@ def prepare_block_fp8_matmul_inputs(
     B: torch.Tensor,
     As: torch.Tensor,
     Bs: torch.Tensor,
-    block_size: List[int],
+    block_size: list[int],
     output_dtype: torch.dtype = torch.float16,
     out: torch.Tensor | None = None,
 ) -> tuple[int, int, int, torch.Tensor]:
@@ -69,7 +68,7 @@ def prepare_block_fp8_matmul_inputs(
         assert triton.cdiv(N, block_n) == Bs.shape[0]
         assert triton.cdiv(K, block_k) == Bs.shape[1]
     elif Bs.dtype == torch.int:
-        assert N == Bs.shape[0], f"{B.shape=} {Bs.shape=} {block_size=}"
+        assert Bs.shape[0] == N, f"{B.shape=} {Bs.shape=} {block_size=}"
         assert (
             triton.cdiv(triton.cdiv(K, block_k), 4) == Bs.shape[1]
         ), f"{B.shape=} {Bs.shape=} {block_size=}"
@@ -228,7 +227,7 @@ def _w8a8_block_fp8_matmul(
     Bs_ptrs = Bs + offs_bsn * stride_Bs_n
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+    for k in range(tl.cdiv(K, BLOCK_SIZE_K)):
         a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
         b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0)
 
@@ -319,7 +318,7 @@ def _w8a8_block_fp8_matmul_unrolledx4(
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     # manually unroll to 4 iterations
     UNROLL_FACTOR = 4
-    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K * UNROLL_FACTOR)):
+    for k in range(tl.cdiv(K, BLOCK_SIZE_K * UNROLL_FACTOR)):
         # 1st iteration
         a = tl.load(
             a_ptrs,
@@ -429,7 +428,7 @@ def w8a8_block_fp8_matmul_triton(
     B: torch.Tensor,
     As: torch.Tensor,
     Bs: torch.Tensor,
-    block_size: List[int],
+    block_size: list[int],
     output_dtype: torch.dtype = torch.float16,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -607,7 +606,7 @@ def scaled_mm_kernel(
     scale_a_ptrs = scale_a_ptr + offsets_scale_am
     scale_b_ptrs = scale_b_ptr + offsets_scale_bn
 
-    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+    for _k in range(tl.cdiv(K, BLOCK_SIZE_K)):
         masks_k = offsets_k < K
         masks_a = masks_am[:, None] & masks_k[None, :]
         a = tl.load(a_ptrs, mask=masks_a, other=0.0)
@@ -666,7 +665,7 @@ def triton_scaled_mm(
     scale_a: torch.Tensor,
     scale_b: torch.Tensor,
     out_dtype: type[torch.dtype],
-    bias: Optional[torch.Tensor] = None,
+    bias: torch.Tensor | None = None,
     block_size_m: int = 32,
     block_size_n: int = 32,
     block_size_k: int = 32,
@@ -691,9 +690,10 @@ def triton_scaled_mm(
     assert is_weak_contiguous(input)
     assert is_weak_contiguous(weight)
 
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
-    )
+    def grid(META):
+        return (
+            triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
+        )
 
     result = (
         out
@@ -708,7 +708,8 @@ def triton_scaled_mm(
     if M == 0:
         return result
 
-    has_scalar = lambda x: x.shape[0] == 1 and x.shape[1] == 1
+    def has_scalar(x):
+        return x.shape[0] == 1 and x.shape[1] == 1
 
     if use_heuristic:
         is_small_N = N < 8192
@@ -803,7 +804,7 @@ def _w8a8_block_fp8_bmm(
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-    for k_start in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+    for k_start in range(tl.cdiv(K, BLOCK_SIZE_K)):
         k_offsets = k_start * BLOCK_SIZE_K + offs_k
         a = tl.load(
             A

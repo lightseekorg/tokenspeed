@@ -85,65 +85,33 @@ from tokenspeed_kernel.workspace import zeroed_state
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    # GEMM
-    "bmm",
-    "mm",
-    "mm_activation_scale_layout",
-    "plan_dense_gemm",
-    # NVFP4 x BF16 weight preparation
-    "has_flashinfer_cute_dsl_nvfp4_a16",
-    "prepare_nvfp4_a16_weights",
-    # NVFP4 GEMM+SwiGLU weight layout
-    "interleave_linear_and_gate",
-    "swizzle_blockscale_2d",
-    # DeepSeek V4.1 projections
-    "dsv4_linear_fp32",
-    # Low-latency BF16 router GEMM
-    "cute_dsl_ll_bf16_router",
-    "ll_bf16_router_supported",
-    "warm_ll_bf16_splitk",
-    "grouped_bf16_projection",
-    "grouped_bf16_projection_quantize_fp8",
-    "plan_fp8_projection",
-    "plan_grouped_fp8_output_projection",
-    "fp8_projection",
-    "grouped_fp8_projection",
-    "grouped_fp8_projection_quantize_fp8",
-    "quantize_grouped_fp8_projection_input",
-    "has_grouped_fp8_projection",
-    "prepare_fp8_projection",
-    "prepare_grouped_fp8_projection",
-    "warmup_fp8_projection",
-    "warmup_fp8_projections",
-    # MV: small-M dense projection
-    "mv",
-    "MV_FP8_WEIGHT_MAX_M",
-    "mv_fp8_weight",
-    "mv_rmsnorm",
-    "mv_rmsnorm_supported",
-    "mv_rmsnorm_gated_sigmoid",
-    "mv_rmsnorm_gated_sigmoid_supported",
-    "mv_weightless_rmsnorm_gated_sigmoid",
-    "mv_weightless_rmsnorm_gated_sigmoid_supported",
-    # Linear AttnRes partials
-    "fp32_router_gemv",
-    "fp32_router_gemv_counters",
-    "fp32_router_gemv_execute",
-    "fp32_router_gemv_execute_with_mm",
-    "fp32_router_gemv_plan",
-    "fp32_router_gemv_with_mm_supported",
-    "fp32_router_gemv_process_weight",
-    "has_flashinfer_cute_dsl_nvfp4_a16",
-    "linear_attnres_partials",
-    "linear_attnres_partials_available",
-    # Kimi K3 projections
     "KIMI3_HIDDEN_SIZE",
     "KIMI3_LATENT_SIZE",
     "KIMI3_QKVFAB_SIZE",
     "KIMI3_ROUTER_SIZE",
     "KIMI3_SHARED_GATE_UP_LOCAL_SIZE",
     "KIMI3_SHARED_LOCAL_SIZE",
+    "MV_FP8_WEIGHT_MAX_M",
     "Kimi3MLAQKVGateProjection",
+    "Mxfp4LinearWeight",
+    "bmm",
+    "cute_dsl_ll_bf16_router",
+    "dsv4_linear_fp32",
+    "fp8_projection",
+    "fp32_router_gemv",
+    "fp32_router_gemv_counters",
+    "fp32_router_gemv_execute",
+    "fp32_router_gemv_execute_with_mm",
+    "fp32_router_gemv_plan",
+    "fp32_router_gemv_process_weight",
+    "fp32_router_gemv_with_mm_supported",
+    "grouped_bf16_projection",
+    "grouped_bf16_projection_quantize_fp8",
+    "grouped_fp8_projection",
+    "grouped_fp8_projection_quantize_fp8",
+    "has_flashinfer_cute_dsl_nvfp4_a16",
+    "has_grouped_fp8_projection",
+    "interleave_linear_and_gate",
     "kimi3_latent_projection",
     "kimi3_latent_projection_add3",
     "kimi3_mla_qkv_gate_projection",
@@ -151,16 +119,36 @@ __all__ = [
     "kimi3_router_projection",
     "kimi3_shared_down_projection",
     "kimi3_shared_situ_projection",
-    # MXFP4 linear with dynamic MXFP4 activations
-    "Mxfp4LinearWeight",
+    "linear_attnres_partials",
+    "linear_attnres_partials_available",
+    "ll_bf16_router_supported",
+    "mm",
+    "mm_activation_scale_layout",
+    "mm_has_kernel_with_features",
+    "mv",
+    "mv_fp8_weight",
+    "mv_rmsnorm",
+    "mv_rmsnorm_gated_sigmoid",
+    "mv_rmsnorm_gated_sigmoid_supported",
+    "mv_rmsnorm_supported",
+    "mv_weightless_rmsnorm_gated_sigmoid",
+    "mv_weightless_rmsnorm_gated_sigmoid_supported",
     "mxfp4_linear",
     "mxfp4_swiglu_linear",
-    "prepare_mxfp4_linear",
-    "mm",
+    "plan_dense_gemm",
+    "plan_fp8_projection",
+    "plan_grouped_fp8_output_projection",
     "prepare_fp8_channel_weight",
-    "mm_has_kernel_with_features",
+    "prepare_fp8_projection",
+    "prepare_grouped_fp8_projection",
+    "prepare_mxfp4_linear",
     "prepare_mxfp8_weight_scales",
     "prepare_nvfp4_a16_weights",
+    "quantize_grouped_fp8_projection_input",
+    "swizzle_blockscale_2d",
+    "warm_ll_bf16_splitk",
+    "warmup_fp8_projection",
+    "warmup_fp8_projections",
 ]
 
 _platform = Platform.get()
@@ -2941,7 +2929,7 @@ def _select_mv_rmsnorm(
         )
         or any(
             t.ndim != 1 or t.shape[0] != r.shape[1] or not t.is_contiguous()
-            for t, r in zip(norms, rows)
+            for t, r in zip(norms, rows, strict=True)
         )
         or weight.ndim != 2
         or weight.shape[1] != x.shape[1]
@@ -4970,16 +4958,16 @@ def kimi3_router_projection(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.numerics.torch.gemm  # noqa: E402,F401
-import tokenspeed_kernel.ops.gemm.cuda  # noqa: E402,F401
-import tokenspeed_kernel.ops.gemm.ascend  # noqa: E402,F401
-import tokenspeed_kernel.ops.gemm.deepgemm  # noqa: E402,F401
-import tokenspeed_kernel.ops.gemm.cute_dsl  # noqa: E402,F401
-import tokenspeed_kernel.ops.gemm.flashinfer  # noqa: E402,F401
-import tokenspeed_kernel.ops.gemm.gluon  # noqa: E402,F401
-import tokenspeed_kernel.ops.gemm.native  # noqa: E402,F401
-import tokenspeed_kernel.ops.gemm.triton  # noqa: E402,F401
-import tokenspeed_kernel.ops.gemm.triton_fp8_channel  # noqa: E402,F401
+import tokenspeed_kernel.numerics.torch.gemm  # noqa: E402
+import tokenspeed_kernel.ops.gemm.cuda  # noqa: E402
+import tokenspeed_kernel.ops.gemm.ascend  # noqa: E402
+import tokenspeed_kernel.ops.gemm.deepgemm  # noqa: E402
+import tokenspeed_kernel.ops.gemm.cute_dsl  # noqa: E402
+import tokenspeed_kernel.ops.gemm.flashinfer  # noqa: E402
+import tokenspeed_kernel.ops.gemm.gluon  # noqa: E402
+import tokenspeed_kernel.ops.gemm.native  # noqa: E402
+import tokenspeed_kernel.ops.gemm.triton  # noqa: E402
+import tokenspeed_kernel.ops.gemm.triton_fp8_channel  # noqa: E402
 import tokenspeed_kernel.ops.gemm.trtllm  # noqa: E402,F401
 from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm  # noqa: E402
 from tokenspeed_kernel.ops.gemm.cute_dsl import (  # noqa: E402
@@ -5007,7 +4995,7 @@ from tokenspeed_kernel.ops.gemm.flashinfer import (  # noqa: E402
 )
 
 if has_flashinfer_mxfp8():
-    from tokenspeed_kernel.ops.gemm.flashinfer import (  # noqa: E402
+    from tokenspeed_kernel.ops.gemm.flashinfer import (
         flashinfer_mm_mxfp8,
     )
 from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402

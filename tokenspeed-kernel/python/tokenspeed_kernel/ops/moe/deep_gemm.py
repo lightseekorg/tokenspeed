@@ -213,7 +213,9 @@ def deep_gemm_mxfp4_mega_moe_process_weights(
     expected_shapes = _expected_shapes(
         num_local_experts, hidden_size, intermediate_size
     )
-    for name, tensor, expected_shape in zip(names, tensors, expected_shapes):
+    for name, tensor, expected_shape in zip(
+        names, tensors, expected_shapes, strict=True
+    ):
         if tuple(tensor.shape) != expected_shape:
             raise ValueError(
                 f"MegaMoE {name} shape mismatch: expected {expected_shape}, "

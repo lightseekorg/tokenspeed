@@ -28,8 +28,6 @@
 
 """Input publication, receive reuse and in-band reduction for TP projections."""
 
-from typing import Union
-
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm
@@ -201,10 +199,10 @@ class TPProjectionCommunication:
         self,
         source: cute.Tensor,
         weight: cute.Tensor,
-        source_scales: Union[cute.Tensor, None],
+        source_scales: cute.Tensor | None,
         rows: cutlass.Constexpr,
         input_peers: tuple,
-        scale_peers: Union[tuple, None],
+        scale_peers: tuple | None,
         flags: cute.Tensor,
         rank: cutlass.Int32,
         peer_ack: tuple,

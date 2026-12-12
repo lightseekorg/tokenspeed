@@ -133,7 +133,7 @@ def compile_registered_variants(kernel: Any, *args: Any, **kwargs: Any) -> None:
     names = kernel.arg_names
     if len(args) > len(names):
         raise TypeError(f"Too many arguments to {kernel.fn.__name__}")
-    bound = dict(zip(names, args))
+    bound = dict(zip(names, args, strict=False))
     duplicate = bound.keys() & kwargs.keys()
     if duplicate:
         raise TypeError(f"Arguments supplied twice: {sorted(duplicate)}")

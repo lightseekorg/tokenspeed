@@ -305,7 +305,9 @@ def torch_dsa_compact_index_pages(
     pages = torch.zeros(rows, cols, dtype=torch.int32)
     positions = torch.zeros_like(pages)
     lengths = torch.zeros(rows, 1, dtype=torch.int32)
-    for row, (req, length) in enumerate(zip(requests.tolist(), causal.tolist())):
+    for row, (req, length) in enumerate(
+        zip(requests.tolist(), causal.tolist(), strict=True)
+    ):
         if not 0 <= req < table.shape[0]:
             continue
         valid = [

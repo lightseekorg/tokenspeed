@@ -502,7 +502,6 @@ def _causal_conv1d_update_kernel(
     NP2_SEQLEN: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    # ruff: noqa: E501
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.

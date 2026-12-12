@@ -119,7 +119,7 @@ def worker(rank: int, port: int, args) -> None:
         for i in range(LAUNCHES):
             launch(i)
     with torch.cuda.graph(bump):
-        for i in range(LAUNCHES // LAYERS):
+        for _ in range(LAUNCHES // LAYERS):
             step.add_(1)
     times, bumps = [], []
     for _ in range(REPS):

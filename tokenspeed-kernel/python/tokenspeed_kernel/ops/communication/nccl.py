@@ -46,7 +46,7 @@ import logging
 import os
 import platform
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar
 
 import torch
 from tokenspeed_kernel.platform import current_platform
@@ -170,11 +170,11 @@ class ncclRedOpTypeEnum:
 class Function:
     name: str
     restype: Any
-    argtypes: List[Any]
+    argtypes: list[Any]
 
 
 class NCCLLibrary:
-    exported_functions = [
+    exported_functions: ClassVar[list[Function]] = [
         # const char* ncclGetErrorString(ncclResult_t result)
         Function("ncclGetErrorString", ctypes.c_char_p, [ncclResult_t]),
         # ncclResult_t  ncclGetVersion(int *version);
@@ -303,14 +303,13 @@ class NCCLLibrary:
 
     # class attribute to store the mapping from the path to the library
     # to avoid loading the same library multiple times
-    path_to_library_cache: Dict[str, Any] = {}
+    path_to_library_cache: ClassVar[dict[str, Any]] = {}
 
     # class attribute to store the mapping from library path
     #  to the corresponding dictionary
-    path_to_dict_mapping: Dict[str, Dict[str, Any]] = {}
+    path_to_dict_mapping: ClassVar[dict[str, dict[str, Any]]] = {}
 
-    def __init__(self, so_file: Optional[str] = None):
-
+    def __init__(self, so_file: str | None = None):
         so_file = so_file or find_nccl_library()
 
         try:
@@ -331,7 +330,7 @@ class NCCLLibrary:
             raise e
 
         if so_file not in NCCLLibrary.path_to_dict_mapping:
-            _funcs: Dict[str, Any] = {}
+            _funcs: dict[str, Any] = {}
             for func in NCCLLibrary.exported_functions:
                 f = getattr(self.lib, func.name)
                 f.restype = func.restype
@@ -483,10 +482,10 @@ class NCCLLibrary:
 
 __all__ = [
     "NCCLLibrary",
+    "buffer_type",
+    "cudaStream_t",
+    "ncclComm_t",
     "ncclDataTypeEnum",
     "ncclRedOpTypeEnum",
     "ncclUniqueId",
-    "ncclComm_t",
-    "cudaStream_t",
-    "buffer_type",
 ]

@@ -277,7 +277,7 @@ class AllReduceWorkspace:
     the same order.
     """
 
-    backend: "MNNVLPlainAllReduceBackend"
+    backend: MNNVLPlainAllReduceBackend
     kernel: SelectedKernel
 
     def serves(self, num_tokens: int, hidden_size: int, dtype: torch.dtype) -> bool:

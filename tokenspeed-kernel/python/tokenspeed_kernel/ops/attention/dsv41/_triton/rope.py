@@ -331,7 +331,8 @@ def triton_dsv41_index_query_rope_weights(
     """
     _validate_index_query_inputs(query, head_weights, positions, cos_sin_cache)
     if any(
-        size > 1 and stride == 0 for size, stride in zip(query.shape, query.stride())
+        size > 1 and stride == 0
+        for size, stride in zip(query.shape, query.stride(), strict=True)
     ):
         raise ValueError("Index query must not have broadcast writes")
     out = torch.empty(query.shape[:2], dtype=query.dtype, device=query.device)
@@ -767,7 +768,8 @@ def triton_dsv41_global_rope_scatter(
             "Global RoPE table must be FP32 [positions, 64] with contiguous columns"
         )
     if any(
-        size > 1 and stride == 0 for size, stride in zip(cache.shape, cache.stride())
+        size > 1 and stride == 0
+        for size, stride in zip(cache.shape, cache.stride(), strict=True)
     ):
         raise ValueError("Global cache must not have broadcast writes")
     if values.shape[0]:

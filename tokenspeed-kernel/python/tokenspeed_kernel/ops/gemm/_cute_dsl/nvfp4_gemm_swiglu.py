@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import functools
 import itertools
-from typing import Optional, Tuple
+from typing import ClassVar
 
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.registry import error_fn
@@ -84,14 +84,14 @@ if platform.is_nvidia:
         # cluster_m is derived rather than swept: can_implement() requires it to
         # be 1 for a 1-CTA tile and even for a 2-CTA one, and cluster_m=4 never
         # won a cell in the standalone sweep.
-        TACTICS: Tuple[Tuple[Tuple[int, int], Tuple[int, int]], ...] = tuple(
+        TACTICS: tuple[tuple[tuple[int, int], tuple[int, int]], ...] = tuple(
             (mma_tiler_mn, (mma_tiler_mn[0] // 128, cluster_n))
             for mma_tiler_mn, cluster_n in itertools.product(
                 MMA_TILER_MN_CANDIDATES, CLUSTER_N_CANDIDATES
             )
         )
 
-        _kernel_cache: dict[tuple, object] = {}
+        _kernel_cache: ClassVar[dict[tuple, object]] = {}
 
         def __init__(
             self,
@@ -114,7 +114,7 @@ if platform.is_nvidia:
             self.enable_pdl = enable_pdl
 
         @classmethod
-        @functools.lru_cache(maxsize=None)
+        @functools.cache
         def get(
             cls,
             ab_dtype: str,
@@ -125,7 +125,7 @@ if platform.is_nvidia:
             prefetch_dist: int,
             vectorized_f32: bool,
             enable_pdl: bool,
-        ) -> "_Nvfp4GemmSwigluNvfp4QuantRunner":
+        ) -> _Nvfp4GemmSwigluNvfp4QuantRunner:
             """Memoized runner for one set of compile-time options."""
             return cls(
                 ab_dtype,
@@ -163,14 +163,14 @@ if platform.is_nvidia:
             return self._key()
 
         @staticmethod
-        def _mnk(inputs) -> Tuple[int, int, int]:
+        def _mnk(inputs) -> tuple[int, int, int]:
             a, b = inputs[0], inputs[2]
             return a.shape[0], b.shape[0], a.shape[1] * 2
 
         def _can_implement(
             self,
-            mma_tiler_mn: Tuple[int, int],
-            cluster_shape_mn: Tuple[int, int],
+            mma_tiler_mn: tuple[int, int],
+            cluster_shape_mn: tuple[int, int],
             m: int,
             n: int,
             k: int,
@@ -201,8 +201,8 @@ if platform.is_nvidia:
             m: int,
             n: int,
             k: int,
-            mma_tiler_mn: Tuple[int, int],
-            cluster_shape_mn: Tuple[int, int],
+            mma_tiler_mn: tuple[int, int],
+            cluster_shape_mn: tuple[int, int],
             stream,
         ):
             """Compile-and-cache the kernel; M stays dynamic so it is not keyed."""
@@ -306,8 +306,8 @@ if platform.is_nvidia:
         alpha: torch.Tensor,
         output_global_scale: torch.Tensor,
         *,
-        out: Optional[torch.Tensor] = None,
-        out_scale: Optional[torch.Tensor] = None,
+        out: torch.Tensor | None = None,
+        out_scale: torch.Tensor | None = None,
         ab_dtype: str = "float4_e2m1fn",
         sf_dtype: str = "float8_e4m3fn",
         c_dtype: str = "float4_e2m1fn",
@@ -372,9 +372,7 @@ if platform.is_nvidia:
                 device=a.device,
             )
 
-        if alpha.dim() == 0:
-            alpha = alpha.view(1, 1)
-        elif alpha.dim() == 1:
+        if alpha.dim() == 0 or alpha.dim() == 1:
             alpha = alpha.view(1, 1)
         if output_global_scale.dim() == 0:
             output_global_scale = output_global_scale.view(1)

@@ -37,7 +37,7 @@ import contextlib
 import functools
 import logging
 import os
-from typing import ContextManager
+from contextlib import AbstractContextManager
 
 import torch
 from tokenspeed_kernel.ops.gemm._hipblaslt import tuning
@@ -121,7 +121,7 @@ def hipblaslt_autotune_enabled() -> bool:
     return torch.version.hip is not None and os.environ.get(AUTOTUNE_ENV, "0") == "1"
 
 
-def hipblaslt_online_tuning() -> ContextManager[None]:
+def hipblaslt_online_tuning() -> AbstractContextManager[None]:
     """Tune, inside the block, the GEMMs no loaded file lists (ROCm only).
 
     See ``tokenspeed_kernel.ops.gemm._hipblaslt.tuning.hipblaslt_online_tuning``.

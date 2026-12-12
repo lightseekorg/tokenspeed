@@ -24,8 +24,8 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 import torch
@@ -58,7 +58,7 @@ __all__ = [
 ]
 
 
-class BenchmarkStatus(str, Enum):
+class BenchmarkStatus(StrEnum):
     """Outcome of one benchmark request."""
 
     SUCCESS = "success"
@@ -429,9 +429,7 @@ class KernelBenchmarkResult:
     error_phase: str | None = None
     error_type: str | None = None
     error_message: str | None = None
-    timestamp: str = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
-    )
+    timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     schema_version: int = 1
 
     @property
@@ -482,7 +480,7 @@ class KernelBenchmarkHarness:
         started = time.perf_counter()
         try:
             platform = self._platform_provider()
-        except Exception as exc:  # noqa: BLE001 - failures are result data
+        except Exception as exc:
             return self._failure_result(
                 request,
                 None,
@@ -518,7 +516,7 @@ class KernelBenchmarkHarness:
                 phase="preparation",
                 error=exc,
             )
-        except Exception as exc:  # noqa: BLE001 - failures are result data
+        except Exception as exc:
             return self._failure_result(
                 request,
                 platform,
@@ -535,7 +533,7 @@ class KernelBenchmarkHarness:
             correctness_started = time.perf_counter()
             try:
                 correctness = self._run_validation(prepared.validation)
-            except Exception as exc:  # noqa: BLE001 - failures are result data
+            except Exception as exc:
                 correctness_time_ms = (
                     time.perf_counter() - correctness_started
                 ) * 1000.0
@@ -590,7 +588,7 @@ class KernelBenchmarkHarness:
                 correctness=correctness,
                 correctness_time_ms=correctness_time_ms,
             )
-        except Exception as exc:  # noqa: BLE001 - failures are result data
+        except Exception as exc:
             return self._failure_result(
                 request,
                 platform,

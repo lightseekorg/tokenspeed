@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import functools
 
-import tokenspeed_kernel.ops.sampling.eagle_harness.cuda  # noqa: F401
+import tokenspeed_kernel.ops.sampling.eagle_harness.cuda
 import tokenspeed_kernel.ops.sampling.eagle_harness.triton  # noqa: F401
 import torch
 from tokenspeed_kernel.selection import (
@@ -47,26 +47,26 @@ from tokenspeed_kernel.selection import (
 from tokenspeed_kernel.signature import format_signature
 
 __all__ = [
+    "eagle_harness_chain_destroy",
+    "eagle_harness_chain_instantiate",
+    "eagle_harness_chain_load",
+    "eagle_harness_chain_next",
     "eagle_harness_device_chain_available",
+    "eagle_harness_draft_depth_update",
+    "eagle_harness_policy_begin_round",
+    "eagle_harness_policy_decide_chain",
+    "eagle_harness_policy_decide_tree",
+    "eagle_harness_policy_load",
+    "eagle_harness_policy_select_verify",
+    "eagle_harness_publish_draft_q",
+    "eagle_harness_residual_sample",
+    "eagle_harness_sample_children",
     "eagle_harness_sampled_trees_available",
+    "eagle_harness_stable_topk_desc",
+    "eagle_harness_tree_reject_sample",
     "eagle_harness_update_node_data",
     "eagle_harness_work_deltas",
-    "eagle_harness_draft_depth_update",
-    "eagle_harness_stable_topk_desc",
     "eagle_harness_write_verify_tree",
-    "eagle_harness_sample_children",
-    "eagle_harness_tree_reject_sample",
-    "eagle_harness_residual_sample",
-    "eagle_harness_publish_draft_q",
-    "eagle_harness_policy_load",
-    "eagle_harness_policy_begin_round",
-    "eagle_harness_policy_decide_tree",
-    "eagle_harness_policy_decide_chain",
-    "eagle_harness_policy_select_verify",
-    "eagle_harness_chain_load",
-    "eagle_harness_chain_instantiate",
-    "eagle_harness_chain_destroy",
-    "eagle_harness_chain_next",
 ]
 
 

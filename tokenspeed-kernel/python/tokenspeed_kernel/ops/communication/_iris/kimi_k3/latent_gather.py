@@ -315,7 +315,7 @@ def _k3_latent_publish_router(
     valid = local < ROUTER_LOCAL
     column = RANK * ROUTER_LOCAL + local
     value = gl.zeros([BLOCK_N], gl.float32, layout)
-    for split in range(0, SPLIT_K):
+    for split in range(SPLIT_K):
         value += gl.load(
             partial_ptr + split * split_stride + base + column,
             mask=valid,
@@ -369,7 +369,7 @@ def _k3_latent_publish_latent(
     valid = local < LATENT_LOCAL
     column = ROUTER_N + RANK * LATENT_LOCAL + local
     value = gl.zeros([BLOCK_N // 2, 2], gl.float32, pair_layout)
-    for split in range(0, SPLIT_K):
+    for split in range(SPLIT_K):
         value += gl.load(
             partial_ptr + split * split_stride + base + column,
             mask=valid,
@@ -422,7 +422,7 @@ def _k3_latent_shared_input(
     gate_base = base + ROUTER_N + LATENT_N + column
     gate_raw = gl.zeros([BLOCK_N], gl.float32, layout)
     up = gl.zeros([BLOCK_N], gl.float32, layout)
-    for split in range(0, SPLIT_K):
+    for split in range(SPLIT_K):
         offset = split * split_stride + gate_base
         gate_raw += gl.load(partial_ptr + offset, mask=mask, other=0.0)
         up += gl.load(partial_ptr + offset + SHARED_N, mask=mask, other=0.0)

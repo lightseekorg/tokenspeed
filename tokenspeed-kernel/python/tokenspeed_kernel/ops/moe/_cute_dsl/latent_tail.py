@@ -67,7 +67,7 @@ def multicast_backend_unavailable_reason(
             f"below {_MULTICAST_MIN_ARCH}"
         )
     try:
-        import cutlass  # noqa: F401
+        import cutlass
         import cutlass.cute  # noqa: F401
         from torch.distributed import _symmetric_memory  # noqa: F401
     except ImportError:
@@ -102,7 +102,7 @@ def attn_reduce_shape_supported(*, tp_size: int, hidden_size: int) -> bool:
         here first.
     """
     try:
-        from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (  # noqa: E501
+        from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (
             validate_shape,
         )
 
@@ -120,7 +120,7 @@ def build_attn_reduce_collective(
     tp_size: int,
     hidden_size: int,
     max_tokens: int,
-) -> "CollectiveKernel":
+) -> CollectiveKernel:
     """Build the collective that serves Kimi-K3's attention reduce.
 
     The epilogue emits ``all_reduce(partial) + residual`` instead of a
@@ -298,9 +298,9 @@ class KimiK3LatentTailOp:
 __all__ = [
     "K3_SHARED_RS_MAX_TOKENS",
     "KimiK3LatentTailOp",
-    "multicast_reachable",
-    "multicast_backend_unavailable_reason",
-    "multicast_backend_available",
     "attn_reduce_shape_supported",
     "build_attn_reduce_collective",
+    "multicast_backend_available",
+    "multicast_backend_unavailable_reason",
+    "multicast_reachable",
 ]

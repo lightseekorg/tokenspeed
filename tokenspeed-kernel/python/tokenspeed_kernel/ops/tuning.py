@@ -578,13 +578,15 @@ def _install_autotune_cache_bytes(path: str, payload: bytes) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     # Multiple local ranks share the path; readers must see a complete file.
-    tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+    tmp_name: str | None = None
     try:
-        with tmp:
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+            tmp_name = tmp.name
             tmp.write(payload)
-        os.replace(tmp.name, target)
+        os.replace(tmp_name, target)
     finally:
-        Path(tmp.name).unlink(missing_ok=True)
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
 
 
 def _mirror_autotune_cache(

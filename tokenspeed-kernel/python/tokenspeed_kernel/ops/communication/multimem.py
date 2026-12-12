@@ -47,7 +47,7 @@ def multimem_available() -> bool:
         return _SUPPORTED
     supported = False
     try:
-        import torch.distributed._symmetric_memory  # noqa: F401
+        import torch.distributed._symmetric_memory
 
         if torch.cuda.is_available() and hasattr(
             torch.ops.symm_mem, "multimem_all_reduce_"
@@ -238,10 +238,10 @@ def multimem_all_reduce_staged(view: torch.Tensor, group_name: str) -> torch.Ten
 
 
 __all__ = [
+    "multimem_all_reduce_staged",
     "multimem_available",
+    "multimem_multicast_address",
     "multimem_prealloc",
     "multimem_stage",
     "multimem_view",
-    "multimem_multicast_address",
-    "multimem_all_reduce_staged",
 ]

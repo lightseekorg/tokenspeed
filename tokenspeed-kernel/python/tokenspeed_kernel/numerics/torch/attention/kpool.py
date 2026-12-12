@@ -157,6 +157,7 @@ def torch_kpool_prefill_tail_write(
         destination_slots.tolist(),
         destination_positions.tolist(),
         valid_counts.tolist(),
+        strict=True,
     )
     for source, slot, position, count in metadata:
         if not (0 <= slot < tail_k.shape[0]) or position < 0:

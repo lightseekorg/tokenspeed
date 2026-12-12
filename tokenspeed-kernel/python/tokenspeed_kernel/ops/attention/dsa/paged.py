@@ -26,8 +26,8 @@ No operation here gathers historical KV. Only the fused prologue writes the
 main attention cache; Index-K storage has a separate operation.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import torch
 from tokenspeed_kernel.selection import select_kernel

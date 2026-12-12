@@ -21,7 +21,6 @@
 """TokenSpeed MLA kernels exposed through tokenspeed-kernel."""
 
 from functools import wraps
-from typing import Optional, Tuple
 
 import torch
 from tokenspeed_kernel.platform import (
@@ -40,11 +39,11 @@ def mla_kv_pack_quantize_fp8(
     v: torch.Tensor,
     k_scale_inv: float = 1.0,
     v_scale_inv: float = 1.0,
-    k_out: Optional[torch.Tensor] = None,
-    v_out: Optional[torch.Tensor] = None,
+    k_out: torch.Tensor | None = None,
+    v_out: torch.Tensor | None = None,
     fp8_dtype: torch.dtype = torch.float8_e4m3fn,
     enable_pdl: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack MLA keys and quantize K/V when the fused extension is unavailable.
 
     ``enable_pdl`` is accepted for API compatibility. PyTorch stream ordering

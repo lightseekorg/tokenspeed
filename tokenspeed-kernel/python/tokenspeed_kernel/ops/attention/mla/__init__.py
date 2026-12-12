@@ -145,7 +145,7 @@ def _blockscaled_signature_and_scales(
         )
     else:
         signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return signature, {"q_scale": q_scale, "k_scale": k_scale, "v_scale": v_scale}
 
 
 LSE_LN = math.log2(math.e)
@@ -1735,20 +1735,20 @@ def mla_decode_with_kvcache(
                 out=out,
                 logit_cap=logit_cap,
             )
-        kernel_kwargs = dict(
-            q=q,
-            kv_cache=kv_cache,
-            page_table=page_table,
-            cache_seqlens=cache_seqlens,
-            max_seqlen_k=max_seqlen_k,
-            qk_nope_head_dim=qk_nope_head_dim,
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
-            softmax_scale=softmax_scale,
-            logit_cap=logit_cap,
-            return_lse=return_lse,
-            out=out,
-        )
+        kernel_kwargs = {
+            "q": q,
+            "kv_cache": kv_cache,
+            "page_table": page_table,
+            "cache_seqlens": cache_seqlens,
+            "max_seqlen_k": max_seqlen_k,
+            "qk_nope_head_dim": qk_nope_head_dim,
+            "kv_lora_rank": kv_lora_rank,
+            "qk_rope_head_dim": qk_rope_head_dim,
+            "softmax_scale": softmax_scale,
+            "logit_cap": logit_cap,
+            "return_lse": return_lse,
+            "out": out,
+        }
         # Forward the mask arguments only where they carry information, so a
         # kernel registered for plain decode is never handed a keyword it does
         # not take. Flattened full-attention rows already carry block-end lengths.
@@ -1896,35 +1896,35 @@ def mla_decode_query_rows(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.attention.mla.cuda  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.mla.cute_dsl  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.mla.tokenspeed_mla  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.mla.triton  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.mla.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.mla.cuda  # noqa: E402
+import tokenspeed_kernel.ops.attention.mla.cute_dsl  # noqa: E402
+import tokenspeed_kernel.ops.attention.mla.tokenspeed_mla  # noqa: E402
+import tokenspeed_kernel.ops.attention.mla.triton  # noqa: E402
+import tokenspeed_kernel.ops.attention.mla.gluon  # noqa: E402
 
 if current_platform().is_npu:
-    import tokenspeed_kernel.ops.attention.mla.ascend  # noqa: E402,F401
+    import tokenspeed_kernel.ops.attention.mla.ascend  # noqa: F401
 
 # isort: on
 
 
 __all__ = [
-    "prepare_mla_prolog",
-    "prepare_mla_resources",
-    "mla_project_value_prefers_contiguous_weight",
-    "mla_project_value",
-    "select_mla_query_fp8_kernel",
     "mla_absorb_prologue",
     "mla_absorb_prologue_folds",
-    "mla_project_value_fp8",
+    "mla_decode_query_rows",
+    "mla_decode_with_kvcache",
+    "mla_extend_with_kvcache",
     "mla_normalize_project_query",
-    "validate_mla_query_projection",
     "mla_prefill",
     "mla_prefill_traits",
+    "mla_project_value",
+    "mla_project_value_fp8",
+    "mla_project_value_prefers_contiguous_weight",
     "mla_use_absorbed_extend",
-    "mla_extend_with_kvcache",
+    "prepare_mla_prolog",
+    "prepare_mla_resources",
+    "select_mla_query_fp8_kernel",
     "supports_mla_decode_query_blocks",
     "supports_mla_decode_query_rows",
-    "mla_decode_with_kvcache",
-    "mla_decode_query_rows",
+    "validate_mla_query_projection",
 ]

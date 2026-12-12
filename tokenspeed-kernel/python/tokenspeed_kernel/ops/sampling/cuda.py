@@ -17,6 +17,7 @@
 
 """CUDA sampling kernels."""
 
+import contextlib
 import os as _os
 
 import torch
@@ -45,13 +46,11 @@ verify_chain_greedy = error_fn
 fused_topk_topp_available = False
 
 if current_platform().is_nvidia:
-    try:
+    with contextlib.suppress(ImportError):
         from tokenspeed_kernel.thirdparty.cuda.sampling_chain import (
             chain_speculative_sampling_target_only,
             verify_chain_greedy,
         )
-    except ImportError:
-        pass
 
     try:
         from tokenspeed_kernel.thirdparty.cuda.fused_topk_topp import (

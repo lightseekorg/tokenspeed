@@ -277,7 +277,7 @@ def gdn_chain_verify_kernel_warp_tma(
         stream_value: gl.constexpr = panel_rows != BV
         if stream_value:
             gl.static_assert(WARPS == 1 and FUSE_FIRST_HISTORY_TILE and K == 128)
-            gl.static_assert(BV == 2 * panel_rows)
+            gl.static_assert(2 * panel_rows == BV)
         if staged_checkpoint:
             gl.static_assert(K == 128 and checkpoint_columns == 32 and WARPS == 1)
             gl.static_assert(not stream_value)

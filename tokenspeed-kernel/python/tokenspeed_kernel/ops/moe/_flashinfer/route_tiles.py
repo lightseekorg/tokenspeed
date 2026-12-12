@@ -34,7 +34,6 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.moe._triton.block_scaled import (
     _mxfp8_chunk_codes,
     _nvfp4_chunk_codes,
-    _routed_quantized_input,
     _scale_offset,
     _store_mxfp8_chunk,
     _store_nvfp4_chunk,
