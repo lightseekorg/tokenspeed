@@ -22,17 +22,18 @@ server:
   command: >-
     ts serve
     --model deepseek-ai/DeepSeek-V4.1-Flash-1017
-    --speculative-algorithm DSPARK
+    --trust-remote-code
     --tensor-parallel-size 4
-    --dtype bfloat16
-    --max-model-len 1048576
-    --max-total-tokens 1048576
     --max-num-seqs 32
-    --chunked-prefill-size 8192
+    --chunked-prefill-size 16384
+    --chunk-prefill-kv-size 1310720
+    --cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+    --prefill-decode-interval 16
+    --speculative-algorithm DSPARK
+    --speculative-num-draft-tokens 6
+    --decode-monokernel
     --deepseek-v41-indexer-query-parallel-size 4
     --disable-kvstore
-    --trust-remote-code
-    --max-cudagraph-capture-size 32
     --host 127.0.0.1
     --port 8000
   ready:
