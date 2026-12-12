@@ -25,7 +25,7 @@
 set -euo pipefail
 : "${CLIENT_ROOT:?}" "${CLIENT_CACHE:?}" "${GATEWAY_URL:?}" "${TOKENIZER_PATH:?}"
 : "${RESULT_DIR:?}" "${CONCURRENCY:?}" "${DURATION:?}" "${WARMUP_REQUESTS_PER_LANE:?}"
-: "${DEPLOYMENT:?}" "${SERVED_MODEL_NAME:?}" "${KV_OFFLOAD_DRAM_SIZE:?}" "${SERVER_METRICS_URLS?}"
+: "${DEPLOYMENT:?}" "${SERVED_MODEL_NAME:?}" "${KV_OFFLOAD_DRAM_SIZE:?}" "${SERVER_METRICS_URLS:?}"
 
 mkdir "$RESULT_DIR"
 unset PYTHONPATH AIPERF_CLIENT_SOURCE_ROOT
@@ -45,18 +45,16 @@ case "$DEPLOYMENT" in
         export PREFILL_PP_SIZE=1 PREFILL_PCP_SIZE=1 PREFILL_DCP_SIZE=1
         export DECODE_PP_SIZE=1 DECODE_PCP_SIZE=1 DECODE_DCP_SIZE=1
         export KV_OFFLOAD_BACKEND=native KV_OFFLOAD_BACKEND_METADATA='{"name":"native"}'
-        extra_inputs='{"ignore_eos":true,"temperature":0.0,"top_p":0.95,"top_k":20}'
-        grace_seconds=900
         ;;
     dcp8)
         export IS_MULTINODE=false DISAGG=false GPU_COUNT=8
         export TP=8 EP_SIZE=1 DCP_SIZE=8 DP_ATTENTION=false
         export KV_OFFLOAD_BACKEND=kvstore KV_OFFLOAD_BACKEND_METADATA='{"name":"kvstore"}'
-        extra_inputs='{"ignore_eos":true,"temperature":1.0,"top_p":0.95,"top_k":20}'
-        grace_seconds=30
         ;;
     *) echo "unknown deployment: $DEPLOYMENT" >&2; exit 2 ;;
 esac
+extra_inputs='{"ignore_eos":true,"temperature":0.0,"top_p":0.95,"top_k":20}'
+grace_seconds=900
 
 export AIPERF_HTTP_KEEPALIVE_TIMEOUT=60
 export AIPERF_HTTP_X_SMG_ROUTING_KEY_FROM_CORRELATION_ID=true
@@ -84,12 +82,8 @@ REPLAY_CMD=(
     --failed-request-threshold 0.1 --random-seed 42
     --extra-inputs "$extra_inputs" --output-artifact-dir "$RESULT_DIR/aiperf_artifacts"
 )
-if [[ -n "$SERVER_METRICS_URLS" ]]; then
-    IFS=, read -r -a metrics_urls <<< "$SERVER_METRICS_URLS"
-    REPLAY_CMD+=(--server-metrics "${metrics_urls[@]}")
-else
-    REPLAY_CMD+=(--no-server-metrics)
-fi
+IFS=, read -r -a metrics_urls <<< "$SERVER_METRICS_URLS"
+REPLAY_CMD+=(--server-metrics "${metrics_urls[@]}")
 if (( DURATION < 900 )); then REPLAY_CMD+=(--unsafe-override); fi
 printf '%q ' "${REPLAY_CMD[@]}" > "$RESULT_DIR/client-command.txt"
 printf '\n' >> "$RESULT_DIR/client-command.txt"
@@ -100,9 +94,7 @@ python3 -m infx.results.agentic.analyze_benchmark_distributions \
     "$RESULT_DIR/aiperf_artifacts" -o "$RESULT_DIR" || true
 python3 -m infx.results.agentic.validate_agentic_result \
     "$RESULT_DIR/aiperf_artifacts" --failed-request-threshold 0.1
-if [[ -n "$SERVER_METRICS_URLS" ]]; then
-    test -s "$RESULT_DIR/aiperf_artifacts/server_metrics_export.json"
-    test -s "$RESULT_DIR/aiperf_artifacts/server_metrics_export.csv"
-    grep -q '"tokenspeed:' "$RESULT_DIR/aiperf_artifacts/server_metrics_export.json"
-fi
+test -s "$RESULT_DIR/aiperf_artifacts/server_metrics_export.json"
+test -s "$RESULT_DIR/aiperf_artifacts/server_metrics_export.csv"
+grep -q '"tokenspeed:' "$RESULT_DIR/aiperf_artifacts/server_metrics_export.json"
 exit "$replay_status"

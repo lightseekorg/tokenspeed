@@ -6,7 +6,7 @@ one of these server deployments on four-GPU GB300 nodes in one NVLink domain:
 | Deployment | Server launcher | GPUs / nodes | Default concurrency |
 | --- | --- | --- | --- |
 | DWDP16 prefill + DEP16 decode | `serve_dwdp16_dep16.sh` | 32 / first eight nodes | 512 |
-| Standalone DCP8 | `serve_dcp8.sh` | 8 / first two nodes | 1, 2, 4, 8, 16 |
+| Standalone DCP8 | `serve_dcp8.sh` | 8 / first two nodes | 64 |
 
 The PD server uses 16 attention-DP prefill ranks with routed-expert weight
 sharing and a shared Host L2 pool, plus 16 attention-DP / MoE EP16 decode
@@ -15,14 +15,18 @@ rank as a worker: 16 prefill and 16 decode workers.
 
 The standalone server uses TP8 / KVP8 / DCP8 with MoE TP8 / EP1 and DP1. It
 has one logical worker across two physical nodes and uses local Host L2.
-Both deployments capture decode batch sizes 1–64.
+DCP8 allows 128 sequences and captures every decode batch size from 1–128.
+DEP16 captures 1–64 per attention-DP rank. Graph padding is disabled in both.
 
 | Deployment | EAGLE3 steps / top-k / slots | Forced AL | Request temperature | Maximum grace period |
 | --- | --- | --- | --- | --- |
 | DWDP16 + DEP16 | 3 / 1 / 4 | 3.0 | 0.0 | 900 seconds |
-| DCP8 | 3 / 1 / 4 | 3.0 | 1.0 | 30 seconds |
+| DCP8 | 3 / 1 / 4 | 3.0 | 0.0 | 900 seconds |
 
 Both deployments use greedy server sampling and the same forced AL of 3.0.
+Cached KDA state is BF16, decode history capacity is 4, and checkpoint retention
+leaf distance is 1. Servers use random startup seeds; the separate AgentX trace
+seed remains fixed at 42.
 Synthetic acceptance makes generated text suitable only for performance
 measurement. Configurations live in `configs/`.
 
@@ -113,10 +117,6 @@ python3 -m pip install 'prometheus-client==0.26.0'
 AgentX 1.0.14 declares `prometheus-client~=0.23.1`, while current TokenSpeed
 requires `>=0.26,<0.27`. Retain 0.26.0 for TokenSpeed; `pip check` will report
 the AgentX metadata mismatch.
-
-The client sends each conversation's correlation ID in `X-SMG-Routing-Key`
-using the harness's native support. It disables the additional
-`X-Session-Affinity` header.
 
 ### Models and trace
 
@@ -213,8 +213,9 @@ Throughput is normalized by the deployment's actual allocation: 32 GPUs for
 PD, eight for DCP8. Official output throughput includes response drain after
 the scored hour. P90 user TPS is `1000 / P90(full-response ITL in ms)`.
 
-DCP8 collects its server metrics and reports Device/Host cache hits through
-InferenceX's native TokenSpeed adapter. PD retains request-level reporting
-without server-metric collection. To compute request cache hits over scoring
-only, filter `profile_export.jsonl` to `metadata.benchmark_phase == "profiling"`
+Both deployments collect server metrics and report Device/Host cache hits through
+InferenceX's native TokenSpeed adapter. PD scrapes all four prefill nodes on port
+19090 and all four decode nodes on port 19091, with endpoint role labels for
+reporting. DCP8 scrapes its head node on port 8010. To compute request cache hits
+over scoring only, filter `profile_export.jsonl` to `metadata.benchmark_phase == "profiling"`
 and divide summed cache-read prompt tokens by summed prompt tokens.

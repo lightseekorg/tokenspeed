@@ -151,6 +151,21 @@ launch decode "$DECODE_NODELIST" "$RUN_DIR/decode-%N.log" bash configs/decode_de
 launch prefill "$PREFILL_NODELIST" "$RUN_DIR/prefill-%N.log" bash configs/prefill_dwdp16.sh
 wait_for_engines
 
+prefill_metrics=()
+decode_metrics=()
+metrics_urls=()
+for node in "${NODES[@]:0:4}"; do
+    prefill_metrics+=("$node:19090")
+    metrics_urls+=("http://$node:19090/metrics")
+done
+for node in "${NODES[@]:4:4}"; do
+    decode_metrics+=("$node:19091")
+    metrics_urls+=("http://$node:19091/metrics")
+done
+SRT_PREFILL_ENDPOINTS=$(IFS=,; echo "${prefill_metrics[*]}")
+SRT_DECODE_ENDPOINTS=$(IFS=,; echo "${decode_metrics[*]}")
+SERVER_METRICS_URLS=$(IFS=,; echo "${metrics_urls[*]}")
+
 shared_l2_pool_bytes=$((2 * SHARED_L2_HEAD_PROVIDER_BYTES + 2 * (${#NODES[@]} - 1) * SHARED_L2_PROVIDER_BYTES))
 shared_l2_pool_gb=$((shared_l2_pool_bytes / 1000000000 + (shared_l2_pool_bytes % 1000000000 != 0)))
 cat > "$RUN_DIR/endpoints.env" <<ENDPOINTS
@@ -161,7 +176,9 @@ SHARED_L2_OWNER=tcp://$AGENTX_HEAD:47100
 MODEL_PATH=$MODEL_PATH
 TOKENIZER_PATH=$TOKENIZER_PATH
 SERVED_MODEL_NAME=$SERVED_MODEL_NAME
-SERVER_METRICS_URLS=
+SERVER_METRICS_URLS=$SERVER_METRICS_URLS
+SRT_PREFILL_ENDPOINTS=$SRT_PREFILL_ENDPOINTS
+SRT_DECODE_ENDPOINTS=$SRT_DECODE_ENDPOINTS
 KV_OFFLOAD_DRAM_SIZE=${shared_l2_pool_gb}GB
 ENDPOINTS
 echo "Ready: http://$AGENTX_HEAD:8002; run bench_agentx.sh with SERVE_DIR=$RUN_DIR"

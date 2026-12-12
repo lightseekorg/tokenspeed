@@ -49,16 +49,19 @@ exec ts serve \
     --kv-parallel-size 8 --query-context-parallel-size 1 --decode-context-parallel-size 8 \
     --lm-head-tp-size 8 \
     --max-model-len 1048576 \
-    --max-num-seqs 64 \
+    --max-num-seqs 128 \
     --gpu-memory-utilization 0.9 \
     --disable-cuda-graph-padding \
-    --cudagraph-capture-sizes {1..64} \
+    --max-cudagraph-capture-size 128 \
+    --cudagraph-capture-sizes {1..128} \
     --trust-remote-code \
     --attention-backend tokenspeed_mla \
     --kda-backend cudnn \
     --moe-backend flashinfer_trtllm \
     --dense-gemm-backend trtllm_cutedsl \
-    --kv-cache-dtype fp8 \
+    --kv-cache-dtype fp8 --mamba-ssm-dtype bfloat16 \
+    --linear-attn-history-capacity 4 \
+    --checkpoint-retention-leaf-distance 1 \
     --speculative-algorithm EAGLE3 \
     --speculative-draft-model-path "$DRAFT_MODEL_PATH" \
     --speculative-num-steps 3 \
