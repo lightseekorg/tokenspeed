@@ -414,6 +414,14 @@ replay. Performance depends on routing; benchmark the intended workload.
 
 ### Fused NVFP4 quantization and routing
 
+The SM107 routing frontend also has a two-domain entry for two equal expert
+ranges. It computes global top-k and activation quantization once. Each
+FlashInfer body receives tile counts, local expert IDs and permuted token rows
+for its range. Both bodies share the inverse map into a joined FC2 output.
+The caller supplies the second body's starting row so unused workspace at
+the end of the first body is handled correctly. This kernel entry can be
+exercised independently of service dispatch and weight placement.
+
 On SM107, `TOKENSPEED_FUSED_NVFP4_ROUTING=1` lets the FlashInfer TRT-LLM
 NVFP4 backend combine three operations in one CUDA launch. It selects the
 top 10 experts from BF16 logits and normalizes their weights with softmax,
