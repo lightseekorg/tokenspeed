@@ -1644,30 +1644,31 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
     a_mask = live[:, None]
     w_mask = (w_cols[None, :] < 24) & (w_k[:, None] < BLOCK_K)
 
-    p0 = gl.load(post_mix + rows * 4, mask=live, other=0.0)
-    p1 = gl.load(post_mix + rows * 4 + 1, mask=live, other=0.0)
-    p2 = gl.load(post_mix + rows * 4 + 2, mask=live, other=0.0)
-    p3 = gl.load(post_mix + rows * 4 + 3, mask=live, other=0.0)
-    q0 = gl.load(pre_mix + rows * 4, mask=live, other=0.0)[:, None]
-    q1 = gl.load(pre_mix + rows * 4 + 1, mask=live, other=0.0)[:, None]
-    q2 = gl.load(pre_mix + rows * 4 + 2, mask=live, other=0.0)[:, None]
-    q3 = gl.load(pre_mix + rows * 4 + 3, mask=live, other=0.0)[:, None]
-    c00 = gl.load(comb_mix + rows * 16, mask=live, other=0.0)
-    c01 = gl.load(comb_mix + rows * 16 + 1, mask=live, other=0.0)
-    c02 = gl.load(comb_mix + rows * 16 + 2, mask=live, other=0.0)
-    c03 = gl.load(comb_mix + rows * 16 + 3, mask=live, other=0.0)
-    c10 = gl.load(comb_mix + rows * 16 + 4, mask=live, other=0.0)
-    c11 = gl.load(comb_mix + rows * 16 + 5, mask=live, other=0.0)
-    c12 = gl.load(comb_mix + rows * 16 + 6, mask=live, other=0.0)
-    c13 = gl.load(comb_mix + rows * 16 + 7, mask=live, other=0.0)
-    c20 = gl.load(comb_mix + rows * 16 + 8, mask=live, other=0.0)
-    c21 = gl.load(comb_mix + rows * 16 + 9, mask=live, other=0.0)
-    c22 = gl.load(comb_mix + rows * 16 + 10, mask=live, other=0.0)
-    c23 = gl.load(comb_mix + rows * 16 + 11, mask=live, other=0.0)
-    c30 = gl.load(comb_mix + rows * 16 + 12, mask=live, other=0.0)
-    c31 = gl.load(comb_mix + rows * 16 + 13, mask=live, other=0.0)
-    c32 = gl.load(comb_mix + rows * 16 + 14, mask=live, other=0.0)
-    c33 = gl.load(comb_mix + rows * 16 + 15, mask=live, other=0.0)
+    # Buffer loads: masked global loads branch and wait one at a time.
+    p0 = cdna4.buffer_load(post_mix, rows * 4, mask=live, other=0.0)
+    p1 = cdna4.buffer_load(post_mix, rows * 4 + 1, mask=live, other=0.0)
+    p2 = cdna4.buffer_load(post_mix, rows * 4 + 2, mask=live, other=0.0)
+    p3 = cdna4.buffer_load(post_mix, rows * 4 + 3, mask=live, other=0.0)
+    q0 = cdna4.buffer_load(pre_mix, rows * 4, mask=live, other=0.0)[:, None]
+    q1 = cdna4.buffer_load(pre_mix, rows * 4 + 1, mask=live, other=0.0)[:, None]
+    q2 = cdna4.buffer_load(pre_mix, rows * 4 + 2, mask=live, other=0.0)[:, None]
+    q3 = cdna4.buffer_load(pre_mix, rows * 4 + 3, mask=live, other=0.0)[:, None]
+    c00 = cdna4.buffer_load(comb_mix, rows * 16, mask=live, other=0.0)
+    c01 = cdna4.buffer_load(comb_mix, rows * 16 + 1, mask=live, other=0.0)
+    c02 = cdna4.buffer_load(comb_mix, rows * 16 + 2, mask=live, other=0.0)
+    c03 = cdna4.buffer_load(comb_mix, rows * 16 + 3, mask=live, other=0.0)
+    c10 = cdna4.buffer_load(comb_mix, rows * 16 + 4, mask=live, other=0.0)
+    c11 = cdna4.buffer_load(comb_mix, rows * 16 + 5, mask=live, other=0.0)
+    c12 = cdna4.buffer_load(comb_mix, rows * 16 + 6, mask=live, other=0.0)
+    c13 = cdna4.buffer_load(comb_mix, rows * 16 + 7, mask=live, other=0.0)
+    c20 = cdna4.buffer_load(comb_mix, rows * 16 + 8, mask=live, other=0.0)
+    c21 = cdna4.buffer_load(comb_mix, rows * 16 + 9, mask=live, other=0.0)
+    c22 = cdna4.buffer_load(comb_mix, rows * 16 + 10, mask=live, other=0.0)
+    c23 = cdna4.buffer_load(comb_mix, rows * 16 + 11, mask=live, other=0.0)
+    c30 = cdna4.buffer_load(comb_mix, rows * 16 + 12, mask=live, other=0.0)
+    c31 = cdna4.buffer_load(comb_mix, rows * 16 + 13, mask=live, other=0.0)
+    c32 = cdna4.buffer_load(comb_mix, rows * 16 + 14, mask=live, other=0.0)
+    c33 = cdna4.buffer_load(comb_mix, rows * 16 + 15, mask=live, other=0.0)
 
     h_start = split * tiles_per_split * BLOCK_K
     x_offsets = rows[:, None] * HIDDEN_SIZE + h_start + a_k[None, :]
@@ -2125,21 +2126,23 @@ def _mhc_shifted_token_mixes(
     arithmetic of gluon_mhc_mixes_reduce_gfx950 (the hardware reciprocal in
     the Sinkhorn divisions)."""
     matrix_layout: gl.constexpr = gl.SliceLayout(0, _token_split_layout(NUM_WARPS))
-    head = gl.sum(head, axis=0)
-    comb = gl.sum(comb, axis=0)
-    inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / (4 * HIDDEN_SIZE) + RMS_EPS)
-
-    # Row 0 of ``head`` is the pre mix and row 1 the post mix.
+    # Row 0 of ``head`` is the pre mix and row 1 the post mix. The scales and
+    # biases are buffer loads issued before the sums.
     rows = gl.arange(0, 4, layout=gl.SliceLayout(1, matrix_layout))[:, None]
     cols = gl.arange(0, 4, layout=gl.SliceLayout(0, matrix_layout))[None, :]
     matrix = rows * 4 + cols
-    head_scale = gl.where(rows == 0, gl.load(hc_scale), gl.load(hc_scale + 1))
-    head_base = gl.load(hc_base + matrix, mask=rows < 2, other=0.0)
+    head_scale = cdna4.buffer_load(hc_scale, gl.where(rows == 0, 0, 1) + cols * 0)
+    head_base = cdna4.buffer_load(hc_base, matrix, mask=rows < 2, other=0.0)
+    comb_scale = cdna4.buffer_load(hc_scale, matrix * 0 + 2)
+    comb_base = cdna4.buffer_load(hc_base, 8 + matrix)
+    head = gl.sum(head, axis=0)
+    comb = gl.sum(comb, axis=0)
+    inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / (4 * HIDDEN_SIZE) + RMS_EPS)
     head = 1.0 / (1.0 + gl.exp(-(head * inverse_rms * head_scale + head_base)))
     gl.store(pre_mix + token * 4 + matrix, head + HC_EPS, mask=rows == 0)
     gl.store(post_mix + token * 4 + matrix - 4, head * 2.0, mask=rows == 1)
 
-    comb = comb * inverse_rms * gl.load(hc_scale + 2) + gl.load(hc_base + 8 + matrix)
+    comb = comb * inverse_rms * comb_scale + comb_base
     row_max = gl.max(comb, axis=1)
     comb = gl.exp(comb - row_max[:, None])
     row_sum = gl.sum(comb, axis=1)
