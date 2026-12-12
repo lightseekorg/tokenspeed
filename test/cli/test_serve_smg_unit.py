@@ -42,6 +42,8 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "python"))
 from tokenspeed.cli._argsplit import OrchestratorOpts, split_argv
 from tokenspeed.cli.serve_smg import (
     _DEFAULT_SMG_DISABLE_FLAGS,
+    HY4_REASONING_PARSER,
+    HY4_TOOL_CALL_PARSER,
     INKLING2_REASONING_PARSER,
     INKLING2_TOOL_CALL_PARSER,
     INKLING_ATTENTION_BACKEND,
@@ -66,6 +68,7 @@ from tokenspeed.cli.serve_smg import (
     _gateway_args_with_smg_disable_defaults,
     _get_from_args,
     _is_ergo_model,
+    _is_hy4_model,
     _is_inkling_model,
     _is_kimi_k3_model,
     _is_muse_spark_model,
@@ -437,6 +440,18 @@ def _make_kimi_k3_model_dir(tmp_path):
     return str(tmp_path)
 
 
+def _make_hy4_flash_model_dir(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "hy_v4_flash",
+                "architectures": ["HYV4FlashForConditionalGeneration"],
+            }
+        )
+    )
+    return str(tmp_path)
+
+
 class _ModelFamily(NamedTuple):
     """One model family's detector and the parser defaults it injects."""
 
@@ -485,6 +500,15 @@ _MODEL_FAMILIES = (
         _is_kimi_k3_model,
         KIMI_K3_REASONING_PARSER,
         KIMI_K3_TOOL_CALL_PARSER,
+    ),
+    _ModelFamily(
+        "hy4_flash",
+        "tencent/Hy4-flash-FP8",
+        _make_hy4_flash_model_dir,
+        _is_hy4_model,
+        HY4_REASONING_PARSER,
+        HY4_TOOL_CALL_PARSER,
+        extra_engine_args=("--grammar-backend", "xgrammar"),
     ),
 )
 
@@ -577,6 +601,33 @@ def test_kimi_k3_parser_defaults_fill_missing_parser_only():
         "--tool-call-parser",
         KIMI_K3_TOOL_CALL_PARSER,
     ]
+
+
+def test_hy4_model_detection_ignores_parent_directory_and_preserves_one_sided_overrides(
+    tmp_path,
+):
+    unrelated = tmp_path / "eval-hy4-2026" / "Qwen3-8B"
+    unrelated.mkdir(parents=True)
+    (unrelated / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]})
+    )
+    assert not _is_hy4_model(str(unrelated))
+
+    model = "tencent/Hy4-flash-FP8"
+    for explicit in ("passthrough", "hf"):
+        engine_args, gateway_args = _args_with_default_model_parsers(
+            ["--model", model, "--reasoning-parser", explicit],
+            ["--model", model, "--reasoning-parser", explicit],
+        )
+        assert "--tool-call-parser" not in gateway_args
+        assert "--grammar-backend" in engine_args
+
+    # Tree drafting steps aside from the xgrammar default.
+    engine_args, _ = _args_with_default_model_parsers(
+        ["--model", model, "--speculative-eagle-topk", "4"],
+        ["--model", model],
+    )
+    assert "--grammar-backend" not in engine_args
 
     engine_args, gateway_args = _args_with_default_model_parsers(
         ["--model", model],

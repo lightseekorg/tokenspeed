@@ -89,6 +89,8 @@ DEFAULT_REASONING_PARSER = "passthrough"
 DEEPSEEK_V41_REASONING_PARSER = "deepseek_v41"
 GLM_REASONING_PARSER = "glm45"
 GLM_TOOL_CALL_PARSER = "glm47_moe"
+HY4_REASONING_PARSER = "hy_v4"
+HY4_TOOL_CALL_PARSER = "hy_v4"
 INKLING_REASONING_PARSER = "inkling"
 INKLING2_REASONING_PARSER = "inkling2"
 INKLING_TOOL_CALL_PARSER = "inkling"
@@ -584,6 +586,31 @@ def _is_kimi_k3_model(model_id: str | None) -> bool:
     )
 
 
+def _is_hy4_model(model_id: str | None) -> bool:
+    if not model_id:
+        return False
+    config = _load_model_config(model_id)
+    if config:
+        architectures = config.get("architectures") or []
+        return config.get("model_type") in {
+            "hy_v4",
+            "hy_v4_flash",
+            "hy_v4_flash_text",
+        } or any(
+            arch
+            in {
+                "HYV4ForCausalLM",
+                "HYV4FlashForConditionalGeneration",
+                "HYV4FlashForCausalLM",
+            }
+            for arch in architectures
+        )
+    basename = os.path.basename(model_id.rstrip("/"))
+    return bool(
+        re.search(r"(?<![a-z0-9])hy[-_]?v?4(?:[-_]|$)", basename, re.IGNORECASE)
+    )
+
+
 def _is_muse_spark_model(model_id: str | None) -> bool:
     if not model_id:
         return False
@@ -743,6 +770,28 @@ def _args_with_default_model_parsers(
             gateway_result.extend(["--reasoning-parser", KIMI_K3_REASONING_PARSER])
         if "--tool-call-parser" not in gateway_result:
             gateway_result.extend(["--tool-call-parser", KIMI_K3_TOOL_CALL_PARSER])
+
+    elif _is_hy4_model(model_id):
+        explicit_reasoning = _get_from_args(
+            gateway_result, "--reasoning-parser"
+        ) or _get_from_args(engine_result, "--reasoning-parser")
+        if (
+            "--reasoning-parser" not in engine_result
+            and "--reasoning-parser" not in gateway_result
+        ):
+            engine_result.extend(["--reasoning-parser", HY4_REASONING_PARSER])
+            gateway_result.extend(["--reasoning-parser", HY4_REASONING_PARSER])
+        # Preserve one-sided Symphony overrides: injecting a HY4 tool parser
+        # would override ``--reasoning-parser passthrough`` or break ``hf``.
+        if "--tool-call-parser" not in gateway_result and explicit_reasoning not in {
+            "passthrough",
+            "hf",
+        }:
+            gateway_result.extend(["--tool-call-parser", HY4_TOOL_CALL_PARSER])
+        if "--grammar-backend" not in engine_result and not _args_select_tree_drafting(
+            engine_result
+        ):
+            engine_result.extend(["--grammar-backend", "xgrammar"])
 
     return engine_result, gateway_result
 

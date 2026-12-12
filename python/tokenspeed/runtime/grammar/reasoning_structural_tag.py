@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from typing import Any
 
 from tokenspeed.runtime.grammar.inkling2_json import (
@@ -86,6 +87,46 @@ _DELIMITED_REASONING = {
     "ergo": ("<ctrl1>", "<ctrl2>"),
     "longcat_xml": ("<longcat_think>", "</longcat_think>"),
 }
+
+
+_HY4_THINK_OPEN_RE = re.compile(r"<think(:[^\s>]+)?>")
+
+
+def _hy4_think_markers(tokenizer: Any | None) -> tuple[str, str]:
+    """Return HY4's ``<think...>`` / ``</think...>`` markers from ``tokenizer``.
+
+    Public HY4 / Hy4-flash checkpoints suffix structural tokens (such as
+    ``<think:opensource>`` / ``</think:opensource>``), while unsuffixed
+    checkpoints use ``<think>`` / ``</think>``. When both appear in the
+    vocabulary, prefer suffixed pairs deterministically.
+    """
+    if hasattr(tokenizer, "get_vocab"):
+        vocab = tokenizer.get_vocab()
+        suffixed: list[tuple[str, str]] = []
+        has_bare = False
+        for token in vocab:
+            if match := _HY4_THINK_OPEN_RE.fullmatch(token):
+                suffix = match.group(1) or ""
+                closer = f"</think{suffix}>"
+                if closer in vocab:
+                    if suffix:
+                        suffixed.append((token, closer))
+                    else:
+                        has_bare = True
+        if suffixed:
+            template = getattr(tokenizer, "chat_template", None)
+            if isinstance(template, str):
+                template_matches = [
+                    pair
+                    for pair in suffixed
+                    if pair[0] in template and pair[1] in template
+                ]
+                if template_matches:
+                    return min(template_matches)
+            return min(suffixed)
+        if has_bare:
+            return ("<think>", "</think>")
+    return ("<think>", "</think>")
 
 
 def _structural_tag_for_inkling(content_format: Any) -> str:
@@ -156,7 +197,9 @@ def _structural_tag_for_delimited_reasoning(
     return tag.model_dump_json(by_alias=True)
 
 
-def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
+def reasoning_block_markers(
+    reasoning_parser: str, tokenizer: Any | None = None
+) -> tuple[str, str] | None:
     """Return the strings that open and close the reasoning block.
 
     For example ``("<think>", "</think>")``. They are read from xgrammar's
@@ -165,6 +208,8 @@ def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
     """
     if reasoning_parser in _DELIMITED_REASONING:
         return _DELIMITED_REASONING[reasoning_parser]
+    if reasoning_parser == "hy_v4":
+        return _hy4_think_markers(tokenizer)
     model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(reasoning_parser)
     if model is None:
         return None
@@ -191,6 +236,8 @@ def structural_tag_for_reasoning_response(
     content_format: Any,
     *,
     prompt_opens_reasoning: bool,
+    tokenizer: Any | None = None,
+    block_markers: tuple[str, str] | None = None,
 ) -> str | None:
     """Build a JSON-serialized xgrammar tag for reasoning and response content.
 
@@ -216,6 +263,13 @@ def structural_tag_for_reasoning_response(
         return _structural_tag_for_delimited_reasoning(
             content_format,
             _DELIMITED_REASONING[reasoning_parser],
+            prompt_opens_reasoning=prompt_opens_reasoning,
+        )
+    if reasoning_parser == "hy_v4":
+        markers = block_markers or _hy4_think_markers(tokenizer)
+        return _structural_tag_for_delimited_reasoning(
+            content_format,
+            markers,
             prompt_opens_reasoning=prompt_opens_reasoning,
         )
     if reasoning_parser == "inkling":
@@ -399,8 +453,17 @@ def _single_token_ids(tokenizer, markers: tuple[str, ...]) -> tuple[int, ...] | 
     return tuple(ids)
 
 
-def _reasoning_marker_ids(reasoning_parser: str, tokenizer) -> tuple[int, int] | None:
-    markers = reasoning_block_markers(reasoning_parser)
+def _reasoning_marker_ids(
+    reasoning_parser: str,
+    tokenizer,
+    *,
+    block_markers: tuple[str, str] | None = None,
+) -> tuple[int, int] | None:
+    markers = (
+        block_markers
+        if block_markers is not None
+        else reasoning_block_markers(reasoning_parser, tokenizer)
+    )
     if markers is None:
         return None
     ids = _single_token_ids(tokenizer, markers)
@@ -456,11 +519,14 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
     """
     from xgrammar.structural_tag import JSONSchemaFormat
 
+    block_markers = reasoning_block_markers(reasoning_parser, tokenizer)
     tags = [
         structural_tag_for_reasoning_response(
             reasoning_parser,
             JSONSchemaFormat(json_schema=_SCHEMA_SLOT),
             prompt_opens_reasoning=opens,
+            tokenizer=tokenizer,
+            block_markers=block_markers,
         )
         for opens in (True, False)
     ]
@@ -479,11 +545,13 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
                 f"reasoning-parser={reasoning_parser}: the structural tag "
                 f"carries the schema slot {tag.count(schema_slot)} times"
             )
-    markers = _reasoning_marker_ids(reasoning_parser, tokenizer)
+    markers = _reasoning_marker_ids(
+        reasoning_parser, tokenizer, block_markers=block_markers
+    )
     bounded = None
     if markers is not None:
-        closer = reasoning_block_markers(reasoning_parser)[1]
-        bounded = _bound_reasoning_block(tags[0], closer, markers[1])
+        assert block_markers is not None
+        bounded = _bound_reasoning_block(tags[0], block_markers[1], markers[1])
         for slot in (schema_slot, str(_BUDGET_SLOT)):
             if bounded.count(slot) != 1:
                 raise RuntimeError(
