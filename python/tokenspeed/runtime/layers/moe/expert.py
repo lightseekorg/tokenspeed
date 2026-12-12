@@ -25,7 +25,10 @@ from contextlib import nullcontext
 from dataclasses import replace
 
 import torch
-from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
+from tokenspeed_kernel.ops.communication.peer_weights import (
+    ExpertWeightStorage,
+    PreparedExpertWeights,
+)
 from tokenspeed_kernel.ops.moe import (
     MegaMoEStagingBuffers,
 )
@@ -145,6 +148,7 @@ class MoELayer(torch.nn.Module):
     ):
         super().__init__()
         self.layer_index = layer_index
+        self.weight_storage: ExpertWeightStorage | None = None
         self.peer_weights = peer_weights
         # Deployment-level override for the activation precision (e.g. a K3
         # w4a8 flag), forcing the value the quant_config would otherwise derive.
@@ -753,6 +757,8 @@ class MoELayer(torch.nn.Module):
                     "Selected MoE kernel cannot publish processed expert weights"
                 )
             self.peer_weights.publish(self.layer_index, module, prepared)
+        if isinstance(prepared, PreparedExpertWeights):
+            self.weight_storage = prepared.storage
         self._weights_processed = True
 
     def input_buffers(

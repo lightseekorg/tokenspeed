@@ -285,6 +285,16 @@ honor the layer's `SigmoidRenorm` normalization setting. This provider has
 the same weight and activation requirements as the CuTe logits path above.
 For MTP models with FP8 draft experts, select `--draft-moe-backend flashinfer_trtllm`.
 
+For single-rank service on a two-domain SM107, `--moe-backend flashinfer_dual_domain`
+places the two expert ranges on their respective memory domains. It requires
+FlashInfer locality-domain streams and CUDA driver bindings with locality-domain
+allocation support. The fused router accepts BF16 top-10 logits for 512 local
+NVFP4 experts (hidden size 2560, expert intermediate size 640) with standard
+SwiGLU. For 33–512 rows with deferred finalization it routes once and runs FC1
+and FC2 on both domain streams. Their output uses the usual slot-order reduction.
+Other row counts use the hybrid kernels on the same contiguous weight matrices.
+Weight release and resume preserve their virtual addresses.
+
 ### TRT-LLM MXFP4 activation
 
 FlashInfer TRT-LLM MXFP4 defaults to standard SwiGLU (`silu(gate) * up`)

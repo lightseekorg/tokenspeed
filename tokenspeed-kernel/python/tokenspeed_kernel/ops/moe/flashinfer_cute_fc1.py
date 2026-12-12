@@ -565,10 +565,72 @@ if platform.is_nvidia:
             w, quantized, routing, enable_pdl=enable_pdl, do_finalize=do_finalize
         )
 
+    def _localize_nvfp4_weights(plan, w):
+        from flashinfer.locality_domain import get_localized_domains
+        from flashinfer.tllm_enums import RoutingMethodType
+        from tokenspeed_kernel.thirdparty.cuda.locality_weights import (
+            LocalizedExperts,
+            LocalizedWeight,
+        )
+        from tokenspeed_kernel.thirdparty.flashinfer import uses_default_nvfp4_recipe
+
+        if w.peer_weights is not None or w.tp_size != 1 or w.ep_size != 1:
+            raise ValueError("Locality-domain experts require unsharded local weights")
+        if not uses_default_nvfp4_recipe():
+            raise ValueError(
+                "Locality-domain routing requires the standard NVFP4 recipe"
+            )
+        domains = get_localized_domains(w.w13_weight.device)
+        prepared = flashinfer_cutedsl_trtllm_nvfp4_moe_weights(plan, w)
+        if (
+            w._routing_method_type != RoutingMethodType.RenormalizeNaive
+            or w._routing_logits_dtype != torch.bfloat16
+            or not w._normalize_topk_weights
+            or w._correction_bias is not None
+            or w._n_group
+            or w._topk_group
+            or w._routed_scaling_factor != 1.0
+        ):
+            raise ValueError(
+                "Locality-domain experts require BF16 renormalized top-k logits"
+            )
+        weights = []
+        for shard in prepared.shards:
+            if shard.replicate:
+                continue
+            parameter = w.get_parameter(shard.name)
+            weight = LocalizedWeight(parameter.detach())
+            view = weight.view()
+            if tuple(domains.pointer_domain(v) for v in view.chunk(2)) != (0, 1):
+                raise RuntimeError("Expert storage does not match its compute domains")
+            parameter.data = view
+            weights.append(weight)
+        return dataclasses.replace(prepared, storage=LocalizedExperts(tuple(weights)))
+
     # At low token counts the native runner can choose smaller expert tiles.
     # On SM107 with 512 experts and top-10 routing, CuTe first won at 1,024 rows.
     _CUTE_FC1_MIN_ROWS = 1024
 
+    @register_kernel(
+        "moe",
+        "apply",
+        name="flashinfer_dual_domain_nvfp4_moe_apply",
+        solution="flashinfer_dual_domain",
+        weight_preprocessor=_localize_nvfp4_weights,
+        capability=CUTE_FC1_CAPABILITY,
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            **CUTE_FC1_LOGITS_TRAITS,
+            "locality_domain_weights": frozenset({True}),
+            "num_experts": frozenset({512}),
+            "top_k": frozenset({10}),
+            "hidden": frozenset({2560}),
+            "ispp": frozenset({640}),
+            "supports_ep": frozenset({False}),
+            "supports_mixed_tp_ep": frozenset({False}),
+        },
+        priority=Priority.PERFORMANT,
+    )
     @register_kernel(
         "moe",
         "apply",
@@ -616,6 +678,26 @@ if platform.is_nvidia:
         """
         if topk_weights is not None or topk_ids is not None:
             raise ValueError("The logits-based hybrid MoE takes no precomputed routes")
+        if (
+            plan["apply_kernel_name"] == "flashinfer_dual_domain_nvfp4_moe_apply"
+            and 33 <= x.shape[0] <= 512
+            and not do_finalize
+            and x_quantized is None
+            and x.is_contiguous()
+            and router_logits.is_contiguous()
+            and router_logits.dtype == x.dtype == torch.bfloat16
+        ):
+            from flashinfer import ActivationType
+            from tokenspeed_kernel.ops.moe._flashinfer.dual_domain import (
+                dual_domain_apply,
+            )
+            from tokenspeed_kernel.ops.moe.flashinfer import _nvfp4_runner_kwargs
+
+            with torch.cuda.device(x.device):
+                kwargs = _nvfp4_runner_kwargs(
+                    w, w._spec, ActivationType.Swiglu.value, enable_pdl
+                )
+                return dual_domain_apply(x, w, router_logits, kwargs)
         apply = (
             flashinfer_cutedsl_trtllm_nvfp4_moe_apply
             if x.shape[0] >= _CUTE_FC1_MIN_ROWS
