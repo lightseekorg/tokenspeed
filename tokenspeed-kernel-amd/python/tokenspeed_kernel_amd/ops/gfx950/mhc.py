@@ -2304,6 +2304,38 @@ def _mhc_boundary_poll(counter):
 
 
 @gluon.jit
+def _quad_sum(x):
+    # The sum over a lane's quad (lanes 4 k .. 4 k + 3), in every lane.
+    return gl.inline_asm_elementwise(
+        "s_nop 1\n"
+        "v_add_f32_dpp $0, $1, $1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n"
+        "s_nop 1\n"
+        "v_add_f32_dpp $0, $0, $0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf",
+        "=&v,v",
+        [x],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _stride4_sum(x):
+    # The sum over lanes l, l + 4, l + 8, l + 12 of a row of 16, in every lane.
+    return gl.inline_asm_elementwise(
+        "s_nop 1\n"
+        "v_add_f32_dpp $0, $1, $1 row_ror:4 row_mask:0xf bank_mask:0xf\n"
+        "s_nop 1\n"
+        "v_add_f32_dpp $0, $0, $0 row_ror:8 row_mask:0xf bank_mask:0xf",
+        "=&v,v",
+        [x],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
 def _mhc_boundary_store_residual(
     value, residual_out, offsets, mask, CACHE: gl.constexpr
 ):
@@ -2701,10 +2733,20 @@ def gluon_mhc_boundary_gfx950(
         m = tot.slice(0, 4, 1).load(GL) * inverse_rms * comb_scale + comb_base
         m = gl.exp(m - gl.max(m, axis=2, keep_dims=True))
         m = m * _reciprocal(gl.sum(m, axis=2, keep_dims=True)) + HC_EPS
-        m = m * _reciprocal(gl.sum(m, axis=1, keep_dims=True) + HC_EPS)
+        # A normalization's epsilon rides in the sum: e = m + HC_EPS / 4,
+        # formed with m (one FMA) off the chain of dependent steps.
+        # A lane holds one entry: lane = 16 token + 4 row + column, so a row
+        # sum is a quad's and a column sum one of lanes 4 apart (DPP).
+        r = _reciprocal(gl.sum(m, axis=1, keep_dims=True) + HC_EPS)
+        e = m * r + HC_EPS * 0.25
+        m = m * r
         for _ in gl.static_range(1, SINKHORN_ITERS):
-            m = m * _reciprocal(gl.sum(m, axis=2, keep_dims=True) + HC_EPS)
-            m = m * _reciprocal(gl.sum(m, axis=1, keep_dims=True) + HC_EPS)
+            r = _reciprocal(_quad_sum(e))
+            e = m * r + HC_EPS * 0.25
+            m = m * r
+            r = _reciprocal(_stride4_sum(e))
+            e = m * r + HC_EPS * 0.25
+            m = m * r
         gl.store(next_comb + g_tok * 16 + gr * 4 + gc, m, mask=g_ok)
     rstd = gl.rsqrt(gl.sum(squares, axis=1) / H + NORM_EPS)
     rstd = gl.convert_layout(rstd, gl.SliceLayout(0, gl.SliceLayout(1, S3)))
