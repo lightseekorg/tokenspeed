@@ -1861,6 +1861,73 @@ def _set_mla_kv_buffer_per_loc_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+# Rows of a write at or past each bound take the next launch shape, from
+# experiments on B200 GPUs: small writes use more CTAs per location, large
+# writes wider tiles. Below the first bound one program writes one block of
+# one location (``_set_mla_kv_buffer_kernel``).
+_MLA_KV_PER_LOC_BUCKETS = (
+    (16384, (4, 1, 2)),
+    (2048, (4, 4, 2)),
+    (512, (2, 4, 2)),
+)
+_MLA_KV_BLOCK = 256
+
+
+def _launch_set_mla_kv_buffer(
+    kv_buffer: torch.Tensor,
+    loc: torch.Tensor,
+    cache_k_nope: torch.Tensor,
+    cache_k_rope: torch.Tensor,
+    write_mask: torch.Tensor | None,
+    *,
+    rows: int,
+    use_pdl: bool,
+    sanitize: bool,
+    max_finite: float,
+    compile_only: bool,
+) -> None:
+    """Launch the write of ``rows`` locations, or with ``compile_only`` only
+    compile the kernel that many rows take."""
+    nope_dim = cache_k_nope.size(-1)
+    rope_dim = cache_k_rope.size(-1)
+    extra_kwargs = {"launch_pdl": True} if use_pdl else {}
+    layout = (
+        kv_buffer.stride(1) if kv_buffer.ndim == 4 else kv_buffer.stride(0),
+        kv_buffer.stride(0),
+        kv_buffer.shape[1] if kv_buffer.ndim == 4 else 1,
+        cache_k_nope.stride(0),
+        cache_k_rope.stride(0),
+        nope_dim,
+        rope_dim,
+    )
+    per_loc = next(
+        (config for bound, config in _MLA_KV_PER_LOC_BUCKETS if rows >= bound), None
+    )
+    if per_loc is not None:
+        block_loc, num_warps, num_stages = per_loc
+        kernel = _set_mla_kv_buffer_per_loc_kernel
+        grid = (triton.cdiv(rows, block_loc),)
+        args = (kv_buffer, cache_k_nope, cache_k_rope, loc, write_mask, rows, *layout)
+        kwargs = dict(BLOCK_LOC=block_loc, num_warps=num_warps, num_stages=num_stages)
+    else:
+        if nope_dim % _MLA_KV_BLOCK != 0:
+            raise ValueError(
+                f"nope_dim ({nope_dim}) must be a multiple of BLOCK ({_MLA_KV_BLOCK})"
+            )
+        kernel = _set_mla_kv_buffer_kernel
+        grid = (rows, triton.cdiv(nope_dim + rope_dim, _MLA_KV_BLOCK))
+        args = (kv_buffer, cache_k_nope, cache_k_rope, loc, write_mask, *layout)
+        kwargs = dict(BLOCK=_MLA_KV_BLOCK)
+    options = dict(
+        ENABLE_PDL=use_pdl, SANITIZE=sanitize, MAX_FINITE=max_finite, **extra_kwargs
+    )
+    if compile_only:
+        # Load the binary too, so the first write does not.
+        kernel.warmup(*args, **kwargs, **options, grid=grid)._init_handles()
+        return
+    kernel[grid](*args, **kwargs, **options)
+
+
 def set_mla_kv_buffer_triton(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,
@@ -1870,6 +1937,7 @@ def set_mla_kv_buffer_triton(
     sanitize: bool = False,
     *,
     write_mask: torch.Tensor | None,
+    warm_variants: bool = False,
 ) -> None:
     """Scatter split MLA keys into a latent KV cache.
 
@@ -1885,12 +1953,12 @@ def set_mla_kv_buffer_triton(
         write_mask: Required keyword. Boolean mask [rows] that suppresses both
             reads of source rows and writes for false entries; explicitly None
             writes every row. Locations for masked rows must still be safe.
+        warm_variants: Also compile, without launching, the kernels the other
+            row counts' launch shapes take, for startup warmup.
 
     Returns:
         None. The cache writes are enqueued on the current device stream.
     """
-    # Dispatch buckets from experiments on B200 GPUs.
-    # Small batches use more CTAs per location; large batches use wider tiles.
     n_loc = loc.numel()
     if write_mask is not None and (
         write_mask.shape != (n_loc,)
@@ -1903,8 +1971,6 @@ def set_mla_kv_buffer_triton(
         )
     if n_loc == 0:
         return
-    nope_dim = cache_k_nope.size(-1)
-    rope_dim = cache_k_rope.size(-1)
     # Clamp to a value representable by both source and destination. Bitwise
     # viewed pools copy raw words, so no clamp applies to non-floating tensors.
     float_maxes = [
@@ -1912,66 +1978,34 @@ def set_mla_kv_buffer_triton(
         for t in (cache_k_nope, cache_k_rope, kv_buffer)
         if t.dtype.is_floating_point
     ]
-    max_finite = min(float_maxes) if float_maxes else float("inf")
-    use_pdl = _use_pdl(enable_pdl)
-    extra_kwargs = {"launch_pdl": True} if use_pdl else {}
-
-    if n_loc >= 512:
-        if n_loc >= 16384:
-            block_loc, num_warps, num_stages = 4, 1, 2
-        elif n_loc >= 2048:
-            block_loc, num_warps, num_stages = 4, 4, 2
-        else:
-            block_loc, num_warps, num_stages = 2, 4, 2
-        grid = (triton.cdiv(n_loc, block_loc),)
-        _set_mla_kv_buffer_per_loc_kernel[grid](
-            kv_buffer,
-            cache_k_nope,
-            cache_k_rope,
-            loc,
-            write_mask,
-            n_loc,
-            kv_buffer.stride(1) if kv_buffer.ndim == 4 else kv_buffer.stride(0),
-            kv_buffer.stride(0),
-            kv_buffer.shape[1] if kv_buffer.ndim == 4 else 1,
-            cache_k_nope.stride(0),
-            cache_k_rope.stride(0),
-            nope_dim,
-            rope_dim,
-            BLOCK_LOC=block_loc,
-            ENABLE_PDL=use_pdl,
-            SANITIZE=sanitize,
-            MAX_FINITE=max_finite,
-            num_warps=num_warps,
-            num_stages=num_stages,
-            **extra_kwargs,
-        )
-    else:
-        block = 256
-        if nope_dim % block != 0:
-            raise ValueError(
-                f"nope_dim ({nope_dim}) must be a multiple of BLOCK ({block})"
+    options = dict(
+        use_pdl=_use_pdl(enable_pdl),
+        sanitize=sanitize,
+        max_finite=min(float_maxes) if float_maxes else float("inf"),
+    )
+    if warm_variants:
+        # One row count per launch shape: each bucket's bound and one row.
+        for rows in (1, *(bound for bound, _ in _MLA_KV_PER_LOC_BUCKETS)):
+            _launch_set_mla_kv_buffer(
+                kv_buffer,
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                write_mask,
+                rows=rows,
+                compile_only=True,
+                **options,
             )
-        grid = (n_loc, triton.cdiv(nope_dim + rope_dim, block))
-        _set_mla_kv_buffer_kernel[grid](
-            kv_buffer,
-            cache_k_nope,
-            cache_k_rope,
-            loc,
-            write_mask,
-            kv_buffer.stride(1) if kv_buffer.ndim == 4 else kv_buffer.stride(0),
-            kv_buffer.stride(0),
-            kv_buffer.shape[1] if kv_buffer.ndim == 4 else 1,
-            cache_k_nope.stride(0),
-            cache_k_rope.stride(0),
-            nope_dim,
-            rope_dim,
-            BLOCK=block,
-            ENABLE_PDL=use_pdl,
-            SANITIZE=sanitize,
-            MAX_FINITE=max_finite,
-            **extra_kwargs,
-        )
+    _launch_set_mla_kv_buffer(
+        kv_buffer,
+        loc,
+        cache_k_nope,
+        cache_k_rope,
+        write_mask,
+        rows=n_loc,
+        compile_only=False,
+        **options,
+    )
 
 
 @dataclass(frozen=True, eq=False)
