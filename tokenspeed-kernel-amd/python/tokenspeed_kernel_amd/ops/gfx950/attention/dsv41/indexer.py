@@ -2105,7 +2105,9 @@ def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, 
     tiles = width // 64
     device = logits.device
     slots = _candidate_slot_cache.get(device, 3 * 4 * _cu_count(device))
-    splits = max(1, min(tiles, triton.cdiv(slots, rows)))
+    # About three programs a CU: a run of a few tiles is mostly its pipeline's
+    # start, and the waves wait on key loads rather than share the VALU.
+    splits = max(1, min(tiles, triton.cdiv(3 * _cu_count(device), rows)))
     # A CTA runs whole passes of the three-stage loop. With work for two rounds
     # of runs of three passes, runs are capped there: short CTAs keep every CU
     # busy to the end.
