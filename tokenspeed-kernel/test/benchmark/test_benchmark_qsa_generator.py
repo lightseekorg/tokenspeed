@@ -94,7 +94,8 @@ def test_query_rows_must_fit_the_context(parameters) -> None:
     ],
 )
 @pytest.mark.parametrize(
-    "model_profile, q_heads", [("qwen38_flash_tp1", 24), ("qwen38_flash_tp2", 12)]
+    "model_profile, q_heads",
+    [("qwen38_flash_tp1", 24), ("qwen38_flash_tp2", 12), ("qwen4_tp1", 16)],
 )
 def test_qsa_benchmark_runs_each_phase_at_each_profile(
     parameters, rows, model_profile, q_heads
