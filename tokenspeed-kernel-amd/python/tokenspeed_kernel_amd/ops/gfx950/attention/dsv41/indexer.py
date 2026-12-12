@@ -2588,6 +2588,8 @@ def gluon_dsv41_index_topk_select_gfx950(
     UNIT: gl.constexpr,
     ORDERED: gl.constexpr,  # candidate blocks are listed in ascending order
     REGS: gl.constexpr,  # rows of at most NUM_WARPS * 1024 columns use registers (VEC)
+    values_out,  # float32 [programs, out_stride] (VALUES), or logits when unused
+    VALUES: gl.constexpr,  # SPLIT parts write row columns and their logits
 ):
     """:func:`select_program` for program ``gl.program_id(0)``.
 
@@ -2604,7 +2606,7 @@ def gluon_dsv41_index_topk_select_gfx950(
         if PACKED:
             row = logits + start // UNIT
     if run:
-        _select_entry(pid, row, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC, ORDERED, REGS)  # fmt: skip
+        _select_entry(pid, row, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, values_out, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC, ORDERED, REGS, VALUES)  # fmt: skip
 
 
 @gluon.jit
@@ -2664,9 +2666,10 @@ def _select_regs_flags(key, threshold):
 
 
 @gluon.jit
-def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, ids, ids_stride, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_IDS: gl.constexpr, NUM_WARPS: gl.constexpr, ORDERED: gl.constexpr):  # fmt: skip
+def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, ids, ids_stride, values_out, first, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_IDS: gl.constexpr, NUM_WARPS: gl.constexpr, ORDERED: gl.constexpr, VALUES: gl.constexpr):  # fmt: skip
     """:func:`select_program`'s selection for a row of at most
-    NUM_WARPS * 1024 live columns, from registers.
+    NUM_WARPS * 1024 live columns, from registers. With VALUES (a split's
+    part starting at column first) as select_program's.
 
     Lane l of warp w holds PER columns from (64 w + l) * PER on, read once.
     Four 8-bit radix passes over LDS histograms find the take-th largest key
@@ -2803,6 +2806,13 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
     elif HAS_IDS:
         picked = gl.load(ids + pid * ids_stride + c, mask=taken, other=-1)
         gl.store(out + i, gl.where(taken, picked, -1), mask=i < topk)
+    elif VALUES:
+        gl.store(out + i, gl.where(taken, first + c, -1), mask=i < topk)
+        gl.store(
+            values_out + pid * out_stride + i,
+            gl.load(row + c, mask=taken, other=-float("inf")),
+            mask=i < topk,
+        )
     else:
         gl.store(out + i, gl.where(taken, c, -1), mask=i < topk)
     gl.store(row_lens + pid, count)
@@ -2824,18 +2834,18 @@ def _split_part(pid, q, width, row_limits, row_limits_stride, row_chunks, HAS_LI
 
 
 @gluon.jit
-def _select_entry(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_LIMITS: gl.constexpr, HAS_IDS: gl.constexpr, SPLIT: gl.constexpr, RADIX_BITS: gl.constexpr, NUM_WARPS: gl.constexpr, REGION: gl.constexpr, SEGMENT: gl.constexpr, VEC: gl.constexpr, ORDERED: gl.constexpr, REGS: gl.constexpr):  # fmt: skip
+def _select_entry(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, values_out, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_LIMITS: gl.constexpr, HAS_IDS: gl.constexpr, SPLIT: gl.constexpr, RADIX_BITS: gl.constexpr, NUM_WARPS: gl.constexpr, REGION: gl.constexpr, SEGMENT: gl.constexpr, VEC: gl.constexpr, ORDERED: gl.constexpr, REGS: gl.constexpr, VALUES: gl.constexpr):  # fmt: skip
     if HAS_IDS and not REGS:
-        _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC)  # fmt: skip
+        _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, values_out, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC, VALUES)  # fmt: skip
     elif SPLIT:
         # Part pid % row_chunks of row q; a part that fits the lanes'
         # registers is selected from them.
         q = pid // row_chunks
         first, part, chunk = _split_part(pid, q, width, row_limits, row_limits_stride, row_chunks, HAS_LIMITS)  # fmt: skip
         if REGS & (chunk <= NUM_WARPS * 1024):
-            _select_regs(pid, logits + q * logits_stride + first, part, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, ids, ids_stride, TOPK, False, False, NUM_WARPS, ORDERED)  # fmt: skip
+            _select_regs(pid, logits + q * logits_stride + first, part, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, ids, ids_stride, values_out, first, TOPK, False, False, NUM_WARPS, ORDERED, VALUES)  # fmt: skip
         else:
-            _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC)  # fmt: skip
+            _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, values_out, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC, VALUES)  # fmt: skip
     else:
         live = width
         if HAS_LIMITS:
@@ -2843,13 +2853,13 @@ def _select_entry(pid, logits, candidates, row_limits, row_out, row_lens, logits
             live = gl.minimum(width.to(gl.int64), gl.maximum(limit, 0)).to(gl.int32)
         # A row that fits the lanes' registers is selected from them.
         if REGS & (live <= NUM_WARPS * 1024):
-            _select_regs(pid, logits + pid * logits_stride, live, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, ids, ids_stride, TOPK, HAS_CANDIDATES, HAS_IDS, NUM_WARPS, ORDERED)  # fmt: skip
+            _select_regs(pid, logits + pid * logits_stride, live, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, ids, ids_stride, values_out, 0, TOPK, HAS_CANDIDATES, HAS_IDS, NUM_WARPS, ORDERED, False)  # fmt: skip
         else:
-            _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC)  # fmt: skip
+            _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, values_out, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC, VALUES)  # fmt: skip
 
 
 @gluon.jit
-def _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_LIMITS: gl.constexpr, HAS_IDS: gl.constexpr, SPLIT: gl.constexpr, RADIX_BITS: gl.constexpr, NUM_WARPS: gl.constexpr, REGION: gl.constexpr, SEGMENT: gl.constexpr, VEC: gl.constexpr):  # fmt: skip
+def _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, values_out, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_LIMITS: gl.constexpr, HAS_IDS: gl.constexpr, SPLIT: gl.constexpr, RADIX_BITS: gl.constexpr, NUM_WARPS: gl.constexpr, REGION: gl.constexpr, SEGMENT: gl.constexpr, VEC: gl.constexpr, VALUES: gl.constexpr):  # fmt: skip
     select_program(
         pid,
         logits,
@@ -2880,6 +2890,8 @@ def _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens,
         VEC,
         "",
         -float("inf"),
+        values_out,
+        VALUES,
     )
 
 
@@ -2914,6 +2926,8 @@ def select_program(
     VEC: gl.constexpr,
     CACHE: gl.constexpr,  # the loads' cache modifier of the logits and ids
     floor,  # logits below it count as -inf
+    values_out,  # with VALUES, float32 [programs, out_stride]
+    VALUES: gl.constexpr,
 ):
     """Top-``take`` finite logits of one query row as position-sorted ids.
 
@@ -2957,6 +2971,10 @@ def select_program(
             writes; else unused.
         chunk_width: With ``SPLIT``, the columns of a part (a multiple of
             256), or 0 (above).
+        values_out, VALUES: With ``VALUES`` (``SPLIT``, no candidates or
+            ids), the picks are written as row columns (not part-local) and
+            their logits at the same places of ``values_out`` (-inf past the
+            count).
         row_chunks: With ``SPLIT``, the programs (chunks) a query row, else 1.
         TOPK: A power-of-two capacity, at least ``topk`` and 512.
         HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT: The operands above that
@@ -2988,6 +3006,7 @@ def select_program(
 
     q = pid // row_chunks
     row = logits + q * logits_stride
+    first = 0
     if HAS_LIMITS:
         # Columns at or past the row's live width are -inf: skip them.
         width = gl.minimum(
@@ -3191,6 +3210,15 @@ def select_program(
                 ),
                 axis=0,
             )
+        elif VALUES:
+            _select_store(out + rank, first + col, pick, CACHE)
+            # 32-bit offsets off one base: no 64-bit address a column.
+            gl.amd.cdna4.buffer_store(
+                stored_value=_select_buffer(row, col, pick, CACHE),
+                ptr=values_out + pid * out_stride,
+                offsets=rank,
+                mask=pick,
+            )
         else:
             _select_store(out + rank, col, pick, CACHE)
     else:
@@ -3303,7 +3331,23 @@ def select_program(
                     (gl.expand_dims(other, 0) < gl.expand_dims(mine, 1)).to(gl.int32),
                     axis=1,
                 )
-        _select_store(out + rank, mine.to(gl.int32), i < count, CACHE)
+        if VALUES:
+            _select_store(out + rank, first + mine.to(gl.int32), i < count, CACHE)
+            _select_store(
+                values_out + pid * out_stride + rank,
+                _select_load(row, mine.to(gl.int32), i < count, -float("inf"), CACHE),
+                i < count,
+                CACHE,
+            )
+        else:
+            _select_store(out + rank, mine.to(gl.int32), i < count, CACHE)
+    if VALUES:
+        _select_store(
+            values_out + pid * out_stride + i,
+            gl.full([TOPK], -float("inf"), gl.float32, layout=LR),
+            (i >= count) & (i < topk),
+            CACHE,
+        )
     _select_store(
         out + i,
         gl.full([TOPK], -1, gl.int32, layout=LR),
@@ -3407,6 +3451,22 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         (queries * chunks, topk), dtype=torch.int32, device=logits.device
     )
     local_lens = torch.empty(queries * chunks, dtype=torch.int32, device=logits.device)
+    if candidates is None:
+        # The parts write their picks as row columns and their logits, a row's
+        # parts adjacent: the merge's ids and candidates as they are.
+        values = torch.empty(
+            (queries * chunks, topk), dtype=torch.float32, device=logits.device
+        )
+        _launch_select(
+            logits, None, live_widths, local, local_lens, topk, take, None, chunks,
+            chunk_width, width, values=values,
+        )  # fmt: skip
+        _launch_select(
+            values.view(queries, chunks * topk), None, None, row_out, row_lens,
+            topk, min(take, width), local.view(queries, chunks * topk), 1, 0,
+            chunks * topk, ordered=True, widest=16 * topk,
+        )  # fmt: skip
+        return
     _launch_select(
         logits,
         None,
@@ -3443,11 +3503,11 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         BLOCK=triton.next_power_of_2(topk),
         num_warps=4,
     )
-    # Without candidates, or with them in ascending order, the ids ascend by
-    # column. The merge's warps hold the most parts' picks, whatever the batch.
+    # With the candidates in ascending order, the ids ascend by column. The
+    # merge's warps hold the most parts' picks, whatever the batch.
     _launch_select(
         picks, None, None, row_out, row_lens, topk, min(take, width), ids, 1, 0,
-        picks.shape[1], ordered=candidates is None or ordered, widest=16 * topk,
+        picks.shape[1], ordered=ordered, widest=16 * topk,
     )  # fmt: skip
 
 
@@ -3483,10 +3543,12 @@ def _launch_select(
     unit=1,
     ordered=False,
     widest=None,
+    values=None,
 ):
     """ordered: candidate blocks, or with ids and no candidates the ids, are in
     ascending order. widest: the most columns of the launch's rows over every
-    batch (default width), which sets its warps."""
+    batch (default width), which sets its warps. values: a split's parts
+    write row columns and their logits there (select_program's VALUES)."""
     queries = row_out.shape[0] // chunks
     widest = width if widest is None else widest
     # Rows start 16-byte aligned (the register select's vector loads rely on
@@ -3546,6 +3608,8 @@ def _launch_select(
         UNIT=unit,
         ORDERED=ordered,
         REGS=regs,
+        values_out=logits if values is None else values,
+        VALUES=values is not None,
         num_warps=warps,
     )
 
