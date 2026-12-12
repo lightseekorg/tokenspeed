@@ -809,7 +809,6 @@ def prefers_gluon_rowcta_bf16_gemv_gfx950(n: int, k: int) -> bool:
 
 
 __all__ = [
-    "launch_gluon_gated_rowcta_bf16_gemv_gfx950",
     "gluon_rowcta_bf16_gemv_geometry_gfx950",
     "gluon_rowcta_bf16_gemv_gfx950",
     "gluon_rowcta_bf16_gemv_rows_finish_gfx950",
@@ -818,6 +817,7 @@ __all__ = [
     "gluon_rowcta_bf16_gemv_rows_sums_gfx950",
     "gluon_rowcta_bf16_gemv_rows_weights_gfx950",
     "gluon_rowcta_bf16_gemv_rows_x_ahead_gfx950",
+    "launch_gluon_gated_rowcta_bf16_gemv_gfx950",
     "prefers_gluon_rowcta_bf16_gemv_gfx950",
     "supports_gluon_gated_rowcta_bf16_gemv_gfx950",
     "supports_gluon_rowcta_bf16_gemv_gfx950",

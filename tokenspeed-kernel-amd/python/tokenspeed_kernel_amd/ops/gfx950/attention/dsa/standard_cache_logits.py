@@ -37,14 +37,14 @@ import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl
 
 __all__ = [
-    "gluon_kpool_prefill_topk_fp8_gfx950",
-    "gluon_kpool_prefill_topk_fp8_plan_gfx950",
     "gluon_dsa_decode_topk_bf16_gfx950",
     "gluon_dsa_decode_topk_fp8_rows_gfx950",
     "gluon_dsa_decode_topk_standard_gfx950",
     "gluon_dsa_prefill_topk_bf16_gfx950",
     "gluon_dsa_prefill_topk_fp8_rows_gfx950",
     "gluon_dsa_prefill_topk_standard_gfx950",
+    "gluon_kpool_prefill_topk_fp8_gfx950",
+    "gluon_kpool_prefill_topk_fp8_plan_gfx950",
 ]
 
 
@@ -1121,7 +1121,7 @@ def _score_decode_request_pages(
         else:
             query_1 = query_0
             weight_1 = weight_0
-        for step in range(0, count):
+        for step in range(count):
             stage = step % NUM_STAGES
             # One copy group per iteration, empty or not, keeps NUM_STAGES - 2 in flight.
             gl.amd.cdna4.async_copy.wait_group(NUM_STAGES - 2)
@@ -2118,7 +2118,7 @@ def _multi_row_index_k_scores_body(
         no_request = 2147483647
         previous = gl.min(gl.where(row_valid, row_requests, no_request), axis=0) - 1
         # One request per pass, in ascending order; a block holds at most ROWS.
-        for _ in range(0, ROWS):
+        for _ in range(ROWS):
             request = gl.min(
                 gl.where(
                     row_valid & (row_requests > previous), row_requests, no_request
@@ -3056,7 +3056,7 @@ def gluon_kpool_prefill_topk_fp8_plan_gfx950(
     previous = gl.min(gl.where(row_valid, starts, no_request), axis=0) - 1
     # A request's rows share their starts. One pass per request in the block,
     # in ascending order, scans the run's windows; other rows are masked.
-    for _ in range(0, ROWS):
+    for _ in range(ROWS):
         request = gl.min(
             gl.where(row_valid & (starts > previous), starts, no_request), axis=0
         )

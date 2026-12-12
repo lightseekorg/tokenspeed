@@ -198,7 +198,7 @@ def _full_fragments(smem, BM: gl.constexpr):
 @gluon.jit
 def _zeros(BM: gl.constexpr):
     acc = ()
-    for mi in gl.static_range(BM // 16):
+    for _ in gl.static_range(BM // 16):
         acc += (
             (
                 gl.zeros([16, 64], gl.float32, _MMA),

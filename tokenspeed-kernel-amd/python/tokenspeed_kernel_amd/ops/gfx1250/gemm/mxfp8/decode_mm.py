@@ -355,7 +355,7 @@ def gluon_mm_mxfp8_ue8m0_gfx1250(
     gl.static_assert(BLOCK_K == 512)
     gl.static_assert(NUM_BUFFERS == 3)
     gl.static_assert(SPLIT_K >= 1 and K % SPLIT_K == 0)
-    gl.static_assert(0 < M and M <= BLOCK_M)
+    gl.static_assert(M > 0 and M <= BLOCK_M)
     gl.static_assert(N % BLOCK_N == 0)
     K_PER_SPLIT: gl.constexpr = K // SPLIT_K
     gl.static_assert(K_PER_SPLIT >= 256 and K_PER_SPLIT % 32 == 0)

@@ -359,7 +359,7 @@ def gluon_wmma_dense_reduce_gfx1250(
     mask = offs < n
     acc = gl.zeros([BLOCK], gl.float32, layout)
     base = row * row_stride
-    for split in range(0, SPLIT_K):
+    for split in range(SPLIT_K):
         acc += gl.amd.cdna5.buffer_load(
             partial_ptr + split * split_stride + base,
             offs.to(gl.int32),
@@ -419,7 +419,7 @@ def gluon_wmma_dense_reduce_fp8_gfx1250(
     mask = offs < n
     acc = gl.zeros([BLOCK // 32, 32], gl.float32, layout)
     base = row * row_stride
-    for split in range(0, SPLIT_K):
+    for split in range(SPLIT_K):
         acc += gl.amd.cdna5.buffer_load(
             partial_ptr + split * split_stride + base,
             offs.to(gl.int32),
@@ -1372,7 +1372,7 @@ def _wmma_tdm_dense_largem_kernel(
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
     num_k_tiles = gl.cdiv(K, BLOCK_K)
     gl.assume(num_k_tiles > 0)
-    for i in range(0, num_k_tiles - 1):
+    for i in range(num_k_tiles - 1):
         next_idx = i + 1
         gl.amd.cdna5.tdm.async_load(
             a_desc,
@@ -1655,7 +1655,7 @@ def _wmma_tdm_dense_largem_warp_pipeline_kernel(
     num_k_tiles = gl.cdiv(K, BLOCK_K)
     gl.assume(num_k_tiles > 0)
     # Double buffer: consuming K tile i refills the other slot with tile i + 1.
-    for i in range(0, num_k_tiles - 1):
+    for i in range(num_k_tiles - 1):
         a_desc, b_desc, acc = _largem_warp_pipeline_consume(
             a_smem,
             b_smem,
@@ -2096,16 +2096,16 @@ def gluon_grouped_mm_a16w16_gfx1250(
 
 
 __all__ = [
-    "use_gluon_largem_gfx1250",
-    "use_gluon_mm_a16w16_gfx1250",
-    "supports_gluon_grouped_mm_a16w16_fp8_gfx1250",
     "gluon_grouped_mm_a16w16_gfx1250",
-    "use_gluon_wmma_dense_gfx1250",
     "gluon_mm_a16w16_gfx1250",
     "gluon_mm_a16w16_largem_gfx1250",
+    "gluon_wmma_tdm_add3_m16_gfx1250",
     "gluon_wmma_tdm_dense_gfx1250",
     "gluon_wmma_tdm_kda_qkvfab_gfx1250",
     "gluon_wmma_tdm_mla_qkv_gate_gfx1250",
-    "gluon_wmma_tdm_add3_m16_gfx1250",
+    "supports_gluon_grouped_mm_a16w16_fp8_gfx1250",
     "triton_mm_a16w16_add3_m16_gfx1250",
+    "use_gluon_largem_gfx1250",
+    "use_gluon_mm_a16w16_gfx1250",
+    "use_gluon_wmma_dense_gfx1250",
 ]

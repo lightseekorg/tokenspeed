@@ -454,7 +454,7 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
     # grid axis 1 owns a contiguous floor/ceil M-tile slice.  This keeps
     # adjacent iterations in the same or adjacent expert ranges so B rows
     # stay L2-resident across the worker's slice.
-    for tile_iter in range(0, tiles_per_block):
+    for tile_iter in range(tiles_per_block):
         if PERSISTENT:
             pid_m = start_pid_m + tile_iter
             pid_n = cta_id
@@ -2067,18 +2067,17 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             f"got {inter_states.dtype}"
         )
     assert w2.dtype == torch.uint8
-    if deferred_out is not None:
-        # The public entry checks overlap; keep this per-launch check cheap.
-        if (
-            do_finalize
-            or deferred_out.dtype != torch.bfloat16
-            or deferred_out.shape != (out.shape[0] * topk, w2.shape[1])
-            or not deferred_out.is_contiguous()
-        ):
-            raise ValueError(
-                "stage2 deferred_out must be contiguous BF16 routes with "
-                "do_finalize=False"
-            )
+    # The public entry checks overlap; keep this per-launch check cheap.
+    if deferred_out is not None and (
+        do_finalize
+        or deferred_out.dtype != torch.bfloat16
+        or deferred_out.shape != (out.shape[0] * topk, w2.shape[1])
+        or not deferred_out.is_contiguous()
+    ):
+        raise ValueError(
+            "stage2 deferred_out must be contiguous BF16 routes with "
+            "do_finalize=False"
+        )
     # Step 2: shuffle w2 to MFMA-tile layout if the caller didn't.
     if not b_preshuffled:
         w2 = _b_preshuffle_3d(w2)

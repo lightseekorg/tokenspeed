@@ -1064,7 +1064,7 @@ def _output_within_2gb(out: torch.Tensor) -> bool:
     """Return whether the output storage span stays below the 2 GiB limit."""
 
     max_element_offset = sum(
-        (dim - 1) * stride for dim, stride in zip(out.shape, out.stride())
+        (dim - 1) * stride for dim, stride in zip(out.shape, out.stride(), strict=True)
     )
     return (max_element_offset + 1) * out.element_size() < 1 << 31
 
@@ -1088,12 +1088,7 @@ def _select_num_kv_splits(
 
     # Choose how many full waves of CTAs are needed to occupy the GPU.
     base_ctas = max(1, int(num_tokens) * triton.cdiv(int(num_heads), block_h))
-    if kv_lora_rank == 512:
-        target_waves = 2
-    elif block_k == 64:
-        target_waves = 2
-    else:
-        target_waves = 4
+    target_waves = 2 if kv_lora_rank == 512 or block_k == 64 else 4
     target_ctas = _GFX1250_COMPUTE_UNITS * target_waves
     occupancy_splits = max(1, target_ctas // base_ctas)
 

@@ -27,10 +27,10 @@ packed-slot and page-planar FP8 key-cache storage.
 from tokenspeed_kernel_amd._triton import gl, gluon, tl
 
 __all__ = [
-    "gluon_kpool_prefill_topk_fp8_gfx1250",
-    "gluon_kpool_prefill_topk_fp8_plan_gfx1250",
     "gluon_dsa_decode_topk_standard_gfx1250",
     "gluon_dsa_prefill_topk_standard_gfx1250",
+    "gluon_kpool_prefill_topk_fp8_gfx1250",
+    "gluon_kpool_prefill_topk_fp8_plan_gfx1250",
 ]
 
 

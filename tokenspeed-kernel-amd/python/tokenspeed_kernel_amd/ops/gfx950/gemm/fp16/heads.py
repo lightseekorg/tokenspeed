@@ -623,14 +623,14 @@ def _fold_arguments(
     if mla_write is None:
         return _FoldArguments(
             (None, 0, 0, None, 0, 0, None, 0, None, 0, None, 0, 0, None, 0, None),
-            dict(
-                ROPE=0,
-                LATENT_NOPE=0,
-                PAGE_SIZE=1,
-                SANITIZE=False,
-                MAX_FINITE=0.0,
-                HAS_OWNED=False,
-            ),
+            {
+                "ROPE": 0,
+                "LATENT_NOPE": 0,
+                "PAGE_SIZE": 1,
+                "SANITIZE": False,
+                "MAX_FINITE": 0.0,
+                "HAS_OWNED": False,
+            },
         )
     if quant_group:
         raise ValueError("the MLA write folds into the plain (absorbing) epilogue")
@@ -685,12 +685,12 @@ def _fold_arguments(
             loc.stride(0),
             owned,
         ),
-        dict(
-            ROPE=rope,
-            LATENT_NOPE=nope,
-            PAGE_SIZE=kv.shape[1] if kv.ndim == 3 else 1,
-            SANITIZE=mla_write.sanitize,
-            MAX_FINITE=mla_write.max_finite,
-            HAS_OWNED=owned is not None,
-        ),
+        {
+            "ROPE": rope,
+            "LATENT_NOPE": nope,
+            "PAGE_SIZE": kv.shape[1] if kv.ndim == 3 else 1,
+            "SANITIZE": mla_write.sanitize,
+            "MAX_FINITE": mla_write.max_finite,
+            "HAS_OWNED": owned is not None,
+        },
     )

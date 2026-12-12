@@ -17,7 +17,6 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-
 from __future__ import annotations
 
 import math
@@ -278,8 +277,8 @@ def preprocess_gluon_mxfp4_gfx1250_situ_moe_weights(
 
 
 __all__ = [
-    "kplane_mxfp4_weight_gfx1250",
-    "preprocess_gluon_mxfp4_gfx1250_situ_moe_weights",
-    "preprocess_gluon_mxfp4_gfx1250_moe_weights",
     "_make_k_packed_mxfp4_weight",
+    "kplane_mxfp4_weight_gfx1250",
+    "preprocess_gluon_mxfp4_gfx1250_moe_weights",
+    "preprocess_gluon_mxfp4_gfx1250_situ_moe_weights",
 ]

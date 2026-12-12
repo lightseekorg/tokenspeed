@@ -127,7 +127,7 @@ def n32_scales(scales: torch.Tensor, k: int) -> torch.Tensor:
 __all__ = [
     "bf16_tiles",
     "dequantize_mxfp4",
-    "n32_scales",
     "mxfp4_scales",
     "mxfp4_tiles",
+    "n32_scales",
 ]

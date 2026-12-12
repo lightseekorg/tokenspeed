@@ -1003,7 +1003,7 @@ __all__ = [
     "GluonQueryGatherBuffers",
     "GluonQueryGatherConfig",
     "LatentWrite",
-    "launch_gluon_dsa_query_gather_gfx950",
     "gluon_query_gather_config",
+    "launch_gluon_dsa_query_gather_gfx950",
     "pack_q_b",
 ]

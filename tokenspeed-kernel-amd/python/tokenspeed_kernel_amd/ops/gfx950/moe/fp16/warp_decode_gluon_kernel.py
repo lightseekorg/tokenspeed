@@ -194,7 +194,7 @@ def _stage2_warp_gemv_gluon(
     d_mask = offs_d < D
 
     acc = gl.zeros([BLOCK_D], gl.float32, d_layout)
-    for s in range(0, top_k):  # fuse the topk combine
+    for s in range(top_k):  # fuse the topk combine
         e = gl.load(topk_ids_ptr + token * stride_tit + s * stride_tis)
         prob = gl.load(topk_weights_ptr + token * stride_twt + s * stride_tws).to(
             gl.float32

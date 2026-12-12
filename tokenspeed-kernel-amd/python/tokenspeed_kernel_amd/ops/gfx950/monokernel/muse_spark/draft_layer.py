@@ -171,7 +171,7 @@ BASES = {
 }
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def layer_plan(rows: int, last: bool) -> Plan:
     """The plan of a draft layer for ``rows`` token rows (one or two
     requests' blocks); the ``last`` layer's launch ends in the draft's final
@@ -798,11 +798,11 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
 
 
 __all__ = [
-    "BLOCK_ROWS",
     "BASES",
-    "DraftLayerWeights",
+    "BLOCK_ROWS",
     "MAX_ROWS",
     "SPLITS",
+    "DraftLayerWeights",
     "gluon_muse_spark_draft_layer_gfx950",
     "launch_gluon_muse_spark_draft_layer_gfx950",
     "layer_plan",

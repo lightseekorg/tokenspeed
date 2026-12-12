@@ -32,7 +32,6 @@ from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import select_kv_splits
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.tile128 import (
     _attend_tile,
-    _gather_kv_tile,
     _klora_gather_layout,
     _klora_shared_layout,
     _krope_gather_layout,
@@ -404,7 +403,9 @@ def _copy_kv_to_shared(dest, kv, offsets, mask, KV_WIDE: gl.constexpr):
 def _kv_needs_wide_offsets(kv: torch.Tensor) -> bool:
     """Whether a byte offset into ``kv`` reaches 2**32, i.e.
     ``_copy_kv_to_shared``'s ``KV_WIDE``."""
-    last = sum((size - 1) * stride for size, stride in zip(kv.shape, kv.stride()))
+    last = sum(
+        (size - 1) * stride for size, stride in zip(kv.shape, kv.stride(), strict=True)
+    )
     return (last + 1) * kv.element_size() >= 2**32
 
 
@@ -3420,15 +3421,15 @@ def _run_dense_kv(
     # Per-row live/causal lengths stay in topk_lens and are loaded by the
     # kernel. This keeps graph replay on one compiled object when those
     # runtime lengths change.
-    schedule = dict(
-        num_heads=heads,
-        topk_width=topk_slots.shape[1],
-        max_seqlen_k=int(topk_slots.shape[1]),
-        is_fp8=q.dtype in _FP8_DTYPES,
-        native_fp8=native_fp8,
-        qk_rope_head_dim=qk_rope_head_dim,
-        is_prefill=is_prefill,
-    )
+    schedule = {
+        "num_heads": heads,
+        "topk_width": topk_slots.shape[1],
+        "max_seqlen_k": int(topk_slots.shape[1]),
+        "is_fp8": q.dtype in _FP8_DTYPES,
+        "native_fp8": native_fp8,
+        "qk_rope_head_dim": qk_rope_head_dim,
+        "is_prefill": is_prefill,
+    }
     launch = functools.partial(
         _launch_dense_kv,
         softmax_scale=softmax_scale,

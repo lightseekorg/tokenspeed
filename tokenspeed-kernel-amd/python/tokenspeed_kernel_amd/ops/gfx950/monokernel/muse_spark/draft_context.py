@@ -135,7 +135,7 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
 CODE_TASKS = 64
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def context_plan(rows: int) -> Plan:
     """The plan of the context write for ``rows`` verify rows."""
     return Plan(
@@ -559,10 +559,10 @@ def launch_gluon_muse_spark_draft_context_gfx950(
 
 
 __all__ = [
-    "MAX_REQUESTS",
     "BASES",
-    "DraftContextWeights",
+    "MAX_REQUESTS",
     "ROWS",
+    "DraftContextWeights",
     "context_plan",
     "gluon_muse_spark_draft_context_gfx950",
     "launch_gluon_muse_spark_draft_context_gfx950",

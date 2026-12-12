@@ -228,7 +228,7 @@ def pack_layer(
     # expert's offset plus the in-expert one) is 32-bit: every byte of each
     # tensor must lie below 2^31.
     for name, t in (("w13", w13), ("w13 scales", w13s), ("w2", w2), ("w2 scales", w2s)):
-        end = 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
+        end = 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride(), strict=True))
         if end * t.element_size() > 2**31:
             errors.append(
                 f"experts: {name} spans past 2^31 bytes, past a buffer load's offset"

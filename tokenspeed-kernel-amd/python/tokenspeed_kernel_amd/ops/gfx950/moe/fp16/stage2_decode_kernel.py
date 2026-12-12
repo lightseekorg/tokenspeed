@@ -147,7 +147,7 @@ def gluon_bf16_moe_stage2_atomic_kernel(
     gl.amd.cdna4.async_copy.commit_group()
     a_base += BLOCK_K * stride_ak
     b_base += BLOCK_K * stride_bk
-    for k in range(0, num_k - 1):
+    for k in range(num_k - 1):
         l_idx = k % 2
         g_idx = 1 - l_idx
         gl.amd.cdna4.async_copy.buffer_load_to_shared(

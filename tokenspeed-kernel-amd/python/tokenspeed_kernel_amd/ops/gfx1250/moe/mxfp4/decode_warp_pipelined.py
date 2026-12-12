@@ -325,7 +325,7 @@ def _k_loop_steady(pgm, loop_k, sched):
     num_steps, num_rounds = _k_loop_bounds(cfg, loop_k)
     acc = gl.zeros((cfg.BLOCK_M, cfg.BLOCK_N), dtype=gl.float32, layout=cfg.acc_layout)
     # Unroll by the ring size so every slot index is a compile-time constant.
-    for round_idx in range(0, num_rounds):
+    for round_idx in range(num_rounds):
         for slot in gl.static_range(num_buffers):
             acc = _consume_and_refill(
                 pgm,

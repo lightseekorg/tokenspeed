@@ -851,10 +851,7 @@ def gluon_dsv41_dense_prefill_sparse_gfx950(
     kv3 = kv.reshape(1, -1, 512).contiguous()
     topk3 = indices.unsqueeze(0).contiguous()
     lens_1d = lens.contiguous()
-    if out is None:
-        output = torch.empty_like(q)
-    else:
-        output = out
+    output = torch.empty_like(q) if out is None else out
     o4 = output.unsqueeze(0)
 
     if softmax_scale is None:

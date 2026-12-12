@@ -795,7 +795,7 @@ def _top_asm(outputs, inputs):
     given = [k for group in inputs[:-1] for k in group]
     (active,) = inputs[-1]
     # Branch on SCC, not VCCZ (see mailbox._poll_asm).
-    lines = [f"v_mov_b32 {k}, {g}" for k, g in zip(keys, given)]
+    lines = [f"v_mov_b32 {k}, {g}" for k, g in zip(keys, given, strict=True)]
     lines += [
         f"v_mov_b32 {pick}, 0",
         f"v_cmp_ne_u32 vcc, 0, {active}",

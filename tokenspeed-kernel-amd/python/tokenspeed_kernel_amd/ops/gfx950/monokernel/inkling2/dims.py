@@ -185,4 +185,4 @@ def tp4(hidden: int, heads: int, kv_heads: int, routed: int, inter: int) -> Dims
     return Dims(hidden, heads // 4, kv_heads // 4, routed, inter, 4)
 
 
-__all__ = ["CONV_TAPS", "Dims", "HEAD_DIM", "REL", "tp4"]
+__all__ = ["CONV_TAPS", "HEAD_DIM", "REL", "Dims", "tp4"]

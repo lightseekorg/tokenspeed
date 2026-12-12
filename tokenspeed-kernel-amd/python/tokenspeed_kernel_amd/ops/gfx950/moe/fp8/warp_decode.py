@@ -207,7 +207,7 @@ def _packed_stage2(
     row_mask = rows < D
     scale_d = (block_d * BLOCK_D) // 128
     acc = gl.zeros([BLOCK_D], gl.float32, d_layout)
-    for slot in range(0, top_k):
+    for slot in range(top_k):
         expert = (
             gl.load(ids_ptr + token * stride_tit + slot * stride_tis) - expert_start
         )
@@ -516,7 +516,7 @@ def _stage2_fp8_warp_gemv(
     scale_d = (pid_d * BLOCK_D) // _SCALE_BLOCK
 
     acc = gl.zeros([BLOCK_D], gl.float32, d_layout)
-    for slot in range(0, top_k):
+    for slot in range(top_k):
         global_expert = gl.load(topk_ids_ptr + token * stride_tit + slot * stride_tis)
         expert = global_expert - expert_start
         expert_valid = (expert >= 0) & (expert < num_experts)

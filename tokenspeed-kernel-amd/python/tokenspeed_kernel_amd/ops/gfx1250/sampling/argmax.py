@@ -239,9 +239,7 @@ def _supports_gluon(logits: torch.Tensor) -> bool:
         return False
     if logits.shape[1] < _MIN_GLUON_VOCAB_SIZE:
         return False
-    if logits.stride(1) != 1:
-        return False
-    return True
+    return logits.stride(1) == 1
 
 
 def _get_atomic_scratch(

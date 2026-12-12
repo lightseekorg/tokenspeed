@@ -231,7 +231,7 @@ def gluon_latent_input_small_batch_gfx950(
         gl.amd.cdna4.async_copy.commit_group()
         a_base += BLOCK_K
         b_base += BLOCK_K
-    for k in range(0, num_k - (NBUF - 1)):
+    for k in range(num_k - (NBUF - 1)):
         g_idx = (k + NBUF - 1) % NBUF
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a.index(g_idx), a_base, a_offsets, mask=token_mask[:, None]
@@ -300,7 +300,7 @@ def gluon_latent_input_small_batch_epilogue_gfx950(
     if tile * BLOCK_N < ROUTER_N:
         mask = offs < ROUTER_N
         value = gl.zeros([BLOCK_N], gl.float32, layout)
-        for split in range(0, SPLIT_K):
+        for split in range(SPLIT_K):
             value += gl.load(
                 partial_ptr + split * split_stride + base + offs, mask=mask, other=0.0
             )
@@ -309,7 +309,7 @@ def gluon_latent_input_small_batch_epilogue_gfx950(
     if tile * BLOCK_N < ROUTER_N + LATENT_N:
         mask = offs < ROUTER_N + LATENT_N
         value = gl.zeros([BLOCK_N], gl.float32, layout)
-        for split in range(0, SPLIT_K):
+        for split in range(SPLIT_K):
             value += gl.load(
                 partial_ptr + split * split_stride + base + offs, mask=mask, other=0.0
             )
@@ -326,7 +326,7 @@ def gluon_latent_input_small_batch_epilogue_gfx950(
     gate_base = base + ROUTER_N + LATENT_N + column
     gate_raw = gl.zeros([BLOCK_N], gl.float32, layout)
     up = gl.zeros([BLOCK_N], gl.float32, layout)
-    for split in range(0, SPLIT_K):
+    for split in range(SPLIT_K):
         offset = split * split_stride + gate_base
         gate_raw += gl.load(partial_ptr + offset, mask=mask, other=0.0)
         up += gl.load(partial_ptr + offset + SHARED_N, mask=mask, other=0.0)
@@ -421,31 +421,31 @@ def launch_gluon_latent_input_small_batch_gfx950(
         group_m: bool,
         split_k: int,
     ) -> dict:
-        return dict(
-            HIDDEN=hidden,
-            TOTAL_N=total_n,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=_BLOCK_K,
-            SPLIT_K=split_k,
-            NUM_WARPS=num_warps,
-            WARPS_M=warps_m,
-            NBUF=nbuf,
-            GROUP_M=group_m,
-            num_warps=num_warps,
-        )
+        return {
+            "HIDDEN": hidden,
+            "TOTAL_N": total_n,
+            "BLOCK_M": block_m,
+            "BLOCK_N": block_n,
+            "BLOCK_K": _BLOCK_K,
+            "SPLIT_K": split_k,
+            "NUM_WARPS": num_warps,
+            "WARPS_M": warps_m,
+            "NBUF": nbuf,
+            "GROUP_M": group_m,
+            "num_warps": num_warps,
+        }
 
     def epilogue_kwargs(split_k: int) -> dict:
-        return dict(
-            SPLIT_K=split_k,
-            TOTAL_N=total_n,
-            ROUTER_N=router_n,
-            LATENT_N=latent_n,
-            SHARED_N=shared_n,
-            HAS_LINEAR_BETA=linear_beta is not None,
-            BLOCK_N=_EPILOGUE_BLOCK_N,
-            num_warps=4,
-        )
+        return {
+            "SPLIT_K": split_k,
+            "TOTAL_N": total_n,
+            "ROUTER_N": router_n,
+            "LATENT_N": latent_n,
+            "SHARED_N": shared_n,
+            "HAS_LINEAR_BETA": linear_beta is not None,
+            "BLOCK_N": _EPILOGUE_BLOCK_N,
+            "num_warps": 4,
+        }
 
     for other in dict.fromkeys(tiling(rows) for rows in range(1, warm_max_tokens + 1)):
         if other == tile:

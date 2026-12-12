@@ -319,7 +319,7 @@ def summarize(t: torch.Tensor, plan_of) -> list[str]:
             located = [m[2] for m in members if m[2] is not None]
             span = (members[-1][0]["start"] - rec["start"]) / TICKS_PER_SECOND * 1e6
             lines.append(
-                f"  {len(members)} waves on {len(set(m[0]['cta'] for m in members))} "
+                f"  {len(members)} waves on {len({m[0]['cta'] for m in members})} "
                 f"CTAs in all ({ctas})"
                 + (
                     f" on rows {_ranges([w[1] for w in located])}, pairs "
@@ -333,8 +333,8 @@ def summarize(t: torch.Tensor, plan_of) -> list[str]:
 
 
 __all__ = [
-    "StuckBuffer",
     "TICKS_PER_SECOND",
+    "StuckBuffer",
     "close",
     "decode",
     "describe",

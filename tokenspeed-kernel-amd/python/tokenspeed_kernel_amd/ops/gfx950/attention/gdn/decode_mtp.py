@@ -243,7 +243,7 @@ def _gdn_decode_write_states(state_raw, k_head, v_head, a_head, b_head, neg_a, b
     key_offsets = gl.arange(0, K, layout=key_layout)
     tile_offsets = value_offsets[:, None] * K + key_offsets[None, :]
     state = gl.convert_layout(state_raw, state_layout).to(gl.float32)
-    for t in range(0, T):
+    for t in range(T):
         k_t = rows_k.index(t).load(key_layout)
         beta_v = rows_v.index(t).load(row_layout)
         beta_t = rows_beta.index(t).load(row_layout)

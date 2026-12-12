@@ -1067,7 +1067,7 @@ class MoEPipelinedProgram:
         gl.assume(loop_ub > 0)
         epilogue_lb = loop_ub - (cfg.NUM_BUFFERS - 1)
 
-        for i in range(0, loop_ub):
+        for i in range(loop_ub):
             pred = i - epilogue_lb
             pred = (pred >> 31) & 1
             load_idx = self.issue_global_loads(load_idx, pred=pred)
@@ -1096,7 +1096,7 @@ class MoEPipelinedProgram:
         loop_ub = gl.cdiv(loop_k, cfg.BLOCK_K) - (cfg.NUM_BUFFERS - 1)
         self.async_wait(cfg.NUM_BUFFERS - 2)
         gl.assume(loop_ub >= 0)
-        for _ in range(0, loop_ub):
+        for _ in range(loop_ub):
             with gl.amd.warp_pipeline_stage("tdm+lds", priority=1):
                 x, w, scale_x, scale_w = self.issue_local_loads(wmma_idx)
                 wmma_idx += 1

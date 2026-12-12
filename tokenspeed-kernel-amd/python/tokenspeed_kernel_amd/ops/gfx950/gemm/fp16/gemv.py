@@ -79,19 +79,19 @@ __all__ = [
     "gluon_gated_norm_gemv_a16w16_gfx950",
     "gluon_gated_norm_gemv_a16w16_tiling_gfx950",
     "gluon_gated_norm_gemv_tile_gfx950",
-    "gluon_gemv_a16w16_gfx950",
     "gluon_gemv_a16w8_gfx950",
+    "gluon_gemv_a16w16_gfx950",
     "gluon_rmsnorm_gemv_a16w16_gfx950",
     "launch_gluon_gated_norm_gemv_a16w16_gfx950",
-    "launch_gluon_gemv_a16w16_gfx950",
     "launch_gluon_gemv_a16w8_gfx950",
+    "launch_gluon_gemv_a16w16_gfx950",
     "launch_gluon_rmsnorm_gemv_a16w16_gfx950",
-    "prefers_gluon_gemv_a16w16_gfx950",
     "prefers_gluon_gemv_a16w8_gfx950",
+    "prefers_gluon_gemv_a16w16_gfx950",
     "prefers_gluon_rmsnorm_gemv_a16w16_gfx950",
     "supports_gluon_gated_norm_gemv_a16w16_gfx950",
-    "supports_gluon_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w8_gfx950",
+    "supports_gluon_gemv_a16w16_gfx950",
     "supports_gluon_rmsnorm_gemv_a16w16_gfx950",
     "warm_gluon_gemv_a16w8_gfx950",
 ]
@@ -1536,13 +1536,13 @@ def gluon_gated_norm_gemv_a16w16_tiling_gfx950(
     return (
         rows,
         num_warps,
-        dict(
-            K=k,
-            BLOCK_M=_MFMA_BLOCK_M,
-            BLOCK_N=max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N),
-            BLOCK_K=block_k,
-            NORM_M=max(triton.next_power_of_2(m), 4),
-        ),
+        {
+            "K": k,
+            "BLOCK_M": _MFMA_BLOCK_M,
+            "BLOCK_N": max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N),
+            "BLOCK_K": block_k,
+            "NORM_M": max(triton.next_power_of_2(m), 4),
+        },
     )
 
 

@@ -514,24 +514,24 @@ def attn_res_rmsnorm_gfx950(
         res_weight if output_rms_weight is None else output_rms_weight,
         output,
     )
-    launch_kwargs = dict(
-        stride_layer_t=layer_residual.stride(0),
-        stride_delta_t=delta_tensor.stride(0),
-        stride_block_t=block_residual.stride(0),
-        stride_block_n=block_residual.stride(1),
-        stride_output_t=output.stride(0),
-        H=hidden,
-        N=num_valid_blocks + 1,
-        BLOCK_WRITE_IDX=0 if block_write_idx < 0 else block_write_idx,
-        HAS_DELTA=delta is not None,
-        WRITE_BLOCK=block_write_idx >= 0,
-        SCORE_EPS=score_eps,
-        OUTPUT_NORM=output_rms_weight is not None,
-        OUTPUT_EPS=output_eps,
-        NUM_WARPS=num_warps,
-        CHUNK=chunk,
-        num_warps=num_warps,
-    )
+    launch_kwargs = {
+        "stride_layer_t": layer_residual.stride(0),
+        "stride_delta_t": delta_tensor.stride(0),
+        "stride_block_t": block_residual.stride(0),
+        "stride_block_n": block_residual.stride(1),
+        "stride_output_t": output.stride(0),
+        "H": hidden,
+        "N": num_valid_blocks + 1,
+        "BLOCK_WRITE_IDX": 0 if block_write_idx < 0 else block_write_idx,
+        "HAS_DELTA": delta is not None,
+        "WRITE_BLOCK": block_write_idx >= 0,
+        "SCORE_EPS": score_eps,
+        "OUTPUT_NORM": output_rms_weight is not None,
+        "OUTPUT_EPS": output_eps,
+        "NUM_WARPS": num_warps,
+        "CHUNK": chunk,
+        "num_warps": num_warps,
+    }
     if warmup:
         # Graph capture can fuse this layer, so it need not visit the ordinary
         # small-batch kernel that an eager serving tail reaches later.

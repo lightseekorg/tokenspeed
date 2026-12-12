@@ -518,7 +518,7 @@ def process_query_block(program: AttentionProgram, num_tiles, main_end):
     if num_tiles > 1:
         program.issue_tile_loads(cfg.BLOCK_N, 1)
 
-    for tile_idx in range(0, num_tiles):
+    for tile_idx in range(num_tiles):
         buffer_index = tile_idx % cfg.NUM_BUFFERS
         if tile_idx + 1 < num_tiles:
             cdna5.tdm.async_wait(3)
@@ -777,7 +777,7 @@ def _split_count(
         rank = 0
         prev_q = gl.load(cu_seqlens_q_ptr)
         prev_kv = gl.load(cu_seqlens_kv_ptr)
-        for seq in range(0, num_seqs):
+        for seq in range(num_seqs):
             next_q = gl.load(cu_seqlens_q_ptr + seq + 1)
             next_kv = gl.load(cu_seqlens_kv_ptr + seq + 1)
             blocks = gl.where(
@@ -1008,7 +1008,7 @@ def gluon_mla_prefill_merge_gfx1250(
                 )
                 l_run = gl.zeros([BLOCK_M], dtype=gl.float32, layout=row_layout)
                 o_run = gl.zeros([BLOCK_M, HEAD_DIM], dtype=gl.float32, layout=layout)
-                for s in range(0, num_splits):
+                for s in range(num_splits):
                     lse_s = cdna5.buffer_load(
                         partial_lse_ptr + (slot + s) * BLOCK_M, rows
                     )

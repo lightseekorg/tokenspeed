@@ -84,7 +84,7 @@ def stages(
     bases: dict[str, int], rows: int, ratio: int, entry: bool
 ) -> tuple[Stage, ...]:
     names = ("cpj", "cwr") + (("ctl",) if ratio == 2 else ())
-    at = dict(zip(names, placement({n: bases[n] for n in names}, names)))
+    at = dict(zip(names, placement({n: bases[n] for n in names}, names), strict=True))
     out = (
         Stage(
             "cpj",

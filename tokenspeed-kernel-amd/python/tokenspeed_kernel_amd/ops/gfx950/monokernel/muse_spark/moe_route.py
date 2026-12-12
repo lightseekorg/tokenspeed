@@ -253,7 +253,7 @@ def _top8_asm(outputs, inputs):
     c_in, score = inputs
     # CDNA4 ISA Table 11: VALU VGPR -> DPP read needs two wait states.
     nop = "s_nop 1"
-    a = [f"v_mov_b32 {d}, {x}" for d, x in zip(cw, c_in)]
+    a = [f"v_mov_b32 {d}, {x}" for d, x in zip(cw, c_in, strict=True)]
     a += [
         f"v_mov_b32 {ids}, 0",
         f"v_mov_b32 {picks}, 0",

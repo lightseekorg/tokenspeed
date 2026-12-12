@@ -1204,7 +1204,7 @@ def _precomputed_topk_route(
                 mask=(j < MAXBLK) & (j >= n_total),
             )
         # Schedule entry (block << 16) | expert for each expert block.
-        for b in range(0, gl.max(n_blk, 0)):
+        for b in range(gl.max(n_blk, 0)):
             gl.store(
                 BlockSched + k * bs_stride + blk_excl + b,
                 (b << 16) | e,
@@ -1485,9 +1485,7 @@ def gluon_route_supported(
     if E < 1 or E > GLUON_ROUTE_MAX_E:
         return False
     # G = M*topk drives the [GP, GP] rank tile / single-wavefront layouts.
-    if M * topk > GLUON_ROUTE_MAX_G:
-        return False
-    return True
+    return M * topk <= GLUON_ROUTE_MAX_G
 
 
 def gluon_biased_grouped_route_supported(
@@ -1508,9 +1506,7 @@ def gluon_biased_grouped_route_supported(
         return False
     if E % n_group != 0 or E // n_group < 2:
         return False
-    if topk_group > n_group:
-        return False
-    return True
+    return topk_group <= n_group
 
 
 def gluon_fused_route(

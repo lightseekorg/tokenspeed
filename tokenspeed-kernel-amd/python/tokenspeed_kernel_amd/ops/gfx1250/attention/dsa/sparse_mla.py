@@ -39,11 +39,11 @@ from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.standard_cache_logits impor
 )
 
 __all__ = [
-    "launch_gluon_dsa_decode_topk_fp8_gfx1250",
-    "launch_gluon_dsa_decode_topk_standard_gfx1250",
     "gluon_dsa_kpool_prefill_logits_gfx1250",
     "gluon_dsa_kpool_prefill_plan_logits_gfx1250",
     "gluon_dsa_logical_topk_gfx1250",
+    "launch_gluon_dsa_decode_topk_fp8_gfx1250",
+    "launch_gluon_dsa_decode_topk_standard_gfx1250",
     "launch_gluon_dsa_prefill_topk_fp8_gfx1250",
     "launch_gluon_dsa_prefill_topk_standard_gfx1250",
 ]

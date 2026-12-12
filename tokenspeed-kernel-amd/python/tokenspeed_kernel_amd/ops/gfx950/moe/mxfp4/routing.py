@@ -764,8 +764,8 @@ def invoke_sigmoid_bias_topk_route_prefill_gluon(
 
 __all__ = [
     "gluon_topk_route_supported",
-    "sigmoid_bias_topk_row_gfx950",
     "invoke_sigmoid_bias_topk_route_gluon",
     "invoke_sigmoid_bias_topk_route_prefill_gluon",
     "invoke_softmax_topk_route_gluon",
+    "sigmoid_bias_topk_row_gfx950",
 ]

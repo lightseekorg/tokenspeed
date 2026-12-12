@@ -267,18 +267,18 @@ def supports_gluon_mm_a16w16_pipelined_weight_gfx950(N: int, K: int) -> bool:
 # helper, so they name the same binary.
 def _options(N: int, K: int) -> dict[str, int]:
     config = _PIPELINED_CONFIGS[(N, K)]
-    return dict(
-        N=N,
-        K=K,
-        BLOCK_M=config.block_m,
-        BLOCK_N=config.block_n,
-        BLOCK_K=config.block_k,
-        WARPS_M=config.warps_m,
-        WARPS_N=config.warps_n,
-        NUM_STAGES=config.num_stages,
-        NUM_XCDS=config.num_xcds,
-        num_warps=config.warps_m * config.warps_n,
-    )
+    return {
+        "N": N,
+        "K": K,
+        "BLOCK_M": config.block_m,
+        "BLOCK_N": config.block_n,
+        "BLOCK_K": config.block_k,
+        "WARPS_M": config.warps_m,
+        "WARPS_N": config.warps_n,
+        "NUM_STAGES": config.num_stages,
+        "NUM_XCDS": config.num_xcds,
+        "num_warps": config.warps_m * config.warps_n,
+    }
 
 
 def _check_aligned(**tensors: torch.Tensor) -> None:

@@ -195,7 +195,7 @@ def gluon_bf16_moe_stage1_splitk_gemm_kernel(
         # ---- single LDS buffer (min LDS -> max occupancy) --
         # load(k) -> wait -> MFMA(k); no ping-pong. Relies on many WGPs/CU to
         # hide latency rather than deep pipelining.
-        for k in range(0, tps):
+        for _ in range(tps):
             gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem_a.index(0), a_base, a_offsets, mask=token_mask[:, None]
             )
@@ -228,7 +228,7 @@ def gluon_bf16_moe_stage1_splitk_gemm_kernel(
         gl.amd.cdna4.async_copy.commit_group()
         a_base += BLOCK_K * stride_ak
         b_base += BLOCK_K * stride_bk
-        for k in range(0, tps - 1):
+        for k in range(tps - 1):
             l_idx = k % 2
             g_idx = 1 - l_idx
             gl.amd.cdna4.async_copy.buffer_load_to_shared(

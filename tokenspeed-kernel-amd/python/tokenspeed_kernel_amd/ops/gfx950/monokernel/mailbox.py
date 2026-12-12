@@ -218,7 +218,10 @@ def _poll_asm(outputs, inputs, cache, stuck):
         f"s_mov_b32 {retries}, 0",
         f"s_mov_b64 {start}, 0",
     ]
-    lines += [f"global_load_dwordx2 {p}, {a}, off {cache}" for p, a in zip(pairs, ptrs)]
+    lines += [
+        f"global_load_dwordx2 {p}, {a}, off {cache}"
+        for p, a in zip(pairs, ptrs, strict=True)
+    ]
     lines += ["1:", "s_waitcnt vmcnt(0)", f"s_mov_b64 {acc}, 0"]
     for p in pairs:
         lines += [
@@ -254,7 +257,7 @@ def _poll_asm(outputs, inputs, cache, stuck):
     ]
     # Load again the stale pairs only: each load runs on the lanes whose
     # pair still holds another tag. EXEC returns to the saved mask after.
-    for p, a in zip(pairs, ptrs):
+    for p, a in zip(pairs, ptrs, strict=True):
         lines += [
             f"v_lshrrev_b64 {tmp}, 32, {p}",
             f"v_cmp_ne_u64 vcc, {tag}, {tmp}",
@@ -291,7 +294,7 @@ def _stuck_record(pairs, ptrs, tmp, lane, mask, tag, start, now, rec, slot, fail
             lines += [f"v_cmp_ne_u32 vcc, 0, {failed[j]}"]
         lines += ["s_cmp_eq_u64 vcc, 0", f"s_cbranch_scc0 {10 + j}f"]
     lines += ["s_branch 9f"]
-    for j, (p, a) in enumerate(zip(pairs, ptrs)):
+    for j, (p, a) in enumerate(zip(pairs, ptrs, strict=True)):
         lines += [
             f"{10 + j}:",
             # The stale lane alone writes: its pair and address are its own.
@@ -332,7 +335,10 @@ def _flag_stuck_asm(outputs, inputs):
     ptrs, failed, (tag,), (start,), (now,), (rec,), (slot,) = inputs
     # Reload once after timeout: atomic_poll returns only success bits.
     lines = [f"s_mov_b64 {saved_exec}, exec"]
-    lines += [f"global_load_dwordx2 {p}, {a}, off sc0 sc1" for p, a in zip(pairs, ptrs)]
+    lines += [
+        f"global_load_dwordx2 {p}, {a}, off sc0 sc1"
+        for p, a in zip(pairs, ptrs, strict=True)
+    ]
     lines += ["s_waitcnt vmcnt(0)"]
     lines += _stuck_record(
         pairs, ptrs, tmp, lane, mask, tag, start, now, rec, slot, failed
@@ -1074,9 +1080,9 @@ __all__ = [
     "LAYER_SLOTS",
     "Mailbox",
     "Peers",
-    "load_peers",
     "lane_layout",
     "launch_tag",
+    "load_peers",
     "poll",
     "pre_poll",
     "put",

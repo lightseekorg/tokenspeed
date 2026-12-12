@@ -1418,7 +1418,6 @@ def merge_stage(mb, task, cache, STAGE: gl.constexpr):
 
 __all__ = [
     "ATTN_TASKS",
-    "Cache",
     "MERGE_ROWS",
     "MERGE_TASKS",
     "PROJ_TASKS",
@@ -1426,6 +1425,7 @@ __all__ = [
     "REGIONS",
     "SCORE_ROWS",
     "SCORE_TASKS",
+    "Cache",
     "Weights",
     "attention_stage",
     "merge_stage",

@@ -503,25 +503,25 @@ def supports_gluon_mm_a16w16_skinny_weight_gfx950(N: int, K: int) -> bool:
 # three helpers, so they name the same binaries.
 def _main_options(N: int, K: int, row_tile: int) -> dict[str, int]:
     config = _SKINNY_CONFIGS[(N, K)]
-    return dict(
-        BLOCK_M=row_tile,
-        BLOCK_N=SKINNY_BLOCK_N,
-        PARTIAL_M=SKINNY_PARTIAL_M,
-        SPLIT_K=config.split_k,
-        NUM_XCDS=config.num_xcds,
-        ROW_TILED=row_tile == SKINNY_ROW_TILES[-1],
-        num_warps=_NUM_WARPS,
-    )
+    return {
+        "BLOCK_M": row_tile,
+        "BLOCK_N": SKINNY_BLOCK_N,
+        "PARTIAL_M": SKINNY_PARTIAL_M,
+        "SPLIT_K": config.split_k,
+        "NUM_XCDS": config.num_xcds,
+        "ROW_TILED": row_tile == SKINNY_ROW_TILES[-1],
+        "num_warps": _NUM_WARPS,
+    }
 
 
 def _reduce_options(N: int, K: int) -> dict[str, int]:
-    return dict(
-        PARTIAL_M=SKINNY_PARTIAL_M,
-        SPLIT_K=_SKINNY_CONFIGS[(N, K)].split_k,
-        REDUCE_M=SKINNY_REDUCE_M,
-        REDUCE_N=SKINNY_BLOCK_N,
-        num_warps=_NUM_WARPS,
-    )
+    return {
+        "PARTIAL_M": SKINNY_PARTIAL_M,
+        "SPLIT_K": _SKINNY_CONFIGS[(N, K)].split_k,
+        "REDUCE_M": SKINNY_REDUCE_M,
+        "REDUCE_N": SKINNY_BLOCK_N,
+        "num_warps": _NUM_WARPS,
+    }
 
 
 def _partials(device: torch.device, N: int, K: int) -> torch.Tensor:

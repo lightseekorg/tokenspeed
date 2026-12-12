@@ -27,7 +27,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, TypeAlias, Union
+from typing import TypeAlias
 
 import torch
 from tokenspeed_kernel_amd._triton import tl, triton
@@ -40,18 +40,18 @@ class FnSpecs:
     name: str
     fn: object
     fn_arg_names: tuple[str, ...]
-    fn_arg_do_not_specialize: tuple[str, ...] = tuple()
+    fn_arg_do_not_specialize: tuple[str, ...] = ()
     reduction_n: int = 1
 
     @staticmethod
     def default():
-        return FnSpecs("dflt", None, tuple())
+        return FnSpecs("dflt", None, ())
 
 
 @dataclass(frozen=True)
 class FusedActivation:
     specs: FnSpecs = FnSpecs.default()
-    fn_args: tuple[object, ...] = tuple()
+    fn_args: tuple[object, ...] = ()
 
 
 # swiglu
@@ -187,13 +187,17 @@ class Tensor:
             self.shape = list(self.storage.data.shape)
         self.shape = list(self.shape)
         # validate shape: all elements must be `int` or numel-1 `torch.Tensor`
-        is_int = lambda s: isinstance(s, int)
-        is_item = lambda s: hasattr(s, "numel") and s.numel() == 1
-        assert all(map(lambda s: is_int(s) or is_item(s), self.shape))
+        def is_int(s):
+            return isinstance(s, int)
+
+        def is_item(s):
+            return hasattr(s, "numel") and s.numel() == 1
+
+        assert all(is_int(s) or is_item(s) for s in self.shape)
         # initialize shape_max
         if self.shape_max is None:
             self.shape_max = [None] * len(self.shape)
-        for i, (s, smax) in enumerate(zip(self.shape, self.shape_max)):
+        for i, (s, smax) in enumerate(zip(self.shape, self.shape_max, strict=True)):
             if smax is not None and not is_int(smax):
                 raise ValueError(
                     f"shape_max[{i}] must be `int` or `None`; got {type(smax)}"
@@ -280,7 +284,7 @@ def torch_dtype_to_dtype(dtype: torch.dtype) -> DataType:
         return vals[id]
     if "float8" in id:
         return FP8_E4M3FN
-    assert False, f"Unknown dtype: {id}"
+    raise AssertionError(f"Unknown dtype: {id}")
 
 
 def wrap_torch_tensor(
@@ -929,12 +933,12 @@ def topk_forward(
 
 
 def topk(
-    x: Union[Tensor, torch.Tensor],
+    x: Tensor | torch.Tensor,
     k: int,
     apply_softmax: bool = True,
     dim: int = 1,
-    y_indx: Optional[torch.Tensor] = None,
-    n_rows: Optional[int] = None,
+    y_indx: torch.Tensor | None = None,
+    n_rows: int | None = None,
     all_gather: bool = False,
     symm_mem_pool: object | None = None,
 ):
@@ -1072,8 +1076,10 @@ def exact_div(x, y):
 
 
 def empty_aligned(shape, dtype, device, pad_size):
-    pad = lambda x: cdiv(x, pad_size) * pad_size
-    ret = torch.empty((*shape[:-1], pad(shape[-1])), dtype=dtype, device=device)
+    def _pad(x):
+        return cdiv(x, pad_size) * pad_size
+
+    ret = torch.empty((*shape[:-1], _pad(shape[-1])), dtype=dtype, device=device)
     ret_slices = (*[slice(None)] * (len(shape) - 1), slice(0, shape[-1]))
     return ret[ret_slices], ret.numel()
 
@@ -1200,6 +1206,6 @@ def make_ragged_tensor_metadata(slice_sizes, n_total_rows):
 
 
 __all__ = [
-    "topk",
     "make_ragged_tensor_metadata",
+    "topk",
 ]

@@ -23,8 +23,6 @@ GEMM with scatter/gate scaling, and the ragged-matmul router over both."""
 
 from __future__ import annotations
 
-from typing import Optional
-
 import torch
 from tokenspeed_kernel_amd.ops.gfx950.moe._common import (
     RaggedTensorMetadata,
@@ -550,9 +548,9 @@ def gluon_mxfp_ragged_matmul(
     bias: torch.Tensor | None,
     *,
     w_mx_scale: torch.Tensor,
-    x_global_scale: Optional[torch.Tensor] = None,
-    x_mx_scale: Optional[torch.Tensor] = None,
-    out_dtype: Optional[torch.dtype] = None,
+    x_global_scale: torch.Tensor | None = None,
+    x_mx_scale: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
     x_format: str = "e4m3",
     a_ragged_metadata=None,
     gather_indx=None,

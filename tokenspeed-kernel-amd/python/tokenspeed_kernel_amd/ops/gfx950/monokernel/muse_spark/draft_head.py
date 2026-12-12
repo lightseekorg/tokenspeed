@@ -133,7 +133,7 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
 CODE_TASKS = 64
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def head_plan(rows: int) -> Plan:
     """The plan of the draft head for ``rows`` draft steps."""
     return Plan(
@@ -628,10 +628,10 @@ def launch_gluon_muse_spark_draft_head_gfx950(
 
 
 __all__ = [
-    "MAX_REQUESTS",
     "BASES",
-    "DraftHeadWeights",
+    "MAX_REQUESTS",
     "STEPS",
+    "DraftHeadWeights",
     "gluon_muse_spark_draft_head_gfx950",
     "head_plan",
     "launch_gluon_muse_spark_draft_head_gfx950",

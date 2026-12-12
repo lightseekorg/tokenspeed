@@ -82,9 +82,9 @@ CDNA4_SCALE_N_BLOCK = 32
 CDNA4_SCALE_K_BLOCK = 8
 
 __all__ = [
-    "MXFP4_BLOCK",
-    "CDNA4_SCALE_N_BLOCK",
     "CDNA4_SCALE_K_BLOCK",
+    "CDNA4_SCALE_N_BLOCK",
+    "MXFP4_BLOCK",
     "empty_swizzled_cdna4_mxfp4_scale",
     "is_swizzled_cdna4_mxfp4_scale",
     "swizzle_cdna4_mxfp4_scale",

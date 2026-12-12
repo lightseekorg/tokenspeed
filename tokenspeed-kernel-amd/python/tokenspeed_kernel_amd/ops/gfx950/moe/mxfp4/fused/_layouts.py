@@ -61,7 +61,7 @@ def _load_layout(
     block_k: int,
     block_nonk: int,
     num_warps: int,
-    order: list[int] = [1, 0],
+    order: tuple[int, ...] | list[int] = (1, 0),
     elem_bits: int = 8,
 ):
     # CDNA4 direct-to-LDS coalesce: K_PER_THREAD * elem_bits <= 128.
@@ -79,7 +79,8 @@ def _load_layout(
         # Narrow tile: more lanes on K so warps_K * warps_NONK == num_warps.
         WARPS_NONK = 1
         WARPS_K = num_warps
-    if order == [1, 0]:
+    order_list = list(order)
+    if order_list == [1, 0]:
         regs = [1, K_PER_THREAD]
         lanes = [LANES_NONK, LANES_K]
         warps = [WARPS_NONK, WARPS_K]
@@ -87,7 +88,7 @@ def _load_layout(
         regs = [K_PER_THREAD, 1]
         lanes = [LANES_K, LANES_NONK]
         warps = [WARPS_K, WARPS_NONK]
-    return gl.BlockedLayout(regs, lanes, warps, order)
+    return gl.BlockedLayout(regs, lanes, warps, order_list)
 
 
 # ---------------------------------------------------------------------------

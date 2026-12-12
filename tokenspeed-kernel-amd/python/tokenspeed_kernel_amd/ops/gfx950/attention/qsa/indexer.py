@@ -405,7 +405,7 @@ def gluon_qsa_block_scores_gfx950(
             # complete with it, stalling every tile on the store.
             pending = gl.zeros([BLOCK_Q, BLOCK_N], gl.float32, score_layout)
             pending_ids = gl.full([BLOCK_N], 2147483647, gl.int32, score_cols)
-            for t in range(0, chunk_tiles):
+            for t in range(chunk_tiles):
                 # One copy group per iteration, so NUM_STAGES - 2 stay in flight.
                 cdna4.async_copy.wait_group(NUM_STAGES - 2)
                 _store_scores(pending, out_base, out_offsets, pending_ids, s_limit)
@@ -707,7 +707,6 @@ def gluon_qsa_block_topk_select_gfx950(
     list_layout: gl.constexpr = gl.BlockedLayout(
         [1, LIST_VEC], [64, 1], [num_warps, 1], [1, 0]
     )
-    flat_layout: gl.constexpr = gl.BlockedLayout([LIST_VEC], [64], [num_warps], [0])
     out_layout: gl.constexpr = gl.BlockedLayout([1], [64], [num_warps], [0])
     row = gl.program_id(0)
     # The launcher checks 16-byte aligned rows.
@@ -878,7 +877,8 @@ def _launch_block_scores(
     # cache is gathered with 64-bit pointers from 32-bit slot ids.
     for tensor in (query, page_table):
         span = sum(
-            (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+            (size - 1) * stride
+            for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
         )
         if (span + 1) * tensor.element_size() > 1 << 31:
             raise ValueError("Gluon QSA indexer query/page table exceed 2 GiB")

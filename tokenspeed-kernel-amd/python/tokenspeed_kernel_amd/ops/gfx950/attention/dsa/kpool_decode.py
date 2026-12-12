@@ -283,7 +283,7 @@ def _score_request_pages(
             NUM_WARPS,
             "bf16",
         )
-        for step in range(0, tiles):
+        for step in range(tiles):
             stage = step % NUM_STAGES
             # One copy group per iteration, empty or not, keeps NUM_STAGES - 2 in flight.
             gl.amd.cdna4.async_copy.wait_group(NUM_STAGES - 2)
@@ -881,23 +881,23 @@ def launch_gluon_kpool_decode_logits_gfx950(
 
     def options(rows: int) -> dict:
         shape = _scorer_shape(rows)
-        return dict(
-            PAGE_SIZE=page_size,
-            PAGE_STRIDE_BYTES=flat_cache.stride(0),
-            POOL_SIZE=pool_size,
-            HEAD_DIM=q.shape[2],
-            ROWS=rows,
-            WARPS_M=shape.warps_m,
-            WARPS_N=shape.warps_n,
-            TILE_PAGES=_TILE_KEYS // page_size,
-            NUM_STAGES=_NUM_STAGES,
-            RUN_PAGES=_RUN_PAGES,
-            BATCH_PAD=max(64, _next_power_of_two(requests)),
+        return {
+            "PAGE_SIZE": page_size,
+            "PAGE_STRIDE_BYTES": flat_cache.stride(0),
+            "POOL_SIZE": pool_size,
+            "HEAD_DIM": q.shape[2],
+            "ROWS": rows,
+            "WARPS_M": shape.warps_m,
+            "WARPS_N": shape.warps_n,
+            "TILE_PAGES": _TILE_KEYS // page_size,
+            "NUM_STAGES": _NUM_STAGES,
+            "RUN_PAGES": _RUN_PAGES,
+            "BATCH_PAD": max(64, _next_power_of_two(requests)),
             # Buffer stores take 32-bit offsets from the logits' base.
-            USE_BUFFER_STORE=logits.shape[0] * logits.stride(0) * 4 < 2**31,
-            num_warps=shape.warps_m * shape.warps_n,
-            waves_per_eu=2,
-        )
+            "USE_BUFFER_STORE": logits.shape[0] * logits.stride(0) * 4 < 2**31,
+            "num_warps": shape.warps_m * shape.warps_n,
+            "waves_per_eu": 2,
+        }
 
     rows_bucket = _next_power_of_two(q_len_per_req)
     if warm_variants:

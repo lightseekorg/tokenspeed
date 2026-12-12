@@ -17,13 +17,11 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-
-
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import torch
 from tokenspeed_kernel_amd._triton import (
@@ -302,7 +300,7 @@ class MoESliceKProgram:
             (cfg.BLOCK_M, cfg.BLOCK_N), dtype=gl.float32, layout=cfg.acc_layout
         )
         loop_ub = gl.cdiv(loop_k, cfg.BLOCK_K) - 1
-        for _ in range(0, loop_ub - 1):
+        for _ in range(loop_ub - 1):
             # iter i
             accumulator = self.wmma(x0, scale_x0, w0, scale_w0, accumulator)
             # iter i
@@ -348,7 +346,7 @@ class MoESliceKProgram:
         loop_ub = gl.cdiv(loop_k, cfg.BLOCK_K) - (cfg.NUM_BUFFERS - 1)
         gl.assume(loop_ub >= 0)
         self.async_wait(cfg.NUM_BUFFERS - 2)
-        for _ in range(0, loop_ub):
+        for _ in range(loop_ub):
             with gl.amd.warp_pipeline_stage("lds0", priority=1):
                 x0, w0, scale_x0, scale_w0 = self.issue_subtile_local_loads(wmma_idx, 0)
 
@@ -677,7 +675,7 @@ class MoESliceNKProgram:
         epilogue_lb = loop_ub - (cfg.NUM_BUFFERS - 1)
         gl.assume(loop_ub > 0)
 
-        for i in range(0, loop_ub):
+        for i in range(loop_ub):
             pred = i - epilogue_lb
             pred = (pred >> 31) & 1
 
@@ -1167,7 +1165,7 @@ def _can_overflow_int32(tensor: Any) -> bool:
     shape = data.shape
     strides = data.stride()
     offset = 0
-    for dim, stride in zip(shape, strides):
+    for dim, stride in zip(shape, strides, strict=True):
         offset += (dim - 1) * stride
     return offset > (1 << 31) - 1
 
@@ -1425,7 +1423,7 @@ def matmul(
 
     if precision_config is None:
         precision_config = PrecisionConfig()
-    fused_activation = fused_activation or FusedActivation(FnSpecs.default(), tuple())
+    fused_activation = fused_activation or FusedActivation(FnSpecs.default(), ())
     (
         do_swiglu,
         swiglu_alpha,
@@ -2139,7 +2137,7 @@ def _precomputed_topk_route_small_m_gfx1250_kernel(
             mask=(block < MAX_BLOCKS) & (block >= active_blocks),
         )
         # Schedule entry (block << 16) | expert for each block of each expert.
-        for expert_block in range(0, max_expert_blocks):
+        for expert_block in range(max_expert_blocks):
             gl.store(
                 block_schedule_ptr
                 + block_size_index * stride_bs
@@ -2237,34 +2235,34 @@ def _precomputed_topk_route_small_m_gfx1250(
         quant_programs = triton.cdiv(tokens, _SMALL_ROUTE_QUANT_BLOCK_M) * triton.cdiv(
             quant_k, _SMALL_ROUTE_QUANT_BLOCK_K
         )
-        quant_args = dict(
-            x_ptr=x,
-            stride_x=x.stride(0),
-            q_ptr=packed,
-            stride_q=packed.stride(0),
-            q_scale_ptr=scale,
-            stride_q_scale=scale.stride(0),
-            QUANT_K=quant_k,
-            QUANT_BLOCK_M=_SMALL_ROUTE_QUANT_BLOCK_M,
-            QUANT_BLOCK_K=_SMALL_ROUTE_QUANT_BLOCK_K,
-        )
+        quant_args = {
+            "x_ptr": x,
+            "stride_x": x.stride(0),
+            "q_ptr": packed,
+            "stride_q": packed.stride(0),
+            "q_scale_ptr": scale,
+            "stride_q_scale": scale.stride(0),
+            "QUANT_K": quant_k,
+            "QUANT_BLOCK_M": _SMALL_ROUTE_QUANT_BLOCK_M,
+            "QUANT_BLOCK_K": _SMALL_ROUTE_QUANT_BLOCK_K,
+        }
     elif quantize_fp8_into is not None:
         x, out, act_scale = quantize_fp8_into
         quant_k = int(x.shape[1])
         quant_programs = triton.cdiv(tokens, _SMALL_ROUTE_QUANT_BLOCK_M) * triton.cdiv(
             quant_k, _SMALL_ROUTE_QUANT_BLOCK_K
         )
-        quant_args = dict(
-            x_ptr=x,
-            stride_x=x.stride(0),
-            q_ptr=out,
-            stride_q=out.stride(0),
-            QUANT_K=quant_k,
-            QUANT_BLOCK_M=_SMALL_ROUTE_QUANT_BLOCK_M,
-            QUANT_BLOCK_K=_SMALL_ROUTE_QUANT_BLOCK_K,
-            QUANT_FP8=True,
-            fp8_scale_ptr=act_scale,
-        )
+        quant_args = {
+            "x_ptr": x,
+            "stride_x": x.stride(0),
+            "q_ptr": out,
+            "stride_q": out.stride(0),
+            "QUANT_K": quant_k,
+            "QUANT_BLOCK_M": _SMALL_ROUTE_QUANT_BLOCK_M,
+            "QUANT_BLOCK_K": _SMALL_ROUTE_QUANT_BLOCK_K,
+            "QUANT_FP8": True,
+            "fp8_scale_ptr": act_scale,
+        }
     if (
         tokens == 1
         and topk <= 16
@@ -2767,18 +2765,18 @@ def _precomputed_topk_route_large_m_gfx1250(
         quant_programs = triton.cdiv(tokens, _LARGE_ROUTE_QUANT_BLOCK_M) * triton.cdiv(
             quant_k, _LARGE_ROUTE_QUANT_BLOCK_K
         )
-        quant_args = dict(
-            ROUTE_PROGRAMS=route_programs,
-            x_ptr=x,
-            stride_x=x.stride(0),
-            q_ptr=packed,
-            stride_q=packed.stride(0),
-            q_scale_ptr=scale,
-            stride_q_scale=scale.stride(0),
-            QUANT_K=quant_k,
-            QUANT_BLOCK_M=_LARGE_ROUTE_QUANT_BLOCK_M,
-            QUANT_BLOCK_K=_LARGE_ROUTE_QUANT_BLOCK_K,
-        )
+        quant_args = {
+            "ROUTE_PROGRAMS": route_programs,
+            "x_ptr": x,
+            "stride_x": x.stride(0),
+            "q_ptr": packed,
+            "stride_q": packed.stride(0),
+            "q_scale_ptr": scale,
+            "stride_q_scale": scale.stride(0),
+            "QUANT_K": quant_k,
+            "QUANT_BLOCK_M": _LARGE_ROUTE_QUANT_BLOCK_M,
+            "QUANT_BLOCK_K": _LARGE_ROUTE_QUANT_BLOCK_K,
+        }
     _precomputed_topk_route_large_stage4_gfx1250_kernel[
         (route_programs + quant_programs,)
     ](
@@ -2913,19 +2911,18 @@ def _weighted_topk_reduce_gfx1250(
         raise ValueError("weighted top-k reduction requires tokens and routes")
     if flat.shape[0] != tokens * topk:
         raise ValueError("flat expert rows must equal tokens * top-k")
-    if topk_ids is not None:
-        if (
-            topk_ids.shape != topk_weights.shape
-            or topk_ids.device != flat.device
-            or topk_ids.dtype != torch.int32
-            or topk_ids.stride(1) != 1
-            or num_experts is None
-            or num_experts <= 0
-        ):
-            raise ValueError(
-                "topk_ids must be contiguous int32 weights-shaped routes with "
-                "a positive num_experts"
-            )
+    if topk_ids is not None and (
+        topk_ids.shape != topk_weights.shape
+        or topk_ids.device != flat.device
+        or topk_ids.dtype != torch.int32
+        or topk_ids.stride(1) != 1
+        or num_experts is None
+        or num_experts <= 0
+    ):
+        raise ValueError(
+            "topk_ids must be contiguous int32 weights-shaped routes with "
+            "a positive num_experts"
+        )
     if (
         not flat.is_cuda
         or topk_weights.device != flat.device
@@ -3186,8 +3183,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     w13_mx_scale: torch.Tensor,
     w2_mx_scale: torch.Tensor,
     activation_dtype: str,
-    w13_bias: Optional[torch.Tensor] = None,
-    w2_bias: Optional[torch.Tensor] = None,
+    w13_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
     out_dtype: torch.dtype = torch.bfloat16,
     activation: str = "swiglu",
     swiglu_alpha: float = 1.702,
@@ -3342,7 +3339,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         else:
             gate_up_tiles = _PREFILL_MXFP4_ACTIVATION_GATE_UP_TILES
             down_tiles = _PREFILL_MXFP4_ACTIVATION_DOWN_TILES
-    launch = dict(block_m=block_m, decode=decode, partial_tdm=partial_tdm)
+    launch = {"block_m": block_m, "decode": decode, "partial_tdm": partial_tdm}
     use_wp_gate_up = use_wp_down = False
     # Pinned tiles or a decode choice other than the measured one select the
     # A8W4 kernels as given.
@@ -3381,9 +3378,11 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
             **gate_up_tiles,
             **launch,
         )
-        stage2_kwargs = dict(
-            x_scale=intermediate_mx_scale, x_format="e2m1", x_global_scale=None
-        )
+        stage2_kwargs = {
+            "x_scale": intermediate_mx_scale,
+            "x_format": "e2m1",
+            "x_global_scale": None,
+        }
     else:
         if x_fp8 is None:
             x_fp8 = _quantize_fp8_activation(hidden_states, w13_weight.act_scale)
@@ -3428,7 +3427,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                 **gate_up_tiles,
                 **launch,
             )
-        stage2_kwargs = dict(x_format="e4m3", x_global_scale=w2_weight.act_scale)
+        stage2_kwargs = {"x_format": "e4m3", "x_global_scale": w2_weight.act_scale}
     if use_wp_down:
         flat = warp_pipelined.launch_warp_pipelined_down(
             intermediate,
