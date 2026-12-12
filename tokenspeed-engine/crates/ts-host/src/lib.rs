@@ -627,7 +627,7 @@ impl Metrics {
         if !any_output || !(self.engine || self.transfer || self.l3 || self.disk) {
             return Ok(None);
         }
-        Exporter::new(&self.outputs).map(Some)
+        Exporter::for_serving(&self.outputs).map(Some)
     }
 }
 
