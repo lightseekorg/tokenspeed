@@ -571,7 +571,10 @@ class DeepseekV4MoE(nn.Module):
         hidden_states: torch.Tensor,
         ctx: ForwardContext | None = None,
         comm_manager: CommManager | None = None,
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | None:
+        """``x_quantized`` is the gate/up projection's input when the producer
+        quantized ``hidden_states`` (E4M3 codes and their block scales)."""
         if self.shared_experts is None:
             return None
         if comm_manager is not None:
@@ -579,7 +582,15 @@ class DeepseekV4MoE(nn.Module):
         if hidden_states.shape[0] == 0:
             return None
         with nvtx_range("moe_shared_experts"):
-            shared = self.shared_experts(hidden_states)
+            if x_quantized is None or comm_manager is not None:
+                shared = self.shared_experts(hidden_states)
+            else:
+                gate_up, _ = self.shared_experts.gate_up_proj(
+                    *x_quantized, hidden_states.dtype
+                )
+                shared, _ = self.shared_experts.down_proj.forward_with_activation(
+                    gate_up, self.shared_experts.act_fn
+                )
         if comm_manager is not None:
             shared, _ = comm_manager.post_dense_comm(shared, None, ctx)
         return shared
@@ -701,10 +712,12 @@ class DeepseekV4MoE(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         out: torch.Tensor | None = None,
+        shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Write the routed + shared sum into out when supplied.
 
         The following all-reduce can read this memory in place.
+        ``shared_x_quantized`` is ``_forward_shared_experts``'s ``x_quantized``.
         """
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return hidden_states if out is None else out.copy_(hidden_states)
@@ -728,7 +741,9 @@ class DeepseekV4MoE(nn.Module):
                     routing_staged=False,
                 )
             with fork.branch():
-                shared = self._forward_shared_experts(hidden_states)
+                shared = self._forward_shared_experts(
+                    hidden_states, None, None, shared_x_quantized
+                )
         if deferred_finalize:
             # Reduce routed rows and add the shared expert in one finalize.
             gemm2_out, expert_weights, expanded_idx = routed
@@ -758,8 +773,10 @@ class DeepseekV4MoE(nn.Module):
         staging: MegaMoEStagingBuffers | None = None,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         gate_rows: V41GateRows | None = None,
+        shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """The MoE output; ``staging`` is ``forward_mega_moe``'s."""
+        """The MoE output; ``staging`` is ``forward_mega_moe``'s and
+        ``shared_x_quantized`` is ``forward_normal``'s."""
         if self.use_mega_moe:
             if out is not None:
                 raise ValueError("DeepSeek V4 MegaMoE does not support out")
@@ -777,5 +794,10 @@ class DeepseekV4MoE(nn.Module):
         if staging is not None or x_quantized is not None or gate_rows is not None:
             raise ValueError("Pre-staged MoE inputs require MegaMoE")
         return self.forward_normal(
-            hidden_states, input_ids, num_global_tokens, max_num_tokens_per_gpu, out
+            hidden_states,
+            input_ids,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            out,
+            shared_x_quantized,
         )
