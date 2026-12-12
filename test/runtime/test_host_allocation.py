@@ -556,14 +556,18 @@ def test_numa_memory_guard_rejects_over_budget_before_prefault(
 
     node_dir = tmp_path / "node0"
     node_dir.mkdir()
-    # 100 GiB total, 12 GiB reclaimable (8 free + 3 active file + 1 SReclaimable).
+    # 100 GiB total, 11.5 GiB reclaimable (8 free + 3 active file + 0.5 of 1 GiB SReclaimable).
+    # Shmem is swap-backed (anon LRU) and must NOT be subtracted from Active(file).
     (node_dir / "meminfo").write_text(
         "\n".join(
             [
                 "Node 0 MemTotal:       104857600 kB",
                 "Node 0 MemFree:          8388608 kB",
-                "Node 0 Active(file):     3145728 kB",
+                "Node 0 Active(file):     4194304 kB",
                 "Node 0 Inactive(file):         0 kB",
+                "Node 0 Dirty:            1048576 kB",
+                "Node 0 Writeback:              0 kB",
+                "Node 0 Shmem:            6291456 kB",
                 "Node 0 Unevictable:     92274688 kB",
                 "Node 0 SReclaimable:     1048576 kB",
             ]
@@ -572,11 +576,24 @@ def test_numa_memory_guard_rejects_over_budget_before_prefault(
         encoding="utf-8",
     )
     monkeypatch.setattr(host_allocation, "_NUMA_MEMINFO_DIR", str(tmp_path))
+    monkeypatch.setattr(host_allocation, "_cgroup_hard_memory_bytes", lambda: None)
 
-    # 12 GiB available with 4 GiB reserve -> 8 GiB fits, 9 GiB fails fast.
-    host_allocation.check_host_memory_available(8 << 30, numa_node=0)
+    # 11.5 GiB available (8 + (4 - 1 dirty) + 0.5) with 4 GiB reserve -> 7 GiB fits, 8 GiB fails fast.
+    host_allocation.check_host_memory_available(7 << 30, numa_node=0)
     with pytest.raises(MemoryError, match="NUMA node 0.*lower host_gb"):
-        host_allocation.check_host_memory_available(9 << 30, numa_node=0)
+        host_allocation.check_host_memory_available(8 << 30, numa_node=0)
+
+    # Hard container cgroup cap binds tighter than NUMA node availability.
+    monkeypatch.setattr(
+        host_allocation,
+        "_cgroup_hard_memory_bytes",
+        lambda: (20 << 30, 5 << 30, "cgroup v2 /sys/fs/cgroup/test"),
+    )
+    # 5 GiB available with 1 GiB reserve (20 GiB // 20) -> 4 GiB fits, 5 GiB fails on cgroup.
+    host_allocation.check_host_memory_available(4 << 30, numa_node=0)
+    with pytest.raises(MemoryError, match="cgroup v2.*lower host_gb"):
+        host_allocation.check_host_memory_available(5 << 30, numa_node=0)
+    monkeypatch.setattr(host_allocation, "_cgroup_hard_memory_bytes", lambda: None)
 
     # Also verify allocate_registered_host_buffer fails BEFORE ctypes.memset.
     memset_called = False
@@ -650,6 +667,84 @@ def test_registered_host_buffer_release_and_restore_preserves_va_and_idempotency
     owner.discard()
     with pytest.raises(RuntimeError, match="cannot be restored"):
         owner.restore()
+
+
+def test_registered_host_buffer_restore_failure_never_madvise_pinned_pages(
+    cuda_registration, monkeypatch
+):
+    from tokenspeed.runtime.cache.host_allocation import allocate_registered_host_buffer
+
+    owner = allocate_registered_host_buffer(
+        2 * mmap.PAGESIZE,
+        register_chunk_bytes=mmap.PAGESIZE,
+        serialize=False,
+        numa_node=None,
+        chunk_alignment_bytes=mmap.PAGESIZE,
+        prefault=True,
+    )
+    assert owner.release() is True
+
+    madvise_calls: list[int] = []
+    orig_madvise = owner.madvise
+
+    def record_madvise(option, *args):
+        madvise_calls.append(option)
+        return orig_madvise(option, *args)
+
+    # First chunk registers, second fails non-retryably, and cleanup unregister fails too:
+    # _registered remains non-empty so restore() must NOT call MADV_DONTNEED.
+    calls = 0
+
+    def fail_second_chunk(_addr, _size):
+        nonlocal calls
+        calls += 1
+        return 0 if calls == 1 else 1
+
+    cuda_registration.register_status = fail_second_chunk
+    cuda_registration.unregister_status = 713
+    monkeypatch.setattr(owner, "madvise", record_madvise)
+    try:
+        with pytest.raises(RuntimeError, match="cudaHostRegister failed"):
+            owner.restore()
+        assert owner._registered
+        assert owner._state == "failed"
+        assert madvise_calls == []
+        with pytest.raises(RuntimeError, match="after a failure"):
+            owner.restore()
+    finally:
+        cuda_registration.unregister_status = 0
+        owner._state = "pinned"
+        owner.close()
+
+
+def test_batch_allocate_registered_host_buffers_rolls_back_prior_regions(
+    cuda_registration, monkeypatch
+):
+    from tokenspeed.runtime.cache import host_allocation
+
+    calls = 0
+
+    def fail_on_second_region(_addr, _size):
+        nonlocal calls
+        calls += 1
+        return 0 if calls == 1 else 1
+
+    cuda_registration.register_status = fail_on_second_region
+    monkeypatch.setattr(host_allocation, "_cgroup_hard_memory_bytes", lambda: None)
+    with pytest.raises(RuntimeError, match="cudaHostRegister failed"):
+        host_allocation.allocate_registered_host_buffers(
+            [
+                ("r0", mmap.PAGESIZE, mmap.PAGESIZE, False, mmap.PAGESIZE, None),
+                ("r1", mmap.PAGESIZE, mmap.PAGESIZE, False, mmap.PAGESIZE, None),
+            ],
+            numa_node=None,
+            device="cuda",
+            prefault=True,
+        )
+    # First region's registration must have been cleanly unregistered during rollback,
+    # while the failed second attempt was never unregistered.
+    assert len(cuda_registration.registrations) == 2
+    assert cuda_registration.releases == [cuda_registration.registrations[0][0]]
 
 
 @pytest.mark.skipif(

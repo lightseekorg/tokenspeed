@@ -846,9 +846,7 @@ private:
     }
 
     std::uint32_t l1MappedHostGroupId(std::int32_t lcm_block_id) const {
-        const auto idx = static_cast<std::size_t>(lcm_block_id - num_lcm_blocks_ - 1);
-        _assert(idx < l1_mapped_host_groups_.size(), "LCM block id out of range");
-        return l1_mapped_host_groups_[idx];
+        return l1_mapped_host_groups_[L1MappedHostParentIndex(lcm_block_id)];
     }
 
     const LcmBlock& lcmBlock(std::int32_t lcm_block_id) const {

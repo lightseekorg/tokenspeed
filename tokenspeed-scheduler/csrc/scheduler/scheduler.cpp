@@ -846,6 +846,31 @@ std::int32_t Scheduler::ActiveLcmBlocks() const {
     return active;
 }
 
+std::int32_t Scheduler::EffectiveAvailableLcmBlocks() const {
+    const std::int32_t available = AvailableLcmBlocks();
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    const std::int32_t total = coordinator_.TotalLcmBlocks();
+    if (!pool.HasL1MappedHostGroups() || total <= 0) {
+        return available;
+    }
+    std::int32_t effective = available;
+    for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+        const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
+        if (group_total <= 0) {
+            continue;
+        }
+        const auto& index = coordinator_.Store().Groups()[group_id].Index();
+        const std::int64_t evictable =
+            std::max<std::int64_t>(0, static_cast<std::int64_t>(index.NumEntries(pool)) -
+                                          static_cast<std::int64_t>(index.NumPinnedEntries(pool)));
+        const std::int64_t group_available = std::min<std::int64_t>(
+            group_total, static_cast<std::int64_t>(pool.NumAvailableSlots(group_id)) + evictable);
+        const std::int64_t scaled = (group_available * total) / group_total;
+        effective = std::min(effective, static_cast<std::int32_t>(std::clamp<std::int64_t>(scaled, 0, total)));
+    }
+    return effective;
+}
+
 std::int32_t Scheduler::EffectiveActiveLcmBlocks() const {
     const std::int32_t active = ActiveLcmBlocks();
     const BlockPool& pool = coordinator_.Store().DevicePool();
@@ -952,11 +977,24 @@ bool Scheduler::CanAbortBeforeAdmission(const std::string& id) const {
 std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_step) const {
     _assert(token_step > 0, "capacity curve step must be positive");
     CapacityModel model(config_);
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    const std::int64_t total = coordinator_.TotalLcmBlocks();
     std::vector<std::int64_t> curve;
     for (std::int64_t tokens = 0; tokens < MaxSingleRequestTokens(); tokens += token_step) {
         const auto upper =
             static_cast<std::int32_t>(std::min<std::int64_t>(tokens + token_step, MaxSingleRequestTokens()));
-        curve.push_back(model.LcmBlocksNeededFor(model.SingleRequestGroupPages(upper)));
+        const std::vector<std::int64_t> pages = model.SingleRequestGroupPages(upper);
+        std::int64_t needed = model.LcmBlocksNeededFor(pages);
+        if (pool.HasL1MappedHostGroups() && total > 0) {
+            for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+                const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
+                if (group_total > 0 && group_id < pages.size() && pages[group_id] > 0) {
+                    const std::int64_t scaled = (pages[group_id] * total + group_total - 1) / group_total;
+                    needed = std::max(needed, std::min<std::int64_t>(scaled, total));
+                }
+            }
+        }
+        curve.push_back(needed);
     }
     return curve;
 }
@@ -986,10 +1024,8 @@ Scheduler::PrefillGateProbe Scheduler::ProbePrefillGate() const {
 }
 
 bool Scheduler::belowPrefillWatermark() const {
-    const std::int32_t total_pages = coordinator_.TotalLcmBlocks();
-    const float used_ratio =
-        total_pages > 0 ? static_cast<float>(ActiveLcmBlocks()) / static_cast<float>(total_pages) : 0.0F;
-    if (used_ratio > kPrefillWatermark) {
+    const std::int64_t total_pages = coordinator_.TotalLcmBlocks();
+    if (total_pages > 0 && static_cast<std::int64_t>(ActiveLcmBlocks()) * 10 > total_pages * 9) {
         return false;
     }
     const BlockPool& pool = coordinator_.Store().DevicePool();
@@ -1006,13 +1042,13 @@ bool Scheduler::belowPrefillWatermark() const {
     }
 #endif
     for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
-        const std::int32_t group_total = pool.L1MappedHostBlockCount(group_id);
-        const std::int32_t active = coordinator_.ActiveL1MappedHostBlocks(group_id);
+        const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
+        const std::int64_t active = coordinator_.ActiveL1MappedHostBlocks(group_id);
 #ifndef NDEBUG
         _assert(active == coordinator_.CountActiveL1MappedHostBlocks(group_id, request_tables),
                 "the tables' active L1 mapped host block count drifted from their contents");
 #endif
-        if (group_total > 0 && static_cast<float>(active) / static_cast<float>(group_total) > kPrefillWatermark) {
+        if (group_total > 0 && active * 10 > group_total * 9) {
             return false;
         }
     }

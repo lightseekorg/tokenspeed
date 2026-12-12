@@ -198,6 +198,9 @@ class CacheRecipe(ABC):
                     self.attn_config.max_resident_requests
                 ).capacity
                 * (policy.hot_tokens + policy.reserved_tokens),
+                require_registered_host=bool(
+                    getattr(self.server_args, "enable_memory_saver", False)
+                ),
             )
         )
         offload_device = None if offload is None else self.attn_config.device
@@ -224,6 +227,30 @@ class CacheRecipe(ABC):
                     )
                     independent_counts = {
                         group_id: min(pages, probe_independent_pages)
+                        for group_id, pages in independent_counts.items()
+                    }
+                elif self.token_limit is not None and independent_counts:
+                    model = capacity_model(
+                        self._group_specs,
+                        prefix_granularity=layout.prefix_granularity,
+                        virtual_packing={
+                            group_id: packing * self._shard_counts[group_id]
+                            for group_id, packing in layout.group_packing
+                        },
+                        limits=self.scheduler_limits,
+                        independent_group_ids=self.independent_group_ids,
+                    )
+                    group_pages = model.concurrent_group_pages(
+                        max_total_tokens=self.token_limit,
+                        max_context_len=self.scheduler_limits.max_context_len,
+                    )
+                    group_indices = {
+                        spec.group_id: idx for idx, spec in enumerate(self._group_specs)
+                    }
+                    independent_counts = {
+                        group_id: min(
+                            pages, max(2, 1 + group_pages[group_indices[group_id]])
+                        )
                         for group_id, pages in independent_counts.items()
                     }
                 local_limit, offload = compute_offload_capacity(

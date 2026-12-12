@@ -3231,6 +3231,7 @@ class ServerArgs:
                     ),
                 ),
                 ("--disable-prefix-caching", not self.enable_prefix_caching),
+                ("--kv-offload-config", self.kv_offload_config is not None),
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None,
@@ -3280,6 +3281,7 @@ class ServerArgs:
                     self.kvstore_write_policy != "write_back",
                 ),
                 ("--disable-prefix-caching", not self.enable_prefix_caching),
+                ("--kv-offload-config", self.kv_offload_config is not None),
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None,

@@ -1056,10 +1056,14 @@ class DeviceHandle:
         """
         self.settle()
         arena = self._executor.token_to_kv_pool.arena
-        arena.synchronize()
-        offload = getattr(arena, "offload", None)
-        if offload is not None:
-            offload.clear_step_state()
+        prepare_release = getattr(arena, "prepare_release", None)
+        if prepare_release is not None:
+            prepare_release()
+        else:
+            arena.synchronize()
+            offload = getattr(arena, "offload", None)
+            if offload is not None:
+                offload.clear_step_state()
         attn_backend = getattr(self._executor, "attn_backend", None)
         if attn_backend is not None and hasattr(attn_backend, "prepare_kv_release"):
             attn_backend.prepare_kv_release()
@@ -1068,7 +1072,10 @@ class DeviceHandle:
             self._kv_transfer.release_cache_registration()
         release_host = getattr(arena, "release_host_storage", None)
         if release_host is not None:
-            release_host()
+            try:
+                release_host(synchronized=True)
+            except TypeError:
+                release_host()
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
 
@@ -1080,9 +1087,25 @@ class DeviceHandle:
         return self._rebuild_peer_geometry(weight_version)
 
     def before_kv_resume(self) -> None:
-        """Keep KV unmapped while discarded or partially updated weights are invalid."""
+        """Validate weight state and restore released Host KV before GPU remap."""
         if self._weight_memory is not None:
             self._weight_memory.before_kv_resume()
+        pool = getattr(self._executor, "token_to_kv_pool", None)
+        arena = getattr(pool, "arena", None) if pool is not None else None
+        restore_host = getattr(arena, "restore_host_storage", None)
+        if restore_host is not None:
+            restore_host()
+
+    def rollback_kv_resume_host(self) -> None:
+        """Release Host KV restored in before_kv_resume if GPU remap fails."""
+        pool = getattr(self._executor, "token_to_kv_pool", None)
+        arena = getattr(pool, "arena", None) if pool is not None else None
+        release_host = getattr(arena, "release_host_storage", None)
+        if release_host is not None:
+            try:
+                release_host(synchronized=True)
+            except TypeError:
+                release_host()
 
     def _peer_weight_controllers(self) -> list:
         from tokenspeed.runtime.layers.moe.peer_weights import (

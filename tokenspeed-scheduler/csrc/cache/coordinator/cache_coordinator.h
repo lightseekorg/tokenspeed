@@ -395,6 +395,7 @@ public:
         bool L1MappedHostOnly() const noexcept { return l1_mapped_host && !shared; }
     };
     AdmissionShortfall LastAdmissionShortfall() const noexcept { return last_admission_shortfall_; }
+    void RestoreLastAdmissionShortfall(AdmissionShortfall shortfall) noexcept { last_admission_shortfall_ = shortfall; }
 
     // Capacity views for scheduling code. The counts are opaque capacity units
     // to the scheduler: all packing/geometry arithmetic stays behind these

@@ -356,8 +356,10 @@ public:
     std::int32_t ActiveLcmBlocks() const;
     // Bottleneck occupancy across the shared GPU LCM pool and any L1 mapped
     // host pools, projected onto [0, TotalLcmBlocks()] for control-plane Load,
-    // router MinimumCacheUsage balancing, and Prometheus occupancy gauges.
-    // Equal to ActiveLcmBlocks() / EmptyLcmBlocks() without L1 mapped host pools.
+    // GetAdmission snapshots, router MinimumCacheUsage balancing, and Prometheus
+    // occupancy gauges. Equal to Available/Active/EmptyLcmBlocks() without L1
+    // mapped host pools.
+    std::int32_t EffectiveAvailableLcmBlocks() const;
     std::int32_t EffectiveActiveLcmBlocks() const;
     std::int32_t EffectiveEmptyLcmBlocks() const;
     // RemotePrefilling only: a subset of PrefillSize(), never an extra total.

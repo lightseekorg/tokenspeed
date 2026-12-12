@@ -552,7 +552,7 @@ AdmissionSnapshot admission_snapshot(const tokenspeed::Scheduler& scheduler, std
     AdmissionSnapshot snapshot;
     snapshot.free_slots = scheduler.FreeRequestSlots();
     snapshot.total_slots = scheduler.TotalRequestSlots();
-    snapshot.available_blocks = scheduler.AvailableLcmBlocks();
+    snapshot.available_blocks = scheduler.EffectiveAvailableLcmBlocks();
     snapshot.total_blocks = scheduler.TotalLcmBlocks();
     snapshot.host_free_blocks = scheduler.HostPoolFreeBlocks();
     snapshot.host_total_blocks = scheduler.HostPoolTotalBlocks();

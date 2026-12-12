@@ -97,9 +97,34 @@ impl FieldLayout {
         dtype_bytes(&self.dtype).expect("checked when parsed")
     }
 
+    /// Checked bytes of one page's payload.
+    pub fn checked_payload_bytes(&self) -> Result<i64, LayoutError> {
+        if self.shape.is_empty() || self.shape.iter().any(|&dim| dim <= 0) {
+            return Err(LayoutError::new(format!(
+                "field {:?}: shape must contain positive dimensions",
+                self.field_id
+            )));
+        }
+        let elements = self.shape.iter().try_fold(1_i64, |acc, &dim| {
+            acc.checked_mul(dim).ok_or_else(|| {
+                LayoutError::new(format!(
+                    "field {:?}: payload byte size overflows i64",
+                    self.field_id
+                ))
+            })
+        })?;
+        elements.checked_mul(self.element_size()).ok_or_else(|| {
+            LayoutError::new(format!(
+                "field {:?}: payload byte size overflows i64",
+                self.field_id
+            ))
+        })
+    }
+
     /// Bytes of one page's payload.
     pub fn payload_bytes(&self) -> i64 {
-        self.shape.iter().product::<i64>() * self.element_size()
+        self.checked_payload_bytes()
+            .expect("checked when Contract is constructed")
     }
 }
 
@@ -444,7 +469,10 @@ fn parse_plane(value: &Value) -> Result<PlaneLayout, LayoutError> {
             key(object, name, "arena_offset_bytes")?,
             "arena_offset_bytes",
         )?,
-        independent_size_bytes: opt_int(object, "independent_size_bytes")?.unwrap_or(0),
+        independent_size_bytes: match object.get("independent_size_bytes") {
+            None => 0,
+            Some(value) => int(value, "independent_size_bytes")?,
+        },
     })
 }
 
@@ -658,13 +686,15 @@ impl Contract {
                 "cache transfer schema contains a duplicate field",
             ));
         }
-        // Later entries win, as in a Python dict.
-        let fields_by_id: HashMap<String, usize> = plan
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(index, field)| (field.field_id.clone(), index))
-            .collect();
+        let mut fields_by_id: HashMap<String, usize> = HashMap::with_capacity(plan.fields.len());
+        for (index, field) in plan.fields.iter().enumerate() {
+            if fields_by_id.insert(field.field_id.clone(), index).is_some() {
+                return Err(LayoutError::new(format!(
+                    "duplicate cache field {:?}",
+                    field.field_id
+                )));
+            }
+        }
         for (field_id, partition) in &partitions {
             let Some(&index) = fields_by_id.get(field_id) else {
                 return Err(LayoutError::new(format!(
@@ -682,32 +712,61 @@ impl Contract {
                 ));
             }
         }
-        let groups_by_id: HashMap<String, usize> = plan
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(index, group)| (group.group_id.clone(), index))
-            .collect();
-        let specs_by_id: HashMap<String, usize> = group_specs
-            .iter()
-            .enumerate()
-            .map(|(index, spec)| (spec.group_id.clone(), index))
-            .collect();
-        let planes_by_id: HashMap<String, usize> = plan
-            .planes
-            .iter()
-            .enumerate()
-            .map(|(index, plane)| (plane.plane_id.clone(), index))
-            .collect();
+        let mut groups_by_id: HashMap<String, usize> = HashMap::with_capacity(plan.groups.len());
+        for (index, group) in plan.groups.iter().enumerate() {
+            if groups_by_id.insert(group.group_id.clone(), index).is_some() {
+                return Err(LayoutError::new(format!(
+                    "duplicate cache group {:?}",
+                    group.group_id
+                )));
+            }
+        }
+        let mut specs_by_id: HashMap<String, usize> = HashMap::with_capacity(group_specs.len());
+        for (index, spec) in group_specs.iter().enumerate() {
+            if specs_by_id.insert(spec.group_id.clone(), index).is_some() {
+                return Err(LayoutError::new(format!(
+                    "duplicate cache group spec {:?}",
+                    spec.group_id
+                )));
+            }
+        }
+        let mut planes_by_id: HashMap<String, usize> = HashMap::with_capacity(plan.planes.len());
+        for (index, plane) in plan.planes.iter().enumerate() {
+            if planes_by_id.insert(plane.plane_id.clone(), index).is_some() {
+                return Err(LayoutError::new(format!(
+                    "duplicate cache plane {:?}",
+                    plane.plane_id
+                )));
+            }
+        }
         let mut group_fields: HashMap<String, Vec<usize>> = HashMap::new();
         let mut fields_per_plane = vec![0usize; plan.planes.len()];
         for (index, field) in plan.fields.iter().enumerate() {
+            if !groups_by_id.contains_key(&field.group_id) {
+                return Err(LayoutError::new(format!(
+                    "unknown cache group {:?}",
+                    field.group_id
+                )));
+            }
             let Some(&plane_index) = planes_by_id.get(&field.plane_id) else {
                 return Err(LayoutError::new(format!(
                     "unknown cache plane {:?}",
                     field.plane_id
                 )));
             };
+            let payload_bytes = field.checked_payload_bytes()?;
+            if field.field_offset_bytes < 0 {
+                return Err(LayoutError::new(format!(
+                    "field {:?}: field_offset_bytes must be non-negative",
+                    field.field_id
+                )));
+            }
+            if field.page_stride_bytes < payload_bytes {
+                return Err(LayoutError::new(format!(
+                    "field {:?}: page_stride_bytes must cover payload bytes",
+                    field.field_id
+                )));
+            }
             group_fields
                 .entry(field.group_id.clone())
                 .or_default()
@@ -718,6 +777,18 @@ impl Contract {
             indexes.sort_by(|&a, &b| plan.fields[a].field_id.cmp(&plan.fields[b].field_id));
         }
         for (plane_index, plane) in plan.planes.iter().enumerate() {
+            if plane.bytes_per_lcm_block < 0 {
+                return Err(LayoutError::new(format!(
+                    "plane {:?}: bytes_per_lcm_block must be non-negative",
+                    plane.plane_id
+                )));
+            }
+            if plane.arena_offset_bytes < 0 {
+                return Err(LayoutError::new(format!(
+                    "plane {:?}: arena_offset_bytes must be non-negative",
+                    plane.plane_id
+                )));
+            }
             if plane.independent_size_bytes < 0 {
                 return Err(LayoutError::new(format!(
                     "plane {:?}: independent_size_bytes must be non-negative",
@@ -753,6 +824,7 @@ impl Contract {
                         let field = &plan.fields[index];
                         let plane_index = planes_by_id[&field.plane_id];
                         let plane = &plan.planes[plane_index];
+                        let payload_bytes = field.checked_payload_bytes()?;
                         let expected_bytes = group
                             .page_count
                             .checked_mul(field.page_stride_bytes)
@@ -764,7 +836,7 @@ impl Contract {
                             })?;
                         if fields_per_plane[plane_index] != 1
                             || field.field_offset_bytes != 0
-                            || field.page_stride_bytes != field.payload_bytes()
+                            || field.page_stride_bytes != payload_bytes
                             || plane.bytes_per_lcm_block != 0
                             || plane.independent_size_bytes != expected_bytes
                         {
@@ -1110,6 +1182,16 @@ pub(crate) mod tests {
         assert!(
             mutate_independent(|v| v["plan"]["groups"][0]["independent"] = false.into()).is_err()
         );
+        assert!(mutate_independent(
+            |v| v["plan"]["planes"][0]["independent_size_bytes"] = Value::Null
+        )
+        .is_err());
+        assert!(mutate_independent(|v| {
+            v["plan"]["fields"][0]["shape"] = serde_json::json!([0]);
+            v["plan"]["fields"][0]["page_stride_bytes"] = 0.into();
+            v["plan"]["planes"][0]["independent_size_bytes"] = 0.into();
+        })
+        .is_err());
     }
 
     #[test]
@@ -1125,6 +1207,32 @@ pub(crate) mod tests {
         assert!(mutate(|v| v["group_specs"][1]["checkpoint_granularity"] = 0.into()).is_err());
         assert!(mutate(|v| v["group_specs"][0]["checkpoint_granularity"] = 4096.into()).is_err());
         assert!(mutate(|v| v["field_addresses"] = serde_json::json!({"layer.0.kv": 1})).is_err());
+        assert!(mutate(|v| v["plan"]["fields"][0]["shape"] = serde_json::json!([])).is_err());
+        assert!(mutate(|v| v["plan"]["fields"][0]["shape"] = serde_json::json!([0])).is_err());
+        assert!(mutate(|v| v["plan"]["fields"][0]["shape"] = serde_json::json!([-2, -4])).is_err());
+        assert!(mutate(|v| {
+            v["plan"]["fields"][0]["shape"] = serde_json::json!([1_i64 << 40, 1_i64 << 30]);
+        })
+        .is_err());
+        assert!(mutate(|v| v["plan"]["fields"][0]["page_stride_bytes"] = 0.into()).is_err());
+        assert!(mutate(|v| v["plan"]["fields"][0]["field_offset_bytes"] = (-1).into()).is_err());
+        assert!(mutate(|v| v["plan"]["planes"][0]["arena_offset_bytes"] = (-1).into()).is_err());
+        assert!(mutate(|v| v["plan"]["fields"][0]["group_id"] = "ghost".into()).is_err());
+        assert!(mutate(|v| {
+            let dup = v["plan"]["fields"][0].clone();
+            v["plan"]["fields"].as_array_mut().unwrap().push(dup);
+        })
+        .is_err());
+        assert!(mutate(|v| {
+            let dup = v["plan"]["planes"][0].clone();
+            v["plan"]["planes"].as_array_mut().unwrap().push(dup);
+        })
+        .is_err());
+        assert!(mutate(|v| {
+            let dup = v["plan"]["groups"][0].clone();
+            v["plan"]["groups"].as_array_mut().unwrap().push(dup);
+        })
+        .is_err());
         assert!(Contract::from_wire(b"").is_err());
         assert!(Contract::from_wire(b"[]").is_err());
     }

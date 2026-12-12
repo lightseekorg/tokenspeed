@@ -78,15 +78,97 @@ def _numa_node_memory_bytes(numa_node: int) -> tuple[int, int] | None:
     free_kb = fields_kb.get("MemFree")
     if total_kb is None or free_kb is None:
         return None
-    # Active/Inactive file pages and SReclaimable can be reclaimed locally
-    # under MPOL_BIND; pinned/Unevictable pages are excluded.
-    reclaimable_kb = (
-        free_kb
-        + fields_kb.get("Active(file)", 0)
+    # Active/Inactive file pages minus Dirty/Writeback and half of
+    # SReclaimable can be reclaimed locally under MPOL_BIND; pinned/Unevictable
+    # pages are excluded. Shmem is swap-backed on Linux anon LRUs and is
+    # already excluded from Active(file)/Inactive(file).
+    clean_file_kb = max(
+        0,
+        fields_kb.get("Active(file)", 0)
         + fields_kb.get("Inactive(file)", 0)
-        + fields_kb.get("SReclaimable", 0)
+        - fields_kb.get("Dirty", 0)
+        - fields_kb.get("Writeback", 0),
     )
+    reclaimable_kb = free_kb + clean_file_kb + fields_kb.get("SReclaimable", 0) // 2
     return total_kb * 1024, min(total_kb, reclaimable_kb) * 1024
+
+
+def _cgroup_hard_memory_bytes() -> tuple[int, int, str] | None:
+    """Return ``(limit_bytes, available_bytes, scope)`` for the tightest hard cgroup cap.
+
+    Inspects only hard limits (``memory.max`` on cgroup v2,
+    ``memory.limit_in_bytes`` on cgroup v1) and excludes dirty/writeback file
+    pages from reclaimable cache so soft ``memory.high`` thresholds do not
+    falsely reject healthy containers.
+    """
+    from tokenspeed.runtime.cache.transfer.lanes import (
+        _CGROUP_V1_UNLIMITED,
+        _memory_cgroup_dirs,
+        _read_cgroup_int,
+    )
+
+    hard_files = {
+        "v2": (
+            "memory.max",
+            "memory.current",
+            ("active_file", "inactive_file"),
+            ("file_dirty", "file_writeback"),
+        ),
+        "v1": (
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            ("total_active_file", "total_inactive_file"),
+            ("total_dirty", "total_writeback"),
+        ),
+    }
+    tightest: tuple[int, int, str] | None = None
+    for version, directory, mount in _memory_cgroup_dirs():
+        limit_name, usage_name, file_keys, dirty_keys = hard_files[version]
+        while True:
+            limit = _read_cgroup_int(directory / limit_name)
+            usage = _read_cgroup_int(directory / usage_name)
+            if (
+                limit is not None
+                and 0 < limit < _CGROUP_V1_UNLIMITED
+                and usage is not None
+            ):
+                stat_map: dict[str, int] = {}
+                try:
+                    for line in (directory / "memory.stat").read_text().splitlines():
+                        parts = line.split()
+                        if len(parts) == 2:
+                            stat_map[parts[0]] = int(parts[1])
+                except (OSError, ValueError):
+                    pass
+                clean_file = max(
+                    0,
+                    sum(stat_map.get(k, 0) for k in file_keys)
+                    - sum(stat_map.get(k, 0) for k in dirty_keys),
+                )
+                available = max(0, limit - max(0, usage - clean_file))
+                if tightest is None or available < tightest[1]:
+                    tightest = (limit, available, f"cgroup {version} {directory}")
+            if directory == mount or directory.parent == directory:
+                break
+            directory = directory.parent
+    return tightest
+
+
+@contextmanager
+def host_prefault_lock(numa_node: int | None) -> Iterator[None]:
+    """Serialize Host prefaulting per NUMA node (and per cgroup when capped).
+
+    Lock ordering is always ``cgroup -> node`` so sibling ranks on different
+    NUMA nodes inside the same container cannot deadlock.
+    """
+    node = "default" if numa_node is None else numa_node
+    cgroup_lock = (
+        _host_register_lock("tokenspeed-host-prefault-cgroup.lock")
+        if _cgroup_hard_memory_bytes() is not None
+        else nullcontext()
+    )
+    with cgroup_lock, _host_register_lock(f"tokenspeed-host-prefault-node-{node}.lock"):
+        yield
 
 
 def check_host_memory_available(
@@ -98,35 +180,39 @@ def check_host_memory_available(
 
     When ``numa_node`` is set, checks that node's local reclaimable memory
     (matching ``MPOL_BIND`` semantics) rather than aggregate cross-NUMA RAM.
+    When running under a hard container memory cgroup limit, checks that cap
+    too and fails on whichever bound is tighter.
     """
     if required_bytes <= 0:
         return
+    checks: list[tuple[int, int, str]] = []
     if numa_node is not None:
         info = _numa_node_memory_bytes(numa_node)
-        if info is None:
-            return
-        total_bytes, available_bytes = info
-        scope = f"NUMA node {numa_node}"
+        if info is not None:
+            checks.append((info[0], info[1], f"NUMA node {numa_node}"))
     else:
         try:
             import psutil
 
             vm = psutil.virtual_memory()
-            total_bytes, available_bytes = int(vm.total), int(vm.available)
+            checks.append((int(vm.total), int(vm.available), "Host"))
         except Exception:
-            return
-        scope = "Host"
-    if total_bytes <= 0:
-        return
-    reserve_bytes = min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
-    if required_bytes + reserve_bytes > available_bytes:
-        raise MemoryError(
-            f"{scope} has {available_bytes / (1 << 30):.2f} GiB available "
-            f"(total {total_bytes / (1 << 30):.2f} GiB), which cannot safely "
-            f"pin {required_bytes / (1 << 30):.2f} GiB while keeping "
-            f"{reserve_bytes / (1 << 30):.2f} GiB headroom; lower host_gb in "
-            "--kv-offload-config (remember host_gb is per rank)"
-        )
+            pass
+    cgroup_info = _cgroup_hard_memory_bytes()
+    if cgroup_info is not None:
+        checks.append(cgroup_info)
+    for total_bytes, available_bytes, scope in checks:
+        if total_bytes <= 0:
+            continue
+        reserve_bytes = min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
+        if required_bytes + reserve_bytes > available_bytes:
+            raise MemoryError(
+                f"{scope} has {available_bytes / (1 << 30):.2f} GiB available "
+                f"(total {total_bytes / (1 << 30):.2f} GiB), which cannot safely "
+                f"pin {required_bytes / (1 << 30):.2f} GiB while keeping "
+                f"{reserve_bytes / (1 << 30):.2f} GiB headroom; lower host_gb in "
+                "--kv-offload-config (remember host_gb is per rank)"
+            )
 
 
 @cache
@@ -270,12 +356,7 @@ def allocate_registered_host_buffer(
             "Minimum Host registration chunk must be aligned and fit the initial chunk"
         )
     prefault = prefault or numa_node is not None
-    node = "default" if numa_node is None else numa_node
-    lock = (
-        _host_register_lock(f"tokenspeed-host-prefault-node-{node}.lock")
-        if prefault
-        else nullcontext()
-    )
+    lock = host_prefault_lock(numa_node) if prefault else nullcontext()
     with pages_on_node(numa_node):
         with lock:
             mapped_bytes = registered_host_bytes(nbytes)
@@ -283,14 +364,23 @@ def allocate_registered_host_buffer(
                 check_host_memory_available(mapped_bytes, numa_node=numa_node)
             backing = _RegisteredHostBuffer(mapped_bytes)
             if prefault:
-                address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
-                ctypes.memset(address, 0, len(backing))
-        backing.register(
-            register_chunk_bytes,
-            serialize=serialize,
-            chunk_alignment_bytes=chunk_alignment_bytes,
-            min_chunk_bytes=min_chunk_bytes,
-        )
+                try:
+                    address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
+                    ctypes.memset(address, 0, len(backing))
+                except BaseException:
+                    backing.close()
+                    raise
+        try:
+            backing.register(
+                register_chunk_bytes,
+                serialize=serialize,
+                chunk_alignment_bytes=chunk_alignment_bytes,
+                min_chunk_bytes=min_chunk_bytes,
+            )
+        except BaseException:
+            if not backing._registered:
+                backing.close()
+            raise
         backing._restore_spec = (
             register_chunk_bytes,
             serialize,
@@ -300,6 +390,201 @@ def allocate_registered_host_buffer(
             prefault,
         )
     return backing
+
+
+def allocate_registered_host_buffers(
+    specs: list[tuple[str, int, int, bool, int, int | None]],
+    *,
+    numa_node: int | None,
+    device: str | object,
+    prefault: bool = True,
+) -> dict[str, _RegisteredHostBuffer]:
+    """Prefault a rank's Host regions under one NUMA/cgroup lock, then register.
+
+    Holding the prefault lock across the rank's entire batch prevents sibling
+    ranks on the same NUMA node or container cgroup from passing aggregate RAM
+    checks concurrently and interleaving into OOM, while releasing the prefault
+    lock before ``cudaHostRegister`` avoids nesting with the global registration
+    lock.
+    """
+    import torch
+
+    if not specs:
+        return {}
+    if torch.version.cuda is None:
+        raise ValueError("Chunked Host registration requires NVIDIA CUDA")
+    validated: list[tuple[str, int, int, bool, int, int]] = []
+    for (
+        region_id,
+        nbytes,
+        register_chunk_bytes,
+        serialize,
+        chunk_alignment_bytes,
+        min_chunk_bytes,
+    ) in specs:
+        if nbytes <= 0 or register_chunk_bytes <= 0:
+            raise ValueError("Registered Host size and chunk size must be positive")
+        if (
+            chunk_alignment_bytes <= 0
+            or chunk_alignment_bytes % mmap.PAGESIZE
+            or register_chunk_bytes % chunk_alignment_bytes
+        ):
+            raise ValueError(
+                "Host registration chunks must respect OS-page and DMA alignment"
+            )
+        resolved_min = (
+            chunk_alignment_bytes if min_chunk_bytes is None else min_chunk_bytes
+        )
+        if (
+            not chunk_alignment_bytes <= resolved_min <= register_chunk_bytes
+            or resolved_min % chunk_alignment_bytes
+        ):
+            raise ValueError(
+                "Minimum Host registration chunk must be aligned and fit the initial chunk"
+            )
+        validated.append(
+            (
+                region_id,
+                nbytes,
+                register_chunk_bytes,
+                serialize,
+                chunk_alignment_bytes,
+                resolved_min,
+            )
+        )
+
+    do_prefault = prefault or numa_node is not None
+    lock = host_prefault_lock(numa_node) if do_prefault else nullcontext()
+    created: list[tuple[str, _RegisteredHostBuffer, int, bool, int, int]] = []
+    with pages_on_node(numa_node):
+        with torch.cuda.device(device):
+            try:
+                with lock:
+                    total_mapped = sum(
+                        registered_host_bytes(nbytes)
+                        for _, nbytes, _, _, _, _ in validated
+                    )
+                    if do_prefault:
+                        check_host_memory_available(total_mapped, numa_node=numa_node)
+                    for (
+                        region_id,
+                        nbytes,
+                        chunk_bytes,
+                        serialize,
+                        alignment,
+                        min_chunk,
+                    ) in validated:
+                        backing = _RegisteredHostBuffer(registered_host_bytes(nbytes))
+                        created.append(
+                            (
+                                region_id,
+                                backing,
+                                chunk_bytes,
+                                serialize,
+                                alignment,
+                                min_chunk,
+                            )
+                        )
+                        if do_prefault:
+                            address = ctypes.addressof(
+                                ctypes.c_char.from_buffer(backing)
+                            )
+                            ctypes.memset(address, 0, len(backing))
+                for (
+                    _region_id,
+                    backing,
+                    chunk_bytes,
+                    serialize,
+                    alignment,
+                    min_chunk,
+                ) in created:
+                    backing.register(
+                        chunk_bytes,
+                        serialize=serialize,
+                        chunk_alignment_bytes=alignment,
+                        min_chunk_bytes=min_chunk,
+                    )
+                    backing._restore_spec = (
+                        chunk_bytes,
+                        serialize,
+                        alignment,
+                        min_chunk,
+                        numa_node,
+                        do_prefault,
+                    )
+            except BaseException:
+                for _region_id, backing, *_ in reversed(created):
+                    try:
+                        backing.discard()
+                    except Exception:
+                        logger.exception(
+                            "Could not roll back Host buffer after allocation failure"
+                        )
+                raise
+    return {region_id: backing for region_id, backing, *_ in created}
+
+
+def restore_registered_host_buffers(
+    items: list[tuple[str, _RegisteredHostBuffer]],
+    *,
+    numa_node: int | None,
+) -> set[str]:
+    """Re-fault a rank's released Host regions under one lock, then re-pin."""
+    if not items:
+        return set()
+    specs = []
+    for region_id, backing in items:
+        if backing._state == "failed":
+            raise RuntimeError(
+                f"registered Host buffer {region_id!r} cannot be restored after a failure"
+            )
+        if backing._restore_spec is None:
+            raise RuntimeError(
+                f"registered Host buffer {region_id!r} cannot be restored"
+            )
+        specs.append((region_id, backing, backing._restore_spec))
+
+    needs_prefault = any(spec[5] for _, _, spec in specs)
+    lock = host_prefault_lock(numa_node) if needs_prefault else nullcontext()
+    prefaulted: list[_RegisteredHostBuffer] = []
+    restored: list[tuple[str, _RegisteredHostBuffer]] = []
+    with pages_on_node(numa_node):
+        try:
+            with lock:
+                if needs_prefault:
+                    total_bytes = sum(len(backing) for _, backing, _ in specs)
+                    check_host_memory_available(total_bytes, numa_node=numa_node)
+                for _region_id, backing, spec in specs:
+                    if spec[5]:
+                        address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
+                        ctypes.memset(address, 0, len(backing))
+                        prefaulted.append(backing)
+            for region_id, backing, _spec in specs:
+                if backing.restore(prefaulted=True):
+                    restored.append((region_id, backing))
+        except BaseException:
+            restored_ids = {region_id for region_id, _ in restored}
+            for region_id, backing in reversed(restored):
+                try:
+                    backing.release(synchronized=True)
+                except Exception:
+                    logger.exception(
+                        f"Could not roll back restored Host buffer {region_id!r}"
+                    )
+            for region_id, backing, _spec in specs:
+                if (
+                    region_id not in restored_ids
+                    and backing in prefaulted
+                    and not backing._registered
+                ):
+                    try:
+                        backing.madvise(mmap.MADV_DONTNEED)
+                    except Exception:
+                        logger.exception(
+                            f"Could not discard prefaulted Host buffer {region_id!r}"
+                        )
+            raise
+    return {region_id for region_id, _ in restored}
 
 
 @contextmanager
@@ -416,8 +701,12 @@ class _RegisteredHostBuffer(mmap.mmap):
         self._torch = torch
         self._runtime = torch.cuda.cudart()
         self._device = torch.cuda.current_device()
-        self._released = False
+        self._state = "unregistered"
         self._restore_spec: tuple[int, bool, int, int, int | None, bool] | None = None
+
+    @property
+    def _released(self) -> bool:
+        return self._state == "released"
 
     def register(
         self,
@@ -427,6 +716,12 @@ class _RegisteredHostBuffer(mmap.mmap):
         chunk_alignment_bytes: int = mmap.PAGESIZE,
         min_chunk_bytes: int | None = None,
     ) -> None:
+        if self._state == "failed":
+            raise RuntimeError(
+                "cannot register Host buffer after an earlier registration failure"
+            )
+        if self._registered:
+            raise RuntimeError("Host buffer already has active CUDA registrations")
         if min_chunk_bytes is None:
             min_chunk_bytes = chunk_alignment_bytes
         pointer = ctypes.addressof(ctypes.c_char.from_buffer(self))
@@ -461,10 +756,14 @@ class _RegisteredHostBuffer(mmap.mmap):
                 try:
                     self._unregister()
                 except Exception:
+                    self._state = "failed"
                     logger.exception(
                         "Could not release partially registered Host mapping"
                     )
+                if self._registered:
+                    self._state = "failed"
                 raise
+        self._state = "pinned"
         logger.info(
             f"Registered Host buffer: bytes={len(self)}, "
             f"chunk_bytes={chunk_bytes}, chunks={len(self._registered)}, "
@@ -481,34 +780,47 @@ class _RegisteredHostBuffer(mmap.mmap):
             result = self._runtime.cudaHostRegister(address, size, 0)
         return result
 
-    def _unregister(self) -> None:
+    def _unregister(self, *, synchronized: bool = False) -> None:
         if not self._registered:
             return
         with self._torch.cuda.device(self._device):
-            self._torch.cuda.synchronize(self._device)
+            if not synchronized:
+                self._torch.cuda.synchronize(self._device)
             while self._registered:
                 pointer = self._registered[-1]
                 result = self._runtime.cudaHostUnregister(pointer)
                 if int(result):
                     _clear_cuda_last_error(self._runtime)
+                    self._state = "failed"
                     raise RuntimeError(
                         f"cudaHostUnregister failed: status={int(result)} ({result})"
                     )
                 self._registered.pop()
 
-    def release(self) -> bool:
+    def release(self, *, synchronized: bool = False) -> bool:
         """Unpin and return physical Host pages while keeping the VA mapping."""
-        if self._released:
+        if self._state == "released" and not self._registered:
             return False
-        self._unregister()
-        self.madvise(mmap.MADV_DONTNEED)
-        self._released = True
+        if self._state == "failed":
+            raise RuntimeError(
+                "cannot release Host buffer after an earlier registration failure"
+            )
+        self._unregister(synchronized=synchronized)
+        # All CUDA registrations are cleared; mark released before madvise so
+        # an madvise failure never leaves an unpinned mapping claiming pinned.
+        self._state = "released"
+        if not self._registered:
+            self.madvise(mmap.MADV_DONTNEED)
         return True
 
-    def restore(self) -> bool:
+    def restore(self, *, prefaulted: bool = False) -> bool:
         """Re-fault zeroed NUMA-local pages and re-pin them at the same VA."""
-        if not self._released:
+        if self._state == "pinned":
             return False
+        if self._state == "failed":
+            raise RuntimeError(
+                "registered Host buffer cannot be restored after a failure"
+            )
         if self._restore_spec is None:
             raise RuntimeError("registered Host buffer cannot be restored")
         (
@@ -519,17 +831,13 @@ class _RegisteredHostBuffer(mmap.mmap):
             numa_node,
             prefault,
         ) = self._restore_spec
-        node = "default" if numa_node is None else numa_node
-        lock = (
-            _host_register_lock(f"tokenspeed-host-prefault-node-{node}.lock")
-            if prefault
-            else nullcontext()
-        )
+        do_prefault = prefault and not prefaulted
+        lock = host_prefault_lock(numa_node) if do_prefault else nullcontext()
         address = ctypes.addressof(ctypes.c_char.from_buffer(self))
         with pages_on_node(numa_node):
             try:
-                with lock:
-                    if prefault:
+                if do_prefault:
+                    with lock:
                         check_host_memory_available(len(self), numa_node=numa_node)
                         ctypes.memset(address, 0, len(self))
                 with self._torch.cuda.device(self._device):
@@ -540,17 +848,20 @@ class _RegisteredHostBuffer(mmap.mmap):
                         min_chunk_bytes=min_chunk_bytes,
                     )
             except BaseException:
-                self.madvise(mmap.MADV_DONTNEED)
+                # Never issue MADV_DONTNEED while CUDA/IOMMU pins remain active;
+                # doing so would detach CPU PTEs from still-pinned DMA frames.
+                if not self._registered:
+                    self.madvise(mmap.MADV_DONTNEED)
                 raise
-        self._released = False
         return True
 
-    def discard(self) -> None:
+    def discard(self, *, synchronized: bool = False) -> None:
         """Release pinned physical pages while retired tensor views still exist."""
-        self._unregister()
-        self.madvise(mmap.MADV_DONTNEED)
-        self._released = True
+        self._unregister(synchronized=synchronized)
+        self._state = "released"
         self._restore_spec = None
+        if not self._registered:
+            self.madvise(mmap.MADV_DONTNEED)
 
     def close(self) -> None:
         self._unregister()

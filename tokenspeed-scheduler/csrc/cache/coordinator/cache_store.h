@@ -105,6 +105,9 @@ public:
         config.Validate();
         if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
             throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
+        if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
+            throw std::invalid_argument(
+                "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
         if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
             (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
             throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");

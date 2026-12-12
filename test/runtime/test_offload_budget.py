@@ -30,7 +30,10 @@ import tokenspeed_engine.scheduler as ts
 import torch
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
+from tokenspeed.runtime.layers.attention.kv_cache.offload_config import (
+    KVOffloadConfig,
+    KVOffloadPolicy,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
     CacheLayerOwnership,
 )
@@ -950,3 +953,66 @@ def test_metadata_count_limit_is_independent_of_physical_rows():
         KVOffloadPolicy(("kv",), 1 << 30, 1, 8, 1, 1 << 40, False, 0, ()).bind(
             request_slots=3, device_rows=3 * ((1 << 30) + 1)
         )
+
+
+def test_coupled_memory_saver_rounds_host_budget_to_os_pages():
+    layout, groups, cfg = geometry()
+    # One page is 512 B; budget = PAGESIZE + 2 * 512 fits 10 logical pages
+    # (9 parents) without saver, but OS-page rounding requires <= PAGESIZE
+    # (8 pages -> 7 parents) when explicit registration is required.
+    budget = mmap.PAGESIZE + 2 * 512
+    parents, actual = compute_offload_capacity(
+        layout,
+        groups,
+        offload=replace(cfg, host_budget_bytes=budget, require_registered_host=True),
+        device_budget_bytes=1 << 22,
+        max_lcm_blocks=100,
+        probe_lcm_blocks=None,
+    )
+    storage = plan_cache_storage(layout.bind(parents), groups, offload=actual)
+    assert storage.register_host is True
+    assert parents == mmap.PAGESIZE // 512 - 1
+    assert storage.host_bytes <= budget
+
+
+def test_all_independent_probe_caps_parents_to_usable_independent_pages():
+    group = CacheGroupSpec(
+        group_id="full_attention",
+        attn_kind="full_history",
+        rows_per_page=8,
+        entry_stride_tokens=1,
+        transfer_policy="full_suffix",
+        replayable=False,
+    )
+    layout = pack(
+        ((group, (CacheFieldSpec("kv", "p0", (8, 1, 32), "uint8"),)),),
+        prefix_granularity=8,
+        cache_blocks_per_lcm_block={"full_attention": 1},
+        alignment=256,
+        max_padding_fraction=float("inf"),
+    )
+    cfg = KVOffloadConfig(
+        field_ids=("kv",),
+        hot_tokens=8,
+        reserved_tokens=2,
+        request_slots=3,
+        topk=8,
+        queries=1,
+        host_budget_bytes=4096,
+        overlap=False,
+        cyclic_tokens=0,
+        selection_consumers=(),
+        independent_group_ids=("full_attention",),
+        device_rows=32,
+    )
+    # 5 pages total (4 usable) while probe asks for 10 parents -> capped to 4.
+    parents, _ = compute_offload_capacity(
+        layout,
+        (group,),
+        offload=cfg,
+        device_budget_bytes=0,
+        max_lcm_blocks=100,
+        probe_lcm_blocks=10,
+        independent_group_page_counts={"full_attention": 5},
+    )
+    assert parents == 4

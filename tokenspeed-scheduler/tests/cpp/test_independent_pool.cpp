@@ -1425,5 +1425,98 @@ TEST(IndependentPoolTest, EffectiveOccupancyReflectsL1MappedHostBottleneck) {
     EXPECT_EQ(scheduler.EffectiveEmptyLcmBlocks(), 100);
 }
 
+TEST(IndependentPoolTest, RejectsPeerConfigWithL1MappedHostPoolOnDecodeRole) {
+    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/16);
+    config.role = Role::kD;
+    config.peer_config = PeerConfig{};
+    EXPECT_THROW(config.Validate(), std::invalid_argument);
+}
+
+TEST(IndependentPoolTest, CacheStoreRejectsHostTierAndTailCheckpointPolicyWithL1MappedHostGroup) {
+    const std::array<CacheGroupSpec, 2> specs = {{
+        CacheGroupSpec{
+            .attn_kind = AttnKind::kFull,
+            .cache_blocks_per_lcm_block = 1,
+            .block_granularity = 2,
+            .l1_mapped_host_blocks = 8,
+        },
+        CacheGroupSpec{
+            .attn_kind = AttnKind::kFull,
+            .cache_blocks_per_lcm_block = 2,
+            .block_granularity = 2,
+        },
+    }};
+    BlockPool device_pool{8, std::vector<std::int32_t>{1, 2}};
+    BlockPool host_pool{8, std::vector<std::int32_t>{1, 2}};
+    EXPECT_THROW(
+        (void)MakeCoordinator(specs, /*prefix_granularity=*/2, device_pool, /*enable_l3_storage=*/false, &host_pool,
+                              /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                              /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0),
+        std::runtime_error);
+
+    BlockPool clean_pool{8, std::vector<std::int32_t>{1, 2}};
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, /*prefix_granularity=*/2, clean_pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
+                        /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    PrefixCacheEvictionConfig tail_first = PrefixCacheEvictionConfig::Lru();
+    tail_first.evict_host_tail_checkpoints_first = true;
+    EXPECT_THROW(coordinator.Store().ConfigureEviction(tail_first), std::invalid_argument);
+}
+
+TEST(IndependentPoolTest, EffectiveAvailableAndAdmissionCurveReflectL1MappedHostBottleneck) {
+    // 100 shared GPU LCM parents, 10 L1 mapped host blocks -> L1 Host is the bottleneck.
+    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/10);
+    config.device_allocator.total_pages = 101;
+    config.max_scheduled_tokens = 32;
+    for (auto& group : config.cache_groups) {
+        if (!group.l1_mapped_host_pool) {
+            group.total_pages = 1 + 100 * group.cache_blocks_per_lcm_block;
+        }
+    }
+    Scheduler scheduler{config};
+    EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 100);
+
+    const std::vector<std::int64_t> curve = scheduler.AdmissionCapacityCurve(/*token_step=*/2);
+    ASSERT_FALSE(curve.empty());
+    for (std::size_t i = 0; i < curve.size(); ++i) {
+        EXPECT_LE(curve[i], scheduler.TotalLcmBlocks());
+        if (i > 0) {
+            EXPECT_GE(curve[i], curve[i - 1]);
+        }
+    }
+    // At the max single-request extent, L1 demand saturates the projected curve near TotalLcmBlocks().
+    EXPECT_GE(curve.back(), 80);
+
+    // Admit one 14-token prompt (7 prompt + 1 decode reserve = 8/10 pinned L1 blocks -> 20% available).
+    const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
+    scheduler.SubmitRequests(
+        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*page_size=*/2, /*start=*/1)}});
+    ASSERT_NE(FindForwardBatch(scheduler.NextExecutionPlan(options)), nullptr);
+    EXPECT_GT(scheduler.AvailableLcmBlocks(), 80);
+    EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 20);
+
+    // Finish the request: its 7 published L1 blocks remain resident in prefix cache,
+    // but are unpinned and evictable, so EffectiveAvailableLcmBlocks() returns to 100.
+    scheduler.Advance(ExecutionEvent{}
+                          .With(forward::ExtendResult{.request_id = "r1", .tokens = {99}})
+                          .With(forward::Finish{.request_id = "r1"}));
+    (void)scheduler.NextExecutionPlan(options);
+    EXPECT_EQ(scheduler.TotalLcmBlocks() - scheduler.EffectiveEmptyLcmBlocks(), 70);
+    EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 100);
+}
+
+TEST(IndependentPoolTest, LoneRequestRecoverySkipsGpuCompactionOnL1MappedHostOnlyShortfall) {
+    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/6);
+    Scheduler scheduler{config};
+    auto pinned = SchedulerTestAccess::Pool(scheduler).AcquireBlocks(kHostGroup, 4);
+    ASSERT_EQ(pinned.size(), 4u);
+    const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
+    scheduler.SubmitRequests(
+        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*page_size=*/2, /*start=*/1)}});
+    (void)scheduler.NextExecutionPlan(options);
+    EXPECT_EQ(scheduler.GetHostCacheStats().lone_compactions, 0u);
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

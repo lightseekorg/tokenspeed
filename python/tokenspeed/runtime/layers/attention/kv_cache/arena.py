@@ -25,6 +25,7 @@ from __future__ import annotations
 import math
 import mmap
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -35,10 +36,12 @@ from tokenspeed_kernel.ops.metadata import uses_packed_prefill_metadata
 
 from tokenspeed.runtime.cache.host_allocation import (
     _RegisteredHostBuffer,
-    allocate_registered_host_buffer,
+    allocate_registered_host_buffers,
     check_host_memory_available,
+    host_prefault_lock,
     pages_on_node,
     registered_host_bytes,
+    restore_registered_host_buffers,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.offload import SparseKVOffload
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
@@ -174,38 +177,9 @@ class CacheArena:
                 "An enabled Ascend saver requires the target KV backup policy"
             )
         self.backup_device_kv = bool(backup_device_kv)
-        # Materialize immutable byte geometry at setup, not on first hand-out.
-        # zero_blocks and copy_blocks ship only page ids per call; each group's
-        # field table (page-0 offset, page stride, payload bytes) lives on the
-        # device. The kernels trust these ranges, so their bound is checked
-        # once here.
-        # A group may have no fields on this rank: pipeline parallelism keeps
-        # every group but drops the fields of layers another stage owns.
-        self.memory_saver_adapter = TorchMemorySaverAdapter.create(
-            enable=enable_memory_saver, device=device
-        )
-        self._zero_field_tables: dict[str, tuple[int, torch.Tensor, int]] = {}
-        with self.memory_saver_adapter.named_region("cache_layout"):
-            for group in plan.groups:
-                page_count, fields = plan.page_field_layout(group.group_id)
-                for base, stride, size in fields:
-                    if base + (page_count - 1) * stride + size > plan.arena_bytes:
-                        raise ValueError(
-                            f"cache group {group.group_id!r} field geometry reaches "
-                            f"past the {plan.arena_bytes}-byte arena"
-                        )
-                self._zero_field_tables[group.group_id] = (
-                    page_count,
-                    torch.tensor(fields, dtype=torch.int64, device=device).reshape(
-                        len(fields), 3
-                    ),
-                    max((size for _, _, size in fields), default=0),
-                )
         self._cache_group_specs_by_id = {
             spec.group_id: spec for spec in cache_group_specs
         }
-        # The payload and geometry share an adapter but have distinct lifetimes.
-        # Preserve bytes only when the target can resume its original weights.
         self.storage_plan = storage_plan or plan_cache_storage(
             plan,
             cache_group_specs,
@@ -223,12 +197,13 @@ class CacheArena:
         self.offload: SparseKVOffload | None = None
         self.regions: dict[str, torch.Tensor] = {}
         self._registered_host_regions: dict[str, _RegisteredHostBuffer] = {}
+        self._freshly_restored_host_regions: set[str] = set()
         # Device history regions and SparseKVOffload's GPU hot/metadata buffers
         # live in the memory saver's kv_cache pool; pinned Host regions (sparse
         # offload history) are allocated outside the CUDA VMM pool and, when
         # explicitly registered, release their physical Host pages across sleep
         # via cudaHostUnregister + MADV_DONTNEED while keeping virtual addresses
-        # invariant.
+        # invariant. Validate before touching torch_memory_saver or CUDA memory.
         target = torch.device(device)
         host_node = None
         host_regions = tuple(
@@ -249,6 +224,45 @@ class CacheArena:
             and target.type == "cuda"
             and torch.version.cuda is not None
         )
+        if (
+            enable_memory_saver
+            and host_regions
+            and target.type != "cpu"
+            and not register_host
+        ):
+            raise ValueError(
+                "enable_memory_saver with Host KV offload requires explicitly "
+                "registered NVIDIA CUDA Host regions within host_budget_bytes"
+            )
+        # Materialize immutable byte geometry at setup, not on first hand-out.
+        # zero_blocks and copy_blocks ship only page ids per call; each group's
+        # field table (page-0 offset, page stride, payload bytes) lives on the
+        # device. The kernels trust these ranges, so their bound is checked
+        # once here.
+        # A group may have no fields on this rank: pipeline parallelism keeps
+        # every group but drops the fields of layers another stage owns.
+        # The payload and geometry share an adapter but have distinct lifetimes.
+        # Preserve bytes only when the target can resume its original weights.
+        self.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=enable_memory_saver, device=device
+        )
+        self._zero_field_tables: dict[str, tuple[int, torch.Tensor, int]] = {}
+        with self.memory_saver_adapter.named_region("cache_layout"):
+            for group in plan.groups:
+                page_count, fields = plan.page_field_layout(group.group_id)
+                for base, stride, size in fields:
+                    if base + (page_count - 1) * stride + size > plan.arena_bytes:
+                        raise ValueError(
+                            f"cache group {group.group_id!r} field geometry reaches "
+                            f"past the {plan.arena_bytes}-byte arena"
+                        )
+                self._zero_field_tables[group.group_id] = (
+                    page_count,
+                    torch.tensor(fields, dtype=torch.int64, device=device).reshape(
+                        len(fields), 3
+                    ),
+                    max((size for _, _, size in fields), default=0),
+                )
         if (
             self.storage_plan.register_host
             and not register_host
@@ -278,63 +292,92 @@ class CacheArena:
             # PCIe gathers do not traverse QPI/UPI links.
             host_node = host_memory.host_numa_node(device_index)
         self._host_numa_node = host_node
-        if host_regions and register_host:
-            total_host_bytes = sum(
-                registered_host_bytes(region.size_bytes) for region in host_regions
-            )
-            check_host_memory_available(total_host_bytes, numa_node=host_node)
         allocated_regions: dict[str, torch.Tensor] = {}
-        for region in host_regions:
-            if register_host:
-                chunk, alignment = _host_registration_chunks(
-                    host_page_strides[region.region_id]
+        try:
+            if host_regions and register_host:
+                specs = []
+                for region in host_regions:
+                    chunk, alignment = _host_registration_chunks(
+                        host_page_strides[region.region_id]
+                    )
+                    specs.append(
+                        (
+                            region.region_id,
+                            region.size_bytes,
+                            chunk,
+                            True,
+                            alignment,
+                            None,
+                        )
+                    )
+                backings = allocate_registered_host_buffers(
+                    specs,
+                    numa_node=host_node,
+                    device=device,
+                    prefault=True,
                 )
-                with torch.cuda.device(device):
-                    backing = allocate_registered_host_buffer(
-                        region.size_bytes,
-                        register_chunk_bytes=chunk,
-                        serialize=True,
-                        numa_node=host_node,
-                        chunk_alignment_bytes=alignment,
-                        prefault=True,
+                for region in host_regions:
+                    backing = backings[region.region_id]
+                    self._registered_host_regions[region.region_id] = backing
+                    allocated_regions[region.region_id] = torch.frombuffer(
+                        backing, dtype=torch.uint8, count=region.size_bytes
                     )
-                self._registered_host_regions[region.region_id] = backing
-                allocated_regions[region.region_id] = torch.frombuffer(
-                    backing, dtype=torch.uint8, count=region.size_bytes
+            elif host_regions:
+                pow2_host_bytes = sum(
+                    1 << (region.size_bytes - 1).bit_length() for region in host_regions
                 )
-            else:
-                with pages_on_node(host_node):
-                    allocated_regions[region.region_id] = torch.zeros(
-                        region.size_bytes,
-                        dtype=torch.uint8,
-                        device="cpu",
-                        pin_memory=True,
+                lock = (
+                    host_prefault_lock(host_node)
+                    if target.type == "cuda"
+                    else nullcontext()
+                )
+                with pages_on_node(host_node), lock:
+                    if target.type == "cuda":
+                        check_host_memory_available(
+                            pow2_host_bytes, numa_node=host_node
+                        )
+                    for region in host_regions:
+                        allocated_regions[region.region_id] = torch.zeros(
+                            region.size_bytes,
+                            dtype=torch.uint8,
+                            device="cpu",
+                            pin_memory=True,
+                        )
+            with self.memory_saver_adapter.kv_cache_region(
+                device=device,
+                has_device_regions=bool(device_regions),
+                enable_cpu_backup=self.backup_device_kv,
+            ):
+                for region in device_regions:
+                    with pages_on_node(None):
+                        allocated_regions[region.region_id] = torch.zeros(
+                            region.size_bytes,
+                            dtype=torch.uint8,
+                            device=device,
+                            pin_memory=False,
+                        )
+            self.regions = {
+                region.region_id: allocated_regions[region.region_id]
+                for region in self.storage_plan.regions
+            }
+            self._field_bindings = {b.field_id: b for b in self.storage_plan.fields}
+            self._fields: dict[str, torch.Tensor] = {
+                field.field_id: self._bind(field) for field in plan.fields
+            }
+            if self.offload_config is not None:
+                self.offload = SparseKVOffload(
+                    self, self.offload_config, workspaces=self.storage_plan.workspaces
+                )
+        except BaseException:
+            for backing in reversed(list(self._registered_host_regions.values())):
+                try:
+                    backing.discard()
+                except Exception:
+                    logger.exception(
+                        "Could not discard registered Host buffer after arena init failure"
                     )
-        with self.memory_saver_adapter.kv_cache_region(
-            device=device,
-            has_device_regions=bool(device_regions),
-            enable_cpu_backup=self.backup_device_kv,
-        ):
-            for region in device_regions:
-                with pages_on_node(None):
-                    allocated_regions[region.region_id] = torch.zeros(
-                        region.size_bytes,
-                        dtype=torch.uint8,
-                        device=device,
-                        pin_memory=False,
-                    )
-        self.regions = {
-            region.region_id: allocated_regions[region.region_id]
-            for region in self.storage_plan.regions
-        }
-        self._field_bindings = {b.field_id: b for b in self.storage_plan.fields}
-        self._fields: dict[str, torch.Tensor] = {
-            field.field_id: self._bind(field) for field in plan.fields
-        }
-        if self.offload_config is not None:
-            self.offload = SparseKVOffload(
-                self, self.offload_config, workspaces=self.storage_plan.workspaces
-            )
+            self._registered_host_regions.clear()
+            raise
         expected_device = (
             self.storage_plan.device_history_bytes
             + self.storage_plan.persistent_workspace_bytes
@@ -813,21 +856,23 @@ class CacheArena:
         if self.offload is not None:
             self.offload.prepare_release()
 
-    def release_host_storage(self) -> None:
+    def release_host_storage(self, *, synchronized: bool = False) -> None:
         """Unpin and return physical Host KV pages to the OS across sleep.
 
         Call only after GPU copy streams have drained and any PD transfer
         engine has deregistered the arena's memory regions. Virtual addresses
-        stay reserved; :meth:`restore_host_storage` (called by :meth:`clear`)
-        repopulates zeroed NUMA-local pages and re-pins them on wake.
+        stay reserved; :meth:`restore_host_storage` (called before wake or by
+        :meth:`clear`) repopulates zeroed NUMA-local pages and re-pins them.
         """
         if not self._registered_host_regions:
             return
-        self.synchronize()
-        if torch.device(self.device).type == "cuda":
-            torch.cuda.current_stream(self.device).synchronize()
+        if not synchronized:
+            self.synchronize()
+            if torch.device(self.device).type == "cuda":
+                torch.cuda.synchronize(self.device)
+        self._freshly_restored_host_regions.clear()
         for backing in self._registered_host_regions.values():
-            backing.release()
+            backing.release(synchronized=True)
 
     def restore_host_storage(self) -> set[str]:
         """Re-fault zeroed NUMA-local pages and re-pin released Host regions."""
@@ -838,17 +883,10 @@ class CacheArena:
         ]
         if not released:
             return set()
-        total_bytes = sum(len(backing) for _, backing in released)
-        check_host_memory_available(total_bytes, numa_node=self._host_numa_node)
-        restored: set[str] = set()
-        try:
-            for region_id, backing in released:
-                if backing.restore():
-                    restored.add(region_id)
-        except BaseException:
-            for region_id in restored:
-                self._registered_host_regions[region_id].release()
-            raise
+        restored = restore_registered_host_buffers(
+            released, numa_node=self._host_numa_node
+        )
+        self._freshly_restored_host_regions.update(restored)
         return restored
 
     def release_probe_storage(self) -> None:
@@ -880,7 +918,10 @@ class CacheArena:
         are zeroed in place, and the sparse offload's hot-pool tags and
         replacement state are reset with them.
         """
-        restored_host = self.restore_host_storage()
+        restored_host = (
+            self.restore_host_storage() | self._freshly_restored_host_regions
+        )
+        self._freshly_restored_host_regions.clear()
         if self.offload is not None:
             self.offload.synchronize()
             self.offload.clear()

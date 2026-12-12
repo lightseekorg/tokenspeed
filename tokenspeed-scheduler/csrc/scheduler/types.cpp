@@ -110,6 +110,9 @@ void SchedulerConfig::Validate() const {
     if (has_l1_mapped_host_pool && HasHostCache()) {
         throw std::invalid_argument("Scheduler: l1_mapped_host_pool is not supported with Host L2 cache");
     }
+    if (has_l1_mapped_host_pool && peer_config.has_value()) {
+        throw std::invalid_argument("Scheduler: l1_mapped_host_pool is not supported with peer prefix sharing");
+    }
     ValidateCapacityInputs();
     if (prefill_scheduling_policy) {
         if (enable_short_prefill_first) {

@@ -88,7 +88,13 @@ def memory_regions(
 
     def resume_kv_cache() -> None:
         device.before_kv_resume()
-        adapter.resume(tag="kv_cache")
+        try:
+            adapter.resume(tag="kv_cache")
+        except BaseException:
+            rollback = getattr(device, "rollback_kv_resume_host", None)
+            if rollback is not None:
+                rollback()
+            raise
         # Finish restoring or clearing the arena before exposing it to PD.
         device.finish_kv_resume(
             synchronize_before_registration=synchronize_kv_before_registration

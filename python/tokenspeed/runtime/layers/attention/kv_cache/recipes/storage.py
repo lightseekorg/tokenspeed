@@ -103,7 +103,7 @@ class CacheStoragePlan:
         host_sizes = tuple(r.size_bytes for r in self.regions if r.placement == "host")
         budget = self.offload.host_budget_bytes
         registered_bytes = sum(registered_host_bytes(size) for size in host_sizes)
-        if self.offload.independent_group_ids:
+        if self.offload.independent_group_ids or self.offload.require_registered_host:
             if registered_bytes > budget:
                 raise ValueError(
                     "OS-page-aligned host allocation exceeds configured budget"
@@ -246,7 +246,20 @@ def compute_offload_capacity(
             raise ValueError("configured fixed hot pool exceeds cache budget")
         limits = [max_lcm_blocks]
         if host_parent:
-            limits.append(offload.host_budget_bytes // host_parent - 1)
+            max_host_parents = offload.host_budget_bytes // host_parent - 1
+            if offload.require_registered_host:
+                host_region_parents = tuple(
+                    r.size_bytes // 2 for r in unit.regions if r.placement == "host"
+                )
+                while max_host_parents >= 1 and (
+                    sum(
+                        registered_host_bytes((max_host_parents + 1) * region_parent)
+                        for region_parent in host_region_parents
+                    )
+                    > offload.host_budget_bytes
+                ):
+                    max_host_parents -= 1
+            limits.append(max_host_parents)
         if device_parent:
             limits.append(history_budget // device_parent - 1)
         if not device_parent and not host_parent and independent_group_page_counts:
@@ -257,6 +270,11 @@ def compute_offload_capacity(
     else:
         # A zero budget is the existing geometry-only profiling contract.
         parents = probe_lcm_blocks
+        if not device_parent and not host_parent and independent_group_page_counts:
+            parents = min(
+                parents,
+                min(pages - 1 for pages in independent_group_page_counts.values()),
+            )
         if device_budget_bytes > 0 and history_budget < (parents + 1) * device_parent:
             raise ValueError(
                 "fixed hot pool leaves insufficient probe history capacity"
