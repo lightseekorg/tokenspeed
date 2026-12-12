@@ -153,7 +153,7 @@ pub enum StartError {
 }
 
 /// What both roles start from.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PeerConfig {
     /// The Mooncake library (`libtokenspeed_transfer_engine.so`).
     pub library: PathBuf,
@@ -165,10 +165,28 @@ pub struct PeerConfig {
     pub ib_device: String,
     /// The device ranges to register: the cache arena or its regions.
     pub regions: Vec<(usize, usize)>,
+    /// Keeps every registered cache and embedding allocation alive through teardown.
+    /// Native unregister failures retain this owner with the quarantined engine.
+    /// Callers without an owner must keep those allocations alive themselves.
+    pub memory_owner: Option<Arc<dyn Send + Sync>>,
     /// This rank's global rank, for messages.
     pub engine_rank: i64,
     /// The transfer metrics, when the engine exports metrics.
     pub metrics: Option<Arc<ts_metrics::KvTransferMetrics>>,
+}
+
+impl std::fmt::Debug for PeerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerConfig")
+            .field("library", &self.library)
+            .field("local_ip", &self.local_ip)
+            .field("protocol", &self.protocol)
+            .field("ib_device", &self.ib_device)
+            .field("regions", &self.regions)
+            .field("engine_rank", &self.engine_rank)
+            .field("owns_memory", &self.memory_owner.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The engine and sockets both roles share.
@@ -181,6 +199,7 @@ struct Transport {
     ib_device: String,
     /// The device ranges registered with the engine.
     regions: Vec<(usize, usize)>,
+    memory_owner: Option<Arc<dyn Send + Sync>>,
     /// Replaced when a sleeping Decode rank wakes under a fresh session.
     engine: RwLock<Arc<Engine>>,
     /// Cache writes can replace their engine without changing the address
@@ -240,7 +259,7 @@ impl Transport {
             &config.ib_device,
         )?;
         for &(addr, length) in &config.regions {
-            engine.register(addr, length)?;
+            Self::register_region(&engine, config.memory_owner.as_ref(), addr, length)?;
         }
         tracing::info!(
             session = engine.session_id(),
@@ -258,6 +277,7 @@ impl Transport {
             metrics: config.metrics.clone(),
             ib_device: config.ib_device.clone(),
             regions: config.regions.clone(),
+            memory_owner: config.memory_owner.clone(),
             engine: RwLock::new(engine.clone()),
             cache_sender: Mutex::new(CacheSender {
                 engine,
@@ -266,6 +286,18 @@ impl Transport {
             sockets,
             shutdown: Mutex::default(),
         }))
+    }
+
+    fn register_region(
+        engine: &Engine,
+        owner: Option<&Arc<dyn Send + Sync>>,
+        addr: usize,
+        length: usize,
+    ) -> Result<(), ts_mooncake::Error> {
+        match owner {
+            Some(owner) => engine.register_owned(addr, length, owner.clone()),
+            None => engine.register(addr, length),
+        }
     }
 
     fn shutdown_completion(&self) -> mpsc::Receiver<()> {
@@ -328,13 +360,18 @@ impl Transport {
         let mut failed = self
             .regions
             .iter()
-            .filter(|&&(addr, length)| engine.register(addr, length).is_err())
+            .filter(|&&(addr, length)| {
+                Self::register_region(&engine, self.memory_owner.as_ref(), addr, length).is_err()
+            })
             .count();
         if !fresh_session && !Arc::ptr_eq(&engine, &sender.engine) {
             failed += self
                 .regions
                 .iter()
-                .filter(|&&(addr, length)| sender.engine.register(addr, length).is_err())
+                .filter(|&&(addr, length)| {
+                    Self::register_region(&sender.engine, self.memory_owner.as_ref(), addr, length)
+                        .is_err()
+                })
                 .count();
         }
         if failed > 0 {
@@ -434,7 +471,7 @@ impl Transport {
                     &self.ib_device,
                 )?;
                 for &(addr, length) in &self.regions {
-                    engine.register(addr, length)?;
+                    Self::register_region(&engine, self.memory_owner.as_ref(), addr, length)?;
                 }
                 sender.engine = Arc::new(engine);
                 sender.sessions.clear();

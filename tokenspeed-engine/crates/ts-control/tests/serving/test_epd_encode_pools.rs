@@ -83,6 +83,7 @@ fn peer(library: &native::NativeLibrary, regions: Vec<(usize, usize)>, rank: i64
         ib_device: String::new(),
         regions,
         engine_rank: rank,
+        memory_owner: None,
         metrics: None,
     }
 }

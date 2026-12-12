@@ -42,6 +42,7 @@ async fn epd_memory_release_waits_for_remote_write_retirement_after_request_fail
         ib_device: String::new(),
         regions,
         engine_rank: 0,
+        memory_owner: None,
         metrics: None,
     };
     let (server, mut sender, receiver) = tokio::task::block_in_place(|| {
@@ -157,6 +158,7 @@ async fn epd_empty_shard_cancellation_does_not_block_replica_memory_release() {
         ib_device: String::new(),
         regions,
         engine_rank: rank,
+        memory_owner: None,
         metrics: None,
     };
     let (server, mut sender, _encoder_lifetime, messages, receivers) =

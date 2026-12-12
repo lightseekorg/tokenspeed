@@ -174,6 +174,7 @@ pub(crate) fn peer_config(library: PathBuf, region: &[u8]) -> PeerConfig {
         ib_device: String::new(),
         regions: vec![(region.as_ptr() as usize, region.len())],
         engine_rank: 0,
+        memory_owner: None,
         metrics: None,
     }
 }

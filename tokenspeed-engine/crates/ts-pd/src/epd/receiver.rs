@@ -551,7 +551,9 @@ impl Receiver {
         let receiver_id = crate::new_instance_id()?;
         let http = if let Some(transport) = &rdma {
             for region in config.pool.iter().chain(&config.deepstack_pool) {
-                transport.engine().register(
+                Transport::register_region(
+                    &transport.engine(),
+                    transport.memory_owner.as_ref(),
                     region.base as usize,
                     region.slot_bytes as usize * region.slots,
                 )?;
@@ -599,10 +601,14 @@ impl Receiver {
         let (connect, messages) = mpsc::channel::<Connect>();
         {
             let shared = shared.clone();
+            let connect_stop = stop.clone();
             let started = thread::Builder::new()
                 .name("ts-epd-connect".to_owned())
                 .spawn(move || {
                     while let Ok(message) = messages.recv() {
+                        if connect_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
                         match message {
                             Connect::Room(room, generation, addr) => {
                                 match shared.connect(room, generation, &addr) {
@@ -1362,6 +1368,7 @@ mod tests {
                 ib_device: String::new(),
                 regions: Vec::new(),
                 engine_rank: 2,
+                memory_owner: None,
                 metrics: Some(library.retirement_metrics()),
             },
             incoming,

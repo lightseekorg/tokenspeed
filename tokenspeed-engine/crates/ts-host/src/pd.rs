@@ -360,6 +360,10 @@ fn contract(settings: &Bound<'_, PyAny>, name: &str) -> PyResult<Contract> {
 pub struct Shutdown(Option<mpsc::Receiver<()>>);
 
 impl Shutdown {
+    pub fn track(&mut self, completion: Option<mpsc::Receiver<()>>) {
+        self.0 = completion;
+    }
+
     pub fn wait(&mut self) {
         if let Some(completion) = self.0.take() {
             let _ = completion.recv();
@@ -538,6 +542,7 @@ pub fn start(
                 ib_device: settings.getattr("ib_device")?.extract()?,
                 regions: settings.getattr("regions")?.extract()?,
                 engine_rank: settings.getattr("engine_rank")?.extract()?,
+                memory_owner: Some(Arc::new(bootstrap.clone().unbind())),
                 metrics,
             };
             let config = receiver_config(&epd)?;
@@ -563,6 +568,7 @@ pub fn start(
         ib_device: settings.getattr("ib_device")?.extract()?,
         regions: settings.getattr("regions")?.extract()?,
         engine_rank: settings.getattr("engine_rank")?.extract()?,
+        memory_owner: Some(Arc::new(bootstrap.clone().unbind())),
         metrics,
     };
     let mode: String = peer.getattr("mode")?.extract()?;
@@ -850,5 +856,104 @@ bad = BadFence()
 
         let err = sync_and_drop_fences(vec![bad_fence], None, &mut bound).unwrap_err();
         assert!(err.contains("fence boom"), "{err}");
+    }
+}
+
+#[cfg(test)]
+#[path = "../../ts-pd/src/tests_support.rs"]
+mod native;
+
+#[cfg(test)]
+#[test]
+fn epd_bootstrap_owner_survives_failed_setup_and_native_unregister_failure() {
+    use pyo3::types::PyModule;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[pyclass]
+    struct Cache {
+        bytes: Vec<u8>,
+        alive: Arc<AtomicBool>,
+    }
+    impl Drop for Cache {
+        fn drop(&mut self) {
+            self.alive.store(false, Ordering::Release);
+        }
+    }
+    Python::initialize();
+    for fail in [false, true] {
+        let library = native::NativeLibrary::new();
+        let alive = Arc::new(AtomicBool::new(true));
+        Python::attach(|py| {
+            let module = PyModule::from_code(
+                py,
+                c"
+class Transport:
+    local_ip = '127.0.0.1'
+    protocol = 'tcp'
+    ib_device = ''
+    regions = []
+    engine_rank = 0
+class Receive:
+    transport = Transport()
+    slots = 1
+    slot_bytes = 64
+    deepstack_slot_bytes = 0
+    deepstack_base = 0
+    tp_size = 1
+    tp_rank = 0
+    hidden = 1
+    num_deepstack = 0
+    dtype = 'torch.uint8'
+    element_size = 1
+    shard = False
+    timeout_s = 1.0
+class Bootstrap:
+    transfer_peer = None
+    epd_receive = Receive()
+",
+                c"owned_epd.py",
+                c"owned_epd",
+            )
+            .unwrap();
+            let bootstrap = module.getattr("Bootstrap").unwrap().call0().unwrap();
+            let cache = Bound::new(
+                py,
+                Cache {
+                    bytes: vec![0; 64],
+                    alive: alive.clone(),
+                },
+            )
+            .unwrap();
+            let epd = bootstrap.getattr("epd_receive").unwrap();
+            epd.setattr("pool_base", cache.borrow().bytes.as_ptr() as usize)
+                .unwrap();
+            epd.getattr("transport")
+                .unwrap()
+                .setattr("library", library.path().to_str().unwrap())
+                .unwrap();
+            bootstrap.setattr("cache", cache).unwrap();
+            let mut shutdown = Shutdown::default();
+            let peers = start(py, &bootstrap, &Outbox::new(), &mut shutdown, None).unwrap();
+            if fail {
+                library.fail_unregistrations();
+            } else {
+                library.block_destroy();
+            }
+            // A later Host setup error can release every caller-owned Python
+            // reference before background transport teardown finishes.
+            drop(bootstrap);
+            drop(peers);
+            py.detach(|| {
+                if !fail {
+                    let entered = library.wait_destroy_entered(Duration::from_secs(3));
+                    let retained = alive.load(Ordering::Acquire);
+                    library.release_destroy();
+                    assert!(entered && retained);
+                }
+                shutdown.wait();
+            });
+        });
+        // Reattaching flushes PyO3's deferred decrefs from native worker threads.
+        Python::attach(|_| assert_eq!(alive.load(Ordering::Acquire), fail));
     }
 }

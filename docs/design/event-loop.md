@@ -1640,6 +1640,13 @@ The timeout affects only that room; it never stops the engine or rotates
 another receive's shared registration. See the
 [retirement configuration](../configuration/pd-transport.md#failed-decode-receive-retirement).
 A timeout permits reuse without claiming that a missing remote writer stopped.
+After local retirement, a lightweight record continues cancellation delivery
+without holding the request or its pages. The control receiver retries only
+unacknowledged targets, even when the scheduler has no active requests. The
+record ends when every target acknowledges, the destination cache identity
+changes, or the bootstrap heartbeat declares that Prefill node lost. Until
+then, the same room cannot be registered as a new request. None of these
+best-effort retries makes timeout-based reuse a remote write fence.
 
 Cancellation tombstones are retired with their destination cache identities. A
 prefill cancellation that never learns a destination identity must retain its
@@ -1681,14 +1688,24 @@ invalidate old sender handles.
 
 At rank shutdown, the host drains and joins the forward thread and drops the
 peer. The Python outbox holds a weak reference to the forward transport.
-Transfer workers finish admitted native calls, and layerwise workers can leave
-waits for producer steps or metadata that will no longer arrive. The host waits
-outside the GIL until the last transport owner has completed native teardown
-and released the sockets. Normal teardown destroys the engines before this
-wait completes. If native deregistration fails, the engine follows the shared
-Mooncake quarantine policy and the host reports that failure after the wait.
-Only then does it close the Python caches and communication groups and enter
-process exit. An HTTP-only EPD receiver has no native engine to wait for.
+Transfer workers finish admitted native calls, skip queued work after shutdown,
+and leave layerwise waits for producer steps or metadata that will no longer
+arrive. These shutdown cancellations do not count as transfer failures. EPD
+connection workers finish the current lookup but discard the queued lookup
+backlog. The host waits outside the GIL until the last transport owner has
+completed native teardown and released the sockets. Encode ranks apply the
+same barrier to their native EPD senders, including startup failures.
+
+PD cache and EPD pool/ring registrations retain their Python bootstrap owner.
+Normal teardown destroys the engines before releasing those owners. If native
+deregistration fails, the shared Mooncake quarantine retains both the engine
+and the backing allocation owner; retaining only the registered address is not
+sufficient. The host reports that failure after the wait. Setup keeps its own
+bootstrap reference outside the teardown guard, so an error after peer startup
+also waits before releasing Python memory. Only after the barrier does the host
+close the Python caches and communication groups and enter process exit. An
+HTTP-only EPD receiver has no native engine to wait for; HTTP RVQ sender jobs
+own their payload bytes independently of Python's send ring.
 
 **PD failure isolation.** Control messages use one bounded FIFO per destination
 endpoint. Connect and send each have a five-second deadline; a failed endpoint

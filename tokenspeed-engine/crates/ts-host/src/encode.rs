@@ -139,6 +139,7 @@ impl Settings {
                     ib_device: get("ib_device")?.extract()?,
                     regions,
                     engine_rank: rank as i64,
+                    memory_owner: None,
                     metrics: None,
                 },
                 bootstrap_url: get("bootstrap_url")?.extract()?,
@@ -216,7 +217,8 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
     let (settings, data_plane) = Python::attach(|py| {
         let built = (|| {
             let bootstrap = bootstrap.bind(py);
-            let settings = Settings::from_python(&bootstrap.getattr("config")?)?;
+            let mut settings = Settings::from_python(&bootstrap.getattr("config")?)?;
+            settings.sender.peer.memory_owner = Some(Arc::new(bootstrap.clone().unbind()));
             Ok::<_, PyErr>((settings, bootstrap.getattr("data_plane")?.unbind()))
         })();
         built.map_err(|error| python_error(py, error))
@@ -245,11 +247,14 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
             settings.tp_rank,
         ))
     });
+    let mut shutdown = crate::pd::Shutdown::default();
     let sender = if settings.http_rvq {
         Sender::start_http_rvq(settings.sender, transfer_metrics)?
     } else {
         Sender::start_with_metrics(settings.sender, transfer_metrics)?
     };
+
+    shutdown.track(sender.shutdown_completion());
 
     let listener = Listener::bind(&settings.collective_bind_host)?;
     let port = listener.port()?;
@@ -297,6 +302,7 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
     let served = encode.run(stop);
     // Stops the forward thread and the sender's threads.
     drop(encode);
+    shutdown.wait();
     Ok(served?)
 }
 

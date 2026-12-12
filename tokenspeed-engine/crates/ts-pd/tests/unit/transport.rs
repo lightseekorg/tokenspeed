@@ -34,6 +34,7 @@ fn transport(library: &NativeLibrary, region: &[u8]) -> Arc<Transport> {
             ib_device: String::new(),
             regions: vec![(region.as_ptr() as usize, region.len())],
             engine_rank: 0,
+            memory_owner: None,
             metrics: None,
         },
         incoming,
@@ -273,6 +274,7 @@ fn deregistration_failure_emits_ranked_errors_and_keeps_the_registration_live() 
                     ib_device: String::new(),
                     regions: vec![(destination.as_ptr() as usize, destination.len())],
                     engine_rank: 3,
+                    memory_owner: None,
                     metrics: Some(library.retirement_metrics()),
                 },
                 incoming,
@@ -318,6 +320,62 @@ fn deregistration_failure_emits_ranked_errors_and_keeps_the_registration_live() 
                 log.contains("failed_regions=1") && log.contains("memory must remain allocated"),
                 "{log}"
             );
+        }
+    }
+}
+
+#[test]
+fn registered_memory_owner_survives_native_teardown_and_failed_unregister() {
+    for (restore, fail) in [(false, false), (false, true), (true, true)] {
+        let library = NativeLibrary::new();
+        let memory = Arc::new(vec![7u8; 64]);
+        let owner = Arc::downgrade(&memory);
+        let (incoming, _) = mpsc::channel();
+        let transport = Transport::start(
+            &PeerConfig {
+                library: library.path().to_owned(),
+                local_ip: "127.0.0.1".into(),
+                protocol: "tcp".into(),
+                ib_device: String::new(),
+                regions: vec![(memory.as_ptr() as usize, memory.len())],
+                memory_owner: Some(memory.clone()),
+                engine_rank: 0,
+                metrics: None,
+            },
+            incoming,
+        )
+        .unwrap();
+        drop(memory);
+        if restore {
+            transport.release_regions().unwrap();
+            transport.restore_regions(true).unwrap();
+            // Rotating a sender session must register the same backing owner.
+            transport
+                .write_cache("127.0.0.1:1", "old", &[], || true)
+                .unwrap();
+            transport
+                .write_cache("127.0.0.1:1", "new", &[], || true)
+                .unwrap();
+        }
+        if fail {
+            library.fail_unregistrations();
+            drop(transport);
+            assert!(
+                owner.upgrade().is_some(),
+                "quarantine lost the allocation owner"
+            );
+        } else {
+            library.block_destroy();
+            let completion = transport.shutdown_completion();
+            let close = std::thread::spawn(move || drop(transport));
+            let entered = library.wait_destroy_entered(Duration::from_secs(3));
+            let alive = owner.upgrade().is_some();
+            let waiting = completion.recv_timeout(Duration::from_millis(50));
+            library.release_destroy();
+            close.join().unwrap();
+            assert!(entered && alive);
+            assert_eq!(waiting, Err(mpsc::RecvTimeoutError::Timeout));
+            assert!(owner.upgrade().is_none());
         }
     }
 }
