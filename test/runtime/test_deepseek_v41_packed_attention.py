@@ -348,7 +348,7 @@ def test_startup_profile_restores_real_decode_metadata(fail_measurement):
     )
     runner.moe_source_rows = (source_rows,)
     counts_address = source_rows.source_token_counts.data_ptr()
-    runner._init_capture_metadata(2)
+    runner._init_capture_metadata(2, variant="default")
     capture_slots = backend.query_metadata(ForwardMode.DECODE).swa_write_slots.clone()
     expected_positions = torch.tensor([8, 9, 10, 11, 20, 21, 22, 23], device="cuda")
 

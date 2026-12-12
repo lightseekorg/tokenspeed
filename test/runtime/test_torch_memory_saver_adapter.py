@@ -605,6 +605,7 @@ def _check_managed_metadata_on_cuda():
             seq_lens=lengths,
             block_tables=packed,
             num_tokens=count,
+            cuda_graph_variant="default",
         )
         # Keep old views alive as backends do between forwards and captures.
         retained.extend(
@@ -2379,6 +2380,7 @@ def test_capture_metadata_survives_sleep_for_target_and_draft(
         seq_lens=torch.ones(2, dtype=torch.int32),
         block_tables={},
         num_tokens=2,
+        cuda_graph_variant="default",
     )
     tensors = [target.tensor]
     if draft is not None:
@@ -2417,6 +2419,7 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
                 if kwargs["host_tables"]
                 else {}
             ),
+            spans={"full": np.array([[0, 1]] * len(op.request_ids), dtype=np.int32)},
         )
 
     monkeypatch.setattr(cache_metadata, "packed_block_tables_from_forward_op", pack)

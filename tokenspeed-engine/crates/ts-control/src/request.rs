@@ -679,23 +679,28 @@ impl RequestState {
         }
     }
 
+    /// The token interval for a streaming request, including the server default.
+    pub(crate) fn streaming_interval(&self, default_stream_interval: i64) -> Option<i64> {
+        self.stream.then(|| {
+            self.stream_interval
+                .unwrap_or(default_stream_interval)
+                .max(1)
+        })
+    }
+
     /// Whether this step's output is due to the frontend.
     pub fn output_due(&self, default_stream_interval: i64) -> bool {
         if self.finished() {
             return !self.finished_output;
         }
-        if self.stream {
-            // An interval below one means every step.
-            let interval = self
-                .stream_interval
-                .unwrap_or(default_stream_interval)
-                .max(1) as usize;
+        if let Some(interval) = self.streaming_interval(default_stream_interval) {
             // Send the first step's tokens at once, then whenever at least
             // `interval` tokens are unsent. A speculative step appends several
             // tokens, so the output length can step over any given value;
             // counting unsent tokens doesn't depend on hitting an exact length.
             let unsent = self.output_ids.len().saturating_sub(self.send_token_offset);
-            interval == 1 || (unsent > 0 && (self.send_token_offset == 0 || unsent >= interval))
+            interval == 1
+                || (unsent > 0 && (self.send_token_offset == 0 || unsent >= interval as usize))
         } else {
             let generated = self.output_ids.len() as i64;
             generated == 1 || generated % FORCED_STREAM_INTERVAL == 0
