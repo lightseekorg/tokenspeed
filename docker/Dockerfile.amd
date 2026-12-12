@@ -30,9 +30,13 @@ COPY . /workspace
 
 # Install every TokenSpeed package from this checkout. tokenspeed-kernel-amd
 # must be present before tokenspeed-kernel resolves its ROCm requirements.
+# Build torch_memory_saver for HIP, matching install_kernel_deps_rocm.sh.
 RUN MAX_JOBS=${MAX_JOBS} \
     python3 -m pip install --force-reinstall --no-deps \
         ./tokenspeed-kernel-amd --no-build-isolation && \
+    MAX_JOBS=${MAX_JOBS} \
+    python3 test/ci_system/verify_rocm_stack.py memory-saver \
+        tokenspeed-kernel/python/requirements/rocm-thirdparty.txt && \
     MAX_JOBS=${MAX_JOBS} \
     TOKENSPEED_KERNEL_BACKEND=rocm \
     python3 -m pip install tokenspeed-kernel/python/ --no-build-isolation && \
@@ -40,5 +44,9 @@ RUN MAX_JOBS=${MAX_JOBS} \
     python3 -m pip install ./python --no-build-isolation && \
     python3 test/ci_system/verify_rocm_stack.py mooncake \
         tokenspeed-kernel/python/requirements/rocm-thirdparty.txt
+
+# Memory-saver preload and Torch must load the same HIP/HSA runtime objects.
+RUN python3 test/ci_system/verify_rocm_stack.py runtime /opt/tokenspeed-rocm-runtime
+ENV LD_LIBRARY_PATH=/opt/tokenspeed-rocm-runtime:/opt/tokenspeed-rocm-runtime/torch${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 
 CMD ["/bin/bash"]

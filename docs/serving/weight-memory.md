@@ -103,6 +103,18 @@ execution retains those workspaces because captured kernels may refer to them.
 
 ## Allocator runtime requirements
 
+ROCm setup rebuilds the pinned memory saver for HIP, replacing any installed
+CUDA wheel or cached build. It uses an explicitly selected `ROCM_HOME` or
+`ROCM_PATH`, otherwise the TheRock SDK reported by `rocm-sdk`, or the SDK
+containing `hipcc`. A development SDK with an executable `hipcc` is required.
+The AMD image and shared CI installer use the same setup helper.
+
+After installation, AMD CI resolves versioned HIP/HSA names to Torch's bundled
+libraries using their actual ABI majors. Each retry starts from the original
+library path and refreshes changed aliases; compiler/runtime warnings never
+become path entries. Unified SDK installations without bundled HIP/HSA
+libraries need no path override. NVIDIA setup is unchanged.
+
 The allocator must recognize managed pointers when they are freed outside their
 allocation region, and must separate pools by both tag and CPU-backup policy.
 Some `0.0.9.post1` binaries lack the former fix. Validate clean process shutdown
