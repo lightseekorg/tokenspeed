@@ -103,6 +103,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseDecoderLayer,
     BaseTransformerModel,
@@ -1582,9 +1583,8 @@ class BeamDraftEmbedding:
         return rows
 
 
-class BeamForCausalLM(BaseCausalLM):
+class BeamForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = BeamModel
-    supports_aux_capture = True
 
     def __init__(self, config: Any, mapping: Any, quant_config: Any) -> None:
         config.validate()

@@ -72,6 +72,10 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 from tokenspeed.runtime.model_loader.weight_utils import (
     default_weight_loader as _default_weight_loader,
 )
+from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin as _AuxCaptureCausalLMMixin,
+)
+from tokenspeed.runtime.models.base import AuxCaptureModelMixin as _AuxCaptureModelMixin
 from tokenspeed.runtime.models.base import BaseCausalLM as _BaseCausalLM
 from tokenspeed.runtime.models.base.decoder_layer import (
     capture_layer_input as _capture_layer_input,
@@ -875,7 +879,7 @@ class _RuntimeLongcatDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
-class _RuntimeLongcatModel(nn.Module):
+class _RuntimeLongcatModel(_AuxCaptureModelMixin, nn.Module):
     def __init__(
         self,
         config: _PretrainedConfig,
@@ -910,7 +914,8 @@ class _RuntimeLongcatModel(nn.Module):
             ]
         )
         self.norm = _RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.layers_to_capture: set[int] = set()
+        # EAGLE3/DFLASH taps: the input of each layer in layers_to_capture.
+        self.init_aux_capture()
 
     def forward(
         self,
@@ -928,17 +933,18 @@ class _RuntimeLongcatModel(nn.Module):
             hidden_states = self.embed_tokens(input_ids, query_shard=ctx.query_shard)
 
         residual = None
-        aux_hidden_states = [] if self.layers_to_capture else None
+        aux_hidden_states: list[torch.Tensor] = []
         layer = None
         for layer_id, layer in enumerate(self.layers):
-            capture = layer_id in self.layers_to_capture
+            taps = self.layer_taps(layer_id, aux_hidden_states)
             hidden_states, residual = layer(
                 positions,
                 hidden_states,
                 ctx,
                 residual,
-                aux_hidden_states=aux_hidden_states if capture else None,
+                aux_hidden_states=taps,
             )
+            self.hand_over_tap(layer_id, taps, ctx)
 
         if not ctx.forward_mode.is_idle() and layer is not None:
             hidden_states, _ = layer.final_norm_comm.final_norm(
@@ -947,12 +953,11 @@ class _RuntimeLongcatModel(nn.Module):
                 ctx,
                 self.norm,
             )
-        return hidden_states, aux_hidden_states
+        return hidden_states, self.aux_capture_output(aux_hidden_states)
 
 
-class LongcatFlashForCausalLM(_BaseCausalLM):
+class LongcatFlashForCausalLM(_AuxCaptureCausalLMMixin, _BaseCausalLM):
     model_cls = _RuntimeLongcatModel
-    supports_aux_capture = True
     # The MoE layers size their slots from the placement and route through
     # its tables; load_weights fills every placed replica.
     supports_expert_placement = True
@@ -995,15 +1000,6 @@ class LongcatFlashForCausalLM(_BaseCausalLM):
             if isinstance(layer.mlp, _RuntimeLongcatMoE):
                 return layer.mlp.expert_placement
         return None
-
-    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None):
-        self.require_aux_capture()
-        self.capture_aux_hidden_states = True
-        if layer_ids is None:
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = {2, num_layers // 2, num_layers - 3}
-        else:
-            self.model.layers_to_capture = {val + 1 for val in layer_ids}
 
     def get_param(self, params_dict, name):
         if name in params_dict:

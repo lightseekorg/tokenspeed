@@ -40,6 +40,7 @@ from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseDecoderLayer,
     BaseTransformerModel,
@@ -203,9 +204,8 @@ class LlamaModel(BaseTransformerModel):
     layer_cls = LlamaDecoderLayer
 
 
-class LlamaForCausalLM(BaseCausalLM):
+class LlamaForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = LlamaModel
-    supports_aux_capture = True
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.embed_tokens

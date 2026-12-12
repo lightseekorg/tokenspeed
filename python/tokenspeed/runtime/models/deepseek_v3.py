@@ -126,12 +126,15 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     bind_or_copy,
     default_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM
+from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
+    AuxCaptureModelMixin,
+    BaseCausalLM,
+)
 from tokenspeed.runtime.models.base.decoder_layer import (
     BaseDecoderLayer,
     capture_layer_input,
 )
-from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
 from tokenspeed.runtime.utils import (
     LazyValue,
@@ -2022,7 +2025,7 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         )
 
 
-class DeepseekV3Model(nn.Module):
+class DeepseekV3Model(AuxCaptureModelMixin, nn.Module):
     def __init__(
         self,
         config: PretrainedConfig,
@@ -2053,11 +2056,8 @@ class DeepseekV3Model(nn.Module):
             ]
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        # For EAGLE3 support: set of layer indices whose *input* hidden states
-        # are captured. Populated by set_eagle3_layers_to_capture().
-        self.layers_to_capture: set = set()
-        # DFLASH: each capture layer's positional tap index.
-        self._dflash_capture_idx_map: dict[int, int] = {}
+        # EAGLE3/DFLASH taps: the input of each layer in layers_to_capture.
+        self.init_aux_capture()
 
     def forward(
         self,
@@ -2071,34 +2071,26 @@ class DeepseekV3Model(nn.Module):
         else:
             hidden_states = self.embed_tokens(input_ids)
         residual = None
-        aux_hidden_states = [] if self.layers_to_capture else None
-        for i in range(len(self.layers)):
-            layer = self.layers[i]
-            capture = i in self.layers_to_capture
+        aux_hidden_states: list[torch.Tensor] = []
+        for i, layer in enumerate(self.layers):
+            taps = self.layer_taps(i, aux_hidden_states)
             hidden_states, residual = layer(
                 positions,
                 hidden_states,
                 ctx,
                 residual,
-                aux_hidden_states=aux_hidden_states if capture else None,
+                aux_hidden_states=taps,
             )
-            if capture and ctx.target_capture_sink is not None:
-                notify_target_capture(
-                    ctx.target_capture_sink,
-                    self._dflash_capture_idx_map,
-                    i,
-                    aux_hidden_states,
-                )
+            self.hand_over_tap(i, taps, ctx)
         if not ctx.forward_mode.is_idle():
             hidden_states, _ = layer.comm_manager.final_norm(
                 hidden_states, residual, ctx, self.norm
             )
-        return hidden_states, aux_hidden_states
+        return hidden_states, self.aux_capture_output(aux_hidden_states)
 
 
-class DeepseekV3ForCausalLM(BaseCausalLM):
+class DeepseekV3ForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = DeepseekV3Model
-    supports_aux_capture = True
     # Whether the checkpoint carries routed experts for this model's MoE layers.
     has_routed_experts = True
 
@@ -2114,37 +2106,6 @@ class DeepseekV3ForCausalLM(BaseCausalLM):
     @property
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
-
-    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None):
-        self.require_aux_capture()
-        # layer_ids are 0-indexed from the external API; +1 because a layer
-        # captures the residual entering it, so index i captures layer i-1's output.
-        if layer_ids is None:
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = {2, num_layers // 2, num_layers - 3}
-        else:
-            self.model.layers_to_capture = {val + 1 for val in layer_ids}
-
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
-        self.require_aux_capture()
-        # DFlash checkpoints name 0-indexed target layer outputs. A layer
-        # captures the residual entering it, so capture at i + 1 for layer i's output.
-        num_layers = len(self.model.layers)
-        if len(set(layer_ids)) != len(layer_ids):
-            raise ValueError("DFLASH target_layer_ids must be unique.")
-
-        invalid = [val for val in layer_ids if val < 0 or val + 1 >= num_layers]
-        if invalid:
-            raise ValueError(
-                "DFLASH target_layer_ids must map to capturable target layer "
-                f"outputs. Got invalid ids {invalid}; valid range is "
-                f"[0, {num_layers - 2}] for {num_layers} target layers."
-            )
-        self.model.layers_to_capture = {val + 1 for val in layer_ids}
-        self.model._dflash_capture_idx_map = {
-            layer_idx: i
-            for i, layer_idx in enumerate(sorted(self.model.layers_to_capture))
-        }
 
     def get_param(self, params_dict, name):
         if name in params_dict:
