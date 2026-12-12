@@ -71,6 +71,15 @@ BUILTIN_MODELS = {
     "GptOssForCausalLM": ImportRef(
         "tokenspeed.runtime.models.gpt_oss", "GptOssForCausalLM"
     ),
+    "HYV4FlashForCausalLM": ImportRef(
+        "tokenspeed.runtime.models.hy4_flash", "HYV4FlashForCausalLM"
+    ),
+    "HYV4FlashForCausalLMDFly": ImportRef(
+        "tokenspeed.runtime.models.hy4_flash_dfly", "HYV4FlashForCausalLMDFly"
+    ),
+    "HYV4FlashForConditionalGeneration": ImportRef(
+        "tokenspeed.runtime.models.hy4_flash", "HYV4FlashForConditionalGeneration"
+    ),
     "InklingForConditionalGeneration": ImportRef(
         "tokenspeed.runtime.models.inkling", "InklingForConditionalGeneration"
     ),

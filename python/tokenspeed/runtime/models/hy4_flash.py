@@ -60,7 +60,6 @@ from tokenspeed.runtime.configs.hy4_flash_config import (
 )
 from tokenspeed.runtime.configs.model_config import configure_dsa_attention
 from tokenspeed.runtime.configs.model_profile import ModelProfile
-from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.comm_ops import all_reduce
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -478,7 +477,9 @@ class HYV4FlashCompressedIndexer(nn.Module):
             grouped = torch.where(from_tail.unsqueeze(2), tail_keys, chunk_keys)
 
             # Group RoPE uses the 3D coordinates of slot 0 in each group.
-            tail_pos0 = group_pos0.index_select(0, pool_req_slots)  # [G, 3]
+            # When a group draws from the tail ring, its slot-0 position lives
+            # at tail_rows[:, 0] in this layer's ring buffer.
+            tail_pos0 = group_pos0[pool_req_slots, tail_rows[:, 0]]  # [G, 3]
             chunk_pos0 = positions_3d.index_select(1, plan.pool_chunk_src).transpose(
                 0, 1
             )  # [G, 3]
@@ -518,12 +519,11 @@ class HYV4FlashCompressedIndexer(nn.Module):
                     incoming_keys,
                     tail_token_keys[dst_slots, tail_idx],
                 )
-                starts_group = active & (torch.remainder(dst_pos, kpool) == 0)
                 incoming_pos = positions_3d.index_select(1, safe_src).transpose(0, 1)
-                group_pos0[dst_slots] = torch.where(
-                    starts_group.unsqueeze(-1),
+                group_pos0[dst_slots, tail_idx] = torch.where(
+                    active.unsqueeze(-1),
                     incoming_pos,
-                    group_pos0[dst_slots],
+                    group_pos0[dst_slots, tail_idx],
                 )
 
     def write_decode_cache(
@@ -565,6 +565,7 @@ class HYV4FlashCompressedIndexer(nn.Module):
         index_values, index_scales = pool.index_k_block_views(index_k_buf)
         index_rows_per_page = index_values.shape[1]
         kpool = self.index_kpool
+        pad_slot = tail_token_keys.shape[0] - 1
         tail_width = tail_token_keys.shape[1]
 
         keys_view = token_keys.view(num_reqs, q_len_per_req, self.head_dim)
@@ -576,29 +577,27 @@ class HYV4FlashCompressedIndexer(nn.Module):
             tok_pos = (seq_lens - q_len_per_req + step).clamp_min(0)
             valid_tok = (seq_lens - q_len_per_req + step) >= 0
             tail_col = torch.remainder(tok_pos, tail_width)
-            step_keys = keys_view[:, step, :].to(tail_token_keys.dtype)
-            # Only overwrite valid slots; padded graph rows have seq_len <= 0.
-            existing = tail_token_keys[req_slots, tail_col]
-            tail_token_keys[req_slots, tail_col] = torch.where(
-                valid_tok.unsqueeze(1), step_keys, existing
-            )
+            # Route padded CUDA-graph rows (valid_tok == False) to the reserved
+            # sentinel slot so they never alias or race with active slot 0.
+            safe_req_slots = torch.where(valid_tok, req_slots, pad_slot)
+            safe_tail_col = torch.where(valid_tok, tail_col, 0)
 
-            is_group_start = valid_tok & (torch.remainder(tok_pos, kpool) == 0)
+            step_keys = keys_view[:, step, :].to(tail_token_keys.dtype)
             step_pos = pos_view[:, :, step].transpose(0, 1)  # [num_reqs, 3]
-            group_pos0[req_slots] = torch.where(
-                is_group_start.unsqueeze(1), step_pos, group_pos0[req_slots]
-            )
+            tail_token_keys[safe_req_slots, safe_tail_col] = step_keys
+            group_pos0[safe_req_slots, safe_tail_col] = step_pos
 
             is_group_end = valid_tok & (torch.remainder(tok_pos, kpool) == (kpool - 1))
-            group_base = tok_pos - (kpool - 1)
+            group_base = (tok_pos - (kpool - 1)).clamp_min(0)
             gather_cols = torch.remainder(
                 group_base.unsqueeze(1) + group_offsets.unsqueeze(0), tail_width
             )
-            grouped = tail_token_keys[req_slots.unsqueeze(1), gather_cols]  # [R, 4, D]
+            grouped = tail_token_keys[safe_req_slots.unsqueeze(1), gather_cols]  # [R, 4, D]
             pooled = self.pool_groups(grouped)
-            pooled = self._rotate_trailing(
-                pooled, group_pos0[req_slots].transpose(0, 1)
-            )
+            # Read slot 0's 3D coordinates from the ring entry matching group_base
+            # so rejected speculative candidates cannot clobber open groups.
+            closed_group_pos0 = group_pos0[safe_req_slots, gather_cols[:, 0]]
+            pooled = self._rotate_trailing(pooled, closed_group_pos0.transpose(0, 1))
 
             pool_ids = torch.div(tok_pos, kpool, rounding_mode="floor")
             table_cols = torch.div(
@@ -768,6 +767,11 @@ class HYV4FlashAttention(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        if mapping.attn.dp_size > 1:
+            raise NotImplementedError(
+                "Hy4-flash LatentMoE does not yet support attention data parallelism "
+                "(dp_size > 1)"
+            )
         self.config = config
         self.layer_id = layer_id
         self.mapping = mapping
@@ -1108,7 +1112,9 @@ class HYV4FlashAttention(nn.Module):
         sinks = self.learnable_sink_param
         if selected is None:
             if isinstance(ctx.attn_backend, Hy4FlashCacheGroupRouter):
-                ctx.attn_backend.clear_shared_topk_slots_for_layer(self.layer_id)
+                ctx.attn_backend.clear_shared_prefill_topk_slots_for_layer(
+                    self.layer_id
+                )
             return self._forward_dense_prefill(
                 q=q,
                 latent_cache=latent_cache,
@@ -1121,7 +1127,9 @@ class HYV4FlashAttention(nn.Module):
 
         selected_slots, topk_lens, kv_seq_lens, max_seq_len = selected
         if isinstance(ctx.attn_backend, Hy4FlashCacheGroupRouter):
-            ctx.attn_backend.record_shared_topk_slots(self.layer_id, selected_slots)
+            ctx.attn_backend.record_shared_prefill_topk_slots(
+                self.layer_id, selected_slots
+            )
 
         absorbed_q, q_pe = self._absorb_query(q)
         rotated_q = self.attn_mqa.latent_prologue(
@@ -1519,6 +1527,11 @@ class HYV4FlashLatentMoE(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        if mapping.attn.dp_size > 1:
+            raise NotImplementedError(
+                "Hy4-flash LatentMoE does not yet support attention data parallelism "
+                "(dp_size > 1)"
+            )
         self.config = config
         self.layer_id = layer_id
         self.mapping = mapping
@@ -1552,14 +1565,6 @@ class HYV4FlashLatentMoE(nn.Module):
             swiglu_limit=config.swiglu_limit if use_clamped_swiglu else None,
             routing_mode="precomputed_topk",
         )
-        self.comm_manager = CommManager(
-            mapping=mapping,
-            layer_id=layer_id,
-            is_moe=True,
-            prev_is_moe=False,
-            dense_batch_invariant=False,
-            query_sharded=False,
-        )
         self.routed_expert_up_proj = ReplicatedLinear(
             config.routed_expert_hidden_size,
             config.hidden_size,
@@ -1585,6 +1590,7 @@ class HYV4FlashLatentMoE(nn.Module):
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
     ) -> torch.Tensor:
+        del ctx
         if hidden_states.shape[0] == 0:
             return hidden_states
         topk_weights, topk_ids = self.gate(hidden_states)
@@ -1594,12 +1600,19 @@ class HYV4FlashLatentMoE(nn.Module):
             topk_ids=topk_ids,
             router_logits=None,
         )
-        num_global_tokens, max_num_tokens_per_gpu = self.comm_manager.get_num_tokens(ctx)
+        # Rows are replicated across TP/EP ranks (dp_size == 1, no token scatter),
+        # so every rank dispatches all local_tokens rows into experts.
+        local_tokens = routed_in.shape[0]
+        num_global_tokens = (
+            local_tokens * self.mapping.moe.ep_size
+            if self.experts.supports_all_to_all_ep
+            else local_tokens
+        )
         routed_latent = self.experts(
             hidden_states=routed_in,
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
-            max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            max_num_tokens_per_gpu=local_tokens,
         )
         if (
             self.mapping.moe.tp_ep_size > 1
@@ -1716,6 +1729,10 @@ class HYV4FlashTextModel(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        if mapping.attn.dp_size > 1:
+            raise NotImplementedError(
+                "Hy4-flash does not yet support attention data parallelism (dp_size > 1)"
+            )
         self.config = config
         self.mapping = mapping
         self.hc_mult = config.hc_mult

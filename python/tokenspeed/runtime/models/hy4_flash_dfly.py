@@ -840,7 +840,12 @@ class HYV4FlashDFlyModel(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self.mapping = mapping
+        # Replicate draft MLP/attention layers under attention DP so idle DP
+        # ranks do not need to participate in cross-DP TP all-reduces.
+        draft_mapping = (
+            mapping.replicated_for_draft() if mapping.attn.dp_size > 1 else mapping
+        )
+        self.mapping = draft_mapping
         self.hidden_size = int(config.hidden_size)
         self.mask_token_id = int(config.mask_token_id)
 
@@ -873,7 +878,7 @@ class HYV4FlashDFlyModel(nn.Module):
                 HYV4FlashDFlyLayer(
                     config=config,
                     layer_id=layer_id,
-                    mapping=mapping,
+                    mapping=draft_mapping,
                     quant_config=quant_config,
                     prefix=add_prefix(str(layer_id), dfly_prefix),
                 )

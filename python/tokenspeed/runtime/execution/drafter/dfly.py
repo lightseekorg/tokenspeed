@@ -190,9 +190,10 @@ class DFly(BaseDrafter):
         *,
         global_num_decodes: list[int],
     ) -> list[list[int]]:
-        del global_num_tokens, global_num_decodes
-        # DFly2 runs one block forward of width verify_width per request.
-        return [[bs * self.verify_width for bs in global_bs]]
+        del global_num_tokens, global_bs, global_num_decodes
+        # HYV4FlashDFlyModel replicates its layers across attention DP ranks, so
+        # idle DP ranks participate in no cross-DP draft collectives.
+        return []
 
     def _project_step_logits(self, corrected_hidden: torch.Tensor) -> torch.Tensor:
         """Return one column per valid global token for both DFly selection modes."""
@@ -366,51 +367,109 @@ class DFly(BaseDrafter):
                 f"got {type(router).__name__}"
             )
         bs = base_ctx.bs
-        dense_slots: torch.Tensor | None = None
+        num_extends = base_ctx.num_extends
+        num_prefill_outputs = base_ctx.output_layout.num_prefill_outputs
+        num_decodes = bs - num_extends
+        prefill_tokens = base_ctx.input_num_tokens - num_decodes * self.verify_width
+
+        dense_extend_slots: torch.Tensor | None = None
+
+        def _get_dense_extend_slots() -> torch.Tensor:
+            nonlocal dense_extend_slots
+            if dense_extend_slots is None:
+                dsa_view = router.group_view("dsa", bs)
+                ext_page_table = dsa_view.page_table[:num_extends]
+                ext_ctx_lens = ctx_lens[:num_extends]
+                host_max_ctx = router.dsa_prefill_max_context_len(num_extends)
+                if host_max_ctx is not None:
+                    capped = min(host_max_ctx, self.target_index_topk)
+                elif ext_ctx_lens.device.type == "cpu":
+                    capped = min(
+                        int(ext_ctx_lens.max().item()) if num_extends > 0 else 0,
+                        self.target_index_topk,
+                    )
+                else:
+                    # Avoid GPU->CPU sync when host lengths are unavailable;
+                    # materialize_dense_context_slots masks slots >= ctx_lens to -1.
+                    capped = min(
+                        int(ext_page_table.shape[1])
+                        * int(dsa_view.kernel_page_size),
+                        self.target_index_topk,
+                    )
+                dense_extend_slots = materialize_dense_context_slots(
+                    ext_page_table,
+                    ext_ctx_lens.clamp(max=capped),
+                    page_size=dsa_view.kernel_page_size,
+                    max_ctx_len=capped,
+                )
+            return dense_extend_slots
+
         ctx_slots_per_layer: list[torch.Tensor] = []
         ctx_lens_per_layer: list[torch.Tensor] = []
 
         for idx_layer in self.target_index_layers:
-            shared_topk = router.get_shared_topk_slots(idx_layer)
-            if shared_topk is not None and shared_topk.shape[0] > 0:
-                selected = shared_topk.index_select(0, last_rows).to(torch.int32)
+            decode_topk = router.get_shared_topk_slots(idx_layer)
+            prefill_topk = router.get_shared_prefill_topk_slots(idx_layer)
+
+            if num_extends == 0:
+                # Pure decode (CUDA-graph safe, zero host sync): last_rows are decode-local.
+                if decode_topk is None or decode_topk.shape[0] == 0:
+                    raise RuntimeError(
+                        f"DFLY decode round missing recorded shared top-k slots for layer {idx_layer}"
+                    )
+                selected = decode_topk.index_select(0, last_rows).to(torch.int32)
                 valid_counts = (selected >= 0).sum(dim=-1, dtype=torch.int32)
                 ctx_slots_per_layer.append(selected)
                 ctx_lens_per_layer.append(valid_counts)
-            else:
-                # Eager extend fallback when prompt length <= index_topk took dense prefill.
-                if dense_slots is None:
-                    dsa_view = router.group_view("dsa", bs)
-                    host_max_ctx = (
-                        router.dsa_prefill_max_context_len(base_ctx.num_extends)
-                        if base_ctx.num_extends == bs
-                        else None
-                    )
-                    if host_max_ctx is not None:
-                        capped = min(host_max_ctx, self.target_index_topk)
-                    elif ctx_lens.device.type == "cpu":
-                        capped = min(
-                            int(ctx_lens.max().item()) if bs > 0 else 0,
-                            self.target_index_topk,
-                        )
-                    else:
-                        # Avoid GPU->CPU sync when host lengths are unavailable;
-                        # materialize_dense_context_slots masks slots >= ctx_lens to -1.
-                        capped = min(
-                            int(dsa_view.page_table.shape[1])
-                            * int(dsa_view.kernel_page_size),
-                            self.target_index_topk,
-                        )
-                    dense_slots = materialize_dense_context_slots(
-                        dsa_view.page_table,
-                        ctx_lens.clamp(max=capped),
-                        page_size=dsa_view.kernel_page_size,
-                        max_ctx_len=capped,
-                    )
-                ctx_slots_per_layer.append(dense_slots)
-                ctx_lens_per_layer.append(
-                    ctx_lens.clamp(max=dense_slots.shape[1]).to(torch.int32)
+                continue
+
+            if prefill_topk is not None and prefill_topk.shape[0] > 0:
+                ext_selected = torch.full(
+                    (num_extends, prefill_topk.shape[1]),
+                    -1,
+                    dtype=torch.int32,
+                    device=last_rows.device,
                 )
+                if num_prefill_outputs > 0:
+                    ext_selected[:num_prefill_outputs] = prefill_topk.index_select(
+                        0, last_rows[:num_prefill_outputs]
+                    ).to(torch.int32)
+                ext_counts = (ext_selected >= 0).sum(dim=-1, dtype=torch.int32)
+            else:
+                ext_selected = _get_dense_extend_slots()
+                ext_counts = ctx_lens[:num_extends].clamp(
+                    max=ext_selected.shape[1]
+                ).to(torch.int32)
+                if num_prefill_outputs < num_extends:
+                    ext_selected = ext_selected.clone()
+                    ext_selected[num_prefill_outputs:] = -1
+                    ext_counts = ext_counts.clone()
+                    ext_counts[num_prefill_outputs:] = 0
+
+            if num_decodes == 0:
+                ctx_slots_per_layer.append(ext_selected)
+                ctx_lens_per_layer.append(ext_counts)
+                continue
+
+            # Mixed extend + decode batch: decode_topk is indexed relative to prefill_tokens.
+            if decode_topk is None or decode_topk.shape[0] == 0:
+                raise RuntimeError(
+                    f"DFLY mixed round missing recorded decode top-k slots for layer {idx_layer}"
+                )
+            dec_local_rows = last_rows[num_extends:bs] - prefill_tokens
+            dec_selected = decode_topk.index_select(0, dec_local_rows).to(torch.int32)
+            dec_counts = (dec_selected >= 0).sum(dim=-1, dtype=torch.int32)
+
+            width = max(ext_selected.shape[1], dec_selected.shape[1])
+            combined = torch.full(
+                (bs, width), -1, dtype=torch.int32, device=last_rows.device
+            )
+            if ext_selected.shape[1] > 0:
+                combined[:num_extends, : ext_selected.shape[1]] = ext_selected
+            if dec_selected.shape[1] > 0:
+                combined[num_extends:bs, : dec_selected.shape[1]] = dec_selected
+            ctx_slots_per_layer.append(combined)
+            ctx_lens_per_layer.append(torch.cat((ext_counts, dec_counts), dim=0))
         return ctx_slots_per_layer, ctx_lens_per_layer
 
     @override

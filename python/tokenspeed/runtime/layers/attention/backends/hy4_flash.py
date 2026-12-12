@@ -55,6 +55,7 @@ class Hy4FlashCacheGroupRouter(CacheGroupRouter):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._hy4_shared_topk_slots: dict[int, torch.Tensor] = {}
+        self._hy4_shared_prefill_topk_slots: dict[int, torch.Tensor] = {}
 
     def leaf_for(self, layer) -> Hy4FlashDSABackend | Hy4FlashSWABackend:
         """Return the paged leaf serving ``layer``'s bound cache group."""
@@ -85,18 +86,32 @@ class Hy4FlashCacheGroupRouter(CacheGroupRouter):
         )
 
     def record_shared_topk_slots(self, layer_id: int, slots: torch.Tensor) -> None:
-        """Record the latest global KV slots selected by DSA layer ``layer_id``."""
+        """Record the latest decode global KV slots selected by DSA layer ``layer_id``."""
         self._hy4_shared_topk_slots[int(layer_id)] = slots
 
     def get_shared_topk_slots(self, layer_id: int) -> torch.Tensor | None:
-        """Return the most recently recorded global KV slots for ``layer_id``."""
+        """Return the most recently recorded decode global KV slots for ``layer_id``."""
         return self._hy4_shared_topk_slots.get(int(layer_id))
+
+    def record_shared_prefill_topk_slots(
+        self, layer_id: int, slots: torch.Tensor
+    ) -> None:
+        """Record the latest prefill global KV slots selected by DSA layer ``layer_id``."""
+        self._hy4_shared_prefill_topk_slots[int(layer_id)] = slots
+
+    def get_shared_prefill_topk_slots(self, layer_id: int) -> torch.Tensor | None:
+        """Return the most recently recorded prefill global KV slots for ``layer_id``."""
+        return self._hy4_shared_prefill_topk_slots.get(int(layer_id))
 
     def clear_shared_topk_slots(self) -> None:
         self._hy4_shared_topk_slots.clear()
+        self._hy4_shared_prefill_topk_slots.clear()
 
     def clear_shared_topk_slots_for_layer(self, layer_id: int) -> None:
         self._hy4_shared_topk_slots.pop(int(layer_id), None)
+
+    def clear_shared_prefill_topk_slots_for_layer(self, layer_id: int) -> None:
+        self._hy4_shared_prefill_topk_slots.pop(int(layer_id), None)
 
 
 class Hy4FlashDSABackend(DSABackend):
