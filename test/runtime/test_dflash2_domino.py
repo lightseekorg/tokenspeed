@@ -29,12 +29,6 @@ from unittest import mock
 import pytest
 import torch
 import torch.nn.functional as F
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
-
 from tokenspeed_kernel.ops.sampling.triton import domino_merge_pool, domino_shard_pool
 
 from tokenspeed.runtime.configs.model_config import _is_dflash2_mla
@@ -59,6 +53,12 @@ from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
+
 
 _CUDA_ONLY = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required"
@@ -249,7 +249,7 @@ def _reference_scores(
                 row_kv = [context[b, r, j].double() for r in rows]
                 context_keys = [
                     _rope(kv[:width].view(heads, dim), r - window)
-                    for r, kv in zip(rows, row_kv)
+                    for r, kv in zip(rows, row_kv, strict=True)
                 ]
                 context_values = [kv[width:].view(heads, dim) for kv in row_kv]
                 for s in range(2):
@@ -293,15 +293,15 @@ def _eager_case() -> tuple:
     with torch.no_grad():
         token_table = F.linear(embeddings, corrector.input_token.weight)
         hidden_query = F.linear(hidden, corrector.input_hidden.weight)
-    inputs = dict(
-        hidden=hidden,
-        hidden_query=hidden_query,
-        anchors=anchors,
-        token_table=token_table,
-        context_valid=context_valid,
-        base_scores=base_scores,
-        candidate_ids=candidate_ids,
-    )
+    inputs = {
+        "hidden": hidden,
+        "hidden_query": hidden_query,
+        "anchors": anchors,
+        "token_table": token_table,
+        "context_valid": context_valid,
+        "base_scores": base_scores,
+        "candidate_ids": candidate_ids,
+    }
     return corrector, embed_proj, embeddings, context, inputs, plan
 
 
@@ -395,16 +395,16 @@ def _fused_case(bs: int, num_slots: int, pool: int) -> SimpleNamespace:
     context_valid = torch.ones(bs, window, dtype=torch.bool)
     context_valid[1, :-8] = False
     context_valid[2] = False
-    reference = dict(
-        hidden=torch.randn(bs, num_slots, _FUSED_HIDDEN).bfloat16().float(),
-        anchors=torch.randint(_FUSED_VOCAB, (bs,)),
-        context=context.bfloat16().float(),
-        context_valid=context_valid,
-        base_scores=0.1 * torch.randn(bs, num_slots, pool),
-        candidate_ids=torch.stack(
+    reference = {
+        "hidden": torch.randn(bs, num_slots, _FUSED_HIDDEN).bfloat16().float(),
+        "anchors": torch.randint(_FUSED_VOCAB, (bs,)),
+        "context": context.bfloat16().float(),
+        "context_valid": context_valid,
+        "base_scores": 0.1 * torch.randn(bs, num_slots, pool),
+        "candidate_ids": torch.stack(
             [torch.randperm(_FUSED_VOCAB)[:pool] for _ in range(bs)]
         ),
-    )
+    }
     device = torch.device("cuda")
     gpu_corrector = copy.deepcopy(corrector).to(device, torch.bfloat16)
     gpu_head = copy.deepcopy(embed_proj).to(device, torch.bfloat16)
@@ -554,7 +554,10 @@ def _window(drafter: DFlash2Domino, slot: int, anchor: int) -> list:
     drafter.input_buffers.req_pool_indices_buf = torch.tensor([slot])
     drafter.block_positions_buf = torch.tensor([[anchor]])
     rows, valid = drafter._context_window(1)
-    return [float(row) if ok else None for row, ok in zip(rows.flatten(), valid[0])]
+    return [
+        float(row) if ok else None
+        for row, ok in zip(rows.flatten(), valid[0], strict=True)
+    ]
 
 
 def _truth(base: int, first: int, anchor: int, window: int) -> list:
@@ -590,7 +593,7 @@ def test_the_window_holds_exactly_the_committed_rows_before_each_block() -> None
     # row (-1) until a later block commits their positions.
     for accepted in ((0, 2), (3, 0), (1, 3), (3, 3), (2, 1)):
         requests = []
-        for slot, count in zip((0, 1), accepted):
+        for slot, count in zip((0, 1), accepted, strict=True):
             start = anchors[slot]
             row = [bases[slot] + start + t if t <= count else -1 for t in range(verify)]
             requests.append((slot, start, row))

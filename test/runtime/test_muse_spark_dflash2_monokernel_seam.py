@@ -33,7 +33,7 @@ from tokenspeed_kernel.platform import current_platform
 from transformers import PretrainedConfig
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -407,7 +407,7 @@ def test_the_draft_launches_in_serving_order_never_repeat_a_tag(monkeypatch) -> 
 
     with pytest.raises(RuntimeError, match="after the draft layers' launches"):
         state.run_head(hidden, first)
-    for verify in range(3):
+    for _verify in range(3):
         state.write_context(taps, positions, positions, Pool())
         with pytest.raises(RuntimeError, match="would repeat its launch's tag"):
             state.write_context(taps, positions, positions, Pool())

@@ -48,7 +48,9 @@ def _validate_config() -> None:
         raise RuntimeError("CUDA is required")
     if CU_SEQLENS[0] != 0:
         raise ValueError("CU_SEQLENS must start at 0")
-    if any(left > right for left, right in zip(CU_SEQLENS, CU_SEQLENS[1:])):
+    if any(
+        left > right for left, right in zip(CU_SEQLENS, CU_SEQLENS[1:], strict=False)
+    ):
         raise ValueError("CU_SEQLENS must be nondecreasing")
     if CU_SEQLENS[-1] > BUCKET_TOKENS:
         raise ValueError("the real-token count cannot exceed BUCKET_TOKENS")

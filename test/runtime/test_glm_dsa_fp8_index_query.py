@@ -64,7 +64,7 @@ Q_LEN = 4
 ROWS = REQUESTS * Q_LEN
 
 
-class _AfterTopK(Exception):
+class _AfterTopKError(Exception):
     """Raised by ``q_b_proj``, the first step past the decode top-k."""
 
 
@@ -115,7 +115,7 @@ def _decode_round(
         return None
 
     def q_b_proj(q_norm):
-        raise _AfterTopK
+        raise _AfterTopKError
 
     core = object.__new__(GlmDsaSparseAttentionMixin)
     core.attn_mqa = SimpleNamespace(layer_id=0)
@@ -157,7 +157,7 @@ def _decode_round(
         needs_pre_attn_all_gather=lambda: False,
     )
     hidden = torch.zeros(ROWS, 16, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(_AfterTopK):
+    with pytest.raises(_AfterTopKError):
         core.forward_dsa_core(
             positions,
             hidden,

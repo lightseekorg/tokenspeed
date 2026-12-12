@@ -1276,7 +1276,7 @@ class TestCacheArenaCopyBlocksCudaTest:
         arena = _arena("cuda")
         arena.buffer.fill_(7)
         state_pages = arena.plan.group("state").page_count
-        with pytest.raises((IndexError)):
+        with pytest.raises(IndexError):
             arena.copy_blocks(
                 {
                     "history": np.asarray([[1, 2]]),
@@ -1289,7 +1289,7 @@ class TestCacheArenaCopyBlocksCudaTest:
             arena.copy_blocks({"history": np.asarray([[2, 2]])})
         with pytest.raises((ValueError), match=("twice")):
             arena.copy_blocks({"history": np.asarray([[1, 3], [2, 3]])})
-        with pytest.raises((TypeError)):
+        with pytest.raises(TypeError):
             arena.copy_blocks({"history": np.asarray([1, 2])})
         torch.cuda.synchronize()
         assert bool((arena.buffer == 7).all())

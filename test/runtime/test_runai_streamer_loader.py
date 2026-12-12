@@ -202,7 +202,7 @@ class TestRunaiStreamerConfig:
             fall_back_to_pt=False,
         )
         with pytest.raises(ValueError, match="checkpoint_load_group"):
-            loader._get_weights_iterator(
+            _ = loader._get_weights_iterator(
                 source, None, (0, 1), Mapping(world_size=2, rank=0)
             ).weights
 
@@ -620,8 +620,7 @@ class TestRunaiStreamerMixedShardIterator:
 
             def get_tensors(self):
                 for uri in self._files:
-                    for k, v in shard_tensors_by_uri[uri].items():
-                        yield k, v
+                    yield from shard_tensors_by_uri[uri].items()
 
         fake_mod = types.ModuleType("runai_model_streamer")
         fake_mod.__version__ = "0.16.1"  # type: ignore[attr-defined]
@@ -753,11 +752,10 @@ class TestFilterAndSliceHelpers:
                 assert tuple(tensor_slice.get_shape()) == (8, 16)
                 assert torch.equal(tensor_slice[2:6, :], table[2:6, :])
 
-            with pytest.raises(FileNotFoundError):
-                with open_safetensors_slice(
-                    tmpdir, "missing.safetensors", "layers.1.engram.embed.weight"
-                ):
-                    pass
+            with pytest.raises(FileNotFoundError), open_safetensors_slice(
+                tmpdir, "missing.safetensors", "layers.1.engram.embed.weight"
+            ):
+                pass
 
 
 @pytest.mark.skipif(not RUNAI_AVAILABLE, reason="runai_model_streamer is not installed")
@@ -801,7 +799,9 @@ class TestRunaiStreamerLocalParity:
                 fall_back_to_pt=False,
             )
             mapping = Mapping(world_size=1, rank=0)
-            predicate = lambda name: name != "skip.table"
+
+            def predicate(name):
+                return name != "skip.table"
 
             ref_loader = DefaultModelLoader(
                 LoadConfig(

@@ -34,15 +34,6 @@ from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.workspace import register_workspace_region
 from transformers import PretrainedConfig
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
-
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
-
-from test.runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool
-from test.runtime.test_dflash_bitwise_draft import row_ordered_mm
-
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.model_runner import ModelRunner
@@ -52,6 +43,18 @@ from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.models.dflash import DFlashDraftModel
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
+
+from test.runtime.cache_pool_test_utils import (  # noqa: E402
+    make_mha_memory_plan,
+    make_pool,
+)
+from test.runtime.test_dflash_bitwise_draft import row_ordered_mm  # noqa: E402
 
 
 @contextlib.contextmanager
@@ -157,7 +160,7 @@ def test_context_write_preserves_scatter_only_pools():
                 plane.zero_()
         assert model._prepare_context_kv_projection()
         model.write_context_kv(x, positions, slots, pool, attn_backend=None)
-        for actual, wanted in zip(contents(pool), expected):
+        for actual, wanted in zip(contents(pool), expected, strict=True):
             assert torch.equal(
                 actual[slots].view(torch.uint8), wanted[slots].view(torch.uint8)
             )
@@ -197,7 +200,7 @@ def test_context_projection_allocation_failure_keeps_layerwise_path(monkeypatch)
         expected = contents(pool)
         assert model._prepare_context_kv_projection()
         model.write_context_kv(x, positions, slots, pool, attn_backend=None)
-        for actual, wanted in zip(contents(pool), expected):
+        for actual, wanted in zip(contents(pool), expected, strict=True):
             assert torch.equal(
                 actual[slots].view(torch.uint8), wanted[slots].view(torch.uint8)
             )
@@ -231,7 +234,7 @@ def test_context_projection_and_refresh_preserve_cache_bits(bias, dtype, cache_d
         model.write_context_kv(x, positions, slots, pool, attn_backend=None)
         assert all(
             torch.equal(a.view(torch.uint8), b.view(torch.uint8))
-            for a, b in zip(contents(pool), expected)
+            for a, b in zip(contents(pool), expected, strict=True)
         )
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -262,7 +265,7 @@ def test_context_projection_and_refresh_preserve_cache_bits(bias, dtype, cache_d
             graph.replay()
             assert all(
                 torch.equal(a.view(torch.uint8), b.view(torch.uint8))
-                for a, b in zip(contents(pool), expected)
+                for a, b in zip(contents(pool), expected, strict=True)
             ), iteration
 
 
@@ -292,7 +295,7 @@ def test_context_rope_write_changes_rows_without_recompiling():
                 )
                 assert all(
                     torch.equal(a.view(torch.uint8), b.view(torch.uint8))
-                    for a, b in zip(contents(pool), expected)
+                    for a, b in zip(contents(pool), expected, strict=True)
                 )
 
 
@@ -356,7 +359,7 @@ def memory_check():
             actual = [p.cpu() for layer in range(2) for p in pool.get_kv_buffer(layer)]
             assert all(
                 torch.equal(a.view(torch.uint8), b.view(torch.uint8))
-                for a, b in zip(actual, expected)
+                for a, b in zip(actual, expected, strict=True)
             )
         register_workspace_region(None)
 

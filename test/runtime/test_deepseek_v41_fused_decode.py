@@ -414,6 +414,7 @@ def test_fused_decode_matches_canonical_and_keeps_prefill_weights(
             attn.wo_a_scales,
         ),
         canonical,
+        strict=True,
     ):
         _assert_bitwise(actual, expected)
 
@@ -493,6 +494,7 @@ def test_fused_decode_graph_sees_in_place_weight_refresh(pdl_for_fp8_gemm):
             fresh.fused_wo_a_weight,
             fresh.fused_wo_a_scales,
         ),
+        strict=True,
     ):
         _assert_bitwise(updated, independently_prepared)
     backend.refresh_decode_metadata(
@@ -564,6 +566,7 @@ def test_unsupported_fused_geometry_falls_back_to_plain_decode(
             attn.wo_a_scales,
         ),
         canonical,
+        strict=True,
     ):
         _assert_bitwise(actual, expected)
 

@@ -49,9 +49,9 @@ import pytest
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
-from tokenspeed.runtime.engine import rank_setup  # noqa: E402
+from tokenspeed.runtime.engine import rank_setup
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 

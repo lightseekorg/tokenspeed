@@ -313,7 +313,7 @@ class TestLocalPagesTest:
         assert ({group: pages.tolist() for group, pages in translated.items()}) == (
             {"sharded": [1, 2, 4], "replicated": [1, 4]}
         )
-        with pytest.raises((IndexError)):
+        with pytest.raises(IndexError):
             local_pages_by_group({"replicated": [5]}, contract=contract, rank=0)
 
 
@@ -348,20 +348,20 @@ class TestConfigurationTest:
         )
 
     def _config(self, **overrides) -> AttnConfig:
-        fields = dict(
-            device="cpu",
-            dtype=torch.bfloat16,
-            kv_cache_dtype=torch.bfloat16,
-            kv_cache_quant_method="none",
-            kernel_page_size=64,
-            context_len=4096,
-            max_bs=4,
-            max_resident_requests=4,
-            kvp_size=2,
-            kvp_rank=0,
-            kvp_group=(0, 1),
-            components=(self._component("tokenspeed_mla"),),
-        )
+        fields = {
+            "device": "cpu",
+            "dtype": torch.bfloat16,
+            "kv_cache_dtype": torch.bfloat16,
+            "kv_cache_quant_method": "none",
+            "kernel_page_size": 64,
+            "context_len": 4096,
+            "max_bs": 4,
+            "max_resident_requests": 4,
+            "kvp_size": 2,
+            "kvp_rank": 0,
+            "kvp_group": (0, 1),
+            "components": (self._component("tokenspeed_mla"),),
+        }
         fields.update(overrides)
         return AttnConfig(**fields)
 

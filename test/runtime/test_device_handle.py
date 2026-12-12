@@ -87,7 +87,7 @@ from tokenspeed.runtime.multimodal.inputs import (
     MultimodalInputs,
     multimodal_context_for_forward,
 )
-from tokenspeed.runtime.pd.host_peer import build_host_peer  # noqa: E402
+from tokenspeed.runtime.pd.host_peer import build_host_peer
 
 register_cuda_ci(est_time=20, suite="runtime-2gpu", exclusive_group="process-groups")
 
@@ -137,10 +137,10 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
 
     events = []
 
-    class FinalCapture(Exception):
+    class FinalCaptureError(Exception):
         pass
 
-    class WarmupFailure(Exception):
+    class WarmupFailureError(Exception):
         pass
 
     class Executor:
@@ -159,7 +159,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
             if self.generation:
                 assert not torch.is_grad_enabled()
             if self.generation and warmup_fails:
-                raise WarmupFailure("rebound initialization failed")
+                raise WarmupFailureError("rebound initialization failed")
 
         def autotune(self, *, keep_loaded_tactics):
             assert not keep_loaded_tactics
@@ -186,7 +186,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
         def capture_graphs(self, *, entries, observer):
             events.append(("capture", self.generation, entries))
             if entries is None:
-                raise FinalCapture
+                raise FinalCaptureError
 
     model = SimpleNamespace(
         model=torch.nn.Module(),
@@ -286,7 +286,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
         device="cuda",
         speculative_algorithm=algorithm,
     )
-    failure = WarmupFailure if warmup_fails else FinalCapture
+    failure = WarmupFailureError if warmup_fails else FinalCaptureError
     with pytest.raises(failure):
         device.build_device_side(
             server_args=args,
@@ -983,7 +983,7 @@ def test_a_peer_pins_the_retracted_endpoints_only_behind_their_commit(wire_ops):
             submit_load_backs=lambda ops, *, prerequisite_stream: trace.append(
                 "load_backs"
             ),
-            poll_results=lambda: [],
+            poll_results=list,
         ),
         fence_l2_transfers_before_forward=False,
     )

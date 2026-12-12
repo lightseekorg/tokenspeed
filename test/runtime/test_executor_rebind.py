@@ -30,8 +30,8 @@ from unittest.mock import Mock
 
 # Executed as a script by run_ci_suite: the test dir must be importable.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import pytest  # noqa: E402
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+import pytest
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 

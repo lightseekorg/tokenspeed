@@ -28,7 +28,7 @@ import torch
 from tokenspeed_kernel.platform import current_platform
 
 # Imported for register_backend() side effects; no symbols are referenced.
-import tokenspeed.runtime.layers.attention.backends.paged.mha  # noqa: F401
+import tokenspeed.runtime.layers.attention.backends.paged.mha
 import tokenspeed.runtime.layers.attention.backends.paged.mla  # noqa: F401
 from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig

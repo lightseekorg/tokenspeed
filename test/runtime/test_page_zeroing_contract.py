@@ -18,11 +18,11 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
 
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
 )
 
@@ -63,7 +63,7 @@ class TestZeroCachePagesContractTest:
                     types.SimpleNamespace(group_id=group_id, shard_count=1)
                     for group_id in cls._GROUPS
                 ),
-                virtual_block_counts={group_id: 64 for group_id in cls._GROUPS},
+                virtual_block_counts=dict.fromkeys(cls._GROUPS, 64),
             ),
             _cache_kvp_rank=0,
         )
@@ -111,7 +111,7 @@ class TestZeroCachePagesContractTest:
     def test_state_aliasing_pool_without_impl_fails_loudly(self):
         # Declares it needs zeroing but forgot to implement it -> tripwire.
         pool = types.SimpleNamespace(requires_page_zeroing=True)
-        with pytest.raises((RuntimeError)):
+        with pytest.raises(RuntimeError):
             self._call(pool, [1, 2, 3])
 
     def test_pool_with_impl_is_invoked(self):
@@ -148,7 +148,7 @@ class TestZeroCachePagesContractTest:
             requires_page_zeroing=True,
             zero_new_blocks=lambda pages: None,
         )
-        with pytest.raises((IndexError)):
+        with pytest.raises(IndexError):
             self._call(pool, {"full": [64]})
 
     def test_stateful_draft_pool_zeros_its_group_subset(self):

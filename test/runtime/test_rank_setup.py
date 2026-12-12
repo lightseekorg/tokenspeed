@@ -40,7 +40,7 @@ import huggingface_hub.constants
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -51,8 +51,6 @@ from test.runtime.cache_pool_test_utils import (  # noqa: E402
     specs_for_layers,
 )
 
-import tokenspeed.runtime.engine.rank_setup as rank_setup  # noqa: E402
-import tokenspeed.runtime.engine.scheduler_utils as scheduler_utils  # noqa: E402
 from tokenspeed.runtime.cache.l3.config import StorageRuntimeConfig  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.engine.rank_setup import (  # noqa: E402
@@ -338,31 +336,31 @@ def test_config_builder_refuses_conflicting_prefill_selectors(policy):
 
 
 def test_make_config_requires_and_maps_the_host_write_policy():
-    fields = dict(
-        prefix_cache_evict_policy="lru",
-        prefix_cache_gds_prefill_cost=None,
-        prefix_cache_gds_disk_block_costs=(),
-        evict_host_tail_checkpoints_first=False,
-        num_device_pages=32,
-        max_scheduled_tokens=64,
-        max_batch_size=8,
-        max_resident_requests=8,
-        prefix_granularity=2,
-        num_host_pages=0,
-        disable_l2_cache=True,
-        enable_l3_storage=False,
-        role="fused",
-        num_snapshot_pages=1,
-        host_group_packing=(),
-        max_retracted_requests=0,
-        storage_config=None,
-        num_disk_pages=0,
-        disk_config=None,
-        prefill_decode_interval=0,
-        prefill_decode_min_interval=0,
-        max_consecutive_prefill_rounds=0,
-        prefill_interval_min_decoding=0,
-    )
+    fields = {
+        "prefix_cache_evict_policy": "lru",
+        "prefix_cache_gds_prefill_cost": None,
+        "prefix_cache_gds_disk_block_costs": (),
+        "evict_host_tail_checkpoints_first": False,
+        "num_device_pages": 32,
+        "max_scheduled_tokens": 64,
+        "max_batch_size": 8,
+        "max_resident_requests": 8,
+        "prefix_granularity": 2,
+        "num_host_pages": 0,
+        "disable_l2_cache": True,
+        "enable_l3_storage": False,
+        "role": "fused",
+        "num_snapshot_pages": 1,
+        "host_group_packing": (),
+        "max_retracted_requests": 0,
+        "storage_config": None,
+        "num_disk_pages": 0,
+        "disk_config": None,
+        "prefill_decode_interval": 0,
+        "prefill_decode_min_interval": 0,
+        "max_consecutive_prefill_rounds": 0,
+        "prefill_interval_min_decoding": 0,
+    }
     # Keyword-only and required, with or without a Host tier.
     with pytest.raises(TypeError, match="host_write_policy"):
         make_config(**fields)
@@ -1329,32 +1327,32 @@ def test_the_prefill_chunk_yield_is_refused_where_it_cannot_run(flags, match):
 
 
 def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
-    fields = dict(
-        prefix_cache_evict_policy="lru",
-        prefix_cache_gds_prefill_cost=None,
-        prefix_cache_gds_disk_block_costs=(),
-        evict_host_tail_checkpoints_first=False,
-        num_device_pages=32,
-        max_scheduled_tokens=64,
-        max_batch_size=8,
-        max_resident_requests=8,
-        prefix_granularity=2,
-        num_host_pages=0,
-        disable_l2_cache=True,
-        enable_l3_storage=False,
-        role="prefill",
-        num_snapshot_pages=1,
-        host_group_packing=(),
-        max_retracted_requests=0,
-        storage_config=None,
-        num_disk_pages=0,
-        disk_config=None,
-        host_write_policy="write_through",
-        prefill_decode_interval=0,
-        prefill_decode_min_interval=0,
-        max_consecutive_prefill_rounds=0,
-        prefill_interval_min_decoding=0,
-    )
+    fields = {
+        "prefix_cache_evict_policy": "lru",
+        "prefix_cache_gds_prefill_cost": None,
+        "prefix_cache_gds_disk_block_costs": (),
+        "evict_host_tail_checkpoints_first": False,
+        "num_device_pages": 32,
+        "max_scheduled_tokens": 64,
+        "max_batch_size": 8,
+        "max_resident_requests": 8,
+        "prefix_granularity": 2,
+        "num_host_pages": 0,
+        "disable_l2_cache": True,
+        "enable_l3_storage": False,
+        "role": "prefill",
+        "num_snapshot_pages": 1,
+        "host_group_packing": (),
+        "max_retracted_requests": 0,
+        "storage_config": None,
+        "num_disk_pages": 0,
+        "disk_config": None,
+        "host_write_policy": "write_through",
+        "prefill_decode_interval": 0,
+        "prefill_decode_min_interval": 0,
+        "max_consecutive_prefill_rounds": 0,
+        "prefill_interval_min_decoding": 0,
+    }
     assert make_config(**fields).prefill_chunk_yield_tokens == 0
     assert (
         make_config(**fields, prefill_chunk_yield_tokens=16).prefill_chunk_yield_tokens
@@ -1469,13 +1467,16 @@ def test_a_draft_inside_the_target_checkpoint_shares_its_revision(offline_hub):
     [
         # The draft is the target checkpoint.
         (
-            dict(speculative_algorithm="EAGLE3", speculative_draft_model_path="org/t"),
+            {
+                "speculative_algorithm": "EAGLE3",
+                "speculative_draft_model_path": "org/t",
+            },
             "target checkpoint",
         ),
         # No draft model is loaded at all.
         ({}, "no draft model is set"),
         (
-            dict(speculative_algorithm="DUMMY", speculative_num_draft_tokens=4),
+            {"speculative_algorithm": "DUMMY", "speculative_num_draft_tokens": 4},
             "no draft model is set",
         ),
     ],

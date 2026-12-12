@@ -909,7 +909,9 @@ def test_the_last_layer_tap_is_the_final_norm_residual() -> None:
     # layer's output to its input stream: (2 + 2) + 3.
     expected = [torch.full_like(embeds, 2.0), torch.full_like(embeds, 7.0)]
     assert [idx for idx, _ in sink.seen] == [0, 1]
-    for (_, seen), tap, want in zip(sink.seen, aux_hidden_states, expected):
+    for (_, seen), tap, want in zip(
+        sink.seen, aux_hidden_states, expected, strict=True
+    ):
         torch.testing.assert_close(seen, want, atol=0, rtol=0)
         torch.testing.assert_close(tap, want, atol=0, rtol=0)
 

@@ -40,7 +40,7 @@ from tokenspeed_kernel.signature import format_signatures
 from transformers import PretrainedConfig
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
@@ -290,10 +290,11 @@ def _written_rows(drafter: DFlash, count: int, *, decode_only: bool):
     # Hand both writes the same projected context rows: only the K|V write differs.
     model.project_target_hidden = lambda _taps: rows
     drafter._write_native_cache(taps, positions, slots, decode_only=decode_only)
+
     # [layers, pages * page rows, heads, dim]: every row written, not only page 0.
-    flat = (
-        lambda planes: torch.stack(planes).flatten(1, 2)[:, :count].clone()
-    )  # noqa: E731
+    def flat(planes):
+        return torch.stack(planes).flatten(1, 2)[:, :count].clone()
+
     return flat(pool.k), flat(pool.v)
 
 
@@ -587,9 +588,9 @@ def test_a_batch_invariant_draft_builds(flag) -> None:
 @pytest.mark.parametrize(
     "change,reason",
     [
-        (dict(layer_types=["full_attention", "sliding_attention"]), "layer_types"),
-        (dict(layer_types=None), "layer_types"),
-        (dict(attention_method="mla"), "mla=True"),
+        ({"layer_types": ["full_attention", "sliding_attention"]}, "layer_types"),
+        ({"layer_types": None}, "layer_types"),
+        ({"attention_method": "mla"}, "mla=True"),
     ],
     ids=["a full-attention layer", "no layer types", "mla"],
 )
@@ -629,9 +630,12 @@ def test_another_layer_class_stops_the_launch(flag) -> None:
     class Other(DFlashDraftModel):
         decoder_layer_cls = OtherLayer
 
-    with pytest.raises(ValueError, match="OtherLayer"):
-        with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
-            Other(_config(), Mapping(rank=0, world_size=1))
+    with (
+        pytest.raises(ValueError, match="OtherLayer"),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        Other(_config(), Mapping(rank=0, world_size=1))
 
 
 # ---------------------------------------------------------------------------

@@ -471,7 +471,7 @@ def test_sharded_index_write_and_read_use_local_storage(
 ):
     """Virtual IDs exceed each rank's capacity; replicated addressing fails."""
 
-    class ReachedIndexer(Exception):
+    class ReachedIndexerError(Exception):
         pass
 
     subpages = block_size // 128
@@ -501,7 +501,7 @@ def test_sharded_index_write_and_read_use_local_storage(
         # independently for every owner.
 
         class Kernels:
-            def scatter(self, rows, destination, locations):
+            def scatter(self, rows, destination, locations, *, cache=cache, rank=rank):
                 assert int(locations.max()) < cache.shape[0]
                 virtual_blocks = slots // block_size
                 owners = (virtual_blocks > 0) & ((virtual_blocks - 1) % degree == rank)
@@ -510,10 +510,10 @@ def test_sharded_index_write_and_read_use_local_storage(
                 destination.view_as(cache)[locations[valid]] = rows[valid]
 
             def index_partial(self, *args, **kwargs):
-                raise ReachedIndexer
+                raise ReachedIndexerError
 
             def index(self, *args):
-                raise ReachedIndexer
+                raise ReachedIndexerError
 
         backend = _fused_backend(monkeypatch, 8, degree=degree, heads=64, rank=rank)
         backend._indexer_spec.index_head_dim = 8
@@ -521,23 +521,25 @@ def test_sharded_index_write_and_read_use_local_storage(
         backend._decode._decode_indexer = _cpu_indexer(Kernels())
         backend._decode._dcp = dcp
         backend._decode.placement = placement
-        monkeypatch.setattr(backend, "cache_placement", lambda layer: placement)
-        with pytest.raises(ReachedIndexer):
+        monkeypatch.setattr(
+            backend, "cache_placement", lambda layer, *, placement=placement: placement
+        )
+        with pytest.raises(ReachedIndexerError):
             _selection_for_test(
                 backend,
                 torch.zeros(8, 1, 8),
                 SimpleNamespace(layer_id=0),
                 slots,
-                SimpleNamespace(get_component=lambda *args: cache),
+                SimpleNamespace(get_component=lambda *args, cache=cache: cache),
                 lengths,
                 table,
-                dict(
-                    index_key=keys,
-                    index_query=None,
-                    index_weights=None,
-                    index_init_tokens=131,
-                    index_local_tokens=129,
-                ),
+                {
+                    "index_key": keys,
+                    "index_query": None,
+                    "index_weights": None,
+                    "index_init_tokens": 131,
+                    "index_local_tokens": 129,
+                },
                 width=1,
                 fused=False,
             )
@@ -771,8 +773,8 @@ def _collective_dsa_worker(rank, rendezvous):
                 index_cache = torch.zeros(8, 128, 1, 128, dtype=torch.bfloat16)
                 kv_cache = torch.zeros(8, 128, 1, 576, dtype=torch.bfloat16)
                 pool = SimpleNamespace(
-                    get_component=lambda *args: index_cache,
-                    get_key_buffer=lambda *args: kv_cache,
+                    get_component=lambda *args, index_cache=index_cache: index_cache,
+                    get_key_buffer=lambda *args, kv_cache=kv_cache: kv_cache,
                 )
                 selection = _selection_for_test(
                     backend,
@@ -782,13 +784,13 @@ def _collective_dsa_worker(rank, rendezvous):
                     pool,
                     torch.full((rows,), 128, dtype=torch.int32),
                     torch.ones(rows, 1, dtype=torch.int32),
-                    dict(
-                        index_query=None,
-                        index_weights=None,
-                        index_init_tokens=0,
-                        index_local_tokens=0,
-                        index_cache_written=True,
-                    ),
+                    {
+                        "index_query": None,
+                        "index_weights": None,
+                        "index_init_tokens": 0,
+                        "index_local_tokens": 0,
+                        "index_cache_written": True,
+                    },
                     width=1,
                     fused=False,
                 )
@@ -933,14 +935,14 @@ def test_fused_dsa_uses_registered_outputs_and_merges_lse(
         pool,
         torch.full((rows,), 128, dtype=torch.int32),
         torch.ones(rows, 1, dtype=torch.int32),
-        dict(
-            index_query=None,
-            index_weights=None,
-            index_init_tokens=0,
-            index_local_tokens=0,
-            index_cache_written=True,
-            packed_query=packed_query,
-        ),
+        {
+            "index_query": None,
+            "index_weights": None,
+            "index_init_tokens": 0,
+            "index_local_tokens": 0,
+            "index_cache_written": True,
+            "packed_query": packed_query,
+        },
         width=1,
         fused=True,
     )
@@ -1236,13 +1238,13 @@ def _cache_step_inputs(backend, pool, consumer, *, rows, layer_id, batch):
     # The real MLA prologue owns KV. Its CPU stand-in lands before attention,
     # while the real Ascend backend writes the index cache a chunk at a time.
     pool.kv[layer_id].fill_(batch + layer_id + 1)
-    inputs = dict(
-        index_query=torch.zeros(rows, 1, 2),
-        index_key=index_key,
-        index_weights=torch.ones(rows, 1),
-        index_init_tokens=0,
-        index_local_tokens=0,
-    )
+    inputs = {
+        "index_query": torch.zeros(rows, 1, 2),
+        "index_key": index_key,
+        "index_weights": torch.ones(rows, 1),
+        "index_init_tokens": 0,
+        "index_local_tokens": 0,
+    }
     return query, slots, inputs, expected
 
 
@@ -1547,7 +1549,7 @@ def test_decode_rejects_mismatched_prolog_before_cache_write(
 def test_decode_grouped_indexer_preserves_policy_and_each_causal_end(
     monkeypatch, width
 ):
-    class ReachedIndexer(Exception):
+    class ReachedIndexerError(Exception):
         pass
 
     initial, window = 130, 129
@@ -1582,13 +1584,13 @@ def test_decode_grouped_indexer_preserves_policy_and_each_causal_end(
                     ),
                 )
             )
-            raise ReachedIndexer
+            raise ReachedIndexerError
 
     backend = _fused_backend(monkeypatch, width, degree=2, rank=1, heads=64)
     backend._decode._decode_indexer = _cpu_indexer(Indexer())
     table = torch.tensor([[1, 2, 3]], dtype=torch.int32)
     cache = torch.zeros(9, 128, 1, 128)
-    with pytest.raises(ReachedIndexer):
+    with pytest.raises(ReachedIndexerError):
         _selection_for_test(
             backend,
             torch.zeros(width, 32, 576),
@@ -1597,19 +1599,22 @@ def test_decode_grouped_indexer_preserves_policy_and_each_causal_end(
             SimpleNamespace(get_component=lambda *args: cache),
             torch.tensor([260], dtype=torch.int32),
             table,
-            dict(
-                index_query=None,
-                index_weights=None,
-                index_cache_written=True,
-                index_init_tokens=initial,
-                index_local_tokens=window,
-            ),
+            {
+                "index_query": None,
+                "index_weights": None,
+                "index_cache_written": True,
+                "index_init_tokens": initial,
+                "index_local_tokens": window,
+            },
             width=width,
             fused=False,
         )
     ends, lengths, prefix, recent, visible = records[0]
     causal = list(range(261 - width, 261))
-    owned = lambda n: sum(128 <= p < 256 for p in range(n))
+
+    def owned(n):
+        return sum(128 <= p < 256 for p in range(n))
+
     assert ends.tolist() == [width]
     assert lengths.tolist() == [owned(causal[-1])]
     assert prefix.tolist() == [owned(min(initial, causal[-1]))]

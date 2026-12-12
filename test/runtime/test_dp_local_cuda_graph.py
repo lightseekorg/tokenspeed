@@ -26,11 +26,6 @@ from types import SimpleNamespace
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -40,6 +35,11 @@ from tokenspeed.runtime.execution.forward_step import (
     get_batch_sizes_to_capture,
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 def test_drafter_refuses_an_unsupported_local_graph_scope():

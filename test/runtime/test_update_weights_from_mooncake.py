@@ -34,6 +34,7 @@ import os
 import sys
 from multiprocessing import Pipe
 from types import ModuleType, SimpleNamespace
+from typing import ClassVar
 from unittest import mock
 
 import pytest
@@ -41,7 +42,7 @@ import torch
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -54,7 +55,6 @@ from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromMooncakeReqInput,
 )
-from tokenspeed.runtime.execution import model_runner as runner_module  # noqa: E402
 from tokenspeed.runtime.execution.ascend_memory_saver_device import (  # noqa: E402
     AscendMemorySaverDeviceHandle,
 )
@@ -177,7 +177,7 @@ class _FakeSdk(ModuleType):
         self.partial = False
 
         class EngineType:
-            members = {"FLUENT_LLM": "fluent-llm"}
+            members: ClassVar[dict[str, str]] = {"FLUENT_LLM": "fluent-llm"}
 
             def __class_getitem__(cls, name):
                 return cls.members[name]
@@ -321,15 +321,15 @@ def _runner(server_args, global_rank=3, is_draft_worker=False):
 
 
 def _model_update_args(**overrides):
-    args = dict(
-        peer_prefix_port=None,
-        load_format="auto",
-        enable_memory_saver=False,
-        model_update_config=json.dumps(_CONFIG),
-        model_update_sdk_module="fake_model_updater",
-        model_update_engine_type="fluent_llm",
-        model_update_draft_weights="retain",
-    )
+    args = {
+        "peer_prefix_port": None,
+        "load_format": "auto",
+        "enable_memory_saver": False,
+        "model_update_config": json.dumps(_CONFIG),
+        "model_update_sdk_module": "fake_model_updater",
+        "model_update_engine_type": "fluent_llm",
+        "model_update_draft_weights": "retain",
+    }
     args.update(overrides)
     return SimpleNamespace(**args)
 

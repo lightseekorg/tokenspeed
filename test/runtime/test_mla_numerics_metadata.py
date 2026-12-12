@@ -30,11 +30,6 @@ from pathlib import Path
 import pytest
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.paged.mla import (
     MLAAttnBackend,
@@ -46,6 +41,11 @@ from tokenspeed.runtime.layers.attention.backends.support import (
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 @pytest.fixture(autouse=True)
@@ -233,16 +233,16 @@ def test_planned_attention_executes_the_same_query_in_both_phases(
     cache = torch.randn(1, 64, 1, 576, device="cuda", dtype=torch.bfloat16) * 0.1
     pages = torch.zeros(1, 1, device="cuda", dtype=torch.int32)
     lengths = torch.tensor([5], device="cuda", dtype=torch.int32)
-    common = dict(
-        kv_cache=cache,
-        page_table=pages,
-        cache_seqlens=lengths,
-        max_seqlen_k=64,
-        qk_nope_head_dim=128,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        softmax_scale=192**-0.5,
-    )
+    common = {
+        "kv_cache": cache,
+        "page_table": pages,
+        "cache_seqlens": lengths,
+        "max_seqlen_k": 64,
+        "qk_nope_head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "softmax_scale": 192**-0.5,
+    }
     extended = mla_extend_with_kvcache(
         q=q,
         cu_seqlens_q=torch.tensor([0, 1], device="cuda", dtype=torch.int32),

@@ -15,6 +15,12 @@ import os
 import sys
 
 import pytest
+import torch
+
+from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
+    GroupTableSpec,
+    GroupTableStacks,
+)
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -22,12 +28,6 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
-import torch
-
-from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
-    GroupTableSpec,
-    GroupTableStacks,
-)
 
 G0, G1, G2 = "grain_equal", "grain_half", "grain_quarter"
 
@@ -98,7 +98,9 @@ class TestUnpackKernelParityTest:
                 # Sentinel residue: both paths must overwrite/zero the same cells.
                 stacks_cuda.tables.fill_(99)
                 stacks_ref.tables.fill_(99)
-                stacks_cuda.fill(bs, actual_bs, dict(zip((G0, G1, G2), srcs)))
+                stacks_cuda.fill(
+                    bs, actual_bs, dict(zip((G0, G1, G2), srcs, strict=True))
+                )
                 stacks_ref._fill_torch(bs, actual_bs, srcs)
                 torch.testing.assert_close(
                     stacks_cuda.tables[:, :bs], stacks_ref.tables[:, :bs]
@@ -109,7 +111,7 @@ class TestUnpackKernelParityTest:
         stacks = _stacks("cuda")
         srcs = [torch.ones((2, 3), dtype=torch.int32, device="cuda") for _ in range(3)]
         srcs[1][0, 0] = 0
-        stacks.fill(2, 2, dict(zip((G0, G1, G2), srcs)))
+        stacks.fill(2, 2, dict(zip((G0, G1, G2), srcs, strict=True)))
         assert stacks.table(G1, 2)[0].tolist() == [0, 0, 4, 5, 4, 5] + [0] * 7
         # Ratio 4 group: raw page 1 -> kernel pages 4..7, truncated to width 5.
         assert (stacks.table(G2, 2)[0].tolist()) == ([4, 5, 6, 7, 4])

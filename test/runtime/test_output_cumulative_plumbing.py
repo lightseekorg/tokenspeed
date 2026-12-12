@@ -26,13 +26,13 @@ from pathlib import Path
 import pytest
 import torch
 
+from tokenspeed.runtime.execution.forward_step import live_graph_outputs
+from tokenspeed.runtime.execution.types import ForwardLogprobs
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
-from tokenspeed.runtime.execution.forward_step import live_graph_outputs
-from tokenspeed.runtime.execution.types import ForwardLogprobs
 
 
 @pytest.mark.parametrize("live_bs", [0, 1, 3])
@@ -114,12 +114,12 @@ def test_a_captured_decode_with_prompt_or_top_k_logprobs_is_refused(metadata):
 def _args(**overrides):
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    options = dict(
-        model="x",
-        sampling_backend="flashinfer",
-        enable_output_logprobs=True,
-        enable_output_cumulative_probs=True,
-    )
+    options = {
+        "model": "x",
+        "sampling_backend": "flashinfer",
+        "enable_output_logprobs": True,
+        "enable_output_cumulative_probs": True,
+    }
     options.update(overrides)
     return ServerArgs(**options)
 

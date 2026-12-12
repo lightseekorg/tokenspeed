@@ -32,7 +32,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -616,14 +616,14 @@ def test_the_replacement_arena_reuses_the_backend_it_was_given(
     monkeypatch.setattr(registry, "create_cache_pool", lambda *a, **k: pool)
     for builder in ("_create_attn_backend", "_create_hybrid_linear_attn_backend"):
         monkeypatch.setattr(registry, builder, lambda *a, **k: pytest.fail("rebuilt"))
-    common = dict(
-        backend=existing,
-        server_args=None,
-        cache_spec=SimpleNamespace(layer_types=("full_attention",)),
-        full_attn_backend_name=None,
-        linear_attention=None,
-        is_inkling=False,
-    )
+    common = {
+        "backend": existing,
+        "server_args": None,
+        "cache_spec": SimpleNamespace(layer_types=("full_attention",)),
+        "full_attn_backend_name": None,
+        "linear_attention": None,
+        "is_inkling": False,
+    }
     if side == "target":
         built = registry._create_target_components(
             model_config=None, config=None, arena=None, rank=0, **common

@@ -64,7 +64,7 @@ def test_combine_routes_heads_and_masks_poisoned_empty_shards(monkeypatch, degre
         )
         clean = outputs.nan_to_num()
 
-        def exchange(recv, send, *, auxiliary):
+        def exchange(recv, send, *, auxiliary, clean=clean, rank=rank):
             source = lse if auxiliary else clean
             expected_send = source[rank].transpose(0, 1).reshape(send.shape)
             torch.testing.assert_close(send, expected_send)

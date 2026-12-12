@@ -40,21 +40,21 @@ FP8_BLOCK = {
 
 def checkpoint(path, *, draft, metadata):
     path.mkdir()
-    config = dict(
-        model_type="qwen3" if draft else "llama",
-        architectures=["DFlashDraftModel" if draft else "LlamaForCausalLM"],
-        hidden_size=128,
-        intermediate_size=256,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=64,
-        vocab_size=256,
-        max_position_embeddings=1024,
-        torch_dtype="bfloat16",
-        block_size=8,
-        dflash_config={"target_layer_ids": [0]},
-    )
+    config = {
+        "model_type": "qwen3" if draft else "llama",
+        "architectures": ["DFlashDraftModel" if draft else "LlamaForCausalLM"],
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "vocab_size": 256,
+        "max_position_embeddings": 1024,
+        "torch_dtype": "bfloat16",
+        "block_size": 8,
+        "dflash_config": {"target_layer_ids": [0]},
+    }
     config.update(metadata)
     (path / "config.json").write_text(json.dumps(config))
     return path

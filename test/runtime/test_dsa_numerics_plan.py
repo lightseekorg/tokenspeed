@@ -25,12 +25,6 @@ from pathlib import Path
 
 import pytest
 import torch
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
 from tokenspeed_kernel.ops.attention.dsa import dsa_decode, dsa_prefill
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
 from tokenspeed_kernel.selection import NoKernelFoundError
@@ -40,6 +34,11 @@ from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 @pytest.fixture
@@ -145,17 +144,17 @@ def test_sparse_plans_keep_their_provider_across_batches_and_registry_changes(re
     cache = torch.randn(64, 576, device="cuda", dtype=torch.bfloat16) * 0.1
     slots = torch.tensor([[0, 1, 2], [0, 2, 3]], device="cuda", dtype=torch.int32)
     lengths = torch.full((2,), 3, device="cuda", dtype=torch.int32)
-    common = dict(
-        kv_cache=cache,
-        sparse_kv_cache=None,
-        max_seqlen_k=64,
-        qk_nope_head_dim=128,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        softmax_scale=192**-0.5,
-        page_size=64,
-        slot_order="selection",
-    )
+    common = {
+        "kv_cache": cache,
+        "sparse_kv_cache": None,
+        "max_seqlen_k": 64,
+        "qk_nope_head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "softmax_scale": 192**-0.5,
+        "page_size": 64,
+        "slot_order": "selection",
+    }
     expected = dsa_prefill(
         q,
         topk_slots=slots,

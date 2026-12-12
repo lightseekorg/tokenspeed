@@ -95,12 +95,12 @@ def test_distributed_budget_uses_all_rank_rewards():
     policy = VerifyBudgetPolicy(
         enabled=True, min_batch_size=1, verify_width=3, min_gain=0.0
     )
-    costs = dict(
-        graph_batch_size=1,
-        native_step_ms=3.0,
-        adaptive_step_ms={1: 1.1, 2: 2.1},
-        policy_ms=0.0,
-    )
+    costs = {
+        "graph_batch_size": 1,
+        "native_step_ms": 3.0,
+        "adaptive_step_ms": {1: 1.1, 2: 2.1},
+        "policy_ms": 0.0,
+    }
     high = [[20.0, 20.0]]
     low = [[-20.0, -20.0]]
     assert policy.select_distributed((high, [[math.nan, 0.0]]), **costs) == 3
@@ -115,12 +115,12 @@ def test_distributed_budget_preserves_single_rank_selection():
         enabled=True, min_batch_size=1, verify_width=3, min_gain=0.02
     )
     scores = [[1.0, -0.5], [2.0, 0.0]]
-    costs = dict(
-        graph_batch_size=2,
-        native_step_ms=5.0,
-        adaptive_step_ms={2: 2.0, 4: 3.0},
-        policy_ms=0.1,
-    )
+    costs = {
+        "graph_batch_size": 2,
+        "native_step_ms": 5.0,
+        "adaptive_step_ms": {2: 2.0, 4: 3.0},
+        "policy_ms": 0.1,
+    }
     expected = policy.select(scores, **costs)
     assert policy.select_distributed((scores,), **costs) == expected
     assert policy.select_distributed((scores, scores), **costs) == expected

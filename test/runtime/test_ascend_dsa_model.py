@@ -97,7 +97,7 @@ def test_local_decode_loads_one_attention_head_shard_per_tp_rank(
     monkeypatch, role, decode_options
 ):
     monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", role)
-    options = dict(nope=True, separate=True, independent=True, num_heads=64)
+    options = {"nope": True, "separate": True, "independent": True, "num_heads": 64}
     reference = make_attention(**options)
     generator = torch.Generator().manual_seed(17)
     weights = [
@@ -173,7 +173,7 @@ def test_legacy_kvp1_prefill_worker_accepts_empty_idle_forward(monkeypatch):
 def test_local_decode_keeps_full_projections_without_sharded_backend(monkeypatch):
     monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", "null")
     mapping = Mapping(rank=7, world_size=32, attn_tp_size=8)
-    options = dict(nope=True, separate=True, independent=True, num_heads=64)
+    options = {"nope": True, "separate": True, "independent": True, "num_heads": 64}
     unified = make_attention(mapping=mapping, prefill_enabled=True, **options)
     reference = make_attention(prefill_enabled=True, **options)
     assert unified.decode_enabled

@@ -49,7 +49,7 @@ from transformers import LlamaConfig
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
@@ -1139,10 +1139,12 @@ def test_qwen3_rejects_conflicting_aliases_at_startup_and_across_chunks(reverse)
         values.reverse()
     with pytest.raises(ValueError, match="Conflicting checkpoint names"):
         model.load_weights(values)
-    with pytest.raises(ValueError, match="duplicate checkpoint weight"):
-        with weight_update_session([model], require_complete=True, cpu_group=None):
-            for item in values:
-                model.load_weights([item])
+    with (
+        pytest.raises(ValueError, match="duplicate checkpoint weight"),
+        weight_update_session([model], require_complete=True, cpu_group=None),
+    ):
+        for item in values:
+            model.load_weights([item])
 
 
 def test_qwen3_reload_checks_shapes_across_namespaces_before_writing(tmp_path):
@@ -1172,9 +1174,11 @@ def test_qwen3_update_requires_all_fused_sources(missing):
     model = make_qwen3_model(tied=True)
     source = qwen3_checkpoint()
     del source[f"model.layers.0.{missing}"]
-    with pytest.raises(ValueError, match=rf"missing checkpoint weights: .*{missing}"):
-        with weight_update_session([model], require_complete=True, cpu_group=None):
-            model.load_weights(source.items())
+    with (
+        pytest.raises(ValueError, match=rf"missing checkpoint weights: .*{missing}"),
+        weight_update_session([model], require_complete=True, cpu_group=None),
+    ):
+        model.load_weights(source.items())
 
 
 def test_a_wrapped_causal_lm_derives_once_at_the_session_end():
@@ -1214,9 +1218,11 @@ def test_a_wrapped_causal_lm_derives_once_at_the_session_end():
         assert lm.post_load_calls == 1
     assert lm.post_load_calls == 2
     assert lm.derived is derived and torch.equal(derived, torch.full((4, 4), 10.0))
-    with pytest.raises(TypeError, match="complete weight update"):
-        with weight_update_session([wrapper], require_complete=True, cpu_group=None):
-            pass
+    with (
+        pytest.raises(TypeError, match="complete weight update"),
+        weight_update_session([wrapper], require_complete=True, cpu_group=None),
+    ):
+        pass
 
 
 def test_qwen3_weight_discard_preserves_all_registered_buffers():

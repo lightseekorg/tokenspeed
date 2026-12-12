@@ -591,7 +591,9 @@ def test_preprocess_renames_only_block_fp8_scales(monkeypatch) -> None:
         "model.language_model.layers.3.mlp.down_proj.weight",
         "model.language_model.layers.3.mlp.down_proj.weight_scale",
     ]
-    assert all(out is tensor for (_, out), (_, tensor) in zip(renamed, stream))
+    assert all(
+        out is tensor for (_, out), (_, tensor) in zip(renamed, stream, strict=True)
+    )
     # The block scale loads into the linear layer under the runtime's name.
     layer = _linear(quant_config, "model.layers.3.self_attn.o_proj")
     layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, renamed[1][1])

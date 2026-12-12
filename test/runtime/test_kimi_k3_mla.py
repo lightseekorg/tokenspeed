@@ -29,21 +29,23 @@ from tokenspeed_kernel.platform import current_platform
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from test.runtime.conftest import MLA_KV_LORA_RANK as _KV_LORA_RANK
-from test.runtime.conftest import MLA_LATENT_DIM as _LATENT_DIM
-from test.runtime.conftest import MLA_QK_ROPE_DIM as _QK_ROPE_DIM
-from test.runtime.conftest import full_attention_metadata_for as _metadata_for
-from test.runtime.conftest import kda_layer_id as _kda_layer_id
-from test.runtime.conftest import (
+from test.runtime.conftest import MLA_KV_LORA_RANK as _KV_LORA_RANK  # noqa: E402
+from test.runtime.conftest import MLA_LATENT_DIM as _LATENT_DIM  # noqa: E402
+from test.runtime.conftest import MLA_QK_ROPE_DIM as _QK_ROPE_DIM  # noqa: E402
+from test.runtime.conftest import (  # noqa: E402
+    full_attention_metadata_for as _metadata_for,
+)
+from test.runtime.conftest import kda_layer_id as _kda_layer_id  # noqa: E402
+from test.runtime.conftest import (  # noqa: E402
     kimi_tp8_layout,
 )
-from test.runtime.conftest import make_kimi_pool as _make_pool
-from test.runtime.conftest import mla_layer_id as _mla_layer_id
-from test.runtime.conftest import (
+from test.runtime.conftest import make_kimi_pool as _make_pool  # noqa: E402
+from test.runtime.conftest import mla_layer_id as _mla_layer_id  # noqa: E402
+from test.runtime.conftest import (  # noqa: E402
     requires_cuda,
 )
 
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=120, suite="runtime-1gpu")
 
@@ -346,7 +348,7 @@ def backend_factory(cuda_env, gpu_pool, cache_dtype):
 def _write_history(pool, layer, logical_rows, lengths, seed=0):
     torch.manual_seed(seed)
     page_size = pool.arena.prefix_granularity
-    for pages, length in zip(logical_rows, lengths):
+    for pages, length in zip(logical_rows, lengths, strict=True):
         positions = torch.arange(length, device="cuda", dtype=torch.int64)
         locs = _token_locs(pages, positions, page_size)
         latent = torch.randn(
@@ -435,7 +437,9 @@ def test_decode_grouped_matches_single_table_and_reference(
 
     # Naive fp32 reference over stored KV and each query's causal prefix.
     key_buffer = pool.get_key_buffer(layer.layer_id).float()
-    for row, (pages, seq_len) in enumerate(zip(logical_rows, seq_lens_cpu)):
+    for row, (pages, seq_len) in enumerate(
+        zip(logical_rows, seq_lens_cpu, strict=True)
+    ):
         positions = torch.arange(seq_len, device="cuda", dtype=torch.int64)
         history = key_buffer[_token_locs(pages, positions, page_size), 0]
         q_ref = q.view(bs, q_len, _HEADS, _LATENT_DIM)[row].to(cache_dtype).float()
@@ -461,7 +465,9 @@ def _init_prefill(backend, page_table, prefix, extend):
 
     bs = page_table.shape[0]
     seq_lens = torch.tensor(
-        [p + e for p, e in zip(prefix, extend)], device="cuda", dtype=torch.int32
+        [p + e for p, e in zip(prefix, extend, strict=True)],
+        device="cuda",
+        dtype=torch.int32,
     )
     backend.init_forward_metadata(
         bs,
@@ -528,7 +534,9 @@ def test_chunked_prefill_grouped_matches_single_table_and_reference(
     assert grouped_cm.chunked_loop_num == single_table_cm.chunked_loop_num
     assert grouped_cm.chunked_loop_num >= 2, "test must exercise multiple chunks"
     for grouped_idx, single_table_idx in zip(
-        grouped_cm.chunk_kv_indices_list, single_table_cm.chunk_kv_indices_list
+        grouped_cm.chunk_kv_indices_list,
+        single_table_cm.chunk_kv_indices_list,
+        strict=True,
     ):
         assert torch.equal(grouped_idx, single_table_idx)
     assert torch.equal(grouped_cm.chunked_seq_len, single_table_cm.chunked_seq_len)
@@ -599,7 +607,7 @@ def test_chunked_prefill_grouped_matches_single_table_and_reference(
     key_buffer = pool.get_key_buffer(layer.layer_id)
     offset = 0
     for row, (pages, prefix_len, extend_len) in enumerate(
-        zip(logical_rows, prefix, extend)
+        zip(logical_rows, prefix, extend, strict=True)
     ):
         positions = torch.arange(prefix_len, device="cuda", dtype=torch.int64)
         history_latent = key_buffer[_token_locs(pages, positions, page_size)].to(

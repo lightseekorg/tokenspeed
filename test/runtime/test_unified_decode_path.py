@@ -39,15 +39,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
-from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
-
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
 
 MAX_DECODE_BS = 8
 LADDER_BS = 4  # capture ladder max, deliberately below MAX_DECODE_BS
@@ -415,16 +415,16 @@ class TestWrapperForwardsTheExtendBundleTest(_TorchCase):
         wrapper.conv_columns = {"groups": ("conv",), "pd_endpoint_snapshots": False}
         counts = torch.tensor([3], dtype=torch.int32)
         prefix = torch.tensor([0], dtype=torch.int32)
-        bundle = dict(
-            extend_seq_lens=counts,
-            extend_seq_lens_cpu=counts,
-            extend_prefix_lens=prefix,
-            extend_prefix_lens_cpu=prefix,
-            extend_replay_lens_cpu=torch.zeros_like(prefix),
-            extend_prompt_lens_cpu=counts.clone(),
-            extend_with_prefix=False,
-            query_shard=None,
-        )
+        bundle = {
+            "extend_seq_lens": counts,
+            "extend_seq_lens_cpu": counts,
+            "extend_prefix_lens": prefix,
+            "extend_prefix_lens_cpu": prefix,
+            "extend_replay_lens_cpu": torch.zeros_like(prefix),
+            "extend_prompt_lens_cpu": counts.clone(),
+            "extend_with_prefix": False,
+            "query_shard": None,
+        }
         wrapper.init_forward_metadata(
             1,
             1,

@@ -369,7 +369,7 @@ def test_input_allocation_covers_decode(
 ):
     import tokenspeed.runtime.execution.model_executor as module
 
-    class AllocationChecked(Exception):
+    class AllocationCheckedError(Exception):
         pass
 
     def check_allocation(
@@ -382,7 +382,7 @@ def test_input_allocation_covers_decode(
         assert not reads_state_checkpoints
         assert max_bs == 160 // dp_size
         assert max_num_tokens == capacity
-        raise AllocationChecked
+        raise AllocationCheckedError
 
     monkeypatch.setattr(
         module, "validate_scheduler_config", lambda attn_backend, kv_pool: None
@@ -401,7 +401,7 @@ def test_input_allocation_covers_decode(
         spec_num_tokens=width,
         state_checkpoint_in_forward=False,
     )
-    with pytest.raises(AllocationChecked):
+    with pytest.raises(AllocationCheckedError):
         ModelExecutor(
             config=config,
             model_runner=None,

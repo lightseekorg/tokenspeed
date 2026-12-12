@@ -83,7 +83,7 @@ def test_mixed_shapes_and_dtypes_share_one_upload(device, monkeypatch):
     )
     assert len(result) == len(parts)
     storage = result[0].untyped_storage().data_ptr()
-    for actual, expected in zip(result, parts):
+    for actual, expected in zip(result, parts, strict=True):
         assert actual.device.type == device.type
         assert actual.shape == expected.shape
         assert actual.dtype == expected.dtype
@@ -107,7 +107,7 @@ def test_empty_inputs(device):
     parts = (torch.empty((0, 2), dtype=torch.int32), torch.empty(0, dtype=torch.int64))
     result = upload_packed(parts, device)
     assert len(result) == 2
-    for actual, expected in zip(result, parts):
+    for actual, expected in zip(result, parts, strict=True):
         assert actual.shape == expected.shape
         assert actual.dtype == expected.dtype
         assert actual.device.type == device.type

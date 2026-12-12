@@ -34,6 +34,20 @@ from tokenspeed_kernel.numerics.torch.attention.kda import (
 from tokenspeed_kernel.ops.attention.kda import kda_recurrent_layout
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
+from tokenspeed.runtime.layers.attention.backends.state import kda, mamba
+from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
+    compute_state_block_indices,
+)
+from tokenspeed.runtime.layers.attention.backends.state.kda import KdaAttnBackend
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
+    CacheRuntimeContract,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+    CacheGroupSpec,
+)
+
 # The chunked-prefill KDA path resolves to the "triton" solution, which runs
 # flash-linear-attention (fla), an optional reference dependency not installed
 # in CI. Tests that exercise it skip when it is absent (mirrors the
@@ -50,27 +64,13 @@ requires_fla = pytest.mark.skipif(
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from test.runtime.conftest import KIMI_STATE_GROUPS as _STATE_GROUPS
-from test.runtime.conftest import block_tables_for as _tables_for
-from test.runtime.conftest import layer_for_group as _kda_layer_for_group
-from test.runtime.conftest import make_kimi_pool as _make_kimi_pool
-from test.runtime.conftest import requires_cuda
+from test.runtime.conftest import KIMI_STATE_GROUPS as _STATE_GROUPS  # noqa: E402
+from test.runtime.conftest import block_tables_for as _tables_for  # noqa: E402
+from test.runtime.conftest import layer_for_group as _kda_layer_for_group  # noqa: E402
+from test.runtime.conftest import make_kimi_pool as _make_kimi_pool  # noqa: E402
+from test.runtime.conftest import requires_cuda  # noqa: E402
 
-from ci_system.ci_register import register_cuda_ci
-
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
-from tokenspeed.runtime.layers.attention.backends.state import kda, mamba
-from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
-    compute_state_block_indices,
-)
-from tokenspeed.runtime.layers.attention.backends.state.kda import KdaAttnBackend
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
-    CacheRuntimeContract,
-)
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
-    CacheGroupSpec,
-)
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=240, suite="runtime-1gpu")
 
@@ -563,50 +563,52 @@ class _KDAHarness:
         # independent, not accidentally identical).
         self.params = {}
         for layer_id in self.layer_ids:
-            self.params[layer_id] = dict(
-                conv_weights=torch.randn(
+            self.params[layer_id] = {
+                "conv_weights": torch.randn(
                     self.conv_dim, self.WIDTH, device=device, dtype=torch.bfloat16
                 )
                 * 0.1,
-                bias=torch.randn(self.conv_dim, device=device, dtype=torch.bfloat16)
+                "bias": torch.randn(self.conv_dim, device=device, dtype=torch.bfloat16)
                 * 0.1,
-                A_log=torch.randn(self.H, device=device, dtype=torch.float32) * 0.1,
-                dt_bias=torch.randn(self.H * self.D, device=device, dtype=torch.float32)
+                "A_log": torch.randn(self.H, device=device, dtype=torch.float32) * 0.1,
+                "dt_bias": torch.randn(
+                    self.H * self.D, device=device, dtype=torch.float32
+                )
                 * 0.1,
-            )
+            }
 
     def token_stream(self, total):
-        return dict(
-            mixed=torch.randn(
+        return {
+            "mixed": torch.randn(
                 total, self.conv_dim, device=self.device, dtype=torch.bfloat16
             ),
-            g_raw=torch.randn(
+            "g_raw": torch.randn(
                 total, self.H * self.D, device=self.device, dtype=torch.bfloat16
             )
             * 0.5,
-            beta_raw=torch.randn(
+            "beta_raw": torch.randn(
                 total, self.H, device=self.device, dtype=torch.bfloat16
             ),
-        )
+        }
 
     def common_kwargs(self, layer_id):
         p = self.params[layer_id]
-        return dict(
-            conv_weights=p["conv_weights"],
-            bias=p["bias"],
-            activation="silu",
-            key_dim=self.key_dim,
-            value_dim=self.value_dim,
-            attention_tp_size=1,
-            head_k_dim=self.D,
-            head_v_dim=self.D,
-            A_log=p["A_log"],
-            dt_bias=p["dt_bias"],
-            layer_id=layer_id,
-            a=None,
-            b=None,
-            lower_bound=_LOWER_BOUND,
-        )
+        return {
+            "conv_weights": p["conv_weights"],
+            "bias": p["bias"],
+            "activation": "silu",
+            "key_dim": self.key_dim,
+            "value_dim": self.value_dim,
+            "attention_tp_size": 1,
+            "head_k_dim": self.D,
+            "head_v_dim": self.D,
+            "A_log": p["A_log"],
+            "dt_bias": p["dt_bias"],
+            "layer_id": layer_id,
+            "a": None,
+            "b": None,
+            "lower_bound": _LOWER_BOUND,
+        }
 
     def _delivered(self, tables):
         np_tables = {
@@ -681,7 +683,7 @@ class _KDAHarness:
             rows[:, : mixed.shape[1]].contiguous(),
             rows[:, : mixed.shape[1]],
         ):
-            for state, start in zip(states, initial):
+            for state, start in zip(states, initial, strict=True):
                 state.copy_(start)
             out = self.backend.forward_extend(
                 None,
@@ -700,7 +702,7 @@ class _KDAHarness:
                 **self.common_kwargs(layer_id),
             ).flatten(0, 1)
             results.append([out, *(state.clone() for state in states)])
-        for compact, view in zip(*results):
+        for compact, view in zip(*results, strict=True):
             assert view.dtype == compact.dtype
             assert torch.equal(
                 view.contiguous().view(torch.uint8),
@@ -815,7 +817,7 @@ def test_kda_three_groups_zero_state_same_page_and_crossing() -> None:
         )
     # The prompt-end block is published: read-only from here on.
     snapshot = {}
-    for layer_id, gid in zip([0, 1, 2], _STATE_GROUPS):
+    for layer_id, gid in zip([0, 1, 2], _STATE_GROUPS, strict=True):
         page = blocks[gid][0]
         snapshot[layer_id] = (
             pool.get_component(layer_id, "conv_state")[page].clone(),
@@ -856,7 +858,7 @@ def test_kda_three_groups_zero_state_same_page_and_crossing() -> None:
             )
         h.commit_decode(1)
 
-    for layer_id, gid in zip([0, 1, 2], _STATE_GROUPS):
+    for layer_id, gid in zip([0, 1, 2], _STATE_GROUPS, strict=True):
         s = streams[layer_id]
         naive_out, naive_state = h.oracle(
             layer_id, s["mixed"], s["g_raw"], s["beta_raw"]
@@ -1116,7 +1118,7 @@ def test_kda_cache_pool_component_views_end_to_end(
             )
         h.commit_decode(1)
 
-    for layer_id, gid in zip(checked, _STATE_GROUPS):
+    for layer_id, gid in zip(checked, _STATE_GROUPS, strict=True):
         s = streams[layer_id]
         naive_out, naive_state = h.oracle(
             layer_id, s["mixed"], s["g_raw"], s["beta_raw"]

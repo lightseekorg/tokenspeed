@@ -30,7 +30,7 @@ from tokenspeed.runtime.layers.attention.dcp import cache as history_cache
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
@@ -59,7 +59,7 @@ def test_packed_history_preserves_bytes_and_strides(monkeypatch, size, rows, wid
         mine = owner == rank
         cache[local[mine] // 64, local[mine] % 64] = expected[mine]
 
-        def all_gather(output, payload, group):
+        def all_gather(output, payload, group, *, mine=mine):
             # Only communication is simulated; the production planner and
             # gather must reconstruct every byte, including partial pages.
             counts = torch.bincount(owner, minlength=size)
@@ -427,7 +427,7 @@ def test_local_decode_selection_reuse_and_refresh(rank, monkeypatch):
     swa = torch.tensor([128, 64], dtype=torch.int32)
     first = backend._local_decode_selection(20, slots, lengths, swa)
     second = backend._local_decode_selection(20, slots, lengths, swa)
-    assert all(a is b for a, b in zip(first, second))
+    assert all(a is b for a, b in zip(first, second, strict=True))
     assert len(calls) == 1
     assert first[1].tolist() == ([2, 0] if rank == 0 else [1, 1])
     assert first[2].tolist() == (swa.tolist() if rank == 0 else [0, 0])

@@ -30,24 +30,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
-
-# ``test/`` (for ``ci_system``) and the repo root (for ``test.runtime.*``).
-_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, _TEST_DIR)
-sys.path.insert(0, os.path.dirname(_TEST_DIR))
-
-from test.runtime.conftest import kimi_layout, kimi_recipe, kimi_tp8_layout
-from test.runtime.dsa_index_k_test_utils import (
-    assert_top_k_up_to_ties,
-    index_candidate_scores,
-)
-
-from ci_system.ci_register import register_cuda_ci
 from tokenspeed_kernel.platform import current_platform
-
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs.kimi_k3_config import KimiK3Config, KimiLinearConfig
 from tokenspeed.runtime.configs.model_config import (
@@ -66,6 +49,27 @@ from tokenspeed.runtime.layers.attention.registry import (
 from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+# ``test/`` (for ``ci_system``) and the repo root (for ``test.runtime.*``).
+_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _TEST_DIR)
+sys.path.insert(0, os.path.dirname(_TEST_DIR))
+
+from test.runtime.conftest import (  # noqa: E402
+    kimi_layout,
+    kimi_recipe,
+    kimi_tp8_layout,
+)
+from test.runtime.dsa_index_k_test_utils import (  # noqa: E402
+    assert_top_k_up_to_ties,
+    index_candidate_scores,
+)
+
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=60, suite="runtime-1gpu")
+
 
 requires_gpu = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a GPU"
@@ -735,18 +739,18 @@ def test_prefill_topk_split_over_tp_matches_every_rank_selecting(
     )
     plane = pool.get_index_k_buffer(3)
     row_ends_cpu = prefix + torch.arange(1, num_rows + 1, dtype=torch.int64)
-    args = dict(
-        q=q,
-        weights=weights,
-        kv_workspace_slots=kv_slots,
-        row_starts=torch.zeros(num_rows, device="cuda", dtype=torch.int32),
-        row_ends=row_ends_cpu.to(device="cuda", dtype=torch.int32),
-        candidate_lens_cpu=row_ends_cpu,
-        index_k_cache=plane,
-        page_size=page,
-        max_logits_bytes=1 << 30,
-        topk=2048,
-    )
+    args = {
+        "q": q,
+        "weights": weights,
+        "kv_workspace_slots": kv_slots,
+        "row_starts": torch.zeros(num_rows, device="cuda", dtype=torch.int32),
+        "row_ends": row_ends_cpu.to(device="cuda", dtype=torch.int32),
+        "candidate_lens_cpu": row_ends_cpu,
+        "index_k_cache": plane,
+        "page_size": page,
+        "max_logits_bytes": 1 << 30,
+        "topk": 2048,
+    }
     attention.prefill_topk_tp_split = False
     expected, expected_lens = attention._select_prefill_topk_rows(**args)
 
@@ -1007,18 +1011,18 @@ def test_prefill_topk_split_reuses_rank_zero_kernels_on_other_ranks(
         torch.randn(slots, 128, device="cuda", dtype=torch.bfloat16),
         write_mask=None,
     )
-    args = dict(
-        q=torch.randn(num_rows, 32, 128, device="cuda", dtype=torch.bfloat16),
-        weights=torch.randn(num_rows, 32, device="cuda", dtype=torch.bfloat16),
-        kv_workspace_slots=torch.arange(slots, device="cuda", dtype=torch.int64),
-        row_starts=torch.zeros(num_rows, device="cuda", dtype=torch.int32),
-        row_ends=row_ends_cpu.to(device="cuda", dtype=torch.int32),
-        candidate_lens_cpu=row_ends_cpu,
-        index_k_cache=pool.get_index_k_buffer(3),
-        page_size=64,
-        max_logits_bytes=1 << 30,
-        topk=2048,
-    )
+    args = {
+        "q": torch.randn(num_rows, 32, 128, device="cuda", dtype=torch.bfloat16),
+        "weights": torch.randn(num_rows, 32, device="cuda", dtype=torch.bfloat16),
+        "kv_workspace_slots": torch.arange(slots, device="cuda", dtype=torch.int64),
+        "row_starts": torch.zeros(num_rows, device="cuda", dtype=torch.int32),
+        "row_ends": row_ends_cpu.to(device="cuda", dtype=torch.int32),
+        "candidate_lens_cpu": row_ends_cpu,
+        "index_k_cache": pool.get_index_k_buffer(3),
+        "page_size": 64,
+        "max_logits_bytes": 1 << 30,
+        "topk": 2048,
+    }
     monkeypatch.setattr(glm5, "all_gather_single", lambda output, input, group: None)
     attention.mapping = Mapping(rank=0, world_size=2, attn_tp_size=2)
     attention._select_prefill_topk_rows(**args)
@@ -1079,7 +1083,9 @@ def test_prefill_topk_split_scores_each_ranks_own_index_queries(monkeypatch) -> 
     fp8_queries = _scorers_take_quantized_index_queries(
         indexer, logits_dtype=torch.float32, index_k_format="fp8_scaled"
     )
-    for (q, q_scales), rows in zip(calls, (slice(0, 560), slice(560, num_rows))):
+    for (q, q_scales), rows in zip(
+        calls, (slice(0, 560), slice(560, num_rows)), strict=True
+    ):
         reference = indexer._project_query(q_lora[rows])
         if fp8_queries:
             _assert_fp8_index_query(q, q_scales, reference)
@@ -1224,7 +1230,7 @@ def test_the_decode_chain_projection_carries_the_index_keys_and_head_weights() -
         indexer.weights_proj.weight,
         indexer.wk_weights_proj_weight,
     )
-    for view, start in zip(views, (0, rows, rows + 128, rows)):
+    for view, start in zip(views, (0, rows, rows + 128, rows), strict=True):
         assert view.data_ptr() == packed[start].data_ptr()
         assert view.stride() == packed.stride()
     assert indexer.wk_weights_proj_weight.shape == (160, 256)
@@ -1480,16 +1486,16 @@ def test_configured_index_k_quantization_and_topk(
         atol=2e-5 if index_k_scale_ue8m0() else 1e-5,
     )
     indexer_output = _indexer_output(u, 1)
-    common = dict(
-        q=indexer_output.query,
-        weights=indexer_output.weights,
-        index_k_cache=plane,
-        page_size=pool.index_k_page_size,
-        topk=topk,
-        softmax_scale=128**-0.5 * 32**-0.5,
-        batch_invariant=False,
-        slot_order="selection",
-    )
+    common = {
+        "q": indexer_output.query,
+        "weights": indexer_output.weights,
+        "index_k_cache": plane,
+        "page_size": pool.index_k_page_size,
+        "topk": topk,
+        "softmax_scale": 128**-0.5 * 32**-0.5,
+        "batch_invariant": False,
+        "slot_order": "selection",
+    }
     ends = torch.tensor([seq_len], device="cuda", dtype=torch.int32)
     if phase == "prefill":
         selected, lens = dsa_prefill_topk(
@@ -2511,7 +2517,7 @@ def _k31_attention_stack(
     )
     with torch.no_grad():
         for name, param in attention.named_parameters():
-            if name.endswith("layernorm.weight") or name.endswith("k_norm.weight"):
+            if name.endswith(("layernorm.weight", "k_norm.weight")):
                 param.uniform_(0.8, 1.2)
             else:
                 param.normal_(0.0, 0.05)
@@ -2646,7 +2652,7 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
         latent.to(torch.float8_e4m3fn).view(torch.uint8),
     )
     assert torch.equal(index_cache, reference_cache)
-    for actual, expected in zip(actual_index, expected_index):
+    for actual, expected in zip(actual_index, expected_index, strict=True):
         assert torch.equal(actual, expected)
 
 
@@ -3099,7 +3105,7 @@ def test_a_decode_round_quantizes_its_query_in_the_index_k_write(
     fused = decode(True)
     assert not torch.equal(separate[3], history)
     for name, expected, got in zip(
-        ("output", "slots", "lens", "plane"), separate, fused
+        ("output", "slots", "lens", "plane"), separate, fused, strict=True
     ):
         assert torch.equal(got, expected), name
 
@@ -3400,7 +3406,9 @@ def test_a_decode_chain_round_runs_the_fused_front(
             )
         else:
             assert torch.equal(fused[1], separate[1])
-    for got, want, count in zip(fused[1], separate[1], separate[2].tolist()):
+    for got, want, count in zip(
+        fused[1], separate[1], separate[2].tolist(), strict=True
+    ):
         shared = set(got[:count].tolist()) & set(want[:count].tolist())
         assert len(shared) >= 0.98 * count
     _assert_close_to_reference(fused[0], separate[0].float(), 2e-2)
@@ -3617,7 +3625,7 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
     else:
         assert torch.equal(forked[0].view(torch.int16), one_stream[0].view(torch.int16))
         assert torch.equal(forked[1], one_stream[1])
-    for got, want in zip(forked[2:], one_stream[2:]):
+    for got, want in zip(forked[2:], one_stream[2:], strict=True):
         assert torch.equal(got, want)
 
     # Captured with the fork, the round replays the next step as one stream runs it.
@@ -4088,9 +4096,11 @@ def test_dsa_core_narrows_a_padded_replay_to_the_eager_inputs(ahead, quantized) 
         "sparse_prefill",
     ]
     assert [name for name, _ in replay_calls] == [name for name, _ in eager_calls]
-    for (name, eager_args), (_, replay_args) in zip(eager_calls, replay_calls):
+    for (name, eager_args), (_, replay_args) in zip(
+        eager_calls, replay_calls, strict=True
+    ):
         assert len(eager_args) == len(replay_args), name
-        for eager_arg, replay_arg in zip(eager_args, replay_args):
+        for eager_arg, replay_arg in zip(eager_args, replay_args, strict=True):
             if isinstance(eager_arg, torch.Tensor):
                 assert torch.equal(eager_arg, replay_arg), name
             else:
@@ -4155,7 +4165,7 @@ def _extend_ctx(router, pool, requests, prefix_lens, new_lens, blocks):
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 
     bs = len(requests)
-    seq_lens = [prefix + new for prefix, new in zip(prefix_lens, new_lens)]
+    seq_lens = [prefix + new for prefix, new in zip(prefix_lens, new_lens, strict=True)]
     tables = _int32([[block] for block in blocks])
     router.init_forward_metadata(
         bs,
@@ -4280,13 +4290,13 @@ def _live_rows(hidden, prefix_lens, new_lens):
     rows = torch.cat(
         [
             states[prefix : prefix + new]
-            for states, prefix, new in zip(hidden, prefix_lens, new_lens)
+            for states, prefix, new in zip(hidden, prefix_lens, new_lens, strict=True)
         ]
     )
     positions = torch.cat(
         [
             torch.arange(prefix, prefix + new, device="cuda")
-            for prefix, new in zip(prefix_lens, new_lens)
+            for prefix, new in zip(prefix_lens, new_lens, strict=True)
         ]
     )
     return rows, positions
@@ -4294,7 +4304,9 @@ def _live_rows(hidden, prefix_lens, new_lens):
 
 def _prefill_history(attention, comm, router, pool, hidden, prefix_lens, blocks):
     """Eagerly prefill each request's cached prefix into its block."""
-    for request, (states, prefix, block) in enumerate(zip(hidden, prefix_lens, blocks)):
+    for request, (states, prefix, block) in enumerate(
+        zip(hidden, prefix_lens, blocks, strict=True)
+    ):
         if prefix == 0:
             continue
         ctx = _extend_ctx(router, pool, [request], [0], [prefix], [block])
@@ -4340,7 +4352,7 @@ def test_k31_attention_replays_a_padded_breakable_prefill_capture(
     # Each request's prompt plus the token its decode step feeds.
     hidden = [
         torch.randn(prefix + new + 1, 256, device="cuda", dtype=torch.bfloat16)
-        for prefix, new in zip(prefix_lens, new_lens)
+        for prefix, new in zip(prefix_lens, new_lens, strict=True)
     ]
     references = [_dense_gated_mla(attention, states, heads) for states in hidden]
 
@@ -4366,7 +4378,7 @@ def test_k31_attention_replays_a_padded_breakable_prefill_capture(
     assert torch.isfinite(output).all()
     got = output[: rows.shape[0]].split(new_lens)
     for request_rows, reference, prefix, new in zip(
-        got, references, prefix_lens, new_lens
+        got, references, prefix_lens, new_lens, strict=True
     ):
         _assert_close_to_reference(
             request_rows, reference[prefix : prefix + new], fraction
@@ -4380,7 +4392,9 @@ def test_k31_attention_replays_a_padded_breakable_prefill_capture(
     assert torch.equal(index_k_after[untouched], index_k_before[untouched])
 
     # The next decode step attends over the rows the replay wrote.
-    seq_lens = [prefix + new + 1 for prefix, new in zip(prefix_lens, new_lens)]
+    seq_lens = [
+        prefix + new + 1 for prefix, new in zip(prefix_lens, new_lens, strict=True)
+    ]
     decode = _decode_ctx(router, pool, requests, seq_lens, blocks)
     with torch.no_grad():
         step = attention(
@@ -4545,7 +4559,7 @@ def test_two_k31_dsa_breaks_in_one_padded_capture_match_eager(
     requests, prefix_lens, new_lens, blocks = _PADDED_CASES["prefix_and_fresh"]
     hidden = [
         torch.randn(prefix + new, 256, device="cuda", dtype=torch.bfloat16)
-        for prefix, new in zip(prefix_lens, new_lens)
+        for prefix, new in zip(prefix_lens, new_lens, strict=True)
     ]
 
     def composite(positions, states, ctx):

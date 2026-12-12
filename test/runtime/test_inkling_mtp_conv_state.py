@@ -319,7 +319,7 @@ class TestInklingConvRingState:
                 buffers=(buf,),
             )
         assert (len(backend._checkpoint_streams)) == (1)
-        with pytest.raises((RuntimeError)):
+        with pytest.raises(RuntimeError):
             backend.register_shortconv_checkpoint_stream(
                 layer_id=0,
                 channel_offset=0,

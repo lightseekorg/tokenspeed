@@ -108,9 +108,10 @@ class TestWorkspaceAllreduceGates(unittest.TestCase):
             return_value=(mock.Mock(), mock.Mock()),
         ), mock.patch.object(
             comm, "_try_create_mnnvl_workspace", side_effect=RuntimeError("boom")
+        ), self.assertRaises(
+            RuntimeError
         ):
-            with self.assertRaises(RuntimeError):
-                manager.initialize(2, 0, 64, 2048, sentinel)
+            manager.initialize(2, 0, 64, 2048, sentinel)
         # Cleanup must target this group, not default to WORLD, on the next arm.
         self.assertIs(manager.group, sentinel)
         self.assertIsNotNone(manager.ipc_handles)

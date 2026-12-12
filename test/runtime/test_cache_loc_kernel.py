@@ -19,16 +19,6 @@ import sys
 import pytest
 import torch
 
-_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, _TEST_DIR)
-sys.path.insert(0, os.path.dirname(_TEST_DIR))
-
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
-from test.runtime.conftest import requires_cuda
-
 from tokenspeed.runtime.execution.cache_loc_kernel import (
     compute_out_cache_loc_kernel,
     compute_out_cache_loc_uniform,
@@ -36,6 +26,16 @@ from tokenspeed.runtime.execution.cache_loc_kernel import (
     fused_decode_input_prep,
     fused_decode_input_prep_kernel,
 )
+
+_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _TEST_DIR)
+sys.path.insert(0, os.path.dirname(_TEST_DIR))
+
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
+from test.runtime.conftest import requires_cuda  # noqa: E402
 
 _P = 16  # kernel page size for the tests
 

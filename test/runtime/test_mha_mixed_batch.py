@@ -49,7 +49,7 @@ from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 # This suite is CPU-only, but the runtime suite is consumed by AMD CI too.
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
@@ -112,7 +112,9 @@ def test_mixed_metadata_covers_every_query_and_preserves_request_order(
     width, block_draft, queries, prefixes, decodes
 ):
     backend = _backend(width=width, is_draft=block_draft, block_decode=block_draft)
-    lengths = [q + p for q, p in zip(queries, prefixes)] + [513 + width] * decodes
+    lengths = [q + p for q, p in zip(queries, prefixes, strict=True)] + [
+        513 + width
+    ] * decodes
     metadata = _init(
         backend,
         lengths=lengths,
@@ -123,7 +125,7 @@ def test_mixed_metadata_covers_every_query_and_preserves_request_order(
     expected_queries = queries + [width] * decodes
     expected_cu = [0]
     expected_kv_cu = [0]
-    for q, length in zip(expected_queries, lengths):
+    for q, length in zip(expected_queries, lengths, strict=True):
         expected_cu.append(expected_cu[-1] + q)
         expected_kv_cu.append(expected_kv_cu[-1] + length)
     assert metadata.extend_seq_lens.tolist() == expected_queries
@@ -329,12 +331,12 @@ def test_nonblock_draft_mixed_layout_remains_explicitly_unsupported():
         )
 
 
-class _BeforeModelWeights(Exception):
+class _BeforeModelWeightsError(Exception):
     """End the CPU metadata test at the first learned-model operation."""
 
 
 def _stop_before_weights(*args, **kwargs):
-    raise _BeforeModelWeights
+    raise _BeforeModelWeightsError
 
 
 def _block_runtime():
@@ -509,7 +511,7 @@ def test_block_draft_mixed_to_decode_refreshes_all_owners_and_reordered_slots(
         buffers.positions_buf[start + count : start + 16].fill_(999999)
     drafter._update_draft_prefix_lengths(ctx, accepts)
     assert drafter.draft_seq_lens_buf[:3].tolist() == expected_prefixes
-    with pytest.raises(_BeforeModelWeights):
+    with pytest.raises(_BeforeModelWeightsError):
         drafter._draft_native(torch.ones(3, dtype=torch.int32))
     draft = runner.draft_attn_backend
     draft_layer = layers["draft_attention"]
@@ -564,7 +566,9 @@ def test_block_draft_mixed_to_decode_refreshes_all_owners_and_reordered_slots(
         torch.tensor([p + offset for p in next_prefixes + [0] for offset in range(16)])
     )
     next_accepts = torch.tensor([0, 16, 7, 0], dtype=torch.int32)
-    block_prefixes = [p + a for p, a in zip(next_prefixes + [0], next_accepts.tolist())]
+    block_prefixes = [
+        p + a for p, a in zip(next_prefixes + [0], next_accepts.tolist(), strict=True)
+    ]
     pointer = draft_leaf.forward_decode_metadata.seq_lens.data_ptr()
     block_bs = 4 if for_graph_replay else 3
     decode_ctx = ForwardContext(
@@ -576,7 +580,7 @@ def test_block_draft_mixed_to_decode_refreshes_all_owners_and_reordered_slots(
         forward_mode=ForwardMode.DECODE,
         output_layout=ForwardOutputLayout(0, 0, block_bs, 16),
     )
-    with monkeypatch.context() as capture, pytest.raises(_BeforeModelWeights):
+    with monkeypatch.context() as capture, pytest.raises(_BeforeModelWeightsError):
         if for_graph_replay:
             # Select the in-graph metadata branch without constructing a GPU
             # stream or graph. The outer CPU test runner denies initialization.

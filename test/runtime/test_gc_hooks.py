@@ -39,7 +39,7 @@ import pytest
 
 # CPU-only tests scheduled in runtime-1gpu with the other event-loop tests.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -106,7 +106,7 @@ def test_hooks_collect_every_interval_of_forwarded_rounds(serving_collector) -> 
     gc.callbacks.append(record)
     try:
         forwarded_by_round = [True, False, True, True, False, True, True, True]
-        for round_index, forwarded in enumerate(forwarded_by_round, start=1):
+        for _round_index, forwarded in enumerate(forwarded_by_round, start=1):
             hooks.note_round(forwarded=forwarded)
     finally:
         gc.callbacks.remove(record)

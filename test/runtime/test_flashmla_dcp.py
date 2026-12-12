@@ -1174,7 +1174,7 @@ def test_global_index_candidate_merge_ties_and_empty_shards(
         return torch.cat(
             [
                 torch.stack((ids, values.view(torch.int32)), dim=-1).flatten(1)
-                for ids, values in zip(all_offsets, all_scores)
+                for ids, values in zip(all_offsets, all_scores, strict=True)
             ],
             dim=dim,
         )
@@ -1304,15 +1304,15 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
         expected.append(
             indexer.merge_index_candidates(*tile, topk=topk, group=placement.group)
         )
-    expected = tuple(torch.cat(part) for part in zip(*expected))
-    kwargs = dict(
-        placement=placement,
-        page_size=page_size,
-        topk=topk,
-        softmax_scale=0.1,
-        initial_tokens=0,
-        local_tokens=0,
-    )
+    expected = tuple(torch.cat(part) for part in zip(*expected, strict=True))
+    kwargs = {
+        "placement": placement,
+        "page_size": page_size,
+        "topk": topk,
+        "softmax_scale": 0.1,
+        "initial_tokens": 0,
+        "local_tokens": 0,
+    }
     one_row = columns * page_size * 4
     # An exchange holds degree * topk * 12 bytes per row.
     assert one_row // (degree * topk * 12) == 8
@@ -1542,14 +1542,14 @@ def test_select_dsa_topk_plans_owned_width_tiles(monkeypatch):
     monkeypatch.setattr(indexer, "plan_dsa_index_candidates", plan)
     monkeypatch.setattr(indexer, "dsa_index_candidates", candidates)
     monkeypatch.setattr(indexer, "all_gather", gather)
-    kwargs = dict(
-        placement=placement,
-        page_size=page_size,
-        topk=topk,
-        softmax_scale=0.1,
-        initial_tokens=0,
-        local_tokens=0,
-    )
+    kwargs = {
+        "placement": placement,
+        "page_size": page_size,
+        "topk": topk,
+        "softmax_scale": 0.1,
+        "initial_tokens": 0,
+        "local_tokens": 0,
+    }
     # A tile fits three owned-width rows (two columns) or one table-width row.
     budget = 3 * 2 * page_size * 4
     assert budget // (degree * topk * 12) == 8
@@ -1800,7 +1800,17 @@ def test_flashmla_backend_kvp_verify_rows_merge_to_dense_verify(monkeypatch, deg
         pool = SimpleNamespace(get_key_buffer=lambda layer_id, c=local_cache: c)
         recorded = []
 
-        def combine(out, lse, *, group, rank, sink, keep_all_heads, rec=recorded):
+        def combine(
+            out,
+            lse,
+            *,
+            group,
+            rank,
+            sink,
+            keep_all_heads,
+            rec=recorded,
+            backend=backend,
+        ):
             assert group == backend.kvp_group and sink is None and not keep_all_heads
             rec.append((out.float().clone(), lse.clone()))
             return out[:, :heads]

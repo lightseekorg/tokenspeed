@@ -4,27 +4,26 @@ Verifies that vLLM-style CLI args are correctly parsed and mapped
 to TokenSpeed's internal ServerArgs configuration.
 """
 
+import argparse
+import contextlib
+import io
+import json
 import os
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+
+from tokenspeed.runtime.utils import server_args as server_args_module
+from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.spec_block_geometry import BLOCK_SPEC_RULES
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
-import argparse
-import contextlib
-import io
-import json
-from types import SimpleNamespace
-from unittest.mock import patch
-
-from tokenspeed.runtime.utils import server_args as server_args_module
-from tokenspeed.runtime.utils.server_args import ServerArgs
-from tokenspeed.runtime.utils.spec_block_geometry import BLOCK_SPEC_RULES
 
 
 class TestCLIConfigCompat:
@@ -115,7 +114,7 @@ class TestCLIConfigCompat:
 
     def test_both_positional_and_model_raises(self):
         args = self._parse_args(["deepseek-ai/DeepSeek-V3", "--model", "other/model"])
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             self._from_cli_args_no_init(args)
 
     def test_server_args_remote_code_requires_opt_in(self, tmp_path):
@@ -193,7 +192,7 @@ class TestCLIConfigCompat:
                 "4",
             ]
         )
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             self._from_cli_args_no_init(args)
 
     # ---- Enable expert parallel ----
@@ -641,14 +640,16 @@ class TestCLIConfigCompat:
             float("inf"),
             -float("inf"),
         ):
-            with subtests.test(length=length, source="json"):
-                with pytest.raises((ValueError), match=("finite number")):
-                    self._resolve_speculative_config(
-                        "test/model",
-                        json.dumps(
-                            {"method": "mtp", "synthetic_acceptance_length": length}
-                        ),
-                    )
+            with (
+                subtests.test(length=length, source="json"),
+                pytest.raises((ValueError), match=("finite number")),
+            ):
+                self._resolve_speculative_config(
+                    "test/model",
+                    json.dumps(
+                        {"method": "mtp", "synthetic_acceptance_length": length}
+                    ),
+                )
             with subtests.test(length=length, source="python"):
                 args = self._parse_args(
                     ["--model", "test/model", "--speculative-algorithm", "MTP"]
@@ -661,18 +662,20 @@ class TestCLIConfigCompat:
 
     def test_synthetic_acceptance_length_rejects_outside_verify_width(self, subtests):
         for length in (0, 0.9, -1, 4.1, 5):
-            with subtests.test(length=length):
-                with pytest.raises((ValueError), match=(r"must be in \[1, 4\]")):
-                    self._resolve_speculative_config(
-                        "test/model",
-                        json.dumps(
-                            {
-                                "method": "mtp",
-                                "num_speculative_tokens": 3,
-                                "synthetic_acceptance_length": length,
-                            }
-                        ),
-                    )
+            with (
+                subtests.test(length=length),
+                pytest.raises((ValueError), match=(r"must be in \[1, 4\]")),
+            ):
+                self._resolve_speculative_config(
+                    "test/model",
+                    json.dumps(
+                        {
+                            "method": "mtp",
+                            "num_speculative_tokens": 3,
+                            "synthetic_acceptance_length": length,
+                        }
+                    ),
+                )
 
     def test_synthetic_acceptance_length_requires_speculation(self):
         args = self._parse_args(
@@ -892,7 +895,7 @@ class TestCLIConfigCompat:
         sa = self._from_cli_args_no_init(args)
         sa.resolve_basic_defaults()
 
-        with pytest.raises((ValueError)) as ctx:
+        with pytest.raises(ValueError) as ctx:
             sa.resolve_speculative_decoding()
         assert (BLOCK_SPEC_RULES) in (str(ctx.value))
 
@@ -971,11 +974,11 @@ class TestCLIConfigCompat:
             ),
         ]
         for (algorithm, topk, steps, nodes), overrides, message in cases:
-            with subtests.test(
-                algorithm=algorithm, topk=topk, steps=steps, nodes=nodes
+            with (
+                subtests.test(algorithm=algorithm, topk=topk, steps=steps, nodes=nodes),
+                pytest.raises((ValueError), match=(message)),
             ):
-                with pytest.raises((ValueError), match=(message)):
-                    self._resolve_tree(algorithm, topk, steps, nodes, **overrides)
+                self._resolve_tree(algorithm, topk, steps, nodes, **overrides)
 
     def test_speculative_eagle_topk_requires_algorithm_and_node_budget(self):
         args = self._parse_args(
@@ -1043,9 +1046,11 @@ class TestCLIConfigCompat:
         parser = argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)
 
-        with contextlib.redirect_stdout(io.StringIO()) as stdout:
-            with pytest.raises((SystemExit)):
-                parser.parse_args(["--help"])
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            pytest.raises(SystemExit),
+        ):
+            parser.parse_args(["--help"])
 
         help_text = stdout.getvalue()
         assert ("--max-num-seqs MAX_NUM_SEQS") in (help_text)

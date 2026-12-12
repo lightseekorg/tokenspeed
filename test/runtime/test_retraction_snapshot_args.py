@@ -143,9 +143,9 @@ def test_explicit_size_and_ratio_pass_through_and_each_is_enough_alone():
     )
     assert args.retraction_snapshot_max_requests == args.max_num_seqs
     for bad in (
-        dict(retraction_snapshot_host_gb=-1.0),
-        dict(retraction_snapshot_ratio=-0.1),
-        dict(retraction_snapshot_max_requests=-1),
+        {"retraction_snapshot_host_gb": -1.0},
+        {"retraction_snapshot_ratio": -0.1},
+        {"retraction_snapshot_max_requests": -1},
     ):
         with pytest.raises(ValueError, match="non-negative"):
             ServerArgs(model="x", **bad)
@@ -214,13 +214,13 @@ def test_kvp_takes_both_host_tiers_and_l3():
     # class and the executor translates ownership on both ends of every row,
     # so a KV-page-sharded engine may run the Host KVStore and the snapshot
     # pool. L3 page keys follow the replica rather than the allocated owner.
-    sharded_decode = dict(
-        model="x",
-        world_size=2,
-        disaggregation_mode="decode",
-        kv_parallel_size=2,
-        decode_context_parallel_size=2,
-    )
+    sharded_decode = {
+        "model": "x",
+        "world_size": 2,
+        "disaggregation_mode": "decode",
+        "kv_parallel_size": 2,
+        "decode_context_parallel_size": 2,
+    }
     args = ServerArgs(**sharded_decode, retraction_snapshot_host_gb=1.0)
     assert args.enable_kvstore is True and args.retraction_snapshot_host_gb == 1.0
     args = ServerArgs(**sharded_decode, kvstore_storage_backend="mooncake")
@@ -332,7 +332,7 @@ def test_extra_residency_grows_only_automatically_sized_image_tails(
 
 def test_ratio_zero_resolves_to_no_pool_and_too_small_sizes_are_refused():
     assert _resolve(_request(ratio=0.0, rows=0), l2_tier=True) is NO_POOL
-    assert NO_POOL == RetractionPoolSizing(0, 0, "--retraction-snapshot-ratio 0")
+    assert RetractionPoolSizing(0, 0, "--retraction-snapshot-ratio 0") == NO_POOL
     assert _request(ratio=0.0, rows=0).disabled
     assert not _request(ratio=0.0, host_gb=1.0).disabled
     with pytest.raises(ValueError, match="no whole LCM block"):
@@ -441,15 +441,15 @@ def _device_request(**overrides):
 
     from tokenspeed.runtime.execution.device import _retraction_pool_request
 
-    knobs = dict(
-        enable_kvstore=True,
-        retraction_snapshot_host_gb=0.0,
-        retraction_snapshot_ratio=None,
-        retraction_snapshot_max_requests=8,
-        disaggregation_mode="null",
-        chunked_prefill_size=2048,
-        enable_prefix_caching=True,
-    )
+    knobs = {
+        "enable_kvstore": True,
+        "retraction_snapshot_host_gb": 0.0,
+        "retraction_snapshot_ratio": None,
+        "retraction_snapshot_max_requests": 8,
+        "disaggregation_mode": "null",
+        "chunked_prefill_size": 2048,
+        "enable_prefix_caching": True,
+    }
     knobs.update(overrides)
     specs = (FULL, SLIDING)
     contract = SimpleNamespace(
@@ -483,10 +483,10 @@ def test_device_build_counts_the_tail_only_for_the_derived_pool_beside_l2():
     )
     # Settled by a knob, or sized off the Device KV alone: no model is built.
     for overrides in (
-        dict(retraction_snapshot_host_gb=2.0),
-        dict(retraction_snapshot_ratio=0.5),
-        dict(retraction_snapshot_ratio=0.0, retraction_snapshot_max_requests=0),
-        dict(enable_kvstore=False),
+        {"retraction_snapshot_host_gb": 2.0},
+        {"retraction_snapshot_ratio": 0.5},
+        {"retraction_snapshot_ratio": 0.0, "retraction_snapshot_max_requests": 0},
+        {"enable_kvstore": False},
     ):
         assert _device_request(**overrides).tail_lcm_blocks_per_request == 0
     assert _device_request(

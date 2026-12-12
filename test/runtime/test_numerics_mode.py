@@ -446,7 +446,7 @@ class TestNumericsMode:
 
         assert "rl-bitwise" in BITWISE_ENVELOPES
         assert "auto" not in BITWISE_ENVELOPES
-        assert BITWISE_ENVELOPES <= set(NUMERICS_ENVELOPES)
+        assert set(NUMERICS_ENVELOPES) >= BITWISE_ENVELOPES
 
     def test_ordered_fold_matches_the_sum_and_only_depends_on_rank_order(self):
         import torch
@@ -484,7 +484,7 @@ class TestNumericsMode:
         padded = []
         for full in inputs:
             rows = torch.zeros(len(group) * width, 4)
-            for i, (offset, count) in enumerate(zip(offsets, counts)):
+            for i, (offset, count) in enumerate(zip(offsets, counts, strict=True)):
                 rows[i * width : i * width + count] = full[offset : offset + count]
             padded.append(rows)
 
@@ -703,7 +703,7 @@ def registered_envelope():
         if quantization != "fp8":
             raise ValueError("fixture policy requires FP8")
 
-    class Rollback(Exception):
+    class RollbackError(Exception):
         pass
 
     try:
@@ -712,8 +712,8 @@ def registered_envelope():
                 "fixture-bitwise", bitwise=True, resolve=resolve, validate=validate
             )
             yield "fixture-bitwise"
-            raise Rollback
-    except Rollback:
+            raise RollbackError
+    except RollbackError:
         pass
 
 
@@ -739,7 +739,7 @@ def test_registered_policy_keeps_profile_gate_and_owns_storage_checks(
 ):
     from tokenspeed.runtime.configs.numerics import require_verified_numerics
 
-    arguments = dict(architecture="Fixture", quantization="fp8", vocab_size=32000)
+    arguments = {"architecture": "Fixture", "quantization": "fp8", "vocab_size": 32000}
     with pytest.raises(ValueError, match="has not been verified"):
         require_verified_numerics(registered_envelope, model_profile=None, **arguments)
     profile = TestModelVerificationGate()._profile({"auto", registered_envelope})
@@ -774,20 +774,19 @@ def test_failed_policy_registration_restores_imported_views():
         if quantization != "fp8":
             raise ValueError("requires FP8")
 
-    with pytest.raises(RuntimeError, match="registration failed"):
-        with recording():
+    with pytest.raises(RuntimeError, match="registration failed"), recording():
+        register_numerics_envelope(
+            "fixture-rollback", bitwise=True, resolve=resolve, validate=validate
+        )
+        assert "fixture-rollback" in NUMERICS_ENVELOPES
+        assert "fixture-rollback" in BITWISE_ENVELOPES
+        with pytest.raises(ValueError, match="already registered"):
             register_numerics_envelope(
                 "fixture-rollback", bitwise=True, resolve=resolve, validate=validate
             )
-            assert "fixture-rollback" in NUMERICS_ENVELOPES
-            assert "fixture-rollback" in BITWISE_ENVELOPES
-            with pytest.raises(ValueError, match="already registered"):
-                register_numerics_envelope(
-                    "fixture-rollback", bitwise=True, resolve=resolve, validate=validate
-                )
-            raise RuntimeError("registration failed")
-    assert NUMERICS_ENVELOPES == before_names
-    assert BITWISE_ENVELOPES == before_bitwise
+        raise RuntimeError("registration failed")
+    assert before_names == NUMERICS_ENVELOPES
+    assert before_bitwise == BITWISE_ENVELOPES
     with pytest.raises(ValueError, match="--numerics"):
         ServerArgs(model="x", numerics="fixture-rollback")
 
@@ -1076,10 +1075,12 @@ class TestModelNumericsPolicy:
                 resolve=STANDARD_RL_NUMERICS.resolve, validate=allow_checkpoint
             )
 
-        with pytest.raises(RuntimeError, match="plugin failed"):
-            with registry.recording():
-                registry.register_model_rl_numerics("FailedPolicyModel", policy)
-                raise RuntimeError("plugin failed")
+        with (
+            pytest.raises(RuntimeError, match="plugin failed"),
+            registry.recording(),
+        ):
+            registry.register_model_rl_numerics("FailedPolicyModel", policy)
+            raise RuntimeError("plugin failed")
         with pytest.raises(ValueError, match="fp8-quantized"):
             require_verified_numerics(
                 "rl-bitwise",
@@ -1097,13 +1098,13 @@ class TestDraftForwardBatchInvariantFlag:
     @staticmethod
     def dflash(**overrides):
         """DFLASH drafting with the rejection sampling the flag is for."""
-        options = dict(
-            model="x",
-            speculative_algorithm="DFLASH",
-            speculative_draft_model_path="draft",
-            sampling_backend="flashinfer",
-            enable_speculative_sampling=True,
-        )
+        options = {
+            "model": "x",
+            "speculative_algorithm": "DFLASH",
+            "speculative_draft_model_path": "draft",
+            "sampling_backend": "flashinfer",
+            "enable_speculative_sampling": True,
+        }
         options.update(overrides)
         return ServerArgs(**options)
 

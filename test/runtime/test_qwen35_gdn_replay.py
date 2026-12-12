@@ -35,19 +35,19 @@ import torch
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-from test.runtime.test_gdn_state_paging import (
+from test.runtime.test_gdn_state_paging import (  # noqa: E402
     _ContractPool,
     _mamba_config_pair,
 )
 
-from tokenspeed_kernel.ops.attention.gdn import (
+from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     GDN_CHAIN_VERIFY_MAX_TOKENS,
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
     GDN_TREE_VERIFY_CHUNKED_MIN_NODES,
@@ -55,8 +55,8 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_tree_verify_needs_node_states,
 )
 
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.layers.attention.backends.state.mamba import (
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.state.mamba import (  # noqa: E402
     MambaAttnBackend,
 )
 
@@ -109,35 +109,35 @@ def _make_backend(
 
 def _inputs(seed=11, draft_tokens=DRAFT_TOKENS):
     torch.manual_seed(seed)
-    return dict(
-        mixed_qkv=torch.randn(
+    return {
+        "mixed_qkv": torch.randn(
             BATCH * draft_tokens,
             CONV_DIM,
             device=DEVICE,
             dtype=torch.bfloat16,
         ),
-        a=torch.randn(
+        "a": torch.randn(
             BATCH * draft_tokens,
             NUM_V_HEADS,
             device=DEVICE,
             dtype=torch.bfloat16,
         ),
-        b=torch.randn(
+        "b": torch.randn(
             BATCH * draft_tokens,
             NUM_V_HEADS,
             device=DEVICE,
             dtype=torch.bfloat16,
         ),
-        conv_weights=torch.randn(
+        "conv_weights": torch.randn(
             CONV_DIM,
             CONV_WIDTH,
             device=DEVICE,
             dtype=torch.bfloat16,
         )
         * 0.1,
-        A_log=torch.randn(NUM_V_HEADS, device=DEVICE, dtype=torch.float32) * 0.1,
-        dt_bias=torch.randn(NUM_V_HEADS, device=DEVICE, dtype=torch.float32) * 0.1,
-    )
+        "A_log": torch.randn(NUM_V_HEADS, device=DEVICE, dtype=torch.float32) * 0.1,
+        "dt_bias": torch.randn(NUM_V_HEADS, device=DEVICE, dtype=torch.float32) * 0.1,
+    }
 
 
 def _forward_verify(backend, pool, inputs, *, layer_id=0):
@@ -351,17 +351,17 @@ def test_qwen_replay_tree_matches_staged_tree(state_dtype, parents, paths):
     assert (replay_backend._tree_node_states is not None) == (
         gdn_tree_verify_needs_node_states(tree.num_nodes)
     )
-    tol = dict(atol=0.0, rtol=0.0)
+    tol = {"atol": 0.0, "rtol": 0.0}
     if not gdn_tree_verify_needs_node_states(tree.num_nodes):
         # The chunked ReplaySSM verify and the step-by-step staged one round differently.
-        tol = dict(atol=1e-4, rtol=2**-7)
+        tol = {"atol": 1e-4, "rtol": 2**-7}
     torch.testing.assert_close(replay_out, staged_out, **tol)
     torch.testing.assert_close(
         replay_pool.get_component(0, "recurrent_state"), before, atol=0.0, rtol=0.0
     )
 
     path = torch.full((BATCH, tree.num_nodes), -1, dtype=torch.int32, device=DEVICE)
-    for row, nodes in zip(path, paths):
+    for row, nodes in zip(path, paths, strict=True):
         row[: len(nodes)] = torch.tensor(nodes, dtype=torch.int32)
     accepted = torch.tensor(
         [len(nodes) for nodes in paths], dtype=torch.int32, device=DEVICE
@@ -382,9 +382,9 @@ def test_qwen_replay_tree_matches_staged_tree(state_dtype, parents, paths):
         staged_pool.get_component(0, "recurrent_state")[committed_pages],
         # The staged tree rounds a branch's parent state to the pool dtype; replay carries fp32.
         **(
-            dict(atol=1e-3, rtol=1.6e-2)
+            {"atol": 1e-3, "rtol": 1.6e-2}
             if state_dtype == torch.bfloat16
-            else dict(atol=1e-6, rtol=1e-5)
+            else {"atol": 1e-6, "rtol": 1e-5}
         ),
     )
 
@@ -462,7 +462,7 @@ def test_chain_verify_conv_rows_match_the_split(state_dtype, replay):
                 pool.get_component(0, "recurrent_state").clone(),
             )
         )
-    for split, rows in zip(*results):
+    for split, rows in zip(*results, strict=True):
         torch.testing.assert_close(rows, split, atol=0.0, rtol=0.0)
 
 
@@ -696,7 +696,7 @@ def test_qwen_replay_commits_all_layers_with_one_kernel_call(monkeypatch):
                     recurrent_state,
                 )
                 for layer_id, (conv_state, recurrent_state) in enumerate(
-                    zip(conv_states, recurrent_states)
+                    zip(conv_states, recurrent_states, strict=True)
                 )
             },
         )

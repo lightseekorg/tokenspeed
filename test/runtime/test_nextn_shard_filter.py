@@ -12,13 +12,6 @@ import tempfile
 from types import SimpleNamespace
 
 import pytest
-
-# CI Registration (parsed via AST, runtime no-op)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
 import torch
 
 from tokenspeed.runtime.configs.load_config import LoadConfig
@@ -28,6 +21,12 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     filter_duplicate_safetensors_files,
     filter_safetensors_files_by_weight_names,
 )
+
+# CI Registration (parsed via AST, runtime no-op)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 class TestFilterDuplicateSafetensorsFiles:

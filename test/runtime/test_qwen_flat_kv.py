@@ -28,11 +28,6 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeConfig,
 )
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.configs.qwen3_5_config import Qwen3_5Config
 from tokenspeed.runtime.configs.qwen3_asr_config import Qwen3ASRConfig
@@ -49,6 +44,11 @@ from tokenspeed.runtime.layers.attention.registry import (
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.utils.server_args import ServerArgs
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 @pytest.fixture(params=[True, False], ids=["default-flat", "plane-based"])
@@ -128,17 +128,17 @@ def build_qwen_cache(
 def qwen_gdn_config(*, full_attention_interval: int):
     return Qwen3_5Config(
         architectures=["Qwen3_5ForConditionalGeneration"],
-        text_config=dict(
-            hidden_size=512,
-            num_hidden_layers=8,
-            full_attention_interval=full_attention_interval,
-            num_attention_heads=4,
-            num_key_value_heads=1,
-            head_dim=128,
-            linear_num_key_heads=1,
-            linear_num_value_heads=2,
-            mtp_num_hidden_layers=1,
-        ),
+        text_config={
+            "hidden_size": 512,
+            "num_hidden_layers": 8,
+            "full_attention_interval": full_attention_interval,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "linear_num_key_heads": 1,
+            "linear_num_value_heads": 2,
+            "mtp_num_hidden_layers": 1,
+        },
     )
 
 
@@ -388,13 +388,13 @@ def test_qwen_multimodal_language_kv_uses_selected_layout(
     config = config_cls(
         architectures=[architecture],
         thinker_config={
-            "text_config": dict(
-                hidden_size=512,
-                num_hidden_layers=2,
-                num_attention_heads=4,
-                num_key_value_heads=1,
-                head_dim=128,
-            )
+            "text_config": {
+                "hidden_size": 512,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 1,
+                "head_dim": 128,
+            }
         },
     )
     built = build_qwen_cache(

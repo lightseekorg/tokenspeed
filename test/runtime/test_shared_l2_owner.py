@@ -28,13 +28,14 @@ import os
 import signal
 import sys
 import threading
+from typing import ClassVar
 
 import pytest
 import tokenspeed_engine
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=15, suite="runtime-1gpu")
 
@@ -132,7 +133,7 @@ def test_a_provider_registers_its_memory_and_joins_the_pool(
         """The engine host's transfer engine, which needs an RDMA device, as
         the provider calls it."""
 
-        registered = {}
+        registered: ClassVar[dict[object, object]] = {}
 
         def __init__(self, *, library, hostname, protocol, device_filter):
             assert (library, hostname, protocol, device_filter) == (
@@ -154,17 +155,17 @@ def test_a_provider_registers_its_memory_and_joins_the_pool(
     stop = threading.Event()
     provider = threading.Thread(
         target=run_provider,
-        kwargs=dict(
-            owner_address=owner.address,
-            hostname="127.0.0.1",
-            device_name="mlx5_0",
-            size_bytes=8 * LCM_BYTES + 1,
-            stop=stop,
-        ),
+        kwargs={
+            "owner_address": owner.address,
+            "hostname": "127.0.0.1",
+            "device_name": "mlx5_0",
+            "size_bytes": 8 * LCM_BYTES + 1,
+            "stop": stop,
+        },
     )
     provider.start()
     try:
-        hello = dict(client=1, geometry=GEOMETRY, deployment_id=deployment_id())
+        hello = {"client": 1, "geometry": GEOMETRY, "deployment_id": deployment_id()}
         wait_until(lambda: owner.admin.request("hello", **hello)["ready"])
         # The pool is the provider's registered memory, in whole LCM blocks.
         ((base, size),) = TransferEngine.registered.items()
@@ -186,13 +187,13 @@ def test_a_provider_registers_its_memory_and_joins_the_pool(
 def test_a_provider_that_finds_no_mooncake_library_does_not_start(
     monkeypatch, tmp_path
 ):
-    provider = dict(
-        owner_address="tcp://127.0.0.1:1",
-        hostname="127.0.0.1",
-        device_name="mlx5_0",
-        size_bytes=LCM_BYTES,
-        stop=threading.Event(),
-    )
+    provider = {
+        "owner_address": "tcp://127.0.0.1:1",
+        "hostname": "127.0.0.1",
+        "device_name": "mlx5_0",
+        "size_bytes": LCM_BYTES,
+        "stop": threading.Event(),
+    }
     monkeypatch.delenv("TOKENSPEED_MOONCAKE_LIBRARY", raising=False)
     # No Mooncake build is installed: the import system finds no package.
     monkeypatch.setitem(sys.modules, "mooncake", None)
@@ -212,7 +213,7 @@ def test_a_provider_that_finds_no_mooncake_library_does_not_start(
 @pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGINT])
 def test_the_owner_service_runs_from_the_command_line(serve, stop_signal):
     owner = serve(joined_providers=0)
-    hello = dict(client=1, geometry=GEOMETRY, deployment_id=deployment_id())
+    hello = {"client": 1, "geometry": GEOMETRY, "deployment_id": deployment_id()}
 
     # It serves, and waits for its provider.
     assert owner.admin.request("hello", **hello) == {"ok": True, "ready": False}
@@ -281,7 +282,7 @@ def test_the_owner_serves_the_schedulers_pool_over_the_groups_a_rank_reports(ser
         group_specs=specs,
         cache_groups=[
             cache_group_config(spec, total_pages=0, cache_blocks_per_lcm_block=packing)
-            for spec, packing in zip(specs, (4, 8, 8))
+            for spec, packing in zip(specs, (4, 8, 8), strict=True)
         ],
         prefix_granularity=2,
     ).geometry

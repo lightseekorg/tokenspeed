@@ -49,7 +49,7 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 # CPU-only; scheduled in runtime-1gpu because it imports the full runtime.
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
@@ -269,15 +269,15 @@ def _sampling_backend(cls) -> SamplingBackend:
 
 
 def _sampling_params(rid: str, **overrides) -> SamplingParams:
-    fields = dict(
-        temperature=0.7,
-        top_k=5,
-        top_p=0.9,
-        min_p=0.1,
-        frequency_penalty=0.5,
-        presence_penalty=0.25,
-        repetition_penalty=1.5,
-    )
+    fields = {
+        "temperature": 0.7,
+        "top_k": 5,
+        "top_p": 0.9,
+        "min_p": 0.1,
+        "frequency_penalty": 0.5,
+        "presence_penalty": 0.25,
+        "repetition_penalty": 1.5,
+    }
     fields.update(overrides)
     params = SamplingParams(**fields)
     params.resolve_seed(rid)
@@ -321,7 +321,7 @@ def _round_trip(
     exporter.import_slot_state(dst_slot, image, None, admission_id=RESTORED)
 
     for index, (restored, original) in enumerate(
-        zip(exporter.slot_state_rows(dst_slot), expected)
+        zip(exporter.slot_state_rows(dst_slot), expected, strict=True)
     ):
         assert restored.shape == original.shape
         if index not in rows_rewritten_on_import:
@@ -348,7 +348,7 @@ def test_pack_aligns_every_row_and_refuses_a_short_image():
     pack_slot_rows(rows, image, None)
     out = [torch.zeros_like(row) for row in rows]
     unpack_slot_rows(out, image, None)
-    assert all(torch.equal(a, b) for a, b in zip(out, rows))
+    assert all(torch.equal(a, b) for a, b in zip(out, rows, strict=True))
     with pytest.raises(ValueError, match="cannot hold"):
         pack_slot_rows(rows, image[:-1], None)
     with pytest.raises(ValueError, match="1-D uint8"):
@@ -465,7 +465,8 @@ def test_sampling_backend_round_trip_continues_where_the_victim_stopped(cls, dst
         row.zero_()
     backend.import_slot_state(dst_slot, image, None, admission_id=victim)
     assert all(
-        torch.equal(a, b) for a, b in zip(backend.slot_state_rows(dst_slot), expected)
+        torch.equal(a, b)
+        for a, b in zip(backend.slot_state_rows(dst_slot), expected, strict=True)
     )
 
     # The restored slot is the victim's: the next step must not reset it.
@@ -478,7 +479,8 @@ def test_sampling_backend_round_trip_continues_where_the_victim_stopped(cls, dst
         return
     assert backend._last_admission_per_slot[dst_slot] == victim
     assert all(
-        torch.equal(a, b) for a, b in zip(backend.slot_state_rows(dst_slot), expected)
+        torch.equal(a, b)
+        for a, b in zip(backend.slot_state_rows(dst_slot), expected, strict=True)
     )
     if generator is not None:
         # The coin stream continues from the victim's last step: the step
@@ -604,7 +606,7 @@ def test_model_executor_lists_every_owner_once_and_the_layout_is_fixed():
         for row in rows(2):
             row.zero_()
         layout.import_(6, image, None, admission_id=2)
-    assert all(torch.equal(a, b) for a, b in zip(rows(6), expected))
+    assert all(torch.equal(a, b) for a, b in zip(rows(6), expected, strict=True))
     with pytest.raises(ValueError, match="need"):
         layout.export(2, image[:-SLOT_STATE_ALIGNMENT], None, admission_id=2)
 

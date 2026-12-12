@@ -123,7 +123,7 @@ def test_linear_passes_bf16_to_the_gemm(monkeypatch, n, k, m):
 
     method, layer = _linear(monkeypatch, n, k)
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    kwargs = dict(B_scales=layer.weight_scale_inv, block_size=[128, 128])
+    kwargs = {"B_scales": layer.weight_scale_inv, "block_size": [128, 128]}
     # The gfx950 block-FP8 GEMM takes BF16 activations at every row count:
     # its decode kernel quantizes them itself where that measured faster, and
     # its wrapper quantizes the others first.

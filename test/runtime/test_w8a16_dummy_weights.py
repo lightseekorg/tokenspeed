@@ -28,11 +28,6 @@ import pytest
 import torch
 from torch import nn
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
 from tokenspeed.runtime.configs.load_config import LoadConfig
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.moe.types import MoELayerSpec
@@ -46,6 +41,11 @@ from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import (
 from tokenspeed.runtime.model_loader import loader
 from tokenspeed.runtime.model_loader.weight_utils import initialize_dummy_weights
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 class _ExpertWeights(nn.Module):
@@ -265,7 +265,9 @@ def test_dummy_to_real_experts_clear_padding(
                 quant_config=quant_config,
             )
         monkeypatch.setattr(
-            loader, "_initialize_model", lambda model_config, load_config: model
+            loader,
+            "_initialize_model",
+            lambda model_config, load_config, *, model=model: model,
         )
         loader.DummyModelLoader(LoadConfig()).load_model(
             model_config=SimpleNamespace(dtype=torch.bfloat16),
@@ -282,7 +284,9 @@ def test_dummy_to_real_experts_clear_padding(
             _publish_expert_checkpoint(cold, intermediate_size, value)
             if quant_kind == "w8a16_fp8_block":
                 initialize_dummy_weights(model)
-            for actual, expected in zip(model.parameters(), cold.parameters()):
+            for actual, expected in zip(
+                model.parameters(), cold.parameters(), strict=True
+            ):
                 assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
             for padding in (
                 model.w13_weight[:, valid:ispp],

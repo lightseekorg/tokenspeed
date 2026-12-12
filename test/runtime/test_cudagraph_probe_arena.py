@@ -35,7 +35,7 @@ import torch
 # Both entry points need the test dir (siblings) and the root (test.runtime.*).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -420,7 +420,7 @@ def _callee(node: ast.Call) -> str | None:
     return getattr(node.func, "id", getattr(node.func, "attr", None))
 
 
-class _ServingCapture(Exception):
+class _ServingCaptureError(Exception):
     """Ends a fabricated boot where the serving capture would begin."""
 
 
@@ -452,7 +452,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
             free[0] -= 1 << 20
 
         def capture_graphs(self, *, entries, observer):
-            raise _ServingCapture
+            raise _ServingCaptureError
 
     def build(*args, **kwargs):
         # The probe build and the rebind take memory too: neither is startup's.
@@ -516,7 +516,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         memory_reserved=lambda: 0,
         memory_allocated=lambda: 0,
         mem_get_info=lambda gpu: reads.append(gpu) or (free[0], 1 << 40),
-        memory_snapshot=lambda: [],
+        memory_snapshot=list,
     )
     monkeypatch.setattr(torch, "get_device_module", lambda _device: driver)
     monkeypatch.setattr(
@@ -569,7 +569,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         spec_context_pad=0,
         device="cuda",
     )
-    with pytest.raises(_ServingCapture):
+    with pytest.raises(_ServingCaptureError):
         device.build_device_side(
             server_args=server_args,
             # Kimi-K3.1-like: the aggregated role agrees on its prefill plan.
@@ -742,7 +742,7 @@ def test_the_boot_probes_rebuilds_and_captures_in_order() -> None:
 def test_a_probe_arena_cannot_also_carry_a_reserve() -> None:
     def _failure(reserve: int, rows: int | None) -> str:
         # The legal pairs fail later on the empty arguments, by design.
-        with pytest.raises(Exception) as caught:  # noqa: PT011
+        with pytest.raises(Exception) as caught:
             registry.create_attn_components(
                 SimpleNamespace(),
                 SimpleNamespace(),

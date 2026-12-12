@@ -52,28 +52,28 @@ def make_draft(monkeypatch):
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
 
     def make(kind: str, quant_config=None, mapping=None):
-        shape = dict(
-            vocab_size=512,
-            hidden_size=HIDDEN,
-            intermediate_size=512,
-            moe_intermediate_size=128,
-            num_hidden_layers=2,
-            num_nextn_predict_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=4,
-            q_lora_rank=Q_LORA,
-            kv_lora_rank=128,
-            qk_nope_head_dim=64,
-            qk_rope_head_dim=64,
-            v_head_dim=128,
-            n_routed_experts=4,
-            n_shared_experts=1,
-            num_experts_per_tok=2,
-            first_k_dense_replace=0,
-            n_group=1,
-            topk_group=1,
-            max_position_embeddings=256,
-        )
+        shape = {
+            "vocab_size": 512,
+            "hidden_size": HIDDEN,
+            "intermediate_size": 512,
+            "moe_intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_nextn_predict_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "q_lora_rank": Q_LORA,
+            "kv_lora_rank": 128,
+            "qk_nope_head_dim": 64,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "n_routed_experts": 4,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 2,
+            "first_k_dense_replace": 0,
+            "n_group": 1,
+            "topk_group": 1,
+            "max_position_embeddings": 256,
+        }
         if kind == "deepseek_v3":
             config, cls = DeepseekV3Config(**shape), DeepseekV3ForCausalLMNextN
         else:
@@ -188,7 +188,7 @@ def _quark_mxfp4_config(block_fp8_modules: list[str]):
             },
             "export": {"pack_method": "reorder", "weight_format": "real_quantized"},
             "exclude": [],
-            "layer_quant_config": {module: block_fp8 for module in block_fp8_modules},
+            "layer_quant_config": dict.fromkeys(block_fp8_modules, block_fp8),
         }
     )
 

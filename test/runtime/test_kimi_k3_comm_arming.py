@@ -33,7 +33,7 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=2, suite="runtime-1gpu")
 
@@ -411,7 +411,7 @@ def test_iris_lamport_requires_attention_and_moe_tp8(
             moe_ep_size=moe_ep,
         )
         prepare = _capture_iris_preparation(monkeypatch)
-        monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda *, rank=rank: rank)
 
         assert kimi_k3.prepare_k3_all_reduce_buffers(
             mapping=mapping,

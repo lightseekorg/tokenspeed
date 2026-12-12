@@ -34,10 +34,10 @@ import torch
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
-from tokenspeed.runtime.cache.host_storage import HostCacheStorage  # noqa: E402
-from tokenspeed.runtime.cache.peer import (  # noqa: E402
+from tokenspeed.runtime.cache.host_storage import HostCacheStorage
+from tokenspeed.runtime.cache.peer import (
     build_peer_geometry,
     peer_host_regions,
     peer_incarnation,
@@ -45,16 +45,16 @@ from tokenspeed.runtime.cache.peer import (  # noqa: E402
     peer_semantic_id,
     remappable_peer_state_abi,
 )
-from tokenspeed.runtime.cache.transfer.layout import (  # noqa: E402
+from tokenspeed.runtime.cache.transfer.layout import (
     CacheField,
     CacheGroupLayout,
     CacheTransferLayout,
 )
-from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
+from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
 )
-from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -376,17 +376,17 @@ def test_peer_landing_size_cli_accepts_fractional_gb():
 
 def test_host_landing_size_uses_decimal_gb_and_the_usable_l2_capacity():
     ts = pytest.importorskip("tokenspeed_engine.scheduler")
-    common = dict(
-        name="10.0.0.2:7100",
-        incarnation=3,
-        answer_timeout_ms=50,
-        min_fetch_tokens=256,
-        host_pool_bytes=8_999_999_232,
-        host_block_bytes=[4096, 8192],
-        host_rank_count=2,
-        versioned_shards=True,
-        is_reader=True,
-    )
+    common = {
+        "name": "10.0.0.2:7100",
+        "incarnation": 3,
+        "answer_timeout_ms": 50,
+        "min_fetch_tokens": 256,
+        "host_pool_bytes": 8_999_999_232,
+        "host_block_bytes": [4096, 8192],
+        "host_rank_count": 2,
+        "versioned_shards": True,
+        "is_reader": True,
+    }
     default = peer_scheduler_config(**common)
     assert default.landing_tier == ts.PeerLandingTier.Host
     assert default.max_host_landing_bytes == common["host_pool_bytes"] // 2
@@ -635,8 +635,8 @@ def test_remappable_recipe_identifies_only_the_loaded_models():
     from transformers import Qwen3Config
 
     config = Qwen3Config()
-    single = dict(target_config=config, draft_config=None)
-    kwargs = dict(ordinary_layout=None, target_config=config, draft_config=config)
+    single = {"target_config": config, "draft_config": None}
+    kwargs = {"ordinary_layout": None, "target_config": config, "draft_config": config}
     target = {"target": "schema"}
     with pytest.raises(ValueError, match="state ABI"):
         remappable_peer_state_abi(None, ordinary_layout=None, **single)

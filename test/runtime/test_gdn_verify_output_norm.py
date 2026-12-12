@@ -33,23 +33,31 @@ import torch
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-from test.runtime.test_gdn_state_paging import _ContractPool, _mamba_config_pair
+from test.runtime.test_gdn_state_paging import (  # noqa: E402
+    _ContractPool,
+    _mamba_config_pair,
+)
 
-from tokenspeed_kernel.ops.attention.gdn import (
+from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     gdn_replay_commit_supported,
     gdn_verify_fuses_output_norm,
 )
-from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm, apply_kda_output_norm
+from tokenspeed_kernel.ops.attention.kda import (  # noqa: E402
+    KdaOutputNorm,
+    apply_kda_output_norm,
+)
 
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.layers.attention.backends.state.gdn import GdnAttnBackend
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.state.gdn import (  # noqa: E402
+    GdnAttnBackend,
+)
 
 DEVICE = "cuda"
 BATCH, TOKENS, HEADS, HEAD_DIM = 2, 4, 2, 128

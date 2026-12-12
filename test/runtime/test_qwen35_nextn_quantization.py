@@ -245,7 +245,7 @@ def test_attention_dp_mtp_shares_vocab_sharded_head(
         return torch.cat(
             [
                 (local if r == rank else hidden[r])[:count]
-                for r, count in zip(group, counts)
+                for r, count in zip(group, counts, strict=True)
             ]
         )
 

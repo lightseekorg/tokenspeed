@@ -690,7 +690,7 @@ def test_qsa_dispatch_uses_router_slots_and_records_one_pd_step(
 ) -> None:
     router = _qsa_router(kernel_page_size=64, max_bs=4, spec=4)
     raw = torch.tensor([[3], [5]], dtype=torch.int32)
-    tables = {gid: raw for gid in _QSA_GROUP_GRANULARITIES}
+    tables = dict.fromkeys(_QSA_GROUP_GRANULARITIES, raw)
     lengths = [5, 9]
     if mode.is_decode():
         router.refresh_decode_metadata(
@@ -874,7 +874,7 @@ def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
     raw = torch.tensor([[3], [5]], dtype=torch.int32)
     _qsa_extend_round(
         backend,
-        {gid: raw for gid in _QSA_GROUP_GRANULARITIES},
+        dict.fromkeys(_QSA_GROUP_GRANULARITIES, raw),
         seq_lens=[8, 9],
         query_lengths=[1, 1],
     )
@@ -1119,7 +1119,7 @@ def test_qwen4_exp_qsa_reuses_per_forward_metadata_across_layers(monkeypatch) ->
     raw = torch.tensor([[3], [5]], dtype=torch.int32)
     _qsa_extend_round(
         backend,
-        {gid: raw for gid in _QSA_GROUP_GRANULARITIES},
+        dict.fromkeys(_QSA_GROUP_GRANULARITIES, raw),
         seq_lens=[8, 12],
         query_lengths=[4, 4],
     )
@@ -1740,7 +1740,7 @@ def test_attention_dp_mtp_shares_vocab_sharded_head(
         return torch.cat(
             [
                 (local if r == rank else hidden[r])[:count]
-                for r, count in zip(group, counts)
+                for r, count in zip(group, counts, strict=True)
             ]
         )
 
@@ -2143,7 +2143,7 @@ def test_qsa_passes_logical_selection_to_kernel(
         )
     positions = [
         position
-        for prefix, length in zip((16, 32), lengths)
+        for prefix, length in zip((16, 32), lengths, strict=True)
         for position in range(prefix, prefix + length)
     ]
     logical = torch.tensor(positions, device="cuda")
@@ -2514,7 +2514,7 @@ def test_qwen4_exp_cache_recipe_adds_ple_and_qsa_groups() -> None:
         pages = model.concurrent_group_pages(
             max_total_tokens=max_tokens, max_context_len=max_tokens
         )
-        return dict(zip((spec.group_id for spec in specs), pages))
+        return dict(zip((spec.group_id for spec in specs), pages, strict=True))
 
     short_counts = group_pages(1024)
     long_counts = group_pages(8192)
@@ -3345,7 +3345,7 @@ def test_ple_conv_accepts_precomputed_starts() -> None:
         values, initial, req, col, lengths_t, tot, bs, True, starts=starts
     )
 
-    for handed, internal in zip(reused, rescanned):
+    for handed, internal in zip(reused, rescanned, strict=True):
         assert torch.equal(handed, internal)
 
 
@@ -3768,24 +3768,24 @@ def _tiny_ple_config(**overrides) -> Qwen4ExpTextConfig:
     geometry that decides which rows are read is unaffected by it.
     """
 
-    kwargs = dict(
-        vocab_size=128,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=16,
-        layer_types=["linear_attention", "full_attention"],
-        ple_layer_ids=[2],
-        ngram_size=3,
-        heads_per_ngram=4,
-        ngram_vocab_size_base=257,
-        make_ngram_vocab_size_divisible_by=8,
-        hc_count=2,
-        num_experts=None,
-        eos_token_id=7,
-    )
+    kwargs = {
+        "vocab_size": 128,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 16,
+        "layer_types": ["linear_attention", "full_attention"],
+        "ple_layer_ids": [2],
+        "ngram_size": 3,
+        "heads_per_ngram": 4,
+        "ngram_vocab_size_base": 257,
+        "make_ngram_vocab_size_divisible_by": 8,
+        "hc_count": 2,
+        "num_experts": None,
+        "eos_token_id": 7,
+    }
     kwargs.update(overrides)
     return Qwen4ExpTextConfig(**kwargs)
 

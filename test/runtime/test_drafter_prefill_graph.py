@@ -60,28 +60,28 @@ import torch
 from transformers import PretrainedConfig
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
-from tokenspeed.runtime.execution import model_executor  # noqa: E402
-from tokenspeed.runtime.execution import (  # noqa: E402
-    prefill_graph as prefill_graph_module,
+from tokenspeed.runtime.execution import (
+    model_executor,
 )
-from tokenspeed.runtime.execution.breakable_cuda_graph import run_eager  # noqa: E402
-from tokenspeed.runtime.execution.cudagraph_memory import (  # noqa: E402
+from tokenspeed.runtime.execution import prefill_graph as prefill_graph_module
+from tokenspeed.runtime.execution.breakable_cuda_graph import run_eager
+from tokenspeed.runtime.execution.cudagraph_memory import (
     estimate_cudagraph_memory,
 )
-from tokenspeed.runtime.execution.drafter import eagle as eagle_module  # noqa: E402
-from tokenspeed.runtime.execution.drafter.eagle import Eagle  # noqa: E402
-from tokenspeed.runtime.execution.forward_batch_info import (  # noqa: E402
+from tokenspeed.runtime.execution.drafter import eagle as eagle_module
+from tokenspeed.runtime.execution.drafter.eagle import Eagle
+from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
 )
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan  # noqa: E402
-from tokenspeed.runtime.execution.tree_spec import (  # noqa: E402
+from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+from tokenspeed.runtime.execution.tree_spec import (
     TreeSpec,
     TreeSpecConfig,
 )
-from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
+from tokenspeed.runtime.layers.logits_processor import (
     LogitsMetadata,
     LogitsProcessor,
 )

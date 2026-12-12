@@ -556,12 +556,12 @@ def test_idle_graph_grammar_adds_an_identity_batch():
     assert step.called
     # The captured host node pops one batch per replay.
     assert added == [
-        dict(
-            grammars=[None],
-            bs=1,
-            has_candidates=False,
-            output_layout=ForwardOutputLayout(0, 0, 1, 1),
-        )
+        {
+            "grammars": [None],
+            "bs": 1,
+            "has_candidates": False,
+            "output_layout": ForwardOutputLayout(0, 0, 1, 1),
+        }
     ]
 
 
@@ -903,12 +903,10 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         moe_source_rows=(),
         runtime_states=None,
         _mega_moe_live_requests=live_requests,
-        moe_source_rows=(),
         device="cuda",
         config=SimpleNamespace(
             spec_algo="DFLASH", max_req_pool_size=21, spec_draft_tree=False
         ),
-        runtime_states=None,
         attn_backend=SimpleNamespace(
             commit_state_after_acceptance=lambda lengths, **kwargs: accepted_lengths.append(
                 lengths.clone()

@@ -32,7 +32,7 @@ from unittest.mock import patch
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
@@ -108,16 +108,16 @@ def _sp(rid_suffix: str, **overrides) -> SamplingParams:
     """Build a normalized SamplingParams with an rid-specific seed. The
     rid suffix drives the seed so per-test sp values stay distinct even
     when only temperature differs."""
-    defaults = dict(
-        temperature=1.0,
-        top_k=-1,
-        top_p=1.0,
-        min_p=0.0,
-        frequency_penalty=0.0,
-        presence_penalty=0.0,
-        repetition_penalty=1.0,
-        seed=abs(hash(rid_suffix)) % (2**31),
-    )
+    defaults = {
+        "temperature": 1.0,
+        "top_k": -1,
+        "top_p": 1.0,
+        "min_p": 0.0,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "seed": abs(hash(rid_suffix)) % (2**31),
+    }
     defaults.update(overrides)
     sp = SamplingParams(**defaults)
     sp.resolve_seed(f"rid_{rid_suffix}")
@@ -995,7 +995,7 @@ class TestFlashInferFullFlipExtended:
         """OOV token ids would write past the bias row; must be caught."""
         sp = _sp("a")
         sp.logit_bias = {str(VOCAB + 5): 1.0}
-        with pytest.raises((AssertionError)):
+        with pytest.raises(AssertionError):
             self.backend.prepare_step(
                 admission_ids=[1],
                 request_pool_indices=[1],
@@ -1134,7 +1134,7 @@ class TestTritonFullIndependentState:
     def test_logit_bias_out_of_vocab_asserts(self):
         sp = _sp("a")
         sp.logit_bias = {str(VOCAB + 5): 1.0}
-        with pytest.raises((AssertionError)):
+        with pytest.raises(AssertionError):
             self.backend.prepare_step(
                 admission_ids=[1],
                 request_pool_indices=[1],
@@ -1152,13 +1152,13 @@ class TestPrepareStepGuardRails:
 
     def test_pool_idx_out_of_range_asserts(self):
         pool_rows = POOL + 1
-        with pytest.raises((AssertionError)):
+        with pytest.raises(AssertionError):
             self.backend.prepare_step(
                 admission_ids=[1],
                 request_pool_indices=[pool_rows],  # one past the end
                 sampling_params_list=[_sp("a")],
             )
-        with pytest.raises((AssertionError)):
+        with pytest.raises(AssertionError):
             self.backend.prepare_step(
                 admission_ids=[1],
                 request_pool_indices=[-1],

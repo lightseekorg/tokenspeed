@@ -60,9 +60,7 @@ def test_resolve_mtp_tokens_supports_specific_and_shared_model_configs():
     }
 
     shared = SimpleNamespace(media_placeholder_token_id=163605)
-    assert resolve_mm_pad_substitute_ids(shared) == {
-        modality: 163605 for modality in Modality
-    }
+    assert resolve_mm_pad_substitute_ids(shared) == dict.fromkeys(Modality, 163605)
 
     explicit_zero = SimpleNamespace(image_token_id=0, media_placeholder_token_id=9)
     assert resolve_mm_pad_substitute_ids(explicit_zero)[Modality.IMAGE] == 0

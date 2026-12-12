@@ -37,7 +37,7 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -85,10 +85,9 @@ def test_restores_bound_device_when_body_raises(monkeypatch):
         lambda: fake_default_pg,
     )
 
-    with pytest.raises(RuntimeError, match="boom"):
-        with _no_default_group_split():
-            assert fake_default_pg.bound_device_id is None
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError, match="boom"), _no_default_group_split():
+        assert fake_default_pg.bound_device_id is None
+        raise RuntimeError("boom")
 
     assert fake_default_pg.bound_device_id == torch.device("cuda", 0)
 

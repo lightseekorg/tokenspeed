@@ -29,12 +29,12 @@ import pytest
 import torch
 from torch.nn import functional as F
 
+from tokenspeed.runtime.execution.dspark_context import DSparkContextProducer
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
-from tokenspeed.runtime.execution.dspark_context import DSparkContextProducer
 
 
 @pytest.mark.parametrize(
@@ -58,7 +58,7 @@ def test_pipeline_projection_matches_concatenated_reference(stage_taps, with_tap
     accumulator = None
     for stage, owned in enumerate(stage_taps):
 
-        def project(index, rows):
+        def project(index, rows, *, owned=owned):
             assert index in owned
             seen.append(index)
             return F.linear(norms[index](rows), weights[index])
@@ -94,7 +94,9 @@ def test_pipeline_projection_matches_concatenated_reference(stage_taps, with_tap
                 producer.write_context(accumulator, positions, locations)
     expected = output_norm(
         F.linear(
-            torch.cat([norm(row) for norm, row in zip(norms, hidden)], dim=-1),
+            torch.cat(
+                [norm(row) for norm, row in zip(norms, hidden, strict=True)], dim=-1
+            ),
             torch.cat(weights, dim=1),
         )
     )

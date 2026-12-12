@@ -153,7 +153,7 @@ class TestBlockTablesBridgeTest:
 
     def test_row_count_mismatch_raises(self):
         op = self._make_op({"full": [[1, 2]]})
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             self.bridge(op, device="cpu", num_reqs=2)
 
     def test_empty_rows_group_on_live_batch_raises(self):
@@ -198,7 +198,7 @@ class TestBlockTablesBridgeTest:
             # Never reached: the "collide" ValueError below raises before any
             # group's spans are read. block_table_spans must still exist and
             # be callable, since the bridge calls it unconditionally.
-            block_table_spans=lambda: {},
+            block_table_spans=dict,
         )
         with pytest.raises((ValueError), match=("collide")):
             self.bridge(collision, device="cpu", num_reqs=1, max_page_id=8)
@@ -210,7 +210,7 @@ class TestBlockTablesBridgeTest:
         wrong_dtype = SimpleNamespace(
             block_table_windows=lambda: {"full": (np.array([[1]], dtype=np.int64), 1)},
             # Same note as above: not reached before the dtype check raises.
-            block_table_spans=lambda: {},
+            block_table_spans=dict,
         )
         with pytest.raises((ValueError), match=("int32")):
             self.bridge(wrong_dtype, device="cpu", num_reqs=1, max_page_id=8)

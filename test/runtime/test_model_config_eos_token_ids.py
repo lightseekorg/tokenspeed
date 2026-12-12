@@ -27,7 +27,7 @@ import pytest
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -36,21 +36,21 @@ from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
 
 
 def _load(tmp_path, eos_token_id, generation_eos_token_id):
-    config = dict(
-        model_type="qwen3",
-        architectures=["Qwen3ForCausalLM"],
-        torch_dtype="bfloat16",
-        vocab_size=128,
-        hidden_size=64,
-        intermediate_size=128,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=16,
-        max_position_embeddings=256,
-        bos_token_id=1,
-        eos_token_id=eos_token_id,
-    )
+    config = {
+        "model_type": "qwen3",
+        "architectures": ["Qwen3ForCausalLM"],
+        "torch_dtype": "bfloat16",
+        "vocab_size": 128,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "max_position_embeddings": 256,
+        "bos_token_id": 1,
+        "eos_token_id": eos_token_id,
+    }
     (tmp_path / "config.json").write_text(json.dumps(config))
     if generation_eos_token_id is not None:
         (tmp_path / "generation_config.json").write_text(

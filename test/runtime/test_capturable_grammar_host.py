@@ -39,7 +39,7 @@ import xgrammar as xgr
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=60,
@@ -385,7 +385,9 @@ def test_advance_reads_tokens_at_the_output_layout_offsets(compile_grammar, on_h
     # The last decode ends at its second token and leaves the third.
     assert batch.terminated_at() == [-1, -1, -1, -1, -1, -1, 1]
     assert grammars[6].is_terminated()
-    for grammar, now in zip(grammars, ([A], [], [A, B], [], [A, B, C], [A])):
+    for grammar, now in zip(
+        grammars, ([A], [], [A, B], [], [A, B, C], [A]), strict=True
+    ):
         assert torch.equal(_next_mask(grammar), _next_mask(_grammar(compiled, now)))
 
 

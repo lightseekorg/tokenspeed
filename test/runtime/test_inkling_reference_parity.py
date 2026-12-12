@@ -28,14 +28,14 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from test.runtime.models.inkling_fixtures import (  # noqa: E402
+from test.runtime.models.inkling_fixtures import (
     INKLING_BF16,
     NUM_TEST_EXPERTS,
     load_inkling_config,
     truncation_hf_overrides,
 )
 
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=90,
@@ -261,7 +261,9 @@ class TestInklingReferenceParity:
             engine_ids = result.output_ids[-DECODE_STEPS:]
             # (logprob, token_id) per generated token. (Prompt logprobs are
             # not supported by the engine yet.)
-            output_lps = list(zip(result.output_token_logprobs, result.output_ids))
+            output_lps = list(
+                zip(result.output_token_logprobs, result.output_ids, strict=True)
+            )
         finally:
             engine.shutdown()
         assert (len(output_lps)) == (DECODE_STEPS)

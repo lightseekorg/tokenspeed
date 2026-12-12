@@ -687,13 +687,13 @@ def test_the_fused_step_resolves_once_where_the_distributed_argmax_runs(
         assert created == [
             (
                 state,
-                dict(
-                    device=block_logits.device,
-                    max_rows=12,
-                    vocab_per_rank=16,
-                    rank_dim=128,
-                    dtype=torch.bfloat16,
-                ),
+                {
+                    "device": block_logits.device,
+                    "max_rows": 12,
+                    "vocab_per_rank": 16,
+                    "rank_dim": 128,
+                    "dtype": torch.bfloat16,
+                },
             )
         ]
     else:

@@ -35,11 +35,11 @@ class StackDriver:
         self.get_error = 0
         self.set_error = 0
 
-    def cuCtxGetLimit(self, pointer, kind):
+    def cuCtxGetLimit(self, pointer, kind):  # noqa: N802 (fake CUDA driver API)
         pointer._obj.value = self.limit
         return self.get_error
 
-    def cuCtxSetLimit(self, kind, limit):
+    def cuCtxSetLimit(self, kind, limit):  # noqa: N802 (fake CUDA driver API)
         if not self.set_error:
             self.limit = limit
         return self.set_error

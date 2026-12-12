@@ -414,7 +414,9 @@ class _DeviceDrafter:
         self.bs = r.bs
         self.live_rows.fill_(r.bs)
         cuts = sorted(self._split.randint(0, r.frontier_sum) for _ in range(r.bs - 1))
-        lengths = [b - a for a, b in zip([0] + cuts, cuts + [r.frontier_sum])]
+        lengths = [
+            b - a for a, b in zip([0] + cuts, cuts + [r.frontier_sum], strict=True)
+        ]
         self._frontier_rows.fill_(_STALE_LENGTH)
         self._frontier_rows[: r.bs, 0] = torch.tensor(
             lengths[: r.bs], dtype=torch.int64
@@ -667,7 +669,7 @@ def _table_outcome(width: int) -> _Outcome:
     last = width - 2
     slots = [(1, d + 1, 0, int(d == 0 or d <= last)) for d in range(max(last, 1) + 1)]
     slots += [(0, 0, 0, 0)] * (_CHAIN_DEPTH + 1 - len(slots))
-    widths, starts, work, go = (list(row) for row in zip(*slots))
+    widths, starts, work, go = (list(row) for row in zip(*slots, strict=True))
     stop_width = -1 if last == _CHAIN_DEPTH - 1 else 1
     return _Outcome(
         16, widths, starts, work, go, last, stop_width, width, width, 0, width
@@ -827,7 +829,7 @@ _BOUNDARIES = {
         _W4,
         [1.0, 1.05, 1.1, 1.2],
         20.0,
-        dict(depth=3, verify=7),
+        {"depth": 3, "verify": 7},
         "4s 4 4 4sf 4f",
     ),
     # A stop at depth 3 plans the next sampled round there; plans grow by two up to the last depth.
@@ -860,7 +862,7 @@ _BOUNDARIES = {
         _W4,
         [1.0, 1.0, 1.0, 0.70],
         20.0,
-        dict(moe=True),
+        {"moe": True},
         "1",
     ),
     "cost_state_exactly_4": (_W4, [1.0, 1.0, 1.0, 4.0], 20.0, {}, "4"),
@@ -871,7 +873,7 @@ _BOUNDARIES = {
         _W4,
         [1.0, 1.0, 1.1, 1.2],
         _ratio_13_model_ratio(),
-        dict(depth=10),
+        {"depth": 10},
         "1 " + "1t7 " * 6,
     ),
     # Tiny rounds, then one clearing tiny mid-round: its stopping decision reads the new flag.
@@ -879,7 +881,7 @@ _BOUNDARIES = {
         [0, 1, 3, 7, 15, 31, 63],
         [1.0, 1.05, 1.1, 1.2, 1.3, 1.4, 1.5],
         20.0,
-        dict(topk=8, depth=6, verify=64),
+        {"topk": 8, "depth": 6, "verify": 64},
         "1f " * 16 + "4 1",
     ),
     # 32 measured widths: the widest is reset only by its comparison with width 20.
@@ -887,7 +889,7 @@ _BOUNDARIES = {
         list(range(32)),
         [1.0 + 0.1 * w for w in range(32)],
         20.0,
-        dict(topk=8, depth=6, verify=64),
+        {"topk": 8, "depth": 6, "verify": 64},
         "1 1",
     ),
 }
@@ -971,7 +973,7 @@ def test_rounds_at_exact_boundaries(name: str) -> None:
     if chain:
         policy = _policy(costs, topk=1, depth=6, verify=16, intensity="chain_intensity")
     else:
-        policy = _policy(costs, **(dict(topk=2, depth=5, verify=16) | changes))
+        policy = _policy(costs, **({"topk": 2, "depth": 5, "verify": 16} | changes))
     device = _DeviceDrafter(policy, 4)
     if name == "verify_reset_by_a_late_width":
         # The previous round's published scores.

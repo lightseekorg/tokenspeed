@@ -26,17 +26,18 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import ClassVar
 
 import pytest
+
+from tokenspeed.runtime.metrics.events import MetricEvent
+from tokenspeed.runtime.metrics.service import MetricsService
+from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
-from tokenspeed.runtime.metrics.events import MetricEvent
-from tokenspeed.runtime.metrics.service import MetricsService
-from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
 
 
 def _args(reporters):
@@ -256,7 +257,7 @@ def test_invalid_node_config_closes_session_before_error():
     closed = []
 
     class Session:
-        producer_config = {"connection": object()}
+        producer_config: ClassVar[dict[str, object]] = {"connection": object()}
 
         def close(self, timeout):
             closed.append(True)
@@ -276,7 +277,7 @@ def test_local_sink_close_does_not_close_node_resources():
     sink = RecordingSink(fail_emit=False, fail_close=False)
 
     class Session:
-        producer_config = {"endpoint": "test"}
+        producer_config: ClassVar[dict[str, str]] = {"endpoint": "test"}
 
         def close(self, timeout):
             assert sink.closed

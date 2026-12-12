@@ -142,7 +142,7 @@ def test_partial_streams_in_a_session_derive_once_at_the_end(model):
         assert model.post_load_calls == 1
     assert model.post_load_calls == 2
 
-    for attn, (kc_ptr, vc_ptr) in zip(model.layers, pointers):
+    for attn, (kc_ptr, vc_ptr) in zip(model.layers, pointers, strict=True):
         # Same storage, new values: captured graphs keep valid addresses.
         assert (attn.w_kc.data_ptr(), attn.w_vc.data_ptr()) == (kc_ptr, vc_ptr)
         w_kc, w_vc = _expected_pair(attn.kv_b_proj.weight.detach())
@@ -175,10 +175,12 @@ def test_outside_a_session_each_call_derives_as_before(model):
 
 
 def test_a_failed_update_leaves_no_session_behind_and_skips_derivation(model):
-    with pytest.raises(RuntimeError, match="store"):
-        with weight_update_session([model], require_complete=False, cpu_group=None):
-            model.load_weights(_checkpoint(4)[:1])
-            raise RuntimeError("store unreachable")
+    with (
+        pytest.raises(RuntimeError, match="store"),
+        weight_update_session([model], require_complete=False, cpu_group=None),
+    ):
+        model.load_weights(_checkpoint(4)[:1])
+        raise RuntimeError("store unreachable")
     assert model.post_load_calls == 1
     assert not model._weight_update_active
     # The next session starts clean.
@@ -198,10 +200,12 @@ def test_a_non_unit_kv_scale_is_loaded_derived_and_then_rejected(model):
         ("layers.1.attn.v_scale", torch.ones(1)),  # unit: fine
     ]
 
-    with pytest.raises(ValueError, match="layers.0.attn.k_scale") as info:
-        with weight_update_session([model], require_complete=False, cpu_group=None):
-            model.load_weights(stream[:2] + scales)
-            model.load_weights(stream[2:])
+    with (
+        pytest.raises(ValueError, match="layers.0.attn.k_scale") as info,
+        weight_update_session([model], require_complete=False, cpu_group=None),
+    ):
+        model.load_weights(stream[:2] + scales)
+        model.load_weights(stream[2:])
     assert "v_scale" not in str(info.value)
     assert model.post_load_calls == 2
     assert not model._weight_update_active
@@ -221,9 +225,11 @@ def test_kv_scales_are_not_screened_outside_a_session(model):
 
 
 def test_nested_sessions_are_rejected(model):
-    with weight_update_session([model], require_complete=False, cpu_group=None):
-        with pytest.raises(RuntimeError, match="already active"):
-            model.begin_weight_update()
+    with (
+        weight_update_session([model], require_complete=False, cpu_group=None),
+        pytest.raises(RuntimeError, match="already active"),
+    ):
+        model.begin_weight_update()
     with pytest.raises(RuntimeError, match="no weight-update session"):
         model.end_weight_update()
 
@@ -336,11 +342,13 @@ def test_a_delegating_override_reports_each_non_unit_scale_once():
 
     lm = _Delegating()
     lm.load_weights(_checkpoint(0))
-    with pytest.raises(ValueError) as info:
-        with weight_update_session([lm], require_complete=False, cpu_group=None):
-            lm.load_weights(
-                _checkpoint(7) + [("layers.0.attn.k_scale", torch.tensor([0.5]))]
-            )
+    with (
+        pytest.raises(ValueError) as info,
+        weight_update_session([lm], require_complete=False, cpu_group=None),
+    ):
+        lm.load_weights(
+            _checkpoint(7) + [("layers.0.attn.k_scale", torch.tensor([0.5]))]
+        )
     assert str(info.value).count("k_scale") == 1
     assert lm.post_load_calls == 2
 
@@ -385,14 +393,16 @@ def test_end_of_one_model_raising_still_closes_the_others():
     def _boom():
         raise RuntimeError("derive failed")
 
-    with pytest.raises(RuntimeError, match="derive failed"):
-        with weight_update_session(
+    with (
+        pytest.raises(RuntimeError, match="derive failed"),
+        weight_update_session(
             [first, second, third], require_complete=False, cpu_group=None
-        ):
-            for lm in (first, second, third):
-                lm.load_weights(_naive_stream(2))
-            # The deferred derivation of ``second`` fails at end_weight_update.
-            second.post_load_weights = _boom
+        ),
+    ):
+        for lm in (first, second, third):
+            lm.load_weights(_naive_stream(2))
+        # The deferred derivation of ``second`` fails at end_weight_update.
+        second.post_load_weights = _boom
     assert first.post_load_calls == 2
     # ``third`` was aborted, not derived, and every session is closed.
     assert third.post_load_calls == 1
@@ -493,9 +503,11 @@ def test_nextn_rejects_an_update_whose_partner_never_arrived(nextn):
     nextn.load_weights([q_a, kv_a])
     before = attn.fused_qkv_a_proj_with_mqa.weight.clone()
 
-    with pytest.raises(RuntimeError, match="q_a_proj"):
-        with weight_update_session([nextn], require_complete=False, cpu_group=None):
-            nextn.load_weights([_a_proj_pair(1)[0]])
+    with (
+        pytest.raises(RuntimeError, match="q_a_proj"),
+        weight_update_session([nextn], require_complete=False, cpu_group=None),
+    ):
+        nextn.load_weights([_a_proj_pair(1)[0]])
     assert torch.equal(attn.fused_qkv_a_proj_with_mqa.weight, before)
     assert not nextn._pending_a_proj
     assert not nextn._weight_update_active
@@ -594,13 +606,15 @@ def test_complete_update_accumulates_chunks_and_derives_after_the_last():
 def test_complete_update_rejects_bad_coverage_and_next_session_starts_clean(failure):
     model = _complete_model()
     stream = _checkpoint(9)
-    with pytest.raises(ValueError, match=failure):
-        with weight_update_session([model], require_complete=True, cpu_group=None):
-            model.load_weights(stream[:-1])
-            if failure == "duplicate":
-                model.load_weights(stream[:1])
-            elif failure == "unexpected":
-                model.load_weights([("unknown.weight", torch.ones(1))])
+    with (
+        pytest.raises(ValueError, match=failure),
+        weight_update_session([model], require_complete=True, cpu_group=None),
+    ):
+        model.load_weights(stream[:-1])
+        if failure == "duplicate":
+            model.load_weights(stream[:1])
+        elif failure == "unexpected":
+            model.load_weights([("unknown.weight", torch.ones(1))])
     assert model.post_load_calls == 1
     assert not model._weight_update_active
     with weight_update_session([model], require_complete=True, cpu_group=None):
@@ -611,11 +625,13 @@ def test_complete_update_rejects_bad_coverage_and_next_session_starts_clean(fail
 def test_complete_session_checks_every_model_before_any_derivation():
     models = [_complete_model() for _ in range(3)]
     stream = _checkpoint(10)
-    with pytest.raises(ValueError, match="missing checkpoint weights"):
-        with weight_update_session(models, require_complete=True, cpu_group=None):
-            models[0].load_weights(stream)
-            models[1].load_weights(stream[:-1])
-            models[2].load_weights(stream)
+    with (
+        pytest.raises(ValueError, match="missing checkpoint weights"),
+        weight_update_session(models, require_complete=True, cpu_group=None),
+    ):
+        models[0].load_weights(stream)
+        models[1].load_weights(stream[:-1])
+        models[2].load_weights(stream)
     assert [model.post_load_calls for model in models] == [1, 1, 1]
     assert not any(model._weight_update_active for model in models)
     with weight_update_session(models, require_complete=True, cpu_group=None):
@@ -652,11 +668,13 @@ def test_complete_update_tracks_source_names_once_through_delegating_loaders():
 
 def test_complete_update_does_not_accept_a_caught_load_failure():
     model = _complete_model()
-    with pytest.raises(ValueError, match="failed while loading"):
-        with weight_update_session([model], require_complete=True, cpu_group=None):
-            model.load_weights(_checkpoint(12))
-            with pytest.raises(ValueError, match="duplicate"):
-                model.load_weights(_checkpoint(12)[:1])
+    with (
+        pytest.raises(ValueError, match="failed while loading"),
+        weight_update_session([model], require_complete=True, cpu_group=None),
+    ):
+        model.load_weights(_checkpoint(12))
+        with pytest.raises(ValueError, match="duplicate"):
+            model.load_weights(_checkpoint(12)[:1])
     assert model.post_load_calls == 1
     with weight_update_session([model], require_complete=True, cpu_group=None):
         model.load_weights(_checkpoint(13))
@@ -669,27 +687,33 @@ def test_complete_update_rejects_a_loader_that_leaves_input_unconsumed():
             return super().load_weights([next(iter(weights))])
 
     model = _ShortReader()
-    with pytest.raises(ValueError, match="did not consume"):
-        with weight_update_session([model], require_complete=True, cpu_group=None):
-            model.load_weights(_checkpoint(14))
+    with (
+        pytest.raises(ValueError, match="did not consume"),
+        weight_update_session([model], require_complete=True, cpu_group=None),
+    ):
+        model.load_weights(_checkpoint(14))
     assert model.post_load_calls == 0
     assert not model._weight_update_active
 
 
 def test_complete_update_rejects_models_without_a_source_contract():
     model = _TinyLM()
-    with pytest.raises(NotImplementedError, match="complete weight updates"):
-        with weight_update_session([model], require_complete=True, cpu_group=None):
-            pytest.fail("unsupported model entered a complete session")
+    with (
+        pytest.raises(NotImplementedError, match="complete weight updates"),
+        weight_update_session([model], require_complete=True, cpu_group=None),
+    ):
+        pytest.fail("unsupported model entered a complete session")
     assert not model._weight_update_active
-    with pytest.raises(TypeError, match="cannot validate"):
-        with weight_update_session(
-            [nn.Linear(2, 2)], require_complete=True, cpu_group=None
-        ):
-            pytest.fail("plain module entered a complete session")
-    with pytest.raises(ValueError, match="at least one model"):
-        with weight_update_session([], require_complete=True, cpu_group=None):
-            pytest.fail("empty model set entered a complete session")
+    with (
+        pytest.raises(TypeError, match="cannot validate"),
+        weight_update_session([nn.Linear(2, 2)], require_complete=True, cpu_group=None),
+    ):
+        pytest.fail("plain module entered a complete session")
+    with (
+        pytest.raises(ValueError, match="at least one model"),
+        weight_update_session([], require_complete=True, cpu_group=None),
+    ):
+        pytest.fail("empty model set entered a complete session")
 
 
 def test_failed_begin_override_does_not_leave_a_session_open():
@@ -699,9 +723,11 @@ def test_failed_begin_override_does_not_leave_a_session_open():
             raise RuntimeError("setup failed")
 
     model = _BeginFailure()
-    with pytest.raises(RuntimeError, match="setup failed"):
-        with weight_update_session([model], require_complete=True, cpu_group=None):
-            pytest.fail("begin failure entered session")
+    with (
+        pytest.raises(RuntimeError, match="setup failed"),
+        weight_update_session([model], require_complete=True, cpu_group=None),
+    ):
+        pytest.fail("begin failure entered session")
     assert not model._weight_update_active
 
 
@@ -711,12 +737,12 @@ def test_failed_end_override_closes_itself_and_remaining_models():
             raise RuntimeError("finish failed")
 
     first, second = _EndFailure(), _complete_model()
-    with pytest.raises(RuntimeError, match="finish failed"):
-        with weight_update_session(
-            [first, second], require_complete=True, cpu_group=None
-        ):
-            first.load_weights(_checkpoint(15))
-            second.load_weights(_checkpoint(15))
+    with (
+        pytest.raises(RuntimeError, match="finish failed"),
+        weight_update_session([first, second], require_complete=True, cpu_group=None),
+    ):
+        first.load_weights(_checkpoint(15))
+        second.load_weights(_checkpoint(15))
     assert not first._weight_update_active
     assert not second._weight_update_active
     assert second.post_load_calls == 1

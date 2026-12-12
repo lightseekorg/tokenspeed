@@ -11,8 +11,8 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 pytest.importorskip("tokenspeed_engine.scheduler")
 
-from tokenspeed.runtime.cache.l3.config import StorageRuntimeConfig
-from tokenspeed.runtime.engine.scheduler_utils import (
+from tokenspeed.runtime.cache.l3.config import StorageRuntimeConfig  # noqa: E402
+from tokenspeed.runtime.engine.scheduler_utils import (  # noqa: E402
     make_config,
     resolve_dspark_prefix_replay_tokens,
 )

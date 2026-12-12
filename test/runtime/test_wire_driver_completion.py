@@ -26,17 +26,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
 from tokenspeed.runtime.entrypoints import wire_driver
 from tokenspeed.runtime.entrypoints.wire_driver import (
     Completion,
     WireDriver,
     generate_request,
 )
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 def _chunk(ids, logprobs, cumulative_probs, reason, reasoning_tokens=0):
@@ -89,7 +89,7 @@ def test_completion_preserves_packed_score_bits_across_chunks():
 
     completion = Completion()
     rows = [struct.pack("<iIif", token, 0x80000000, token, -0.0) for token in (4, 9)]
-    for token, row in zip((4, 9), rows):
+    for token, row in zip((4, 9), rows, strict=True):
         chunk = _chunk([token], [-0.0], [], None)
         chunk["output_full_vocab_topk"] = row
         completion.add(chunk)

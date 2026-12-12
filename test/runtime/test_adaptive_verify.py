@@ -389,12 +389,12 @@ def _worker(rank, path):
             )
         for _ in range(2):
             c.prepare_requests(ids, slots, num_extends=0)
-        selection = dict(
-            graph_bs=2,
-            rank_sizes=(2, 2, 0, 0),
-            reward_indices=(0, 2),
-            replay_variant="default",
-        )
+        selection = {
+            "graph_bs": 2,
+            "rank_sizes": (2, 2, 0, 0),
+            "reward_indices": (0, 2),
+            "replay_variant": "default",
+        }
         assert (
             c.agree(transport, actual_bs=packet.actual_bs, **selection).query_capacity
             == 4

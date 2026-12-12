@@ -28,13 +28,13 @@ from unittest import mock
 import pytest
 import torch
 
+from tokenspeed.runtime.models import kimi_k3_deepep as deep
+from tokenspeed.runtime.models.kimi_k3_deepep import KimiLinearMoEDeepEP
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
-from tokenspeed.runtime.models import kimi_k3_deepep as deep
-from tokenspeed.runtime.models.kimi_k3_deepep import KimiLinearMoEDeepEP
 
 
 @pytest.mark.parametrize("tp,dp,pp", [(8, 1, 4), (8, 4, 1), (1, 4, 1)])

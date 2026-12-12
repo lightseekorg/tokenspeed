@@ -658,13 +658,9 @@ def _record_qsa_capture(indexer, variant, *, bs=96, num_lcm_blocks=512):
         torch.arange(bs),
         torch.full((bs,), 4, dtype=torch.int32),
         forward_mode=ForwardMode.DECODE,
-        block_tables={
-            gid: table
-            for gid in (
-                QWEN4_EXP_QSA_CACHE_GROUP,
-                QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
-            )
-        },
+        block_tables=dict.fromkeys(
+            (QWEN4_EXP_QSA_CACHE_GROUP, QWEN4_EXP_QSA_RECENT_CACHE_GROUP), table
+        ),
         cuda_graph_variant=variant,
     )
     return indexer.resolve_topk_capture(
@@ -945,12 +941,12 @@ def test_qsa_draft_narrowing_preserves_layout_and_updates_the_frontier(
     ctx = SimpleNamespace(
         attn_backend=root, bs=2, num_extends=1, forward_mode=ForwardMode.MIXED
     )
-    kwargs = dict(
-        compressed_token_page_size=256,
-        recent_page_size=64,
-        compress_ratio=4,
-        reset_draft_tags=None,
-    )
+    kwargs = {
+        "compressed_token_page_size": 256,
+        "recent_page_size": 64,
+        "compress_ratio": 4,
+        "reset_draft_tags": None,
+    }
     layout = qsa_forward_layout(ctx, 7, **kwargs)
     root.advance_draft_forward_metadata(torch.tensor([8, 10], dtype=torch.int32))
     assert layout.seq_lens.tolist() == [8, 10]

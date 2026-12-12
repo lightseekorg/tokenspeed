@@ -65,7 +65,7 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=15,
@@ -75,7 +75,7 @@ register_cuda_ci(
 )
 
 FP8 = torch.float8_e4m3fn
-FP8_ARGS = dict(num_bits=8, type="float", symmetric=True)
+FP8_ARGS = {"num_bits": 8, "type": "float", "symmetric": True}
 PREFIX = "model.layers.1.mlp.experts"
 
 

@@ -15,18 +15,18 @@ import torch
 from transformers import PretrainedConfig
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
-from tokenspeed.runtime.configs import Qwen3_5MoeConfig  # noqa: E402
-from tokenspeed.runtime.configs.model_config import get_hf_text_config  # noqa: E402
-from tokenspeed.runtime.configs.qwen3_5_config import Qwen3_5MoeTextConfig  # noqa: E402
-from tokenspeed.runtime.configs.utils import get_rope_parameters  # noqa: E402
+from tokenspeed.runtime.configs import Qwen3_5MoeConfig
+from tokenspeed.runtime.configs.model_config import get_hf_text_config
+from tokenspeed.runtime.configs.qwen3_5_config import Qwen3_5MoeTextConfig
+from tokenspeed.runtime.configs.utils import get_rope_parameters
 from tokenspeed.runtime.utils.hf_transformers_utils import (
     _materialize_architectures,
 )
-from tokenspeed.runtime.utils.hf_transformers_utils import (  # noqa: E402
+from tokenspeed.runtime.utils.hf_transformers_utils import (
     get_hf_text_config as get_runtime_hf_text_config,
 )
 from tokenspeed.runtime.utils.hf_transformers_utils import (
@@ -55,7 +55,7 @@ class TestResolveArchitectureTests:
         assert (resolve_architecture(_Stub())) == ("_Stub")
 
 
-class TestQwen3_5ConfigTests:
+class TestQwen35ConfigTests:
     def test_nested_moe_text_config_unwraps_to_attention_config(self) -> None:
         nested = Qwen3_5MoeConfig()
         config = Qwen3_5MoeConfig(text_config=nested)

@@ -118,9 +118,11 @@ def _check_mix_workspaces_survive_release(
     @torch.inference_mode()
     def forward(rows: int, warm: bool) -> tuple[torch.Tensor, torch.Tensor]:
         fused = "cute_fused_hyperconnection_mix"
-        with kernel_override("residual", "hyperconnection_mix", fused):
-            with kernel_warmup(enabled=warm):
-                mixed, residuals = mixer.mix(hyper_input[:rows], normalized=None)
+        with (
+            kernel_override("residual", "hyperconnection_mix", fused),
+            kernel_warmup(enabled=warm),
+        ):
+            mixed, residuals = mixer.mix(hyper_input[:rows], normalized=None)
         return mixed.cpu(), residuals[2].cpu()
 
     sm107_qwen = (hc_count, hidden_size, lowrank) == (4, 2560, 320) and (

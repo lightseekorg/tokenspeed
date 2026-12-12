@@ -136,7 +136,7 @@ class RankWorkers:
                 for rank in exited:
                     failures[rank] = f"exited with code {self.processes[rank].exitcode}"
                 if not exited and time.monotonic() > deadline:
-                    failures = {rank: "timed out" for rank in pending}
+                    failures = dict.fromkeys(pending, "timed out")
                 continue
             pending.discard(rank)
             if failure is not None:

@@ -263,7 +263,9 @@ def test_prologue_norm_and_rope_keep_the_logical_head_dim(inline_scales):
     assert torch.equal(pool.v_buffer[1], reference_pool.v_buffer[1])
     if not inline_scales:
         for scales, expected in zip(
-            pool.get_kv_scale_buffer(1), reference_pool.get_kv_scale_buffer(1)
+            pool.get_kv_scale_buffer(1),
+            reference_pool.get_kv_scale_buffer(1),
+            strict=True,
         ):
             assert torch.equal(scales, expected)
 

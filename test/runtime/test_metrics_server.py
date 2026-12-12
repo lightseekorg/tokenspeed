@@ -22,17 +22,10 @@
 
 from __future__ import annotations
 
-import os
-import sys
-
-# CI Registration (parsed via AST, runtime no-op)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
-
 import multiprocessing as mp
+import os
 import socket
+import sys
 import time
 import urllib.request
 from types import SimpleNamespace
@@ -41,6 +34,12 @@ import pytest
 
 from tokenspeed.runtime.utils.common import launch_metrics_server
 from tokenspeed.runtime.utils.network import get_free_port
+
+# CI Registration (parsed via AST, runtime no-op)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 
 def _write_sample_counter(multiproc_dir: str, placement: str) -> None:

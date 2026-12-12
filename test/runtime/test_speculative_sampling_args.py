@@ -30,13 +30,13 @@ from tokenspeed.runtime.utils.server_args import (
 
 
 def _args(**overrides) -> ServerArgs:
-    kwargs = dict(
-        model="x",
-        speculative_algorithm="EAGLE3",
-        speculative_draft_model_path="draft",
-        sampling_backend="flashinfer",
-        enable_speculative_sampling=True,
-    )
+    kwargs = {
+        "model": "x",
+        "speculative_algorithm": "EAGLE3",
+        "speculative_draft_model_path": "draft",
+        "sampling_backend": "flashinfer",
+        "enable_speculative_sampling": True,
+    }
     kwargs.update(overrides)
     return ServerArgs(**kwargs)
 

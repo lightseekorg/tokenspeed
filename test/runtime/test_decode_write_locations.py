@@ -28,11 +28,6 @@ from pathlib import Path
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
 from tokenspeed.runtime.layers.attention.backends.paged.write_locations import (
     _decode_locs_kernel,
     _decode_locs_npu_kernel,
@@ -40,6 +35,11 @@ from tokenspeed.runtime.layers.attention.backends.paged.write_locations import (
     window_write_locations,
 )
 from tokenspeed.runtime.utils.triton import triton
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 @pytest.fixture(params=["cpu", "npu"])

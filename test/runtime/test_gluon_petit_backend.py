@@ -398,20 +398,20 @@ def test_petit_layer_constraints(
         return_value=SimpleNamespace(is_cdna4=is_cdna4),
     ):
         ServerArgs.validate_petit_moe_options(petit_args)
-    layer_args = dict(
-        top_k=4,
-        num_experts=128,
-        hidden_size=2880,
-        intermediate_size=3072,
-        quant_config=Mxfp4Config(
+    layer_args = {
+        "top_k": 4,
+        "num_experts": 128,
+        "hidden_size": 2880,
+        "intermediate_size": 3072,
+        "quant_config": Mxfp4Config(
             ignored_layers=[], is_checkpoint_mxfp4_serialized=True
         ),
-        layer_index=0,
-        tp_rank=0,
-        tp_size=1,
-        ep_rank=0,
-        ep_size=8,
-    )
+        "layer_index": 0,
+        "tp_rank": 0,
+        "tp_size": 1,
+        "ep_rank": 0,
+        "ep_size": 8,
+    }
     layer_args.update(layer_overrides)
     with (
         mock.patch.dict(

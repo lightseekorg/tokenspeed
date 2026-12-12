@@ -90,7 +90,7 @@ def test_whole_cache_gather_preserves_bytes_and_slot_order(
         context.primary_process_group = group
         sent = []
 
-        def gather(output, value, *, group):
+        def gather(output, value, *, group, sent=sent):
             sent.append(value.clone())
             output.copy_(gathered)
 

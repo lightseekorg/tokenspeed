@@ -73,9 +73,9 @@ DTYPES = {
 }
 # Merged-vs-unsharded and kernel-vs-torch tolerances per dtype.
 TOLERANCES = {
-    "bf16": (dict(atol=2e-3, rtol=3e-2), dict(atol=1e-2, rtol=5e-2)),
-    "bf16q_fp8kv": (dict(atol=2e-3, rtol=3e-2), dict(atol=2e-2, rtol=1e-1)),
-    "fp8": (dict(atol=2e-2, rtol=1e-1), dict(atol=4e-2, rtol=1e-1)),
+    "bf16": ({"atol": 2e-3, "rtol": 3e-2}, {"atol": 1e-2, "rtol": 5e-2}),
+    "bf16q_fp8kv": ({"atol": 2e-3, "rtol": 3e-2}, {"atol": 2e-2, "rtol": 1e-1}),
+    "fp8": ({"atol": 2e-2, "rtol": 1e-1}, {"atol": 4e-2, "rtol": 1e-1}),
 }
 
 

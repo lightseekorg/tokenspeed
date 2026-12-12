@@ -49,7 +49,6 @@ def test_single_rank_verify_has_per_candidate_causal_metadata(batch, width):
     from dataclasses import replace
 
     from tokenspeed_kernel.ops.attention.dsa.paged import (
-        select_paged_dsa_attention,
         select_paged_dsa_indexer,
     )
     from tokenspeed_kernel_npu.ops.dsa import AscendDSAKernels

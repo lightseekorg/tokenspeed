@@ -263,7 +263,7 @@ def make_qsa_pool_for_layers(
         )
     )
     layout = pack(
-        tuple(zip(specs, (kv_fields, compressed, recent))),
+        tuple(zip(specs, (kv_fields, compressed, recent), strict=True)),
         prefix_granularity=256,
         cache_blocks_per_lcm_block={group.group_id: 1 for group in specs},
         alignment=1,
@@ -392,7 +392,7 @@ def make_mha_memory_plan(
     layout = pack(
         groups,
         prefix_granularity=prefix_granularity,
-        cache_blocks_per_lcm_block={gid: 1 for gid in set(group_ids)},
+        cache_blocks_per_lcm_block=dict.fromkeys(set(group_ids), 1),
         alignment=1,
         max_padding_fraction=1.0,
     )

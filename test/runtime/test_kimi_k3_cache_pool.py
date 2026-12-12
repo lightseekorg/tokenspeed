@@ -7,20 +7,6 @@ import numpy as np
 import pytest
 import torch
 
-# ``test/`` (for ``ci_system``) and the repo root (for ``test.runtime.*``
-# absolute imports) both need to be importable when run_ci_suite executes this
-# file as a standalone script.
-_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, _TEST_DIR)
-sys.path.insert(0, os.path.dirname(_TEST_DIR))
-
-from test.runtime.cache_pool_test_utils import make_arena
-from test.runtime.conftest import kimi_recipe, kimi_tp8_layout
-
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
-
 from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
 from tokenspeed.runtime.layers.attention.kv_cache.hybrid_kda import (
     HybridKDATokenToKVPool,
@@ -35,6 +21,20 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     LINEAR_ATTENTION,
     CacheGroupSpec,
 )
+
+# ``test/`` (for ``ci_system``) and the repo root (for ``test.runtime.*``
+# absolute imports) both need to be importable when run_ci_suite executes this
+# file as a standalone script.
+_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _TEST_DIR)
+sys.path.insert(0, os.path.dirname(_TEST_DIR))
+
+from test.runtime.cache_pool_test_utils import make_arena  # noqa: E402
+from test.runtime.conftest import kimi_recipe, kimi_tp8_layout  # noqa: E402
+
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 
 def test_kimi_k3_draft_mla_cache_retains_full_history() -> None:
@@ -166,15 +166,15 @@ def test_kimi_k3_bf16_draft_uses_typed_view_over_fp8_target_arena() -> None:
         scaling=1.0,
         kv_cache_dim=576,
     )
-    common_config = dict(
-        device="cpu",
-        dtype=torch.bfloat16,
-        context_len=1024,
-        max_bs=1,
-        max_resident_requests=1,
-        kv_cache_quant_method="none",
-        components=(mla_spec,),
-    )
+    common_config = {
+        "device": "cpu",
+        "dtype": torch.bfloat16,
+        "context_len": 1024,
+        "max_bs": 1,
+        "max_resident_requests": 1,
+        "kv_cache_quant_method": "none",
+        "components": (mla_spec,),
+    }
     target_config = AttnConfig(
         kv_cache_dtype=torch.float8_e4m3fn,
         **common_config,

@@ -45,7 +45,7 @@ from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -72,7 +72,7 @@ def buffers(request, monkeypatch):
         def positions(extend_prefix_lens, extend_seq_lens, extend_seq_lens_sum, out):
             values = [
                 torch.arange(int(p), int(p + n))
-                for p, n in zip(extend_prefix_lens, extend_seq_lens)
+                for p, n in zip(extend_prefix_lens, extend_seq_lens, strict=True)
             ]
             out.copy_(torch.cat(values) if values else torch.empty(0))
             return out, None

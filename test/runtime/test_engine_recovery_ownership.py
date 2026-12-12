@@ -32,14 +32,14 @@ from pathlib import Path
 import psutil
 import pytest
 
+from tokenspeed.runtime.engine.rust_host import start_rust_host
+from tokenspeed.runtime.entrypoints import engine
+from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=15, suite="runtime-1gpu")
-
-from tokenspeed.runtime.engine.rust_host import start_rust_host
-from tokenspeed.runtime.entrypoints import engine
-from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
 
 
 def _host(path):

@@ -21,11 +21,12 @@
 import os
 import random
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from threading import Timer
 from types import SimpleNamespace
-from typing import Any, Callable, NamedTuple
+from typing import Any, NamedTuple
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -81,7 +82,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import cache_rec
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
@@ -406,7 +407,7 @@ def test_decode_swa_written_early_is_the_attention_write(monkeypatch, rope):
     for got, want in zip(early_attended, plain_attended, strict=True):
         assert torch.equal(got, want)
 
-    common = dict(swa_rope_cache=rope_table, swa_norm_weight=norm_weight)
+    common = {"swa_rope_cache": rope_table, "swa_norm_weight": norm_weight}
     write = (1, swa, meta.positions, meta.request_indices, ForwardMode.DECODE)
     with pytest.raises(ValueError, match="decode rows only"):
         backend.write_decode_swa(
@@ -490,7 +491,7 @@ def _extend(
 
 def _final(lengths, prefixes):
     """Prompt lengths for spans whose chunk completes the prompt."""
-    return [p + n for p, n in zip(prefixes, lengths)]
+    return [p + n for p, n in zip(prefixes, lengths, strict=True)]
 
 
 @pytest.mark.parametrize("verify_width", [1, 3, 5, 6])
@@ -601,18 +602,18 @@ def test_packed_refresh_positions_padding_and_token_count(
 def test_packed_mixed_metadata_and_count_validation(verify_width):
     backend = _verify_backend("cpu", 2, verify_width)
     tables = _tables("cpu")
-    kwargs = dict(
-        block_tables=tables,
-        extend_seq_lens=torch.tensor([3]),
-        extend_seq_lens_cpu=torch.tensor([3]),
-        extend_prefix_lens=torch.tensor([2]),
-        extend_prefix_lens_cpu=torch.tensor([2]),
-        extend_replay_lens_cpu=torch.tensor([0]),
-        extend_prompt_lens_cpu=torch.tensor([5]),
-        extend_with_prefix=True,
-        query_shard=None,
-        num_tokens=3 + verify_width,
-    )
+    kwargs = {
+        "block_tables": tables,
+        "extend_seq_lens": torch.tensor([3]),
+        "extend_seq_lens_cpu": torch.tensor([3]),
+        "extend_prefix_lens": torch.tensor([2]),
+        "extend_prefix_lens_cpu": torch.tensor([2]),
+        "extend_replay_lens_cpu": torch.tensor([0]),
+        "extend_prompt_lens_cpu": torch.tensor([5]),
+        "extend_with_prefix": True,
+        "query_shard": None,
+        "num_tokens": 3 + verify_width,
+    }
     backend.init_forward_metadata(
         2,
         1,
@@ -1486,12 +1487,12 @@ def test_gpu_early_swa_write_replays_like_the_attention_write():
         live_tables = {
             gid: table.flip(0) if step % 2 else table for gid, table in tables.items()
         }
-        refresh = dict(
-            forward_mode=ForwardMode.DECODE,
-            block_tables=live_tables,
-            num_extends=0,
-            num_tokens=2 * width,
-        )
+        refresh = {
+            "forward_mode": ForwardMode.DECODE,
+            "block_tables": live_tables,
+            "num_extends": 0,
+            "num_tokens": 2 * width,
+        }
         requests = torch.arange(actual, device="cuda", dtype=torch.int64) + step * 7
         lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
         before = arena.clone()
@@ -1948,7 +1949,7 @@ def test_pool_strides_owner_fences_and_no_redundant_fields():
     assert waited == [3, 5, 9]
     with pytest.raises(ValueError, match="not planned"):
         pool.global_kv(24)
-    assert pool.history_group_by_layer() == {layer: SWA for layer in range(40)}
+    assert pool.history_group_by_layer() == dict.fromkeys(range(40), SWA)
 
     dspark_pool = _pool(_dspark_recipe("cpu"), "cpu")
     dspark_waited: list[int] = []
@@ -2761,7 +2762,7 @@ def test_packed_compressor_rejected_suffix_every_acceptance(prefix, accepted):
     torch.manual_seed(41)
     content, scores = torch.randn(2, prefix + width, 512)
     new_content, new_scores = torch.randn(2, width, 512)
-    meta = _extend(backend, tables, [prefix], [0], [0], _final([prefix], [0]))
+    _extend(backend, tables, [prefix], [0], [0], _final([prefix], [0]))
     backend.compress(
         2,
         content[:prefix],
@@ -2785,7 +2786,7 @@ def test_packed_compressor_rejected_suffix_every_acceptance(prefix, accepted):
             num_tokens=width,
             for_graph_replay=False,
         )
-        meta = backend.query_metadata(ForwardMode.DECODE)
+        backend.query_metadata(ForwardMode.DECODE)
         pooled, positions, _ = backend.compress(
             2,
             values,
@@ -2818,9 +2819,7 @@ def test_compressor_odd_chunks_arbitrary_requests_and_rejected_suffix():
     ).sum(1)
     parts = []
     for prefix, count in ((0, 3), (3, 2), (5, 2)):
-        meta = _extend(
-            backend, tables, [count], [prefix], [0], _final([count], [prefix])
-        )
+        _extend(backend, tables, [count], [prefix], [0], _final([count], [prefix]))
         pooled, pos, req = backend.compress(
             2,
             content[prefix : prefix + count],
@@ -2838,7 +2837,7 @@ def test_compressor_odd_chunks_arbitrary_requests_and_rejected_suffix():
     torch.testing.assert_close(torch.cat(parts), expected)
     # Position-addressed history survives an uncommitted suffix; this is not
     # a claim that the gated speculative scheduler/commit path is supported.
-    meta = _extend(backend, tables, [2], [7], [0], _final([2], [7]))
+    _extend(backend, tables, [2], [7], [0], _final([2], [7]))
     backend.compress(
         2,
         torch.randn(2, 512),
@@ -2848,7 +2847,7 @@ def test_compressor_odd_chunks_arbitrary_requests_and_rejected_suffix():
         norm_eps=0.0,
     )
     # Reject that suffix logically, then complete a different token7.
-    meta = _extend(backend, tables, [1], [7], [0], _final([1], [7]))
+    _extend(backend, tables, [1], [7], [0], _final([1], [7]))
     new_content, new_scores = torch.randn(1, 512), torch.randn(1, 512)
     pooled, _, _ = backend.compress(
         2,
@@ -4770,7 +4769,9 @@ def test_decode_index_call_resolves_its_slots():
     calls = topk.call_args_list
     assert len(calls) == 3
     # Sources return the slots their index call wrote; Reuse layers share them.
-    for (slots, _, _, _), call in zip((results[0], results[2], results[3]), calls):
+    for (slots, _, _, _), call in zip(
+        (results[0], results[2], results[3]), calls, strict=True
+    ):
         assert slots is call.kwargs["slots"].out
     assert results[1][0] is results[0][0] and results[4][0] is results[3][0]
     for slots, _, rows, owner in results:
@@ -5404,7 +5405,7 @@ def test_prefill_query_shards_preserve_ced_rows(
     total = sum(lengths)
     ends = torch.tensor(lengths).cumsum(0) - 1
     completes = torch.tensor(
-        [p + n == end for p, n, end in zip(prefixes, lengths, prompts)]
+        [p + n == end for p, n, end in zip(prefixes, lengths, prompts, strict=True)]
     )
     samples = ends[completes]
     actual_rows = []
@@ -5594,7 +5595,7 @@ def test_gpu_sharded_swa_preserves_output_and_cache(monkeypatch, case, fused_rop
     else:
         lengths = [1, 2] if case == "empty_rank" else [140, 3]
         prefixes = replays = [0, 0]
-    prompts = [p + n for p, n in zip(prefixes, lengths)]
+    prompts = [p + n for p, n in zip(prefixes, lengths, strict=True)]
 
     def prepare(backend):
         meta = _extend(backend, tables, lengths, prefixes, replays, prompts)
@@ -5621,7 +5622,7 @@ def test_gpu_sharded_swa_preserves_output_and_cache(monkeypatch, case, fused_rop
         )
         calls = []
 
-        def gather(value, group, counts):
+        def gather(value, group, counts, *, calls=calls, plan=plan):
             assert group == (0, 1, 2, 3)
             assert counts == list(plan.row_counts)
             torch.testing.assert_close(value, swa[plan.local_row_ids], rtol=0, atol=0)
@@ -5674,8 +5675,10 @@ def test_gpu_model_qcp_preserves_global_selections(
     torch.manual_seed(834)
     reference = _backend("cuda", 2)
     tables = _tables("cuda")
-    ends = [p + n for p, n in zip(prefixes, lengths)]
-    prompts = [end if done else end + 64 for end, done in zip(ends, complete)]
+    ends = [p + n for p, n in zip(prefixes, lengths, strict=True)]
+    prompts = [
+        end if done else end + 64 for end, done in zip(ends, complete, strict=True)
+    ]
     meta = _extend(reference, tables, lengths, prefixes, [0, 0], prompts)
     for owner in OWNERS:
         ratio = RATIOS[owner]
@@ -6304,7 +6307,7 @@ def _reference_prefill_batches(backend, ref_plans, owner, forward_mode):
         ]
         history_start, swa_start = 0, sum(histories)
         parts = {name: [] for name in _ReferenceBatch._fields[2:]}
-        for (request, rows, last, prefix_slots, local_swa, offset), history in zip(
+        for (request, rows, _last, prefix_slots, local_swa, offset), history in zip(
             entries, histories, strict=True
         ):
             if owner >= 0:
@@ -6694,22 +6697,22 @@ def _install_cpu_v41_prefill_kernels(monkeypatch):
 
 def _prefill_layer(backend, meta, layer_id, q, swa, **overrides):
     """Run one BF16 prefill layer through forward_v41 on CPU."""
-    kwargs = dict(
-        layer_id=layer_id,
-        positions=meta.positions,
-        request_indices=meta.request_indices,
-        forward_mode=ForwardMode.EXTEND,
-        index_q=None,
-        index_weights=None,
-        attn_sink=torch.zeros(q.shape[1], dtype=torch.float32),
-        softmax_scale=512**-0.5,
-        index_process_group=None,
-        swa_rope_cache=None,
-        swa_norm_weight=None,
-        swa_norm_eps=0.0,
-        fused_decode_groups=None,
-        key_rows=None,
-    )
+    kwargs = {
+        "layer_id": layer_id,
+        "positions": meta.positions,
+        "request_indices": meta.request_indices,
+        "forward_mode": ForwardMode.EXTEND,
+        "index_q": None,
+        "index_weights": None,
+        "attn_sink": torch.zeros(q.shape[1], dtype=torch.float32),
+        "softmax_scale": 512**-0.5,
+        "index_process_group": None,
+        "swa_rope_cache": None,
+        "swa_norm_weight": None,
+        "swa_norm_eps": 0.0,
+        "fused_decode_groups": None,
+        "key_rows": None,
+    }
     kwargs.update(overrides)
     return backend.forward_v41(q, swa, **kwargs)
 
@@ -6766,10 +6769,10 @@ def test_prefill_layout_shares_ratio_isolates_owner_workspace_and_reuses_indices
     monkeypatch.setattr(dsv41, "index_topk", select_first_two_rows)
     q = torch.ones((n, 2, 512), dtype=torch.bfloat16)
     swa = torch.zeros((n, 512), dtype=torch.bfloat16)
-    index = dict(
-        index_q=torch.ones((n, 2, 128), dtype=torch.bfloat16),
-        index_weights=torch.ones((n, 2), dtype=torch.bfloat16),
-    )
+    index = {
+        "index_q": torch.ones((n, 2, 128), dtype=torch.bfloat16),
+        "index_weights": torch.ones((n, 2), dtype=torch.bfloat16),
+    }
 
     backend.begin_indexer_forward()
     # Replayed prefixes have no old SWA keys: only owner 2's histories gather.

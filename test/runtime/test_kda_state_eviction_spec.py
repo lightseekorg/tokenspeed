@@ -30,13 +30,17 @@ from __future__ import annotations
 import os
 import sys
 
+import pytest
+import torch
+from tokenspeed_kernel.ops.metadata import REQUEST_ENDED
+
 # The CI runner executes each registered test file as a standalone script.
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from test.runtime.conftest import KIMI_STATE_GROUPS, requires_cuda
-from test.runtime.kda_torch_reference import kda_logical_conv
-from test.runtime.test_kimi_k3_kda import (
+from test.runtime.conftest import KIMI_STATE_GROUPS, requires_cuda  # noqa: E402
+from test.runtime.kda_torch_reference import kda_logical_conv  # noqa: E402
+from test.runtime.test_kimi_k3_kda import (  # noqa: E402
     _assert_close,
     _backend,
     _KDAHarness,
@@ -47,10 +51,7 @@ from test.runtime.test_kimi_k3_kda import (
     requires_fla,
 )
 
-import pytest
-import torch
-from ci_system.ci_register import register_cuda_ci
-from tokenspeed_kernel.ops.metadata import REQUEST_ENDED
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 ts = pytest.importorskip("tokenspeed_engine.scheduler")
 

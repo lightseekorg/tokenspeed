@@ -38,6 +38,14 @@ from transformers import (
     PreTrainedTokenizerFast,
 )
 
+from tokenspeed.runtime.engine.io_struct import (
+    PauseSchedulerReqInput,
+    ResumeSchedulerReqInput,
+    UpdateWeightFromDiskReqInput,
+)
+from tokenspeed.runtime.entrypoints.wire_driver import WireDriver, generate_request
+from tokenspeed.runtime.utils.network import get_free_port
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
@@ -47,13 +55,6 @@ register_cuda_ci(
     exclusive_gpu="starts an engine, which sizes its cache from device free memory",
 )
 
-from tokenspeed.runtime.engine.io_struct import (
-    PauseSchedulerReqInput,
-    ResumeSchedulerReqInput,
-    UpdateWeightFromDiskReqInput,
-)
-from tokenspeed.runtime.entrypoints.wire_driver import WireDriver, generate_request
-from tokenspeed.runtime.utils.network import get_free_port
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -254,7 +255,9 @@ def test_post_model_init_source_lifetime(tmp_path, launch, with_draft):
 def test_post_model_init_failure_stops_startup(tmp_path, launch, capfd):
     source = tmp_path / "source"
     _checkpoint(source)
-    with pytest.raises(RuntimeError, match="the engine (exited|did not register)"):
-        with launch(source, with_draft=False, mode="fail"):
-            pytest.fail("an engine with a failed hook must not serve")
+    with (
+        pytest.raises(RuntimeError, match="the engine (exited|did not register)"),
+        launch(source, with_draft=False, mode="fail"),
+    ):
+        pytest.fail("an engine with a failed hook must not serve")
     assert "source lifetime hook refused startup" in capfd.readouterr().err

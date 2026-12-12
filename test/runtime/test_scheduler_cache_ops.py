@@ -88,32 +88,32 @@ def wire(monkeypatch):
 
 
 def _snapshot_batch(**overrides):
-    fields = dict(
-        op_ids=[4, 5],
-        request_ids=["a", "b"],
-        request_pool_indices=[1, 2],
-        snapshot_slots=[0, 1],
-        group_ids=[[0, 1], []],
-        src_pages=[[3, 1], []],
-        dst_pages=[[7, 2], []],
-    )
+    fields = {
+        "op_ids": [4, 5],
+        "request_ids": ["a", "b"],
+        "request_pool_indices": [1, 2],
+        "snapshot_slots": [0, 1],
+        "group_ids": [[0, 1], []],
+        "src_pages": [[3, 1], []],
+        "dst_pages": [[7, 2], []],
+    }
     fields.update(overrides)
     return _SnapshotBatch(**fields)
 
 
 def _restore_batch(**overrides):
-    fields = dict(
-        op_ids=[6],
-        request_ids=["a"],
-        request_pool_indices=[3],
-        snapshot_slots=[0],
-        group_ids=[[0, 0, 1]],
-        src_pages=[[9, 7, 2]],
-        dst_pages=[[11, 12, 4]],
-        content_hashes=[["h9", "", ""]],
-        page_offsets=[[2, 0, 0]],
-        source_tiers=[[0, 1, 1]],
-    )
+    fields = {
+        "op_ids": [6],
+        "request_ids": ["a"],
+        "request_pool_indices": [3],
+        "snapshot_slots": [0],
+        "group_ids": [[0, 0, 1]],
+        "src_pages": [[9, 7, 2]],
+        "dst_pages": [[11, 12, 4]],
+        "content_hashes": [["h9", "", ""]],
+        "page_offsets": [[2, 0, 0]],
+        "source_tiers": [[0, 1, 1]],
+    }
     fields.update(overrides)
     return _RestoreBatch(**fields)
 
@@ -261,32 +261,32 @@ def test_load_back_acks_become_payloads():
 
 
 def _config(**overrides):
-    fields = dict(
-        prefix_cache_evict_policy="lru",
-        prefix_cache_gds_prefill_cost=None,
-        prefix_cache_gds_disk_block_costs=(),
-        evict_host_tail_checkpoints_first=False,
-        num_device_pages=32,
-        max_scheduled_tokens=64,
-        max_batch_size=8,
-        max_resident_requests=8,
-        prefix_granularity=2,
-        num_host_pages=0,
-        disable_l2_cache=True,
-        enable_l3_storage=False,
-        role="fused",
-        num_snapshot_pages=1,
-        host_group_packing=(),
-        max_retracted_requests=0,
-        host_write_policy="write_through",
-        prefill_decode_interval=0,
-        prefill_decode_min_interval=0,
-        max_consecutive_prefill_rounds=0,
-        prefill_interval_min_decoding=0,
-        storage_config=None,
-        num_disk_pages=0,
-        disk_config=None,
-    )
+    fields = {
+        "prefix_cache_evict_policy": "lru",
+        "prefix_cache_gds_prefill_cost": None,
+        "prefix_cache_gds_disk_block_costs": (),
+        "evict_host_tail_checkpoints_first": False,
+        "num_device_pages": 32,
+        "max_scheduled_tokens": 64,
+        "max_batch_size": 8,
+        "max_resident_requests": 8,
+        "prefix_granularity": 2,
+        "num_host_pages": 0,
+        "disable_l2_cache": True,
+        "enable_l3_storage": False,
+        "role": "fused",
+        "num_snapshot_pages": 1,
+        "host_group_packing": (),
+        "max_retracted_requests": 0,
+        "host_write_policy": "write_through",
+        "prefill_decode_interval": 0,
+        "prefill_decode_min_interval": 0,
+        "max_consecutive_prefill_rounds": 0,
+        "prefill_interval_min_decoding": 0,
+        "storage_config": None,
+        "num_disk_pages": 0,
+        "disk_config": None,
+    }
     fields.update(overrides)
     return make_config(**fields)
 

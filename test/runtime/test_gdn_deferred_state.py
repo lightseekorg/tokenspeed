@@ -29,7 +29,7 @@ from tokenspeed_kernel.platform import current_platform
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPO_ROOT))
-from test.ci_system.ci_register import register_cuda_ci
+from test.ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(
     est_time=45,
@@ -42,9 +42,9 @@ if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
     pytest.skip("deferred GDN requires NVIDIA SM90+", allow_module_level=True)
 pytest.importorskip("cutlass")
 
-from test.runtime.test_gdn_cute_dsl_replay import make_case
+from test.runtime.test_gdn_cute_dsl_replay import make_case  # noqa: E402
 
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
 
 
 def case(
@@ -80,7 +80,7 @@ def refresh(case, slots, *, pages=None, live_pages=None, execution_slots=None):
         [5 if slot == 1 else 6 for slot in slots] if live_pages is None else live_pages
     )
     reads = live_pages if pages is None else pages
-    rows = list(zip(reads, live_pages)) + [(0, 0)] * (2 - count)
+    rows = list(zip(reads, live_pages, strict=True)) + [(0, 0)] * (2 - count)
     block_table = torch.tensor(rows, device="cuda", dtype=torch.int32)
     case.backend.refresh_decode_metadata(
         2,
@@ -462,7 +462,7 @@ def test_repeated_steps_reorder_dropout_and_stop(graph, history_capacity):
     tape = None
     if graph:
         for _ in range(2):
-            for value, frontier in zip((regular, deferred), frontiers):
+            for value, frontier in zip((regular, deferred), frontiers, strict=True):
                 refresh(value, [1, 8], execution_slots=[1, 2])
                 run(value, slots, frontier, stopped, accepted)
                 frontier.index_add_(0, slots.long(), accepted)
@@ -791,7 +791,7 @@ def test_graph_target_with_eager_acceptance_reenables_deferral_after_prefill():
     stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
     accepted = torch.tensor([4, 2], device="cuda", dtype=torch.int32)
     for _ in range(2):
-        for value, frontier in zip((regular, deferred), frontiers):
+        for value, frontier in zip((regular, deferred), frontiers, strict=True):
             refresh(value, [1, 2])
             run(value, slots, frontier, stopped, accepted)
             frontier.index_add_(0, slots.long(), accepted)

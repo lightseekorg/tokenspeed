@@ -130,17 +130,17 @@ def _unread() -> tuple[set[int], set[int]]:
 
 
 def _eligible(**changes) -> dict:
-    config = dict(
-        nvidia_decode_graphs=True,
-        pp_size=1,
-        dp_size=1,
-        spec_algo="MTP",
-        drafter=_drafter(3),
-        grammar_backend="none",
-        shared_moe_row_masks=False,
-        cache_layers=lambda: ({0, 1, 2}, {3}),
-        separate_metadata=True,
-    )
+    config = {
+        "nvidia_decode_graphs": True,
+        "pp_size": 1,
+        "dp_size": 1,
+        "spec_algo": "MTP",
+        "drafter": _drafter(3),
+        "grammar_backend": "none",
+        "shared_moe_row_masks": False,
+        "cache_layers": lambda: ({0, 1, 2}, {3}),
+        "separate_metadata": True,
+    }
     config.update(changes)
     return config
 
@@ -152,22 +152,22 @@ def test_an_eagle_mtp_decode_configuration_is_eligible():
 @pytest.mark.parametrize(
     ("changes", "first"),
     [
-        (dict(nvidia_decode_graphs=False, spec_algo=None, drafter=None), GRAPHS),
-        (dict(pp_size=2), GRAPHS),
-        (dict(dp_size=2), GRAPHS),
-        (dict(spec_algo=None, grammar_backend="xgrammar"), EAGLE),
-        (dict(spec_algo="DFLASH"), EAGLE),
-        (dict(drafter=None), EAGLE),
-        (dict(drafter=_subclass()), EAGLE),
-        (dict(drafter=_drafter(1)), STEPS),
-        (dict(drafter=_tree_and_history()), GREEDY),
-        (dict(drafter=_history(), grammar_backend="xgrammar"), HISTORY),
-        (dict(grammar_backend="xgrammar", shared_moe_row_masks=True), GRAMMAR),
-        (dict(shared_moe_row_masks=True, cache_layers=_unread), MASKS),
-        (dict(cache_layers=lambda: ({0, 1}, {1})), LAYERS),
-        (dict(cache_layers=lambda: ({0, 1}, set())), LAYERS),
-        (dict(cache_layers=lambda: (set(), {3})), LAYERS),
-        (dict(separate_metadata=False), LAYERS),
+        ({"nvidia_decode_graphs": False, "spec_algo": None, "drafter": None}, GRAPHS),
+        ({"pp_size": 2}, GRAPHS),
+        ({"dp_size": 2}, GRAPHS),
+        ({"spec_algo": None, "grammar_backend": "xgrammar"}, EAGLE),
+        ({"spec_algo": "DFLASH"}, EAGLE),
+        ({"drafter": None}, EAGLE),
+        ({"drafter": _subclass()}, EAGLE),
+        ({"drafter": _drafter(1)}, STEPS),
+        ({"drafter": _tree_and_history()}, GREEDY),
+        ({"drafter": _history(), "grammar_backend": "xgrammar"}, HISTORY),
+        ({"grammar_backend": "xgrammar", "shared_moe_row_masks": True}, GRAMMAR),
+        ({"shared_moe_row_masks": True, "cache_layers": _unread}, MASKS),
+        ({"cache_layers": lambda: ({0, 1}, {1})}, LAYERS),
+        ({"cache_layers": lambda: ({0, 1}, set())}, LAYERS),
+        ({"cache_layers": lambda: (set(), {3})}, LAYERS),
+        ({"separate_metadata": False}, LAYERS),
     ],
 )
 def test_the_first_unmet_condition_is_named_exactly(changes, first):

@@ -122,16 +122,16 @@ def _mamba_config_pair(
 
 def _extend_kwargs(torch, extend_seq_lens_cpu, extend_prefix_lens_cpu, device):
     """The ``init_forward_metadata`` extend bundle from its host mirrors."""
-    return dict(
-        extend_seq_lens=extend_seq_lens_cpu.to(device),
-        extend_seq_lens_cpu=extend_seq_lens_cpu,
-        extend_prefix_lens=extend_prefix_lens_cpu.to(device),
-        extend_prefix_lens_cpu=extend_prefix_lens_cpu,
-        extend_replay_lens_cpu=torch.zeros_like(extend_prefix_lens_cpu),
-        extend_prompt_lens_cpu=extend_prefix_lens_cpu + extend_seq_lens_cpu,
-        extend_with_prefix=bool(extend_prefix_lens_cpu.any()),
-        query_shard=None,
-    )
+    return {
+        "extend_seq_lens": extend_seq_lens_cpu.to(device),
+        "extend_seq_lens_cpu": extend_seq_lens_cpu,
+        "extend_prefix_lens": extend_prefix_lens_cpu.to(device),
+        "extend_prefix_lens_cpu": extend_prefix_lens_cpu,
+        "extend_replay_lens_cpu": torch.zeros_like(extend_prefix_lens_cpu),
+        "extend_prompt_lens_cpu": extend_prefix_lens_cpu + extend_seq_lens_cpu,
+        "extend_with_prefix": bool(extend_prefix_lens_cpu.any()),
+        "query_shard": None,
+    }
 
 
 def _no_extends(torch, device):
@@ -147,7 +147,7 @@ class TestComputeStatePageIndicesTest:
         try:
             import torch
 
-            from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (  # noqa: E501
+            from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
                 compute_state_block_indices,
             )
         except (ImportError, ModuleNotFoundError) as exc:
@@ -198,17 +198,17 @@ class TestComputeStatePageIndicesTest:
         assert (state_out.tolist()) == ([9, 22, 31, 5])
 
     def test_live_slot_hole_raises(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             self._run([[7, 0]], [4])
 
     def test_live_slot_pad_raises(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             self._run([[7, -1]], [4])
 
     def test_in_place_pad_with_history_raises(self):
         # slot 0 null, slot 1 a pad: a request with history has no block to
         # read, and a silent zero-state resume must fail loud.
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             self._run([[0, -1]], [5])
 
     def test_padding_rows_read_and_write_nothing(self):
@@ -309,7 +309,7 @@ class TestCacheContractMetadataTest:
             from tokenspeed.runtime.execution.forward_batch_info import (
                 ForwardMode,
             )
-            from tokenspeed.runtime.layers.attention.backends.state.mamba import (  # noqa: E501
+            from tokenspeed.runtime.layers.attention.backends.state.mamba import (
                 MambaAttnBackend,
             )
         except (ImportError, ModuleNotFoundError) as exc:
@@ -504,7 +504,7 @@ class TestVerifyMetadataTest:
             from tokenspeed.runtime.execution.forward_batch_info import (
                 ForwardMode,
             )
-            from tokenspeed.runtime.layers.attention.backends.state.mamba import (  # noqa: E501
+            from tokenspeed.runtime.layers.attention.backends.state.mamba import (
                 MambaAttnBackend,
             )
         except (ImportError, ModuleNotFoundError) as exc:
@@ -737,17 +737,17 @@ class TestVerifyCommitGPUTest:
                             "run",
                             wraps=_state_verify_commit_rows_kernel.run,
                         ) as commit_rows_launch,
-                    ):
-                        with torch.profiler.profile(
+                        torch.profiler.profile(
                             activities=[
                                 torch.profiler.ProfilerActivity.CPU,
                                 torch.profiler.ProfilerActivity.CUDA,
                             ]
-                        ) as profile:
-                            backend.commit_verified_state(
-                                accepted[:live_bs], accepted_path=None
-                            )
-                            torch.cuda.synchronize()
+                        ) as profile,
+                    ):
+                        backend.commit_verified_state(
+                            accepted[:live_bs], accepted_path=None
+                        )
+                        torch.cuda.synchronize()
                     events = profile.events()
                     gpu_kernels = [
                         e.name
@@ -834,7 +834,7 @@ class TestGDNStatePagingGPUTest:
             from tokenspeed.runtime.execution.forward_batch_info import (
                 ForwardMode,
             )
-            from tokenspeed.runtime.layers.attention.backends.state.mamba import (  # noqa: E501
+            from tokenspeed.runtime.layers.attention.backends.state.mamba import (
                 MambaAttnBackend,
             )
         except (ImportError, ModuleNotFoundError) as exc:
@@ -888,22 +888,22 @@ class TestGDNStatePagingGPUTest:
         raw = torch.randn(total, channels, device="cuda", dtype=torch.bfloat16)
         a = torch.randn(total, h, device="cuda", dtype=torch.float32)
         b = torch.randn_like(a)
-        common = dict(
-            conv_weights=torch.randn(
+        common = {
+            "conv_weights": torch.randn(
                 channels, self.WIDTH, device="cuda", dtype=torch.bfloat16
             )
             * 0.1,
-            bias=torch.randn(channels, device="cuda", dtype=torch.bfloat16) * 0.1,
-            activation="silu",
-            key_dim=h * d,
-            value_dim=h * d,
-            attention_tp_size=1,
-            head_k_dim=d,
-            head_v_dim=d,
-            A_log=torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
-            dt_bias=torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
-            layer_id=0,
-        )
+            "bias": torch.randn(channels, device="cuda", dtype=torch.bfloat16) * 0.1,
+            "activation": "silu",
+            "key_dim": h * d,
+            "value_dim": h * d,
+            "attention_tp_size": 1,
+            "head_k_dim": d,
+            "head_v_dim": d,
+            "A_log": torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
+            "dt_bias": torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
+            "layer_id": 0,
+        }
 
         def prefill(backend, before, after, row):
             backend.init_forward_metadata(
@@ -976,7 +976,9 @@ class TestGDNStatePagingGPUTest:
                 )
                 difference = (resumed.float() - full_output[:, boundary:].float()).abs()
                 assert (difference.mean().item()) < (1e-3)
-                for candidate_slab, reference_slab in zip(slabs[0], slabs[1]):
+                for candidate_slab, reference_slab in zip(
+                    slabs[0], slabs[1], strict=True
+                ):
                     state_difference = (
                         candidate_slab[3].float() - reference_slab[3].float()
                     ).abs()
@@ -984,7 +986,7 @@ class TestGDNStatePagingGPUTest:
                     assert (state_difference.max().item()) < (5e-2)
                 # The checkpoint read by the second chunk is immutable, and the
                 # null block is never written.
-                for slab, saved in zip(slabs[0], checkpoint):
+                for slab, saved in zip(slabs[0], checkpoint, strict=True):
                     assert torch.equal(slab[1], saved)
                     assert (slab[0].abs().max().item()) == (0.0)
 
@@ -1037,19 +1039,19 @@ class TestGDNStatePagingGPUTest:
         a = torch.randn(total, h, device="cuda", dtype=torch.float32)
         b = torch.randn_like(a)
         weights = torch.randn(channels, self.WIDTH, device="cuda") * 0.1
-        common = dict(
-            conv_weights=weights.to(torch.bfloat16),
-            bias=None,
-            activation="silu",
-            key_dim=h * d,
-            value_dim=h * d,
-            attention_tp_size=1,
-            head_k_dim=d,
-            head_v_dim=d,
-            A_log=torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
-            dt_bias=torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
-            layer_id=0,
-        )
+        common = {
+            "conv_weights": weights.to(torch.bfloat16),
+            "bias": None,
+            "activation": "silu",
+            "key_dim": h * d,
+            "value_dim": h * d,
+            "attention_tp_size": 1,
+            "head_k_dim": d,
+            "head_v_dim": d,
+            "A_log": torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
+            "dt_bias": torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
+            "layer_id": 0,
+        }
 
         scan_l2norms = []
 
@@ -1269,19 +1271,19 @@ class TestGDNStatePagingGPUTest:
         backend = self._make_backend(pool, spec_num_tokens=1, replay_ssm=False)
 
         req_pool_indices = torch.tensor([1], dtype=torch.int32, device="cuda")
-        common = dict(
-            conv_weights=conv_weights,
-            bias=bias,
-            activation="silu",
-            key_dim=key_dim,
-            value_dim=value_dim,
-            attention_tp_size=1,
-            head_k_dim=D,
-            head_v_dim=D,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            layer_id=0,
-        )
+        common = {
+            "conv_weights": conv_weights,
+            "bias": bias,
+            "activation": "silu",
+            "key_dim": key_dim,
+            "value_dim": value_dim,
+            "attention_tp_size": 1,
+            "head_k_dim": D,
+            "head_v_dim": D,
+            "A_log": A_log,
+            "dt_bias": dt_bias,
+            "layer_id": 0,
+        }
         stub = backend.kv_pool
 
         # Prefill 8 tokens from the zero state (slot 0 null) into block 2.
@@ -1494,19 +1496,19 @@ class TestPrefillStateGuardPagesGPUTest:
 
         def tokens(total):
             a = torch.randn(total, heads, device="cuda")
-            return dict(
-                mixed_qkv=torch.randn(
+            return {
+                "mixed_qkv": torch.randn(
                     total, 3 * heads * 128, device="cuda", dtype=torch.bfloat16
                 ),
-                a=a,
-                b=torch.randn_like(a),
-            )
+                "a": a,
+                "b": torch.randn_like(a),
+            }
 
         return (
             heads,
             make,
             tokens,
-            dict(dt_bias=torch.randn(heads, device="cuda") * 0.1),
+            {"dt_bias": torch.randn(heads, device="cuda") * 0.1},
         )
 
     def _kda(self, solution):
@@ -1575,23 +1577,25 @@ class TestPrefillStateGuardPagesGPUTest:
             return backend
 
         def tokens(total):
-            return dict(
-                mixed_qkv=torch.randn(
+            return {
+                "mixed_qkv": torch.randn(
                     total, 3 * heads * 128, device="cuda", dtype=torch.bfloat16
                 ),
-                g_raw=torch.randn(
+                "g_raw": torch.randn(
                     total, heads * 128, device="cuda", dtype=torch.bfloat16
                 )
                 * 0.5,
-                beta_raw=torch.randn(total, heads, device="cuda", dtype=torch.bfloat16),
-            )
+                "beta_raw": torch.randn(
+                    total, heads, device="cuda", dtype=torch.bfloat16
+                ),
+            }
 
-        kwargs = dict(
-            dt_bias=torch.randn(heads * 128, device="cuda") * 0.1,
-            a=None,
-            b=None,
-            lower_bound=-5.0,
-        )
+        kwargs = {
+            "dt_bias": torch.randn(heads * 128, device="cuda") * 0.1,
+            "a": None,
+            "b": None,
+            "lower_bound": -5.0,
+        }
         return heads, make, tokens, kwargs
 
     def _family(self, family):

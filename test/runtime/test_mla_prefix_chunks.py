@@ -30,11 +30,6 @@ from pathlib import Path
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=45, suite="runtime-1gpu")
-
 from tokenspeed.runtime.layers.attention.chunk import (
     build_chunked_prefill_metadata_arrays,
     chunking,
@@ -42,6 +37,11 @@ from tokenspeed.runtime.layers.attention.chunk import (
     plan_prefix_chunks,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=45, suite="runtime-1gpu")
 
 
 def test_history_capacity_is_reused_without_skipping_or_repeating_rows():
@@ -149,7 +149,7 @@ def test_page_indices_and_graph_replay(monkeypatch, page_size):
         fill()
     table.add_(1)
     graph.replay()
-    for actual, reference in zip(slots, expected):
+    for actual, reference in zip(slots, expected, strict=True):
         torch.testing.assert_close(actual, reference)
 
 
@@ -281,11 +281,11 @@ def test_attention_partition_accuracy_and_graph_replay(
     ).to(dtype)
     keys = [
         torch.randn(p + n, heads, 192, device="cuda", dtype=torch.bfloat16).to(dtype)
-        for p, n in zip(prefixes, queries)
+        for p, n in zip(prefixes, queries, strict=True)
     ]
     values = [
         torch.randn(p + n, heads, 128, device="cuda", dtype=torch.bfloat16).to(dtype)
-        for p, n in zip(prefixes, queries)
+        for p, n in zip(prefixes, queries, strict=True)
     ]
     cuq = torch.tensor(
         [0] + list(itertools.accumulate(queries)), device="cuda", dtype=torch.int32
@@ -311,8 +311,8 @@ def test_attention_partition_accuracy_and_graph_replay(
         )
 
     causal = inputs(
-        torch.cat([k[p:] for k, p in zip(keys, prefixes)]),
-        torch.cat([v[p:] for v, p in zip(values, prefixes)]),
+        torch.cat([k[p:] for k, p in zip(keys, prefixes, strict=True)]),
+        torch.cat([v[p:] for v, p in zip(values, prefixes, strict=True)]),
         queries,
     )
     prepared = []
@@ -320,12 +320,19 @@ def test_attention_partition_accuracy_and_graph_replay(
         prepared.append(
             [
                 inputs(
-                    torch.cat([k[a:b] for k, a, b in zip(keys, starts, ends)]),
-                    torch.cat([v[a:b] for v, a, b in zip(values, starts, ends)]),
+                    torch.cat(
+                        [k[a:b] for k, a, b in zip(keys, starts, ends, strict=True)]
+                    ),
+                    torch.cat(
+                        [v[a:b] for v, a, b in zip(values, starts, ends, strict=True)]
+                    ),
                     sizes,
                 )
                 for starts, ends, sizes in zip(
-                    plan.starts.tolist(), plan.ends.tolist(), plan.len_in_chunk.tolist()
+                    plan.starts.tolist(),
+                    plan.ends.tolist(),
+                    plan.len_in_chunk.tolist(),
+                    strict=True,
                 )
             ]
         )
@@ -365,7 +372,7 @@ def test_attention_partition_accuracy_and_graph_replay(
     torch.testing.assert_close(after_lse, before_lse, atol=2e-4, rtol=2e-4)
     if dtype == torch.bfloat16:
         offset = 0
-        for prefix, count, k, v in zip(prefixes, queries, keys, values):
+        for prefix, count, k, v in zip(prefixes, queries, keys, values, strict=True):
             scores = (
                 torch.einsum(
                     "qhd,khd->hqk", query[offset : offset + count].double(), k.double()

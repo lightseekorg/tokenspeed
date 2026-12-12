@@ -40,7 +40,7 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -518,7 +518,9 @@ def _owned_width_table():
 
 def _init_extend(backend, table, prefix, extend, *, forward_mode, page_table_cpu):
     bs = len(prefix)
-    lengths = torch.tensor([p + e for p, e in zip(prefix, extend)], dtype=torch.int32)
+    lengths = torch.tensor(
+        [p + e for p, e in zip(prefix, extend, strict=True)], dtype=torch.int32
+    )
     backend.init_forward_metadata(
         bs,
         bs,
@@ -667,7 +669,7 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
 
     assert planes == [(3, plan.groups[0]), (3, plan.groups[1])]
     assert [call["q"].shape[0] for call in calls] == [5, 5]
-    for call, group, plane_id in zip(calls, plan.groups, (1, 2)):
+    for call, group, plane_id in zip(calls, plan.groups, (1, 2), strict=True):
         rows = group.query
         assert torch.equal(call["row_starts"], row_starts[rows])
         assert torch.equal(call["row_ends"], row_ends[rows])

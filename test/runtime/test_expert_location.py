@@ -415,9 +415,8 @@ def test_build_expert_placement_refuses_models_that_do_not_opt_in():
     assert not BaseCausalLM.supports_expert_placement
     with mock.patch.object(
         expert_location, "get_model_architecture", return_value=(Plain, "Plain")
-    ):
-        with pytest.raises(ValueError, match="does not route through"):
-            build_expert_placement(args, model_config, draft=False)
+    ), pytest.raises(ValueError, match="does not route through"):
+        build_expert_placement(args, model_config, draft=False)
     with (
         mock.patch.object(
             expert_location, "get_model_architecture", return_value=(Placed, "Placed")
@@ -632,13 +631,15 @@ def test_logical_counts_survive_table_switches_and_failed_warmup(tmp_path, devic
     target.update_layers([0], torch.tensor([[3, 1, 0, 2, 0, 2]]))
     draft.physical_load[1, 0] = 2
     module = torch.get_device_module(device)
-    with pytest.raises(ValueError, match="warmup"):
-        with preserve_expert_load_for_warmup((target, draft), module.current_stream()):
-            with module.stream(module.Stream()):
-                target.reset_load()
-                draft.reset_load()
-                target.physical_load.fill_(40)
-            raise ValueError("warmup failed")
+    with (
+        pytest.raises(ValueError, match="warmup"),
+        preserve_expert_load_for_warmup((target, draft), module.current_stream()),
+    ):
+        with module.stream(module.Stream()):
+            target.reset_load()
+            draft.reset_load()
+            target.physical_load.fill_(40)
+        raise ValueError("warmup failed")
     target.physical_load[0, 0] += 5
     path = tmp_path / "load.pt"
     torch.save(target.load_record(target.physical_load), path)
