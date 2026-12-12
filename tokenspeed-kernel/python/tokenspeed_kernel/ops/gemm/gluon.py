@@ -1283,6 +1283,7 @@ if platform.is_amd:
         alpha: torch.Tensor | None,
         block_size: list[int] | None,
         out: torch.Tensor | None = None,
+        shuffled_B_scales: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Dispatch the canonical true-MXFP8 layout to the gfx950 kernel."""
         if A_scales is None or B_scales is None:
@@ -1298,6 +1299,7 @@ if platform.is_amd:
             alpha=alpha,
             block_size=block_size,
             out=out,
+            shuffled_B_scales=shuffled_B_scales,
         )
 
     @register_kernel(

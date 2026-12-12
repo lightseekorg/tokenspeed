@@ -165,6 +165,58 @@ fn render(directory: &Path) -> Option<String> {
 }
 
 #[test]
+fn serving_publishes_live_snapshots_and_drains_concurrent_updates_on_retirement() {
+    let directory = scratch_dir("serving-snapshots");
+    let exporter = Exporter::for_serving(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let counter = Metric::counter(&exporter, "ts_requests", "Requests", &[]);
+    let gauge = Metric::gauge(&exporter, "ts_live", "Live", &[]);
+    let histogram = Metric::histogram(&exporter, "ts_elapsed", "Elapsed", &[], &[1.0, 3.0]);
+    gauge.set(&[], 12.0);
+    gauge.set(&[], 3.0);
+    histogram.observe_batched(&[], 2.0, 4);
+    counter.inc(&[], 3.0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let Some(text) = render(&directory) else {
+            return;
+        };
+        if text.contains("ts_live 3.0\n")
+            && text.contains("ts_requests_total 3.0\n")
+            && text.contains("ts_elapsed_count 4.0\n")
+            && text.contains("ts_elapsed_sum 2.0\n")
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "last scrape: {text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    counter.inc(&[], 1.0);
+                    histogram.observe(&[], 2.0);
+                }
+            });
+        }
+    });
+    drop((exporter, counter, histogram, gauge));
+    let text = render(&directory).unwrap();
+    assert!(!text.contains("ts_live"));
+    assert!(text.contains("ts_requests_total 403.0\n"));
+    assert!(text.contains("ts_elapsed_bucket{le=\"1.0\"} 4.0\n"));
+    assert!(text.contains("ts_elapsed_bucket{le=\"3.0\"} 404.0\n"));
+    assert!(text.contains("ts_elapsed_count 404.0\n"));
+    assert!(text.contains("ts_elapsed_sum 802.0\n"));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn independent_exporters_aggregate_and_retire_without_losing_history() {
     let directory = scratch_dir("independent-exporters");
     let config = MetricsConfig {
