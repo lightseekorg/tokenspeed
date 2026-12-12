@@ -70,16 +70,18 @@ def is_block_drafter(speculative_algorithm: str | None, is_draft: bool) -> bool:
 def block_draft_is_causal(hf_config) -> bool:
     """Whether a block draft's queries attend causally within their block.
 
-    Only an explicit declaration makes a block causal: ``is_causal``, else
-    ``dflash_config.causal`` (Kimi-K3.1's DSpark draft). A draft declaring
-    neither (Kimi-K3 DSpark) attends the whole block; ``sliding_attention``
-    layers only bound how far back a query reads.
+    The checkpoint loader supplies the declaration for native DSpark. Legacy
+    block drafters without a declaration attend the whole proposal block.
     """
-    is_causal = getattr(hf_config, "is_causal", None)
-    if is_causal is not None:
-        return bool(is_causal)
-    dflash_config = getattr(hf_config, "dflash_config", None) or {}
-    return bool(dflash_config.get("causal", False))
+    causal = getattr(hf_config, "is_causal", None)
+    if causal is None:
+        causal = (getattr(hf_config, "dflash_config", None) or {}).get("causal")
+    native_dspark = getattr(hf_config, "architectures", None) == ["DSparkDraftModel"]
+    if native_dspark and not isinstance(causal, bool):
+        raise ValueError(
+            "DSpark requires is_causal or dflash_config.causal to explicitly declare a boolean block mask."
+        )
+    return bool(causal)
 
 
 def resolve_cache_layer_types(
