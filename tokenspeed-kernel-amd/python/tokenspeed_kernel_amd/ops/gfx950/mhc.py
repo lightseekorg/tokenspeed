@@ -2044,6 +2044,116 @@ def gluon_mhc_shifted_post_pre_norm_finish_gfx950(
             )
 
 
+# Split partials of one token, summed in one masked pass without a loop:
+# decode-sized boundaries have at most this many splits (H <= 8192).
+_SHIFTED_TOKEN_SPLITS = 128
+_SHIFTED_TOKEN_SPLITS_GL = gl.constexpr(_SHIFTED_TOKEN_SPLITS)
+
+
+@gluon.constexpr_function
+def _token_split_layout(num_warps):
+    # Splits over 8 registers, 4 lanes and the warps; the 4x4 coefficient
+    # block over 16 lanes, as gluon_mhc_pre_decode_gfx950 spreads them.
+    return gl.BlockedLayout(
+        [_SHIFTED_TOKEN_SPLITS // 4 // num_warps, 1, 1],
+        [4, 4, 4],
+        [num_warps, 1, 1],
+        [2, 1, 0],
+    )
+
+
+@gluon.jit
+def _mhc_shifted_token_load(
+    projection,
+    square_sum,
+    token,
+    live,
+    num_tokens,
+    n_splits,
+    NUM_WARPS: gl.constexpr,
+    LOAD_CACHE: gl.constexpr,
+):
+    """Load one token's split partials, at most _SHIFTED_TOKEN_SPLITS splits,
+    with the LOAD_CACHE modifier; nothing loads unless ``live``. Returns the
+    projection's columns 0..15 and 8..23 and the squared sums as
+    ``[splits, 4, 4]`` blocks for _mhc_shifted_token_mixes."""
+    SPLITS: gl.constexpr = _SHIFTED_TOKEN_SPLITS_GL
+    split_layout: gl.constexpr = _token_split_layout(NUM_WARPS)
+    splits = gl.arange(
+        0, SPLITS, layout=gl.SliceLayout(1, gl.SliceLayout(2, split_layout))
+    )[:, None, None]
+    split_rows = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, split_layout))
+    )
+    split_cols = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, split_layout))
+    )
+    split_matrix = split_rows[None, :, None] * 4 + split_cols[None, None, :]
+    mask = (splits < n_splits) & (split_matrix >= 0) & live
+    row = splits * num_tokens + token
+    head = cdna4.buffer_load(
+        projection, row * 24 + split_matrix, mask=mask, other=0.0, cache=LOAD_CACHE
+    )
+    comb = cdna4.buffer_load(
+        projection, row * 24 + 8 + split_matrix, mask=mask, other=0.0, cache=LOAD_CACHE
+    )
+    squares = cdna4.buffer_load(
+        square_sum, row + split_matrix * 0, mask=mask, other=0.0, cache=LOAD_CACHE
+    )
+    return head, comb, squares
+
+
+@gluon.jit
+def _mhc_shifted_token_mixes(
+    head,
+    comb,
+    squares,
+    hc_scale,
+    hc_base,
+    pre_mix,
+    post_mix,
+    comb_mix,
+    token,
+    HIDDEN_SIZE: gl.constexpr,
+    RMS_EPS: gl.constexpr,
+    HC_EPS: gl.constexpr,
+    SINKHORN_ITERS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Sum one token's partials from _mhc_shifted_token_load and store its
+    next pre, post and Sinkhorn-normalized combination mixes, with the
+    arithmetic of gluon_mhc_mixes_reduce_gfx950 (the hardware reciprocal in
+    the Sinkhorn divisions)."""
+    matrix_layout: gl.constexpr = gl.SliceLayout(0, _token_split_layout(NUM_WARPS))
+    head = gl.sum(head, axis=0)
+    comb = gl.sum(comb, axis=0)
+    inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / (4 * HIDDEN_SIZE) + RMS_EPS)
+
+    # Row 0 of ``head`` is the pre mix and row 1 the post mix.
+    rows = gl.arange(0, 4, layout=gl.SliceLayout(1, matrix_layout))[:, None]
+    cols = gl.arange(0, 4, layout=gl.SliceLayout(0, matrix_layout))[None, :]
+    matrix = rows * 4 + cols
+    head_scale = gl.where(rows == 0, gl.load(hc_scale), gl.load(hc_scale + 1))
+    head_base = gl.load(hc_base + matrix, mask=rows < 2, other=0.0)
+    head = 1.0 / (1.0 + gl.exp(-(head * inverse_rms * head_scale + head_base)))
+    gl.store(pre_mix + token * 4 + matrix, head + HC_EPS, mask=rows == 0)
+    gl.store(post_mix + token * 4 + matrix - 4, head * 2.0, mask=rows == 1)
+
+    comb = comb * inverse_rms * gl.load(hc_scale + 2) + gl.load(hc_base + 8 + matrix)
+    row_max = gl.max(comb, axis=1)
+    comb = gl.exp(comb - row_max[:, None])
+    row_sum = gl.sum(comb, axis=1)
+    comb = comb * _reciprocal(row_sum)[:, None] + HC_EPS
+    col_sum = gl.sum(comb, axis=0)
+    comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
+    for _ in gl.static_range(1, SINKHORN_ITERS):
+        row_sum = gl.sum(comb, axis=1)
+        comb = comb * _reciprocal(row_sum + HC_EPS)[:, None]
+        col_sum = gl.sum(comb, axis=0)
+        comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
+    gl.store(comb_mix + token * 16 + matrix, comb)
+
+
 def _mhc_shifted_finish_decode_metadata(grid, kernel, args):
     tokens = args["num_tokens"]
     hidden = args["HIDDEN_SIZE"]
@@ -2098,49 +2208,9 @@ def gluon_mhc_shifted_finish_decode_gfx950(
     values = cdna4.buffer_load(collapse, token * HIDDEN_SIZE + dims, mask=dims_live)
     weight = cdna4.buffer_load(norm_weight, dims, mask=dims_live)
 
-    # The partials' 4x4 blocks (projection columns 0..15 and 8..23, and the
-    # squared sum) spread the splits over registers, lane groups and waves,
-    # as in gluon_mhc_pre_decode_gfx950.
-    SPLIT_REGS: gl.constexpr = 8
-    SPLIT_LANES: gl.constexpr = 4
-    SPLIT_BLOCK: gl.constexpr = SPLIT_REGS * SPLIT_LANES * NUM_WARPS
-    split_layout: gl.constexpr = gl.BlockedLayout(
-        [SPLIT_REGS, 1, 1], [SPLIT_LANES, 4, 4], [NUM_WARPS, 1, 1], [2, 1, 0]
+    head, comb, squares = _mhc_shifted_token_load(
+        projection, square_sum, token, True, num_tokens, n_splits, NUM_WARPS, ""
     )
-    matrix_layout: gl.constexpr = gl.SliceLayout(0, split_layout)
-    splits = gl.arange(
-        0, SPLIT_BLOCK, layout=gl.SliceLayout(1, gl.SliceLayout(2, split_layout))
-    )
-    split_rows = gl.arange(
-        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, split_layout))
-    )
-    split_cols = gl.arange(
-        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, split_layout))
-    )
-    split_matrix = split_rows[None, :, None] * 4 + split_cols[None, None, :]
-    head = gl.zeros([SPLIT_BLOCK, 4, 4], gl.float32, split_layout)
-    comb = gl.zeros([SPLIT_BLOCK, 4, 4], gl.float32, split_layout)
-    squares = gl.zeros([SPLIT_BLOCK, 4, 4], gl.float32, split_layout)
-    for split_start in range(0, n_splits, SPLIT_BLOCK):
-        split = (split_start + splits)[:, None, None]
-        live = (split < n_splits) & (split_matrix >= 0)
-        row = split * num_tokens + token
-        head += cdna4.buffer_load(projection, row * 24 + split_matrix, mask=live)
-        comb += cdna4.buffer_load(projection, row * 24 + 8 + split_matrix, mask=live)
-        squares += cdna4.buffer_load(square_sum, row + split_matrix * 0, mask=live)
-    head = gl.sum(head, axis=0)
-    comb = gl.sum(comb, axis=0)
-    inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / (4 * HIDDEN_SIZE) + RMS_EPS)
-
-    # Row 0 of ``head`` is the pre mix and row 1 the post mix.
-    rows = gl.arange(0, 4, layout=gl.SliceLayout(1, matrix_layout))[:, None]
-    cols = gl.arange(0, 4, layout=gl.SliceLayout(0, matrix_layout))[None, :]
-    matrix = rows * 4 + cols
-    head_scale = gl.where(rows == 0, gl.load(hc_scale), gl.load(hc_scale + 1))
-    head_base = gl.load(hc_base + matrix, mask=rows < 2, other=0.0)
-    head = 1.0 / (1.0 + gl.exp(-(head * inverse_rms * head_scale + head_base)))
-    gl.store(pre_mix + token * 4 + matrix, head + HC_EPS, mask=rows == 0)
-    gl.store(post_mix + token * 4 + matrix - 4, head * 2.0, mask=rows == 1)
 
     # The collapse RMSNorm, rounded like the finish kernel's.
     collapse_values = values.to(gl.float32)
@@ -2172,21 +2242,23 @@ def gluon_mhc_shifted_finish_decode_gfx950(
             mask=group < HIDDEN_SIZE // 32,
         )
 
-    # The Sinkhorn chain runs once the input's stores are issued, through the
-    # hardware reciprocal as in the finish kernel.
-    comb = comb * inverse_rms * gl.load(hc_scale + 2) + gl.load(hc_base + 8 + matrix)
-    row_max = gl.max(comb, axis=1)
-    comb = gl.exp(comb - row_max[:, None])
-    row_sum = gl.sum(comb, axis=1)
-    comb = comb * _reciprocal(row_sum)[:, None] + HC_EPS
-    col_sum = gl.sum(comb, axis=0)
-    comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
-    for _ in gl.static_range(1, SINKHORN_ITERS):
-        row_sum = gl.sum(comb, axis=1)
-        comb = comb * _reciprocal(row_sum + HC_EPS)[:, None]
-        col_sum = gl.sum(comb, axis=0)
-        comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
-    gl.store(comb_mix + token * 16 + matrix, comb)
+    # The next mixes once the input's stores are issued.
+    _mhc_shifted_token_mixes(
+        head,
+        comb,
+        squares,
+        hc_scale,
+        hc_base,
+        pre_mix,
+        post_mix,
+        comb_mix,
+        token,
+        HIDDEN_SIZE,
+        RMS_EPS,
+        HC_EPS,
+        SINKHORN_ITERS,
+        NUM_WARPS,
+    )
 
 
 def prepare_gluon_mhc_shifted_weight_gfx950(weight: torch.Tensor) -> torch.Tensor:
@@ -2315,7 +2387,8 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
         return outputs
     k_tiles = hidden_size // _SHIFTED_BLOCK_K
     block_m = 16 * _SHIFTED_WARPS_M
-    decode = tokens <= SHIFTED_DECODE_MAX_TOKENS
+    # The decode finish sums a token's split partials in one pass.
+    decode = tokens <= SHIFTED_DECODE_MAX_TOKENS and k_tiles <= _SHIFTED_TOKEN_SPLITS
     splits = k_tiles if decode else _mhc_shifted_splits(tokens, k_tiles, block_m)
     projection = torch.empty((splits, tokens, 24), device=device, dtype=torch.float32)
     square_sum = torch.empty((splits, tokens), device=device, dtype=torch.float32)
