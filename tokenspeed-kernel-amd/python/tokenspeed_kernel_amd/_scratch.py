@@ -18,8 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Cached scratch that launches reuse: per-stream scratch, such as split-K
-partials, and per-device constants, such as a zero row.
+"""Cache per-stream scratch and per-device constants.
+
+Per-stream scratch holds data such as split-K partials; a per-device constant
+is data such as a zero row.
 
 An eager launch on a stream takes that stream's scratch buffer for its key:
 launches on one stream are ordered, so they can share it, while different
