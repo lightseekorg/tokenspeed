@@ -90,12 +90,13 @@ class WTable:
     and a round whose mean cached length is ``L`` reads that row's entry
     ``L // step``, its last for longer contexts.
 
-    A row of zeros (``[0]``) is W=0: its rounds draft nothing and verify
-    each request's root alone (:attr:`w0_from`). W=0 is per batch size (the
-    host decides it before the round's context is known), and every row from
-    the first W=0 row is W=0. Where rounds cannot be W=0 (device-chained
-    rounds, full-window-only verifies), a W=0 row reads as the nearest lower
-    drafting row (no cap below the first).
+    An entry of 0 is W=0: rounds of that batch size and context draft
+    nothing and verify each request's root alone (:meth:`w0`; ``[0]``: at
+    every context). The host decides W=0 before the round, from its batch's
+    mean prompt length (the drafter). Where a round drafts at a W=0 entry
+    (device-chained rounds, full-window-only verifies, or a batch the host
+    put in a drafting round), it reads the nearest lower row's entry there
+    (no cap below the first).
 
     ``window`` is the verify window it was built for (None: any).
 
@@ -116,20 +117,12 @@ class WTable:
         sizes = [bs for bs, _ in self.rows]
         if sizes != sorted(set(sizes)):
             raise ValueError(f"verify width table: batch sizes {sizes} unsorted")
-        w0 = False
         for bs, widths in self.rows:
-            zero = bool(widths) and max(widths) == 0
-            if bs < 1 or not widths or (min(widths) < 1 and not zero):
+            if bs < 1 or not widths or min(widths) < 0:
                 raise ValueError(
-                    f"verify width table: batch {bs}: needs BS >= 1 and caps >= 1"
-                    " (or all 0: W=0)"
+                    f"verify width table: batch {bs}: needs BS >= 1 and caps >= 0"
+                    " (0: W=0)"
                 )
-            if w0 and not zero:
-                raise ValueError(
-                    f"verify width table: batch {bs}: caps after a W=0 row"
-                    " (every row from the first W=0 row is W=0)"
-                )
-            w0 = w0 or zero
         if self.window is not None and self.window < 1:
             raise ValueError(f"verify width table: window {self.window} is not >= 1")
 
@@ -140,8 +133,7 @@ class WTable:
         Raises:
             ValueError: ``data`` is not ``{"step": S, "caps": {"BS": [W,
                 ...]}}`` (plus ``"window"`` and ``"meta"``) with integers
-                ``S, BS, W >= 1`` (and window), or rows of ``W = 0`` from some
-                ``BS`` on.
+                ``S, BS >= 1`` (and window) and ``W >= 0``.
         """
         if not isinstance(data, dict) or set(data) - {"step", "caps", "window", "meta"}:
             raise ValueError(
@@ -171,30 +163,38 @@ class WTable:
 
     @property
     def w0_from(self) -> int:
-        """The batch size from which rounds are W=0 (0: none)."""
+        """The smallest batch size with a W=0 entry (0: none)."""
         for bs, widths in self.rows:
-            if max(widths) == 0:
+            if min(widths) == 0:
                 return bs
         return 0
 
     def widths(self, bs: int) -> tuple[int, ...] | None:
-        """The caps per context bucket of ``bs`` requests (None: no cap),
-        where its rounds draft: a W=0 row reads as the nearest lower
-        drafting row."""
+        """The row ``bs`` requests read, per context bucket (None: no cap)."""
         found = None
         for first_bs, widths in self.rows:
-            if first_bs > bs or max(widths) == 0:
+            if first_bs > bs:
                 break
             found = widths
         return found
 
-    def cap(self, bs: int, cached_len: int, verify_num: int) -> int:
-        """The verify width cap of ``bs`` requests at mean cached length
-        ``cached_len`` and verify window ``verify_num``."""
+    def _entry(self, widths: tuple[int, ...], cached_len: int) -> int:
+        return widths[min(cached_len // self.step, len(widths) - 1)]
+
+    def w0(self, bs: int, cached_len: int) -> bool:
+        """Whether rounds of ``bs`` requests at mean cached length
+        ``cached_len`` are W=0."""
         widths = self.widths(bs)
-        if widths is None:
-            return verify_num
-        return min(widths[min(cached_len // self.step, len(widths) - 1)], verify_num)
+        return widths is not None and self._entry(widths, cached_len) == 0
+
+    def cap(self, bs: int, cached_len: int, verify_num: int) -> int:
+        """The verify width cap of a drafting round of ``bs`` requests at mean
+        cached length ``cached_len`` and verify window ``verify_num``: a W=0
+        entry reads as the nearest lower row's there."""
+        for first_bs, widths in reversed(self.rows):
+            if first_bs <= bs and self._entry(widths, cached_len) > 0:
+                return min(self._entry(widths, cached_len), verify_num)
+        return verify_num
 
     def summary(self) -> str:
         """The rows, one ``BS:[W, ...]`` each."""
@@ -280,12 +280,10 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # (c32, c64) benchmark: width 8 from 24 requests at every context (below,
     # width 16 accepts 15-17% more tokens for 7-14% longer rounds; from 24,
     # width 8 keeps 75-85% of them for 21-32% shorter rounds). W=0 from 96
-    # requests (``offline_w build --max-context 2048``): there W=0 wins up to
-    # ~3k tokens of context (7-8% at none) but loses 22-26% at 15k, so it is
-    # built for chat contexts (60-round chat: +19.5% at c256, +2.9% at c128;
-    # 8k-prefix c128: -4%).
+    # requests below 3k tokens of context, where it wins (7-8% at none; it
+    # loses 22-26% at 15k).
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
-        {"step": 1024, "caps": {"24": [8], "96": [0]}}
+        {"step": 1024, "caps": {"24": [8], "96": [0, 0, 0, 8]}}
     ),
     # The same with H32, the same benchmarks: width 32 below 5 requests
     # (2-17% more tokens per round time than width 16), 16 from 5 and 8

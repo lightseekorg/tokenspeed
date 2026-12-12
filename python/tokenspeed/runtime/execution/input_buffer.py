@@ -81,6 +81,9 @@ class InputBuffers:
         self.all_extends_mid_chunk = False
         # The last staged batch's request pool rows, on the host.
         self.req_pool_indices_host: tuple[int, ...] = ()
+        # The last staged batch's mean prompt length, on the host: a lower
+        # bound on its mean context (generated tokens are on the device).
+        self.mean_prompt_len = 0
         self.ngram_previous_tokens_buf: torch.Tensor | None = None
         self.ngram_token_mask_buf: torch.Tensor | None = None
         self.ngram_seed_buf: torch.Tensor | None = None
@@ -554,6 +557,7 @@ class InputBuffers:
                 for i in range(num_extends)
             )
         )
+        self.mean_prompt_len = sum(prefill_lengths) // batch_size if batch_size else 0
 
         if num_extends > 0:
             # Fresh bulk pinned per step (see _bulk_pinned: persistent staging races overlap scheduling).

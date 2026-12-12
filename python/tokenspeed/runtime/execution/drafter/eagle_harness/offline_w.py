@@ -40,10 +40,10 @@ round time: ``AL(W) / t(W, L)``, where
 ``W = 0`` is a width too: the round drafts nothing and verifies each
 request's root alone, so ``AL(0) = 1``, and ``t(0, L)`` is a W=0 round's
 host time (logged at width 1 by a calibration with every round W=0) plus the
-root verify's cost difference to ``L``. A batch size is W=0 when W=0 wins
-at every context; the table is W=0 from the smallest batch size from which
-every row is (the runtime decides W=0 per batch size, before the round's
-context is known).
+root verify's cost difference to ``L``. A context bucket is W=0 (entry 0)
+from the smallest batch size from which W=0 wins that bucket at every
+logged batch size (at large batches W=0 wins short contexts only: the root
+verify's attention grows with the context, while acceptance does not).
 
 Calibrate, then build::
 
@@ -66,7 +66,7 @@ Calibrate, then build::
 Every step takes the server's ``--max-cudagraph-capture-size`` (default 80):
 the batches above it run eagerly at the full window.
 
-Without W=0 logs no row is W=0.
+Without W=0 logs no entry is W=0.
 
 Batch sizes the logs or the cost data miss get no row (a batch reads its
 nearest lower row); rows equal to the one below them, leading uncapped rows
@@ -207,8 +207,8 @@ def build_w_table(
     eagerly too; their rows score as graphed, but serving caps none of them.)
     A W=0 round (logged at width 1, well
     measured) accepts the root alone in its logged time plus
-    ``cost(1, L) - cost(1, 0)``; the rows from the smallest batch size from
-    which W=0 wins every bucket of every row are W=0 (``[0]``).
+    ``cost(1, L) - cost(1, 0)``; each bucket is W=0 (0) from the smallest
+    batch size from which W=0 wins it in every row.
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's
@@ -263,7 +263,7 @@ def build_w_table(
             widths = [verify_num]
         else:
             widths = [w for w in sorted({*base, top_graph}) if 1 < w <= verify_num]
-        row, scores, w0_wins = [], [], w0 is not None
+        row, scores, w0_wins = [], [], []
         for k in range(buckets):
             # begin_round's interval of the bucket's middle.
             middle = k * step + step // 2
@@ -291,7 +291,7 @@ def build_w_table(
             ms0 = w0["ms"] + v0 - v1 if w0 and None not in (v0, v1) else 0.0
             if ms0 > 0:
                 entry[0] = (1.0, round(ms0, 2), round(1000 * bs / ms0, 1))
-            w0_wins = w0_wins and ms0 > 0 and 1.0 / ms0 > best_score
+            w0_wins.append(ms0 > 0 and 1.0 / ms0 > best_score)
             row.append(best)
             scores.append(entry)
         if len(row) == buckets:
@@ -302,14 +302,18 @@ def build_w_table(
             "verify width table: no batch size has cost data and an acceptance "
             f"curve of {min_rounds}+ rounds"
         )
-    # W=0 from the smallest batch size from which it wins every row.
-    w0_from = len(rows)
-    while w0_from > 0 and rows[w0_from - 1][2]:
-        w0_from -= 1
-    table_rows = tuple(
-        (bs, (0,) if i >= w0_from else row) for i, (bs, row, _) in enumerate(rows)
+    # Per bucket, W=0 from the smallest batch size from which it wins there
+    # in every row.
+    table_rows = [(bs, list(row)) for bs, row, _ in rows]
+    for k in range(buckets):
+        for i in reversed(range(len(rows))):
+            if not rows[i][2][k]:
+                break
+            table_rows[i][1][k] = 0
+    return (
+        WTable(step=step, rows=tuple((bs, tuple(row)) for bs, row in table_rows)),
+        report,
     )
-    return WTable(step=step, rows=table_rows), report
 
 
 def compact_w_table(table: WTable, verify_num: int) -> WTable:

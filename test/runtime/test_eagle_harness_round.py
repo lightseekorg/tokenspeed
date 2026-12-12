@@ -986,6 +986,66 @@ def test_a_one_row_verify_from_the_w0_batch_drafts_kv_only(
 
 @needs_host_chain
 @torch.inference_mode()
+def test_w0_rounds_follow_the_batchs_context(tmp_path, monkeypatch) -> None:
+    """With a table W=0 from two requests below 1024 tokens of context alone
+    (``{"1": [16], "2": [0, 8]}``) a round of two requests is W=0 when their
+    mean prompt is short and drafts when it is long. A batch whose context
+    grows past the W=0 entry leaves W=0 at once: its verify of the W=0
+    roots takes the next graph up (the one-row graph drafts K/V only), whose
+    draft step drafts the next round; short again, the batch is W=0 again."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"1": [16], "2": [0, 8]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter, buffers = rounds.drafter, rounds.buffers
+    assert drafter._w0_from == 2
+    assert drafter._skip_round(2, 1023) and not drafter._skip_round(2, 1024)
+    assert not drafter._skip_round(1, 0)
+    calls = []
+    first_step = drafter._run_first_step
+    monkeypatch.setattr(
+        drafter,
+        "_run_first_step",
+        lambda *a, **k: (calls.append(k.get("kv_only", False)), first_step(*a, **k))[1],
+    )
+    rng = random.Random(5)
+    slots = rng.sample(range(POOL), 2)
+    skip = False
+    for i, ctx_len in enumerate((500, 500, 3000, 3000, 500, 500)):
+        # The forward's batch is staged before its verify graph is picked.
+        buffers.mean_prompt_len = ctx_len
+        rows = 2 * NODES
+        if i > 0:
+            rows = drafter.prepare_decode_graph_token_layout(
+                rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+            )
+            if skip and ctx_len < 1024:
+                # Still short: the W=0 roots on the one-row graph.
+                assert rows == 2 and drafter._kv_only_round
+            elif skip:
+                # Out of W=0: the roots verify on the next graph up.
+                assert rows == drafter.decode_graph_query_capacities(2)[1]
+                assert not drafter._kv_only_round
+                assert (rounds.verify_tree(slots)[:, NODES:] == -1).all()
+            else:
+                assert rows > 2 and not drafter._kv_only_round
+        drafter.set_decode_graph_query_extent(rows)
+        calls.clear()
+        rounds.draft(2, rng, slots)
+        # Only the one-row graph drafts K/V alone.
+        assert calls == [rows == 2]
+        rounds.finish_round(2)
+        skip = ctx_len < 1024
+        assert drafter._skip_inputs == skip
+        drafter.complete_round()
+    drafter.set_decode_graph_query_extent(None)
+
+
+@needs_host_chain
+@torch.inference_mode()
 def test_a_request_another_round_ran_after_verifies_the_full_window(tmp_path) -> None:
     """The host mirror holds the last round's ``verify_num`` alone: a request
     whose tree an earlier round drafted (another request's prefill ran the

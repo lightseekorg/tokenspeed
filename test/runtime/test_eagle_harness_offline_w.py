@@ -206,7 +206,7 @@ def test_build_costs_an_eager_batchs_verifies_at_the_full_window() -> None:
     assert table.rows == ((16, (32, 32)),)
 
 
-def test_build_scores_w0_and_makes_the_rows_from_its_first_win_w0() -> None:
+def test_build_scores_w0_and_makes_each_bucket_w0_from_its_first_win() -> None:
     # Root verify (width 1) 5 ms, 1 ms dearer in the second interval.
     costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
     data = {bs: _cost(costs) for bs in (8, 64, 96, 128)}
@@ -230,16 +230,19 @@ def test_build_scores_w0_and_makes_the_rows_from_its_first_win_w0() -> None:
     }
     kw = {"verify_num": 16, "max_context": 4096}
     table, report = build_w_table(data, accept, **kw)
-    # bs8 loses interval 1 (10.5 ms); bs64 wins every bucket, but bs96 does
-    # not (10.4 ms): W=0 from 128.
-    w8 = (8, 8, 8, 8)
-    assert table.rows == ((8, w8), (64, w8), (96, w8), (128, (0,)))
+    # Every row wins interval 0: buckets 0 and 1 are W=0 from 8. bs8 loses
+    # interval 1 (10.5 ms), bs64 wins it, but bs96 does not (10.4 ms):
+    # buckets 2 and 3 are W=0 from 128.
+    short = (0, 0, 8, 8)
+    assert table.rows == ((8, short), (64, short), (96, short), (128, (0,) * 4))
+    assert table.w0_from == 8 and table.w0(96, 2047) and not table.w0(96, 2048)
     assert report[128][2][0] == (1.0, 9.0, round(1000 * 128 / 9.0, 1))
     accept[96] = logs(96, 8.9)
     table, _ = build_w_table(data, accept, **kw)
-    assert table.w0_from == 64
-    assert compact_w_table(table, 16) == WTable(step=1024, rows=((8, (8,)), (64, (0,))))
-    # Without W=0 logs (or too few rounds) no row is W=0.
+    assert compact_w_table(table, 16) == WTable(
+        step=1024, rows=((8, (0, 0, 8)), (64, (0,)))
+    )
+    # Without W=0 logs (or too few rounds) no entry is W=0.
     accept[128][1]["rounds"] = 5
     assert build_w_table(data, accept, **kw)[0].w0_from == 0
     for bs in accept:
