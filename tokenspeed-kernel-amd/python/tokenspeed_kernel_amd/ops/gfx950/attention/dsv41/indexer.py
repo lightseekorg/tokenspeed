@@ -1575,94 +1575,105 @@ def gluon_dsv41_index_grouped_gfx950(
         # The share's tiles of this group.
         first_tile = gl.maximum(lo - cursor, 0)
         last_tile = hi - cursor
+        # The rows that start a run of one request id, a bit each (computed
+        # once: a decode group is one request's rows, a single run); a later
+        # row of the same request has nothing to score.
+        heads = (first_row < rows).to(gl.int32)
+        for r in gl.static_range(1, _GROUP_ROWS):
+            starts_run = (first_row + r < rows) & (
+                group[r].request != group[r - 1].request
+            )
+            heads = heads | (starts_run.to(gl.int32) << r)
         for head in range(_GROUP_ROWS):
-            # The run of rows with head's request id, from head on; a later head
-            # of the same request has nothing to score.
-            head_id = _group_request(group, head)
-            prev_id = _group_request(group, gl.maximum(head - 1, 0))
-            head_in = (first_row + head < rows) & ((head == 0) | (head_id != prev_id))
-            live = _group_live(group, head, head_id)
-            reach = _group_reach(group, live)
-            tiles = ((reach + 7) // 8 * 8 + _GROUP_TILE - 1) // _GROUP_TILE
-            start = first_tile
-            end = gl.minimum(last_tile, tiles)
-            if head_in & (start < end):
-                table_row = page_table + (first_row + head).to(gl.int64) * table_stride
-                # Page ids as scalars, read two tiles before their copy is issued: by
-                # then the in-order vmcnt has passed them.
-                page_0 = gl.load(table_row + start)
-                page_1 = gl.load(table_row + gl.minimum(start + 1, end - 1))
-                page_2 = gl.load(table_row + gl.minimum(start + 2, end - 1))
-                full = _group_full(group, live)
-                count = end - start
-                for stage in gl.static_range(_GROUP_STAGES - 1):
-                    _group_issue(
-                        index_k_cache,
-                        page_0,
-                        num_pages,
-                        page_stride_bytes,
-                        value_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
-                        scale_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
-                        value_layout,
-                        scale_layout,
+            if ((heads >> head) & 1) != 0:
+                # The run of rows with head's request id, from head on.
+                head_id = _group_request(group, head)
+                live = _group_live(group, head, head_id)
+                reach = _group_reach(group, live)
+                tiles = ((reach + 7) // 8 * 8 + _GROUP_TILE - 1) // _GROUP_TILE
+                start = first_tile
+                end = gl.minimum(last_tile, tiles)
+                if start < end:
+                    table_row = (
+                        page_table + (first_row + head).to(gl.int64) * table_stride
                     )
-                for base in range(0, count, _GROUP_STAGES):
-                    for stage in gl.static_range(_GROUP_STAGES):
-                        i = base + stage
-                        if i < count:
-                            other: gl.constexpr = (
-                                stage + _GROUP_STAGES - 1
-                            ) % _GROUP_STAGES
-                            _group_issue(
-                                index_k_cache,
-                                page_1,
-                                num_pages,
-                                page_stride_bytes,
-                                value_ring.slice(
-                                    other * _GROUP_TILE, _GROUP_TILE, dim=0
-                                ),
-                                scale_ring.slice(
-                                    other * _GROUP_TILE, _GROUP_TILE, dim=0
-                                ),
-                                value_layout,
-                                scale_layout,
-                            )
-                            # Wait for tile i's copy. Issued after it, in the in-order
-                            # vmcnt: tile i + 1's copy (5 instructions) and, past an
-                            # unmasked tile, that tile's 6 buffer stores (12 with the
-                            # block maxima). wait_group counts only the copies, so it
-                            # would wait for the stores.
-                            if (i > 0) & ((start + i) * _GROUP_TILE <= full):
-                                lanes = _group_wait_vmcnt(columns, 11 + 6 * BLOCK_MAX)
-                            else:
-                                lanes = _group_wait_vmcnt(columns, 5)
-                            ok = (page_0 >= 0) & (page_0 < num_pages)
-                            page_0 = page_1
-                            page_1 = page_2
-                            page_2 = gl.load(
-                                table_row + gl.minimum(start + i + 3, end - 1)
-                            )
-                            positions = (start + i) * _GROUP_TILE + lanes
-                            stage_values = value_ring.slice(
-                                stage * _GROUP_TILE, _GROUP_TILE, dim=0
-                            )
-                            stage_scales = scale_ring.slice(
-                                stage * _GROUP_TILE, _GROUP_TILE, dim=0
-                            )
-                            keys = _KeyTile.load(
-                                stage_values, stage_scales, dot_b, b_item
-                            )
-                            if (start + i + 1) * _GROUP_TILE <= full:
-                                _group_tile(
-                                    group, keys, live, ok, logits, positions,
-                                    width, block_max, mfma, False, BLOCK_MAX,
-                                )  # fmt: skip
-                            else:
-                                _group_tile(
-                                    group, keys, live, ok, logits, positions,
-                                    width, block_max, mfma, True, BLOCK_MAX,
-                                )  # fmt: skip
-                gl.amd.cdna4.async_copy.wait_group(0)
+                    # Page ids as scalars, read two tiles before their copy is issued: by
+                    # then the in-order vmcnt has passed them.
+                    page_0 = gl.load(table_row + start)
+                    page_1 = gl.load(table_row + gl.minimum(start + 1, end - 1))
+                    page_2 = gl.load(table_row + gl.minimum(start + 2, end - 1))
+                    full = _group_full(group, live)
+                    count = end - start
+                    for stage in gl.static_range(_GROUP_STAGES - 1):
+                        _group_issue(
+                            index_k_cache,
+                            page_0,
+                            num_pages,
+                            page_stride_bytes,
+                            value_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
+                            scale_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
+                            value_layout,
+                            scale_layout,
+                        )
+                    for base in range(0, count, _GROUP_STAGES):
+                        for stage in gl.static_range(_GROUP_STAGES):
+                            i = base + stage
+                            if i < count:
+                                other: gl.constexpr = (
+                                    stage + _GROUP_STAGES - 1
+                                ) % _GROUP_STAGES
+                                _group_issue(
+                                    index_k_cache,
+                                    page_1,
+                                    num_pages,
+                                    page_stride_bytes,
+                                    value_ring.slice(
+                                        other * _GROUP_TILE, _GROUP_TILE, dim=0
+                                    ),
+                                    scale_ring.slice(
+                                        other * _GROUP_TILE, _GROUP_TILE, dim=0
+                                    ),
+                                    value_layout,
+                                    scale_layout,
+                                )
+                                # Wait for tile i's copy. Issued after it, in the in-order
+                                # vmcnt: tile i + 1's copy (5 instructions) and, past an
+                                # unmasked tile, that tile's 6 buffer stores (12 with the
+                                # block maxima). wait_group counts only the copies, so it
+                                # would wait for the stores.
+                                if (i > 0) & ((start + i) * _GROUP_TILE <= full):
+                                    lanes = _group_wait_vmcnt(
+                                        columns, 11 + 6 * BLOCK_MAX
+                                    )
+                                else:
+                                    lanes = _group_wait_vmcnt(columns, 5)
+                                ok = (page_0 >= 0) & (page_0 < num_pages)
+                                page_0 = page_1
+                                page_1 = page_2
+                                page_2 = gl.load(
+                                    table_row + gl.minimum(start + i + 3, end - 1)
+                                )
+                                positions = (start + i) * _GROUP_TILE + lanes
+                                stage_values = value_ring.slice(
+                                    stage * _GROUP_TILE, _GROUP_TILE, dim=0
+                                )
+                                stage_scales = scale_ring.slice(
+                                    stage * _GROUP_TILE, _GROUP_TILE, dim=0
+                                )
+                                keys = _KeyTile.load(
+                                    stage_values, stage_scales, dot_b, b_item
+                                )
+                                if (start + i + 1) * _GROUP_TILE <= full:
+                                    _group_tile(
+                                        group, keys, live, ok, logits, positions,
+                                        width, block_max, mfma, False, BLOCK_MAX,
+                                    )  # fmt: skip
+                                else:
+                                    _group_tile(
+                                        group, keys, live, ok, logits, positions,
+                                        width, block_max, mfma, True, BLOCK_MAX,
+                                    )  # fmt: skip
+                    gl.amd.cdna4.async_copy.wait_group(0)
         valid = (
             group[0].valid, group[1].valid, group[2].valid,
             group[3].valid, group[4].valid, group[5].valid,
