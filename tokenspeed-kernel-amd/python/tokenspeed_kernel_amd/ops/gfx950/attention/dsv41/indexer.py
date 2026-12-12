@@ -2307,7 +2307,9 @@ def _select_launch_metadata(grid, kernel, args):
     """Each pass re-reads the program's row or chunk; candidates or ids add
     one id load per pick."""
     programs = grid[0]
-    width = args["chunk_width"] if args["SPLIT"] else args["width"]
+    width = args["width"]
+    if args["SPLIT"]:
+        width = args["chunk_width"] or -(-width // args["row_chunks"])
     topk = args["topk"]
     return {
         "name": kernel.name,
@@ -2566,7 +2568,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     take,  # min(topk, width)
     ids,  # [Q, width] int32 output ids by column (HAS_IDS), or logits when unused
     ids_stride,
-    chunk_width,  # columns of a chunk (SPLIT)
+    chunk_width,  # columns of a part (SPLIT), or 0: the live width split evenly
     row_chunks,  # programs a query row (SPLIT), else 1
     row_starts,  # [Q] int64 packed row starts (WINDOWED), or logits when unused
     window,
@@ -2925,9 +2927,10 @@ def select_program(
     over the row. Positions >= K are written as -1.
 
     With ``SPLIT``, program ``q row_chunks + s`` selects in part ``s`` of row
-    ``q`` (its live width split evenly into ``row_chunks`` parts of whole
-    256-column groups) and writes its row ``q row_chunks + s`` of ``row_out``
-    and ``row_lens`` with part-local columns. With
+    ``q`` (columns ``s chunk_width ..``; with ``chunk_width`` 0, its live width
+    split evenly into ``row_chunks`` parts of whole 256-column groups) and
+    writes its row ``q row_chunks + s`` of ``row_out`` and ``row_lens`` with
+    part-local columns. With
     ``HAS_IDS``, a picked column ``c`` is written as ``ids[q, c]``.
 
     Args:
@@ -2952,8 +2955,8 @@ def select_program(
         take: Picks at most, ``min(topk, width)`` for a whole row.
         ids: With ``HAS_IDS``, int32 ``[Q, width]`` the id each column
             writes; else unused.
-        chunk_width: With ``SPLIT``, the most columns of a part (launch
-            metadata only).
+        chunk_width: With ``SPLIT``, the columns of a part (a multiple of
+            256), or 0 (above).
         row_chunks: With ``SPLIT``, the programs (chunks) a query row, else 1.
         TOPK: A power-of-two capacity, at least ``topk`` and 512.
         HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT: The operands above that
@@ -2992,7 +2995,16 @@ def select_program(
             gl.maximum(gl.load(row_limits + q * row_limits_stride).to(gl.int64), 0),
         ).to(gl.int32)
     if SPLIT:
-        chunk = gl.cdiv(gl.cdiv(width, row_chunks), 256) * 256
+        # Whole 256-column groups either way: the parts' rows stay 16-byte
+        # aligned, as the vector loads need the compiler to see.
+        chunk = (
+            gl.where(
+                chunk_width > 0,
+                chunk_width // 256,
+                gl.cdiv(gl.cdiv(width, row_chunks), 256),
+            )
+            * 256
+        )
         first = (pid % row_chunks).to(gl.int32) * chunk
         row = row + first
         width = gl.minimum(gl.maximum(width - first, 0), chunk)
@@ -3513,7 +3525,8 @@ def _launch_select(
         min(take, width),
         logits if ids is None else ids,
         0 if ids is None else ids.stride(0),
-        chunk_width,
+        # A split's parts follow each row's live width (select_parts_gfx950).
+        0,
         chunks,
         logits if window is None else window.starts,
         0 if window is None else window.window,
