@@ -1483,7 +1483,8 @@ def gluon_dsv41_index_grouped_gfx950(
 
     Group g holds rows 6g..6g+5 and scans the tiles of 64 keys up to its widest
     row's visible end. The programs split the groups' tiles, in group order,
-    into equal shares of at least min_walk tiles; a share can span groups.
+    into shares within a tile of each other, of at least min_walk tiles; a
+    share can span groups.
     Consecutive rows with one request id share the first such row's page table,
     so each key tile is read once for all of them. A row
     past rows or with no visible key is scored with no other row's table. For
@@ -1566,9 +1567,15 @@ def gluon_dsv41_index_grouped_gfx950(
     total = gl.sum(first, axis=0)
     for block in range(1, blocks):
         total += gl.sum(_group_block_tiles(src, block, PACKED), axis=0)
-    share = gl.maximum((total + gl.num_programs(0) - 1) // gl.num_programs(0), min_walk)
-    lo = gl.program_id(0) * share
-    hi = gl.minimum(lo + share, total)
+    # Shares within a tile of each other, over as many programs as leave each
+    # at least min_walk tiles (the rest have none): a share rounded up for
+    # every program left the last programs short or empty.
+    progs = gl.maximum(gl.minimum(gl.num_programs(0), total // min_walk), 1)
+    pid = gl.program_id(0)
+    lo = gl.where(pid < progs, (pid.to(gl.int64) * total // progs).to(gl.int32), total)
+    hi = gl.where(
+        pid < progs, ((pid + 1).to(gl.int64) * total // progs).to(gl.int32), total
+    )
     # The share's first group g: the groups before it end at or before lo, and
     # cursor counts their tiles.
     before = gl.cumsum(first, axis=0) <= lo
