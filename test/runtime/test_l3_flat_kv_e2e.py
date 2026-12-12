@@ -380,6 +380,7 @@ class TestL3FlatKvRoundTripTest:
             library=store_library(),
             tp_size=1,
             pp_size=1,
+            gpu_id=0,
         )
 
     def _exercise_qwen(self, *, phase, namespace, mooncake, io_backend, layout_kind):

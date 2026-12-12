@@ -222,6 +222,8 @@ class MooncakeStoreConfig:
     global_segment_size: int
     protocol: str
     device_name: str
+    # One entry per local GPU index, or empty to give every rank device_name.
+    device_names: tuple[str, ...]
     master_server_address: str
     client_server_address: str
     # Required so a missed argument cannot silently join the shared default tenant.
@@ -243,6 +245,20 @@ class MooncakeStoreConfig:
                 "Mooncake Store requires master_server_address or client_server_address "
                 "in --kvstore-storage-backend-extra-config, or MOONCAKE_MASTER / "
                 "MOONCAKE_CLIENT in the environment"
+            )
+        device_names = extra_config.get("device_names", [])
+        if "device_names" in extra_config and (
+            not isinstance(device_names, list)
+            or not device_names
+            or not all(isinstance(name, str) and name for name in device_names)
+        ):
+            raise ValueError(
+                "Mooncake Store device_names must be a non-empty list of "
+                "non-empty strings, one per local GPU index"
+            )
+        if "device_names" in extra_config and "device_name" in extra_config:
+            raise ValueError(
+                "Mooncake Store takes device_name or device_names, not both"
             )
         local_hostname = (
             extra_config.get("local_hostname")
@@ -272,6 +288,7 @@ class MooncakeStoreConfig:
             device_name=str(
                 extra_config.get("device_name", os.environ.get("MOONCAKE_DEVICE", ""))
             ),
+            device_names=tuple(device_names),
             master_server_address=str(master),
             client_server_address=str(client),
             tenant_id=str(extra_config.get("tenant_id") or _DEFAULT_TENANT_ID),
@@ -292,7 +309,7 @@ class MooncakeStoreSettings:
             share of the configured total; 0 mounts none.
         local_buffer_size: The client's local transfer buffer.
         protocol: ``tcp`` or ``rdma``.
-        device_name: The RDMA devices; empty for all.
+        device_name: This rank's RDMA devices; empty for all.
         master_server_address: The master's address.
         tenant_id: The tenant whose objects this client sees.
     """
@@ -315,11 +332,21 @@ class MooncakeStoreSettings:
         library: str,
         tp_size: int,
         pp_size: int,
+        gpu_id: int,
     ) -> MooncakeStoreSettings:
         """The settings of one of ``tp_size * pp_size`` cache-owning ranks,
         which mount equal shares of the configured segment, loading the
-        store through ``library``."""
+        store through ``library``. The rank on local GPU ``gpu_id`` takes
+        that GPU's ``device_names`` entry when the list is given, so each
+        rank registers its Host share on its own NICs instead of on all."""
         config = MooncakeStoreConfig.from_mapping(extra_config)
+        device_name = config.device_name
+        if config.device_names:
+            if not 0 <= gpu_id < len(config.device_names):
+                raise ValueError(
+                    f"Mooncake Store device_names has no entry for GPU {gpu_id}"
+                )
+            device_name = config.device_names[gpu_id]
         tp_size = max(int(tp_size), 1)
         pp_size = max(int(pp_size), 1)
         per_rank_segment = config.global_segment_size // (tp_size * pp_size)
@@ -340,7 +367,7 @@ class MooncakeStoreSettings:
             global_segment_size=per_rank_segment,
             local_buffer_size=_DEFAULT_LOCAL_BUFFER_SIZE,
             protocol=config.protocol,
-            device_name=config.device_name,
+            device_name=device_name,
             master_server_address=config.master_server_address,
             tenant_id=config.tenant_id,
         )
