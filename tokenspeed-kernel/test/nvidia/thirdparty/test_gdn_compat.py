@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import types
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,21 @@ requires_rubin = pytest.mark.skipif(
 def test_pinned_release_passes_rubin_source_check(operation):
     pytest.importorskip("flashinfer")
     assert compatibility_error(operation) is None
+
+
+def test_pdl_adapter_refuses_code_without_a_pin():
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
+        _adapt_module,
+        _clone_function,
+    )
+
+    module = types.ModuleType("flashinfer.gdn_kernels.unaudited")
+    with pytest.raises(RuntimeError, match="unaudited has no audited source"):
+        _adapt_module(
+            module, kernels=(), launchers=(), entrypoints=(), caches=(), overrides={}
+        )
+    with pytest.raises(RuntimeError, match=f"{__name__} has no audited source"):
+        _clone_function(test_pdl_adapter_refuses_code_without_a_pin, {})
 
 
 def _run(program, env):

@@ -31,12 +31,14 @@ from __future__ import annotations
 
 import functools
 import inspect
+import sys
 import types
 import typing
 from pathlib import Path
 
 import cutlass
 import cutlass.cute as cute
+from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import source_error
 
 
 def _merge_arguments(dynamic_args, constant_args, positions):
@@ -108,8 +110,15 @@ class _PdlKernel:
         )
 
 
+def _require_audited(module: types.ModuleType) -> None:
+    reason = source_error(module)
+    if reason is not None:
+        raise RuntimeError(f"FlashInfer GDN PDL: {reason}")
+
+
 def _clone_function(function, namespace):
     raw = inspect.unwrap(function)
+    _require_audited(sys.modules[raw.__module__])
     # CuTe replaces a decorated function's code during its first compilation.
     # Rebind its saved Python code, never preprocess the transformed code twice.
     clone = types.FunctionType(
@@ -146,8 +155,10 @@ def _adapt_module(module, *, kernels, launchers, entrypoints, caches, overrides)
     """Bind explicit upstream symbols into a private PDL compilation namespace.
 
     Missing symbols intentionally fail rather than silently launching a kernel
-    without dependency synchronization after an incompatible FlashInfer update.
+    without dependency synchronization after an incompatible FlashInfer update,
+    and so does any upstream source but the audited one (``gdn_compat``).
     """
+    _require_audited(module)
     namespace = dict(vars(module))
     namespace["build_and_load_cute_dsl_kernel"] = functools.partial(
         _build_and_load_pdl_kernel,

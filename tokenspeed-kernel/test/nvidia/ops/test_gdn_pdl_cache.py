@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from pathlib import Path
 
@@ -37,6 +38,7 @@ from cutlass.cute.runtime import from_dlpack
 from flashinfer.jit import env as jit_env
 from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from tokenspeed_kernel.ops.attention.gdn._flashinfer import adapter
+from tokenspeed_kernel.thirdparty.flashinfer import gdn_compat
 from tokenspeed_kernel.thirdparty.flashinfer import gdn_pdl as pdl
 
 _compile_cache = {}
@@ -93,6 +95,9 @@ def test_pdl_persistent_cache_isolation(pdl_first, tmp_path, monkeypatch):
     upstream_source.write_text("upstream version 1")
     monkeypatch.setattr(sys.modules[__name__], "_compile_cache", {})
     monkeypatch.setattr(sys.modules[__name__], "_compile_calls", [])
+    # The PDL adapter accepts only pinned sources; pin this module's own.
+    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    monkeypatch.setitem(gdn_compat._AUDITED, __name__, digest)
     adapted = pdl._adapt_module(
         sys.modules[__name__],
         kernels=("_copy_kernel",),
