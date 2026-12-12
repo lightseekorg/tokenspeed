@@ -1135,6 +1135,27 @@ class TestDraftForwardBatchInvariantFlag:
         with pytest.raises(ValueError, match="needs a bitwise numerics envelope"):
             self.dflash(enable_draft_forward_batch_invariant=True, numerics="auto")
 
+    def test_sampled_proposals_are_required_on_a_drafting_role(self):
+        base = dict(
+            numerics="rl-bitwise",
+            enable_draft_forward_batch_invariant=True,
+        )
+        with pytest.raises(ValueError, match="covers sampled draft"):
+            self.dflash(
+                **base, disaggregation_mode="decode", enable_speculative_sampling=False
+            )
+        self.dflash(
+            **base, disaggregation_mode="decode", enable_speculative_sampling=True
+        )
+        # Prefill proposes candidate ids but never verifies a chain, and encode
+        # never runs the draft, so a shared preset may carry the flag for both.
+        self.dflash(
+            **base, disaggregation_mode="prefill", enable_speculative_sampling=False
+        )
+        self.dflash(
+            **base, disaggregation_mode="encode", enable_speculative_sampling=False
+        )
+
     def test_under_the_bitwise_envelope_it_is_accepted(self):
         args = self.dflash(
             enable_draft_forward_batch_invariant=True, numerics="rl-bitwise"

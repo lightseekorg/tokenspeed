@@ -494,6 +494,18 @@ plan batch-invariantly under a bitwise envelope alone; under `auto` they use
 the library GEMM, whose row bits follow the batch's row count, so the drafted
 tokens would still depend on the co-batch.
 
+**The guarantee is over locally sampled proposals**, so the role that verifies
+a chain (decode, or a fused engine) enables `--enable-speculative-sampling`;
+without it the launch is refused there. A prefill worker refuses that option
+(it never verifies a chain), yet a disaggregated DFLASH launch may still
+propose candidate token ids on prefill, which decode installs
+(`run_remote_prefill_landing`). Prefill takes the greedy proposal branch, and
+the ids arrive without their proposal distribution: on this dense DFLASH path
+the probability sentinel makes the first sampled verification reject a remote
+proposal. Those ids are therefore outside this guarantee. That is why the flag
+is accepted on prefill and on encode (a vision tower that never runs the
+draft): neither serves the sampled path the guarantee covers.
+
 **A batch-invariant `gemm.mm` leaf must exist for the draft's dtype.** The
 per-layer K|V slice is planned at construction with
 `plan_dense_gemm(batch_invariant=True)`, which selects a leaf that
@@ -503,7 +515,6 @@ FP32 output, so it cannot serve a BF16 draft. On every platform a provider
 comes from outside the tree; without one the planning fails when the draft
 model is built and the launch stops, as for any other missing provider (see
 [Initialization-time kernel plans](#initialization-time-kernel-plans)).
-
 **Supported and verified: a DFLASH GQA draft whose layers all use a sliding
 window, with unquantized weights** (32 query and 8 KV heads, head dim 128,
 window 1024 with a 16-token sink, verify width 8, on H200). Anything else stops

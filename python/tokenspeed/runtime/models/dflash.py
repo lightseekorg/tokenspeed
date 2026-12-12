@@ -40,8 +40,8 @@ from tokenspeed_kernel.workspace import persistent_workspace_region
 from torch import nn
 
 from tokenspeed.runtime.configs.dflash_profile import (
-    _is_dflash_mla_config,
     dflash_model_profile,
+    is_dflash_mla_config,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
@@ -462,7 +462,7 @@ def _require_batch_invariant_draft(layer_cls, config, quant_config) -> None:
     class (not DFlash2's or another family's), all with a sliding window, and
     unquantized weights."""
     layer_types = get_dflash_layer_types(config)
-    mla = _is_dflash_mla_config(config)
+    mla = is_dflash_mla_config(config)
     windowed = layer_types is not None and all(
         layer_type == "sliding_attention" for layer_type in layer_types
     )

@@ -2780,6 +2780,22 @@ class ServerArgs:
             )
         if (
             self.enable_draft_forward_batch_invariant
+            and self.disaggregation_mode not in ("prefill", "encode")
+            and not self.enable_speculative_sampling
+        ):
+            # The guarantee is over sampled proposals: without speculation the
+            # draft's tokens never enter the served trajectory, and the greedy
+            # proposal reads the head through a path the flag does not cover.
+            # A prefill worker refuses this option (it never verifies a chain)
+            # but may still propose candidate ids that decode installs; encode
+            # never runs the draft. A shared preset may carry the flag for both.
+            raise ValueError(
+                "--enable-draft-forward-batch-invariant covers sampled draft "
+                "proposals; enable --enable-speculative-sampling on the role "
+                "that verifies a chain (decode, or a fused engine)"
+            )
+        if (
+            self.enable_draft_forward_batch_invariant
             and self.numerics not in BITWISE_ENVELOPES
         ):
             # The flag replaces the draft's decode attention and context K|V
@@ -6049,8 +6065,13 @@ class ServerArgs:
             "verified only for a DFLASH GQA draft whose layers all use a "
             "sliding window, unquantized; any other draft "
             "fails at startup. Requires a bitwise --numerics envelope "
-            "(rl-bitwise): the draft's other GEMMs are batch-invariant only "
-            "under one. The attention leaf costs time where the batch "
+            "(rl-bitwise) and --enable-speculative-sampling on decode or a "
+            "fused engine: the draft's other GEMMs are batch-invariant only "
+            "under a bitwise envelope, and only locally sampled proposals "
+            "enter the served trajectory (disaggregated prefill refuses that "
+            "option; the ids it proposes arrive without their distribution and "
+            "stay outside this guarantee). The attention leaf costs time where "
+            "the batch "
             "leaves the device underfilled. Off by default, also under "
             "--numerics rl-bitwise.",
         )

@@ -121,6 +121,16 @@ def _kv_producer_options(
             if args.enable_qsa_prefill_bf16_scratch
             else {}
         ),
+        # A draft whose K|V write runs the batch-invariant projection produces
+        # different K|V bits from the adaptive one at the same checkpoint, so a
+        # prefix written by one must not be restored by the other. Listed only
+        # when on and a draft cache exists, so other deployments keep their
+        # identity.
+        **(
+            {"enable_draft_forward_batch_invariant": True}
+            if args.enable_draft_forward_batch_invariant and draft_dtype
+            else {}
+        ),
     }
 
 
