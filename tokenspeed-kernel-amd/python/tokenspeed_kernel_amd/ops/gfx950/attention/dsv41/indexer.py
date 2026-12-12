@@ -2441,7 +2441,27 @@ def _select_radix_pass(
     gl.barrier()
     hist_smem.store(gl.zeros([BINS], gl.int32, layout=LBIN))
     gl.barrier()
-    for c0 in range(0, width, BLOCK):
+    # Whole steps of two vectors of 4 columns a lane: their loads are in
+    # flight together (more would cost the select's occupancy registers). A
+    # key that does not count adds 0 at its lane's bin (no per-element
+    # branch, one lane an address).
+    LU: gl.constexpr = gl.BlockedLayout([8], [64], [L.warps_per_cta[0]], [0])
+    STEP: gl.constexpr = BLOCK * 2
+    lane = gl.arange(0, STEP, layout=LU)
+    spread = (lane // 8) % 64
+    full = width // STEP * STEP
+    for c0 in range(0, full, STEP):
+        values = _select_load(row, c0 + lane, None, None, CACHE)
+        values = gl.where(values >= floor, values, -float("inf"))
+        key = _select_order_key(values)
+        counts = values > -float("inf")
+        if not FIRST:
+            counts = counts & ((key >> (SHIFT + DIGIT_BITS)) == prefix)
+        digit = ((key >> SHIFT) & ((1 << DIGIT_BITS) - 1)).to(gl.int32)
+        hist_smem.atomic_scatter_add(
+            counts.to(gl.int32), gl.where(counts, digit, spread), axis=0
+        )
+    for c0 in range(full, width, BLOCK):
         col = c0 + gl.arange(0, BLOCK, layout=L)
         values = _select_values(row, col, col < width, floor, CACHE)
         key = _select_order_key(values)
