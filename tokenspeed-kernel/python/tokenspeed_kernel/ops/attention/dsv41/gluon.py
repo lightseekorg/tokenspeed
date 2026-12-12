@@ -330,6 +330,7 @@ if current_platform().is_amd:
             legacy_tiles=False,
             rows_within_blocks=True,
             group_requests=True,
+            packed_logits=True,
         )
 
     @register_kernel(
@@ -423,4 +424,5 @@ if current_platform().is_amd:
             legacy_tiles=True,
             rows_within_blocks=False,
             group_requests=False,
+            packed_logits=False,
         )

@@ -171,6 +171,8 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero, rope):
         "out_stride",
         "num_blocks",
         "width",
+        "window",
+        "window_elems",
     ]
 )
 def _gather_block_logits(
@@ -185,7 +187,11 @@ def _gather_block_logits(
     out_stride,
     num_blocks,
     width,
+    row_starts,
+    window,
+    window_elems,
     BLOCKS: tl.constexpr,
+    PACKED: tl.constexpr,
 ):
     """Compact each query row's selected blocks into out.
 
@@ -206,9 +212,24 @@ def _gather_block_logits(
         logits_stride, blocks_stride, out_stride: Row strides, in elements.
         num_blocks: Block slots of a row.
         width: Columns of a logits row.
+        row_starts, window, window_elems: With PACKED, logits is a packed
+            window's flat buffer: row q starts at row_starts[q] less
+            window * window_elems, and rows starting outside the window are
+            skipped.
         BLOCKS: Block slots a program handles.
+        PACKED: Whether logits is a packed window.
     """
     query = tl.program_id(0).to(tl.int64)
+    if PACKED:
+        start = tl.load(row_starts + query) - window.to(tl.int64) * window_elems
+        if (start >= 0) & (start < window_elems):
+            _gather_row(logits + start, blocks, visible, lens, out, live_widths, query, blocks_stride, out_stride, num_blocks, width, BLOCKS)  # fmt: skip
+    else:
+        _gather_row(logits + query * logits_stride, blocks, visible, lens, out, live_widths, query, blocks_stride, out_stride, num_blocks, width, BLOCKS)  # fmt: skip
+
+
+@triton.jit
+def _gather_row(row, blocks, visible, lens, out, live_widths, query, blocks_stride, out_stride, num_blocks, width, BLOCKS: tl.constexpr):  # fmt: skip
     if tl.program_id(1) == 0:
         selected = tl.minimum(tl.load(lens + query).to(tl.int32), num_blocks)
         tl.store(live_widths + query, selected * 8)
@@ -221,7 +242,7 @@ def _gather_block_logits(
     columns = block[:, None] * 8 + tl.arange(0, 8)[None, :]
     valid_columns = (block[:, None] >= 0) & (columns < vis)
     values = tl.load(
-        logits + query * logits_stride + columns,
+        row + columns,
         mask=valid_columns,
         other=-float("inf"),
     )
@@ -230,6 +251,164 @@ def _gather_block_logits(
         values,
         mask=in_range[:, None],
     )
+
+
+@triton.jit
+def _packed_row_starts(visible, starts, rows, width, BLOCK: tl.constexpr):
+    """starts[r]: the sum of rows 0..r-1's visible counts (clamped to
+    [0, width]), each rounded up to 64."""
+    r = tl.arange(0, BLOCK)
+    vis = tl.load(visible + r, mask=r < rows, other=0).to(tl.int64)
+    span = (tl.minimum(tl.maximum(vis, 0), width) + 63) // 64 * 64
+    tl.store(starts + r, tl.cumsum(span, 0) - span, mask=r < rows)
+
+
+def _packed_window(rows: int, width: int, budget: int | None):
+    """(window_elems, buffer_elems) of packed logits over at most rows rows, in
+    the scratch of one tiled_index_logit_rows tile, or None.
+
+    Rows are at most span = width rounded up to 64 long; a window holds the
+    rows starting in the tile's first (tile rows - 1) spans, which end within
+    the tile. None when one tile holds every row (packing saves no launch) or
+    below 12-row tiles.
+    """
+    span = triton.cdiv(width, 64) * 64
+    tile_rows = tiled_index_logit_rows(width, budget)
+    if rows <= tile_rows or tile_rows < 12:
+        return None
+    return (tile_rows - 1) * span, tile_rows * span
+
+
+def _score_select_packed(
+    values,
+    scales,
+    folded,
+    cache_2d,
+    page_table,
+    visible_lens,
+    request_ids,
+    topk,
+    candidate_topk,
+    query_chunk_size,
+    width,
+    score_chunk_size,
+    window_elems,
+    buffer_elems,
+    out,
+    launch_logits,
+    select_rows,
+    select_blocks,
+):
+    """Score and select Full rows into packed logits windows (gfx950).
+
+    A row's logits are as long as its visible count rounded up to 64, packed in
+    row order. One flat buffer of buffer_elems holds a window (_packed_window),
+    and each window scores and selects the rows that start in it. The window
+    count covers capacity-wide rows, so the launches do not depend on the rows'
+    lengths; a window past the rows' total does nothing.
+    """
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import PackedLogits
+
+    row_out, row_lens, block_out, block_lens = out
+    device = values.device
+    span = triton.cdiv(width, 64) * 64
+    buffer = torch.empty(buffer_elems, dtype=torch.float32, device=device)
+    make_blocks = bool(candidate_topk)
+    # Rows select within their best blocks: a candidate source within its
+    # candidate_topk blocks, a Full row without blocks within 2 * topk blocks
+    # (the top-k rows lie in at most topk of them, the forced newest block takes
+    # one more). Either holds every top-k row for finite scores.
+    if make_blocks:
+        block_k = candidate_topk
+        within = topk < candidate_topk and candidate_topk * 8 < width
+    else:
+        block_k = 2 * topk
+        within = topk * 16 < width
+    for start in range(0, page_table.shape[0], query_chunk_size):
+        end = min(start + query_chunk_size, page_table.shape[0])
+        queries = end - start
+        table = page_table[start:end]
+        if table.stride(0):
+            table = table.contiguous()
+        visible = visible_lens[start:end].contiguous()
+        starts = torch.empty(queries, dtype=torch.int64, device=device)
+        _packed_row_starts[(1,)](
+            visible, starts, queries, width, BLOCK=triton.next_power_of_2(queries)
+        )
+        if make_blocks:
+            blocks, lens = block_out[start:end], block_lens[start:end]
+        elif within:
+            blocks = torch.empty((queries, block_k), dtype=torch.int32, device=device)
+            lens = torch.empty(queries, dtype=torch.int32, device=device)
+        if within:
+            compact = torch.empty(
+                (queries, block_k * 8), dtype=torch.float32, device=device
+            )
+            live_widths = torch.empty(queries, dtype=torch.int32, device=device)
+        for window in range(triton.cdiv(queries * span + 1, window_elems)):
+            packed = PackedLogits(starts, window, window_elems, width)
+            launch_logits(
+                values[start:end],
+                scales[start:end],
+                folded[start:end],
+                cache_2d,
+                table,
+                visible,
+                None,
+                buffer,
+                score_chunk_size,
+                request_ids=request_ids[start:end],
+                packed=packed,
+            )
+            if make_blocks or within:
+                select_blocks(
+                    buffer,
+                    visible,
+                    block_k,
+                    blocks,
+                    lens,
+                    visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
+                    packed=packed,
+                )
+            if within:
+                _gather_block_logits[(queries, triton.cdiv(block_k, 256))](
+                    buffer,
+                    blocks,
+                    visible,
+                    lens,
+                    compact,
+                    live_widths,
+                    0,
+                    blocks.stride(0),
+                    compact.stride(0),
+                    block_k,
+                    width,
+                    starts,
+                    window,
+                    window_elems,
+                    BLOCKS=256,
+                    PACKED=True,
+                    num_warps=4,
+                )
+                select_rows(
+                    compact,
+                    blocks,
+                    live_widths,
+                    topk,
+                    row_out[start:end],
+                    row_lens[start:end],
+                    window=packed,
+                )
+            else:
+                select_rows(
+                    buffer,
+                    None,
+                    visible,
+                    topk,
+                    row_out[start:end],
+                    row_lens[start:end],
+                    window=packed,
+                )
 
 
 def _logical_from_scan(columns: torch.Tensor, candidate_blocks: torch.Tensor | None):
@@ -295,6 +474,7 @@ def run_dsv41_csa2_index_topk(
     legacy_tiles,
     rows_within_blocks,
     group_requests,
+    packed_logits,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
@@ -323,7 +503,11 @@ def run_dsv41_csa2_index_topk(
     without candidate blocks selects the same way over its best ``2 * topk``
     blocks, when its rows are wider than ``16 * topk`` columns.
     ``group_requests`` passes the metadata's request ids to ``launch_logits``,
-    which then scores the rows of one request together.
+    which then scores the rows of one request together. ``packed_logits`` (with
+    request ids, and Full rows) packs each row's logits at its own offset in
+    windows of the logits budget, instead of capacity-wide row tiles:
+    ``launch_logits``, ``select_rows`` and ``select_blocks`` then take a
+    window (``packed``/``window``) and the selections are the same.
     """
     request_ids = None
     if (
@@ -407,157 +591,194 @@ def run_dsv41_csa2_index_topk(
         values, scales, folded = _pack_index_q(
             q, w, None if make_blocks else block_lens, rope
         )
-    # Every tile has the same width, so one logits buffer serves them all; a
-    # short final tile scores into its leading rows.
     width = need
-    score_query_tile = _score_query_tile(min(query_chunk_size, tokens), width, budget)
-    # The scorers index a tile with int32 row offsets (query row times packed
-    # query stride, and row times page-table width); keep both below 2**31.
-    row_elems = max(values[0].numel(), int(page_table.shape[1]), 1)
-    score_query_tile = max(1, min(score_query_tile, (2**31 - 1) // row_elems))
-    # The gfx950 Full scorer reads keys for groups of 6 rows from a tile's first
-    # row, once for each request in a group. Tiles of whole groups keep a
-    # decode request's 6 verify rows in one group; a tile edge inside a request
-    # makes every later group of the tile read two requests' keys.
-    if 6 <= score_query_tile < min(query_chunk_size, tokens):
-        score_query_tile -= score_query_tile % 6
-    logits_buffer = torch.empty(
-        (score_query_tile, width), dtype=torch.float32, device=values.device
-    )
-
-    for start in range(0, tokens, query_chunk_size):
-        end = min(start + query_chunk_size, tokens)
-        table = page_table[start:end]
-        if table.stride(0):
-            table = table.contiguous()
-        # Consumers bound raw int64 lengths before narrowing. A dense input
-        # needs no launch here; preserve the previous strided-input support.
-        visible = visible_lens[start:end].contiguous()
-        candidates = (
-            None
-            if candidate_blocks is None
-            else candidate_blocks[start:end].contiguous()
+    window = _packed_window(min(query_chunk_size, tokens), width, budget)
+    if (
+        packed_logits
+        and window is not None
+        and request_ids is not None
+        and candidate_blocks is None
+        and values.is_contiguous()
+        and scales.is_contiguous()
+        and folded.is_contiguous()
+    ):
+        _score_select_packed(
+            values,
+            scales,
+            folded,
+            cache_2d,
+            page_table,
+            visible_lens,
+            request_ids,
+            int(topk),
+            int(candidate_topk),
+            query_chunk_size,
+            width,
+            score_chunk_size,
+            *window,
+            out,
+            launch_logits,
+            select_rows,
+            select_blocks,
         )
-        queries = end - start
-        for query_begin in range(0, queries, score_query_tile):
-            query_end = min(query_begin + score_query_tile, queries)
-            output_begin = start + query_begin
-            output_end = start + query_end
-            tile_candidates = (
-                None if candidates is None else candidates[query_begin:query_end]
+    else:
+        # Every tile has the same width, so one logits buffer serves them all; a
+        # short final tile scores into its leading rows.
+        width = need
+        score_query_tile = _score_query_tile(
+            min(query_chunk_size, tokens), width, budget
+        )
+        # The scorers index a tile with int32 row offsets (query row times packed
+        # query stride, and row times page-table width); keep both below 2**31.
+        row_elems = max(values[0].numel(), int(page_table.shape[1]), 1)
+        score_query_tile = max(1, min(score_query_tile, (2**31 - 1) // row_elems))
+        # The gfx950 Full scorer reads keys for groups of 6 rows from a tile's first
+        # row, once for each request in a group. Tiles of whole groups keep a
+        # decode request's 6 verify rows in one group; a tile edge inside a request
+        # makes every later group of the tile read two requests' keys.
+        if 6 <= score_query_tile < min(query_chunk_size, tokens):
+            score_query_tile -= score_query_tile % 6
+        logits_buffer = torch.empty(
+            (score_query_tile, width), dtype=torch.float32, device=values.device
+        )
+
+        for start in range(0, tokens, query_chunk_size):
+            end = min(start + query_chunk_size, tokens)
+            table = page_table[start:end]
+            if table.stride(0):
+                table = table.contiguous()
+            # Consumers bound raw int64 lengths before narrowing. A dense input
+            # needs no launch here; preserve the previous strided-input support.
+            visible = visible_lens[start:end].contiguous()
+            candidates = (
+                None
+                if candidate_blocks is None
+                else candidate_blocks[start:end].contiguous()
             )
-            tile_visible = visible[query_begin:query_end]
-            logits = logits_buffer[: query_end - query_begin]
-            grouping = {}
-            if group_requests:
-                tile_requests = None
-                if request_ids is not None:
-                    tile_requests = request_ids[output_begin:output_end]
-                grouping["request_ids"] = tile_requests
-            launch_logits(
-                values[output_begin:output_end],
-                scales[output_begin:output_end],
-                folded[output_begin:output_end],
-                cache_2d,
-                table[query_begin:query_end],
-                tile_visible,
-                tile_candidates,
-                logits,
-                score_chunk_size,
-                **grouping,
-            )
-            within = (
-                rows_within_blocks
-                and tile_candidates is None
-                and make_blocks
-                and int(topk) < int(candidate_topk)
-                and int(candidate_topk) * 8 < width
-            )
-            # A Full row that emits no blocks (a ratio-2 layer) selects over its
-            # best 2 * topk blocks: the top-k rows lie in at most topk blocks,
-            # and the forced newest block takes at most one more.
-            full_within = (
-                rows_within_blocks
-                and tile_candidates is None
-                and not make_blocks
-                and int(topk) * 16 < width
-            )
-            within = within or full_within
-            if not within:
-                select_rows(
-                    logits,
+            queries = end - start
+            for query_begin in range(0, queries, score_query_tile):
+                query_end = min(query_begin + score_query_tile, queries)
+                output_begin = start + query_begin
+                output_end = start + query_end
+                tile_candidates = (
+                    None if candidates is None else candidates[query_begin:query_end]
+                )
+                tile_visible = visible[query_begin:query_end]
+                logits = logits_buffer[: query_end - query_begin]
+                grouping = {}
+                if group_requests:
+                    tile_requests = None
+                    if request_ids is not None:
+                        tile_requests = request_ids[output_begin:output_end]
+                    grouping["request_ids"] = tile_requests
+                launch_logits(
+                    values[output_begin:output_end],
+                    scales[output_begin:output_end],
+                    folded[output_begin:output_end],
+                    cache_2d,
+                    table[query_begin:query_end],
+                    tile_visible,
                     tile_candidates,
-                    # Full selection scores only each query's visible rows; the
-                    # rest of its page-table-capacity row is unwritten and must
-                    # not be read.
-                    tile_visible if tile_candidates is None else None,
-                    int(topk),
-                    row_out[output_begin:output_end],
-                    row_lens[output_begin:output_end],
-                )
-            if make_blocks:
-                select_blocks(
                     logits,
-                    tile_visible,
-                    int(candidate_topk),
-                    block_out[output_begin:output_end],
-                    block_lens[output_begin:output_end],
-                    visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
+                    score_chunk_size,
+                    **grouping,
                 )
-            if full_within:
-                blocks = torch.empty(
-                    (query_end - query_begin, 2 * int(topk)),
-                    dtype=torch.int32,
-                    device=logits.device,
+                within = (
+                    rows_within_blocks
+                    and tile_candidates is None
+                    and make_blocks
+                    and int(topk) < int(candidate_topk)
+                    and int(candidate_topk) * 8 < width
                 )
-                lens = torch.empty(
-                    query_end - query_begin, dtype=torch.int32, device=logits.device
+                # A Full row that emits no blocks (a ratio-2 layer) selects over its
+                # best 2 * topk blocks: the top-k rows lie in at most topk blocks,
+                # and the forced newest block takes at most one more.
+                full_within = (
+                    rows_within_blocks
+                    and tile_candidates is None
+                    and not make_blocks
+                    and int(topk) * 16 < width
                 )
-                select_blocks(
-                    logits,
-                    tile_visible,
-                    2 * int(topk),
-                    blocks,
-                    lens,
-                    visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
-                )
-            elif within:
-                blocks = block_out[output_begin:output_end]
-                lens = block_lens[output_begin:output_end]
-            if within:
-                compact = torch.empty(
-                    (query_end - query_begin, blocks.shape[1] * 8),
-                    dtype=torch.float32,
-                    device=logits.device,
-                )
-                live_widths = torch.empty(
-                    query_end - query_begin, dtype=torch.int32, device=logits.device
-                )
-                _gather_block_logits[
-                    (compact.shape[0], triton.cdiv(blocks.shape[1], 256))
-                ](
-                    logits,
-                    blocks,
-                    tile_visible,
-                    lens,
-                    compact,
-                    live_widths,
-                    logits.stride(0),
-                    blocks.stride(0),
-                    compact.stride(0),
-                    blocks.shape[1],
-                    width,
-                    BLOCKS=256,
-                    num_warps=4,
-                )
-                select_rows(
-                    compact,
-                    blocks,
-                    live_widths,
-                    int(topk),
-                    row_out[output_begin:output_end],
-                    row_lens[output_begin:output_end],
-                )
+                within = within or full_within
+                if not within:
+                    select_rows(
+                        logits,
+                        tile_candidates,
+                        # Full selection scores only each query's visible rows; the
+                        # rest of its page-table-capacity row is unwritten and must
+                        # not be read.
+                        tile_visible if tile_candidates is None else None,
+                        int(topk),
+                        row_out[output_begin:output_end],
+                        row_lens[output_begin:output_end],
+                    )
+                if make_blocks:
+                    select_blocks(
+                        logits,
+                        tile_visible,
+                        int(candidate_topk),
+                        block_out[output_begin:output_end],
+                        block_lens[output_begin:output_end],
+                        visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
+                    )
+                if full_within:
+                    blocks = torch.empty(
+                        (query_end - query_begin, 2 * int(topk)),
+                        dtype=torch.int32,
+                        device=logits.device,
+                    )
+                    lens = torch.empty(
+                        query_end - query_begin, dtype=torch.int32, device=logits.device
+                    )
+                    select_blocks(
+                        logits,
+                        tile_visible,
+                        2 * int(topk),
+                        blocks,
+                        lens,
+                        visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
+                    )
+                elif within:
+                    blocks = block_out[output_begin:output_end]
+                    lens = block_lens[output_begin:output_end]
+                if within:
+                    compact = torch.empty(
+                        (query_end - query_begin, blocks.shape[1] * 8),
+                        dtype=torch.float32,
+                        device=logits.device,
+                    )
+                    live_widths = torch.empty(
+                        query_end - query_begin, dtype=torch.int32, device=logits.device
+                    )
+                    _gather_block_logits[
+                        (compact.shape[0], triton.cdiv(blocks.shape[1], 256))
+                    ](
+                        logits,
+                        blocks,
+                        tile_visible,
+                        lens,
+                        compact,
+                        live_widths,
+                        logits.stride(0),
+                        blocks.stride(0),
+                        compact.stride(0),
+                        blocks.shape[1],
+                        width,
+                        logits,
+                        0,
+                        0,
+                        BLOCKS=256,
+                        PACKED=False,
+                        num_warps=4,
+                    )
+                    select_rows(
+                        compact,
+                        blocks,
+                        live_widths,
+                        int(topk),
+                        row_out[output_begin:output_end],
+                        row_lens[output_begin:output_end],
+                    )
     if slots is not None:
         # One pass over every selected row writes the caller's slots directly.
         write_global_slots(
@@ -583,6 +804,7 @@ def launch_gfx950_logits(
     logits,
     score_chunk_size,
     request_ids,
+    packed=None,
 ):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         dsv41_index_logits_gfx950,
@@ -599,6 +821,7 @@ def launch_gfx950_logits(
         logits,
         score_chunk_size,
         request_ids,
+        packed,
     )
 
 
@@ -630,25 +853,40 @@ def launch_gfx1250_logits(
     )
 
 
-def select_rows_gfx950(logits, candidates, live_widths, topk, row_out, row_lens):
+def select_rows_gfx950(
+    logits, candidates, live_widths, topk, row_out, row_lens, window=None
+):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_index_topk_select_gfx950,
     )
 
     launch_gluon_dsv41_index_topk_select_gfx950(
-        logits, candidates, live_widths, topk, row_out, row_lens
+        logits, candidates, live_widths, topk, row_out, row_lens, window=window
     )
 
 
 def select_blocks_gfx950(
-    logits, visible, candidate_topk, block_out, block_lens, *, visible_capacity
+    logits,
+    visible,
+    candidate_topk,
+    block_out,
+    block_lens,
+    *,
+    visible_capacity,
+    packed=None,
 ):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_index_block_select_gfx950,
     )
 
     launch_gluon_dsv41_index_block_select_gfx950(
-        logits, visible, candidate_topk, block_out, block_lens, visible_capacity
+        logits,
+        visible,
+        candidate_topk,
+        block_out,
+        block_lens,
+        visible_capacity,
+        packed,
     )
 
 
