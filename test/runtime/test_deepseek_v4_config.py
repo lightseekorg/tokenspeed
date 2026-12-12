@@ -586,6 +586,29 @@ class TestDeepseekV4Config:
             actual, hidden_states * 2 + hidden_states + 3, atol=0, rtol=0
         )
 
+    def test_deepseek_v4_moe_split_shared_returns_unsummed_outputs(self):
+        hidden_states = torch.ones(2, 3, dtype=torch.bfloat16)
+        input_ids = torch.arange(2)
+        moe = self._make_fake_deepseek_v4_moe(
+            hidden_states,
+            input_ids,
+            StreamFork(None),
+            [],
+            norm_topk_prob=True,
+        )
+        moe.experts = Mock(return_value=hidden_states * 2)
+        moe.experts.supports_deferred_cuda_finalize = False
+        routed, shared = moe.forward_normal(hidden_states, input_ids, 2, 2, True)
+        torch.testing.assert_close(routed, hidden_states * 2, atol=0, rtol=0)
+        torch.testing.assert_close(shared, hidden_states + 3, atol=0, rtol=0)
+        moe.shared_experts = None
+        torch.testing.assert_close(
+            moe.forward_normal(hidden_states, input_ids, 2, 2, True),
+            hidden_states * 2,
+            atol=0,
+            rtol=0,
+        )
+
     @pytest.mark.parametrize("mega_moe", [False, True])
     def test_deepseek_v4_shared_expert_tp_group(self, mega_moe):
         mapping = Mapping(

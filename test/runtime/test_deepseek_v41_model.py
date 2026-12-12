@@ -694,6 +694,80 @@ def test_hc_post_rejects_unfinished_reduction(monkeypatch):
         pending.finish(x)
 
 
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("with_addend", [False, True])
+def test_hc_post_finishes_deferred_reduction_in_post(monkeypatch, fused, with_addend):
+    """AMD reduces a deferred partial (plus addend) inside the HC post."""
+    monkeypatch.setattr(v41, "_v41_reduces_in_post", lambda: True)
+    torch.manual_seed(7)
+    x = torch.randn(3, 128, dtype=torch.bfloat16)
+    addend = torch.randn(3, 128, dtype=torch.bfloat16) if with_addend else None
+    residual = torch.randn(3, 4, 128, dtype=torch.bfloat16)
+    post = torch.rand(3, 4)
+    comb = torch.rand(3, 4, 4)
+    group = (0, 1)
+    partial = x if addend is None else x + addend
+    expected = v41_hc_post(partial * 2, residual, post, comb)
+    events = []
+
+    def fuse(tensor, residual_in, post_in, comb_in, reduce_group, backend, addend_in):
+        assert tensor is x and addend_in is addend and backend is None
+        assert residual_in is residual and post_in is post and comb_in is comb
+        assert reduce_group == group
+        events.append("fusion")
+        return expected.clone() if fused else None
+
+    def reduce(tensor, *, group, backend, op):
+        assert backend is None and op == torch.distributed.ReduceOp.SUM
+        events.append("all_reduce")
+        return tensor * 2
+
+    monkeypatch.setattr(v41, "all_reduce_mhc_post", fuse)
+    monkeypatch.setattr(v41, "all_reduce", reduce)
+    pending = v41.V41HCPost(x, post, comb, group, addend)
+    actual = pending.finish(residual)
+    assert events == (["fusion"] if fused else ["fusion", "all_reduce"])
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    # The consumer's HC join finishes the deferred reduction the same way.
+    events.clear()
+    joined = v41._v41_hc_post_pre(
+        residual,
+        None,
+        pending,
+        hc_weights=None,
+        packed_weight=None,
+        norm=None,
+        hc_norm_eps=0.0,
+        hc_eps=0.0,
+        sinkhorn_iters=0,
+        prefer_overlap=False,
+        quantize_fp8=False,
+        fp8_staging=None,
+    )
+    assert events == (["fusion"] if fused else ["fusion", "all_reduce"])
+    torch.testing.assert_close(joined[0], expected, atol=0, rtol=0)
+    assert joined[1:] == (None, None, None)
+
+
+@pytest.mark.parametrize("in_post", [False, True])
+def test_reduce_fusion_admission_follows_the_platform_fusion(monkeypatch, in_post):
+    monkeypatch.setattr(v41, "_v41_reduces_in_post", lambda: in_post)
+    x = torch.empty(3, 128, dtype=torch.bfloat16)
+    weight = torch.empty(128, dtype=torch.bfloat16)
+    group = (0, 1)
+    post_only = Mock(return_value=True)
+    with_norm = Mock(return_value=False)
+    monkeypatch.setattr(v41, "supports_all_reduce_mhc_post", post_only)
+    monkeypatch.setattr(v41, "supports_all_reduce_mhc_norm", with_norm)
+    assert v41._v41_supports_reduce_fusion(x, weight, group) is in_post
+    if in_post:
+        post_only.assert_called_once_with(x, group)
+        with_norm.assert_not_called()
+    else:
+        with_norm.assert_called_once_with(x, weight, group)
+        post_only.assert_not_called()
+
+
 def test_decoder_layer_requires_explicit_forward_mode():
     layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
     nn.Module.__init__(layer)
