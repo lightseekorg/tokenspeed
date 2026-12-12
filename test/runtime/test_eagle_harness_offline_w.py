@@ -48,9 +48,11 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.offline_w import (  # no
     parse_accept_logs,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
-    RUN_DIR_W_TABLE,
+    VerifyCaps,
     WTable,
     parse_w_table,
+    resolve_verify_caps,
+    run_dir_w_table,
 )
 
 
@@ -203,18 +205,22 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     run.mkdir()
     offline_w.main(["build", "--run-dir", str(run), "--accept-log", str(log)])
     assert loaded == [os.path.join(str(run), "cost")]
-    written = json.loads((run / RUN_DIR_W_TABLE).read_text())
+    written = json.loads((run / run_dir_w_table(16)).read_text())
     assert written["step"] == 1024 and written["caps"] == {"16": [8]}
+    assert written["window"] == 16
     assert written["meta"]["accept_logs"] == ["acc_c16.log"]
     assert written["meta"]["verify_num"] == 16
     # The served table reads the same file.
-    table = parse_w_table(str(run / RUN_DIR_W_TABLE))
-    assert table == WTable(step=1024, rows=((16, (8,)),))
+    table = parse_w_table(str(run / run_dir_w_table(16)))
+    assert table == WTable(step=1024, rows=((16, (8,)),), window=16)
+    for name in ("W_TABLE", "ACCEPT_STATS"):
+        monkeypatch.delenv(f"TOKENSPEED_EAGLE_HARNESS_{name}", raising=False)
+    assert resolve_verify_caps((), 16, "", str(run)) == VerifyCaps(table, "run_dir")
     assert "bs16" in capsys.readouterr().out
     # -: stdout only.
-    (run / RUN_DIR_W_TABLE).unlink()
+    (run / run_dir_w_table(16)).unlink()
     offline_w.main(
         ["build", "--run-dir", str(run), "--accept-log", str(log), "--out", "-"]
     )
-    assert not (run / RUN_DIR_W_TABLE).exists()
+    assert not (run / run_dir_w_table(16)).exists()
     assert '"caps": {"16": [8]}' in capsys.readouterr().out

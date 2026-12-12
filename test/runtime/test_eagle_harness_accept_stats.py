@@ -65,3 +65,18 @@ def test_skips_unclean_rounds():
     # A flat round counts, but not in the curve.
     stats.accepted(3, 0, ranked, torch.ones(1, dtype=torch.int32))
     assert stats.summary() == "bs4 w4 0r flat 1"
+
+
+def test_curve_reaches_a_window_of_32():
+    stats = AcceptStats(32, {1: 1}, 1, torch.device("cpu"))
+    stats.open_round(1, extends=False)
+    stats.verify_width(32)
+    # Accepts slots 0, 3, 20.
+    stats.path[0] = -1
+    stats.path[0, :3] = torch.tensor([0, 3, 20], dtype=torch.int32)
+    stats.accepted(1, 0, torch.ones(32), torch.zeros(1, dtype=torch.int32))
+    text = stats.summary()
+    assert text.endswith(
+        "1q [1:1.000/1.000 2:1.000/1.000 4:2.000/1.000 8:2.000/1.000 "
+        "16:2.000/1.000 32:3.000/1.000]"
+    ), text

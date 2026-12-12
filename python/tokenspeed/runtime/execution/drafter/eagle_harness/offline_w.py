@@ -41,7 +41,8 @@ Calibrate, then build::
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \\
         tokenspeed serve ... \\
         --speculative-data-path RUN > acc_c64.log
-    # 3. the table, into RUN/w_table.json (serving on RUN then runs it):
+    # 3. the table, into RUN/w_table_h<W>.json for verify window W (serving
+    #    on RUN at that window then runs it):
     python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \\
         build --run-dir RUN --accept-log acc_*.log
 
@@ -63,8 +64,8 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     load_cost_data,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
-    RUN_DIR_W_TABLE,
     WTable,
+    run_dir_w_table,
 )
 
 __all__ = ["build_w_table", "compact_w_table", "main", "parse_accept_logs"]
@@ -281,7 +282,8 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument(
         "--out",
         default="",
-        help=f"the table's path (default <run-dir>/{RUN_DIR_W_TABLE}; -: stdout only)",
+        help="the table's path (default <run-dir>/w_table_h<verify window>.json; "
+        "-: stdout only)",
     )
     b.add_argument(
         "--verify-num",
@@ -311,6 +313,8 @@ def main(argv: list[str] | None = None) -> None:
     print(f"verify window {verify_num}; per batch size and context bucket:")
     _report(report, sys.stdout)
     data = compact_w_table(table, verify_num).to_json()
+    # Served only at this verify window.
+    data["window"] = verify_num
     data["meta"] = {
         "run_dir": os.path.abspath(a.run_dir),
         "accept_logs": [os.path.basename(p) for p in a.accept_log],
@@ -319,7 +323,7 @@ def main(argv: list[str] | None = None) -> None:
     }
     print(json.dumps(data))
     if a.out != "-":
-        out = a.out or os.path.join(a.run_dir, RUN_DIR_W_TABLE)
+        out = a.out or os.path.join(a.run_dir, run_dir_w_table(verify_num))
         with open(out, "w") as f:
             json.dump(data, f, indent=1)
             f.write("\n")

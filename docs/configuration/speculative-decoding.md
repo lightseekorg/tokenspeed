@@ -219,7 +219,8 @@ run directory that serving reads (`--speculative-data-path RUN`):
        ... > acc_c64.log 2>&1
    ```
 
-3. Build the table into `RUN/w_table.json`. It scores each width by the
+3. Build the table into `RUN/w_table_h16.json` (`h<W>` is the verify window,
+   `--speculative-num-draft-tokens`). It scores each width by the
    accepted tokens per round millisecond (the logged acceptance curves and
    round times, with measure_run's costs for widths and contexts the logs
    miss) and prints the table:
@@ -234,10 +235,13 @@ Serving then reads, the first that applies:
 - `TOKENSPEED_EAGLE_HARNESS_W_TABLE`, when set: inline JSON or a JSON file's
   path (empty: no table);
 - no table while `TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS` calibrates;
-- `RUN/w_table.json`;
+- `RUN/w_table_h<W>.json` for the server's verify window `W`, else
+  `RUN/w_table.json` (a table from before per-window files); a table that
+  names another window (`"window"`) is an error;
 - the table shipped for the (target, verify window, GPU) in
   `eagle_harness/verify_caps.py` (`MEASURED_W_TABLES`; Qwen3.8-27B +
-  EAGLE-4 on MI355X: `{"step": 1024, "caps": {"24": [8]}}`);
+  EAGLE-4 on MI355X: `{"step": 1024, "caps": {"24": [8]}}` at window 16,
+  `{"step": 1024, "caps": {"5": [16], "16": [8]}}` at window 32);
 - none: tree rounds verify their full width, and the server warns that the
   run directory has no table.
 

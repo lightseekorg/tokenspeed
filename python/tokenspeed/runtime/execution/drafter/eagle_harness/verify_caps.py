@@ -28,7 +28,8 @@ per (live batch size, mean cached length bucket). It is built offline, before
 serving: ``measure_run`` measures the cost data, a serving run with
 ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` (which turns the table off) logs
 the acceptance curves, and ``offline_w build`` scores each width by accepted tokens per
-round millisecond and writes ``<speculative-data-path>/w_table.json``.
+round millisecond and writes ``<speculative-data-path>/w_table_h<W>.json``
+for verify window ``W`` (``--speculative-num-draft-tokens``).
 
 A drafter's table, the first that applies:
 
@@ -36,12 +37,15 @@ A drafter's table, the first that applies:
    file's path; empty for none (full-width verifies).
 2. None while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates: the
    acceptance curves are measured at the full width.
-3. The run directory's table (``<speculative-data-path>/w_table.json``,
-   :data:`RUN_DIR_W_TABLE`).
+3. The run directory's table of the verify window
+   (``<speculative-data-path>/w_table_h<W>.json``, :func:`run_dir_w_table`),
+   else its window-free one (``w_table.json``, :data:`RUN_DIR_W_TABLE`).
 4. The shipped table of the (target, verify window, GPU)
    (:data:`MEASURED_W_TABLES`).
 5. None: every round verifies its full width (the drafter warns that the
    run directory has no table).
+
+A table that names its verify window (``"window"``) runs only at that window.
 """
 
 from __future__ import annotations
@@ -60,6 +64,7 @@ __all__ = [
     "gpu_arch",
     "parse_w_table",
     "resolve_verify_caps",
+    "run_dir_w_table",
     "target_key",
     "w_table_caps",
 ]
@@ -75,13 +80,16 @@ class WTable:
     and a round whose mean cached length is ``L`` reads that row's entry
     ``L // step``, its last for longer contexts.
 
-    Its JSON (``TOKENSPEED_EAGLE_HARNESS_W_TABLE``, ``w_table.json``):
+    ``window`` is the verify window it was built for (None: any).
+
+    Its JSON (``TOKENSPEED_EAGLE_HARNESS_W_TABLE``, ``w_table_h<W>.json``):
     ``{"step": 1024, "caps": {"BS": [W_0, W_1, ...], ...}}``, optionally
-    with a ``"meta"`` object (provenance, ignored).
+    with ``"window": W`` and a ``"meta"`` object (provenance, ignored).
     """
 
     step: int
     rows: tuple[tuple[int, tuple[int, ...]], ...]
+    window: int | None = None
 
     def __post_init__(self) -> None:
         if self.step < 1:
@@ -96,6 +104,8 @@ class WTable:
                 raise ValueError(
                     f"verify width table: batch {bs}: needs BS >= 1 and caps >= 1"
                 )
+        if self.window is not None and self.window < 1:
+            raise ValueError(f"verify width table: window {self.window} is not >= 1")
 
     @classmethod
     def from_json(cls, data: dict) -> WTable:
@@ -103,15 +113,19 @@ class WTable:
 
         Raises:
             ValueError: ``data`` is not ``{"step": S, "caps": {"BS": [W,
-                ...]}}`` (plus ``"meta"``) with integers ``S, BS, W >= 1``.
+                ...]}}`` (plus ``"window"`` and ``"meta"``) with integers
+                ``S, BS, W >= 1`` (and window).
         """
-        if not isinstance(data, dict) or set(data) - {"step", "caps", "meta"}:
+        if not isinstance(data, dict) or set(data) - {"step", "caps", "window", "meta"}:
             raise ValueError(
-                "verify width table: a JSON object of step, caps (and meta)"
+                "verify width table: a JSON object of step, caps (window and meta)"
             )
         step, caps = data.get("step"), data.get("caps")
         if not _is_int(step) or not isinstance(caps, dict):
             raise ValueError("verify width table: needs an integer step and caps")
+        window = data.get("window")
+        if window is not None and not _is_int(window):
+            raise ValueError("verify width table: an integer window")
         rows = []
         for bs, widths in caps.items():
             if not str(bs).isdigit() or not isinstance(widths, list):
@@ -119,11 +133,14 @@ class WTable:
             if not all(_is_int(w) for w in widths):
                 raise ValueError(f"verify width table: batch {bs}: integer caps")
             rows.append((int(bs), tuple(widths)))
-        return cls(step=step, rows=tuple(sorted(rows)))
+        return cls(step=step, rows=tuple(sorted(rows)), window=window)
 
     def to_json(self) -> dict:
         """The table's JSON object (no meta)."""
-        return {"step": self.step, "caps": {str(bs): list(w) for bs, w in self.rows}}
+        data = {"step": self.step, "caps": {str(bs): list(w) for bs, w in self.rows}}
+        if self.window is not None:
+            data["window"] = self.window
+        return data
 
     def widths(self, bs: int) -> tuple[int, ...] | None:
         """The caps per context bucket of ``bs`` requests (None: no cap)."""
@@ -207,8 +224,16 @@ def w_table_caps(
     return caps
 
 
-# The run directory's verify width table (offline_w build's default output).
+# The run directory's window-free verify width table (before per-window
+# tables; a table without "window" runs at any verify window).
 RUN_DIR_W_TABLE = "w_table.json"
+
+
+def run_dir_w_table(window: int) -> str:
+    """The run directory's verify width table file of verify ``window``
+    (offline_w build's default output)."""
+    return f"w_table_h{window}.json"
+
 
 # (target model_type, hidden size, layers, verify window, GPU arch) -> verify
 # width table measured (offline_w build).
@@ -220,6 +245,14 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # width 8 keeps 75-85% of them for 21-32% shorter rounds).
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
         {"step": 1024, "caps": {"24": [8]}}
+    ),
+    # The same with H32, the same benchmarks: width 32 below 5 requests
+    # (2-17% more tokens per round time than width 16), 16 from 5 and 8
+    # from 16 at every context (from 16, width 8 keeps 83-99% of width 16's
+    # tokens for 21-52% shorter rounds); offline_w's buckets
+    # below 12 requests, few rounds each, smoothed to the majority width.
+    ("qwen3_5_text", 5120, 64, 32, "gfx950"): WTable.from_json(
+        {"step": 1024, "caps": {"5": [16], "16": [8]}, "window": 32}
     ),
 }
 
@@ -253,6 +286,21 @@ def gpu_arch(device: torch.device | str) -> str:
     return arch.split(":")[0] if arch else f"sm_{props.major}{props.minor}"
 
 
+def _at_window(table: WTable | None, window: int, where: str) -> WTable | None:
+    """``table`` when it runs at verify ``window`` (it names none or that one).
+
+    Raises:
+        ValueError: It names another window.
+    """
+    if table is not None and table.window not in (None, window):
+        raise ValueError(
+            f"verify width table ({where}): built for verify window "
+            f"{table.window}, the server verifies {window} "
+            "(--speculative-num-draft-tokens)"
+        )
+    return table
+
+
 def resolve_verify_caps(
     target: tuple[str, int, int] | tuple[()],
     window: int,
@@ -262,11 +310,12 @@ def resolve_verify_caps(
     """The verify width table of ``target`` (:func:`target_key`) at verify
     ``window`` on ``arch`` with cost data in ``run_dir``: the environment's,
     else none while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates,
-    else the run directory's, else the shipped one, else none.
+    else the run directory's (that window's, else the window-free one), else
+    the shipped one, else none.
 
     Raises:
         ValueError: A table (the environment's or the run directory's) is
-            not one (:func:`parse_w_table`).
+            not one (:func:`parse_w_table`), or names another verify window.
         OSError: The environment's table file does not read.
     """
     # Imported here: env imports server_args, which imports the config that
@@ -275,13 +324,16 @@ def resolve_verify_caps(
 
     table_env = envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE
     if table_env.is_set():
-        return VerifyCaps(parse_w_table(table_env.get()), "env")
+        table = parse_w_table(table_env.get())
+        return VerifyCaps(_at_window(table, window, "the environment's"), "env")
     if envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
         return VerifyCaps(None, "accept_stats")
     if run_dir:
-        path = os.path.join(run_dir, RUN_DIR_W_TABLE)
-        if os.path.isfile(path):
-            return VerifyCaps(parse_w_table(path), "run_dir")
+        for name in (run_dir_w_table(window), RUN_DIR_W_TABLE):
+            path = os.path.join(run_dir, name)
+            if os.path.isfile(path):
+                table = _at_window(parse_w_table(path), window, path)
+                return VerifyCaps(table, "run_dir")
     measured = MEASURED_W_TABLES.get((*target, window, arch))
     if measured is not None:
         return VerifyCaps(measured, "measured")

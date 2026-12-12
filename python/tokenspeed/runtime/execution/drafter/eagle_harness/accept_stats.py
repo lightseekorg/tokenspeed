@@ -41,6 +41,13 @@ import torch
 __all__ = ["AcceptStats"]
 
 
+def _curve_widths(width: int) -> list[int]:
+    """The widths a ``width`` verify's curve is logged at: the powers of two
+    up to ``width``, and ``width``."""
+    widths = [1 << i for i in range(width.bit_length()) if 1 << i < width]
+    return widths + [width]
+
+
 class AcceptStats:
     """Actual and predicted accepted lengths per verify width.
 
@@ -118,8 +125,8 @@ class AcceptStats:
         sums[2, 1].add_(1 - keep)
 
     def summary(self) -> str:
-        """Per ``bs<B> w<W>``: rounds, mean round ms, and at widths 4, 8 and
-        16 (up to W) the actual / predicted accepted length per request."""
+        """Per ``bs<B> w<W>``: rounds, mean round ms, and at the powers of two
+        up to W (and W) the actual / predicted accepted length per request."""
         parts = []
         for key in sorted(set(self._sums) | set(self._times)):
             bucket, width = key
@@ -135,8 +142,7 @@ class AcceptStats:
                     curve = " ".join(
                         f"{w}:{float(s[0, w - 1]) / requests:.3f}/"
                         f"{float(s[1, w - 1]) / requests:.3f}"
-                        for w in (1, 2, 4, 8, 16)
-                        if w <= width
+                        for w in _curve_widths(width)
                     )
                     text += f" {int(requests)}q [{curve}]"
                 if float(s[2, 1]) > 0:
