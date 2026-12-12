@@ -229,7 +229,9 @@ def cute_dsl_mxfp4_down(
         tile_expert: torch.int32 local expert of each route tile.
         tile_limit: torch.int32 exclusive row limit of each route tile.
         num_tiles: torch.int32 [1] count of route tiles.
-        out: [rows, hidden] BF16 FC2 rows, bitwise the trtllm-gen FC2's.
+        out: BF16 FC2 rows in permuted route order, with hidden columns and at
+            least the routing slot's padded row capacity. Only the rows the
+            route tiles cover are written, bitwise the trtllm-gen FC2's.
         tile_n: Rows per route tile: a multiple of 8 in [8, 128], of which this
             registration serves 8, 16, 32 and 64.
         mma_k: K of each block-scaled MMA the trtllm-gen FC2 issues (32 or 64).
