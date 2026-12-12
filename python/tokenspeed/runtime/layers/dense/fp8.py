@@ -281,8 +281,7 @@ class Fp8LinearMethod(LinearMethodBase):
 
     @torch.no_grad()
     def prepare_weight_scales(self, layer: torch.nn.Module) -> None:
-        """Derive this layer's prepacked and shuffled 1x32 weight scales from
-        the loaded ones.
+        """Derive prepacked and shuffled 1x32 scales from the loaded weights.
 
         The original path swizzles the weight scales inside every forward,
         preparing them once removes that. The shuffled copy lets the native
