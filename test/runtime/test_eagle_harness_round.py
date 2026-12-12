@@ -39,7 +39,7 @@ import random
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -988,6 +988,70 @@ def test_the_last_round_slot_still_narrows(tmp_path) -> None:
     rounds = _drafted_two_slots(tmp_path)
     rounds.drafter.on_slots_reset([0])
     assert _verify_width(rounds, 1) < NODES
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_batch_a_prefill_joined_verifies_at_both_rounds_widths(tmp_path) -> None:
+    """A prefill-only round's request joins the decode batch whose trees the
+    round before drafted, and its publish overwrites that round's
+    ``verify_num``: the joined batch verifies at the wider of the two rounds'
+    widths (not the full window, nor the prefill round's alone)."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    rng = random.Random(3)
+    verify_nums = []
+    for slot, num_extends in ((0, 0), (1, 1)):
+        rounds.draft(1, rng, slots=[slot])
+        ctx = replace(rounds.decode_ctx(1), num_extends=num_extends)
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+        drafter.finish_round(ctx, rounds.graph_bs(1))
+        drafter.complete_round()
+        verify_nums.append(int(drafter.policy.verify_num.item()))
+    capacities = drafter.decode_graph_query_capacities(2)
+    assert len(capacities) > 1
+    rounds.buffers.req_pool_indices_host = (0, 1)
+    rows = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+    )
+    assert rows == next(c for c in capacities if c >= 2 * max(verify_nums))
+    # A decode round drafts every request's tree: the prefill's slot drops.
+    rounds.draft(1, rng, slots=[0])
+    rounds.finish_round(1)
+    drafter.complete_round()
+    rounds.buffers.req_pool_indices_host = (0, 1)
+    rows = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+    )
+    assert rows == capacities[-1]
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_prefill_joining_after_a_recapture_waits_for_no_old_round(
+    tmp_path,
+) -> None:
+    """A recapture resets the host mirror: a prefill-only round right after it
+    carries no earlier round's ``verify_num`` (there is none to wait for), and
+    its request verifies at that round's width."""
+    rounds = _drafted_two_slots(tmp_path)
+    drafter = rounds.drafter
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    drafter.capture_round_graphs(
+        MAX_BS, stream=stream, pool=torch.cuda.graph_pool_handle()
+    )
+    torch.cuda.current_stream().wait_stream(stream)
+    rounds.draft(1, random.Random(4), slots=[2])
+    drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+    drafter.finish_round(replace(rounds.decode_ctx(1), num_extends=1), None)
+    drafter.complete_round()
+    verify_num = int(drafter.policy.verify_num.item())
+    capacities = drafter.decode_graph_query_capacities(1)
+    assert _verify_width(rounds, 2) == next(c for c in capacities if c >= verify_num)
 
 
 def test_verify_cap_parses_per_batch_size() -> None:
