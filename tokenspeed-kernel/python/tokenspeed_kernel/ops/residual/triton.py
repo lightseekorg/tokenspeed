@@ -26,6 +26,7 @@ from functools import cache
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -2027,6 +2028,37 @@ def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps
     """Apply a normalized, signed-square-root dot-product gate in one pass."""
     hc, dim = residual.shape[-2:]
     tokens = residual.numel() // (hc * dim)
+    if (
+        tokens
+        and residual.device.type == "npu"
+        and current_platform().is_ascend_950
+        and residual.dtype == torch.bfloat16
+        and key_value.dtype == torch.bfloat16
+        and query_weight.dtype == key_weight.dtype
+        and query_weight.dtype in (torch.bfloat16, torch.float32)
+        and dim % 128 == 0
+        and residual.is_contiguous()
+        and key_value.is_contiguous()
+        and has_optional_package("tile_kernels")
+    ):
+        import tile_kernels.engram as tk_engram
+
+        fused_w = tk_engram.fused_weight(
+            query_weight.contiguous(), key_weight.contiguous()
+        )
+        image_token_mask = mask.reshape(tokens).eq(0).contiguous()
+        out, *_ = tk_engram.engram_gate_fwd(
+            residual.reshape(tokens, hc, dim),
+            key_value.reshape(tokens, hc + 1, dim),
+            fused_w,
+            None,
+            eps,
+            1e-6,
+            save_for_backward=False,
+            image_token_mask=image_token_mask,
+            inplace=False,
+        )
+        return out.view_as(residual)
     out = torch.empty_like(residual)
     if tokens:
         _normalized_dot_gate_kernel[(tokens, hc)](

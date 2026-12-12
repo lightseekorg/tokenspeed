@@ -2844,6 +2844,56 @@ def triton_dsv41_dspark_rows(
     _same_device(values, (norm_weight, positions, cos_sin_cache, window, slots, out))
     if tokens == 0:
         return
+    if (
+        values.device.type == "npu"
+        and current_platform().is_ascend_950
+        and has_optional_package("tilelang")
+        and has_optional_package("tile_kernels")
+        and (not has_rope or cos_sin_cache.shape[1] == 64)
+        and (not has_window or window.stride(1) == 512)
+        and (out is None or out.stride(1) == 1)
+    ):
+        from tokenspeed_kernel_npu.ops.fp8_projection import (
+            ascend_dsv41_dspark_rows_kernel,
+        )
+
+        pos_arg = (
+            positions
+            if has_rope
+            else torch.empty((tokens,), dtype=torch.int64, device=values.device)
+        )
+        slot_arg = (
+            slots
+            if has_window
+            else torch.empty((tokens,), dtype=torch.int64, device=values.device)
+        )
+        w_arg = (
+            norm_weight
+            if has_norm
+            else torch.empty((512,), dtype=torch.bfloat16, device=values.device)
+        )
+        cs_arg = (
+            cos_sin_cache
+            if has_rope
+            else torch.empty((1, 64), dtype=torch.float32, device=values.device)
+        )
+        win_arg = (
+            window
+            if has_window
+            else torch.empty((1, 1, 512), dtype=torch.bfloat16, device=values.device)
+        )
+        out_arg = out if out is not None else values
+        kernel = ascend_dsv41_dspark_rows_kernel(
+            has_norm,
+            has_rope,
+            has_window,
+            out is not None,
+            float(norm_eps) if has_norm else 0.0,
+            "int64" if pos_arg.dtype == torch.int64 else "int32",
+            "int64" if slot_arg.dtype == torch.int64 else "int32",
+        )
+        kernel(values, w_arg, pos_arg, cs_arg, slot_arg, win_arg, out_arg)
+        return
     enable_pdl = pdl_enabled()
     _dspark_rows_kernel[(tokens,)](
         values,
@@ -2961,6 +3011,20 @@ def _dspark_workspace_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+def _can_use_ascend_dspark_tilelang_gather(window, page, row) -> bool:
+    return (
+        window.device.type == "npu"
+        and current_platform().is_ascend_950
+        and has_optional_package("tilelang")
+        and has_optional_package("tile_kernels")
+        and window.stride(1) == 512
+        and page.stride(1) == 1
+        and row.stride(1) == 1
+        and page.dtype == row.dtype
+        and page.dtype in (torch.int32, torch.int64)
+    )
+
+
 @register_kernel(
     "attention",
     "dsv41_dspark_workspace",
@@ -3037,6 +3101,40 @@ def triton_dsv41_dspark_workspace(
         (batch, history + block_size, 512), dtype=torch.bfloat16, device=values.device
     )
     if batch:
+        if _can_use_ascend_dspark_tilelang_gather(window, page, row) and (
+            not has_rope or cos_sin_cache.shape[1] == 64
+        ):
+            from tokenspeed_kernel_npu.ops.fp8_projection import (
+                ascend_dsv41_dspark_workspace_kernel,
+            )
+
+            has_norm = norm_weight is not None
+            w_arg = (
+                norm_weight
+                if has_norm
+                else torch.empty((512,), dtype=torch.bfloat16, device=values.device)
+            )
+            pos_arg = (
+                positions
+                if has_rope
+                else torch.empty(
+                    (values.shape[0],), dtype=torch.int64, device=values.device
+                )
+            )
+            cs_arg = (
+                cos_sin_cache
+                if has_rope
+                else torch.empty((1, 64), dtype=torch.float32, device=values.device)
+            )
+            kernel = ascend_dsv41_dspark_workspace_kernel(
+                has_norm,
+                has_rope,
+                float(norm_eps) if has_norm else 0.0,
+                "int64" if page.dtype == torch.int64 else "int32",
+                "int64" if pos_arg.dtype == torch.int64 else "int32",
+            )
+            kernel(values, w_arg, pos_arg, cs_arg, window, page, row, out)
+            return out
         enable_pdl = pdl_enabled()
         _dspark_workspace_kernel[(batch, history + block_size)](
             values,
@@ -5996,6 +6094,45 @@ def _selection_table_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@triton.jit(
+    do_not_specialize=["N", "TC", "TR", "TS0", "TS1", "PS", "RS"],
+    do_not_specialize_on_alignment=["Table", "P", "Req"],
+)
+def _selection_table_active_kernel(
+    P,
+    Req,
+    Table,
+    Out,
+    Lens,
+    N,
+    TC,
+    TR,
+    TS0,
+    TS1,
+    PS,
+    RS,
+    RATIO: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    pos = tl.load(P + row * PS).to(tl.int64)
+    vis = tl.maximum((pos + 1) // RATIO, 0)
+    tl.store(Lens + row, vis)
+    active_pages = tl.minimum((vis + 63) // 64, TC.to(tl.int64))
+    num_chunks = (active_pages + BLOCK - 1) // BLOCK
+    req = tl.load(Req + row * RS).to(tl.int64)
+    live = (req >= 0) & (req < TR)
+    offs = tl.arange(0, BLOCK)
+    for chunk in range(0, num_chunks):
+        col = chunk * BLOCK + offs
+        page = tl.load(
+            Table + req * TS0 + col.to(tl.int64) * TS1,
+            live & (col < TC),
+            other=-1,
+        )
+        tl.store(Out + row * TC + col, tl.where(page > 0, page, -1), col < TC)
+
+
 @register_kernel(
     "attention",
     "dsv41_selection_table",
@@ -6005,12 +6142,35 @@ def _selection_table_kernel(
     capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
-def selection_table(positions, requests, table, ratio):
+def selection_table(
+    positions, requests, table, ratio, *, active_only: bool | None = None
+):
     """Gather indexer rows and visible lengths, converting null page zero to -1."""
     n = positions.numel()
     out = torch.empty((n, table.shape[1]), dtype=torch.int32, device=table.device)
     lengths = torch.empty(n, dtype=torch.int32, device=table.device)
     if n:
+        if (
+            bool(active_only)
+            and table.device.type == "npu"
+            and current_platform().is_ascend_950
+        ):
+            kernel_launcher(_selection_table_active_kernel, (n,))(
+                positions,
+                requests,
+                table,
+                out,
+                lengths,
+                n,
+                table.shape[1],
+                table.shape[0],
+                *table.stride(),
+                positions.stride(0),
+                requests.stride(0),
+                ratio,
+                BLOCK=2048,
+            )
+            return out, lengths
         enable_pdl = pdl_enabled()
         block = 2048 if current_platform().is_ascend_950 else 256
         kernel_launcher(

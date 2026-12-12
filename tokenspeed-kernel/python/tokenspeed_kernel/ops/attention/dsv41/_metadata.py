@@ -124,6 +124,7 @@ class IndexMetadata:
         self.paged = {}
         self.sparse = {}
         self.dense = {}
+        self.validated_candidates = {}
 
     def bind_immutable_index_k(self, cache: torch.Tensor) -> None:
         """Keep this owner’s cache alive for sparse-key reuse in this forward."""
