@@ -3610,10 +3610,13 @@ def select_parts_gfx950(queries: int, width: int, topk: int, device) -> int:
     """Parts a row of the select splits into, for rows wider than one register
     select: as many as the CUs hold of each row's (two 8-warp parts a CU for at
     most 512 picks, else one 16-warp part), at most 16; one when fewer than 2
-    fit."""
+    fit. Below 6 parts of 8 warps, a row takes one more: each part is long
+    then, and one more shortens the longest by more than it adds to the merge."""
     if width <= _REG_PER:
         return 1
     parts = min(16, (2 if topk <= 512 else 1) * _cu_count(device.index) // queries)
+    if topk <= 512 and parts < 6:
+        parts += 1
     return parts if parts >= 2 else 1
 
 

@@ -953,7 +953,9 @@ def select_rows_gfx950(
 def split_rows_gfx950(queries, width, topk, device):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import select_parts_gfx950
 
-    return select_parts_gfx950(queries, width, topk, device)
+    # Rows split into fewer than 5 parts select faster within their best blocks.
+    parts = select_parts_gfx950(queries, width, topk, device)
+    return parts if parts >= 5 else 1
 
 
 def select_blocks_gfx950(
