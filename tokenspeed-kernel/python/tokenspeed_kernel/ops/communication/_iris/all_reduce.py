@@ -599,7 +599,7 @@ class ProducerLamportTwoShot:
     # Payloads of at least this many bytes take the two-shot; unset or 0
     # keeps the one-shot.
     MIN_BYTES_ENV = "TOKENSPEED_IRIS_LAMPORT_TWO_SHOT_MIN_BYTES"
-    DEFAULT_MIN_BYTES = 1 << 20
+    DEFAULT_MIN_BYTES = 512 << 10
 
     @staticmethod
     def min_numel(world_size: int, dtype: torch.dtype) -> int:
@@ -610,7 +610,7 @@ class ProducerLamportTwoShot:
             and dtype == torch.bfloat16
         ):
             return 0
-        # On by default from 1 MiB across gfx1250's two trays (a31, Dec 12:
+        # On by default from 512 KiB across gfx1250's two trays (a31, Dec 12:
         # +7.5-11% per user at c32, +16% at c48); the variable overrides it, and
         # 0 keeps every payload on the one-shot.
         value = os.environ.get(ProducerLamportTwoShot.MIN_BYTES_ENV)
