@@ -33,6 +33,7 @@
 #include <variant>
 #include <vector>
 
+#include "cache/prefix/prefix_hasher.h"
 #include "integration_test_helper.h"
 #include "cache_event_test_sink.h"
 #include "unit_test_helper.h"
@@ -2314,6 +2315,243 @@ TEST(PeerDeadlineTest, SaturatesOverflowAndHandlesNegativeClock) {
     EXPECT_EQ(PeerDeadline(kMin, kMax), -1);
     EXPECT_EQ(PeerDeadline(kMin + 5, -10), kMin);
     EXPECT_EQ(PeerDeadline(kMin, kMin), kMin);
+}
+
+TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDisplacementReportReasons) {
+    Scheduler holder{PeerConfigFor("holder", /*hybrid=*/false)};
+    const std::vector<std::int32_t> prefix = MakeAlignedTokens(4, kP, 100);
+    std::vector<std::int32_t> warm = prefix;
+    warm.push_back(999);
+    WarmOnHolder(holder, warm);
+
+    auto make_reader = [] {
+        SchedulerConfig cfg = PeerConfigFor("reader", /*hybrid=*/false);
+        cfg.peer_config->host_ready_timeout_us = 50;
+        cfg.max_batch_size = 1;
+        cfg.max_resident_requests = 1;
+        return Scheduler{cfg};
+    };
+
+    std::vector<std::int32_t> prompt = prefix;
+    prompt.push_back(777);
+
+    auto plan_and_ack_wb = [](Scheduler& reader) {
+        const ExecutionPlan p = Plan(reader);
+        for (const auto wb : CacheOpIds<WriteBackBatch>(p)) {
+            Send(reader, cache::WriteBackDone{.op_id = wb});
+        }
+        return p;
+    };
+    auto start_blocker = [&](Scheduler& reader) {
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "blk", .tokens = MakeAlignedTokens(2, kP, 8000), .max_new_tokens = 1}});
+        const ExecutionPlan p = plan_and_ack_wb(reader);
+        ASSERT_EQ(PrefillRows(p).size(), 1u);
+    };
+    auto release_blocker = [](Scheduler& reader) {
+        while (SchedulerTestAccess::ResultsInFlight(reader, "blk") > 0) {
+            Send(reader, forward::ExtendResult{.request_id = "blk", .tokens = {7}});
+        }
+        Send(reader, forward::Finish{.request_id = "blk"});
+        const ExecutionPlan drain =
+            reader.NextExecutionPlan(Scheduler::PlanOptions{.allow_prefill = false, .apply_prefill_watermark = false});
+        ASSERT_TRUE(PrefillRows(drain).empty());
+        for (const auto wb : CacheOpIds<WriteBackBatch>(drain)) {
+            Send(reader, cache::WriteBackDone{.op_id = wb});
+        }
+    };
+
+    // 1a. Ready hold expires and landed Host blocks are evicted -> landing_ready_hold_expired.
+    {
+        Scheduler reader = make_reader();
+        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        start_blocker(reader);
+
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "r-exp", .peer_holder = "holder", .tokens = prompt, .max_new_tokens = 1}});
+        Plan(reader);
+        const auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        HolderServicer servicer{holder};
+        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
+        const ExecutionPlan p_land = Plan(reader);
+        ASSERT_EQ(p_land.peer_fetches.size(), 1u);
+        Send(reader, cache::PeerFetchDone{.request_id = "r-exp", .num_tokens = p_land.peer_fetches[0].end_tokens});
+
+        // Expire ready hold and evict landed Host blocks while blocker still occupies the slot.
+        Send(reader, cache::PeerTick{.now_us = 100, .expire = true});
+        EvictHostTokens(reader, prefix);
+        release_blocker(reader);
+
+        const ExecutionPlan admitted = Plan(reader);
+        ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{{"r-exp", 0}}));
+        ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
+        EXPECT_EQ(admitted.peer_local_choices[0],
+                  (std::pair<std::string, std::string>{"r-exp", "landing_ready_hold_expired"}));
+    }
+
+    // 1b. Ready hold expires, but Host blocks survive -> full reuse, no miss reason.
+    {
+        Scheduler reader = make_reader();
+        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        start_blocker(reader);
+
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "r-ok", .peer_holder = "holder", .tokens = prompt, .max_new_tokens = 1}});
+        Plan(reader);
+        const auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        HolderServicer servicer{holder};
+        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
+        const ExecutionPlan p_land = Plan(reader);
+        ASSERT_EQ(p_land.peer_fetches.size(), 1u);
+        Send(reader, cache::PeerFetchDone{.request_id = "r-ok", .num_tokens = p_land.peer_fetches[0].end_tokens});
+
+        Send(reader, cache::PeerTick{.now_us = 100, .expire = true});
+        release_blocker(reader);
+
+        const ExecutionPlan admitted = Plan(reader);
+        ASSERT_EQ(
+            PrefillRows(admitted),
+            (std::vector<std::pair<std::string, std::int32_t>>{{"r-ok", static_cast<std::int32_t>(prefix.size())}}));
+        EXPECT_TRUE(admitted.peer_local_choices.empty());
+    }
+
+    // 2. Pre-existing local Host warm base block is evicted while peer Ready hold is still live ->
+    // landing_base_evicted.
+    {
+        Scheduler reader = make_reader();
+        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        // Warm the first 2 pages on Host only (unpinned warm_blocks dependency during peer landing).
+        const std::vector<std::int32_t> local_base(prefix.begin(), prefix.begin() + 2 * kP);
+        std::vector<std::int32_t> seed = local_base;
+        seed.push_back(555);
+        WarmOnHolder(reader, seed);
+        ASSERT_TRUE(SchedulerTestAccess::Coordinator(reader).ClearDeviceCache());
+
+        start_blocker(reader);
+
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "r-base", .peer_holder = "holder", .tokens = prompt, .max_new_tokens = 1}});
+        Plan(reader);
+        const auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        HolderServicer servicer{holder};
+        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
+        const ExecutionPlan p_land = Plan(reader);
+        ASSERT_EQ(p_land.peer_fetches.size(), 1u);
+        EXPECT_EQ(p_land.peer_fetches[0].begin_tokens, 2 * kP);
+        Send(reader, cache::PeerFetchDone{.request_id = "r-base", .num_tokens = p_land.peer_fetches[0].end_tokens});
+
+        // Evict the unpinned local Host warm base prefix while peer Ready hold is still live.
+        EvictHostTokens(reader, local_base);
+        release_blocker(reader);
+
+        const ExecutionPlan admitted = Plan(reader);
+        ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{{"r-base", 0}}));
+        ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
+        EXPECT_EQ(admitted.peer_local_choices[0],
+                  (std::pair<std::string, std::string>{"r-base", "landing_base_evicted"}));
+    }
+
+    // 3. CancelStorageForClear + ClearCache invalidates the landed Host prefix -> landing_cache_cleared.
+    {
+        Scheduler reader = make_reader();
+        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        start_blocker(reader);
+
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "r-clr", .peer_holder = "holder", .tokens = prompt, .max_new_tokens = 1}});
+        plan_and_ack_wb(reader);
+        const auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        HolderServicer servicer{holder};
+        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
+        const ExecutionPlan p_land = plan_and_ack_wb(reader);
+        ASSERT_EQ(p_land.peer_fetches.size(), 1u);
+        Send(reader, cache::PeerFetchDone{.request_id = "r-clr", .num_tokens = p_land.peer_fetches[0].end_tokens});
+
+        release_blocker(reader);
+        reader.CancelStorageForClear();
+        ASSERT_TRUE(reader.ClearCache());
+
+        const ExecutionPlan admitted = Plan(reader);
+        ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{{"r-clr", 0}}));
+        ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
+        EXPECT_EQ(admitted.peer_local_choices[0],
+                  (std::pair<std::string, std::string>{"r-clr", "landing_cache_cleared"}));
+    }
+
+    // 4. TailTable displacement under kMaxTailsPerPrior while Ready hold is live -> landing_tail_evicted.
+    // Use kTailP = 4 so r-tail lands a 1-token tail that can be displaced by distinct 2-token tails
+    // (leaving no offset=1 hint in TailTable even while r-tail's Ready hold pins its Host block).
+    {
+        constexpr std::int32_t kTailP = 4;
+        auto make_tail_cfg = [&](const std::string& name, bool is_reader) {
+            SchedulerConfig cfg = PeerConfigFor(name, /*hybrid=*/false);
+            cfg.prefix_granularity = kTailP;
+            cfg.cache_groups.front().block_granularity = kTailP;
+            cfg.peer_config->min_fetch_tokens = kTailP;
+            if (is_reader) {
+                cfg.peer_config->host_ready_timeout_us = 50;
+                cfg.max_batch_size = 1;
+                cfg.max_resident_requests = 1;
+            }
+            return WithHostPackingFromDevice(cfg);
+        };
+        Scheduler tail_holder{make_tail_cfg("holder", /*is_reader=*/false)};
+        const std::vector<std::int32_t> tail_prefix = MakeAlignedTokens(2, kTailP, 300);
+        std::vector<std::int32_t> tail_warm = tail_prefix;
+        tail_warm.push_back(601);  // 2 full pages + 1-token tail (kTailP = 4)
+        WarmOnHolder(tail_holder, tail_warm);
+
+        std::vector<std::int32_t> tail_prompt = tail_warm;
+        tail_prompt.push_back(602);  // final recomputed token
+
+        Scheduler reader{make_tail_cfg("reader", /*is_reader=*/true)};
+        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        start_blocker(reader);
+
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "r-tail", .peer_holder = "holder", .tokens = tail_prompt, .max_new_tokens = 1}});
+        plan_and_ack_wb(reader);
+        const auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        HolderServicer servicer{tail_holder};
+        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        const std::int32_t expected_tail_end = static_cast<std::int32_t>(tail_prefix.size()) + 1;
+        ASSERT_EQ(ans.num_tokens, expected_tail_end);
+        Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
+        const ExecutionPlan p_land = plan_and_ack_wb(reader);
+        ASSERT_EQ(p_land.peer_fetches.size(), 1u);
+        ASSERT_EQ(p_land.peer_fetches[0].end_tokens, expected_tail_end);
+        Send(reader, cache::PeerFetchDone{.request_id = "r-tail", .num_tokens = expected_tail_end});
+
+        // Push kMaxTailsPerPrior + 1 distinct 2-token tails under the same prior page hash
+        // to displace r-tail's 1-token tail entry from TailTable.
+        // Pass tail_prompt (10 tokens) so PrefixHashesForTokens computes both full pages [0..4) and [4..8).
+        const auto full_hashes = reader.PrefixHashesForTokens(tail_prompt);
+        ASSERT_EQ(full_hashes.size(), 2u);
+        const ContentHash prior{full_hashes.back()};
+        CacheCoordinator& coord = SchedulerTestAccess::Coordinator(reader);
+        for (int i = 0; i <= TailTable::kMaxTailsPerPrior; ++i) {
+            const std::vector<std::int32_t> other_tail{900 + i, 1000 + i};
+            coord.Evictor().RecordTail(prior,
+                                       TailPublication{.tail_tokens = 2, .hash = HashPrefixPage(other_tail, prior)});
+        }
+
+        release_blocker(reader);
+        const ExecutionPlan admitted = Plan(reader);
+        ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{
+                                             {"r-tail", static_cast<std::int32_t>(tail_prefix.size())}}));
+        ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
+        EXPECT_EQ(admitted.peer_local_choices[0],
+                  (std::pair<std::string, std::string>{"r-tail", "landing_tail_evicted"}));
+    }
 }
 
 }  // namespace

@@ -637,8 +637,15 @@ idle reader may probe a prefix that met the original cold-start gain threshold.
 Per-request cost and feedback details are logged at debug level.
 
 Reader decision details are available in `tokenspeed:peer_decisions_total`.
-Local admission and no-attempt reasons count once at request termination and
-describe the last observed choice. Incompatible lookup replies are classified
+Local admission, no-attempt, and post-landing reuse-miss reasons count once at
+request termination and describe the last observed choice. When a completed Host
+landing is unused or only partially reused at first prefill commit, the lost
+remote tokens are also accumulated in `tokenspeed:peer_unreused_tokens_total`
+under the same `reason` label (`landing_ready_hold_expired`,
+`landing_base_evicted`, `landing_tail_evicted`, `landing_cache_cleared`,
+`landing_cold_start_fallback`, `landing_probe_clamped`,
+`landing_after_admission`, `unused_after_landing_unknown`, or
+`landing_partial_unknown`). Incompatible lookup replies are classified
 when received, using their existing progress protocol and namespace identity.
 
 Each holder owner exports `tokenspeed:peer_holder_events_total` on its own

@@ -274,11 +274,15 @@ void Scheduler::CancelStorageForClear() {
             if (const auto* prefetch = request->GetIf<fsm::Prefetching>();
                 prefetch != nullptr && prefetch->lease.IssuedBy(*peer_host_landings_)) {
                 request->Apply(fsm::FinishPrefetchEvent{std::nullopt});
+                request->peer_local_reason = "landing_cache_cleared";
             }
             if (auto* admission = request->AdmissionResourcesPtr();
                 admission != nullptr && admission->storage_hold &&
                 admission->storage_hold->lease.IssuedBy(*peer_host_landings_)) {
                 admission->storage_hold.reset();
+                if (admission->peer_landing) {
+                    admission->peer_landing->cache_cleared = true;
+                }
             }
         }
     }
@@ -348,6 +352,11 @@ bool Scheduler::ClearCacheRetainingStorage() {
     CancelStorageForClear();
     if (storage_transfers_) storage_transfers_->RetainForClear();
     coordinator_.ClearCacheRetainingStorage();
+    for (auto& request : requests_) {
+        if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
+            admission->peer_landing->cache_cleared = true;
+        }
+    }
     kv_event_undescribed_lower_tier_.clear();
     ++plan_calls_;
     spdlog::info("[Scheduler] flush completed with old storage references retained; remaining L3 capacity available");
@@ -388,6 +397,11 @@ bool Scheduler::clearCache(bool include_host) {
     if (!cleared) {
         spdlog::info("[Scheduler] flush {}cache rejected: cached blocks are still pinned", include_host ? "" : "L1 ");
         return false;
+    }
+    for (auto& request : requests_) {
+        if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
+            admission->peer_landing->cache_cleared = true;
+        }
     }
     ++plan_calls_;
     if (include_host) {

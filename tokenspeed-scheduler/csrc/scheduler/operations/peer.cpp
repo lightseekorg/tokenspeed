@@ -136,6 +136,9 @@ void Scheduler::handleEvent(const cache::PeerTick& event) {
             spdlog::debug("[Peer] rid={} Host landing's ready hold expired before admission", request->Id());
             admission->storage_hold.reset();
             admission->storage_base_hold.reset();
+            if (admission->peer_landing) {
+                admission->peer_landing->ready_hold_expired = true;
+            }
         }
     }
 }
@@ -208,8 +211,9 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
                 active->admission.storage_hold,
                 fsm::StorageReadyHold{.lease = std::move(active->host_grant->landing), .deadline_us = peer_now_us_});
         }
+        PeerHostLandings::Finished finished;
         if (const std::optional<std::int32_t> landed =
-                peer_host_landings_->Finish(event.request_id, event.num_tokens)) {
+                peer_host_landings_->Finish(event.request_id, event.num_tokens, &finished)) {
             const auto* owner = request ? request->GetIf<fsm::PeerLooking>() : nullptr;
             const bool owns_landing = owner && owner->admission.storage_hold &&
                                       owner->admission.storage_hold->lease.IssuedBy(*peer_host_landings_);
@@ -227,6 +231,11 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
                 if (*landed > 0) {
                     looking->admission.storage_hold->deadline_us =
                         PeerDeadline(peer_now_us_, config_.peer_config->host_ready_timeout_us);
+                    looking->admission.peer_landing = fsm::PeerLandingOutcome{
+                        .begin_tokens = finished.begin_tokens,
+                        .end_tokens = finished.end_tokens,
+                        .has_tail = finished.has_tail,
+                    };
                     if (saved_base) {
                         looking->admission.storage_base_hold = std::move(saved_base);
                     }
@@ -244,6 +253,13 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
                 request->Apply(fsm::FinishPrefetchEvent{
                     *landed > 0 ? std::optional{PeerDeadline(peer_now_us_, config_.peer_config->host_ready_timeout_us)}
                                 : std::nullopt});
+                if (*landed > 0) {
+                    request->AdmissionResourcesPtr()->peer_landing = fsm::PeerLandingOutcome{
+                        .begin_tokens = finished.begin_tokens,
+                        .end_tokens = finished.end_tokens,
+                        .has_tail = finished.has_tail,
+                    };
+                }
                 if (base) request->AdmissionResourcesPtr()->storage_base_hold = std::move(base);
             }
             return;

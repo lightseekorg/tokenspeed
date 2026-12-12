@@ -965,6 +965,9 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
     engine.peer.increment("landed_tokens", 8);
     engine.peer.holder_event("read_released");
     engine.peer.decision("lookup_miss");
+    engine
+        .peer
+        .unreused_tokens("landing_ready_hold_expired", 64);
     let completed = engine.peer.queue_read("a".into(), 0, 64);
     let cancelled = engine.peer.queue_read("a".into(), 0, 128);
     completed.finish(
@@ -1003,6 +1006,11 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
             && line.contains(label)
             && line.ends_with(" 1.0")));
     }
+    assert!(text.lines().any(|line| {
+        line.starts_with("tokenspeed:peer_unreused_tokens_total{")
+            && line.contains(r#"reason="landing_ready_hold_expired""#)
+            && line.ends_with(" 64.0")
+    }));
     for (tier, expected) in [("host", 16.0), ("disk", 8.0), ("device", 40.0)] {
         let line = text
             .lines()

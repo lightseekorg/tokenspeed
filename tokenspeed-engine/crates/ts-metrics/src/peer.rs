@@ -83,6 +83,7 @@ pub struct PeerMetrics {
     snapshot: Metric,
     totals: Metric,
     decisions: Metric,
+    unreused_tokens: Metric,
     holder_events: Metric,
     physical: Metric,
     bytes: Metric,
@@ -143,6 +144,12 @@ impl PeerMetrics {
                 exporter,
                 "tokenspeed:peer_decisions",
                 "Reader decision details by reason.",
+                &["model_name", "app_key", "dp_rank", "reason"],
+            ),
+            unreused_tokens: Metric::counter(
+                exporter,
+                "tokenspeed:peer_unreused_tokens",
+                "Landed remote prefix tokens not reused at first prefill commit, by reason.",
                 &["model_name", "app_key", "dp_rank", "reason"],
             ),
             holder_events: Metric::counter(
@@ -232,6 +239,14 @@ impl PeerMetrics {
     pub fn decision(&self, reason: &str) {
         self.decisions
             .inc(&[&self.model, &self.app, &self.dp, reason], 1.0);
+    }
+
+    /// Landed remote prefix tokens not reused at first prefill commit, attributed by reason.
+    pub fn unreused_tokens(&self, reason: &str, tokens: u64) {
+        if tokens != 0 {
+            self.unreused_tokens
+                .inc(&[&self.model, &self.app, &self.dp, reason], tokens as f64);
+        }
     }
 
     /// Count holder replies on the replica owner under the source service's own role.
