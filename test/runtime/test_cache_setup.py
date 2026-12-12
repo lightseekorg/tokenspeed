@@ -14,6 +14,7 @@ from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
 from ci_system.ci_register import register_cuda_ci
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
+    gdn_tree_verify_needs_node_states,
 )
 
 import tokenspeed.runtime.layers.attention.kv_cache.mha as mha_cache
@@ -513,20 +514,20 @@ def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     # Non-replay stages conv+ssm for 8 verify rows: 8 * (8 + 8). Replay: 64
     # conv staging bytes plus the captured payload (6 rows of 7 bf16
     # channels) and the fp32 A_log/dt_bias pairs -- 64 + 84 + 16.
-    # A replayed draft tree (topk 2) adds one 8-byte ssm state per draft position: 2 * 3 * 8,
-    # except at the chunked sizes (8 to 16 nodes, or to 32 on gfx950), which keep none.
+    # A replayed draft tree (topk 2) that verifies step by step adds one 8-byte
+    # ssm state per draft position (2 * 3 * 8 at 3 nodes), added below.
     (
         (False, True, 1, 3, 128),
         (True, False, 1, 3, 128),
         (True, True, 1, 3, 164),
         (False, True, 2, 3, 128),
-        (True, True, 2, 3, 212),
-        (True, True, 2, 7, 452),
+        (True, True, 2, 3, 164),
+        (True, True, 2, 7, 340),
         (True, True, 2, 8, 384),
         (True, True, 2, 16, 736),
-        (True, True, 2, 17, 1052 if GDN_TREE_VERIFY_CHUNKED_MAX_NODES < 17 else 780),
+        (True, True, 2, 17, 780),
         *(
-            ((True, True, 2, 32, 1440), (True, True, 2, 33, 2012))
+            ((True, True, 2, 32, 1440), (True, True, 2, 33, 1484))
             if GDN_TREE_VERIFY_CHUNKED_MAX_NODES == 32
             else ()
         ),
@@ -604,6 +605,15 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         overlap_schedule_depth=0,
     )
 
+    if (
+        topk > 1
+        and replay_enabled
+        and replay_supported
+        and gdn_tree_verify_needs_node_states(
+            draft_tokens, state_dtype=torch.float32, q_dtype=attn_config.dtype
+        )
+    ):
+        expected_workspace_bytes += 2 * draft_tokens * 8
     assert setup.fixed_workspace_bytes == expected_workspace_bytes
     linear_attn = attn_config.component(LinearAttnConfig)
     assert linear_attn is not None

@@ -279,6 +279,13 @@ class QwenGDNRecipe(CacheRecipe):
 
     # ---- decoder-layer fields ----
 
+    def _ssm_dtype(self) -> torch.dtype:
+        """The SSM state dtype ``--mamba-ssm-dtype`` selects."""
+        return {
+            "float32": torch.float32,
+            "bfloat16": torch.bfloat16,
+        }[self.server_args.mamba_ssm_dtype]
+
     @cached_property
     def _state_shapes(self):
         """Per-rank GDN state shapes from the linear component.
@@ -286,10 +293,7 @@ class QwenGDNRecipe(CacheRecipe):
         Dtypes are the recipe's contract: conv bf16, SSM per ``--mamba-ssm-dtype``.
         """
         linear_attn = self.attn_config.component(LinearAttnConfig)
-        ssm_dtype = {
-            "float32": torch.float32,
-            "bfloat16": torch.bfloat16,
-        }[self.server_args.mamba_ssm_dtype]
+        ssm_dtype = self._ssm_dtype()
         return (
             linear_attn.conv_state_shape,
             cache_dtype_name(torch.bfloat16),
@@ -491,7 +495,9 @@ class QwenGDNRecipe(CacheRecipe):
         if (
             not self.draft_tree
             or not linear_attn.tree_node_state_workspace
-            or not gdn_tree_verify_needs_node_states(nodes)
+            or not gdn_tree_verify_needs_node_states(
+                nodes, state_dtype=self._ssm_dtype(), q_dtype=self.attn_config.dtype
+            )
         ):
             return 0
         _, _, ssm_shape, ssm_dtype = self._state_shapes

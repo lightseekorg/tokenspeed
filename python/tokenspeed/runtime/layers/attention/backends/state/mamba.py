@@ -621,7 +621,9 @@ class MambaAttnBackend(AttentionBackend):
             if (
                 self.draft_tree
                 and self._tree_node_state_workspace
-                and gdn_tree_verify_needs_node_states(draft_token_num)
+                and gdn_tree_verify_needs_node_states(
+                    draft_token_num, state_dtype=ssm.dtype, q_dtype=self.dtype
+                )
             ):
                 self._tree_node_states = torch.zeros(
                     (max_bs, draft_token_num, *ssm.shape[1:]),
