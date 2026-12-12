@@ -2417,37 +2417,26 @@ def _select_top_digit_pass(
 
 
 @gluon.jit
-def _select_lds_digit(
-    key,
-    live,
-    prefix,
-    above,
-    remaining,
-    hist_smem,
-    ones,
-    d,
-    SHIFT: gl.constexpr,
-    DIGIT_BITS: gl.constexpr,
-    BINS: gl.constexpr,
-    LBIN: gl.constexpr,
-):
-    """One MSD digit over register keys whose higher bits equal ``prefix``."""
+def _select_lds_bits(key, live, prefix, keep, hist, SHIFT: gl.constexpr, BITS: gl.constexpr, WARPS: gl.constexpr):  # fmt: skip
+    """One MSD digit (BITS bits at SHIFT) of the keep-th largest register key
+    whose higher bits equal prefix, histogrammed into the zeroed hist
+    ([1 << BITS] bins). Returns the extended prefix and the key's rank among
+    the keys sharing it."""
+    match = live & ((key >> (SHIFT + BITS)) == prefix)
+    digit = ((key >> SHIFT) & ((1 << BITS) - 1)).to(gl.int32)
+    ones = gl.full(key.shape, 1, gl.int32, layout=key.type.layout)
+    hist.atomic_scatter_add(ones, digit, axis=0, mask=match)
     gl.barrier()
-    hist_smem.store(gl.zeros([BINS], gl.int32, layout=LBIN))
-    gl.barrier()
-    match = live & ((key >> (SHIFT + DIGIT_BITS)) == prefix)
-    digit = ((key >> SHIFT) & ((1 << DIGIT_BITS) - 1)).to(gl.int32)
-    hist_smem.atomic_scatter_add(ones, digit, axis=0, mask=match)
-    gl.barrier()
-    hist = hist_smem.load(LBIN)
-    at_or_above = gl.cumsum(hist, 0, reverse=True)
-    pick = gl.maximum(gl.sum((at_or_above >= remaining).to(gl.int32), 0) - 1, 0)
-    higher = gl.sum(gl.where(d > pick, hist, 0), 0)
-    return (
-        (prefix << DIGIT_BITS) | pick.to(gl.uint32),
-        above + higher,
-        remaining - higher,
-    )
+    # Every warp holds the few bins whole (the layout repeats them), so each
+    # finds the digit alone, with no cross-warp exchange or barrier.
+    BINS: gl.constexpr = 1 << BITS
+    LW: gl.constexpr = gl.BlockedLayout([max(BINS // 64, 1)], [64], [WARPS], [0])
+    counts = hist.load(LW)
+    d = gl.arange(0, BINS, layout=LW)
+    at_or_above = gl.cumsum(counts, 0, reverse=True)
+    pick = gl.maximum(gl.sum((at_or_above >= keep).to(gl.int32), 0) - 1, 0)
+    higher = gl.sum(gl.where(d > pick, counts, 0), 0)
+    return (prefix << BITS) | pick.to(gl.uint32), keep - higher
 
 
 @gluon.jit(
@@ -2800,38 +2789,23 @@ def select_program(
         live = gl.where(exact, gl.arange(0, FLAT, layout=LF) < total, col >= 0)
         threshold = prefix << shift
         if keep < bin_size:
-            # Resolve the K-th key inside the collected boundary bin.
-            ones_f = gl.full([NUM_WARPS * REGION], 1, gl.int32, layout=LF)
+            # Resolve the K-th key inside the collected boundary bin: each of the
+            # two low digits in two narrow passes, with their histograms in
+            # separate LDS slices zeroed together.
+            A: gl.constexpr = RADIX_BITS - RADIX_BITS // 2
+            B: gl.constexpr = RADIX_BITS // 2
+            C: gl.constexpr = LOW_BITS - LOW_BITS // 2
+            E: gl.constexpr = LOW_BITS // 2
+            LZ: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+            gl.barrier()
+            hist_smem.slice(0, 256).store(gl.zeros([256], gl.int32, layout=LZ))
+            gl.barrier()
             middle = prefix
             if shift == TOP:
-                middle, _, keep = _select_lds_digit(
-                    key,
-                    live,
-                    prefix,
-                    0,
-                    keep,
-                    hist_smem,
-                    ones_f,
-                    d,
-                    LOW_BITS,
-                    RADIX_BITS,
-                    BINS,
-                    LBIN,
-                )
-            threshold, _, keep = _select_lds_digit(
-                key,
-                live,
-                middle,
-                0,
-                keep,
-                hist_smem,
-                ones_f,
-                d,
-                0,
-                LOW_BITS,
-                BINS,
-                LBIN,
-            )
+                middle, keep = _select_lds_bits(key, live, prefix, keep, hist_smem.slice(0, 1 << A), LOW_BITS + B, A, NUM_WARPS)  # fmt: skip
+                middle, keep = _select_lds_bits(key, live, middle, keep, hist_smem.slice(64, 1 << B), LOW_BITS, B, NUM_WARPS)  # fmt: skip
+            threshold, keep = _select_lds_bits(key, live, middle, keep, hist_smem.slice(128, 1 << C), E, C, NUM_WARPS)  # fmt: skip
+            threshold, keep = _select_lds_bits(key, live, threshold, keep, hist_smem.slice(192, 1 << E), 0, E, NUM_WARPS)  # fmt: skip
             is_above = live & (key > threshold)
             is_tie = live & (key == threshold)
         else:
