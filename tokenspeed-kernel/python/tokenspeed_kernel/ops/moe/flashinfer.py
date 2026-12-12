@@ -2767,9 +2767,11 @@ if platform.is_nvidia:
             platform=current_platform(),
             format_signature=_MXFP4_DOWN_SIGNATURE,
         )
-        tiles = sorted({t for spec in specs for t in spec.traits["route_tile"]})
+        tiles = set()
+        for spec in specs:
+            tiles.update(spec.traits["route_tile"])
         variants = {}
-        for tile_n in tiles:
+        for tile_n in sorted(tiles):
             candidates = _mxfp4_down_candidates(w, hidden, tile_n, activation_type)
             if not candidates:
                 continue
