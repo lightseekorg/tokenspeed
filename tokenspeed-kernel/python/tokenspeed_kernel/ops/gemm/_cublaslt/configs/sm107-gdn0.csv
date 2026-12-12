@@ -1,0 +1,4 @@
+Validator,PT_VERSION,2.14.0
+Validator,CUBLASLT_VERSION,130801
+Validator,CUDA_DEVICE,10.7:NVIDIA VR NVL72
+GemmTunableOp_BFloat16_TN,tn_16480_288_2560_ld_2560_2560_16480,Gemm_Cublaslt_id_66_tile_465_stages_35_splitk_1_red_0_swizzle_0_custom_3_inner_0_cluster_6,0
