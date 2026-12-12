@@ -60,15 +60,20 @@ def separate_activation(partials, output, rows, LIMIT: gl.constexpr, I: gl.const
 
 
 @pytest.mark.parametrize(
-    "schedule,rows,ep,width",
+    "schedule,rows,ep,width,hidden,use_nt",
     [
-        ("small", 8, 1, 512),
-        ("small", 8, 4, 2048),
-        ("large", 64, 1, 512),
-        ("large", 65, 4, 2048),
+        ("small", 8, 1, 512, 4096, False),
+        ("small", 8, 4, 2048, 4096, False),
+        ("large", 64, 1, 512, 4096, False),
+        ("large", 65, 1, 512, 4096, False),
+        ("large", 65, 4, 2048, 4096, False),
+        ("large", 65, 4, 512, 256, True),
+        ("large", 67, 4, 512, 4096, True),
     ],
 )
-def test_producer_matches_quantized_reference(schedule, rows, ep, width):
+def test_producer_matches_quantized_reference(
+    schedule, rows, ep, width, hidden, use_nt
+):
     from test_gluon_fp8_packed_small import _fixture
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import packed_large, packed_small
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
@@ -78,7 +83,7 @@ def test_producer_matches_quantized_reference(schedule, rows, ep, width):
         moe_align_block_size_device,
     )
 
-    x, w13, _, scales, _, ids, weights = _fixture(rows, ep, 0, True, 4096, width)
+    x, w13, _, scales, _, ids, weights = _fixture(rows, ep, 0, True, hidden, width)
     if schedule == "large" and ep == 4:
         ids[:, 0], ids[:, 1] = 0, 1
     block_m = 16 if schedule == "small" else 64
@@ -90,9 +95,14 @@ def test_producer_matches_quantized_reference(schedule, rows, ep, width):
     actual_q = torch.zeros((rows * 8, width), device="cuda", dtype=torch.float8_e4m3fn)
     actual_s = torch.zeros((rows * 8, width // 128), device="cuda")
     options = (
-        {"SPLIT_COUNT": 1}
+        {
+            "SPLIT_COUNT": 1,
+            "compute_units": torch.cuda.get_device_properties(
+                x.device
+            ).multi_processor_count,
+        }
         if schedule == "small"
-        else {"USE_NT": False, "num_stages": 1}
+        else {"USE_NT": use_nt, "num_stages": 1}
     )
     if schedule == "small":
         new = packed_small.gluon_fp8_packed_small_stage1_gfx950
@@ -106,7 +116,7 @@ def test_producer_matches_quantized_reference(schedule, rows, ep, width):
         actual_q,
         actual_s,
         *suffix,
-        K=4096,
+        K=hidden,
         I=width,
         TOPK=8,
         USE_RECIPROCAL=uses_reciprocal(rows * 8 * width // 128),

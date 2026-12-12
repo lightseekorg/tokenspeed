@@ -198,6 +198,9 @@ def test_gpu_stage1_partition_rounding_and_scale_boundaries(
             K=4096,
             I=256,
             TOPK=2,
+            compute_units=torch.cuda.get_device_properties(
+                x.device
+            ).multi_processor_count,
             SPLIT_COUNT=split_count,
             USE_RECIPROCAL=False,
             num_warps=4,

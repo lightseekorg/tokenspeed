@@ -136,6 +136,64 @@ def _stage1_accumulate_k128(
 
 
 @gluon.jit
+def _stage1_load_two_tile_scales(
+    x_scale_ptr,
+    w_scale_ptr,
+    tokens_m,
+    valid_m,
+    scale_base,
+    pid_n,
+    tile,
+    SCALE_STRIDE: gl.constexpr,
+    I: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    MFMA: gl.constexpr,
+):
+    scale: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [1, 4], [0, 1])
+    row: gl.constexpr = gl.SliceLayout(1, MFMA)
+    tokens = gl.convert_layout(tokens_m, gl.SliceLayout(1, scale))
+    valid = gl.convert_layout(valid_m, gl.SliceLayout(1, scale))
+    k_group = gl.arange(0, 4, gl.SliceLayout(0, scale)) + 2 * tile
+    a = gl.amd.cdna3.buffer_load(
+        x_scale_ptr,
+        tokens[:, None] * SCALE_STRIDE + k_group[None, :],
+        valid[:, None],
+        other=0.0,
+    )
+    gate = gl.amd.cdna3.buffer_load(
+        w_scale_ptr,
+        scale_base + pid_n * SCALE_STRIDE + k_group,
+        cache=".cg",
+    )
+    up = gl.amd.cdna3.buffer_load(
+        w_scale_ptr,
+        scale_base + (I // BLOCK_N + pid_n) * SCALE_STRIDE + k_group,
+        cache=".cg",
+    )
+    # Group each pair of K128 products by its original K256 tile.
+    g_e, g_o = gl.split((a * gate[None, :]).reshape([16, 2, 2]))
+    u_e, u_o = gl.split((a * up[None, :]).reshape([16, 2, 2]))
+    g0, g2 = gl.split(g_e)
+    g1, g3 = gl.split(g_o)
+    u0, u2 = gl.split(u_e)
+    u1, u3 = gl.split(u_o)
+    return (
+        (
+            gl.convert_layout(g0, row),
+            gl.convert_layout(g1, row),
+            gl.convert_layout(u0, row),
+            gl.convert_layout(u1, row),
+        ),
+        (
+            gl.convert_layout(g2, row),
+            gl.convert_layout(g3, row),
+            gl.convert_layout(u2, row),
+            gl.convert_layout(u3, row),
+        ),
+    )
+
+
+@gluon.jit
 def _stage1_load_scale_pair(
     x_scale_ptr,
     w_scale_ptr,
@@ -228,7 +286,7 @@ def _small_load_activation(
 
 @gluon.jit(
     launch_metadata=_launch_metadata,
-    do_not_specialize=("num_tokens", "em", "swiglu_limit"),
+    do_not_specialize=("num_tokens", "em", "swiglu_limit", "compute_units"),
 )
 def gluon_fp8_packed_small_stage1_gfx950(
     x_ptr,
@@ -239,10 +297,11 @@ def gluon_fp8_packed_small_stage1_gfx950(
     inter_scale_ptr,
     sorted_ids_ptr,
     sorted_experts_ptr: tl.const,
-    num_valid_ptr,
+    num_valid_ptr: tl.const,
     num_tokens,
     em,
     swiglu_limit,
+    compute_units,
     K: gl.constexpr,
     I: gl.constexpr,
     TOPK: gl.constexpr,
@@ -254,6 +313,7 @@ def gluon_fp8_packed_small_stage1_gfx950(
     BLOCK_K: gl.constexpr = 256
     PAIRED: gl.constexpr = SPLIT_COUNT == 1
     TILES: gl.constexpr = K // (BLOCK_K * SPLIT_COUNT)
+    LOAD_TWO_TILE_SCALES: gl.constexpr = PAIRED and TILES >= 4
     gl.static_assert(
         SPLIT_COUNT == 1 or SPLIT_COUNT == 2 or SPLIT_COUNT == 4 or SPLIT_COUNT == 8
     )
@@ -261,8 +321,22 @@ def gluon_fp8_packed_small_stage1_gfx950(
     gl.static_assert(I % 128 == 0)
     if PAIRED:
         pid = gl.program_id(0)
-        pid_n = pid % (I // BLOCK_N)
-        pid_m = pid // (I // BLOCK_N)
+        num_valid_rows = gl.load(num_valid_ptr)
+        active_tiles = num_valid_rows // BLOCK_M * (I // BLOCK_N)
+        # Visit experts first for sparse, single-M-tile batches when work
+        # exceeds the compute-unit count. Smaller grids keep column-first order.
+        if (
+            num_tokens <= BLOCK_M
+            and num_valid_rows >= 4 * num_tokens * TOPK
+            and active_tiles > compute_units
+        ):
+            num_n: gl.constexpr = I // BLOCK_N
+            num_m = gl.num_programs(0) // num_n
+            pid_m = pid % num_m
+            pid_n = pid // num_m
+        else:
+            pid_n = pid % (I // BLOCK_N)
+            pid_m = pid // (I // BLOCK_N)
         first_tile = 0
     else:
         pid_n = gl.program_id(0)
@@ -313,46 +387,63 @@ def gluon_fp8_packed_small_stage1_gfx950(
     scale_stride: gl.constexpr = K // 128
     scale_base = expert * (2 * I // BLOCK_N) * scale_stride
     gl.static_assert(K >= 512 and K % 512 == 0)
-    (
-        gate_scale_cur0,
-        gate_scale_cur1,
-        up_scale_cur0,
-        up_scale_cur1,
-    ) = _stage1_load_scale_pair(
-        x_scale_ptr,
-        w_scale_ptr,
-        scale_tokens,
-        scale_valid,
-        scale_base,
-        pid_n,
-        first_tile,
-        scale_stride,
-        I,
-        BLOCK_N,
-        scale_layout,
-        mfma,
-        PAIRED,
-    )
-    (
-        gate_scale_next0,
-        gate_scale_next1,
-        up_scale_next0,
-        up_scale_next1,
-    ) = _stage1_load_scale_pair(
-        x_scale_ptr,
-        w_scale_ptr,
-        scale_tokens,
-        scale_valid,
-        scale_base,
-        pid_n,
-        first_tile + 1,
-        scale_stride,
-        I,
-        BLOCK_N,
-        scale_layout,
-        mfma,
-        PAIRED,
-    )
+    if LOAD_TWO_TILE_SCALES:
+        current, following = _stage1_load_two_tile_scales(
+            x_scale_ptr,
+            w_scale_ptr,
+            tokens_m,
+            valid_m,
+            scale_base,
+            pid_n,
+            first_tile,
+            scale_stride,
+            I,
+            BLOCK_N,
+            mfma,
+        )
+        gate_scale_cur0, gate_scale_cur1, up_scale_cur0, up_scale_cur1 = current
+        gate_scale_next0, gate_scale_next1, up_scale_next0, up_scale_next1 = following
+    else:
+        (
+            gate_scale_cur0,
+            gate_scale_cur1,
+            up_scale_cur0,
+            up_scale_cur1,
+        ) = _stage1_load_scale_pair(
+            x_scale_ptr,
+            w_scale_ptr,
+            scale_tokens,
+            scale_valid,
+            scale_base,
+            pid_n,
+            first_tile,
+            scale_stride,
+            I,
+            BLOCK_N,
+            scale_layout,
+            mfma,
+            PAIRED,
+        )
+        (
+            gate_scale_next0,
+            gate_scale_next1,
+            up_scale_next0,
+            up_scale_next1,
+        ) = _stage1_load_scale_pair(
+            x_scale_ptr,
+            w_scale_ptr,
+            scale_tokens,
+            scale_valid,
+            scale_base,
+            pid_n,
+            first_tile + 1,
+            scale_stride,
+            I,
+            BLOCK_N,
+            scale_layout,
+            mfma,
+            PAIRED,
+        )
     a_rows = safe_tokens_a[:, None] * K
     a_first = _small_load_activation(
         x_ptr, a_rows, ka[None, :], first_tile * BLOCK_K, not PAIRED
@@ -382,27 +473,27 @@ def gluon_fp8_packed_small_stage1_gfx950(
             a_after = _small_load_activation(
                 x_ptr, a_rows, ka[None, :], (tile + 2) * BLOCK_K, not PAIRED
             )
-            if PAIRED:
+            if LOAD_TWO_TILE_SCALES:
+                if half == 0:
+                    after_scales = _stage1_load_two_tile_scales(
+                        x_scale_ptr,
+                        w_scale_ptr,
+                        tokens_m,
+                        valid_m,
+                        scale_base,
+                        pid_n,
+                        tile + 2,
+                        scale_stride,
+                        I,
+                        BLOCK_N,
+                        mfma,
+                    )
                 (
                     gate_scale_after0,
                     gate_scale_after1,
                     up_scale_after0,
                     up_scale_after1,
-                ) = _stage1_load_scale_pair(
-                    x_scale_ptr,
-                    w_scale_ptr,
-                    scale_tokens,
-                    scale_valid,
-                    scale_base,
-                    pid_n,
-                    tile + 2,
-                    scale_stride,
-                    I,
-                    BLOCK_N,
-                    scale_layout,
-                    mfma,
-                    PAIRED,
-                )
+                ) = after_scales[half]
             gate_acc, up_acc = _stage1_accumulate_k128(
                 a_dot_cur0,
                 gate_cur0,
@@ -463,7 +554,7 @@ def gluon_fp8_packed_small_stage1_gfx950(
             )
             gate_scale_cur0, gate_scale_cur1 = gate_scale_next0, gate_scale_next1
             up_scale_cur0, up_scale_cur1 = up_scale_next0, up_scale_next1
-            if not PAIRED:
+            if not LOAD_TWO_TILE_SCALES:
                 (
                     gate_scale_after0,
                     gate_scale_after1,
@@ -697,6 +788,7 @@ def gluon_fp8_packed_small_stage2_gfx950(
     BLOCK_M: gl.constexpr = 16
     BLOCK_N: gl.constexpr = 128
     BLOCK_K: gl.constexpr = 256
+    CHUNK_K: gl.constexpr = 2 * BLOCK_K
     pid = gl.program_id(0)
     pid_n = pid % (N // BLOCK_N)
     pid_m = pid // (N // BLOCK_N)
@@ -716,7 +808,7 @@ def gluon_fp8_packed_small_stage2_gfx950(
     load_a: gl.constexpr = gl.BlockedLayout([1, 16], [4, 16], [4, 1], [1, 0])
     load_b: gl.constexpr = _fp8_weight_n16k32_carrier_layout()
     shared_a: gl.constexpr = gl.SwizzledSharedLayout(16, 2, 8, [1, 0])
-    a_smem = gl.allocate_shared_memory(gl.uint8, [BLOCK_M, BLOCK_K], shared_a)
+    a_smem = gl.allocate_shared_memory(gl.uint8, [BLOCK_M, CHUNK_K], shared_a)
 
     rows_a = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, load_a))
     ids_a = gl.load(sorted_ids_ptr + rows_a, rows_a < em, other=num_tokens)
@@ -725,7 +817,7 @@ def gluon_fp8_packed_small_stage2_gfx950(
     valid_a = tokens_a < num_tokens
     safe_tokens_a = gl.where(valid_a, tokens_a, 0)
     safe_slots_a = gl.where(valid_a, slots_a, 0)
-    ka = gl.arange(0, BLOCK_K, gl.SliceLayout(0, load_a))
+    ka = gl.arange(0, CHUNK_K, gl.SliceLayout(0, load_a))
     packed_index = gl.arange(0, 16384, load_b)
     packed_offsets = (pid_n * 8 + packed_index // 2048) * (K * 16) + packed_index % 2048
     packed_offsets = gl.multiple_of(packed_offsets, 16)
@@ -747,64 +839,53 @@ def gluon_fp8_packed_small_stage2_gfx950(
     a_offsets = gl.max_contiguous(gl.multiple_of(a_offsets, [1, 16]), [1, 16])
     acc = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, mfma)
 
-    # Invalid padded routes use the safe row zero; their scales/output masks
-    # remain zero. An unmasked contiguous transfer retains K16 vectors.
+    # Retain the K256 weight stream and stage two activation tiles together.
+    gl.static_assert(K >= 256 and K % 256 == 0)
     a_base = gl.multiple_of(inter_ptr, 16)
-    a_first = gl.load(a_base + a_offsets)
-    b0, b1 = _stage2_load_packed_b(weight_base, packed_offsets, 0)
-    scale_a, scale_b = _stage2_load_scales(
-        inter_scale_ptr,
-        w_scale_ptr,
-        scale_rows,
-        scale_valid,
-        scale_base,
-        0,
-        K,
-        scale_layout,
-    )
-    a_smem.store(a_first)
-    a_next = gl.load(a_base + a_offsets + BLOCK_K)
-    next_scale_a, next_scale_b = _stage2_load_scales(
-        inter_scale_ptr,
-        w_scale_ptr,
-        scale_rows,
-        scale_valid,
-        scale_base,
-        1,
-        K,
-        scale_layout,
-    )
-    gl.barrier()
-    a0 = a_smem.slice(0, 128, 1).load(dot_a).to(gl.float8e4nv, bitcast=True)
-    a1 = a_smem.slice(128, 128, 1).load(dot_a).to(gl.float8e4nv, bitcast=True)
-
-    for tile in gl.static_range(K // BLOCK_K - 1):
-        next_b0, next_b1 = _stage2_load_packed_b(weight_base, packed_offsets, tile + 1)
-        gl.barrier()
-        a_smem.store(a_next)
-        if tile + 2 < K // BLOCK_K:
-            a_after = gl.load(a_base + a_offsets + (tile + 2) * BLOCK_K)
-            after_scale_a, after_scale_b = _stage2_load_scales(
+    for group in gl.static_range((K + CHUNK_K - 1) // CHUNK_K):
+        a_chunk = gl.load(
+            a_base + a_offsets + group * CHUNK_K,
+            mask=group * CHUNK_K + ka[None, :] < K,
+            other=0,
+        )
+        a_smem.store(a_chunk)
+        b0, b1 = _stage2_load_packed_b(weight_base, packed_offsets, group * 2)
+        scale_a, scale_b = _stage2_load_scales(
+            inter_scale_ptr,
+            w_scale_ptr,
+            scale_rows,
+            scale_valid,
+            scale_base,
+            group * 2,
+            K,
+            scale_layout,
+        )
+        if group * 2 + 1 < K // BLOCK_K:
+            next_b0, next_b1 = _stage2_load_packed_b(
+                weight_base, packed_offsets, group * 2 + 1
+            )
+            next_scale_a, next_scale_b = _stage2_load_scales(
                 inter_scale_ptr,
                 w_scale_ptr,
                 scale_rows,
                 scale_valid,
                 scale_base,
-                tile + 2,
+                group * 2 + 1,
                 K,
                 scale_layout,
             )
-        acc = _stage2_accumulate(a0, a1, b0, b1, scale_a, scale_b, acc, mfma)
         gl.barrier()
         a0 = a_smem.slice(0, 128, 1).load(dot_a).to(gl.float8e4nv, bitcast=True)
         a1 = a_smem.slice(128, 128, 1).load(dot_a).to(gl.float8e4nv, bitcast=True)
-        b0, b1 = next_b0, next_b1
-        scale_a, scale_b = next_scale_a, next_scale_b
-        if tile + 2 < K // BLOCK_K:
-            a_next = a_after
-            next_scale_a, next_scale_b = after_scale_a, after_scale_b
-
-    acc = _stage2_accumulate(a0, a1, b0, b1, scale_a, scale_b, acc, mfma)
+        acc = _stage2_accumulate(a0, a1, b0, b1, scale_a, scale_b, acc, mfma)
+        if group * 2 + 1 < K // BLOCK_K:
+            a2 = a_smem.slice(256, 128, 1).load(dot_a).to(gl.float8e4nv, bitcast=True)
+            a3 = a_smem.slice(384, 128, 1).load(dot_a).to(gl.float8e4nv, bitcast=True)
+            acc = _stage2_accumulate(
+                a2, a3, next_b0, next_b1, next_scale_a, next_scale_b, acc, mfma
+            )
+        if group + 1 < (K + CHUNK_K - 1) // CHUNK_K:
+            gl.barrier()
     route_weight = gl.load(sorted_weights_ptr + rows_m, rows_m < em, other=0.0)
     value = acc * route_weight[:, None]
     out_layout: gl.constexpr = gl.BlockedLayout([1, 2], [16, 4], [1, 4], [1, 0])

@@ -215,6 +215,7 @@ def launch_gluon_fp8_packed_moe_gfx950(
             K=hidden_size,
             I=intermediate_size,
             TOPK=topk,
+            compute_units=compute_units,
             SPLIT_COUNT=split_count,
             USE_RECIPROCAL=use_reciprocal,
             num_warps=4,
@@ -250,7 +251,7 @@ def launch_gluon_fp8_packed_moe_gfx950(
             )
 
             stage1 = gluon_fp8_packed_small_stage1_gfx950
-            stage1_options = {"SPLIT_COUNT": 1}
+            stage1_options = {"SPLIT_COUNT": 1, "compute_units": compute_units}
         stage1[(triton.cdiv(em, block_m) * (intermediate_size // 128),)](
             x_fp8.view(torch.uint8),
             x_scales,
