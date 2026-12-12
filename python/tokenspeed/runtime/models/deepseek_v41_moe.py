@@ -700,21 +700,55 @@ class DeepseekV4MoE(nn.Module):
         input_ids: torch.Tensor,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
-        split_shared: bool,
         out: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         """Write the routed + shared sum into out when supplied.
 
-        The following all-reduce can read this memory in place. With
-        ``split_shared`` the routed and shared outputs return unsummed, as
-        ``(routed, shared)``, for a reduction that adds them itself; a layer
-        without a separate shared output returns its single tensor.
-        ``split_shared`` and ``out`` are mutually exclusive.
+        The following all-reduce can read this memory in place.
         """
-        if split_shared and out is not None:
-            raise ValueError("split_shared returns the MoE outputs without out")
+        output, _ = self._forward_normal(
+            hidden_states,
+            input_ids,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            False,
+            out,
+        )
+        return output
+
+    def forward_normal_split(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """forward_normal's routed and shared outputs, unsummed.
+
+        For a reduction that adds them itself. The shared output is None for
+        a layer without a separate one.
+        """
+        return self._forward_normal(
+            hidden_states,
+            input_ids,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            True,
+            None,
+        )
+
+    def _forward_normal(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+        split_shared: bool,
+        out: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return (routed, shared) with ``split_shared``, else (sum, None)."""
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
-            return hidden_states if out is None else out.copy_(hidden_states)
+            return (hidden_states if out is None else out.copy_(hidden_states)), None
         with nvtx_range("moe_select_experts"):
             topk_output = self._compute_topk_output(hidden_states, input_ids)
         # The deferred finalize adds the shared expert, which split_shared keeps apart.
@@ -750,12 +784,10 @@ class DeepseekV4MoE(nn.Module):
                 enable_pdl=pdl_enabled(),
                 hidden_dim=hidden_states.shape[-1],
             )
-            return result if out is None else out.copy_(result)
-        if shared is None:
-            return routed if out is None else out.copy_(routed)
-        if split_shared:
-            return routed, shared
-        return torch.add(routed, shared, out=out)
+            return (result if out is None else out.copy_(result)), None
+        if shared is None or split_shared:
+            return (routed if out is None else out.copy_(routed)), shared
+        return torch.add(routed, shared, out=out), None
 
     def forward(
         self,
@@ -788,10 +820,5 @@ class DeepseekV4MoE(nn.Module):
         if staging is not None or x_quantized is not None or gate_rows is not None:
             raise ValueError("Pre-staged MoE inputs require MegaMoE")
         return self.forward_normal(
-            hidden_states,
-            input_ids,
-            num_global_tokens,
-            max_num_tokens_per_gpu,
-            False,
-            out,
+            hidden_states, input_ids, num_global_tokens, max_num_tokens_per_gpu, out
         )

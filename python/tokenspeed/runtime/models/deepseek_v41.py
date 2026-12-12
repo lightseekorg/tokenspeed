@@ -4738,7 +4738,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         staging: MegaMoEStagingBuffers | None,
         x_quantized=None,
         gate_rows=None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """MoE output after its communication.
 
         With defer_reduce, the pending plain all-reduce over the MoE TPxEP
@@ -4747,9 +4747,9 @@ class DeepseekV41DecoderLayer(nn.Module):
 
         Returns:
             The MoE output. With a deferred reduction that fuses into the HC
-            post (defers_all_reduce_to_mhc_post), a layer with a shared expert returns
-            the unreduced ``(routed, shared)`` instead, which that reduction
-            adds itself.
+            post (defers_all_reduce_to_mhc_post), the unreduced
+            ``(routed, shared)`` instead (forward_normal_split), which that
+            reduction adds itself; ``shared`` is None without a shared expert.
         """
         ctx = self._ffn_context(ctx)
         # Fused EP returns this rank's rows, including an empty tensor on idle
@@ -4795,17 +4795,17 @@ class DeepseekV41DecoderLayer(nn.Module):
             x = self.comm_manager.pre_mlp_comm(x, ctx)
         total, maximum = self.comm_manager.get_num_tokens(ctx)
         all_reduced = self.comm_manager.moe_output_all_reduced(ctx)
+        if defer_reduce and all_reduced and defers_all_reduce_to_mhc_post():
+            # The deferred fused reduction reads the routed and shared outputs
+            # from ordinary memory and adds them itself (V41HCPost.addend).
+            # Expert-owned communication (MegaMoE) returned above.
+            return self.ffn.forward_normal_split(x, image_mask, total, maximum)
         target = None
         if x.shape[0] and all_reduced:
             # The routed + shared sum lands where the all-reduce reads it.
             target = _all_reduce_output(
                 tuple(x.shape), x, self.comm_manager.mapping.moe.tp_ep_group
             )
-        if defer_reduce and all_reduced and defers_all_reduce_to_mhc_post():
-            # The deferred fused reduction reads the routed and shared outputs
-            # and adds them itself (V41HCPost.addend). Expert-owned
-            # communication (MegaMoE) returned above, so forward_normal runs.
-            return self.ffn.forward_normal(x, image_mask, total, maximum, True)
         x = self.ffn(
             x, image_mask, total, maximum, ctx=None, comm_manager=None, out=target
         )

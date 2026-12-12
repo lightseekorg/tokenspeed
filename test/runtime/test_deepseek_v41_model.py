@@ -300,11 +300,10 @@ class _DenseFFN(nn.Module):
         assert out is None and staging is None
         return F.linear(F.silu(x.float()).to(x.dtype), self.weight)
 
-    def forward_normal(
-        self, x, input_ids, num_global_tokens, max_num_tokens_per_gpu, split_shared
+    def forward_normal_split(
+        self, x, input_ids, num_global_tokens, max_num_tokens_per_gpu
     ):
-        # No shared expert: the split result is the single output.
-        return F.linear(F.silu(x.float()).to(x.dtype), self.weight)
+        return F.linear(F.silu(x.float()).to(x.dtype), self.weight), None
 
     def mega_moe_staging_buffers(self, num_tokens):
         return None
