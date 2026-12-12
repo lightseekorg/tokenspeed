@@ -103,6 +103,7 @@ def _register_flashinfer_trtllm_dsa(
     qk_nope_head_dim: frozenset[int],
     qk_rope_head_dim: frozenset[int],
     topk: frozenset[int],
+    features: frozenset[str],
     return_lse: frozenset[bool] = frozenset({False}),
 ):
     return register_kernel(
@@ -110,6 +111,7 @@ def _register_flashinfer_trtllm_dsa(
         mode,
         name=name,
         solution="flashinfer_trtllm",
+        features=set(features),
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
             vendors=frozenset({"nvidia"}),
@@ -414,6 +416,7 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({128, 192}),
         qk_rope_head_dim=frozenset({64}),
         topk=frozenset({512, 1024, 2048}),
+        features=frozenset(),
         return_lse=frozenset({False, True}),
     )
     def flashinfer_trtllm_dsa_decode(**kwargs) -> torch.Tensor:
@@ -426,6 +429,7 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({256}),
         qk_rope_head_dim=frozenset({0}),
         topk=frozenset({2051}),
+        features=frozenset(),
     )
     def flashinfer_trtllm_nope_dsa_decode(**kwargs) -> torch.Tensor:
         return _flashinfer_trtllm_dsa_impl(**kwargs)
@@ -437,6 +441,8 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({128, 192}),
         qk_rope_head_dim=frozenset({64}),
         topk=frozenset({512, 1024, 2048}),
+        # One read of a row's selected KV serves all its heads (MQA latent).
+        features=frozenset({"row_shard"}),
         return_lse=frozenset({False, True}),
     )
     def flashinfer_trtllm_dsa_prefill(**kwargs) -> torch.Tensor:
@@ -449,6 +455,7 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({256}),
         qk_rope_head_dim=frozenset({0}),
         topk=frozenset({2051}),
+        features=frozenset(),
     )
     def flashinfer_trtllm_nope_dsa_prefill(**kwargs) -> torch.Tensor:
         return _flashinfer_trtllm_dsa_impl(**kwargs)

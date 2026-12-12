@@ -124,7 +124,18 @@ pure extend; `None` otherwise). The one leaf that attends a shard — GPU DSA
 prefix-chunk gathers by page owner the same way. On a pure KVP extend the
 GPU DSA leaf also bounds the index pages any rank owns from it
 (`max_owned_index_pages`), so its indexer tiles span that owned width with the
-same plan on every rank. No default values: the runner
+same plan on every rank. Where the leaf prefills over gathered histories
+(`dsa_kvp_history_prefill`), it plans a pure KVP extend from the same host
+mirror instead: every rank gathers each request group's history pages from
+their owners into a fixed workspace, each rank attending every row with its
+own heads. Where the registry's sparse prefill core declares `row_shard`
+(one read of a row's selected KV serves all its heads;
+`dsa_kvp_history_rows_sharded`), each rank instead scores and attends only
+its share of each group's rows with every rank's heads, and hands the heads
+back. That arm's workspace holds `min(context_len, 128k)` tokens, and a
+group's gather takes the group size times its busiest owner's page count, so
+an extend takes it only if every request's owner-padded gather fits
+(`_history_fits_workspace`); otherwise it keeps the sharded arm. No default values: the runner
 passes the `[:num_extends]` slices of its input buffers on every call (the
 idle replay passes the empty `[:0]` slices), so a node that reads a field
 can never see a silently-defaulted one. This is deliberate — a `= False`

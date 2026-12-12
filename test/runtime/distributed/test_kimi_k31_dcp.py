@@ -22,8 +22,10 @@
 
 Each rank runs one real K3.1 DSA layer as a rank of a KVP 2 group that is
 also its attention-TP group: the full-attention blocks, and with them the
-index keys, are dealt across the two ranks, so every selection and attention
-step exchanges candidates and partials over NCCL.
+index keys, are dealt across the two ranks. A decode step exchanges
+candidates and partials over NCCL; a prefill whose history fits the gather
+workspace (``dsa_kvp_history_prefill``) gathers it from its owners instead,
+and a longer one takes the sharded arm too.
 """
 
 import sys

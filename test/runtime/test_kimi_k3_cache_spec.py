@@ -216,15 +216,23 @@ def test_speculative_verify_workspace_is_reserved_outside_the_arena(
 
 
 def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
-    """Kimi-K3.1 over KVP pages on AMD (a prefill over gathered histories,
-    ``dsa_kvp_history_prefill``): the recipe plans the DSA history gather
-    workspace beside the KDA verify staging, and alone on a prefill-only
-    engine; off AMD or in a bitwise envelope the verify staging alone."""
+    """Kimi-K3.1 over KVP pages on AMD or NVIDIA (a prefill over gathered
+    histories, ``dsa_kvp_history_prefill``): the recipe plans the DSA history
+    gather workspace beside the KDA verify staging, and alone on a
+    prefill-only engine; elsewhere or in a bitwise envelope the verify
+    staging alone. Where the registry's sparse prefill core declares
+    ``row_shard`` (``dsa_kvp_history_rows_sharded``) the workspace holds at
+    most ``DSA_KVP_HISTORY_TOKENS`` of history; elsewhere one whole history.
+    The registry is stood in for by one core with and one without the
+    feature."""
     from dataclasses import replace
     from types import SimpleNamespace
 
+    from tokenspeed_kernel.selection import NoKernelFoundError
+
     from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs
     from tokenspeed.runtime.layers.attention.configs.dsa import (
+        DSA_KVP_HISTORY_TOKENS,
         dsa_history_gather_workspace_bytes,
     )
     from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -248,15 +256,46 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
         ),
     )
 
-    def on(is_amd: bool) -> None:
+    def on(is_amd: bool, is_nvidia: bool = False, row_shard: bool = False) -> None:
         monkeypatch.setattr(
-            dsa_configs, "current_platform", lambda: SimpleNamespace(is_amd=is_amd)
+            dsa_configs,
+            "current_platform",
+            lambda: SimpleNamespace(is_amd=is_amd, is_nvidia=is_nvidia),
         )
+
+        def select(family, mode, signature, *, traits, features=None):
+            assert (family, mode, traits["return_lse"]) == (
+                "attention",
+                "dsa_prefill",
+                False,
+            )
+            if features and not row_shard:
+                raise NoKernelFoundError("no core declares row_shard")
+            return SimpleNamespace(name="core")
+
+        monkeypatch.setattr(dsa_configs, "select_kernel", select)
 
     on(False)
     verify = recipe.workspace_bytes()
     assert verify > 0
+    long_context = replace(recipe.attn_config, context_len=4 * DSA_KVP_HISTORY_TOKENS)
+    on(False, is_nvidia=True, row_shard=True)
+    assert dsa_configs.dsa_kvp_history_rows_sharded(recipe.attn_config)
+    capped = dsa_history_gather_workspace_bytes(
+        long_context, max_model_len=4 * DSA_KVP_HISTORY_TOKENS
+    )
+    assert capped == dsa_history_gather_workspace_bytes(
+        recipe.attn_config, max_model_len=DSA_KVP_HISTORY_TOKENS
+    )
+    assert recipe.workspace_bytes() > verify
     on(True)
+    assert not dsa_configs.dsa_kvp_history_rows_sharded(recipe.attn_config)
+    assert (
+        dsa_history_gather_workspace_bytes(
+            long_context, max_model_len=4 * DSA_KVP_HISTORY_TOKENS
+        )
+        == 4 * capped
+    )
     history = dsa_history_gather_workspace_bytes(
         recipe.attn_config, max_model_len=recipe.attn_config.context_len
     )
