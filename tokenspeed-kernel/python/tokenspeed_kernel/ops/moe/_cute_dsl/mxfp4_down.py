@@ -151,6 +151,12 @@ class Mxfp4DownKernel:
         self.shared_storage: type | None = None
 
     def _setup(self) -> None:
+        """Build the CuTe MMA and layout state while ``__call__`` traces.
+
+        Sets ``tiled_mma``, the staged shared-memory layouts of the weights, the
+        FC1 rows and both scale operands, the scales' TMEM layouts and
+        ``num_sfa_tmem_cols``.
+        """
         operands = (
             cutlass.Float4E2M1FN,
             cutlass.Float8E4M3FN,
