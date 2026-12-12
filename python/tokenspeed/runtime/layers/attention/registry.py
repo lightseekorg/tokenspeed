@@ -1638,7 +1638,7 @@ def create_attn_components(
         logging.DEBUG if probe_batch_rows is not None else logging.INFO,
         f"Cache resident: pp_rank={server_args.mapping.pp_rank}, "
         f"window={layer_ownership.resident_cache_window}, "
-        f"parent_bytes={spec.memory_plan.arena_bytes // (spec.memory_plan.num_lcm_blocks + 1)}, "
+        f"parent_bytes={sum(plane.bytes_per_lcm_block for plane in spec.memory_plan.planes)}, "
         f"parents={spec.memory_plan.num_lcm_blocks}, "
         f"local_limit={cache_setup.local_parent_limit}, "
         f"agreed_limit={cache_setup.agreed_parent_limit}, "

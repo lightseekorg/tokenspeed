@@ -62,6 +62,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
     compute_offload_capacity,
+    independent_offload_page_counts,
     plan_cache_storage,
 )
 
@@ -169,9 +170,12 @@ class CacheRecipe(ABC):
                 "num_lcm_blocks: resident memory limits are owned by the runtime"
             )
         specs = tuple(spec for spec, _ in groups)
+        policy = self.offload_policy()
+        independent_ids = () if policy is None else policy.independent_group_ids
         probe_parents = None
         if self.probe_batch_rows is not None:
             probe_parents = max(
+                1,
                 self.probe_batch_rows,
                 self.parents_needed(layout, 1),
                 sum(
@@ -180,9 +184,9 @@ class CacheRecipe(ABC):
                         // (packing * self._shard_counts[group_id])
                     )
                     for group_id, packing in layout.group_packing
+                    if group_id not in independent_ids
                 ),
             )
-        policy = self.offload_policy()
         offload = (
             None
             if policy is None
@@ -194,12 +198,16 @@ class CacheRecipe(ABC):
                     self.attn_config.max_resident_requests
                 ).capacity
                 * (policy.hot_tokens + policy.reserved_tokens),
+                require_registered_host=bool(
+                    getattr(self.server_args, "enable_memory_saver", False)
+                ),
             )
         )
         offload_device = None if offload is None else self.attn_config.device
         unit = layout.bind(1).narrow_to_layers(*resident_cache_window)
         workspace_bytes = self.workspace_bytes()
         local_limit, error = 0, None
+        independent_counts = {}
         try:
             if offload is not None:
                 # Offload policies currently bind complete model field sets.
@@ -207,18 +215,53 @@ class CacheRecipe(ABC):
                 # as if they were resident-only allocations.
                 if unit.fields != layout.fields:
                     raise ValueError("PP offload requires stage-local storage policies")
+                independent_counts = independent_offload_page_counts(layout, offload)
+                if probe_parents is not None and independent_counts:
+                    # Validate the full host budget above, then size the throwaway
+                    # probe arena to its fabricated batch instead of mapping and
+                    # registering the full serving Host pool twice at startup.
+                    probe_independent_pages = 1 + max(
+                        1,
+                        self.probe_batch_rows,
+                        self.scheduler_limits.max_resident_requests,
+                    )
+                    independent_counts = {
+                        group_id: min(pages, probe_independent_pages)
+                        for group_id, pages in independent_counts.items()
+                    }
+                elif self.token_limit is not None and independent_counts:
+                    model = capacity_model(
+                        self._group_specs,
+                        prefix_granularity=layout.prefix_granularity,
+                        virtual_packing={
+                            group_id: packing * self._shard_counts[group_id]
+                            for group_id, packing in layout.group_packing
+                        },
+                        limits=self.scheduler_limits,
+                        independent_group_ids=self.independent_group_ids,
+                    )
+                    group_pages = model.concurrent_group_pages(
+                        max_total_tokens=self.token_limit,
+                        max_context_len=self.scheduler_limits.max_context_len,
+                    )
+                    group_indices = {
+                        spec.group_id: idx for idx, spec in enumerate(self._group_specs)
+                    }
+                    independent_counts = {
+                        group_id: min(
+                            pages, max(2, 1 + group_pages[group_indices[group_id]])
+                        )
+                        for group_id, pages in independent_counts.items()
+                    }
                 local_limit, offload = compute_offload_capacity(
                     layout,
                     specs,
                     offload=offload,
                     device_budget_bytes=self.cache_budget_bytes - workspace_bytes,
-                    max_lcm_blocks=self._capped_parents(
-                        self.parent_id_limit(layout),
-                        parent_tokens=self._max_packing(layout)
-                        * layout.prefix_granularity,
-                    ),
+                    max_lcm_blocks=self.parent_id_limit(layout),
                     probe_lcm_blocks=probe_parents,
                     device=offload_device,
+                    independent_group_page_counts=independent_counts,
                 )
             elif probe_parents is not None:
                 local_limit = probe_parents
@@ -235,12 +278,14 @@ class CacheRecipe(ABC):
         capacity = synchronize_capacity(local_limit, error)
         num_lcm_blocks = (
             self.select_num_lcm_blocks(layout, max_lcm_blocks=capacity)
-            if offload is None and self.probe_batch_rows is None
+            if self.probe_batch_rows is None
             else capacity
         )
         if not 1 <= num_lcm_blocks <= capacity:
             raise ValueError("recipe capacity must fit the agreed parent limit")
-        memory_plan = layout.bind(num_lcm_blocks)
+        memory_plan = layout.bind(
+            num_lcm_blocks, independent_group_page_counts=independent_counts
+        )
         storage_plan = plan_cache_storage(
             memory_plan, specs, offload=offload, device=offload_device
         )
@@ -525,6 +570,8 @@ class CacheRecipe(ABC):
         specs = {spec.group_id: spec for spec in self._group_specs}
         packing = dict(layout.group_packing)
         for field in layout.fields:
+            if field.group_id in self.independent_group_ids:
+                continue
             spec = specs[field.group_id]
             if not uses_atom_pages(spec, field.field_id):
                 continue
@@ -649,6 +696,7 @@ class CacheRecipe(ABC):
                 for group_id, packing in layout.group_packing
             },
             limits=self.scheduler_limits,
+            independent_group_ids=self.independent_group_ids,
         )
         return model.lcm_blocks_needed_for(
             model.concurrent_group_pages(
@@ -684,6 +732,11 @@ class CacheRecipe(ABC):
         return low
 
     @cached_property
+    def independent_group_ids(self) -> tuple[str, ...]:
+        policy = self.offload_policy()
+        return () if policy is None else policy.independent_group_ids
+
+    @cached_property
     def _group_specs(self) -> tuple[CacheGroupSpec, ...]:
         return tuple(spec for spec, _ in self.groups())
 
@@ -694,8 +747,12 @@ class CacheRecipe(ABC):
     def _max_packing(self, layout: CacheLayout) -> int:
         """Virtual CacheBlocks per parent of the most finely packed group."""
         return max(
-            count * self._shard_counts[group_id]
-            for group_id, count in layout.group_packing
+            (
+                count * self._shard_counts[group_id]
+                for group_id, count in layout.group_packing
+                if group_id not in self.independent_group_ids
+            ),
+            default=1,
         )
 
     # ------------------------------------------------------------------

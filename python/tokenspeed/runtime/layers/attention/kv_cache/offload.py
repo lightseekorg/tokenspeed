@@ -20,7 +20,9 @@
 
 """Arena-owned KV offloading: authoritative Host rows and GPU compute buffers."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+from dataclasses import fields as dataclass_fields
 
 import torch
 from tokenspeed_kernel.ops.kvcache.offload import (
@@ -39,6 +41,18 @@ from tokenspeed.runtime.layers.attention.kv_cache.offload_config import (
 
 _INVALID_INDEX_FIELDS = frozenset(
     {"keys", "miss_ids", "miss_dst", "indices", "current_full", "accepted_full"}
+)
+_ZERO_METADATA_FIELDS = frozenset(
+    {
+        "seeded",
+        "entry_dest",
+        "hash_keys",
+        "hash_owners",
+        "slot_order",
+        "free_counts",
+        "miss_counts",
+        "current_hot",
+    }
 )
 
 
@@ -94,6 +108,21 @@ class OffloadField:
         return sum(t.nbytes for t in self.device_buffers)
 
 
+_OFFLOAD_DEVICE_TENSOR_FIELDS = frozenset(
+    f.name
+    for f in dataclass_fields(OffloadField)
+    if f.type is torch.Tensor and f.name != "host"
+)
+_CLEAR_COVERED_DEVICE_FIELDS = (
+    frozenset({"device", "lru_slots"}) | _INVALID_INDEX_FIELDS | _ZERO_METADATA_FIELDS
+)
+if _CLEAR_COVERED_DEVICE_FIELDS != _OFFLOAD_DEVICE_TENSOR_FIELDS:
+    raise AssertionError(
+        "OffloadField clear() coverage mismatch: "
+        f"{sorted(_OFFLOAD_DEVICE_TENSOR_FIELDS ^ _CLEAR_COVERED_DEVICE_FIELDS)}"
+    )
+
+
 class SparseKVOffload:
     """Load selected Host KV and write accepted GPU rows back to history."""
 
@@ -109,6 +138,7 @@ class SparseKVOffload:
         self.batch_size = 0
         self.execution_stream: torch.cuda.Stream | None = None
 
+        validated = []
         for workspace in workspaces:
             name = workspace.field_id
             host = arena.field(name)
@@ -118,29 +148,48 @@ class SparseKVOffload:
                 or not host.is_contiguous()
             ):
                 raise ValueError("offloaded fields require contiguous pinned host rows")
+            validated.append((name, workspace, host))
 
-            # Initialize index buffers with the invalid-row sentinel.
-            metadata = {
-                key: torch.full(
-                    (count,),
-                    -1 if key in _INVALID_INDEX_FIELDS else 0,
-                    dtype=(
-                        torch.int64 if metadata_element_size(key) == 8 else torch.int32
-                    ),
-                    device=arena.device,
-                )
-                for key, count in workspace.metadata
-            }
-            self.fields[name] = OffloadField(
-                host=host,
-                device=torch.zeros(
-                    (workspace.device_rows, *workspace.row_shape),
-                    dtype=host.dtype,
-                    device=arena.device,
-                ),
-                **metadata,
-                ready=torch.cuda.Event(),
+        # Persistent hot KV and residency metadata belong to the kv_cache
+        # memory-saver pool so sleep releases them and wake remaps them at the
+        # same virtual addresses; keep ephemeral warmup tensors outside.
+        memory_saver = getattr(arena, "memory_saver_adapter", None)
+        kv_region = (
+            memory_saver.kv_cache_region(
+                device=arena.device,
+                has_device_regions=True,
+                enable_cpu_backup=False,
             )
+            if memory_saver is not None and validated
+            else nullcontext()
+        )
+        with kv_region:
+            for name, workspace, host in validated:
+                # Initialize index buffers with the invalid-row sentinel.
+                metadata = {
+                    key: torch.full(
+                        (count,),
+                        -1 if key in _INVALID_INDEX_FIELDS else 0,
+                        dtype=(
+                            torch.int64
+                            if metadata_element_size(key) == 8
+                            else torch.int32
+                        ),
+                        device=arena.device,
+                    )
+                    for key, count in workspace.metadata
+                }
+                self.fields[name] = OffloadField(
+                    host=host,
+                    device=torch.zeros(
+                        (workspace.device_rows, *workspace.row_shape),
+                        dtype=host.dtype,
+                        device=arena.device,
+                    ),
+                    **metadata,
+                    ready=torch.cuda.Event(),
+                )
+        for name, _, _ in validated:
             reset_lru(self.fields[name].lru_slots, None, hot=config.hot_tokens)
             # Admission uses scheduler int64 IDs and may first occur after graph
             # warmup. Compile this reset before accepting any live request.
@@ -340,10 +389,31 @@ class SparseKVOffload:
                     )
             self.write_done.record()
         self.execution_stream.wait_event(self.write_done)
+        # Drop per-step ordinary-allocator tensors once writeback is ordered;
+        # keep execution_stream and active_tokens for repeated graph replays.
+        self.requests = None
+        self.valid_requests = None
+        self.valid_queries = None
 
     def synchronize(self):
         self.prefetch_stream.synchronize()
         self.write_stream.synchronize()
+
+    def clear_step_state(self) -> None:
+        """Drop per-step batch tensors so sleep retains no ordinary GPU memory."""
+        self.requests = None
+        self.valid_requests = None
+        self.valid_queries = None
+        self.batch_size = 0
+        self.execution_stream = None
+        for state in self.fields.values():
+            state.prefetched = False
+            state.active_tokens = 0
+
+    def prepare_release(self) -> None:
+        """Drain offload copy streams and release transient step tensors."""
+        self.synchronize()
+        self.clear_step_state()
 
     def reset_requests(self, requests: torch.Tensor, *, stream: torch.cuda.Stream):
         """Invalidate KV offloading slots when their history view is reset.
@@ -377,10 +447,11 @@ class SparseKVOffload:
                 buffer.untyped_storage().resize_(0)
 
     def clear(self):
+        self.clear_step_state()
         for state in self.fields.values():
-            state.keys.fill_(-1)
-            state.seeded.zero_()
-            reset_lru(state.lru_slots, None, hot=self.config.hot_tokens)
             state.device.zero_()
-            state.prefetched = False
-            state.active_tokens = 0
+            for name in _INVALID_INDEX_FIELDS:
+                getattr(state, name).fill_(-1)
+            for name in _ZERO_METADATA_FIELDS:
+                getattr(state, name).zero_()
+            reset_lru(state.lru_slots, None, hot=self.config.hot_tokens)

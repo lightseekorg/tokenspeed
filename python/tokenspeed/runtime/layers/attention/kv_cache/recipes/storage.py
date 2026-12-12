@@ -26,12 +26,15 @@ placement describes authoritative storage and never creates an L2 owner.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from math import lcm, prod
 from typing import TYPE_CHECKING, Literal
 
+from tokenspeed.runtime.cache.host_allocation import registered_host_bytes
 from tokenspeed.runtime.layers.attention.kv_cache.offload_config import (
     KVOffloadConfig,
+    KVOffloadPolicy,
     metadata_element_size,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -94,6 +97,27 @@ class CacheStoragePlan:
         return sum(r.size_bytes for r in self.regions if r.placement == "host")
 
     @property
+    def register_host(self) -> bool:
+        if self.offload is None:
+            return False
+        host_sizes = tuple(r.size_bytes for r in self.regions if r.placement == "host")
+        budget = self.offload.host_budget_bytes
+        registered_bytes = sum(registered_host_bytes(size) for size in host_sizes)
+        if self.offload.independent_group_ids or self.offload.require_registered_host:
+            if registered_bytes > budget:
+                raise ValueError(
+                    "OS-page-aligned host allocation exceeds configured budget"
+                )
+            return True
+        # Coupled capacity is based on logical bytes. Keep the cached allocator
+        # when OS-page rounding would put explicit registration over budget.
+        return (
+            registered_bytes
+            <= budget
+            < sum(1 << (size - 1).bit_length() for size in host_sizes)
+        )
+
+    @property
     def persistent_workspace_bytes(self) -> int:
         return sum(w.persistent_bytes for w in self.workspaces)
 
@@ -135,6 +159,42 @@ class CacheStoragePlan:
         return result
 
 
+def independent_offload_page_counts(
+    layout: CacheLayout, offload: KVOffloadPolicy
+) -> dict[str, int]:
+    """Spend the host budget on contiguous physical pages, including page zero."""
+    if not offload.independent_group_ids:
+        return {}
+    if len(offload.independent_group_ids) != 1:
+        raise ValueError("independent offload currently budgets one group")
+    (group_id,) = offload.independent_group_ids
+    selected = set(offload.field_ids)
+    members = tuple(f for f in layout.fields if f.group_id == group_id)
+    if not members or {f.field_id for f in members} != selected:
+        raise ValueError("independent offload must contain one entire host-only group")
+    # Each field has a private registration rounded to OS pages. Find the
+    # largest physical page count whose mappings fit, including the null page,
+    # while keeping scheduler total_pages within signed int32.
+    low, high = (
+        0,
+        min(
+            offload.host_budget_bytes // sum(f.payload_bytes for f in members),
+            (1 << 31) - 1,
+        ),
+    )
+    while low < high:
+        pages = (low + high + 1) // 2
+        pinned = sum(registered_host_bytes(pages * f.payload_bytes) for f in members)
+        if pinned <= offload.host_budget_bytes:
+            low = pages
+        else:
+            high = pages - 1
+    page_count = low
+    if page_count < 2:
+        raise ValueError("host budget must cover the null page and a live page")
+    return {group_id: page_count}
+
+
 def compute_offload_capacity(
     layout: CacheLayout,
     group_specs: tuple[CacheGroupSpec, ...],
@@ -144,24 +204,29 @@ def compute_offload_capacity(
     max_lcm_blocks: int,
     probe_lcm_blocks: int | None,
     device: torch.device | str | None = None,
+    independent_group_page_counts: Mapping[str, int] | None = None,
 ) -> tuple[int, KVOffloadConfig]:
     """Compute history capacity after reserving every configured hot partition.
 
     Request-slot ownership grants a complete hot partition, including during
     PD landing. Insufficient memory is a startup error, never a lower implicit
     concurrency limit. Probe and final rebind use the same fixed hot geometry.
+    Supply independent page counts if the caller has already budgeted them.
 
     Returns the history LCM block count (excluding the null parent) and the
     offload configuration with page-aligned device rows. No buffers are allocated.
     """
-    unit = plan_cache_storage(
-        layout.bind(1), group_specs, offload=offload, device=device
+    if independent_group_page_counts is None:
+        independent_group_page_counts = independent_offload_page_counts(layout, offload)
+    unit_plan = layout.bind(
+        1, independent_group_page_counts=independent_group_page_counts
     )
+    unit = plan_cache_storage(unit_plan, group_specs, offload=offload, device=device)
     specs = {s.group_id: s for s in group_specs}
     alignment = lcm(
         *(
             specs[f.group_id].rows_per_page
-            for f in layout.bind(1).fields
+            for f in layout.fields
             if f.field_id in offload.field_ids
         )
     )
@@ -171,21 +236,45 @@ def compute_offload_capacity(
         for w in unit.workspaces
     )
     device_parent = unit.device_history_bytes // 2
-    host_parent = unit.host_bytes // 2
+    host_parent = 0 if independent_group_page_counts else unit.host_bytes // 2
     rows = ((offload.minimum_device_rows + alignment - 1) // alignment) * alignment
     if rows > 2**63:
         raise ValueError("KV offload fixed hot row IDs must fit int64")
     history_budget = device_budget_bytes - overhead - rows * row_bytes
     if probe_lcm_blocks is None:
-        limits = [max_lcm_blocks, offload.host_budget_bytes // host_parent - 1]
         if history_budget < 0:
             raise ValueError("configured fixed hot pool exceeds cache budget")
+        limits = [max_lcm_blocks]
+        if host_parent:
+            max_host_parents = offload.host_budget_bytes // host_parent - 1
+            if offload.require_registered_host:
+                host_region_parents = tuple(
+                    r.size_bytes // 2 for r in unit.regions if r.placement == "host"
+                )
+                while max_host_parents >= 1 and (
+                    sum(
+                        registered_host_bytes((max_host_parents + 1) * region_parent)
+                        for region_parent in host_region_parents
+                    )
+                    > offload.host_budget_bytes
+                ):
+                    max_host_parents -= 1
+            limits.append(max_host_parents)
         if device_parent:
             limits.append(history_budget // device_parent - 1)
+        if not device_parent and not host_parent and independent_group_page_counts:
+            limits.append(
+                min(pages - 1 for pages in independent_group_page_counts.values())
+            )
         parents = min(limits)
     else:
         # A zero budget is the existing geometry-only profiling contract.
         parents = probe_lcm_blocks
+        if not device_parent and not host_parent and independent_group_page_counts:
+            parents = min(
+                parents,
+                min(pages - 1 for pages in independent_group_page_counts.values()),
+            )
         if device_budget_bytes > 0 and history_budget < (parents + 1) * device_parent:
             raise ValueError(
                 "fixed hot pool leaves insufficient probe history capacity"
@@ -203,6 +292,9 @@ def plan_cache_storage(
     device: torch.device | str | None = None,
 ) -> CacheStoragePlan:
     """Bind placements and exact persistent allocations; validate row geometry."""
+    independent = {group.group_id for group in plan.groups if group.independent}
+    if independent != (set(offload.independent_group_ids) if offload else set()):
+        raise ValueError("independent cache groups must match the host offload policy")
     if offload is None:
         return CacheStoragePlan(
             (StorageRegion("arena", "device", 0, plan.arena_bytes),),
@@ -219,6 +311,11 @@ def plan_cache_storage(
     fields = {f.field_id: f for f in plan.fields}
     if not selected <= fields.keys():
         raise ValueError("offload policy names an absent cache field")
+    if any(
+        f.group_id in independent and f.field_id not in selected
+        for f in fields.values()
+    ):
+        raise ValueError("independent cache groups must be entirely host offloaded")
     specs = {s.group_id: s for s in group_specs}
     for producer, consumer in offload.selection_consumers:
         if producer not in fields or consumer not in fields:
@@ -239,7 +336,7 @@ def plan_cache_storage(
                 plane.plane_id,
                 "host" if host else "device",
                 plane.arena_offset_bytes,
-                plane.bytes_per_lcm_block * (plan.num_lcm_blocks + 1),
+                plane.size_bytes(plan.num_lcm_blocks),
             )
         )
         for f in members:

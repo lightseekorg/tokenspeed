@@ -88,7 +88,8 @@ public:
         return released.first == 0 ? released.past_end : 0;
     }
 
-    // Bare locations occur in recorded Device eviction segments. A live
+    // Bare locations occur in recorded Device eviction segments (shared LCM
+    // geometry only; never use this for L1 mapped host groups). A live
     // reference carries its pool and must use the pool-aware overload below.
     std::int32_t ResolveDeviceCacheBlockId(CacheBlockLocation location) const {
         _assert(location.lcm_block_id > 0, "LCM block id must be > 0");

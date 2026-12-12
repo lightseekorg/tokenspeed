@@ -48,6 +48,14 @@ std::vector<std::int32_t> CheckedHostPacking(std::span<const CacheGroupSpec> spe
     return packing;
 }
 
+std::vector<CacheGroupSpec> SharedPoolDeviceSpecs(std::span<const CacheGroupSpec> specs) {
+    std::vector<CacheGroupSpec> out(specs.begin(), specs.end());
+    for (CacheGroupSpec& spec : out) {
+        spec.l1_mapped_host_blocks = 0;
+    }
+    return out;
+}
+
 }  // namespace
 
 SharedL2Pool::SharedL2Pool(std::span<const CacheGroupSpec> specs, std::int32_t prefix_granularity,
@@ -57,8 +65,8 @@ SharedL2Pool::SharedL2Pool(std::span<const CacheGroupSpec> specs, std::int32_t p
     : unused_device_block_pool_(1, DevicePacking(specs)),
       host_block_pool_(num_lcm_blocks, CheckedHostPacking(specs, std::move(host_group_packing))),
       cache_{MakeCoordinator(
-          specs, prefix_granularity, unused_device_block_pool_, /*enable_l3_storage=*/false, &host_block_pool_,
-          /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+          SharedPoolDeviceSpecs(specs), prefix_granularity, unused_device_block_pool_, /*enable_l3_storage=*/false,
+          &host_block_pool_, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
           /*write_back_evictions=*/false, checkpoint_retention_requests, checkpoint_retention_leaf_distance)},
       prefix_granularity_{prefix_granularity},
       headroom_lcm_blocks_{headroom_lcm_blocks} {

@@ -22,7 +22,10 @@
 
 from __future__ import annotations
 
+import math
+import mmap
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -31,7 +34,15 @@ from tokenspeed_kernel.ops.kvcache import zero_byte_ranges, zero_page_groups
 from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields, zero_page_fields
 from tokenspeed_kernel.ops.metadata import uses_packed_prefill_metadata
 
-from tokenspeed.runtime.cache.host_allocation import pages_on_node
+from tokenspeed.runtime.cache.host_allocation import (
+    _RegisteredHostBuffer,
+    allocate_registered_host_buffers,
+    check_host_memory_available,
+    host_prefault_lock,
+    pages_on_node,
+    registered_host_bytes,
+    restore_registered_host_buffers,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.offload import SparseKVOffload
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     CacheRuntimeContract,
@@ -50,6 +61,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
     plan_cache_storage,
 )
 from tokenspeed.runtime.utils import get_colorful_logger
+from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = get_colorful_logger(__name__)
@@ -117,6 +129,14 @@ def _copy_waves(
     return waves
 
 
+def _host_registration_chunks(page_stride_bytes: int) -> tuple[int, int]:
+    # CUDA DMA cannot span separate registrations. Every boundary must land
+    # on a KV page boundary and on an OS page boundary.
+    alignment = math.lcm(page_stride_bytes, mmap.PAGESIZE)
+    chunk_bytes = max(1, (128 << 20) // alignment) * alignment
+    return chunk_bytes, alignment
+
+
 class CacheArena:
     """Own the cache allocation, its typed field views, and its contract.
 
@@ -157,6 +177,63 @@ class CacheArena:
                 "An enabled Ascend saver requires the target KV backup policy"
             )
         self.backup_device_kv = bool(backup_device_kv)
+        self._cache_group_specs_by_id = {
+            spec.group_id: spec for spec in cache_group_specs
+        }
+        self.storage_plan = storage_plan or plan_cache_storage(
+            plan,
+            cache_group_specs,
+            offload=None,
+        )
+        expected_storage = plan_cache_storage(
+            plan,
+            cache_group_specs,
+            offload=self.storage_plan.offload,
+            device=device,
+        )
+        if self.storage_plan != expected_storage:
+            raise ValueError("cache physical binding does not match its memory plan")
+        self.offload_config = self.storage_plan.offload
+        self.offload: SparseKVOffload | None = None
+        self.regions: dict[str, torch.Tensor] = {}
+        self._registered_host_regions: dict[str, _RegisteredHostBuffer] = {}
+        self._freshly_restored_host_regions: set[str] = set()
+        # Device history regions and SparseKVOffload's GPU hot/metadata buffers
+        # live in the memory saver's kv_cache pool; pinned Host regions (sparse
+        # offload history) are allocated outside the CUDA VMM pool and, when
+        # explicitly registered, release their physical Host pages across sleep
+        # via cudaHostUnregister + MADV_DONTNEED while keeping virtual addresses
+        # invariant. Validate before touching torch_memory_saver or CUDA memory.
+        target = torch.device(device)
+        host_node = None
+        host_regions = tuple(
+            r for r in self.storage_plan.regions if r.placement == "host"
+        )
+        device_regions = tuple(
+            r for r in self.storage_plan.regions if r.placement == "device"
+        )
+        can_register_for_saver = (
+            enable_memory_saver
+            and bool(host_regions)
+            and self.offload_config is not None
+            and sum(registered_host_bytes(r.size_bytes) for r in host_regions)
+            <= self.offload_config.host_budget_bytes
+        )
+        register_host = (
+            (self.storage_plan.register_host or can_register_for_saver)
+            and target.type == "cuda"
+            and torch.version.cuda is not None
+        )
+        if (
+            enable_memory_saver
+            and host_regions
+            and target.type != "cpu"
+            and not register_host
+        ):
+            raise ValueError(
+                "enable_memory_saver with Host KV offload requires explicitly "
+                "registered NVIDIA CUDA Host regions within host_budget_bytes"
+            )
         # Materialize immutable byte geometry at setup, not on first hand-out.
         # zero_blocks and copy_blocks ship only page ids per call; each group's
         # field table (page-0 offset, page stride, payload bytes) lives on the
@@ -164,6 +241,8 @@ class CacheArena:
         # once here.
         # A group may have no fields on this rank: pipeline parallelism keeps
         # every group but drops the fields of layers another stage owns.
+        # The payload and geometry share an adapter but have distinct lifetimes.
+        # Preserve bytes only when the target can resume its original weights.
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver, device=device
         )
@@ -184,66 +263,121 @@ class CacheArena:
                     ),
                     max((size for _, _, size in fields), default=0),
                 )
-        self._cache_group_specs_by_id = {
-            spec.group_id: spec for spec in cache_group_specs
-        }
-        # The payload and geometry share an adapter but have distinct lifetimes.
-        # Preserve bytes only when the target can resume its original weights.
-        self.storage_plan = storage_plan or plan_cache_storage(
-            plan,
-            cache_group_specs,
-            offload=None,
-        )
-        expected_storage = plan_cache_storage(
-            plan,
-            cache_group_specs,
-            offload=self.storage_plan.offload,
-            device=device,
-        )
-        if self.storage_plan != expected_storage:
-            raise ValueError("cache physical binding does not match its memory plan")
-        self.offload_config = self.storage_plan.offload
-        self.offload: SparseKVOffload | None = None
-        self.regions: dict[str, torch.Tensor] = {}
-        # Only device regions live in the memory saver's pool; pinned Host
-        # regions (sparse offload history) are ordinary Host allocations and
-        # stay mapped across sleep. An invalidated image clears both on wake.
-        host_node = None
-        if any(r.placement == "host" for r in self.storage_plan.regions):
-            target = torch.device(device)
-            if target.type == "cuda":
-                device_index = (
-                    target.index
-                    if target.index is not None
-                    else torch.cuda.current_device()
-                )
-                # Bind Host KV pages to the GPU's local NUMA node so high-miss
-                # PCIe gathers do not traverse QPI/UPI links.
-                host_node = host_memory.host_numa_node(device_index)
-        with self.memory_saver_adapter.kv_cache_region(
-            device=device,
-            has_device_regions=any(
-                r.placement == "device" for r in self.storage_plan.regions
-            ),
-            enable_cpu_backup=self.backup_device_kv,
+        if (
+            self.storage_plan.register_host
+            and not register_host
+            and target.type != "cpu"
         ):
-            for region in self.storage_plan.regions:
-                host = region.placement == "host"
-                with pages_on_node(host_node if host else None):
-                    self.regions[region.region_id] = torch.zeros(
-                        region.size_bytes,
-                        dtype=torch.uint8,
-                        device="cpu" if host else device,
-                        pin_memory=host,
-                    )
-        self._field_bindings = {b.field_id: b for b in self.storage_plan.fields}
-        self._fields: dict[str, torch.Tensor] = {
-            field.field_id: self._bind(field) for field in plan.fields
-        }
-        if self.offload_config is not None:
-            self.offload = SparseKVOffload(
-                self, self.offload_config, workspaces=self.storage_plan.workspaces
+            logger.warning(
+                "Explicit Host registration requires NVIDIA CUDA; falling back to "
+                "the cached pinned allocator, whose power-of-two rounding may "
+                "exceed the configured host_budget_bytes"
             )
+        host_page_strides = {}
+        if register_host:
+            # The storage planner ensures one contiguous field per Host plane.
+            host_plane_ids = {region.region_id for region in host_regions}
+            host_page_strides = {
+                field.plane_id: field.page_stride_bytes
+                for field in plan.fields
+                if field.plane_id in host_plane_ids
+            }
+        if host_regions and target.type == "cuda":
+            device_index = (
+                target.index
+                if target.index is not None
+                else torch.cuda.current_device()
+            )
+            # Bind Host KV pages to the GPU's local NUMA node so high-miss
+            # PCIe gathers do not traverse QPI/UPI links.
+            host_node = host_memory.host_numa_node(device_index)
+        self._host_numa_node = host_node
+        allocated_regions: dict[str, torch.Tensor] = {}
+        try:
+            if host_regions and register_host:
+                specs = []
+                for region in host_regions:
+                    chunk, alignment = _host_registration_chunks(
+                        host_page_strides[region.region_id]
+                    )
+                    specs.append(
+                        (
+                            region.region_id,
+                            region.size_bytes,
+                            chunk,
+                            True,
+                            alignment,
+                            None,
+                        )
+                    )
+                backings = allocate_registered_host_buffers(
+                    specs,
+                    numa_node=host_node,
+                    device=device,
+                    prefault=True,
+                )
+                for region in host_regions:
+                    backing = backings[region.region_id]
+                    self._registered_host_regions[region.region_id] = backing
+                    allocated_regions[region.region_id] = torch.frombuffer(
+                        backing, dtype=torch.uint8, count=region.size_bytes
+                    )
+            elif host_regions:
+                pow2_host_bytes = sum(
+                    1 << (region.size_bytes - 1).bit_length() for region in host_regions
+                )
+                lock = (
+                    host_prefault_lock(host_node)
+                    if target.type == "cuda"
+                    else nullcontext()
+                )
+                with pages_on_node(host_node), lock:
+                    if target.type == "cuda":
+                        check_host_memory_available(
+                            pow2_host_bytes, numa_node=host_node
+                        )
+                    for region in host_regions:
+                        allocated_regions[region.region_id] = torch.zeros(
+                            region.size_bytes,
+                            dtype=torch.uint8,
+                            device="cpu",
+                            pin_memory=True,
+                        )
+            with self.memory_saver_adapter.kv_cache_region(
+                device=device,
+                has_device_regions=bool(device_regions),
+                enable_cpu_backup=self.backup_device_kv,
+            ):
+                for region in device_regions:
+                    with pages_on_node(None):
+                        allocated_regions[region.region_id] = torch.zeros(
+                            region.size_bytes,
+                            dtype=torch.uint8,
+                            device=device,
+                            pin_memory=False,
+                        )
+            self.regions = {
+                region.region_id: allocated_regions[region.region_id]
+                for region in self.storage_plan.regions
+            }
+            self._field_bindings = {b.field_id: b for b in self.storage_plan.fields}
+            self._fields: dict[str, torch.Tensor] = {
+                field.field_id: self._bind(field) for field in plan.fields
+            }
+            if self.offload_config is not None:
+                self.offload = SparseKVOffload(
+                    self, self.offload_config, workspaces=self.storage_plan.workspaces
+                )
+        except BaseException:
+            for backing in reversed(list(self._registered_host_regions.values())):
+                try:
+                    backing.discard()
+                except Exception:
+                    logger.exception(
+                        "Could not discard registered Host buffer after arena init failure"
+                    )
+            self._registered_host_regions.clear()
+            raise
         expected_device = (
             self.storage_plan.device_history_bytes
             + self.storage_plan.persistent_workspace_bytes
@@ -277,6 +411,9 @@ class CacheArena:
                 spec.group_id: plan_groups[spec.group_id].cache_blocks_per_lcm_block
                 for spec in cache_group_specs
             },
+            independent_group_ids=frozenset(
+                group.group_id for group in plan.groups if group.independent
+            ),
         )
         logger.info(
             f"Allocated cache arena: device_bytes={self.allocated_device_bytes:d}, "
@@ -320,15 +457,11 @@ class CacheArena:
 
     @property
     def size(self) -> int:
-        """Token slots the most finely packed group addresses.
-
-        The plan's parent count times the tightest packing. One definition
-        here, so compute views no longer re-derive it and disagree.
-        """
-        max_packing = max(
-            group.cache_blocks_per_lcm_block for group in self.plan.groups
+        """Token slots addressed by the largest physical page pool."""
+        return (
+            max(group.page_count - 1 for group in self.plan.groups)
+            * self.prefix_granularity
         )
-        return self.plan.num_lcm_blocks * max_packing * self.plan.prefix_granularity
 
     def _bind(self, field) -> torch.Tensor:
         """Stride one planned field's view over the arena bytes.
@@ -677,7 +810,12 @@ class CacheArena:
                         and not drained
                         and source_ranges[region_id]
                     ):
-                        torch.cuda.current_stream(self.device).synchronize()
+                        with allow_host_sync(
+                            "drain GPU writers before copying host-backed KV blocks"
+                        ):
+                            if torch.device(self.device).type == "cuda":
+                                torch.cuda.current_stream(self.device).synchronize()
+                            self.synchronize()
                         drained = True
                     for (src, size), (dst, _) in ranges:
                         region[dst : dst + size].copy_(region[src : src + size])
@@ -713,6 +851,44 @@ class CacheArena:
         if self.offload is not None:
             self.offload.synchronize()
 
+    def prepare_release(self) -> None:
+        """Quiesce offload copy streams and drop transient per-step GPU refs."""
+        if self.offload is not None:
+            self.offload.prepare_release()
+
+    def release_host_storage(self, *, synchronized: bool = False) -> None:
+        """Unpin and return physical Host KV pages to the OS across sleep.
+
+        Call only after GPU copy streams have drained and any PD transfer
+        engine has deregistered the arena's memory regions. Virtual addresses
+        stay reserved; :meth:`restore_host_storage` (called before wake or by
+        :meth:`clear`) repopulates zeroed NUMA-local pages and re-pins them.
+        """
+        if not self._registered_host_regions:
+            return
+        if not synchronized:
+            self.synchronize()
+            if torch.device(self.device).type == "cuda":
+                torch.cuda.synchronize(self.device)
+        self._freshly_restored_host_regions.clear()
+        for backing in self._registered_host_regions.values():
+            backing.release(synchronized=True)
+
+    def restore_host_storage(self) -> set[str]:
+        """Re-fault zeroed NUMA-local pages and re-pin released Host regions."""
+        released = [
+            (region_id, backing)
+            for region_id, backing in self._registered_host_regions.items()
+            if backing._released
+        ]
+        if not released:
+            return set()
+        restored = restore_registered_host_buffers(
+            released, numa_node=self._host_numa_node
+        )
+        self._freshly_restored_host_regions.update(restored)
+        return restored
+
     def release_probe_storage(self) -> None:
         """Discard a quiesced startup probe arena before allocating its replacement.
 
@@ -724,20 +900,40 @@ class CacheArena:
         """
         if self.offload is not None:
             self.offload.release_probe_storage()
-        for buffer in self.regions.values():
-            buffer.untyped_storage().resize_(0)
+        for region_id, buffer in self.regions.items():
+            registered = self._registered_host_regions.get(region_id)
+            if registered is not None:
+                registered.discard()
+            else:
+                buffer.untyped_storage().resize_(0)
 
     @torch.no_grad()
     def clear(self) -> None:
         """Zero the arena after sleep/wake remaps its storage.
 
         Exactly one owner, so callers may fan this out over every compute
-        view without double-clearing or needing a "views skip" rule. The
-        sparse offload's hot-pool tags and replacement state are reset with
-        it, and its Host history is zeroed like any other region.
+        view without double-clearing or needing a "views skip" rule. Any
+        registered Host regions released across sleep are re-faulted as
+        zeroed NUMA-local pages and re-pinned first; remaining Host regions
+        are zeroed in place, and the sparse offload's hot-pool tags and
+        replacement state are reset with them.
         """
+        restored_host = (
+            self.restore_host_storage() | self._freshly_restored_host_regions
+        )
+        self._freshly_restored_host_regions.clear()
         if self.offload is not None:
             self.offload.synchronize()
             self.offload.clear()
-        for buffer in self.regions.values():
-            zero_byte_ranges(buffer, [(0, buffer.nbytes)], device=self.device)
+        has_unrestored_host = any(
+            buffer.device.type == "cpu" and region_id not in restored_host
+            for region_id, buffer in self.regions.items()
+        )
+        if has_unrestored_host and torch.device(self.device).type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+        for region_id, buffer in self.regions.items():
+            if buffer.device.type == "cpu":
+                if region_id not in restored_host:
+                    buffer.zero_()
+            else:
+                zero_byte_ranges(buffer, [(0, buffer.nbytes)], device=self.device)

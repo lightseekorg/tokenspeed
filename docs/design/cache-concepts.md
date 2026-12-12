@@ -3671,6 +3671,33 @@ hot partition throughout PD landing and execution, so request-slot allocation
 and history-page admission provide the admission checks. Null and padding
 requests are masked before installing tags or writing KV.
 
+**Independent Host history.** With `independent_host_groups: true` in the
+Lite offload config, a completely offloaded `full_attention` group has a
+contiguous Host-only page ID space (tracked in the C++ scheduler as an
+`l1_mapped_host_pool` separate from shared GPU LCM parents). Its budget covers
+page zero and OS-page rounding of each field's mapping; startup CUDA-graph
+probes validate the full budget and bind only the probe's working pages. C++
+admission, eviction, prefill watermarking, and victim selection track each
+L1 mapped host pool alongside the GPU LCM pool without cross-pool candidate
+scanning, and reject unsupported GDS or Host L2 combinations explicitly.
+The group's prefix location index starts at its own parent, not at the first
+shared parent.
+The normal scheduler tables and PD transfer manifests carry the pages of
+each group, so the prefill and decode ranks may use different placements.
+Device history, hot rows and metadata fit the ordinary device budget.
+
+The arena uses explicit registration for independent groups on NVIDIA CUDA.
+Non-NVIDIA platforms use the PyTorch pinned allocator. Coupled
+capacity uses logical Host bytes, including the null parent. Coupled arenas
+use explicit registration when the power-of-two allocations exceed the
+budget and the OS-page-rounded mappings fit. Otherwise they keep the cached
+pinned allocator and its allocation rounding. Workers prefault
+pages under the GPU's NUMA policy, with one worker faulting pages per node.
+Workers release the per-node lock before waiting for serialized CUDA
+registration, while keeping the NUMA policy active. Every interior
+registration boundary, including after a retry, aligns to both an OS page
+and a KV page so a DMA operation never spans two registrations.
+
 **Router access.** `KVOffloadAdapter` in `paged/offload_adapter.py` binds
 router layers to offloaded fields and groups. It selects the group's kernel
 page table and uses `seed_locations` to produce physical history/hot row

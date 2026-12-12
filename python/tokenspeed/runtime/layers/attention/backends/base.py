@@ -483,6 +483,11 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.invalidate_cache_residency(request_slots, stream=stream)
 
+    def prepare_kv_release(self) -> None:
+        """Drop transient per-step KV offload references before sleep."""
+        for child in self.child_backends():
+            child.prepare_kv_release()
+
     def prefetch_sparse_kv(
         self,
         layer: PagedAttention,

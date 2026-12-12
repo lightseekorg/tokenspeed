@@ -305,7 +305,7 @@ TEST(PrefixCacheIndexInspectionTest, PackedLocationsAcrossSegmentsSurviveEvictio
 }
 
 TEST(SegmentedLocationIndex, SparseLargeLocationsAndEmptySegmentsCanBeReused) {
-    SegmentedLocationIndex<int*> index(/*packing=*/64, /*parents=*/10000000, /*empty=*/nullptr);
+    SegmentedLocationIndex<int*> index(/*packing=*/64, /*parents=*/10000000, /*empty=*/nullptr, /*first_parent=*/1);
     int first = 1, last = 2;
     const CacheBlockLocation low{1, 0}, high{9000000, 63};
     index.Set(low, &first);

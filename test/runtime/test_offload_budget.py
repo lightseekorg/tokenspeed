@@ -20,6 +20,7 @@
 
 """Fixed hot reservation and the existing scheduler admission gate."""
 
+import mmap
 from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
@@ -29,7 +30,10 @@ import tokenspeed_engine.scheduler as ts
 import torch
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
+from tokenspeed.runtime.layers.attention.kv_cache.offload_config import (
+    KVOffloadConfig,
+    KVOffloadPolicy,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
     CacheLayerOwnership,
 )
@@ -45,6 +49,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
     OffloadFieldWorkspace,
     compute_offload_capacity,
+    independent_offload_page_counts,
     plan_cache_storage,
 )
 from tokenspeed.runtime.layers.attention.registry import _narrow_spec_for_pp
@@ -122,6 +127,27 @@ def test_host_cap_leaves_spare_device_budget_unallocated():
     assert plan.host_bytes == cfg.host_budget_bytes
     assert actual.device_rows == 544
     assert plan.device_budget_bytes < 1 << 20
+
+
+@pytest.mark.parametrize(
+    ("host_budget", "register_host"),
+    [(3 * 512, False), (mmap.PAGESIZE + 2 * 512, False), (3 * mmap.PAGESIZE, True)],
+)
+def test_coupled_host_budget_preserves_capacity_with_allocator_rounding(
+    host_budget, register_host
+):
+    layout, groups, cfg = geometry()
+    parents, cfg = compute_offload_capacity(
+        layout,
+        groups,
+        offload=replace(cfg, host_budget_bytes=host_budget),
+        device_budget_bytes=1 << 22,
+        max_lcm_blocks=host_budget // 512,
+        probe_lcm_blocks=None,
+    )
+    storage = plan_cache_storage(layout.bind(parents), groups, offload=cfg)
+    assert storage.host_bytes == host_budget
+    assert storage.register_host is register_host
 
 
 @pytest.mark.parametrize("budget_rows", [208, 215, 256, 543, 544, 1000])
@@ -366,6 +392,400 @@ def test_all_host_history_uses_the_joint_row_cost():
     assert {w.device_rows for w in plan.workspaces} == {actual.device_rows}
 
 
+def independent_geometry():
+    history = CacheGroupSpec(
+        group_id="history",
+        attn_kind="full_history",
+        rows_per_page=8,
+        entry_stride_tokens=1,
+        transfer_policy="full_suffix",
+        replayable=False,
+    )
+    device = replace(history, group_id="device")
+    layout = pack(
+        (
+            (history, (CacheFieldSpec("host", "host", (8, 32), "bfloat16"),)),
+            (device, (CacheFieldSpec("device", "device", (8, 32), "bfloat16"),)),
+        ),
+        prefix_granularity=8,
+        cache_blocks_per_lcm_block={"history": 1, "device": 1},
+        max_padding_fraction=1,
+    )
+    cfg = KVOffloadPolicy(
+        ("host",),
+        64,
+        4,
+        16,
+        1,
+        mmap.PAGESIZE + 511,
+        True,
+        0,
+        (),
+        independent_group_ids=("history",),
+    ).bind(request_slots=8, device_rows=544)
+    return layout, (history, device), cfg
+
+
+def test_independent_host_budget_does_not_limit_device_parents():
+    layout, groups, cfg = independent_geometry()
+    expected_pages = mmap.PAGESIZE // 512
+    counts = independent_offload_page_counts(layout, cfg)
+    assert counts == {"history": expected_pages}
+    unit = layout.bind(1, independent_group_page_counts=counts)
+    workspace = plan_cache_storage(unit, groups, offload=cfg).fixed_device_bytes
+    parents, cfg = compute_offload_capacity(
+        layout,
+        groups,
+        offload=cfg,
+        device_budget_bytes=workspace + 17 * 512,
+        max_lcm_blocks=32,
+        probe_lcm_blocks=None,
+    )
+    assert parents == 16
+    plan = layout.bind(parents, independent_group_page_counts=counts)
+    storage = plan_cache_storage(plan, groups, offload=cfg)
+    assert plan.group("device").page_count == 17
+    assert plan.lcm_block_bytes == 512
+    assert storage.host_bytes == expected_pages * 512
+    assert storage.device_history_bytes == 17 * 512
+    assert plan.arena_bytes == storage.host_bytes + storage.device_history_bytes
+    with pytest.raises(ValueError, match="entire host-only group"):
+        independent_offload_page_counts(layout, replace(cfg, field_ids=("device",)))
+
+
+def test_all_independent_offload_does_not_allocate_max_lcm_parents():
+    history = CacheGroupSpec(
+        group_id="history",
+        attn_kind="full_history",
+        rows_per_page=8,
+        entry_stride_tokens=1,
+        transfer_policy="full_suffix",
+        replayable=False,
+    )
+    layout = pack(
+        ((history, (CacheFieldSpec("host", "host", (8, 32), "bfloat16"),)),),
+        prefix_granularity=8,
+        cache_blocks_per_lcm_block={"history": 1},
+        max_padding_fraction=1,
+    )
+    cfg = KVOffloadPolicy(
+        ("host",),
+        64,
+        4,
+        16,
+        1,
+        mmap.PAGESIZE + 511,
+        True,
+        0,
+        (),
+        independent_group_ids=("history",),
+    ).bind(request_slots=8, device_rows=544)
+    expected_pages = mmap.PAGESIZE // 512
+    counts = independent_offload_page_counts(layout, cfg)
+    assert counts == {"history": expected_pages}
+    parents, _ = compute_offload_capacity(
+        layout,
+        (history,),
+        offload=cfg,
+        device_budget_bytes=1 << 24,
+        max_lcm_blocks=(1 << 31) - 1,
+        probe_lcm_blocks=None,
+        independent_group_page_counts=counts,
+    )
+    # Bounded by usable independent pages (expected_pages - 1), never 2**31 - 1.
+    assert parents == expected_pages - 1
+
+
+def test_independent_page_count_caps_within_int32():
+    layout, _, cfg = independent_geometry()
+    huge_cfg = replace(cfg, host_budget_bytes=1 << 50)
+    counts = independent_offload_page_counts(layout, huge_cfg)
+    assert counts == {"history": (1 << 31) - 1}
+    with pytest.raises(ValueError, match="independent page count exceeds"):
+        layout.bind(1, independent_group_page_counts={"history": 1 << 31})
+
+
+def test_independent_layout_visualization_has_no_negative_padding():
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.visualization import (
+        format_cache_layout,
+    )
+
+    layout, _, cfg = independent_geometry()
+    counts = independent_offload_page_counts(layout, cfg)
+    plan = layout.bind(4, independent_group_page_counts=counts)
+    rendered = format_cache_layout(plan)
+    assert "padding=-" not in rendered
+    assert "independent" in rendered
+    assert f"independent_total={counts['history'] * 512:,} B" in rendered
+
+
+def test_probe_clamps_independent_host_pool_and_validates_budget():
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecipe
+
+    layout, groups, cfg = independent_geometry()
+    history, device = groups
+    big_policy = KVOffloadPolicy(
+        ("host",),
+        64,
+        4,
+        16,
+        1,
+        16 << 20,  # 16 MiB -> 32,768 serving pages
+        True,
+        0,
+        (),
+        independent_group_ids=("history",),
+    )
+
+    class DummyIndependentRecipe(CacheRecipe):
+        family = "dummy_indep"
+        max_padding_fraction = 1.0
+
+        def __init__(self, *, policy, probe_batch_rows, token_limit=None):
+            self._policy = policy
+            super().__init__(
+                server_args=SimpleNamespace(
+                    disaggregation_mode="decode",
+                    chunked_prefill_size=256,
+                    enable_prefix_caching=True,
+                    enable_qsa_prefill_bf16_scratch=False,
+                    max_total_tokens=token_limit,
+                    mapping=SimpleNamespace(has_pp=False, pp_size=1),
+                ),
+                model_config=SimpleNamespace(num_attention_layers=2),
+                attn_config=SimpleNamespace(
+                    device="cpu",
+                    max_bs=4,
+                    max_resident_requests=4,
+                    context_len=1024,
+                ),
+                draft_model_config=None,
+                draft_attn_config=None,
+                cache_budget_bytes=1 << 28,
+                decode_input_tokens=1,
+                overlap_schedule_depth=0,
+                probe_batch_rows=probe_batch_rows,
+            )
+
+        @property
+        def layer_types(self):
+            return ("full_attention", "full_attention")
+
+        @property
+        def prefix_granularity(self):
+            return 8
+
+        def groups(self):
+            return (
+                (history, (CacheFieldSpec("host", "host", (8, 32), "bfloat16"),)),
+                (device, (CacheFieldSpec("device", "device", (8, 32), "bfloat16"),)),
+            )
+
+        def packing(self, groups):
+            return {"history": 1, "device": 1}
+
+        def offload_policy(self):
+            return self._policy
+
+        def select_num_lcm_blocks(self, layout, *, max_lcm_blocks: int) -> int:
+            if self.token_limit is None:
+                return max_lcm_blocks
+            # Verify offload serving path invokes recipe's select_num_lcm_blocks.
+            return min(max_lcm_blocks, 7)
+
+    serving = DummyIndependentRecipe(policy=big_policy, probe_batch_rows=None).setup()
+    probe = DummyIndependentRecipe(policy=big_policy, probe_batch_rows=2).setup()
+    assert serving.spec.memory_plan.group("history").page_count == 32768
+    # Probe clamps to 1 + max(1, probe_batch_rows, max_resident_requests) = 3 (not 32,768!).
+    assert probe.spec.memory_plan.group("history").page_count == 3
+    assert probe.spec.storage_plan.host_bytes == 3 * 512
+
+    # Offload serving path honors recipe select_num_lcm_blocks under --max-total-tokens.
+    limited = DummyIndependentRecipe(
+        policy=big_policy, probe_batch_rows=None, token_limit=65536
+    ).setup()
+    assert limited.spec.memory_plan.num_lcm_blocks == 7
+
+    # Probe still fails fast when configured host budget cannot hold null + 1 live page.
+    tiny_policy = replace(big_policy, host_budget_bytes=512)
+    with pytest.raises(ValueError, match="null page and a live page"):
+        DummyIndependentRecipe(policy=tiny_policy, probe_batch_rows=2).setup()
+
+
+def test_arena_copy_syncs_offload_and_clear_zeroes_host_on_cpu(monkeypatch):
+    from tokenspeed.runtime.layers.attention.kv_cache import arena as arena_mod
+    from tokenspeed.runtime.layers.attention.kv_cache import offload as offload_mod
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+    layout, groups, cfg = independent_geometry()
+    plan = layout.bind(2, independent_group_page_counts={"history": 5})
+    storage = plan_cache_storage(plan, groups, offload=cfg, device="cpu")
+    zeros = torch.zeros
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda *size, pin_memory=False, **kwargs: zeros(*size, **kwargs),
+    )
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
+
+    arena = CacheArena(
+        plan, device="cpu", cache_group_specs=groups, storage_plan=storage
+    )
+    sync_calls = 0
+    zero_device_calls = []
+
+    def fake_sync():
+        nonlocal sync_calls
+        sync_calls += 1
+
+    monkeypatch.setattr(arena.offload, "synchronize", fake_sync)
+    monkeypatch.setattr(arena.offload, "clear", lambda: None)
+    monkeypatch.setattr(
+        arena_mod,
+        "zero_byte_ranges",
+        lambda buf, ranges, device: zero_device_calls.append(buf.device.type),
+    )
+
+    import numpy as np
+
+    host_field = arena.field("host")
+    host_field[8:16].fill_(7)
+    arena.copy_blocks({"history": np.asarray([[1, 2]], dtype=np.int32)})
+    assert sync_calls == 1
+    assert torch.equal(host_field[16:24], host_field[8:16])
+
+    arena.clear()
+    assert sync_calls == 2
+    assert torch.count_nonzero(host_field) == 0
+    # Host region was zeroed on CPU, not via PCIe zero_byte_ranges.
+    assert "cpu" not in zero_device_calls
+
+
+def test_independent_host_arena_on_cpu_skips_cuda_registration_on_cuda_build(
+    monkeypatch,
+):
+    from tokenspeed.runtime.layers.attention.kv_cache import offload as offload_mod
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+    layout, groups, cfg = independent_geometry()
+    plan = layout.bind(2, independent_group_page_counts={"history": 5})
+    storage = plan_cache_storage(plan, groups, offload=cfg, device="cpu")
+    assert storage.register_host
+    zeros = torch.zeros
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda *size, pin_memory=False, **kwargs: zeros(*size, **kwargs),
+    )
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
+
+    arena = CacheArena(
+        plan, device="cpu", cache_group_specs=groups, storage_plan=storage
+    )
+    assert arena.field("host").shape == (5 * 8, 32)
+
+
+def test_layout_from_lcm_plan_uses_nonnegative_offset_for_independent_plane():
+    from tokenspeed.runtime.cache.transfer.layout import layout_from_lcm_plan
+
+    layout, _, cfg = independent_geometry()
+    plan = layout.bind(2, independent_group_page_counts={"history": 5})
+    transfer = layout_from_lcm_plan(
+        plan,
+        buffer=torch.empty(plan.arena_bytes, dtype=torch.uint8),
+        consumers=(("host", "device"),),
+    )
+    by_field = {
+        field.field_id: field for group in transfer.groups for field in group.fields
+    }
+    assert by_field[
+        "host"
+    ].device_block_zero_offset_bytes == plan.field_page_byte_offset("host", 0)
+    assert by_field["host"].device_block_zero_offset_bytes >= 0
+
+
+def test_independent_host_arena_uses_pinned_allocator_without_nvidia_cuda(monkeypatch):
+    from tokenspeed.runtime.layers.attention.kv_cache import offload as offload_mod
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+    layout, groups, cfg = independent_geometry()
+    plan = layout.bind(2, independent_group_page_counts={"history": 5})
+    storage = plan_cache_storage(plan, groups, offload=cfg, device="cpu")
+    assert storage.register_host
+    zeros = torch.zeros
+    pinned_allocations = []
+
+    def zeros_without_pinning(*size, pin_memory=False, **kwargs):
+        if pin_memory:
+            assert kwargs["device"] == "cpu"
+            pinned_allocations.append(size)
+        return zeros(*size, **kwargs)
+
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "zeros", zeros_without_pinning)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
+
+    arena = CacheArena(
+        plan, device="cpu", cache_group_specs=groups, storage_plan=storage
+    )
+    assert pinned_allocations == [(storage.host_bytes,)]
+    assert arena.field("host").shape == (5 * 8, 32)
+
+
+def test_independent_host_arena_binds_sparse_rows():
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+    if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
+        pytest.skip("sparse KV offload CuTe kernels require NVIDIA SM90+")
+
+    layout, groups, cfg = independent_geometry()
+    cfg = replace(cfg, host_budget_bytes=mmap.PAGESIZE)
+    plan = layout.bind(2, independent_group_page_counts={"history": 5})
+    storage = plan_cache_storage(plan, groups, offload=cfg, device="cuda:0")
+    arena = CacheArena(
+        plan, device="cuda:0", cache_group_specs=groups, storage_plan=storage
+    )
+    history = arena.field("host")
+    assert history.is_pinned() and history.is_contiguous()
+    assert arena.runtime_contract.virtual_block_counts == {"history": 5, "device": 3}
+    assert arena.allocated_host_bytes == storage.host_bytes
+    assert (
+        arena.allocated_device_bytes
+        == storage.device_history_bytes + storage.persistent_workspace_bytes
+    )
+    assert history.shape == (5 * 8, 32)
+    history[-1].fill_(3)
+    offload = arena.offload
+    offload.begin(
+        torch.tensor([1], device="cuda:0", dtype=torch.int32),
+        num_extends=0,
+        stream=torch.cuda.current_stream(),
+    )
+    hot_row = cfg.buffer_tokens
+    offload.seed(
+        "host",
+        torch.tensor([[history.shape[0] - 1]], device="cuda:0", dtype=torch.int64),
+        torch.tensor([[hot_row]], device="cuda:0", dtype=torch.int64),
+    )
+    torch.testing.assert_close(
+        offload.fields["host"].device[hot_row].cpu(), history[-1]
+    )
+
+
 def test_large_query_hash_scratch_is_prepaid():
     layout, groups, config = geometry()
     config = replace(
@@ -535,3 +955,67 @@ def test_metadata_count_limit_is_independent_of_physical_rows():
         KVOffloadPolicy(("kv",), 1 << 30, 1, 8, 1, 1 << 40, False, 0, ()).bind(
             request_slots=3, device_rows=3 * ((1 << 30) + 1)
         )
+
+
+def test_coupled_memory_saver_rounds_host_budget_to_os_pages():
+    layout, groups, cfg = geometry()
+    # One page is 512 B; budget = PAGESIZE + 2 * 512 fits 10 logical pages
+    # (9 parents) without saver, but OS-page rounding requires <= PAGESIZE
+    # (8 pages -> 7 parents) when explicit registration is required.
+    budget = mmap.PAGESIZE + 2 * 512
+    expected_parents = mmap.PAGESIZE // 512 - 1
+    parents, actual = compute_offload_capacity(
+        layout,
+        groups,
+        offload=replace(cfg, host_budget_bytes=budget, require_registered_host=True),
+        device_budget_bytes=1 << 22,
+        max_lcm_blocks=expected_parents + 16,
+        probe_lcm_blocks=None,
+    )
+    storage = plan_cache_storage(layout.bind(parents), groups, offload=actual)
+    assert storage.register_host is True
+    assert parents == expected_parents
+    assert storage.host_bytes <= budget
+
+
+def test_all_independent_probe_caps_parents_to_usable_independent_pages():
+    group = CacheGroupSpec(
+        group_id="full_attention",
+        attn_kind="full_history",
+        rows_per_page=8,
+        entry_stride_tokens=1,
+        transfer_policy="full_suffix",
+        replayable=False,
+    )
+    layout = pack(
+        ((group, (CacheFieldSpec("kv", "p0", (8, 1, 32), "uint8"),)),),
+        prefix_granularity=8,
+        cache_blocks_per_lcm_block={"full_attention": 1},
+        alignment=256,
+        max_padding_fraction=float("inf"),
+    )
+    cfg = KVOffloadConfig(
+        field_ids=("kv",),
+        hot_tokens=8,
+        reserved_tokens=2,
+        request_slots=3,
+        topk=8,
+        queries=1,
+        host_budget_bytes=mmap.PAGESIZE,
+        overlap=False,
+        cyclic_tokens=0,
+        selection_consumers=(),
+        independent_group_ids=("full_attention",),
+        device_rows=32,
+    )
+    # 5 pages total (4 usable) while probe asks for 10 parents -> capped to 4.
+    parents, _ = compute_offload_capacity(
+        layout,
+        (group,),
+        offload=cfg,
+        device_budget_bytes=0,
+        max_lcm_blocks=100,
+        probe_lcm_blocks=10,
+        independent_group_page_counts={"full_attention": 5},
+    )
+    assert parents == 4

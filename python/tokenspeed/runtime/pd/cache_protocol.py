@@ -53,10 +53,10 @@ class CacheContractError(ValueError):
     """A cache pool or its plan violated the runtime cache contract."""
 
 
-def _dump_wire_json(value: object, *, name: str, maximum: int) -> bytes:
+def _dump_wire_json(value: dict, *, name: str, maximum: int) -> bytes:
     try:
         result = json.dumps(
-            asdict(value),  # type: ignore[arg-type]
+            value,
             separators=(",", ":"),
         ).encode()
     except (TypeError, ValueError, OverflowError) as exc:
@@ -107,8 +107,16 @@ class CacheTransferContract:
                 raise CacheContractError("field addresses must be nonzero uint64")
 
     def to_wire_bytes(self) -> bytes:
+        payload = asdict(self)
+        # Preserve the wire layout for shared-only endpoints during upgrades.
+        for group in payload["plan"]["groups"]:
+            if not group["independent"]:
+                del group["independent"]
+        for plane in payload["plan"]["planes"]:
+            if not plane["independent_size_bytes"]:
+                del plane["independent_size_bytes"]
         return _dump_wire_json(
-            self,
+            payload,
             name="cache transfer contract",
             maximum=MAX_CACHE_CONTRACT_WIRE_BYTES,
         )

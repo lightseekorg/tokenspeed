@@ -433,6 +433,7 @@ def pool_to_cache_groups(pool: Any) -> list:
             spec,
             total_pages=counts[spec.group_id],
             cache_blocks_per_lcm_block=packing[spec.group_id],
+            l1_mapped_host_pool=spec.group_id in contract.independent_group_ids,
         )
         for spec in contract.group_specs
     ]

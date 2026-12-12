@@ -291,10 +291,12 @@ class HostCacheStorage:
                 f"{HOST_BUFFER_ALIGNMENT_BYTES}-byte Host buffer alignment"
             )
 
+        import math
+        import mmap
+
         self.register_chunk_bytes = register_chunk_bytes
+        unit = mmap.PAGESIZE
         if register_chunk_bytes:
-            import math
-            import mmap
 
             # CUDA DMA cannot span separate registrations. All cache fields
             # fit in one LCM block, so never split a block across registrations.
@@ -312,6 +314,7 @@ class HostCacheStorage:
             register_chunk_bytes=self.register_chunk_bytes,
             serialize=register_serialize,
             numa_node=numa_node,
+            chunk_alignment_bytes=unit,
         )
         if self.host_buffer.data_ptr() == 0 or not self.host_buffer.is_pinned():
             raise RuntimeError(

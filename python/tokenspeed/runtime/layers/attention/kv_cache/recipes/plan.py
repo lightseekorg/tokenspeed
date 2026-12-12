@@ -179,6 +179,7 @@ class CacheGroupLayout:
     group_id: str
     cache_blocks_per_lcm_block: int
     page_count: int
+    independent: bool = False
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,13 @@ class CachePlaneLayout:
     plane_id: str
     bytes_per_lcm_block: int
     arena_offset_bytes: int
+    independent_size_bytes: int = 0
+
+    def size_bytes(self, num_lcm_blocks: int) -> int:
+        return (
+            self.independent_size_bytes
+            + (num_lcm_blocks + 1) * self.bytes_per_lcm_block
+        )
 
 
 @dataclass(frozen=True)
@@ -240,7 +248,9 @@ class CacheMemoryPlan:
             if self.resident_block_bytes is not None
             else self.lcm_block_bytes
         )
-        return (self.num_lcm_blocks + 1) * per_parent
+        return (self.num_lcm_blocks + 1) * per_parent + sum(
+            plane.independent_size_bytes for plane in self.planes
+        )
 
     def narrow_to_layers(self, first_layer: int, last_layer: int) -> "CacheMemoryPlan":
         """Physically drop layers outside ``[first_layer, last_layer)``.
@@ -273,9 +283,10 @@ class CacheMemoryPlan:
                     plane_id=plane.plane_id,
                     bytes_per_lcm_block=plane.bytes_per_lcm_block,
                     arena_offset_bytes=arena_offset,
+                    independent_size_bytes=plane.independent_size_bytes,
                 )
             )
-            arena_offset += (self.num_lcm_blocks + 1) * plane.bytes_per_lcm_block
+            arena_offset += plane.size_bytes(self.num_lcm_blocks)
         resident = sum(plane.bytes_per_lcm_block for plane in planes)
         return CacheMemoryPlan(
             prefix_granularity=self.prefix_granularity,
@@ -369,8 +380,11 @@ class CacheMemoryPlan:
         plane = self.plane(field.plane_id)
         return (
             plane.arena_offset_bytes
-            + plane.bytes_per_lcm_block
-            - field.page_stride_bytes
+            + (
+                0
+                if group.independent
+                else plane.bytes_per_lcm_block - field.page_stride_bytes
+            )
             + page_id * field.page_stride_bytes
             + field.field_offset_bytes
         )
@@ -481,11 +495,11 @@ class CacheMemoryPlan:
             )
         report: dict[str, dict] = {}
         for group in self.groups:
-            usable_pages = self.num_lcm_blocks * group.cache_blocks_per_lcm_block
+            usable_pages = group.page_count - 1
             block_bytes = group_bytes_per_block.get(group.group_id, 0)
             binding_utilization = (
                 group.cache_blocks_per_lcm_block * block_bytes / self.lcm_block_bytes
-                if self.lcm_block_bytes
+                if self.lcm_block_bytes and not group.independent
                 else 0.0
             )
             if group.group_id in per_request_blocks:
@@ -627,7 +641,12 @@ class CacheLayout:
     plane_bytes: tuple[tuple[str, int], ...]
     fields: tuple[CacheFieldLayout, ...]
 
-    def bind(self, num_lcm_blocks: int) -> CacheMemoryPlan:
+    def bind(
+        self,
+        num_lcm_blocks: int,
+        *,
+        independent_group_page_counts: Mapping[str, int] | None = None,
+    ) -> CacheMemoryPlan:
         if (
             isinstance(num_lcm_blocks, bool)
             or not isinstance(num_lcm_blocks, int)
@@ -635,9 +654,20 @@ class CacheLayout:
         ):
             raise ValueError("num_lcm_blocks must be a positive integer")
 
+        independent = dict(independent_group_page_counts or {})
+        if independent.keys() - dict(self.group_packing).keys():
+            raise ValueError("independent page counts name an absent group")
         groups = []
         for group_id, count in self.group_packing:
-            if num_lcm_blocks * count > _MAX_KERNEL_PAGE_ID:
+            page_count = independent.get(group_id, 1 + num_lcm_blocks * count)
+            if type(page_count) is not int or page_count < 2:
+                raise ValueError(f"cache group {group_id!r} must have a live page")
+            if group_id in independent and page_count > _MAX_KERNEL_PAGE_ID:
+                raise ValueError(
+                    f"cache group {group_id!r}: independent page count exceeds "
+                    f"{_MAX_KERNEL_PAGE_ID}"
+                )
+            if page_count - 1 > _MAX_KERNEL_PAGE_ID:
                 raise ValueError(
                     f"cache group {group_id!r}: kernel page id exceeds "
                     f"{_MAX_KERNEL_PAGE_ID}"
@@ -646,25 +676,47 @@ class CacheLayout:
                 CacheGroupLayout(
                     group_id=group_id,
                     cache_blocks_per_lcm_block=count,
-                    page_count=1 + num_lcm_blocks * count,
+                    page_count=page_count,
+                    independent=group_id in independent,
                 )
             )
 
         planes = []
         arena_offset = 0
-        for plane_id, bytes_per_lcm_block in self.plane_bytes:
-            planes.append(
-                CachePlaneLayout(
-                    plane_id=plane_id,
-                    bytes_per_lcm_block=bytes_per_lcm_block,
-                    arena_offset_bytes=arena_offset,
+        independent_planes = {}
+        if independent:
+            by_plane = defaultdict(list)
+            for field in self.fields:
+                by_plane[field.plane_id].append(field)
+            for plane_id, members in by_plane.items():
+                if not any(field.group_id in independent for field in members):
+                    continue
+                field = members[0]
+                if (
+                    len(members) != 1
+                    or field.field_offset_bytes != 0
+                    or field.page_stride_bytes != field.payload_bytes
+                ):
+                    raise ValueError(
+                        "independent groups require private contiguous field planes"
+                    )
+                independent_planes[plane_id] = (
+                    independent[field.group_id] * field.payload_bytes
                 )
+        for plane_id, bytes_per_lcm_block in self.plane_bytes:
+            independent_size = independent_planes.get(plane_id, 0)
+            plane = CachePlaneLayout(
+                plane_id=plane_id,
+                bytes_per_lcm_block=0 if independent_size else bytes_per_lcm_block,
+                arena_offset_bytes=arena_offset,
+                independent_size_bytes=independent_size,
             )
-            arena_offset += (num_lcm_blocks + 1) * bytes_per_lcm_block
+            planes.append(plane)
+            arena_offset += plane.size_bytes(num_lcm_blocks)
 
         return CacheMemoryPlan(
             prefix_granularity=self.prefix_granularity,
-            lcm_block_bytes=self.lcm_block_bytes,
+            lcm_block_bytes=sum(plane.bytes_per_lcm_block for plane in planes),
             num_lcm_blocks=num_lcm_blocks,
             groups=tuple(groups),
             planes=tuple(planes),

@@ -2306,10 +2306,16 @@ class ServerArgs:
             except json.JSONDecodeError as exc:
                 raise ValueError("--kv-offload-config must be valid JSON") from exc
         required = {"layers", "hot_tokens", "host_gb", "overlap"}
-        if not isinstance(options, dict) or set(options) != required:
+        optional = {"independent_host_groups"}
+        if (
+            not isinstance(options, dict)
+            or not required <= options.keys() <= required | optional
+        ):
             raise ValueError(
-                f"--kv-offload-config requires a JSON object with exactly {sorted(required)}"
+                f"--kv-offload-config requires {sorted(required)}; optional: {sorted(optional)}"
             )
+        if type(options.get("independent_host_groups", False)) is not bool:
+            raise ValueError("independent_host_groups must be a bool")
         layers = options["layers"]
         if (
             not isinstance(layers, list)
@@ -3242,6 +3248,7 @@ class ServerArgs:
                     ),
                 ),
                 ("--disable-prefix-caching", not self.enable_prefix_caching),
+                ("--kv-offload-config", self.kv_offload_config is not None),
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None,
@@ -3291,6 +3298,7 @@ class ServerArgs:
                     self.kvstore_write_policy != "write_back",
                 ),
                 ("--disable-prefix-caching", not self.enable_prefix_caching),
+                ("--kv-offload-config", self.kv_offload_config is not None),
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None,
@@ -4698,8 +4706,9 @@ class ServerArgs:
             type=str,
             default=ServerArgs.kv_offload_config,
             help='Sparse KV offload JSON object with explicit "layers", "hot_tokens", '
-            '"host_gb" (GiB), and "overlap". Model-specific options remain in '
-            "--extra-server-args; unsupported cache recipes reject this configuration.",
+            '"host_gb" (GiB), and "overlap". Optional "independent_host_groups" gives '
+            "fully offloaded history its own Host page capacity on supported recipes. "
+            "Model-specific options remain in --extra-server-args.",
         )
         parser.add_argument(
             "--disable-kvstore",

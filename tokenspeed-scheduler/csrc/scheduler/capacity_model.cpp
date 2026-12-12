@@ -250,7 +250,9 @@ std::int64_t CapacityModel::LcmBlocksNeededFor(std::span<const std::int64_t> gro
     std::int64_t lcm_blocks = 0;
     for (std::size_t i = 0; i < groups_.size(); ++i) {
         _assert(group_pages[i] >= 0, "group page demand must be non-negative");
-        lcm_blocks += ceilDiv(group_pages[i], groups_[i].cache_blocks_per_lcm_block);
+        if (!config_.cache_groups[i].l1_mapped_host_pool) {
+            lcm_blocks += ceilDiv(group_pages[i], groups_[i].cache_blocks_per_lcm_block);
+        }
     }
     return lcm_blocks;
 }
@@ -289,8 +291,19 @@ std::int32_t CapacityModel::maxSingleRequestTokens(std::int64_t usable_lcm_block
     std::int64_t high = MaxRequestTokenLimit(config_);
     while (low < high) {
         const std::int64_t candidate = low + (high - low + 1) / 2;
-        if (LcmBlocksNeededFor(singleRequestGroupPages(static_cast<std::int32_t>(candidate), draft_window_tokens)) <=
-            usable_lcm_blocks) {
+        const auto pages = singleRequestGroupPages(static_cast<std::int32_t>(candidate), draft_window_tokens);
+        bool l1_mapped_host_fits = true;
+        for (std::size_t i = 0; i < groups_.size(); ++i) {
+            const auto& group = config_.cache_groups[i];
+            if (group.l1_mapped_host_pool && group.total_pages > 0) {
+                const std::int64_t usable = group.total_pages - 1;
+                if (pages[i] > usable) {
+                    l1_mapped_host_fits = false;
+                    break;
+                }
+            }
+        }
+        if (l1_mapped_host_fits && LcmBlocksNeededFor(pages) <= usable_lcm_blocks) {
             low = candidate;
         } else {
             high = candidate - 1;

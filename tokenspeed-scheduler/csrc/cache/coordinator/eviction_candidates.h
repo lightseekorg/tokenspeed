@@ -30,6 +30,7 @@
 #include <optional>
 #include <span>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -205,27 +206,41 @@ public:
         }
     }
 
+    // Control returned from a PreScanUntil callback: continue scanning the
+    // current group, skip the rest of the current group once its pool's
+    // shortfall is closed, or stop the entire pre-scan once every pool fits.
+    enum class PreScanAction { kContinue, kNextGroup, kFit };
+
     // Run the feasibility walk without policy reordering. Retain a bounded
     // prefix of raw epochs for the later policy walk, which still filters,
     // ranks and sorts them normally. Snapshots own policy metadata, never
     // blocks or sessions, and die with this planner. Impossible admissions
     // cannot retain the entire cache: the cap counts vector capacity, not
     // just live entries.
-    template <typename EnoughCapacity>
-    bool PreScanUntil(EnoughCapacity&& enough_capacity) {
+    template <typename EnoughCapacity, typename GroupNeeded>
+    bool PreScanUntil(EnoughCapacity&& enough_capacity, GroupNeeded&& group_needed) {
         constexpr std::size_t kMaxRetainedEntries = 8192;
         std::size_t retained_entries = 0;
         std::vector<PrefixCacheIndex::EvictionCandidate> entries;
         for (GroupCursor& group : cursors_) {
             _assert(!group.started && group.snapshots.empty(), "pre-scan precedes candidate selection");
+            if (!group_needed(group.group_id)) {
+                continue;
+            }
             const auto& index = groups_[group.group_id].Index();
             PrefixCacheIndex::EvictionCursor cursor;
             bool retaining = true;
             while (const auto epoch = index.PeekEvictionEpoch(pool_, cursor)) {
                 entries.clear();
                 index.NextEvictionEpoch(pool_, cursor, *epoch, entries);
-                const bool fits =
+                const auto outcome =
                     enough_capacity(group.group_id, std::span<const PrefixCacheIndex::EvictionCandidate>{entries});
+                PreScanAction action = PreScanAction::kContinue;
+                if constexpr (std::is_same_v<std::decay_t<decltype(outcome)>, PreScanAction>) {
+                    action = outcome;
+                } else {
+                    action = outcome ? PreScanAction::kFit : PreScanAction::kContinue;
+                }
                 if (retaining && !entries.empty()) {
                     if (entries.capacity() <= kMaxRetainedEntries - retained_entries) {
                         retained_entries += entries.capacity();
@@ -234,10 +249,45 @@ public:
                         retaining = false;
                     }
                 }
-                if (fits) return true;
+                if (action == PreScanAction::kFit) return true;
+                if (action == PreScanAction::kNextGroup) break;
             }
         }
         return false;
+    }
+
+    template <typename EnoughCapacity>
+    bool PreScanUntil(EnoughCapacity&& enough_capacity) {
+        return PreScanUntil(std::forward<EnoughCapacity>(enough_capacity), [](std::uint32_t) { return true; });
+    }
+
+    // Stop offering further candidates from `group_id` once its pool's
+    // shortfall has been satisfied.
+    void DisableGroup(std::uint32_t group_id) {
+        for (GroupCursor& group : cursors_) {
+            if (group.group_id == group_id) {
+                group.next_candidate = group.candidates.size();
+                group.index_exhausted = true;
+                break;
+            }
+        }
+        if (next_cached_ && next_cached_->group_id == group_id) {
+            next_cached_.reset();
+        }
+    }
+
+    // Stop offering aged State checkpoints once the shared pool's shortfall
+    // has been satisfied.
+    void DisableAging() {
+        aging_ = CheckpointAging{};
+        aged_floor_ = 0;
+        next_aged_distance_ = 0;
+        aged_.clear();
+        next_aged_ = 0;
+        requeued_.clear();
+        if (next_cached_ && isState(next_cached_->group_id)) {
+            next_cached_.reset();
+        }
     }
 
     std::size_t ScannedCandidates() const { return scanned_candidates_; }

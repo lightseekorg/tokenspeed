@@ -166,3 +166,183 @@ def test_host_to_device_refuses_graph_capture():
         with pytest.raises(RuntimeError, match="graph capture"):
             with torch.cuda.graph(graph, stream=stream):
                 host_to_device([1, 2], dtype=torch.int32, device="cuda")
+
+
+@requires_cuda
+def test_host_data_plane_memory_transitions_allow_host_sync_without_replica_transitions(
+    monkeypatch, sync_debug_off
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine.memory_occupation import MemoryRegion
+    from tokenspeed.runtime.engine.rust_host import HostDataPlane
+
+    events: list[str] = []
+
+    def release_kv() -> None:
+        torch.cuda.current_stream().synchronize()
+        torch.cuda.synchronize()
+        events.append("release")
+
+    def resume_kv() -> None:
+        torch.cuda.current_stream().synchronize()
+        torch.cuda.synchronize()
+        events.append("resume")
+
+    def empty_cache() -> None:
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        events.append("empty_cache")
+
+    plane = HostDataPlane(
+        SimpleNamespace(empty_cache=empty_cache),
+        SimpleNamespace(),
+        {"kv_cache": MemoryRegion(release=release_kv, resume=resume_kv)},
+        report_compiles=False,
+        max_encoder_tokens=None,
+        attn_tp_cpu_group=None,
+        epd_publisher=None,
+        replica_memory_transitions=False,
+        starting=False,
+        defer_recurrent_state=False,
+    )
+
+    monkeypatch.setenv("TOKENSPEED_DATA_PLANE_SYNC_DEBUG", "error")
+    device_module.arm_data_plane_sync_debug("cuda")
+    assert torch.cuda.get_sync_debug_mode() == 2
+
+    plane.release_memory(["kv_cache"])
+    assert torch.cuda.get_sync_debug_mode() == 2
+    plane.resume_memory(["kv_cache"])
+    assert torch.cuda.get_sync_debug_mode() == 2
+    assert events == ["release", "empty_cache", "resume"]
+
+
+@requires_cuda
+def test_arena_copy_block_byte_ranges_host_region_allows_host_sync(
+    monkeypatch, sync_debug_off
+):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+        CacheFieldSpec,
+        pack,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
+        CacheStoragePlan,
+        FieldStorageBinding,
+        StorageRegion,
+    )
+
+    group = CacheGroupSpec(
+        group_id="full_attention",
+        attn_kind="full_history",
+        rows_per_page=8,
+        entry_stride_tokens=1,
+        transfer_policy="full_suffix",
+        replayable=False,
+    )
+    layout = pack(
+        (
+            (
+                group,
+                (
+                    CacheFieldSpec(
+                        "layer.0.latent_kv", "p_dev", (8, 1, 16), "bfloat16"
+                    ),
+                    CacheFieldSpec(
+                        "layer.1.latent_kv", "p_host", (8, 1, 16), "bfloat16"
+                    ),
+                ),
+            ),
+        ),
+        prefix_granularity=8,
+        cache_blocks_per_lcm_block={"full_attention": 1},
+        alignment=256,
+        max_padding_fraction=0.25,
+    )
+    plan = layout.bind(4)
+    planes = {plane.plane_id: plane for plane in plan.planes}
+    dev_plane = planes["p_dev"]
+    host_plane = planes["p_host"]
+    dev_size = (plan.num_lcm_blocks + 1) * dev_plane.bytes_per_lcm_block
+    host_size = (plan.num_lcm_blocks + 1) * host_plane.bytes_per_lcm_block
+    storage_plan = CacheStoragePlan(
+        regions=(
+            StorageRegion(
+                "p_dev",
+                "device",
+                dev_plane.arena_offset_bytes,
+                dev_size,
+            ),
+            StorageRegion(
+                "p_host",
+                "host",
+                host_plane.arena_offset_bytes,
+                host_size,
+            ),
+        ),
+        fields=tuple(
+            FieldStorageBinding(
+                field.field_id,
+                field.plane_id,
+                plan.field_page_byte_offset(field.field_id, 0)
+                - planes[field.plane_id].arena_offset_bytes,
+            )
+            for field in plan.fields
+        ),
+        workspaces=(),
+        offload=None,
+    )
+    side_stream = torch.cuda.Stream()
+    offload_syncs = 0
+
+    def sync_offload() -> None:
+        nonlocal offload_syncs
+        side_stream.synchronize()
+        offload_syncs += 1
+
+    arena = CacheArena.__new__(CacheArena)
+    arena.plan = plan
+    arena.device = "cuda"
+    arena.storage_plan = storage_plan
+    arena.offload = SimpleNamespace(synchronize=sync_offload)
+    page_count, field_layout = plan.page_field_layout("full_attention")
+    arena._zero_field_tables = {
+        "full_attention": (
+            page_count,
+            torch.tensor(field_layout, dtype=torch.int64, device="cuda").reshape(
+                len(field_layout), 3
+            ),
+            max(size for _, _, size in field_layout),
+        )
+    }
+    dev_buf = torch.zeros(dev_size, dtype=torch.uint8, device="cuda")
+    host_buf = torch.zeros(
+        host_size,
+        dtype=torch.uint8,
+        device="cpu",
+        pin_memory=True,
+    )
+    arena.regions = {"p_dev": dev_buf, "p_host": host_buf}
+
+    page_bytes = 8 * 16 * 2
+    dev_buf[page_bytes : 2 * page_bytes].fill_(17)
+    host_buf[page_bytes : 2 * page_bytes].fill_(29)
+    torch.cuda.synchronize()
+
+    monkeypatch.setenv("TOKENSPEED_DATA_PLANE_SYNC_DEBUG", "error")
+    device_module.arm_data_plane_sync_debug("cuda")
+    assert torch.cuda.get_sync_debug_mode() == 2
+
+    arena.copy_blocks({"full_attention": np.array([[1, 2]], dtype=np.int32)})
+
+    assert torch.cuda.get_sync_debug_mode() == 2
+    assert offload_syncs == 1
+    assert host_buf[2 * page_bytes : 3 * page_bytes].eq(29).all()
+    torch.cuda.set_sync_debug_mode(0)
+    assert dev_buf[2 * page_bytes : 3 * page_bytes].eq(17).all()

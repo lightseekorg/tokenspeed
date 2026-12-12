@@ -552,7 +552,7 @@ AdmissionSnapshot admission_snapshot(const tokenspeed::Scheduler& scheduler, std
     AdmissionSnapshot snapshot;
     snapshot.free_slots = scheduler.FreeRequestSlots();
     snapshot.total_slots = scheduler.TotalRequestSlots();
-    snapshot.available_blocks = scheduler.AvailableLcmBlocks();
+    snapshot.available_blocks = scheduler.EffectiveAvailableLcmBlocks();
     snapshot.total_blocks = scheduler.TotalLcmBlocks();
     snapshot.host_free_blocks = scheduler.HostPoolFreeBlocks();
     snapshot.host_total_blocks = scheduler.HostPoolTotalBlocks();
@@ -579,7 +579,7 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
         .remote_prefilling = scheduler.RemotePrefillSize(),
         .pd_transfer = scheduler.PdTransferSize(),
         .prefill_inflight = scheduler.PrefillInflightSize(),
-        .empty_lcm_blocks = scheduler.EmptyLcmBlocks(),
+        .empty_lcm_blocks = scheduler.EffectiveEmptyLcmBlocks(),
         .host_total_blocks = scheduler.HostPoolTotalBlocks(),
         .host_free_blocks = scheduler.HostPoolFreeBlocks(),
         .host_cached_entries = scheduler.HostPoolCachedBlocks(),
@@ -588,7 +588,7 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
 
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
-std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.ActiveLcmBlocks(); }
+std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.EffectiveActiveLcmBlocks(); }
 
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler) {
     const tokenspeed::Scheduler::PrefillGateProbe probe = scheduler.ProbePrefillGate();

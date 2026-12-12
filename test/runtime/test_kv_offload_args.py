@@ -65,6 +65,10 @@ class TestKVOffloadArgsTest:
         args.resolve_kv_offload()
         assert (args.kv_offload_config) == (self.options)
 
+    def test_independent_host_groups_are_preserved(self):
+        options = dict(self.options, independent_host_groups=True)
+        assert self.args(json.dumps(options)).kv_offload_config == options
+
     def test_offloading_disables_snapshot_allocation_without_extra_flags(self):
         args = ServerArgs(
             model="x",
@@ -120,6 +124,7 @@ class TestKVOffloadArgsTest:
             "hot_tokens": [0, 4095, True, "4096"],
             "host_gb": [0, -1, True, "1", float("nan"), float("inf")],
             "overlap": [1, "true", None],
+            "independent_host_groups": [1, "true", None],
         }.items():
             invalid.extend(json.dumps(dict(self.options, **{field: v})) for v in values)
         for config in invalid:

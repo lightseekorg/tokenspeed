@@ -115,7 +115,9 @@ std::optional<AdmissionResult> LoneRequestRecovery::AdmitFirstChunk(ExecutionPla
     std::optional<AdmissionResult> admission = admit_alone(PrefixProbe{prefix});
     // A Submitted request holds no pages, so nothing of its own is in flight;
     // what may scatter is the hit pages, which move with their entries.
-    if (!admission && QuiescentForFirstChunk()) {
+    // Compaction only packs shared GPU parents and cannot relieve an L1 mapped
+    // host pool shortfall.
+    if (!admission && QuiescentForFirstChunk() && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly()) {
         admission =
             compactAndRetry(plan, request, PrefixProbe{prefix}, demands, RequestProgress{},
                             /*copy_in_blocks=*/{}, copy_in_point, [&] { return admit_alone(std::move(prefix)); });
@@ -146,19 +148,21 @@ std::optional<AdmissionResult> LoneRequestRecovery::AdmitStep(ExecutionPlan& pla
     // enough, the request's own blocks of packed groups are gathered into
     // fewer parents and the step is retried once in this plan build. Never
     // twice in one plan.
-    if (!admission && request.ResultsInFlight() == 0 && !tier_transfers_.HasLoadBacksInFlight() &&
-        !tier_transfers_.HasPinnedStoresInFlight() && !hasPendingSharedL2Stores() &&
-        !PdTransferInFlight(config_.role, request) && !acted_in_plan_) {
+    if (!admission && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly() && request.ResultsInFlight() == 0 &&
+        !tier_transfers_.HasLoadBacksInFlight() && !tier_transfers_.HasPinnedStoresInFlight() &&
+        !hasPendingSharedL2Stores() && !PdTransferInFlight(config_.role, request) && !acted_in_plan_) {
         admission = compactAndRetry(plan, request, coordinator_.Prober().ProbePrefix(std::span<const std::string>{}),
                                     demands, progress, copy_ins.held, copy_in_point, attempt);
         // A page this admission publishes cannot move: the runtime stores it
         // before the plan's copies land, and a published page's store pins
         // its block until the ACK (the gate above), so the move waits for
         // the next plan, with the pages published now.
-        if (!admission && progress.completed_pages &&
+        if (!admission && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly() && progress.completed_pages &&
             progress.completed_pages->first_new_prefix_page <
                 static_cast<std::int32_t>(progress.completed_pages->prefix_hashes.size())) {
+            const auto failed_shortfall = coordinator_.LastAdmissionShortfall();
             publishCompletedPagesFirst(plan, request, staged, progress);
+            coordinator_.RestoreLastAdmissionShortfall(failed_shortfall);
         }
     }
     return admission;
