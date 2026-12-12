@@ -2223,7 +2223,10 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
 
     expected, join_pending = run()
     monkeypatch.setattr(v41, "_share_hc_residual", _old_share_hc_residual)
+    retries = torch.cuda.memory_stats()["num_alloc_retries"]
     old, old_pending = run()
+    # A cudaMalloc retry (other tests filling the GPU) frees every pending block.
+    flushed = torch.cuda.memory_stats()["num_alloc_retries"] > retries
     monkeypatch.undo()
     monkeypatch.setattr(v41, "v41_hc_mixes", slow_mixes)
     monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", lambda *args: None)
@@ -2233,7 +2236,7 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
         f"{old_pending} B, eager join {join_pending} and {actual_pending} B"
     )
     # The recorded path holds the earlier layers' residuals for the aux stream.
-    assert old_pending >= (depth - 2) * residual_bytes
+    assert flushed or old_pending >= (depth - 2) * residual_bytes
     # Without it only the small coefficient tensors (read on main) can wait.
     assert actual_pending < residual_bytes // 8
     assert join_pending < residual_bytes // 8
