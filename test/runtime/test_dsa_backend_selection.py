@@ -207,6 +207,7 @@ _K31_SPARSE_LEAF = dict(
     kvp_group=(0,),
     kvp_rank=0,
     qcp_group=(0,),
+    num_local_heads=12,
     data_type=torch.bfloat16,
     q_data_type=torch.bfloat16,
     qk_nope_head_dim=128,
@@ -864,6 +865,15 @@ def test_dcp_records_core_on_the_real_k31_selection(monkeypatch, solution, kvp):
     assert backend._dcp_padded_query is (
         kvp > 1 and solution is None and trtllm_outranks and not prims
     )
+    # SM107's KVP decodes of 96+ heads take the batch-invariant core.
+    batch_invariant = tuple(torch.cuda.get_device_capability()) == (10, 7)
+    if solution is None and batch_invariant and kvp > 1:
+        for _, mode, signature, traits, pin, _ in backend._sparse_leaf_probes():
+            if mode == "dsa_decode":
+                core = dsa.select_kernel(
+                    "attention", mode, signature, traits=traits, solution=pin
+                )
+                assert core.name == "flashinfer_batch_invariant_dsa_decode"
     if solution is None and prims:
         for _, mode, signature, traits, pin, _ in backend._sparse_leaf_probes():
             if mode in ("dsa_prefill", "dsa_decode"):

@@ -72,14 +72,21 @@ def _rank_heads(attention, rank: int) -> None:
     )
 
 
-def _sharded_layer(rank: int, *, kv_cache_dtype, spec_width: int, index_topk: int):
+def _sharded_layer(
+    rank: int,
+    *,
+    kv_cache_dtype,
+    spec_width: int,
+    index_topk: int,
+    heads: int = _HEADS,
+):
     from test.runtime.test_kimi_k31 import _k31_attention_stack
 
     torch.manual_seed(5)
     stack = _k31_attention_stack(
         kv_cache_dtype=kv_cache_dtype,
         spec_width=spec_width,
-        heads=_HEADS,
+        heads=heads,
         index_topk=index_topk,
         kvp_size=2,
         kvp_rank=rank,
@@ -88,8 +95,11 @@ def _sharded_layer(rank: int, *, kv_cache_dtype, spec_width: int, index_topk: in
     return stack
 
 
-def _dense_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
-    """History within index_topk: sparse MLA must equal dense MLA."""
+def _dense_case(
+    rank: int, kv_cache_dtype, spec_width: int, fraction: float, heads: int
+):
+    """History within index_topk: sparse MLA must equal dense MLA, ``heads``
+    per rank."""
     from test.runtime.test_kimi_k31 import (
         _assert_close_to_reference,
         _dense_gated_mla,
@@ -97,8 +107,23 @@ def _dense_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
     )
 
     attention, comm, router, pool = _sharded_layer(
-        rank, kv_cache_dtype=kv_cache_dtype, spec_width=spec_width, index_topk=2048
+        rank,
+        kv_cache_dtype=kv_cache_dtype,
+        spec_width=spec_width,
+        index_topk=2048,
+        heads=heads,
     )
+    if heads * 2 >= 96 and torch.cuda.get_device_capability() == (10, 7):
+        from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
+        (leaf,) = [
+            leaf for leaf in router.leaves.values() if isinstance(leaf, DSABackend)
+        ]
+        # SM107 decodes 96 gathered heads over 2048 slots with the batch-invariant core.
+        for _, mode, *selection in leaf._sparse_leaf_probes():
+            if mode == "dsa_decode":
+                name, _ = leaf._resolve_sparse_leaf(mode, *selection)
+                assert name == "flashinfer_batch_invariant_dsa_decode"
     prompt = 300
     hidden = torch.randn(
         prompt + 2 * spec_width,
@@ -107,7 +132,7 @@ def _dense_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
         dtype=torch.bfloat16,
         generator=torch.Generator(device="cuda").manual_seed(7),
     )
-    reference = _dense_gated_mla(attention, hidden, _HEADS)
+    reference = _dense_gated_mla(attention, hidden, heads)
     # Owners (block - 1) % 2: rank 1, rank 0, rank 1.
     prefill, eager, replayed, _ = _prefill_then_decode_twice(
         attention,
@@ -410,7 +435,16 @@ _DTYPES = [
 def test_kvp2_attention_matches_dense_mla_and_replays_in_a_decode_graph(
     ranks, kv_cache_dtype, spec_width, fraction
 ):
-    ranks.run(2, _dense_case, kv_cache_dtype, spec_width, fraction)
+    ranks.run(2, _dense_case, kv_cache_dtype, spec_width, fraction, _HEADS)
+
+
+@pytest.mark.parametrize("spec_width", [1, 8])
+def test_kvp2_batch_invariant_decode_matches_dense_mla_and_replays(ranks, spec_width):
+    """K3.1's 96 gathered heads (48 x KVP2) on an FP8 cache: SM107 decodes them
+    with the batch-invariant core, eager and replayed, as dense MLA does."""
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("the batch-invariant DSA decode registers on SM107")
+    ranks.run(2, _dense_case, torch.float8_e4m3fn, spec_width, 8e-2, 48)
 
 
 @pytest.mark.parametrize("fused_query", [False, True])
