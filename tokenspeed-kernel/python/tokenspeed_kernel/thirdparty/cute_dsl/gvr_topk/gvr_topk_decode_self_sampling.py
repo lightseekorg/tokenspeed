@@ -66,9 +66,12 @@ from cutlass._mlir.dialects import nvvm
 from cutlass.cute import runtime as _crt
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
-
-from . import gvr_topk_decode_self_sampling_bf16 as _bf16
-from . import gvr_topk_decode_self_sampling_fp16 as _fp16
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+    gvr_topk_decode_self_sampling_bf16 as _bf16,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+    gvr_topk_decode_self_sampling_fp16 as _fp16,
+)
 
 
 def KernelCache(name: str, path: str) -> dict:  # noqa: N802
@@ -9323,7 +9326,9 @@ def run(logits, pre_idx, n: int, out, ws):
     ws: zero-initialised >=20,973,568-B CUDA buffer (reused across launches;
     the kernel restores the zeros it consumes)."""
     try:
-        from . import gvr_topk_decode_self_sampling_host as ct_dispatch
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+            gvr_topk_decode_self_sampling_host as ct_dispatch,
+        )
     except ImportError:
         import gvr_topk_decode_self_sampling_host as ct_dispatch
     b, npad = logits.shape
@@ -17911,7 +17916,9 @@ def reg_topk(logits, pre_idx, n, out, rd=None):
     """
     if rd is None:
         try:
-            from .gvr_topk_decode_self_sampling_host import route
+            from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
+                route,
+            )
         except ImportError:
             from gvr_topk_decode_self_sampling_host import route
         rd = route(logits.shape[0], int(n), logits.shape[1], pre_idx.shape[1])
@@ -17922,7 +17929,9 @@ def reg_topk(logits, pre_idx, n, out, rd=None):
     compiled = get_compiled__reg(tpl)
     smem = STATIC_BYTES + rd["smem"]
     try:
-        from .gvr_topk_decode_self_sampling_host import _dummy_kv
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
+            _dummy_kv,
+        )
     except ImportError:
         from gvr_topk_decode_self_sampling_host import _dummy_kv
     kv = _dummy_kv(logits.get_device(), logits.device)  # dead varlen ABI slot
@@ -21462,7 +21471,9 @@ def run__clus(logits, pre_idx, n: int, out):
     import torch  # debug-entry only: module stays torch-free at import
 
     try:
-        from . import gvr_topk_decode_self_sampling_host as ct_dispatch
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+            gvr_topk_decode_self_sampling_host as ct_dispatch,
+        )
     except ImportError:
         import gvr_topk_decode_self_sampling_host as ct_dispatch
     b, npad = logits.shape
@@ -26509,7 +26520,9 @@ def regclus_topk(logits, pre_idx, n, out, rd=None):
     """
     if rd is None:
         try:
-            from .gvr_topk_decode_self_sampling_host import route
+            from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
+                route,
+            )
         except ImportError:
             from gvr_topk_decode_self_sampling_host import route
         rd = route(logits.shape[0], int(n), logits.shape[1], pre_idx.shape[1])

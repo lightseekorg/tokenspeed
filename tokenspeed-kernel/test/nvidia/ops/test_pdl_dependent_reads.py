@@ -38,6 +38,30 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
+    rank_major_scores,
+    select_through_threshold,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
+    _launch_compact_bounded,
+    gather_index_candidates,
+    mask_index_scores,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    _dsa_prefill_logits_fp8_kernel,
+    combine_topk_weights,
+    dsa_decode_topk_fp8,
+    gather_index_k_workspace,
+    local_topk_to_global_slots,
+    mark_forced_initial_local_logits,
+    quantize_index_query_weights,
+    workspace_topk_to_global_slots,
+)
+from tokenspeed_kernel.ops.attention.dsa.triton import (
+    triton_dsa_decode,
+    triton_dsa_prefill,
+    triton_dsa_prefill_dcp_records,
+)
 from tokenspeed_kernel.ops.attention.dsv41 import (
     compressor_pool,
     dspark_rows,
@@ -57,6 +81,17 @@ from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import (
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     block_maxima_with_lengths,
     clean_logits,
+    index_k_layernorm_scatter_and_pack_query,
+)
+from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
+from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
+from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_ue8m0
+from tokenspeed_kernel.ops.kvcache.triton import (
+    index_k_block_split_scatter,
+    index_k_layernorm_fp8_scatter,
+    index_k_layernorm_rope_fp8_scatter,
+    index_k_layernorm_scatter,
+    quantize_index_k_rows,
 )
 from tokenspeed_kernel.ops.moe._deep_gemm.mega_moe_stage import (
     stage_mxfp4_mega_moe_inputs,
@@ -561,6 +596,751 @@ def _case_dsv41_verify_layout():
     return real, run
 
 
+def _case_dsa_mark_forced_initial_local_logits():
+    torch.manual_seed(201)
+    rows, cols = 8, 512
+    # Race logits itself: mark_forced_initial_local_logits mutates logits in
+    # place without any intervening fill kernel, and leaves non-forced columns
+    # equal to the raced input while overwriting forced columns with +inf.
+    real = torch.randn(rows, cols, dtype=torch.float32, device=DEVICE)
+    causal_lens = torch.randint(32, cols, (rows,), dtype=torch.int32, device=DEVICE)
+
+    def run(logits):
+        mark_forced_initial_local_logits(
+            logits, causal_lens, initial_tokens=8, local_tokens=16
+        )
+        return (logits,)
+
+    return real, run
+
+
+def _case_dsa_local_topk_to_global_slots():
+    torch.manual_seed(202)
+    rows, topk, pages, page_size = 8, 64, 16, 64
+    real = torch.randint(
+        0, pages * page_size, (rows, topk), dtype=torch.int32, device=DEVICE
+    )
+    block_table = torch.arange(rows * pages, dtype=torch.int32, device=DEVICE).reshape(
+        rows, pages
+    )
+    seq_lens = torch.full((rows,), pages * page_size, dtype=torch.int32, device=DEVICE)
+
+    def run(local_offsets):
+        return local_topk_to_global_slots(
+            local_topk_offsets=local_offsets,
+            block_table=block_table,
+            block_size=page_size,
+            seq_lens=seq_lens,
+        )
+
+    return real, run
+
+
+def _case_dsa_workspace_topk_to_global_slots():
+    torch.manual_seed(203)
+    rows, topk, total_slots = 8, 48, 256
+    real = torch.randint(0, total_slots, (rows, topk), dtype=torch.int32, device=DEVICE)
+    kv_workspace_slots = torch.arange(total_slots, dtype=torch.int64, device=DEVICE) * 3
+
+    def run(workspace_indices):
+        return (
+            workspace_topk_to_global_slots(
+                workspace_indices=workspace_indices,
+                kv_workspace_slots=kv_workspace_slots,
+            ),
+        )
+
+    return real, run
+
+
+def _case_dsa_workspace_topk_to_paged_slots():
+    torch.manual_seed(204)
+    rows, topk, pages, page_size = 8, 64, 8, 64
+    real = torch.randint(
+        0, pages * page_size, (rows, topk), dtype=torch.int32, device=DEVICE
+    )
+    kv_workspace_slots = torch.arange(
+        pages * page_size, dtype=torch.int64, device=DEVICE
+    )
+    page_table = torch.arange(rows * pages, dtype=torch.int32, device=DEVICE).reshape(
+        rows, pages
+    )
+    row_starts = torch.zeros(rows, dtype=torch.int32, device=DEVICE)
+    row_requests = torch.arange(rows, dtype=torch.int32, device=DEVICE)
+
+    def run(workspace_indices):
+        return (
+            workspace_topk_to_global_slots(
+                workspace_indices=workspace_indices,
+                kv_workspace_slots=kv_workspace_slots,
+                page_table=page_table,
+                page_size=page_size,
+                row_starts=row_starts,
+                row_requests=row_requests,
+            ),
+        )
+
+    return real, run
+
+
+def _case_dsa_gather_index_k_workspace():
+    torch.manual_seed(205)
+    num_pages, page_size, code_bytes = 8, 64, 64
+    real = torch.randint(
+        0,
+        255,
+        (num_pages, page_size * (code_bytes + 4)),
+        dtype=torch.uint8,
+        device=DEVICE,
+    )
+    slots = torch.arange(128, dtype=torch.int32, device=DEVICE) * 3
+
+    def run(pages):
+        return gather_index_k_workspace(
+            pages, slots, page_size=page_size, code_bytes=code_bytes
+        )
+
+    return real, run
+
+
+def _case_dsa_quantize_index_query_weights():
+    torch.manual_seed(206)
+    tokens, heads, dim = 16, 32, 128
+    real = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device=DEVICE)
+    weights = torch.randn(tokens, heads, dtype=torch.float32, device=DEVICE)
+
+    def run(q):
+        return quantize_index_query_weights(q, weights, 0.125)
+
+    return real, run
+
+
+def _case_dsa_combine_topk_weights():
+    torch.manual_seed(207)
+    tokens, heads = 32, 32
+    real = torch.randn(tokens, heads, dtype=torch.bfloat16, device=DEVICE)
+    q_scale = torch.rand(tokens * heads, dtype=torch.float32, device=DEVICE) + 0.1
+
+    def run(weights):
+        return (combine_topk_weights(weights, q_scale, 0.25),)
+
+    return real, run
+
+
+def _case_dsa_decode_topk_fp8():
+    torch.manual_seed(208)
+    tokens, heads, dim, page_size, pages, topk = 4, 8, 128, 64, 4, 64
+    real = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device=DEVICE)
+    weights = torch.randn(tokens, heads, dtype=torch.float32, device=DEVICE)
+    index_k_cache = torch.zeros(
+        pages, page_size * (dim + 4), dtype=torch.uint8, device=DEVICE
+    )
+    keys = torch.randn(pages * page_size, dim, dtype=torch.bfloat16, device=DEVICE)
+    ln_w = torch.ones(dim, dtype=torch.bfloat16, device=DEVICE)
+    ln_b = torch.zeros(dim, dtype=torch.bfloat16, device=DEVICE)
+    index_k_layernorm_fp8_scatter(
+        index_k_cache,
+        keys,
+        ln_w,
+        ln_b,
+        torch.arange(pages * page_size, dtype=torch.int32, device=DEVICE),
+        eps=1e-6,
+        page_size=page_size,
+        group_size=128,
+        write_mask=None,
+    )
+    seq_lens = torch.full(
+        (tokens,), pages * page_size, dtype=torch.int32, device=DEVICE
+    )
+    block_table = (
+        torch.arange(pages, dtype=torch.int32, device=DEVICE)
+        .unsqueeze(0)
+        .expand(tokens, -1)
+        .contiguous()
+    )
+
+    def run(q):
+        return dsa_decode_topk_fp8(
+            q,
+            index_k_cache,
+            weights,
+            seq_lens,
+            block_table,
+            page_size=page_size,
+            topk=topk,
+            softmax_scale=0.125,
+        )
+
+    return real, run
+
+
+def _case_dsa_prefill_logits_fp8():
+    torch.manual_seed(209)
+    tokens, heads, dim, page_size, pages = 4, 8, 128, 64, 4
+    real = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device=DEVICE)
+    weights = torch.randn(tokens, heads, dtype=torch.float32, device=DEVICE)
+    index_k_cache = torch.zeros(
+        pages, page_size * (dim + 4), dtype=torch.uint8, device=DEVICE
+    )
+    keys = torch.randn(pages * page_size, dim, dtype=torch.bfloat16, device=DEVICE)
+    ln_w = torch.ones(dim, dtype=torch.bfloat16, device=DEVICE)
+    ln_b = torch.zeros(dim, dtype=torch.bfloat16, device=DEVICE)
+    index_k_layernorm_fp8_scatter(
+        index_k_cache,
+        keys,
+        ln_w,
+        ln_b,
+        torch.arange(pages * page_size, dtype=torch.int32, device=DEVICE),
+        eps=1e-6,
+        page_size=page_size,
+        group_size=128,
+        write_mask=None,
+    )
+    kv_workspace_slots = torch.arange(
+        pages * page_size, dtype=torch.int64, device=DEVICE
+    )
+    row_starts = torch.zeros(tokens, dtype=torch.int32, device=DEVICE)
+    row_ends = torch.full(
+        (tokens,), pages * page_size, dtype=torch.int32, device=DEVICE
+    )
+    seq_len_sum = pages * page_size
+    row_bytes = dim + 4
+    page_stride_bytes = page_size * row_bytes
+    ue8m0 = index_k_scale_ue8m0()
+
+    def run(q):
+        logits = torch.empty((tokens, seq_len_sum), dtype=torch.float32, device=DEVICE)
+        _dsa_prefill_logits_fp8_kernel[(tokens, triton.cdiv(seq_len_sum, 64))](
+            q,
+            index_k_cache.view(torch.float8_e4m3fn),
+            index_k_cache.view(torch.int32),
+            weights,
+            kv_workspace_slots,
+            row_starts,
+            row_ends,
+            logits,
+            logits.stride(0),
+            seq_len_sum=seq_len_sum,
+            page_size=page_size,
+            row_bytes=row_bytes,
+            page_stride_bytes=page_stride_bytes,
+            num_heads=heads,
+            head_dim=dim,
+            UE8M0=ue8m0,
+            num_groups=dim // 128,
+            softmax_scale=0.125,
+            BLOCK_N=64,
+            BLOCK_D=64,
+            ENABLE_PDL=True,
+            num_warps=4,
+            num_stages=1,
+            launch_pdl=True,
+        )
+        return (logits,)
+
+    return real, run
+
+
+def _case_dsa_compact_index_pages_bounded():
+    torch.manual_seed(211)
+    rows, cols, out_cols, page_size = 8, 16, 8, 64
+    # Positive pages fill every output slot, so _launch_compact_bounded runs
+    # right after the delayed producer with no intervening zero-fill kernel.
+    real = torch.randint(1, 64, (rows, cols), dtype=torch.int32, device=DEVICE)
+    requests = torch.arange(rows, dtype=torch.int32, device=DEVICE)
+    causal_lens = torch.full(
+        (rows,), cols * page_size, dtype=torch.int32, device=DEVICE
+    )
+
+    def run(table):
+        pages = torch.empty((rows, out_cols), dtype=torch.int32, device=DEVICE)
+        positions = torch.empty_like(pages)
+        lengths = torch.empty((rows, 1), dtype=torch.int32, device=DEVICE)
+        overflow = torch.empty(rows, dtype=torch.int32, device=DEVICE)
+        _launch_compact_bounded(
+            table,
+            requests,
+            causal_lens,
+            page_size,
+            pages,
+            positions,
+            lengths,
+            overflow,
+        )
+        return (pages, positions, lengths, overflow)
+
+    return real, run
+
+
+def _case_dsa_mask_index_scores():
+    torch.manual_seed(212)
+    rows, cols, page_size = 8, 8, 64
+    width = cols * page_size
+    real = torch.randn(rows, width, dtype=torch.float32, device=DEVICE)
+    positions = (
+        torch.arange(cols, dtype=torch.int32, device=DEVICE)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    lengths = torch.full((rows,), width - 17, dtype=torch.int32, device=DEVICE)
+    causal_lens = torch.full((rows,), width, dtype=torch.int32, device=DEVICE)
+
+    def run(logits):
+        mask_index_scores(
+            logits,
+            positions,
+            lengths,
+            causal_lens,
+            page_size,
+            initial_tokens=8,
+            local_tokens=16,
+            mask_tail=True,
+        )
+        return (logits,)
+
+    return real, run
+
+
+def _case_dsa_gather_index_candidates():
+    torch.manual_seed(213)
+    rows, cols, page_size, topk = 8, 8, 64, 64
+    width = cols * page_size
+    real = torch.randn(rows, width, dtype=torch.float32, device=DEVICE)
+    offsets = torch.randint(0, width, (rows, topk), dtype=torch.int32, device=DEVICE)
+    positions = (
+        torch.arange(cols, dtype=torch.int32, device=DEVICE)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    lengths = torch.full((rows,), width, dtype=torch.int32, device=DEVICE)
+
+    def run(logits):
+        pos, scores = gather_index_candidates(
+            offsets, logits, positions, page_size, lengths=lengths
+        )
+        return (pos.contiguous(), scores.contiguous())
+
+    return real, run
+
+
+def _case_dsa_rank_major_scores():
+    torch.manual_seed(214)
+    degree, rows, width = 4, 8, 64
+    positions = torch.randint(
+        0, 1024, (degree, rows, width), dtype=torch.int32, device=DEVICE
+    )
+    scores = torch.randn(degree, rows, width, dtype=torch.float32, device=DEVICE)
+    real = torch.stack((positions, scores.view(torch.int32)), dim=-1).contiguous()
+
+    def run(records):
+        return (rank_major_scores(records),)
+
+    return real, run
+
+
+def _case_dsa_select_through_threshold():
+    torch.manual_seed(215)
+    degree, rows, width, topk = 4, 8, 64, 64
+    positions = torch.randint(
+        0, 1024, (degree, rows, width), dtype=torch.int32, device=DEVICE
+    )
+    scores_f = torch.randn(degree, rows, width, dtype=torch.float32, device=DEVICE)
+    real = torch.stack((positions, scores_f.view(torch.int32)), dim=-1).contiguous()
+    scores = rank_major_scores(real)
+    order = torch.topk(scores, topk, dim=-1).indices
+
+    def run(records):
+        return select_through_threshold(records, scores, order, topk=topk)
+
+    return real, run
+
+
+def _case_dsa_triton_dense_decode():
+    torch.manual_seed(216)
+    tokens, heads, kv_lora_rank, rope_dim, topk = 4, 16, 512, 64, 512
+    dim = kv_lora_rank + rope_dim
+    pages, page_size = 16, 64
+    real = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device=DEVICE)
+    kv_cache = torch.randn(pages, page_size, dim, dtype=torch.bfloat16, device=DEVICE)
+    topk_slots = torch.randint(
+        0, pages * page_size, (tokens, topk), dtype=torch.int32, device=DEVICE
+    )
+    topk_lens = torch.full((tokens,), topk, dtype=torch.int32, device=DEVICE)
+
+    def run(q):
+        return (
+            triton_dsa_decode(
+                q=q,
+                kv_cache=kv_cache,
+                sparse_kv_cache=None,
+                topk_slots=topk_slots,
+                topk_lens=topk_lens,
+                max_seqlen_k=pages * page_size,
+                qk_nope_head_dim=128,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=rope_dim,
+                softmax_scale=0.125,
+                page_size=page_size,
+                enable_pdl=True,
+            ),
+        )
+
+    return real, run
+
+
+def _case_dsa_triton_packed_prefill():
+    torch.manual_seed(217)
+    tokens, heads, kv_lora_rank, rope_dim, topk = 4, 16, 512, 64, 512
+    dim = kv_lora_rank + rope_dim
+    row_bytes = kv_lora_rank + (kv_lora_rank // 128) * 4 + rope_dim * 2
+    num_slots = 512
+    real = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device=DEVICE)
+    packed_kv = torch.zeros(num_slots, row_bytes, dtype=torch.uint8, device=DEVICE)
+    packed_kv[:, :kv_lora_rank].copy_(
+        torch.randn(num_slots, kv_lora_rank, dtype=torch.bfloat16, device=DEVICE)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    packed_kv[:, kv_lora_rank : kv_lora_rank + 16].view(torch.float32).fill_(0.5)
+    packed_kv[:, kv_lora_rank + 16 :].view(torch.bfloat16).normal_()
+    topk_slots = torch.randint(
+        0, num_slots, (tokens, topk), dtype=torch.int32, device=DEVICE
+    )
+    topk_lens = torch.full((tokens,), topk, dtype=torch.int32, device=DEVICE)
+
+    def run(q):
+        return (
+            triton_dsa_prefill(
+                q=q,
+                kv_cache=None,
+                sparse_kv_cache=packed_kv,
+                topk_slots=topk_slots,
+                topk_lens=topk_lens,
+                max_seqlen_k=num_slots,
+                qk_nope_head_dim=128,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=rope_dim,
+                softmax_scale=0.125,
+                page_size=64,
+                enable_pdl=True,
+            ),
+        )
+
+    return real, run
+
+
+def _case_dsa_triton_dcp_records():
+    torch.manual_seed(218)
+    degree, tokens, group_heads, kv_lora_rank, rope_dim, topk = (
+        2,
+        128,
+        32,
+        512,
+        64,
+        512,
+    )
+    dim = kv_lora_rank + rope_dim
+    pages, page_size = 16, 64
+    real = torch.randn(
+        degree, tokens, group_heads, dim, dtype=torch.bfloat16, device=DEVICE
+    )
+    kv_cache = torch.randn(pages, page_size, dim, dtype=torch.bfloat16, device=DEVICE)
+    topk_slots = torch.randint(
+        0, pages * page_size, (tokens, topk), dtype=torch.int32, device=DEVICE
+    )
+    topk_lens = torch.full((tokens,), topk, dtype=torch.int32, device=DEVICE)
+
+    def run(q):
+        return (
+            triton_dsa_prefill_dcp_records(
+                q=q,
+                kv_cache=kv_cache,
+                topk_slots=topk_slots,
+                topk_lens=topk_lens,
+                qk_nope_head_dim=128,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=rope_dim,
+                softmax_scale=0.125,
+                page_size=page_size,
+            ),
+        )
+
+    return real, run
+
+
+def _case_dsa_cute_dsl_owned_selection():
+    owned_selection = pytest.importorskip(
+        "tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_selection"
+    )
+    torch.manual_seed(219)
+    ranks, rows, topk, pages, page_size = 4, 8, 512, 16, 64
+    real = torch.randn(ranks, rows, topk, dtype=torch.float32, device=DEVICE)
+    positions = torch.randint(
+        0, pages * page_size, (rows, topk), dtype=torch.int32, device=DEVICE
+    )
+    local_page_table = torch.arange(
+        rows * pages, dtype=torch.int32, device=DEVICE
+    ).reshape(rows, pages)
+    query_requests = torch.arange(rows, dtype=torch.int32, device=DEVICE)
+
+    def run(scores):
+        out = torch.empty(rows, topk, dtype=torch.int32, device=DEVICE)
+        lens_out = torch.empty(rows, dtype=torch.int32, device=DEVICE)
+        return owned_selection.cute_dsl_select_owned_from_gathered(
+            scores,
+            positions,
+            local_page_table,
+            query_requests,
+            rank=1,
+            topk=topk,
+            page_size=page_size,
+            out=out,
+            lens_out=lens_out,
+        )
+
+    return real, run
+
+
+def _case_dsa_cute_dsl_deep_select():
+    deep_select = pytest.importorskip(
+        "tokenspeed_kernel.ops.attention.dsa._cute_dsl.deep_select"
+    )
+    torch.manual_seed(220)
+    rows, width, topk = 8, 1024, 512
+    real = torch.randn(rows, width, dtype=torch.float32, device=DEVICE)
+    ends = torch.full((rows,), width, dtype=torch.int32, device=DEVICE)
+
+    def run(scores):
+        return deep_select.deepselect_topk(
+            scores, ends, topk, capacity=512, cluster_size=1
+        )
+
+    return real, run
+
+
+def _case_dsa_cute_dsl_deep_select_cluster():
+    deep_select = pytest.importorskip(
+        "tokenspeed_kernel.ops.attention.dsa._cute_dsl.deep_select"
+    )
+    torch.manual_seed(228)
+    rows, width, topk = 4, 32768, 512
+    real = torch.randn(rows, width, dtype=torch.float32, device=DEVICE)
+    ends = torch.full((rows,), width, dtype=torch.int32, device=DEVICE)
+
+    def run(scores):
+        return deep_select.deepselect_topk(
+            scores, ends, topk, capacity=512, cluster_size=2
+        )
+
+    return real, run
+
+
+def _case_dsa_index_k_write_pack_query():
+    torch.manual_seed(221)
+    tokens, heads, dim, page_size = 64, 32, 128, 64
+    real = torch.randn(tokens, dim, dtype=torch.bfloat16, device=DEVICE)
+    q = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device=DEVICE)
+    ln_w = torch.randn(dim, dtype=torch.bfloat16, device=DEVICE)
+    ln_b = torch.randn(dim, dtype=torch.bfloat16, device=DEVICE)
+    loc = torch.arange(tokens, dtype=torch.int32, device=DEVICE)
+    weights = torch.randn(tokens, heads, dtype=torch.float32, device=DEVICE)
+
+    def run(index_k):
+        buf = torch.empty(1, page_size * 68, dtype=torch.uint8, device=DEVICE)
+        weights_out = torch.empty(tokens, heads, dtype=torch.float32, device=DEVICE)
+        data, scales = index_k_layernorm_scatter_and_pack_query(
+            buf,
+            index_k,
+            ln_w,
+            ln_b,
+            loc,
+            q,
+            eps=1e-6,
+            page_size=page_size,
+            write_mask=None,
+            query_weights=weights,
+            weights_out=weights_out,
+            softmax_scale=0.125,
+        )
+        return (buf, data, scales, weights_out)
+
+    return real, run
+
+
+def _case_dsa_index_k_write_pack_query_mla():
+    torch.manual_seed(227)
+    tokens, heads, q_heads, dim, page_size = 64, 32, 16, 128, 64
+    real = torch.randn(tokens, dim, dtype=torch.bfloat16, device=DEVICE)
+    q = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device=DEVICE)
+    ln_w = torch.randn(dim, dtype=torch.bfloat16, device=DEVICE)
+    ln_b = torch.randn(dim, dtype=torch.bfloat16, device=DEVICE)
+    loc = torch.arange(tokens, dtype=torch.int32, device=DEVICE)
+    weights = torch.randn(tokens, heads, dtype=torch.float32, device=DEVICE)
+    q_pe = torch.randn(tokens, q_heads, 64, dtype=torch.bfloat16, device=DEVICE)
+    latent = torch.randn(tokens, 1, 576, dtype=torch.bfloat16, device=DEVICE)
+    kv_slots = torch.arange(tokens, dtype=torch.int64, device=DEVICE)
+
+    def run(index_k):
+        buf = torch.empty(1, page_size * 68, dtype=torch.uint8, device=DEVICE)
+        weights_out = torch.empty(tokens, heads, dtype=torch.float32, device=DEVICE)
+        kv_buffer = torch.empty(1, page_size, 576, dtype=torch.bfloat16, device=DEVICE)
+        q_out_rope = torch.empty(
+            tokens, q_heads, 64, dtype=torch.bfloat16, device=DEVICE
+        )
+        mla_rope = mla_rope_set_kv_buffer_args(
+            positions=kv_slots,
+            q_rope=q_pe,
+            k_rope=latent[..., 512:],
+            cos_sin_cache=None,
+            is_neox=False,
+            fused_mla_set_kv_buffer_arg=FusedMLASetKVBufferArg(
+                k_nope=latent[..., :512],
+                kv_buffer=kv_buffer,
+                cache_loc=kv_slots,
+                q_nope=None,
+                sanitize=False,
+                write_mask=None,
+            ),
+            q_rope_out=q_out_rope,
+        )
+        data, scales = index_k_layernorm_scatter_and_pack_query(
+            buf,
+            index_k,
+            ln_w,
+            ln_b,
+            loc,
+            q,
+            eps=1e-6,
+            page_size=page_size,
+            write_mask=None,
+            query_weights=weights,
+            weights_out=weights_out,
+            softmax_scale=0.125,
+            mla_rope=mla_rope,
+        )
+        return (buf, data, scales, weights_out, kv_buffer, q_out_rope)
+
+    return real, run
+
+
+def _case_kvcache_index_k_block_split_scatter():
+    torch.manual_seed(222)
+    tokens, dim, page_size = 64, 128, 64
+    real = torch.randn(tokens, dim, dtype=torch.bfloat16, device=DEVICE).to(
+        torch.float8_e4m3fn
+    )
+    scales = torch.rand(tokens, 1, dtype=torch.float32, device=DEVICE) + 0.1
+    loc = torch.arange(tokens, dtype=torch.int32, device=DEVICE)
+
+    def run(k_fp8):
+        buf = torch.empty(1, page_size * (dim + 4), dtype=torch.uint8, device=DEVICE)
+        index_k_block_split_scatter(
+            buf,
+            k_fp8,
+            scales,
+            loc,
+            page_size=page_size,
+            head_dim=dim,
+            group_size=128,
+            write_mask=None,
+        )
+        return (buf,)
+
+    return real, run
+
+
+def _case_kvcache_index_k_layernorm_scatter():
+    torch.manual_seed(223)
+    tokens, dim = 64, 128
+    real = torch.randn(tokens, dim, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.randn(dim, dtype=torch.bfloat16, device=DEVICE)
+    bias = torch.randn(dim, dtype=torch.bfloat16, device=DEVICE)
+    loc = torch.arange(tokens, dtype=torch.int32, device=DEVICE)
+
+    def run(index_k):
+        buf = torch.empty(tokens, dim, dtype=torch.bfloat16, device=DEVICE)
+        index_k_layernorm_scatter(
+            buf, index_k, weight, bias, loc, eps=1e-6, write_mask=None
+        )
+        return (buf,)
+
+    return real, run
+
+
+def _case_kvcache_index_k_layernorm_fp8_scatter():
+    torch.manual_seed(224)
+    tokens, dim, page_size = 64, 128, 64
+    real = torch.randn(tokens, dim, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.randn(dim, dtype=torch.bfloat16, device=DEVICE)
+    bias = torch.randn(dim, dtype=torch.bfloat16, device=DEVICE)
+    loc = torch.arange(tokens, dtype=torch.int32, device=DEVICE)
+
+    def run(index_k):
+        buf = torch.empty(1, page_size * (dim + 4), dtype=torch.uint8, device=DEVICE)
+        index_k_layernorm_fp8_scatter(
+            buf,
+            index_k,
+            weight,
+            bias,
+            loc,
+            eps=1e-6,
+            page_size=page_size,
+            group_size=128,
+            write_mask=None,
+        )
+        return (buf,)
+
+    return real, run
+
+
+def _case_kvcache_quantize_index_k_rows():
+    torch.manual_seed(225)
+    tokens, dim = 32, 128
+    real = torch.randn(tokens, dim, dtype=torch.bfloat16, device=DEVICE)
+
+    def run(index_k):
+        return quantize_index_k_rows(index_k, group_size=128)
+
+    return real, run
+
+
+def _case_kvcache_index_k_layernorm_rope_fp8_scatter():
+    torch.manual_seed(226)
+    tokens, heads, dim, page_size = 64, 8, 128, 64
+    real = torch.randn(tokens, dim, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.randn(dim, dtype=torch.bfloat16, device=DEVICE)
+    bias = torch.randn(dim, dtype=torch.bfloat16, device=DEVICE)
+    loc = torch.arange(tokens, dtype=torch.int32, device=DEVICE)
+    positions = torch.arange(tokens, dtype=torch.int64, device=DEVICE)
+    cache = _dsv41_cos_sin_cache(64)
+    query = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device=DEVICE)
+
+    def run(index_k):
+        buf = torch.empty(1, page_size * (dim + 4), dtype=torch.uint8, device=DEVICE)
+        query_out = torch.empty_like(query)
+        index_k_layernorm_rope_fp8_scatter(
+            buf,
+            index_k,
+            weight,
+            bias,
+            loc,
+            eps=1e-6,
+            page_size=page_size,
+            group_size=128,
+            write_mask=None,
+            positions=positions,
+            cos_sin_cache=cache,
+            is_neox=True,
+            query=query,
+            query_out=query_out,
+        )
+        return (buf, query_out[..., :64].contiguous())
+
+    return real, run
+
+
 _CASES = {
     "mhc_post_hc4": _case_mhc_post,
     "mhc_pre_mix_hc4": _case_mhc_pre_mix,
@@ -582,6 +1362,33 @@ _CASES = {
     "dsv41_clean_logits_block_max": _case_dsv41_clean_logits_block_max,
     "dsv41_block_maxima": _case_dsv41_block_maxima,
     "dsv41_verify_layout": _case_dsv41_verify_layout,
+    "dsa_mark_forced_initial_local_logits": _case_dsa_mark_forced_initial_local_logits,
+    "dsa_local_topk_to_global_slots": _case_dsa_local_topk_to_global_slots,
+    "dsa_workspace_topk_to_global_slots": _case_dsa_workspace_topk_to_global_slots,
+    "dsa_workspace_topk_to_paged_slots": _case_dsa_workspace_topk_to_paged_slots,
+    "dsa_gather_index_k_workspace": _case_dsa_gather_index_k_workspace,
+    "dsa_quantize_index_query_weights": _case_dsa_quantize_index_query_weights,
+    "dsa_combine_topk_weights": _case_dsa_combine_topk_weights,
+    "dsa_decode_topk_fp8": _case_dsa_decode_topk_fp8,
+    "dsa_prefill_logits_fp8": _case_dsa_prefill_logits_fp8,
+    "dsa_compact_index_pages_bounded": _case_dsa_compact_index_pages_bounded,
+    "dsa_mask_index_scores": _case_dsa_mask_index_scores,
+    "dsa_gather_index_candidates": _case_dsa_gather_index_candidates,
+    "dsa_rank_major_scores": _case_dsa_rank_major_scores,
+    "dsa_select_through_threshold": _case_dsa_select_through_threshold,
+    "dsa_triton_dense_decode": _case_dsa_triton_dense_decode,
+    "dsa_triton_packed_prefill": _case_dsa_triton_packed_prefill,
+    "dsa_triton_dcp_records": _case_dsa_triton_dcp_records,
+    "dsa_cute_dsl_owned_selection": _case_dsa_cute_dsl_owned_selection,
+    "dsa_cute_dsl_deep_select": _case_dsa_cute_dsl_deep_select,
+    "dsa_cute_dsl_deep_select_cluster": _case_dsa_cute_dsl_deep_select_cluster,
+    "dsa_index_k_write_pack_query": _case_dsa_index_k_write_pack_query,
+    "dsa_index_k_write_pack_query_mla": _case_dsa_index_k_write_pack_query_mla,
+    "kvcache_index_k_block_split_scatter": _case_kvcache_index_k_block_split_scatter,
+    "kvcache_index_k_layernorm_scatter": _case_kvcache_index_k_layernorm_scatter,
+    "kvcache_index_k_layernorm_fp8_scatter": _case_kvcache_index_k_layernorm_fp8_scatter,
+    "kvcache_quantize_index_k_rows": _case_kvcache_quantize_index_k_rows,
+    "kvcache_index_k_layernorm_rope_fp8_scatter": _case_kvcache_index_k_layernorm_rope_fp8_scatter,
 }
 
 
@@ -601,6 +1408,25 @@ def test_pdl_kernel_waits_for_upstream_write(case_name):
     torch.cuda.synchronize()
 
     _assert_tuples_close(actual, expected)
+
+
+def _refresh_source(source: torch.Tensor) -> None:
+    """Mutate ``source`` in place with valid values of its dtype for graph replay."""
+    if source.dtype in (torch.float32, torch.bfloat16, torch.float16):
+        source.normal_()
+    elif source.dtype == torch.float8_e4m3fn:
+        source.copy_(
+            torch.randn(source.shape, dtype=torch.bfloat16, device=source.device).to(
+                torch.float8_e4m3fn
+            )
+        )
+    elif source.dtype == torch.uint8:
+        source.random_(0, 255)
+    else:
+        # Integer index/length/record tensors have domain invariants (bounds,
+        # valid bit patterns); flip row order so every replay writes new data
+        # without violating those bounds.
+        source.copy_(source.flip(0))
 
 
 @pytest.mark.parametrize("case_name", list(_CASES))
@@ -624,7 +1450,7 @@ def test_pdl_kernel_waits_for_upstream_write_under_cuda_graph(case_name):
         captured = run(race_buf)
 
     for _ in range(3):
-        source.normal_()
+        _refresh_source(source)
         graph.replay()
         torch.cuda.synchronize()
         actual = tuple(tensor.clone() for tensor in captured)

@@ -9,7 +9,7 @@ import math
 from collections.abc import Callable
 from typing import NamedTuple
 
-from .gvr_topk_decode_self_sampling_host import (
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
     PCW_API_ROW_ELEMENTS,
     PCW_DEFAULT_ROW_ELEMENTS,
 )

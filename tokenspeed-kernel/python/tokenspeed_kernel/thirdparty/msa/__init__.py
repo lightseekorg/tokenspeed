@@ -40,11 +40,11 @@ def __getattr__(name):
     # PEP 562 module-level hook: resolve sparse symbols on first access by
     # importing the fmha_sm100.sparse shim (which loads the CuTe-DSL stack).
     if name in _DENSE_LAZY_EXPORTS:
-        from . import api as _api
+        from tokenspeed_kernel.thirdparty.msa import api as _api
 
         return getattr(_api, name)
     if name in _SPARSE_LAZY_EXPORTS:
-        from . import sparse as _sparse
+        from tokenspeed_kernel.thirdparty.msa import sparse as _sparse
 
         return getattr(_sparse, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -59,10 +59,13 @@ try:
 
     import torch
     import tvm_ffi
-
-    from .api import fmha_sm100 as _fmha_sm100_api
-    from .api import fmha_sm100_plan as _fmha_sm100_plan_api
-    from .api import sparse_topk_select as _sparse_topk_select_api
+    from tokenspeed_kernel.thirdparty.msa.api import fmha_sm100 as _fmha_sm100_api
+    from tokenspeed_kernel.thirdparty.msa.api import (
+        fmha_sm100_plan as _fmha_sm100_plan_api,
+    )
+    from tokenspeed_kernel.thirdparty.msa.api import (
+        sparse_topk_select as _sparse_topk_select_api,
+    )
 
     _FP8_DTYPE_MAP = {
         "float8_e4m3fn": torch.float8_e4m3fn,
