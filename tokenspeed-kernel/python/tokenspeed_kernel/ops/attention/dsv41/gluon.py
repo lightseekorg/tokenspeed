@@ -335,6 +335,7 @@ if current_platform().is_amd:
             packed_logits=True,
             split_rows=split_rows_gfx950,
             block_maxima=block_maxima_gfx950,
+            gather_blocks=True,
         )
 
     @register_kernel(

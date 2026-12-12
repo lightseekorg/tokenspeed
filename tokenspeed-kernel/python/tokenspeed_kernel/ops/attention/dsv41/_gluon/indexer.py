@@ -299,6 +299,7 @@ def _score_select_packed(
     select_rows,
     select_blocks,
     block_maxima=None,
+    gather_blocks=False,
 ):
     """Score and select Full rows into packed logits windows (gfx950).
 
@@ -380,29 +381,35 @@ def _score_select_packed(
                     visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
                     packed=packed,
                     **fused,
+                    **(
+                        {"gather": (compact, live_widths)}
+                        if within and gather_blocks
+                        else {}
+                    ),
                 )
             if within:
-                # Later windows rarely hold rows: one program a row costs less.
-                gather_grid = (queries, 1 if window else triton.cdiv(block_k, 256))
-                _gather_block_logits[gather_grid](
-                    buffer,
-                    blocks,
-                    visible,
-                    lens,
-                    compact,
-                    live_widths,
-                    0,
-                    blocks.stride(0),
-                    compact.stride(0),
-                    block_k,
-                    width,
-                    starts,
-                    window,
-                    window_elems,
-                    BLOCKS=256,
-                    PACKED=True,
-                    num_warps=4,
-                )
+                if not gather_blocks:
+                    # Later windows rarely hold rows: one program a row costs less.
+                    gather_grid = (queries, 1 if window else triton.cdiv(block_k, 256))
+                    _gather_block_logits[gather_grid](
+                        buffer,
+                        blocks,
+                        visible,
+                        lens,
+                        compact,
+                        live_widths,
+                        0,
+                        blocks.stride(0),
+                        compact.stride(0),
+                        block_k,
+                        width,
+                        starts,
+                        window,
+                        window_elems,
+                        BLOCKS=256,
+                        PACKED=True,
+                        num_warps=4,
+                    )
             else:
                 select_rows(
                     buffer,
@@ -494,6 +501,7 @@ def run_dsv41_csa2_index_topk(
     packed_logits,
     split_rows=None,
     block_maxima=None,
+    gather_blocks=False,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
@@ -526,6 +534,9 @@ def run_dsv41_csa2_index_topk(
     (logits, visible, packed) returns buffers for the scorer to also write the
     8-row block maxima into (``launch_logits`` and ``select_blocks`` then take
     them as ``block_max``), for rows scored with request ids.
+    ``gather_blocks``: ``select_blocks`` also takes ``gather`` (out, live), may
+    write the picked blocks' logits there, and returns whether it did; rows
+    within blocks then need no gather of their own.
     ``group_requests`` passes the metadata's request ids to ``launch_logits``,
     which then scores the rows of one request together. ``packed_logits`` (with
     request ids, and Full rows) packs each row's logits at its own offset in
@@ -645,6 +656,7 @@ def run_dsv41_csa2_index_topk(
             select_rows,
             select_blocks,
             block_maxima,
+            gather_blocks,
         )
     else:
         # Every tile has the same width, so one logits buffer serves them all; a
@@ -755,8 +767,22 @@ def run_dsv41_csa2_index_topk(
                         row_out[output_begin:output_end],
                         row_lens[output_begin:output_end],
                     )
+                gathered = {}
+                if within:
+                    block_k = int(block_out.shape[1]) if make_blocks else 2 * int(topk)
+                    compact = torch.empty(
+                        (query_end - query_begin, block_k * 8),
+                        dtype=torch.float32,
+                        device=logits.device,
+                    )
+                    live_widths = torch.empty(
+                        query_end - query_begin, dtype=torch.int32, device=logits.device
+                    )
+                    if gather_blocks:
+                        gathered = {"gather": (compact, live_widths)}
+                done = False
                 if make_blocks:
-                    select_blocks(
+                    done = select_blocks(
                         logits,
                         tile_visible,
                         int(candidate_topk),
@@ -764,6 +790,7 @@ def run_dsv41_csa2_index_topk(
                         block_lens[output_begin:output_end],
                         visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
                         **fused,
+                        **gathered,
                     )
                 if full_within:
                     blocks = torch.empty(
@@ -774,7 +801,7 @@ def run_dsv41_csa2_index_topk(
                     lens = torch.empty(
                         query_end - query_begin, dtype=torch.int32, device=logits.device
                     )
-                    select_blocks(
+                    done = select_blocks(
                         logits,
                         tile_visible,
                         2 * int(topk),
@@ -782,19 +809,12 @@ def run_dsv41_csa2_index_topk(
                         lens,
                         visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
                         **fused,
+                        **gathered,
                     )
                 elif within:
                     blocks = block_out[output_begin:output_end]
                     lens = block_lens[output_begin:output_end]
-                if within:
-                    compact = torch.empty(
-                        (query_end - query_begin, blocks.shape[1] * 8),
-                        dtype=torch.float32,
-                        device=logits.device,
-                    )
-                    live_widths = torch.empty(
-                        query_end - query_begin, dtype=torch.int32, device=logits.device
-                    )
+                if within and not (gathered and done):
                     _gather_block_logits[
                         (compact.shape[0], triton.cdiv(blocks.shape[1], 256))
                     ](
@@ -816,6 +836,7 @@ def run_dsv41_csa2_index_topk(
                         PACKED=False,
                         num_warps=4,
                     )
+                if within:
                     # The block select lists the blocks in ascending order
                     # (rows within blocks are gfx950 only).
                     select_rows(
@@ -945,12 +966,13 @@ def select_blocks_gfx950(
     visible_capacity,
     packed=None,
     block_max=None,
+    gather=None,
 ):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_index_block_select_gfx950,
     )
 
-    launch_gluon_dsv41_index_block_select_gfx950(
+    return launch_gluon_dsv41_index_block_select_gfx950(
         logits,
         visible,
         candidate_topk,
@@ -959,6 +981,7 @@ def select_blocks_gfx950(
         visible_capacity,
         packed,
         block_max,
+        gather,
     )
 
 

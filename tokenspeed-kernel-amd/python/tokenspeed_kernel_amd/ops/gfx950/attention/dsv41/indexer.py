@@ -31,6 +31,7 @@ import functools
 from typing import NamedTuple
 
 import torch
+from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
 __all__ = [
@@ -2589,6 +2590,8 @@ def _select_lds_bits(key, live, prefix, keep, hist, SHIFT: gl.constexpr, BITS: g
         "row_chunks",
         "window",
         "window_elems",
+        "gather_stride",
+        "gather_width",
     ),
 )
 def gluon_dsv41_index_topk_select_gfx950(
@@ -2628,12 +2631,25 @@ def gluon_dsv41_index_topk_select_gfx950(
     REGS: gl.constexpr,  # rows of at most NUM_WARPS * 1024 columns use registers (VEC)
     values_out,  # float32 [programs, out_stride] (VALUES), or logits when unused
     VALUES: gl.constexpr,  # SPLIT parts write row columns and their logits
+    gather_logits,  # GATHER: the logits the selected blocks index, or logits
+    gather_stride,  # GATHER: their row stride (0 with PACKED)
+    gather_visible,  # GATHER: [Q] visible key counts, or logits
+    gather_width,  # GATHER: columns of a logits row
+    gather_out,  # GATHER: float32 [Q, topk * 8], or logits
+    gather_live,  # GATHER: int32 [Q], or logits
+    GATHER: gl.constexpr,  # row_out are block ids: gather their logits too
 ):
     """:func:`select_program` for program ``gl.program_id(0)``.
 
     With WINDOWED, row q is selected only when row_starts[q] lies in
     [window * window_elems, (window + 1) * window_elems); with PACKED its
     logits start at (row_starts[q] - window * window_elems) / UNIT.
+
+    With GATHER, the picks are 8-row block ids of gather_logits (whose row q
+    starts at row_starts[q] - window * window_elems with PACKED): row q of
+    gather_out then holds each picked block's 8 logits in pick order (-inf for
+    a padding pick and past the row's visible count), and gather_live[q] 8 per
+    pick, as the block path's gather writes them.
     """
     pid = gl.program_id(0).to(gl.int64)
     row = logits
@@ -2645,6 +2661,40 @@ def gluon_dsv41_index_topk_select_gfx950(
             row = logits + start // UNIT
     if run:
         _select_entry(pid, row, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, values_out, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC, ORDERED, REGS, VALUES)  # fmt: skip
+        if GATHER:
+            # The picks' stores land before the row's other waves read them back.
+            _extern.release_wait_vmem()
+            gl.barrier()
+            source = gather_logits + pid * gather_stride
+            if PACKED:
+                source = gather_logits + start
+            _select_gather_blocks(pid, source, row_out + pid * out_stride, row_lens, gather_visible, gather_width, gather_out, gather_live, topk, NUM_WARPS)  # fmt: skip
+
+
+@gluon.jit
+def _select_gather_blocks(pid, source, picks, row_lens, visible, width, out, live, topk, NUM_WARPS: gl.constexpr):  # fmt: skip
+    # Each picked block's 8 logits (a lane's 8 columns load as vectors) into
+    # row pid of out; the picks are read past the caches.
+    L: gl.constexpr = gl.BlockedLayout([1, 8], [64, 1], [NUM_WARPS, 1], [1, 0])
+    LS: gl.constexpr = gl.SliceLayout(1, L)
+    k = gl.arange(0, 8, layout=gl.SliceLayout(0, L))[None, :]
+    vis = gl.minimum(gl.load(visible + pid).to(gl.int64), width).to(gl.int32)
+    dest = out + pid * topk * 8
+    for s0 in range(0, topk, 64 * NUM_WARPS):
+        s = s0 + gl.arange(0, 64 * NUM_WARPS, layout=LS)
+        block = gl.amd.cdna4.buffer_load(picks, s, mask=s < topk, other=-1, cache=".cv")
+        col = block[:, None] * 8 + k
+        # Buffer loads and stores: 32-bit offsets, and masks with no branch.
+        x = gl.amd.cdna4.buffer_load(
+            source, col, mask=(block[:, None] >= 0) & (col < vis), other=-float("inf")
+        )
+        gl.amd.cdna4.buffer_store(
+            stored_value=x, ptr=dest, offsets=s[:, None] * 8 + k, mask=s[:, None] < topk
+        )
+    LZ: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    zero = gl.zeros([1], gl.int32, layout=LZ)
+    count = gl.amd.cdna4.buffer_load(row_lens + pid, zero, cache=".cv")
+    gl.store(live + pid + zero, gl.minimum(count, topk) * 8)
 
 
 @gluon.jit
@@ -3406,6 +3456,7 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
     window=None,
     unit=1,
     ordered=False,
+    gather=None,
 ):
     """Select CSA2 rows from scored logits, position-sorted.
 
@@ -3431,6 +3482,10 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         unit: Packed elements a column stands for (8 for block maxima).
         ordered: Whether each row's candidate blocks are in ascending order
             (the ids then need no sort).
+        gather: None, or the kernel's GATHER operands (logits, row stride,
+            visible, width, out, live): the picks are 8-row block ids of
+            logits, and out / live receive their logits as the block path's
+            gather writes them.
 
     Returns:
         None.
@@ -3477,7 +3532,7 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
     if chunks == 1:
         _launch_select(
             logits, candidates, live_widths, row_out, row_lens, topk, take, None, 1, 0,
-            width, window, unit, ordered,
+            width, window, unit, ordered, gather=gather,
         )  # fmt: skip
         return
     # Split: each part's top-take (part-local columns), then the top-take of
@@ -3502,7 +3557,7 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         _launch_select(
             values.view(queries, chunks * topk), None, None, row_out, row_lens,
             topk, min(take, width), local.view(queries, chunks * topk), 1, 0,
-            chunks * topk, ordered=True, widest=16 * topk,
+            chunks * topk, ordered=True, widest=16 * topk, gather=gather,
         )  # fmt: skip
         return
     _launch_select(
@@ -3545,7 +3600,7 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
     # merge's warps hold the most parts' picks, whatever the batch.
     _launch_select(
         picks, None, None, row_out, row_lens, topk, min(take, width), ids, 1, 0,
-        picks.shape[1], ordered=ordered, widest=16 * topk,
+        picks.shape[1], ordered=ordered, widest=16 * topk, gather=gather,
     )  # fmt: skip
 
 
@@ -3582,11 +3637,14 @@ def _launch_select(
     ordered=False,
     widest=None,
     values=None,
+    gather=None,
 ):
     """ordered: candidate blocks, or with ids and no candidates the ids, are in
     ascending order. widest: the most columns of the launch's rows over every
     batch (default width), which sets its warps. values: a split's parts
-    write row columns and their logits there (select_program's VALUES)."""
+    write row columns and their logits there (select_program's VALUES).
+    gather: (logits, row stride, visible, width, out, live) for the kernel's
+    GATHER (the picks are block ids of logits), or None."""
     queries = row_out.shape[0] // chunks
     widest = width if widest is None else widest
     # Rows start 16-byte aligned (the register select's vector loads rely on
@@ -3648,7 +3706,15 @@ def _launch_select(
         REGS=regs,
         values_out=logits if values is None else values,
         VALUES=values is not None,
+        gather_logits=logits if gather is None else gather[0],
+        gather_stride=0 if gather is None else gather[1],
+        gather_visible=logits if gather is None else gather[2],
+        gather_width=0 if gather is None else gather[3],
+        gather_out=logits if gather is None else gather[4],
+        gather_live=logits if gather is None else gather[5],
+        GATHER=gather is not None,
         num_warps=warps,
+        **({} if gather is None else _extern.extern_compile_options()),
     )
 
 
@@ -3782,6 +3848,7 @@ def launch_gluon_dsv41_index_block_select_gfx950(
     visible_capacity,
     packed=None,
     block_max=None,
+    gather=None,
 ):
     """Select each query's best 8-row blocks, position-sorted.
 
@@ -3795,43 +3862,50 @@ def launch_gluon_dsv41_index_block_select_gfx950(
     With ``packed`` (a PackedLogits window), ``logits`` is the window's flat
     buffer and only the rows starting in the window are selected. ``block_max``
     (maxima, counts), as dsv41_index_logits_gfx950 wrote them for these logits,
-    skips computing them.
+    skips computing them. ``gather`` (out, live) also fills out [Q, blocks * 8]
+    with each picked block's 8 logits (-inf for padding and past the row's
+    visible count) and live with 8 per pick, as the block path's gather,
+    unless the select splits its rows (one program a row would then gather a
+    row's blocks alone): returns whether it did.
     """
     if packed is None:
         queries, width = logits.shape
     else:
         queries, width = visible.shape[0], packed.width
     if not queries:
-        return
+        return gather is not None
     k = min(int(candidate_topk), width // 8)
     if k < 1:
         block_out.fill_(-1)
         block_lens.zero_()
-        return
+        if gather is not None:
+            gather[0].fill_(-float("inf"))
+            gather[1].zero_()
+        return gather is not None
     if logits.stride(-1) != 1 or block_out.stride(1) != 1:
         raise ValueError("block select requires unit inner strides")
     if queries > 1 and visible.stride(0) != 1:
         raise ValueError("block select requires contiguous visible row counts")
-    if block_max is not None:
-        block_max, block_count = block_max
-        launch_gluon_dsv41_index_topk_select_gfx950(
-            block_max, None, block_count, block_out.shape[1], block_out, block_lens,
-            take=k, window=packed, unit=8,
+    if gather is not None and packed is None:
+        parts = select_parts_gfx950(
+            queries, width // 8, block_out.shape[1], logits.device
+        )
+        if parts > 1:
+            gather = None
+    gathered = gather is not None
+    if gather is not None:
+        gather = (
+            logits, logits.stride(0) if packed is None else 0, visible, width,
+            gather[0], gather[1],
         )  # fmt: skip
-        return
-    block_max, block_count = new_block_maxima(logits, visible, packed)
-    _launch_block_max(logits, visible, block_max, block_count, visible_capacity, packed)
+    if block_max is None:
+        block_max = new_block_maxima(logits, visible, packed)
+        _launch_block_max(logits, visible, *block_max, visible_capacity, packed)
     launch_gluon_dsv41_index_topk_select_gfx950(
-        block_max,
-        None,
-        block_count,
-        block_out.shape[1],
-        block_out,
-        block_lens,
-        take=k,
-        window=packed,
-        unit=8,
-    )
+        block_max[0], None, block_max[1], block_out.shape[1], block_out, block_lens,
+        take=k, window=packed, unit=8, gather=gather,
+    )  # fmt: skip
+    return gathered
 
 
 def _launch_block_max(logits, visible, block_max, block_count, visible_capacity, packed):  # fmt: skip
