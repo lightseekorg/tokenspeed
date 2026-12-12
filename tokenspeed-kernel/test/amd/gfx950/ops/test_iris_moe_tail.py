@@ -411,7 +411,7 @@ def _check_moe_tail(rank: int, device: torch.device, group: dist.ProcessGroup) -
     torch.cuda.synchronize()
     for scale, output in snapshots:
         torch.testing.assert_close(
-            output, expected * scale, atol=0.03125, rtol=0.015625
+            output, expected * scale, atol=0.03125 * scale, rtol=0.015625
         )
     for output in ordinary_snapshots:
         torch.testing.assert_close(output, torch.full_like(output, 36), atol=0, rtol=0)
