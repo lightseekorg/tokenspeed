@@ -523,6 +523,12 @@ class EagleHarness(Eagle4):
                 caps.w_table.step,
                 caps.w_table.summary(),
             )
+        elif caps.source == "accept_stats":
+            logger.info(
+                "EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS calibrates "
+                "the acceptance curves at the full width: no verify width table "
+                "(set TOKENSPEED_EAGLE_HARNESS_W_TABLE to run one anyway)."
+            )
         elif (
             caps.source == "none"
             and harness.compute_intensity != "chain_intensity"

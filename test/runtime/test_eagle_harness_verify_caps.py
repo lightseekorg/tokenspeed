@@ -47,7 +47,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # 
 )
 
 QWEN = ("qwen3_5_text", 5120, 64)
-_ENV = ("TOKENSPEED_EAGLE_HARNESS_W_TABLE",)
+_ENV = ("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS")
 _TABLE = '{"step": 1024, "caps": {"16": [8, 16], "4": [16, 4]}}'
 
 
@@ -168,7 +168,7 @@ def test_environment_table(monkeypatch, tmp_path) -> None:
     path.write_text(_TABLE)
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", str(path))
     assert resolve_verify_caps(("llama", 1, 1), 16, "") == VerifyCaps(table, "env")
-    # W_TABLE="" (calibration): no table, not even the run directory's or the
+    # W_TABLE="": no table, not even the run directory's or the
     # measured one.
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "")
     assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == VerifyCaps(
@@ -177,6 +177,24 @@ def test_environment_table(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "{bad")
     with pytest.raises(ValueError):
         resolve_verify_caps(QWEN, 16, "gfx950")
+
+
+def test_accept_stats_calibration_runs_no_table(monkeypatch, tmp_path) -> None:
+    (tmp_path / RUN_DIR_W_TABLE).write_text(_TABLE)
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS", "1")
+    # The acceptance curves are measured at the full width: neither the run
+    # directory's table nor the measured one.
+    want = VerifyCaps(None, "accept_stats")
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == want
+    assert resolve_verify_caps(QWEN, 16, "gfx950") == want
+    # A table set in the environment still runs.
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", _TABLE)
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == VerifyCaps(
+        parse_w_table(_TABLE), "env"
+    )
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS", "0")
+    monkeypatch.delenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE")
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)).source == "run_dir"
 
 
 def test_target_key_and_arch() -> None:

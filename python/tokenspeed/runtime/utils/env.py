@@ -350,6 +350,7 @@ class Envs:
     # target's shipped table (eagle_harness/verify_caps.py), else none.
     TOKENSPEED_EAGLE_HARNESS_W_TABLE = EnvStr("")
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
+    # On, the drafter runs no verify width table unless TOKENSPEED_EAGLE_HARNESS_W_TABLE is set.
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
