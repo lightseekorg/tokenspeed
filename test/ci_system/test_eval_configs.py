@@ -56,7 +56,7 @@ DATASETS = {
         "dataset_args": json.loads(GPQA_HUGGINGFACE_DATASET_ARGS)["gpqa_diamond"],
     },
     "gsm8k": {
-        "count": 10,
+        "count": 14,
         "dataset_args": {"dataset_id": "openai/gsm8k"},
     },
     "mmlu": {
@@ -173,6 +173,11 @@ def test_evalscope_configs_use_expected_dataset_sources():
             ] = "740312add88f781978c0658806c59bc2815b9866"
             assert "HF_HUB_OFFLINE=1" in tokens, path
             assert "HF_DATASETS_OFFLINE=1" in tokens, path
+        if path.name.startswith("ergo-"):
+            expected_dataset_args[dataset].update(
+                dataset_revision="740312add88f781978c0658806c59bc2815b9866",
+                few_shot_num=4,
+            )
         assert dataset_args == expected_dataset_args, path
 
     expected_counts = Counter(
@@ -232,7 +237,10 @@ def test_muse_spark_aime26_uses_validated_mxfp4_configuration(tp_size, ep_size):
         ["per-commit", "manual"] if (tp_size, ep_size) == (8, 1) else ["manual"]
     )
     assert task["triggers"] == expected_triggers
-    assert task["runner"]["labels"] == [f"amd-mi35x-{tp_size}gpu-test"]
+    expected_runner = (
+        "amd-mi355-8gpu" if tp_size == 8 else f"amd-mi35x-{tp_size}gpu-test"
+    )
+    assert task["runner"]["labels"] == [expected_runner]
     assert (
         flag_value(server_tokens, "--model")
         == "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4"

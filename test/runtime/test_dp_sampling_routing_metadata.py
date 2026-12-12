@@ -8,6 +8,7 @@ import torch
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.models.extensible import ExtensibleLM
@@ -143,15 +144,26 @@ def test_forward_step_runner_uses_existing_route_for_padding():
     assert wrapper.padded_bs(30, ctx) == 32
 
 
-def test_cuda_graph_req_pool_padding_uses_reserved_sink_row():
+@pytest.mark.parametrize(
+    "spec_algo,padding_slot", [("DFLASH", 21), ("DSPARK", 21), (None, 0)]
+)
+def test_cuda_graph_padding_updates_only_the_captured_tail(spec_algo, padding_slot):
     wrapper = ForwardStepRunner.__new__(ForwardStepRunner)
-    wrapper.dp_local_graph = False
-    wrapper.config = SimpleNamespace(max_req_pool_size=21, spec_algo="DFLASH")
-    active_indices = torch.tensor([7, 8], dtype=torch.int64)
+    wrapper.config = SimpleNamespace(max_req_pool_size=21, spec_algo=spec_algo)
+    wrapper.input_buffers = InputBuffers(
+        max_bs=5, max_num_tokens=5, state_write_padding_pool_index=21, device="cpu"
+    )
+    captured_indices = wrapper.input_buffers.req_pool_indices_buf[:4]
+    captured_lengths = wrapper.input_buffers.seq_lens_buf[:4]
+    wrapper.input_buffers.req_pool_indices_buf.copy_(torch.tensor([7, 8, 9, 10, 11]))
+    wrapper.input_buffers.seq_lens_buf.copy_(torch.tensor([84, 27, 15, 32, 40]))
 
-    padded_indices = wrapper._pad_graph_req_pool_indices(active_indices, 4)
+    wrapper._pad_graph_inputs(2, 4)
 
-    assert padded_indices.tolist() == [7, 8, 21, 21]
+    assert captured_indices.tolist() == [7, 8, padding_slot, padding_slot]
+    assert captured_lengths.tolist() == [84, 27, 1, 1]
+    assert wrapper.input_buffers.req_pool_indices_buf[-1].item() == 11
+    assert wrapper.input_buffers.seq_lens_buf[-1].item() == 40
 
 
 def test_cuda_graph_route_uses_global_batch_for_dp_idle_rank():

@@ -32,7 +32,7 @@ locally-owned EP slots.
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.moe_align_device import (
     moe_align_block_size_device,
 )
@@ -277,14 +277,14 @@ def _grouped_a16w4_situ_stage1_kernel(
     # use, and two K tiles are consumed per loop iteration to expose the local
     # prefetch/MFMA schedule that wins for sparse EP routing on gfx950.
     for prologue_tile in gl.static_range(0, 2):
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a.index(prologue_tile),
             a_ptr + prologue_tile * BLOCK_K * stride_ak,
             a_offsets,
             mask=token_mask[:, None],
         )
-        cdna4_async_copy.commit_group()
-    cdna4_async_copy.wait_group(1)
+        gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.wait_group(1)
     a = smem_a.index(0).load(dot_a_layout)
 
     for k_tile in range(0, num_k - 2, 2):
@@ -312,15 +312,15 @@ def _grouped_a16w4_situ_stage1_kernel(
         )
         gate_acc = gl.amd.cdna4.mfma(a, bg_dot, gate_acc)
         up_acc = gl.amd.cdna4.mfma(a, bu_dot, up_acc)
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         refill_k = (k_tile + 2) * BLOCK_K
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a.index(0),
             a_ptr + refill_k * stride_ak,
             a_offsets,
             mask=token_mask[:, None],
         )
-        cdna4_async_copy.commit_group()
+        gl.amd.cdna4.async_copy.commit_group()
         a_next = smem_a.index(1).load(dot_a_layout)
 
         k_base = (k_tile + 1) * BLOCK_K
@@ -347,15 +347,15 @@ def _grouped_a16w4_situ_stage1_kernel(
         )
         gate_acc = gl.amd.cdna4.mfma(a_next, bg_dot, gate_acc)
         up_acc = gl.amd.cdna4.mfma(a_next, bu_dot, up_acc)
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         refill_k = (k_tile + 3) * BLOCK_K
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a.index(1),
             a_ptr + refill_k * stride_ak,
             a_offsets,
             mask=token_mask[:, None],
         )
-        cdna4_async_copy.commit_group()
+        gl.amd.cdna4.async_copy.commit_group()
         a = smem_a.index(0).load(dot_a_layout)
 
     k_base = (num_k - 2) * BLOCK_K
@@ -382,7 +382,7 @@ def _grouped_a16w4_situ_stage1_kernel(
     )
     gate_acc = gl.amd.cdna4.mfma(a, bg_dot, gate_acc)
     up_acc = gl.amd.cdna4.mfma(a, bu_dot, up_acc)
-    cdna4_async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     a_next = smem_a.index(1).load(dot_a_layout)
     k_base = (num_k - 1) * BLOCK_K
     bg_dot, bu_dot = _load_w13_gate_up_dot(
@@ -544,26 +544,26 @@ def _grouped_a16w4_stage2_kernel(
 
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma_layout)
     num_k = gl.cdiv(K, BLOCK_K)
-    cdna4_async_copy.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         smem_a.index(0),
         a_ptr,
         a_offsets,
         mask=token_mask[:, None],
     )
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
 
     for k_tile in range(0, num_k - 1):
         l_idx = k_tile % 2
         g_idx = 1 - l_idx
         k_base = k_tile * BLOCK_K
         next_k_base = (k_tile + 1) * BLOCK_K
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a.index(g_idx),
             a_ptr + next_k_base * stride_ak,
             a_offsets,
             mask=token_mask[:, None],
         )
-        cdna4_async_copy.commit_group()
+        gl.amd.cdna4.async_copy.commit_group()
         w_base = w_ptr + expert.to(gl.int64) * stride_we + (k_base // 2) * stride_wk
         scale_base = (
             scale_ptr
@@ -584,11 +584,11 @@ def _grouped_a16w4_stage2_kernel(
         )
         smem_b.store(b)
         b_dot = smem_b.load(dot_b_layout)
-        cdna4_async_copy.wait_group(1)
+        gl.amd.cdna4.async_copy.wait_group(1)
         a = smem_a.index(l_idx).load(dot_a_layout)
         acc = gl.amd.cdna4.mfma(a, b_dot, acc)
 
-    cdna4_async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     l_idx = (num_k - 1) % 2
     k_base = (num_k - 1) * BLOCK_K
     w_base = w_ptr + expert.to(gl.int64) * stride_we + (k_base // 2) * stride_wk

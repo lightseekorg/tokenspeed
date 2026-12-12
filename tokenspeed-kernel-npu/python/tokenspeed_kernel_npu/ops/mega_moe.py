@@ -26,8 +26,12 @@ from weakref import WeakValueDictionary
 
 import deep_gemm
 import torch
+from tokenspeed_kernel_npu._triton import tl, triton
 
 WeightPair = tuple[torch.Tensor, torch.Tensor]
+
+# Low-latency metadata can describe 16 blocks of 256 source rows per expert.
+_MAX_LOW_LATENCY_ROWS = 4096
 
 
 @dataclass
@@ -195,11 +199,24 @@ def ascend_deep_gemm_mxfp4_mega_moe_apply(
     enable_pdl,
     x_quantized=None,
     *,
+    low_latency,
     routing_staged=False,
 ):
     """Combine the precomputed routes and optional shared expert into BF16 token rows."""
     if not do_finalize or enable_pdl:
         raise ValueError("Ascend MegaMoE requires finalized output and disabled PDL")
+    # When the caller omits the batch maximum, the symmetric buffer capacity
+    # gives every EP rank the same safe upper bound, including idle ranks.
+    source_rows = (
+        plan["persistent_max_num_tokens_per_gpu"]
+        if max_num_tokens_per_gpu is None
+        else max_num_tokens_per_gpu
+    )
+    if low_latency and source_rows > _MAX_LOW_LATENCY_ROWS:
+        raise ValueError(
+            f"Ascend low-latency MegaMoE supports at most {_MAX_LOW_LATENCY_ROWS} "
+            f"source rows per rank, got {source_rows}"
+        )
     n = x.size(0)
     if x.shape != (n, w.hidden_size) or x.dtype != torch.bfloat16:
         raise ValueError("Expected BF16 token rows of the model hidden size")
@@ -241,16 +258,44 @@ def ascend_deep_gemm_mxfp4_mega_moe_apply(
         shared_l1_weights=state.shared_gate_up,
         shared_l2_weights=state.shared_down,
         activation_clamp=None if w.swiglu_arg is None else w.swiglu_arg.limit,
+        low_latency=low_latency if source_rows <= _MAX_LOW_LATENCY_ROWS else False,
         fast_math=plan["fast_math"],
     )
     return y
 
 
+ascend_deep_gemm_mxfp4_mega_moe_apply._tokenspeed_decode_low_latency_rows = (
+    _MAX_LOW_LATENCY_ROWS
+)
 ascend_deep_gemm_mxfp4_mega_moe_apply._tokenspeed_fuse_shared_expert = _fuse_shared
 ascend_deep_gemm_mxfp4_mega_moe_apply._tokenspeed_warmup = _reserve_buffer
 ascend_deep_gemm_mxfp4_mega_moe_apply._tokenspeed_prepare_input_buffers = (
     _prepare_input_buffers
 )
+
+
+@triton.jit(do_not_specialize=["num_routes", "ep_rank"])
+def _map_random_gate_ids(
+    ids,
+    replicas,
+    counts,
+    num_routes,
+    ep_rank,
+    TOP_K: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offset = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    logical = tl.load(ids + offset, offset < num_routes, other=-1)
+    live = logical >= 0
+    if WIDTH == 1:
+        address = logical
+    else:
+        count = tl.load(counts + logical, live, other=1)
+        replica = (offset // TOP_K * 23333 + ep_rank) % count
+        address = logical * WIDTH + replica
+    physical = tl.load(replicas + address, live, other=-1)
+    tl.store(ids + offset, physical, offset < num_routes)
 
 
 def ascend_bf16_mega_gate(
@@ -265,11 +310,22 @@ def ascend_bf16_mega_gate(
     *,
     out=None,
     random_routing=None,
+    prepared_routing=None,
 ):
     if not renormalize or hash_indices_table is not None or input_ids is not None:
         raise ValueError("MegaGate requires normalized score-based routing")
     # Philox keys each rank separately. The learned logical-ID path ignores ep_rank.
     valid_rows, ep_rank = (None, 0) if random_routing is None else random_routing
+    force_random = valid_rows
+    replica_map = replica_counts = None
+    if prepared_routing is not None:
+        valid_rows = prepared_routing.valid_rows
+        rank = prepared_routing.random_rank
+        ep_rank = 0 if rank is None else rank
+        force_random = None if rank is None else valid_rows
+        if prepared_routing.dispatch is not None:
+            replica_map = prepared_routing.dispatch.replicas
+            replica_counts = prepared_routing.dispatch.num_replicas
     ids, weights = deep_gemm.bf16_mega_gate(
         x.contiguous(),
         weight.contiguous(),
@@ -279,9 +335,24 @@ def ascend_bf16_mega_gate(
         routed_scaling_factor=scaling_factor,
         ep_rank=ep_rank,
         mask=valid_rows,
-        force_random=valid_rows,
+        force_random=force_random,
+        to_physical_map=replica_map if force_random is None else None,
+        logical_count=replica_counts if force_random is None else None,
         out=(out[1], out[0]) if out is not None else None,
         scoring_func="sqrtsoftplus",
         bias=correction_bias.contiguous() if correction_bias is not None else None,
     )
+    if force_random is not None and replica_map is not None and ids.numel():
+        # The native random branch emits logical IDs even when a replica map
+        # is supplied. Remap in the final ID buffer, preserving masked -1s.
+        _map_random_gate_ids[(triton.cdiv(ids.numel(), 128),)](
+            ids,
+            replica_map,
+            replica_counts,
+            ids.numel(),
+            ep_rank,
+            top_k,
+            replica_map.shape[1],
+            128,
+        )
     return weights, ids

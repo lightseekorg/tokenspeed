@@ -22,7 +22,7 @@
 (``docs/design/monokernel.md``).
 
 With ``--decode-monokernel``, every decoder layer of a decode step of at most
-24 token rows runs its FFN half as one persistent launch a TP rank
+48 token rows (32 at TP2) runs its FFN half as one persistent launch a TP rank
 (``tokenspeed_kernel.ops.model.deepseek_v41.monokernel``). The attention
 sublayer keeps the regular code and hands the launch its unreduced ``wo_b``
 output. The launch returns the regular layer boundary (the residual after the
@@ -101,14 +101,16 @@ class DeepseekV41Monokernel:
         self.world = mapping.attn.tp_size
         # The top-k global rows a decode query attends (the attention core's).
         self.index_topk = int(model.config.index_topk)
-        # Up to 4 requests' DSpark verify blocks: past 24 rows the launch's
-        # down projection (a weight stream a row's pick) falls behind the
-        # regular path's sorted MoE, which streams each expert once.
-        self.rows = tuple(range(tokens_per_request, 25, tokens_per_request))
+        # Up to 8 requests' DSpark verify blocks. At TP2 the output
+        # projection's woa runs one round of 128 tasks a 16-row tile: up to
+        # 32 rows.
+        max_rows = 32 if self.world == 2 else 48
+        self.rows = tuple(range(tokens_per_request, max_rows + 1, tokens_per_request))
         if not self.rows:
             raise RuntimeError(
-                "--decode-monokernel serves at most 24 rows a step; a request's "
-                f"{tokens_per_request} tokens a step exceed it"
+                f"--decode-monokernel serves at most {max_rows} rows a step at "
+                f"TP{self.world}; a request's {tokens_per_request} tokens a step "
+                "exceed it"
             )
         self.layers: list[FusedFfnLayer] = []
         # The layers packed with the next layer's attention boundary.
@@ -354,13 +356,18 @@ class DeepseekV41Monokernel:
         """
         return layer_id in self._front_mixes
 
-    def engram_joins(self, layer_id: int) -> bool:
+    def engram_joins(self, layer_id: int, rows: int) -> bool:
         """Whether a layer's launch can end with the next Engram write.
 
-        Whether layer ``layer_id``'s launch can end with the next layer's
-        Engram write and its attention boundary (:attr:`engram_inputs`).
+        Whether layer ``layer_id``'s launch of ``rows`` rows can end with
+        the next layer's Engram write and its attention boundary
+        (:attr:`engram_inputs`): the write serves up to the packed layer's
+        ``engram_max_rows``.
         """
-        return layer_id in self._engram_joining
+        return (
+            layer_id in self._engram_joining
+            and rows <= self.layers[layer_id].engram_max_rows
+        )
 
     def joins(self, layer_id: int) -> bool:
         """Whether layer ``layer_id``'s launch can end with the next layer's
@@ -478,8 +485,11 @@ class DeepseekV41Monokernel:
                         core_widths=core_widths,
                         engram_tail=False,
                     )
-            # The launches before an Engram layer: their own core widths.
+            # The launches before an Engram layer: their own core widths (the
+            # Engram write serves up to engram_max_rows).
             for i in sorted(self._engram_joining):
+                if r > self.layers[i].engram_max_rows:
+                    continue
                 deepseek_v41_ffn_compile(
                     self.layers[i],
                     r,
@@ -598,7 +608,7 @@ class DeepseekV41Monokernel:
             tail_outputs=(*outputs[5:], self.mix_part) if join else None,
             engram=(
                 self.engram_inputs
-                if join and layer_id in self._engram_joining
+                if join and self.engram_joins(layer_id, rows)
                 else None
             ),
             proj=proj,

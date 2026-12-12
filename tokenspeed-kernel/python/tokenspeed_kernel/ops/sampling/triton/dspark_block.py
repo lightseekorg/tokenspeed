@@ -360,7 +360,7 @@ def dspark_block_greedy_step(
         RANK_PAD=max(16, triton.next_power_of_2(rank)),
         ROWS=_ROWS,
         BLOCK_V=_BLOCK_V,
-        SUB_V=_SUB_V,
+        SUB_V=64 if base_logits.device.type == "npu" else _SUB_V,
         TP=tp,
         TP_PAD=triton.next_power_of_2(tp),
         N_TILES=n_tiles,

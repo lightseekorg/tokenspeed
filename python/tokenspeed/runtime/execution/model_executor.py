@@ -880,6 +880,18 @@ class ModelExecutor:
                 f"Sampled rows stay vocab-sharded: the sampler selects "
                 f"{shard_top_k} candidates per shard instead of gathering logits"
             )
+        if (
+            self._pp_is_last_stage
+            and self.drafter is not None
+            and self.full_vocab_topk is None
+            and not self._samples_from_vocab_shard
+            and not self.sampling_backend.config.enable_output_logprobs
+            and not self.sampling_backend.config.enable_output_cumulative_probs
+        ):
+            if self.sampling_backend.supports_deferred_nan_audit:
+                self.nan_guard.enable_deferred_logits_audit()
+            if self.sampling_backend.supports_untransposed_logits:
+                self.model_runner.model.logits_processor.allow_untransposed_decode_logits()
         # After the target's shard decision: a drafter sharded alike records q over its shard.
         self._init_sampled_drafting(config, spec_num_tokens)
         self._simulated_accept_length = parse_simulated_accept_length(
@@ -3151,7 +3163,7 @@ class ModelExecutor:
                     # Only an extend plans from host tables.
                     host_tables=num_extends > 0,
                 )
-                block_tables = dict(cache_metadata.tables(active_forward_op=forward_op))
+                block_tables = cache_metadata.tables(active_forward_op=forward_op)
                 if num_extends > 0:
                     block_tables_cpu = dict(
                         cache_metadata.tables_cpu(active_forward_op=forward_op)

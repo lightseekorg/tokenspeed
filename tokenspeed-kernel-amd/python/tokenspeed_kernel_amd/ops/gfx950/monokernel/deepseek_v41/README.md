@@ -2,9 +2,7 @@
 
 These kernels run one DeepSeek V4.1 Flash (`deepseek_v41`) decoder layer as
 persistent launches per rank of a TP group (attention TP = MoE TP, MoE EP
-1), for 1 to 48 token rows of a decode step (an index front to 32 groups
-of rows: a request's, or single rows for a Reindex source): the FFN half
-as one launch,
+1), for 1 to 48 token rows of a decode step: the FFN half as one launch,
 and for most layers the whole layer as two launches, the attention front,
 then the FFN launch from the rotated query (the attention core, the output
 projections, and the FFN half). They use the building blocks in
@@ -66,7 +64,7 @@ their launchers (`launch_gluon_deepseek_v41_ffn_gfx950`,
 
 `python/tokenspeed/runtime/models/deepseek_v41_monokernel.py` is the runtime
 seam. With `--decode-monokernel`, every decoder layer of a decode step of
-`k * tokens_per_request <= 24` rows runs as two launches when it has a BF16
+`k * tokens_per_request <= 48` rows (`<= 32` at TP2) runs as two launches when it has a BF16
 `wo_a` and runs without KV parallelism (all 40 layers): the front, then the
 FFN launch from the rotated query. A layer entered from the previous
 launch's boundary takes its input from it; the others (the first layer, and
@@ -82,11 +80,9 @@ slots, the global cache and the layer's top-k selection, which a Reuse layer
 takes from its index source; a window-only layer has no global rows). Other
 layers run their attention sublayer with the regular code (its output left
 unreduced) and their FFN half as the launch.
-Other forwards run the regular layers: past 24 rows (4 requests' DSpark
-verify blocks) the regular path's sorted MoE streams each expert once, and
-the launch's down projection, which streams a weight copy for each row's
-pick, falls behind. Startup packs every layer and fails
-naming each layer it cannot pack.
+Other forwards run the regular layers: past 48 rows (8 requests' DSpark
+verify blocks), or past 32 rows at TP2 (`woa` runs one round). Startup
+packs every layer and fails naming each layer it cannot pack.
 
 ## Stages
 

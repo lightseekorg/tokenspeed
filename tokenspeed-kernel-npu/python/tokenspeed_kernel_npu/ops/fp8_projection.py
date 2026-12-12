@@ -92,3 +92,23 @@ def ascend_deepgemm_bf16_linear_fp32(hidden_states, weight, *, enable_pdl):
     if hidden_states.shape[0]:
         deep_gemm.bf16_gemm_nt(hidden_states.contiguous(), weight, out)
     return out
+
+
+def deepgemm_ascend_grouped_fp8_output_projection(
+    x, x_scales, a, a_scales, b, b_scales
+):
+    """Run both projections with a single launch on a full 32-core partition."""
+    experimental = getattr(deep_gemm, "experimental", None)
+    fused = getattr(experimental, "v41f_wv_o_proj", None)
+    if fused is None:
+        raise RuntimeError(
+            "Fused V4.1 output projection requires DeepGEMM experimental.v41f_wv_o_proj"
+        )
+    if deep_gemm.get_num_sms() != 32:
+        raise ValueError(
+            "Ascend v41f_wv_o_proj requires a 32 AI-core execution partition"
+        )
+    out = torch.empty((x.shape[0], b.shape[0]), device=x.device, dtype=torch.bfloat16)
+    if x.shape[0]:
+        fused((x, x_scales), (a, a_scales), (b, b_scales), out)
+    return out
