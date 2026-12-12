@@ -49,13 +49,25 @@ jobs:
         run: |
           # CMake and Ninja come from the Python build requirements below.
           # Use the runner's installed OpenSSL headers before refreshing apt.
-          if ! sudo apt-get install -y --no-install-recommends libssl-dev; then
+          if ! sudo apt-get install -y --no-install-recommends ccache libssl-dev; then
             sudo apt-get update -o Acquire::Retries=5
-            sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 libssl-dev
+            sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 ccache libssl-dev
           fi
           mapfile -t build_requirements < <(python ../test/ci_system/engine_cache.py --build-requirements)
           python -m pip install "${build_requirements[@]}" numpy pytest prometheus-client
           echo "PYO3_PYTHON=$(which python)" >> "$GITHUB_ENV"
+          # clippy, the test profile and the release wheel each run the
+          # scheduler and xgrammar CMake builds in their own output directory;
+          # ccache lets them, and later runs, share the objects.
+          {
+            echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CCACHE_DIR=$RUNNER_TEMP/ccache"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_NOHASHDIR=1"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_MAXSIZE=512M"
+          } >> "$GITHUB_ENV"
 
       - name: Install the Rust toolchain
         run: |
@@ -77,6 +89,14 @@ jobs:
           cache-workspace-crates: true
           key: ${{ steps.engine-environment.outputs.key }}-${{ hashFiles('tokenspeed-scheduler/**', 'tokenspeed-engine/crates/ts-scheduler/**', 'tokenspeed-engine/crates/ts-grammar/**') }}
 
+      - name: Restore the C++ compiler cache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: engine-ccache-${{ steps.engine-environment.outputs.key }}-${{ hashFiles('tokenspeed-scheduler/**', 'tokenspeed-engine/crates/ts-scheduler/**', 'tokenspeed-engine/crates/ts-grammar/**') }}
+          restore-keys: engine-ccache-${{ steps.engine-environment.outputs.key }}-
+
       - name: Check formatting
         run: cargo fmt --all --check
 
@@ -95,3 +115,11 @@ jobs:
           python -m pip wheel . --no-deps --no-build-isolation -w dist
           python -m pip install --no-deps dist/tokenspeed_engine-*.whl
           cd /tmp && python -c 'import os, tokenspeed_engine; from tokenspeed_engine._host import run_host; assert os.access(tokenspeed_engine.host_binary(), os.X_OK)'
+
+      # Pull requests restore main's cache; only main publishes one.
+      - name: Save the C++ compiler cache
+        if: github.event_name == 'push' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
