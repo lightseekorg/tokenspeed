@@ -1037,6 +1037,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     pg.token_to_kv_pool = SimpleNamespace(arena=SimpleNamespace(cache_group_specs=()))
     pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     pg.dp_size = 1
+    pg.dp_forward_coordination = False
     pg.drafter = None
     executor.token_to_kv_pool = pg.token_to_kv_pool
     executor.draft_token_to_kv_pool = None

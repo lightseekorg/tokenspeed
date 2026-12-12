@@ -81,6 +81,7 @@ def _graph(buckets, *, sizes, query, command, dp_size=1, narrowing=False):
         prefill_graph_capture_batch_sizes=sizes,
     )
     graph.dp_size = dp_size
+    graph.dp_forward_coordination = dp_size > 1
     graph.commands = []
 
     def prepare(bucket, bs, _mode, *, capture):

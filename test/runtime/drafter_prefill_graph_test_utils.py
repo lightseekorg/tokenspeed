@@ -53,6 +53,7 @@ from typing import NamedTuple
 import torch
 from torch import nn
 
+from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     break_point,
     current_valid_rows,
@@ -348,9 +349,10 @@ class ToyRunner:
     ) -> None:
         self.model = model
         self.device = device
-        self.mapping = SimpleNamespace(
-            attn=SimpleNamespace(dp_size=dp_size),
+        self.mapping = Mapping(
+            rank=0,
             world_size=world_size,
+            attn_dp_size=dp_size,
             pp_size=pp_size,
         )
         self.model_config = SimpleNamespace(requires_request_token_history=False)

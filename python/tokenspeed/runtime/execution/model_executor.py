@@ -93,7 +93,10 @@ from tokenspeed.runtime.execution.forward_batch_info import (
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner, freeze_gc
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
-from tokenspeed.runtime.execution.model_runner import ModelRunner
+from tokenspeed.runtime.execution.model_runner import (
+    ModelRunner,
+    model_requires_forward_coordination,
+)
 from tokenspeed.runtime.execution.multimodal_runtime import MultimodalRuntime
 from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
@@ -508,6 +511,7 @@ class ModelExecutorConfig:
 
     # ====== DP =========
     data_parallel_size: int = 1
+    requires_forward_coordination: bool | None = None
     attention_tp_size: int = 1
     # MoE TP x EP group size; with attention_tp_size it tells whether each
     # rank's MegaMoE input is its attention-DP group's whole batch
@@ -558,6 +562,15 @@ class ModelExecutorConfig:
     state_checkpoint_in_forward: bool = False
 
     @property
+    def dp_forward_coordination(self) -> bool:
+        """Whether forwards synchronize across attention-DP replicas."""
+        return (
+            self.data_parallel_size > 1
+            if self.requires_forward_coordination is None
+            else self.requires_forward_coordination
+        )
+
+    @property
     def spec_draft_tree(self) -> bool:
         """Drafts go through the draft-tree path: topk > 1, or EAGLE-Harness chains."""
         return self.spec_topk > 1 or self.eagle_harness is not None
@@ -572,6 +585,7 @@ class ModelExecutorConfig:
         global_rank: int,
         prefix_granularity: int,
         overlap_schedule_depth: int = 0,
+        draft_model: torch.nn.Module | None = None,
     ) -> ModelExecutorConfig:
         output_length = (
             server_args.speculative_num_draft_tokens
@@ -638,6 +652,9 @@ class ModelExecutorConfig:
             enable_memory_saver=server_args.enable_memory_saver,
             acl_graph_memory_policy=server_args.acl_graph_memory_policy,
             data_parallel_size=server_args.mapping.attn.dp_size,
+            requires_forward_coordination=model_requires_forward_coordination(
+                server_args.mapping, model, draft_model
+            ),
             attention_tp_size=server_args.mapping.attn.tp_size,
             moe_tp_ep_size=server_args.mapping.moe.tp_ep_size,
             world_size=server_args.mapping.world_size,
@@ -3406,7 +3423,7 @@ class ModelExecutor:
                 )
                 ctx.apply_dp_metadata(
                     dp_metadata,
-                    required=self.model_runner.mapping.requires_forward_coordination,
+                    required=self.config.dp_forward_coordination,
                 )
                 with nvtx_range("sampling_prep", color="yellow"):
                     sampling_start = time.perf_counter() if timing_enabled else 0.0

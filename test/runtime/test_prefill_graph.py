@@ -782,6 +782,7 @@ class TestDummyGroupTablesTest:
             query_shard_rank=query_shard[1],
         )
         pg.dp_size = 1
+        pg.dp_forward_coordination = False
         pg.drafter = drafter
         pg.input_buffers = InputBuffers(
             max_bs=16,
@@ -1070,6 +1071,7 @@ class TestDummyGroupTablesTest:
             disable_prefill_graph=False,
             enable_eager_prefill_padding=False,
             data_parallel_size=1,
+            dp_forward_coordination=False,
         )
         pool = _fake_pool(runtime_contract=object())
         with (
@@ -1302,6 +1304,7 @@ class TestNarrowingPrefillGraphTest:
                 disable_prefill_graph=False,
                 enable_eager_prefill_padding=False,
                 data_parallel_size=1,
+                dp_forward_coordination=False,
                 max_num_seqs=3,
                 context_len=512,
                 chunked_prefill_size=1024,
@@ -1350,6 +1353,7 @@ class TestNarrowingPrefillGraphTest:
                 disable_prefill_graph=False,
                 enable_eager_prefill_padding=False,
                 data_parallel_size=2,
+                dp_forward_coordination=True,
                 max_num_seqs=8,
             )
             with (
@@ -1381,6 +1385,7 @@ class TestNarrowingPrefillGraphTest:
         pg._expert_load_rows = None
         pg.decoder_buckets = decoder_buckets
         pg.dp_size = 1
+        pg.dp_forward_coordination = False
         pg.disable = False
         pg._captured_hidden_mode = self.mod.CaptureHiddenMode.NULL
         pg._engaged_logged = set()
@@ -1493,6 +1498,7 @@ class TestNarrowingPrefillGraphTest:
         model, state = self._model(0, [])
         graph = self._bare(model, state, [64, 128], [])
         graph.dp_size = 4
+        graph.dp_forward_coordination = True
         graph.disable = False
         graph.capture_buckets = [256]
         graph._dp_stage_live_counts = self.torch.ones(2, dtype=self.torch.int32)

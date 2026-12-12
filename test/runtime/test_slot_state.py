@@ -54,6 +54,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 # CPU-only; scheduled in runtime-1gpu because it imports the full runtime.
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution.drafter.eagle import Eagle  # noqa: E402
 from tokenspeed.runtime.execution.drafter.mtp import Mtp  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E402
@@ -190,7 +191,7 @@ def _eagle(states: RuntimeStates) -> Eagle:
     runner = SimpleNamespace(
         device="cpu",
         model=SimpleNamespace(get_hot_token_id=lambda: None),
-        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=1), world_size=1),
+        mapping=Mapping(rank=0, world_size=1),
         model_config=SimpleNamespace(requires_request_token_history=True),
     )
     return Eagle(

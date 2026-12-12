@@ -76,6 +76,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.multimodal.inputs import MultimodalForwardContext
@@ -126,6 +127,29 @@ def validate_output_vocabulary(model: torch.nn.Module, vocab_size: int) -> None:
             "The model must construct its output head and logits processor "
             "with the checkpoint's output_vocab_size."
         )
+
+
+def model_requires_forward_coordination(
+    mapping: Mapping, *models: torch.nn.Module | None
+) -> bool:
+    """Whether forward collectives couple attention-DP replicas.
+
+    Extends ``mapping.requires_forward_coordination`` with model-level cross-DP
+    layers (such as global-sharded ``PLELookup``) whose collectives span
+    attention-DP replicas even when parallel groups stay local.
+    """
+    if mapping.requires_forward_coordination:
+        return True
+    if not mapping.has_attn_dp:
+        return False
+    from tokenspeed.runtime.layers.ple_lookup import PLELookup
+
+    return any(
+        isinstance(module, PLELookup) and module.gather_dp_ids
+        for model in models
+        if isinstance(model, torch.nn.Module)
+        for module in model.modules()
+    )
 
 
 class ModelRunner:
@@ -545,7 +569,7 @@ class ModelRunner:
         mapping = self.mapping
         if (
             mapping.has_attn_dp
-            and not mapping.requires_forward_coordination
+            and not model_requires_forward_coordination(mapping, *models)
             and self.server_args.kvstore_storage_backend is None
         ):
             # Independent DP replicas reload separately. A mutable peer weight
@@ -555,7 +579,12 @@ class ModelRunner:
                 and owner.owned_updates_enabled
                 for model in models
             ):
-                return None
+                ranks = mapping.attn.tp_group
+                return (
+                    pg_manager.get_process_group("gloo", ranks)
+                    if len(ranks) > 1
+                    else None
+                )
         # A pipeline's replica includes all stages. Coupled attention-DP
         # workers (including workers sharing L3) enter the Host gate together.
         ranks = mapping.world_group
@@ -630,10 +659,16 @@ class ModelRunner:
     def agree_peer_checkpoint_id(self) -> None:
         """Include every worker contributing to this attention-DP rank's forward."""
         local = self.peer_checkpoint_id
-        if local is None or not self.mapping.requires_forward_coordination:
+        if local is None:
             return
-        group = pg_manager.get_process_group("gloo", self.mapping.world_group)
-        peers = [None] * self.mapping.world_size
+        if model_requires_forward_coordination(self.mapping, self.model):
+            ranks = self.mapping.world_group
+        elif self.mapping.has_attn_dp and len(self.mapping.attn.tp_group) > 1:
+            ranks = self.mapping.attn.tp_group
+        else:
+            return
+        group = pg_manager.get_process_group("gloo", ranks)
+        peers = [None] * len(ranks)
         torch.distributed.all_gather_object(peers, local, group=group)
         # Bind the local weights as well as the ordered expert/dense shards.
         payload = json.dumps([local, peers], separators=(",", ":")).encode()

@@ -138,7 +138,7 @@ def test_configurations_the_graphs_cannot_bake_record_nothing(setup) -> None:
     drafter, _ = make_eagle(
         model=model,
         dp_size=2 if setup == "attention_dp" else 1,
-        world_size=2 if setup == "pipeline" else 1,
+        world_size=2 if setup in ("attention_dp", "pipeline") else 1,
         pp_size=2 if setup == "pipeline" else 1,
     )
     # The state bind_tree, bind_sampling_backend and a draft model that reads

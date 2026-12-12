@@ -507,6 +507,7 @@ class ForwardStepRunner:
         )
         self.overlap_schedule_depth = config.overlap_schedule_depth
         self.dp_size = config.data_parallel_size
+        self.dp_forward_coordination = config.dp_forward_coordination
         self.world_size = config.world_size
         # User intent (enforce_eager), a backend-declared restriction
         # (resolve_cuda_graph_support in ModelExecutor), or a role with no
@@ -967,7 +968,7 @@ class ForwardStepRunner:
         # For DP mode, global_num_tokens must be set so that the MoE
         # all-gather comm layers know token counts for all DP ranks.
         # During capture, use uniform dummy counts across ranks.
-        if self.dp_size > 1 and not self.dp_local_graph:
+        if self.dp_forward_coordination and not self.dp_local_graph:
             ctx.global_num_tokens = [bs * self.max_tokens_per_req] * self.world_size
             # global_bs must ALSO be set at capture. The draft first step's
             # collective sizing (reported via report_collective_sizing) reads
@@ -1190,7 +1191,7 @@ class ForwardStepRunner:
                         else CaptureHiddenMode.NULL
                     ),
                 )
-                if self.dp_size > 1 and not self.dp_local_graph:
+                if self.dp_forward_coordination and not self.dp_local_graph:
                     ctx.global_num_tokens = [
                         bs * self.max_tokens_per_req
                     ] * self.world_size
@@ -1433,7 +1434,7 @@ class ForwardStepRunner:
             return False
         if not ctx.forward_mode.is_decode():
             return False
-        if self.dp_size > 1:
+        if self.dp_size > 1 and ctx.global_num_tokens is not None:
             if not ctx.all_decode_or_idle:
                 return False
             global_bs = self._global_graph_bs(ctx)
@@ -1686,7 +1687,7 @@ class ForwardStepRunner:
                     # The packed query layout may have several rows per request.
                     live = [query_tokens] * self.world_size
                 elif live is None:
-                    if rows.mapping.attn.has_dp:
+                    if rows.mapping.requires_forward_coordination:
                         raise ValueError(
                             "MoE source rows require the DP scheduler token counts"
                         )

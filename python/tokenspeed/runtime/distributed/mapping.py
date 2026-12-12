@@ -747,14 +747,23 @@ class Mapping(MappingBase):
 
     @property
     def requires_forward_coordination(self) -> bool:
+        """Whether forward collectives or DP metadata couple attention-DP replicas.
+
+        Collectives whose contiguous groups stay strictly inside one
+        attention-DP replica (width dividing ``attn.tp_size``) are coordinated
+        by ``replica_ranks`` alone and need no cross-DP lockstep.
+        """
+        attn_tp = self.attn.tp_size
         return self.has_attn_dp and (
             self.pp_size > 1
-            or self.attn.tp_size > 1
+            or self.attn.has_head_tp
             or self.attn.qcp_size > 1
-            or self.dense.tp_size > 1
-            or self.moe.tp_ep_size > 1
+            or attn_tp % self.dense.tp_size != 0
+            or attn_tp % self.moe.tp_ep_size != 0
+            # Under attention DP, lm_head TP > 1 enables dp_lm_head_tp which
+            # reads global_num_tokens on the decode path.
             or self.lm_head.tp_size > 1
-            or self.linear_attn.tp_size > 1
+            or attn_tp % self.linear_attn.tp_size != 0
         )
 
     def replicated_for_draft(self) -> "Mapping":
