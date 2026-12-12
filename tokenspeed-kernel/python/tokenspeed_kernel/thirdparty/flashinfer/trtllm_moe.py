@@ -34,7 +34,7 @@ import functools
 import hashlib
 import inspect
 import types
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from tokenspeed_kernel.platform import ArchVersion, current_platform
@@ -383,3 +383,154 @@ def trtllm_fp4_block_scale_moe_routing_tile_n(*args, **kwargs):
     this module's tactic cache.
     """
     return _entrypoints()["trtllm_fp4_block_scale_moe_routing_tile_n"](*args, **kwargs)
+
+
+@dataclass(frozen=True)
+class MoeGemmConfigs:
+    """The tuned fused-MoE tactic as its routing tile and its two GEMMs' configs."""
+
+    tile_n: int
+    fc1_config: int
+    fc2_config: int
+
+
+# (runner key, tile, tactic config) -> (FC1, FC2) configs; a pure function of the runner's types.
+_TACTIC_GEMMS: dict[tuple, tuple[int, int]] = {}
+
+
+def trtllm_fp4_block_scale_moe_gemm_configs(
+    topk_ids: tuple,
+    hidden_states,
+    hidden_states_scale,
+    gemm1_weights,
+    gemm1_weights_scale,
+    num_experts: int,
+    top_k: int,
+    intermediate_size: int,
+    local_num_experts: int,
+    *,
+    do_finalize: bool,
+    activation_type: int,
+    tune_max_num_tokens: int,
+) -> MoeGemmConfigs | None:
+    """Look up the tuned tactic ``trtllm_fp4_block_scale_routed_moe`` runs, by GEMM.
+
+    It is the lookup :func:`trtllm_fp4_block_scale_moe_routing_tile_n` makes,
+    split into the batched-GEMM config indices of the tactic's two GEMMs. The
+    split is memoized per runner type and tactic, so only the first call of a
+    tactic enumerates FlashInfer's factorized tactic space.
+
+    Args:
+        topk_ids: Precomputed (ids, weights) routing.
+        hidden_states: MXFP8 MoE input.
+        hidden_states_scale: Its block scales.
+        gemm1_weights: Shuffled E2M1 W13.
+        gemm1_weights_scale: Its block scales (as float8_e4m3fn).
+        num_experts: Global experts.
+        top_k: Experts per token.
+        intermediate_size: Expert intermediate size per partition.
+        local_num_experts: This rank's experts.
+        do_finalize: Whether the call finalizes.
+        activation_type: FlashInfer activation type.
+        tune_max_num_tokens: The tuner's token bound.
+
+    Returns:
+        The tactic's tile and FC1/FC2 configs, or ``None`` while tuning or when
+        the cache holds no tactic for the shape.
+    """
+    import torch
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.fused_moe import core
+    from flashinfer.tllm_enums import SfLayout
+
+    namespace = _entrypoints()
+    ids, weights, routing_mode = core._split_precomputed_routing(topk_ids)
+    num_tokens = hidden_states.shape[0]
+    hidden_size = hidden_states.shape[-1] * (
+        2 if hidden_states.dtype == torch.uint8 else 1
+    )
+    output = core._alloc_trtllm_moe_output(
+        num_tokens,
+        core._trtllm_moe_output_width(hidden_size, None),
+        do_finalize,
+        torch.device("meta"),
+    )
+    inputs = core.MoeRunnerInputs(
+        output=output,
+        routing_logits=None,
+        topk_ids=ids,
+        expert_weights=weights,
+        hidden_states=hidden_states,
+        hidden_states_scale=hidden_states_scale,
+        gemm1_lora_delta=None,
+        per_token_scale=None,
+    )
+    # Mirrors FlashInfer's _fp4_moe_runner_and_tuning_config; a GPU test pins the lookup to FlashInfer's own.
+    runner = namespace["TrtllmMoERunner"](
+        private_fp4_moe_module().moe_op,
+        top_k=top_k,
+        num_local_experts=local_num_experts,
+        dtype_act=core.deduce_trtllm_gen_tensor_dtype(
+            hidden_states, hidden_states_scale
+        ),
+        dtype_weights=core.deduce_trtllm_gen_tensor_dtype(
+            gemm1_weights, gemm1_weights_scale
+        ),
+        fp8_quantization_type=core.Fp8QuantizationType.NoneFp8,
+        hidden_size=hidden_size,
+        hidden_size_output=core._infer_trtllm_moe_output_hidden_size(hidden_size, None),
+        intermediate_size=intermediate_size,
+        activation_type=activation_type,
+        weight_layout=core.WeightLayout.MajorK,
+        use_shuffled_weight=True,
+        use_per_token_scaling=False,
+        num_experts=num_experts,
+        num_fused_shared_experts=0,
+        nvfp4_4over6_code=core._trtllm_fp4_nvfp4_4over6_code(
+            core._UNSET, None, hidden_states
+        ),
+        localized_sm_count=0,
+    )
+    tuning_config = runner._make_tuning_config(
+        inputs,
+        tune_max_num_tokens=tune_max_num_tokens,
+        routing_input_mode=core.RoutingInputMode(routing_mode),
+        # What FlashInfer resolves an unset layout to, without its deprecation warning.
+        hidden_states_scale_layout=SfLayout.layout_linear,
+        use_cold_l2_cache=True,
+        use_cuda_graph=True,
+    )
+    tuner = AutoTuner.get()
+    # Held across both, as FlashInfer's own lookup does, so no thread enters autotune() in between.
+    with tuner._lock:
+        if tuner.is_tuning_mode:
+            return None
+        _, tactic = tuner.choose_one(
+            "flashinfer::trtllm_fp4_block_scale_moe",
+            [runner],
+            tuning_config,
+            inputs.to_list(),
+        )
+    if tactic == -1:
+        return None
+    tile_n, config = int(tactic[0]), int(tactic[1])
+    runner_key = (
+        runner.dtype_act,
+        runner.dtype_weights,
+        activation_type,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        local_num_experts,
+        num_experts,
+        torch.cuda.get_device_capability(hidden_states.device),
+    )
+    if (runner_key, tile_n, config) not in _TACTIC_GEMMS:
+        space = runner.get_factorized_tactic_space(inputs.to_list())
+        for candidate in space.all_tactics():
+            key = (runner_key, *candidate.tactic)
+            _TACTIC_GEMMS[key] = (candidate.fc1, candidate.fc2)
+    gemms = _TACTIC_GEMMS.get((runner_key, tile_n, config))
+    if gemms is None:
+        raise RuntimeError(f"tuned MoE tactic {tactic} has no GEMM factorization")
+    return MoeGemmConfigs(tile_n=tile_n, fc1_config=gemms[0], fc2_config=gemms[1])

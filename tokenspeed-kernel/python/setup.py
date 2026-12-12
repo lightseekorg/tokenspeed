@@ -1181,12 +1181,14 @@ setup(
             "LICENSE",
             "README.md",
         ],
-        # Optional JIT adapters: fused AllGather quantization and the
-        # stand-alone block-scaled batched GEMM.
+        # Optional JIT adapters: fused AllGather quantization, the
+        # stand-alone block-scaled batched GEMM, and the routed MXFP4 SiTU
+        # MoE's stand-alone trtllm-gen FC1 (with its FC2 config queries).
         "tokenspeed_kernel.thirdparty.flashinfer": [
             "allgather_quant.cu",
             "sm90_moe.patch",
             "trtllm_block_scaled_bmm.cu",
+            "trtllm_mxfp4_situ_fc1.cu",
         ],
         # Vendored MiniMax MSA CuTe sources: cute/ has no __init__.py (it is
         # loaded via the upstream sys.path bootstrap), so ship it as data.

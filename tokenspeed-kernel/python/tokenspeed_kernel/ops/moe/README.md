@@ -601,6 +601,45 @@ sessions that share every other tuned tactic:
 Other architectures keep the preceding policy, since the GB300 routings favored
 tile 32 at 256 rows.
 
+### MXFP4 SiTU down projection
+
+**Why.** At TP8, Kimi-K3's down projection has K = 384. A trtllm-gen FC2 work
+tile (128 hidden rows of one route tile) holds two 256-wide K stages, the
+second half empty, so per-tile costs dominate: the FC2 streams its weights at
+62-73% of HBM bandwidth, where the FC1 (K = 3,584) reaches 92-97%.
+
+**When.** With a precomputed routing slot (up to 8,192 routes: decode batches,
+and prefill or extend chunks of up to 512 tokens at top-16) and deferred
+finalize, `flashinfer_trtllm_mxfp4_situ_moe_apply` runs the tuned tactic's
+trtllm-gen FC1 alone (`thirdparty/flashinfer/trtllm_mxfp4_situ_fc1.cu`) and the
+FC2 through the `("moe", "mxfp4_down")` op, if the platform has a kernel whose
+traits match the tactic's FC2: route tile, input `block_scale_layout`, MMA K
+and K slices, and the layer's hidden and intermediate sizes.
+
+**How.** `cute_dsl_mxfp4_down` (tcgen05 GPUs; route tiles of 8-64 rows, R8c4
+input scales, FC2 configs that keep K in one CTA, hidden and intermediate
+sizes multiples of 128) walks (route tile, 128-row hidden tile) units in
+persistent CTAs through one TMA ring of 128-wide K stages, so each unit's
+weights stream while the previous units finish. The startup warm-up compiles
+every variant a layer can select (each route tile and MMA K that some
+trtllm-gen FC2 config of the device maps to) by launching it on zero route
+tiles, so the serving path uses the precompiled kernels.
+
+**Numerics.** It reads the trtllm-gen layouts as they are (shuffled W2,
+R128c4 weight scales, R8c4 FC1 scales, the routing slot's tile tables) and
+issues the block-scaled MMAs of the native FC2 config's K (K64 on packed E2M1
+where the config does, as on SM107; K32 on byte-container E2M1 otherwise), in
+K order into FP32 with one BF16 rounding, so its rows equal the trtllm-gen
+FC2's bit for bit.
+
+**Fallback.** Split-K FC2 configs, larger route tiles (R128c4 scales), layers
+with biases or a clamp limit, untuned shapes and calls without a routing slot
+keep the fused FlashInfer call. Where a registered down kernel fits the layer
+but the tuned tactic still keeps the fused FC2 (no tactic, another route tile,
+or an FC2 config no kernel reproduces, as a new FlashInfer cubin set could
+give), one warning per shape names the reason; a GPU test checks that Kimi-K3
+TP8's decode widths on SM107 take the down kernel.
+
 ### NVFP4 squared ReLU
 
 Nemotron-H experts use a non-gated `relu(x)**2` activation. GEMM1 holds only
