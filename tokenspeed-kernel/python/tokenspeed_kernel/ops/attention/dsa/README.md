@@ -455,17 +455,24 @@ require 16-byte aligned Q and K addresses, non-overlapping outer strides
 that are multiples of 16 bytes, and unit stride in the head dimension.
 The context lengths use unit stride.
 
-For H200 batches with 16 or 32 index heads, 64- or 128-token pages and
-32K–256K history, the paged scorer estimates the K tile count from the total
-query rows and the history width rounded down to a power of two. It targets
+On SM90, consecutive groups of eight or four queries from the same request
+share a 64-token K tile in one CTA. The larger group is used when it divides
+the request width and the query and head axes can be flattened as a view.
+Other layouts use a single query per CTA. Each query retains its own head
+weights, visible length and output row. With 32 heads and eight queries, two
+compute warpgroups each score four queries against the same K tile.
+
+The paged scorer estimates the K tile count from the number of query groups
+and the history width rounded down to a power of two. It targets
 eight tiles per CTA and caps the budget at three CTA waves when the estimate
 is at most 8,192 tiles. Larger estimates use the default partition policy.
-Fewer partitions reduce CTA setup and repeated Q loads.
-
-The 78-SM Hopper configuration uses the same wave estimate for power-of-two
-batches with one query per request and 64-token pages. Its 8,192-tile limit
-uses the actual history width, so batch 8 at 96K uses the default partition
-policy.
+For grouped queries with different visible K tile counts, each group receives
+one CTA and shares the remaining CTAs in proportion to its tile count. Equal
+tile counts retain the rectangular assignment. The original grid fills masked
+output tails independently, including rows with zero visible tokens. Streaming
+K TMA loads use `L2::evict_first`, epilogue FP32 score writes use
+`L2::evict_last` to keep scores warm for downstream top-k selection, and CTAs
+signal `griddepcontrol.launch_dependents` when PDL is enabled.
 
 ## Fused decode top-k (`cute_dsl_dsa_decode_topk`)
 
