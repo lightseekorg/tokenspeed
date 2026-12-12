@@ -2517,6 +2517,7 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
             top_k=torch.ones(pool + 1, dtype=torch.int32, device="cuda"),
             top_p=torch.ones(pool + 1, device="cuda"),
             seed=torch.zeros(pool + 1, dtype=torch.int64, device="cuda"),
+            verify_reads_draft_q=torch.zeros(1, dtype=torch.int32, device="cuda"),
         )
 
     drafter_cls = DFlash2 if sparse else DFlash

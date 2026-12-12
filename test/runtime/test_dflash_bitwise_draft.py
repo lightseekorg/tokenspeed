@@ -677,6 +677,7 @@ def _sampling_drafter():
         seed=(
             SEED + torch.arange(POOL + 1, dtype=torch.int64, device="cuda")
         ).contiguous(),
+        verify_reads_draft_q=torch.zeros(1, dtype=torch.int32, device="cuda"),
     )
     sampler = DraftProposalSampler(
         pools=pools,
