@@ -1,8 +1,8 @@
 # Kimi K3 AgentX with InferenceX
 
 Runs the full AgentX trace (`weka-062126-full`) through InferenceX and its
-AIPerf client on two four-GPU GB300 nodes. Server and client run as Slurm steps
-in the same named container; the client uses a separate Python environment.
+AgentX client on two four-GPU GB300 nodes. Server and client run as Slurm steps
+in the same named container and use its existing Python environment.
 
 ## Prepare
 
@@ -12,29 +12,13 @@ Face cache, and mount them at the same paths on both nodes. The container must
 already provide TokenSpeed.
 
 ```bash
-SOURCE_ROOT="$PWD"
 BENCH_ROOT=/path/to/shared/benchmark
 CLIENT_ROOT="$BENCH_ROOT/agentx-client"
 mkdir -p "$CLIENT_ROOT"
 git clone https://github.com/SemiAnalysisAI/InferenceX.git "$CLIENT_ROOT/inferencex"
-git -C "$CLIENT_ROOT/inferencex" checkout ebedc2bbac4ff3e51ea9acb1f95093d017162809
-git -C "$CLIENT_ROOT/inferencex" apply \
-  "$SOURCE_ROOT/test/agentic_benchmark/kimi_k3/tokenspeed/inferencex-tokenspeed-metrics.patch"
-git clone https://github.com/SemiAnalysisAI/aiperf.git "$CLIENT_ROOT/aiperf"
-git -C "$CLIENT_ROOT/aiperf" checkout 754356e9a39acc6cc6afb242d123bb57c3fb6f75
-# AIPerf #1540 fixes child-branch cleanup when the replay stops.
-for commit in 556293ec52a7fd57f0221255ecf2de2f6a9eb363 e84e5edd1ab6f660eb5d9eb7e3c5d24124f3b6a7; do
-  curl --fail --location "https://github.com/ai-dynamo/aiperf/commit/$commit.patch" \
-    --output "$CLIENT_ROOT/$commit.patch"
-  git -C "$CLIENT_ROOT/aiperf" apply "$CLIENT_ROOT/$commit.patch"
-done
-python3.11 -m venv "$CLIENT_ROOT/venv"
-source "$CLIENT_ROOT/venv/bin/activate"
-python -m pip install -e "$CLIENT_ROOT/aiperf" \
-  'transformers==4.57.1' 'numpy>=1.24' 'pandas>=2.0' 'aiohttp>=3.10' \
-  'xlsxwriter>=3.2.1' 'tqdm>=4.66' 'datasets>=4.7' tiktoken matplotlib \
-  'huggingface_hub[cli]>=0.25' urllib3 requests
-python -m pip check
+git -C "$CLIENT_ROOT/inferencex" checkout 8a4399800362674881c466f5e3cd32218d3c9181
+python3 -m pip install 'agentx-harness==1.0.14'
+python3 -m pip install 'prometheus-client==0.26.0'
 
 HF_HUB_CACHE="$BENCH_ROOT/hf-cache/hub"
 hf download nvidia/Kimi-K3-NVFP4 --cache-dir "$HF_HUB_CACHE"
@@ -42,12 +26,17 @@ hf download lightseekorg/kimi-k3-eagle3-mla --cache-dir "$HF_HUB_CACHE"
 hf download --repo-type dataset semianalysisai/cc-traces-weka-062126 --cache-dir "$HF_HUB_CACHE"
 ```
 
-The bundled [InferenceX patch](inferencex-tokenspeed-metrics.patch) adds the
-TokenSpeed server-metrics adapter required by this pinned revision to generate
-`inferencex_result.json`. Replay and request-level
-throughput/latency calculations use the existing InferenceX implementation.
+The pinned InferenceX revision includes native TokenSpeed server-metrics support.
+The launcher uses the installed `agentx` CLI, then InferenceX's reporting and
+validation commands to generate `inferencex_result.json`; no source patches or
+client venv are required.
 
-Reuse this client environment and the same model and dataset revisions across runs.
+AgentX 1.0.14 declares `prometheus-client~=0.23.1`, while current TokenSpeed
+requires `>=0.26,<0.27`. The second install command retains TokenSpeed's required
+version, as used in the completed sanity runs. `pip check` will report the AgentX
+metadata mismatch.
+
+Reuse these package pins and the same model and dataset revisions across runs.
 The launcher installs no packages.
 
 ## Run
@@ -79,7 +68,7 @@ sbatch --nodes=2 --ntasks-per-node=1 --gpus-per-node=4 --cpus-per-task=64 \
 
 The wrapper preserves the script's repository path when Slurm creates its spool copy.
 The mounts must include the repository, client and cache. The prepared client
-environment must match the compute container's Python and architecture.
+packages must be installed in the compute container's Python environment.
 
 ## Recipe and outputs
 
@@ -105,9 +94,8 @@ Native reporting counts one aggregate eight-GPU worker, even though it spans
 two physical nodes. DRAM offloading is reported as TokenSpeed Host L2, with total
 capacity taken from the ranks' startup allocation logs and rounded to whole GB.
 
-The pinned AIPerf server-counter export includes warmup in its totals. For a
-measurement-only cache-hit ratio, filter `profile_export.jsonl` to
-`metadata.benchmark_phase == "profiling"`, then divide the sum of
-`metrics.usage_prompt_cache_read_tokens.value` by the sum of
-`metrics.usage_prompt_tokens.value`. The adapter preserves the exported server
-counters and leaves the GPU/CPU cache-hit split unknown.
+For a request-level cache-hit ratio restricted to the scored window, filter
+`profile_export.jsonl` to `metadata.benchmark_phase == "profiling"`, then divide
+the sum of `metrics.usage_prompt_cache_read_tokens.value` by the sum of
+`metrics.usage_prompt_tokens.value`. The native TokenSpeed adapter reports Device
+and Host cache hits separately when the corresponding counters are available.

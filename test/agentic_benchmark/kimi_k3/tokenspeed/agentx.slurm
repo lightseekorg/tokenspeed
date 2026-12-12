@@ -118,31 +118,50 @@ run_benchmark() {
         "${SRUN_ARGS[@]}" timeout --signal=INT --kill-after=45 8400 \
         bash -se -o pipefail > "$RUN_DIR/c${CONCURRENCY}/client.log" 2>&1 <<'CLIENT' &
 mkdir "$RESULT_DIR"
-INFMAX_CONTAINER_WORKSPACE="$CLIENT_ROOT/inferencex"
-AIPERF_RUNTIME_DIR="$CLIENT_ROOT"
+unset PYTHONPATH AIPERF_CLIENT_SOURCE_ROOT
+export PYTHONPATH="$CLIENT_ROOT/inferencex/inferencex-e2e"
 export MODEL=nvidia/Kimi-K3-NVFP4 SERVED_MODEL_NAME=nvidia/Kimi-K3-NVFP4 FRAMEWORK=tokenspeed
+export MODEL_PREFIX=kimik3 RUNNER_TYPE=gb300 PRECISION=fp4 SPEC_DECODING=eagle3
 export KV_OFFLOADING=dram KV_OFFLOAD_BACKEND=tokenspeed
 export KV_OFFLOAD_BACKEND_METADATA='{"name":"tokenspeed"}'
-export IS_MULTINODE=false DISAGG=false
-source "$INFMAX_CONTAINER_WORKSPACE/benchmarks/benchmark_lib.sh"
-AIPERF_DEPS_READY=1
-WEKA_LOADER_OVERRIDE=semianalysis_cc_traces_weka_062126 resolve_trace_source
-unset MAX_MODEL_LEN
-export AIPERF_DATASET_WEKA_LIVE_ASSISTANT_RESPONSES=0
-
-AIPERF_EXTRA_INPUTS='{"ignore_eos":true,"temperature":1.0,"top_p":0.95,"top_k":20}' \
-build_replay_cmd "$RESULT_DIR"
-REPLAY_CMD+=" --benchmark-grace-period 30 --request-timeout-seconds 21600"
-
+export KV_OFFLOAD_DRAM_SIZE="${TOTAL_CPU_DRAM_GB}GB"
 # The two nodes form one aggregate TP8 worker in InferenceX's reporting schema.
-MODEL_PREFIX=kimik3 RUNNER_TYPE=gb300 PRECISION=fp4 SPEC_DECODING=eagle3 \
-TP=8 PP_SIZE=1 PCP_SIZE=1 DCP_SIZE=1 \
-AGENTIC_OUTPUT_DIR="$RESULT_DIR" RESULT_FILENAME=inferencex_result \
-AIPERF_FAILED_REQUEST_THRESHOLD=0.1 AIPERF_REQUIRED_SERVER_METRIC_PREFIX=tokenspeed: \
-ENABLE_AGENTX_POWER=0 PYTHONPATH="$INFMAX_CONTAINER_WORKSPACE" \
-AIPERF_DATASET_WEKA_PARALLEL_WORKERS=2 TOKENIZERS_PARALLELISM=false \
-OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
-run_agentic_replay_and_write_outputs "$RESULT_DIR"
+export IS_MULTINODE=false DISAGG=false GPU_COUNT=8
+export TP=8 PP_SIZE=1 PCP_SIZE=1 DCP_SIZE=1 DP_ATTENTION=false
+export AGENTIC_OUTPUT_DIR="$RESULT_DIR" RESULT_FILENAME=inferencex_result
+export ENABLE_AGENTX_POWER=0 REQUIRE_POWER=0 EVAL_ONLY=false
+export AIPERF_DATASET_WEKA_LIVE_ASSISTANT_RESPONSES=0
+export AIPERF_DATASET_WEKA_PARALLEL_WORKERS=2 TOKENIZERS_PARALLELISM=false
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
+unset MAX_MODEL_LEN AIPERF_MAX_CONTEXT_LENGTH
+
+REPLAY_CMD=(
+    agentx profile --url "$AIPERF_SERVER_URL" --endpoint /v1/chat/completions
+    --model "$SERVED_MODEL_NAME" --tokenizer "$MODEL" --tokenizer-trust-remote-code
+    --public-dataset semianalysis_cc_traces_weka_062126
+    --concurrency "$CONC" --benchmark-duration "$DURATION"
+    --warmup-requests-per-lane "$AIPERF_WARMUP_REQUESTS_PER_LANE"
+    --warmup-grace-period 1800 --trace-idle-gap-cap-seconds 300
+    --benchmark-grace-period 30 --request-timeout-seconds 21600
+    --failed-request-threshold 0.1
+    --extra-inputs '{"ignore_eos":true,"temperature":1.0,"top_p":0.95,"top_k":20}'
+    --server-metrics "$AIPERF_SERVER_METRICS_URLS"
+    --output-artifact-dir "$RESULT_DIR/aiperf_artifacts"
+)
+if (( DURATION < 900 )); then REPLAY_CMD+=(--unsafe-override); fi
+printf '%q ' "${REPLAY_CMD[@]}" > "$RESULT_DIR/client-command.txt"
+printf '\n' >> "$RESULT_DIR/client-command.txt"
+replay_status=0
+"${REPLAY_CMD[@]}" || replay_status=$?
+python3 -m infx.results.agentic.process_agentic_result
+python3 -m infx.results.agentic.analyze_benchmark_distributions \
+    "$RESULT_DIR/aiperf_artifacts" -o "$RESULT_DIR" || true
+python3 -m infx.results.agentic.validate_agentic_result \
+    "$RESULT_DIR/aiperf_artifacts" --failed-request-threshold 0.1
+test -s "$RESULT_DIR/aiperf_artifacts/server_metrics_export.json"
+test -s "$RESULT_DIR/aiperf_artifacts/server_metrics_export.csv"
+grep -q '"tokenspeed:' "$RESULT_DIR/aiperf_artifacts/server_metrics_export.json"
+exit "$replay_status"
 CLIENT
     CLIENT_PID=$!
     wait "$CLIENT_PID"
