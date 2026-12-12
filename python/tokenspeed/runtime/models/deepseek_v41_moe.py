@@ -250,9 +250,7 @@ class DeepseekV4MoE(nn.Module):
         self.use_mega_moe = moe_backend.is_mega_moe()
         self.use_gluon_petit = moe_backend.is_gluon_petit()
         self.owns_ep_communication = self.use_mega_moe or self.use_gluon_petit
-        # Petit's VMM-backed collective and auxiliary-stream shared experts do
-        # not replay safely together. Keep both branches on the main stream.
-        self.stream_fork = StreamFork(None if self.use_gluon_petit else aux_stream)
+        self.stream_fork = StreamFork(aux_stream)
         placement = get_global_expert_location_metadata()
         self.eplb_routing: tuple[EplbDispatch, ExpertLoadRowMask] | None = None
         self.static_dispatch: ExpertLocationDispatchInfo | None = None
@@ -715,7 +713,21 @@ class DeepseekV4MoE(nn.Module):
             and self.experts.supports_deferred_cuda_finalize
         )
         shared = None
-        with self.stream_fork.scope(enable=get_is_capture_mode()) as fork:
+        # A routed-expert kernel that overlaps shared experts (Gluon Petit)
+        # leaves this rank waiting for its EP peers: issue the shared expert on
+        # the auxiliary stream before it in every forward, eager and captured
+        # (HIP graphs included). Such a kernel runs with dense TP1, so the
+        # branch has no collective, and it reads nothing the kernel writes; the
+        # scope joins it once, before the sum. Other kernels fork under capture
+        # only, after the routed experts.
+        early_fork = self.experts.overlaps_shared_experts
+        with self.stream_fork.scope(
+            enable=early_fork or get_is_capture_mode(),
+            fork_in_hip_graph=early_fork,
+        ) as fork:
+            if early_fork:
+                with fork.branch():
+                    shared = self._forward_shared_experts(hidden_states)
             with nvtx_range("moe_experts"):
                 routed = self._forward_routed_experts(
                     hidden_states,
@@ -727,8 +739,9 @@ class DeepseekV4MoE(nn.Module):
                     x_quantized=None,
                     routing_staged=False,
                 )
-            with fork.branch():
-                shared = self._forward_shared_experts(hidden_states)
+            if not early_fork:
+                with fork.branch():
+                    shared = self._forward_shared_experts(hidden_states)
         if deferred_finalize:
             # Reduce routed rows and add the shared expert in one finalize.
             gemm2_out, expert_weights, expanded_idx = routed

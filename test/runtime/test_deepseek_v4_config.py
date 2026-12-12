@@ -305,6 +305,8 @@ class TestDeepseekV4Config:
             assert (kwargs["topk_output"]) is not None
             return (hidden_states + 1) * kwargs["topk_output"].scale
 
+        routed_experts.overlaps_shared_experts = False
+
         def shared_experts(states):
             calls.append("shared")
             assert (states) is (hidden_states)
