@@ -4540,7 +4540,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.hc_sinkhorn_iters,
-            # As prefer_ffn_overlap in forward.
+            # The coefficient branch only where graphs overlap it, as
+            # prefer_ffn_overlap in forward.
             prefer_overlap=attn_overlap and graph_branches_overlap(),
             # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
             quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
