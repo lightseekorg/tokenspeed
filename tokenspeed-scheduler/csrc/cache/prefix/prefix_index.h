@@ -489,6 +489,15 @@ public:
                 entry.recovery_residency = RecoveryIndex::Residency{*checkpoints->RecoveryDependencies(), key,
                                                                     cache_index.boundary_entry_kind.tier};
             }
+            if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
+                const bool is_dem = entry.demoted || (entry.session && entry.session->demoted);
+                ranker->PushEvent(GdsMutationEvent{
+                    .kind = GdsMutationKind::kEntryRegister,
+                    .tier = cache_index.boundary_entry_kind.tier,
+                    .flag = is_dem,
+                    .key = key,
+                });
+            }
         }
         if (newly_cached != nullptr) {
             newly_cached->emplace_back(key, block_ref);
@@ -1051,6 +1060,16 @@ public:
                 continue;
             }
             touchEntry(*cache_index, it, 0);
+            if (cache_index->boundary_tree) {
+                if (auto* ranker = cache_index->boundary_tree->GdsRanker()) {
+                    ranker->PushEvent(GdsMutationEvent{
+                        .kind = GdsMutationKind::kEntryDemote,
+                        .tier = cache_index->boundary_entry_kind.tier,
+                        .flag = true,
+                        .key = it->key,
+                    });
+                }
+            }
             ++changed;
         }
         return changed;
@@ -1589,6 +1608,16 @@ private:
                     ++cache_index.qualifying_undemotions;
                 }
             }
+            if (!(entry_it->session && entry_it->session->demoted) && cache_index.boundary_tree) {
+                if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
+                    ranker->PushEvent(GdsMutationEvent{
+                        .kind = GdsMutationKind::kEntryDemote,
+                        .tier = cache_index.boundary_entry_kind.tier,
+                        .flag = false,
+                        .key = entry_it->key,
+                    });
+                }
+            }
         }
         if (entry_it->session && entry_it->session->demoted) access_epoch = 0;
         const std::uint64_t previous_epoch = entry_it->last_access_epoch;
@@ -1616,6 +1645,16 @@ private:
         entry_it->was_acquired = false;
         touchEntry(cache_index, entry_it, epoch);
         entry_it->demoted = true;
+        if (cache_index.boundary_tree) {
+            if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
+                ranker->PushEvent(GdsMutationEvent{
+                    .kind = GdsMutationKind::kEntryDemote,
+                    .tier = cache_index.boundary_entry_kind.tier,
+                    .flag = true,
+                    .key = entry_it->key,
+                });
+            }
+        }
     }
 
     // An entry joined `location`'s parent at `epoch` (ParentEntries).
@@ -1711,6 +1750,15 @@ private:
         return cache_index.by_location.Find(location);
     }
     void eraseEntry(CacheEntries& cache_index, CacheEntryIterator entry_it) {
+        if (cache_index.boundary_tree) {
+            if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
+                ranker->PushEvent(GdsMutationEvent{
+                    .kind = GdsMutationKind::kEntryErase,
+                    .tier = cache_index.boundary_entry_kind.tier,
+                    .key = entry_it->key,
+                });
+            }
+        }
         if (CacheEntry* peer = entry_it->common_peer) {
             CacheEntries& source = cache_index.common_source ? cache_index : *cache_index.common_peer;
             CacheEntry& source_entry = cache_index.common_source ? *entry_it : *peer;

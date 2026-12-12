@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "cache/core/cache_types.h"
+#include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/recovery_index.h"
 #include "cache/core/checkpoint_lifecycle.h"
 #include "cache/prefix/prefix_hasher.h"
@@ -122,6 +123,25 @@ public:
             tails_by_prior_[prior(node)].insert(&node);
         }
         refresh(&node);
+        if (gds_ranker_) {
+            gds_ranker_->PushEvent(GdsMutationEvent{
+                .kind = GdsMutationKind::kCheckpointObserve,
+                .flag = node.fresh,
+                .hash = hash,
+                .parent = parent ? *parent->hash : ContentHash{},
+                .tokens = node.num_tokens,
+                .sequence = node.sequence,
+                .value1 = node.stamp,
+                .value2 = node.host_stamp,
+            });
+            for (Node* child : node.children) {
+                gds_ranker_->PushEvent(GdsMutationEvent{
+                    .kind = GdsMutationKind::kCheckpointReparent,
+                    .hash = *child->hash,
+                    .parent = hash,
+                });
+            }
+        }
         if (recovery_index_) node.recovery = recovery_index_->Register(hash, node.num_tokens);
         return true;
     }
@@ -297,6 +317,8 @@ public:
     void SetGdsEnabled(bool enabled) { gds_enabled_ = enabled; }
     void SetRecoveryIndex(RecoveryIndex* index) { recovery_index_ = index; }
     RecoveryIndex* RecoveryDependencies() const { return recovery_index_; }
+    void SetGdsRanker(GdsRankWorker* ranker) { gds_ranker_ = ranker; }
+    GdsRankWorker* GdsRanker() const { return gds_ranker_; }
     ContentHash PrefixHashAt(const ContentHash& hash, std::int32_t page) const {
         return segmentAt(nodes_.at(hash), page + 1)->hash;
     }
@@ -316,8 +338,26 @@ public:
     }
     double Watermark() const { return watermark_; }
     double HostWatermark() const { return host_watermark_; }
-    void CommitHostWatermark(double value) { host_watermark_ = std::max(host_watermark_, value); }
-    void CommitWatermark(double watermark) { watermark_ = std::max(watermark_, watermark); }
+    void CommitHostWatermark(double value) {
+        host_watermark_ = std::max(host_watermark_, value);
+        if (gds_ranker_) {
+            gds_ranker_->PushEvent(GdsMutationEvent{
+                .kind = GdsMutationKind::kWatermarkUpdate,
+                .value1 = watermark_,
+                .value2 = host_watermark_,
+            });
+        }
+    }
+    void CommitWatermark(double watermark) {
+        watermark_ = std::max(watermark_, watermark);
+        if (gds_ranker_) {
+            gds_ranker_->PushEvent(GdsMutationEvent{
+                .kind = GdsMutationKind::kWatermarkUpdate,
+                .value1 = watermark_,
+                .value2 = host_watermark_,
+            });
+        }
+    }
     void Apply(const CheckpointUseEvent& event) noexcept {
         if (auto it = nodes_.find(event.hash); it != nodes_.end()) {
             if (gds_enabled_ && spdlog::should_log(spdlog::level::debug)) {
@@ -331,6 +371,15 @@ public:
             it->second.stamp = watermark_;
             it->second.host_stamp = host_watermark_;
             if (event.cause != CheckpointUseEvent::Cause::kLastRelease) it->second.fresh = false;
+            if (gds_ranker_) {
+                gds_ranker_->PushEvent(GdsMutationEvent{
+                    .kind = GdsMutationKind::kCheckpointStamp,
+                    .flag = it->second.fresh,
+                    .hash = event.hash,
+                    .value1 = it->second.stamp,
+                    .value2 = it->second.host_stamp,
+                });
+            }
         }
     }
     void RecordUse(const ContentHash& hash) { Apply({hash, CheckpointUseEvent::Cause::kAcquire}); }
@@ -342,6 +391,9 @@ public:
         watermark_ = 0;
         host_watermark_ = 0;
         publication_sequence_ = 0;
+        if (gds_ranker_) {
+            gds_ranker_->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kCheckpointClear});
+        }
         nodes_.clear();
         roots_.clear();
         tails_by_prior_.clear();
@@ -558,6 +610,20 @@ private:
 
     void remove(std::unordered_map<ContentHash, Node>::iterator it) {
         Node& node = it->second;
+        if (gds_ranker_) {
+            gds_ranker_->PushEvent(GdsMutationEvent{
+                .kind = GdsMutationKind::kCheckpointRemove,
+                .hash = *node.hash,
+            });
+            const ContentHash new_parent = node.parent ? *node.parent->hash : ContentHash{};
+            for (Node* child : node.children) {
+                gds_ranker_->PushEvent(GdsMutationEvent{
+                    .kind = GdsMutationKind::kCheckpointReparent,
+                    .hash = *child->hash,
+                    .parent = new_parent,
+                });
+            }
+        }
         Node* parent = node.parent;
         detach(node);
         for (Node* child : node.children) {
@@ -707,6 +773,7 @@ private:
     std::uint64_t generation_{0};
     bool gds_enabled_{false};
     RecoveryIndex* recovery_index_{nullptr};
+    GdsRankWorker* gds_ranker_{nullptr};
     double watermark_{0};
     double host_watermark_{0};
     std::uint64_t publication_sequence_{0};
