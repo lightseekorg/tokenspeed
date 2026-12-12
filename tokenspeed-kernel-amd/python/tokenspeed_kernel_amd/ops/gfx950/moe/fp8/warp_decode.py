@@ -186,6 +186,7 @@ def _packed_stage2(
     BLOCK_D: gl.constexpr,
     BLOCK_K: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    USE_FIXED_PACKED: gl.constexpr = False,
 ):
     pid = gl.program_id(0)
     blocks_d = gl.cdiv(D, BLOCK_D)
@@ -204,9 +205,21 @@ def _packed_stage2(
     local_k: gl.constexpr = BLOCK_K // NUM_WARPS
     within_k = gl.arange(0, local_k, layout=k_layout)
     rows = block_d * BLOCK_D + gl.arange(0, BLOCK_D, layout=d_layout)
-    row_mask = rows < D
+    if USE_FIXED_PACKED:
+        row_mask = gl.full([BLOCK_D], True, gl.int1, d_layout)
+    else:
+        row_mask = rows < D
     scale_d = (block_d * BLOCK_D) // 128
-    acc = gl.zeros([BLOCK_D], gl.float32, d_layout)
+    if USE_FIXED_PACKED:
+        # Exchange the eight wave partials once, then keep each dot in the
+        # lanes that reduce it. The lane XOR4/XOR2/XOR1 and route order stay fixed.
+        reduction: gl.constexpr = gl.BlockedLayout(
+            [1, 1], [8, 8], [1, NUM_WARPS], [0, 1]
+        )
+        reduced_rows: gl.constexpr = gl.SliceLayout(0, reduction)
+    else:
+        reduced_rows: gl.constexpr = d_layout
+    acc = gl.zeros([BLOCK_D], gl.float32, reduced_rows)
     for slot in range(0, top_k):
         expert = (
             gl.load(ids_ptr + token * stride_tit + slot * stride_tis) - expert_start
@@ -243,8 +256,13 @@ def _packed_stage2(
                 weight * scale[:, None, None] * activation[:, None, :], axis=2
             )
         # Reduce before weighting each route, retaining the original route order.
+        if USE_FIXED_PACKED:
+            partial = gl.convert_layout(partial, reduction)
         dot = gl.sum(partial, axis=0)
         acc += probability * dot
+    if USE_FIXED_PACKED:
+        rows = gl.convert_layout(rows, reduced_rows)
+        row_mask = gl.convert_layout(row_mask, reduced_rows)
     gl.store(
         out_ptr + token * stride_om + rows * stride_od,
         acc.to(out_ptr.dtype.element_ty),
@@ -467,6 +485,7 @@ def _stage2_fp8_warp_gemv(
     BLOCK_D: gl.constexpr,
     BLOCK_K: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    USE_FIXED_PACKED: gl.constexpr = False,
 ):
     if PACKED_WEIGHTS:
         _packed_stage2(
@@ -478,9 +497,9 @@ def _stage2_fp8_warp_gemv(
             topk_weights_ptr,
             expert_start,
             num_experts,
-            D,
-            I,
-            top_k,
+            4096 if USE_FIXED_PACKED else D,
+            512 if USE_FIXED_PACKED else I,
+            8 if USE_FIXED_PACKED else top_k,
             stride_im,
             stride_ik,
             stride_we,
@@ -496,6 +515,7 @@ def _stage2_fp8_warp_gemv(
             BLOCK_D,
             BLOCK_K,
             NUM_WARPS,
+            USE_FIXED_PACKED,
         )
         return
     pid = gl.program_id(0)
@@ -745,6 +765,16 @@ def gluon_fp8_block_warp_decode_moe(
         stage2_block_k = 1024
     if packed_weights:
         block_d, stage2_block_k, stage2_warps = 16, 512, 8
+    # TP4 GLM dispatches a single complete K tile and exact output tiles.
+    use_fixed_packed = (
+        packed_weights
+        and not expert_parallel
+        and 0 < num_tokens <= 4
+        and hidden_size == 4096
+        and intermediate_size == 512
+        and top_k == 8
+        and w2.dtype == torch.float8_e4m3fn
+    )
     stage2_grid = (num_tokens * triton.cdiv(hidden_size, block_d),)
     _stage2_fp8_warp_gemv[stage2_grid](
         intermediate,
@@ -773,6 +803,7 @@ def gluon_fp8_block_warp_decode_moe(
         topk_weights.stride(0),
         topk_weights.stride(1),
         PACKED_WEIGHTS=packed_weights,
+        USE_FIXED_PACKED=use_fixed_packed,
         BLOCK_D=block_d,
         BLOCK_K=stage2_block_k,
         NUM_WARPS=stage2_warps,

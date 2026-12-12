@@ -188,6 +188,10 @@ _SMALL_CASES = [
     (16, 1, 0, True, 4096, 512),
     (16, 4, 0, False, 4096, 2048),
     (16, 1, 0, False, 512, 512),  # Factor-one pipeline's two-tile drain.
+    # Down-projection activation chunks: masked tail and repeated LDS reuse.
+    (16, 1, 0, False, 1024, 256),
+    (16, 1, 0, False, 1024, 768),
+    (63, 1, 0, False, 1024, 1024),
     # Verify batches through 64 rows; each expert spans several 16-row blocks.
     (63, 1, 0, False, 4096, 512),
     (64, 1, 0, False, 4096, 512),

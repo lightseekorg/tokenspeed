@@ -3617,6 +3617,27 @@ input into E4M3 groups and use public scaled matrix multiplication. Both paths
 perform gate/up projection, clamped activation, and down projection. The matrix
 path reuses existing route sorting and shared activation quantization.
 
+The small matrix schedule stages down-projection activations in 512-column
+shared-memory chunks, reusing each chunk for two 256-column weight tiles.
+This avoids overwriting shared memory between those weight tiles. The final
+chunk masks missing columns. Weight scales still apply to each 128-column
+partial result in order, before the route weight and BF16 output rounding.
+
+For fully local eight-route batches of five to eight tokens at local
+intermediate size 512 and hidden size 4096, the small down projection reads
+route IDs in the MFMA layout and converts them for activation and output.
+The row count and padded route capacity remain runtime kernel arguments.
+
+The temporal-cache large down projection rounds the route-weighted tile to
+BF16 before changing its lane layout. This halves the shared-memory tile used
+for the exchange and keeps the same packed BF16 atomic accumulation.
+For the 512-by-4096 projection, a full route-storage tile also gives each
+output wave a vector load of its route IDs and uses buffer loads for the
+route weights. Partial storage tiles use masked loads, and the existing
+sentinel check excludes padded output rows.
+The same temporal projection issues the final K128 packed weight load
+during the second K tile to overlap its memory wait with the earlier MFMA.
+
 ### gfx950 block-FP8 expert dequantization
 
 `gluon_fp8_block_dequantize` expands E4M3 experts `[E, N, K]` with one FP32
