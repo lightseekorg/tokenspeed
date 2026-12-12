@@ -131,6 +131,10 @@ export default defineConfig({
             text: "Compatible parameters",
             link: "/configuration/compatible-parameters"
           },
+          {
+            text: "Deployment Host memory budget",
+            link: "/configuration/host-memory-budget"
+          },
           { text: "Model loading", link: "/configuration/model-loading" },
           {
             text: "Precision and quantization",
