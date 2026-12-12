@@ -383,7 +383,13 @@ class IrisAllReduce:
         On CDNA4 TP4 it beat the producer pull at every measured decode size
         ([6, 768] rows of 5120 BF16, MI355X graph replay). Collective: every
         rank calls it in the same order, before graph capture, with the heap
-        reserved (lamport_two_shot_heap_bytes). A second call keeps the state.
+        reserved (lamport_two_shot_heap_bytes). A second call keeps the state
+        if its rounded capacity (ProducerLamportTwoShot.capacity) covers
+        ``max_numel``.
+
+        Raises:
+            RuntimeError: Off CDNA4 TP4 BF16, or when a second call asks for
+                more than the prepared capacity.
         """
         from tokenspeed_kernel.ops.communication._iris.all_reduce import (
             ProducerLamportTwoShot,
