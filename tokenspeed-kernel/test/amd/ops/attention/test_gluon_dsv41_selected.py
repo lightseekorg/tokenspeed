@@ -64,8 +64,13 @@ def test_fused_gluon_is_selected_on_supported_amd(op, traits):
 
 def _make_cache(x, fmt):
     width = {"swa": 528, "global": 288}[fmt]
-    cache = torch.zeros(
-        ((x.shape[0] + 63) // 64, 64, width), dtype=torch.uint8, device=x.device
+    # 0xFF is a NaN E4M3 code and E8M0 scale: a row that is read but never
+    # written poisons the output.
+    cache = torch.full(
+        ((x.shape[0] + 63) // 64, 64, width),
+        0xFF,
+        dtype=torch.uint8,
+        device=x.device,
     )
     dsv41.cache_scatter(x, cache, torch.arange(x.shape[0], device=x.device), fmt)
     return cache
@@ -201,7 +206,7 @@ def _arena_cache(rows, fmt, page_pad):
     width = {"swa": 528, "global": 288}[fmt]
     pages = (rows.shape[0] + 63) // 64
     stride = 64 * width + page_pad
-    raw = torch.zeros(pages * stride, dtype=torch.uint8, device=rows.device)
+    raw = torch.full((pages * stride,), 0xFF, dtype=torch.uint8, device=rows.device)
     cache = raw.as_strided((pages, 64, width), (stride, width, 1))
     dsv41.cache_scatter(
         rows, cache, torch.arange(rows.shape[0], device=rows.device), fmt

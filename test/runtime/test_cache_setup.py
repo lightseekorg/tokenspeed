@@ -165,7 +165,7 @@ def test_verify_preparation_calls_root_with_existing_budget_gate(
     draft_backend = Mock(spec=AttentionBackend)
     draft_backend.preallocate_prefill_workspace.return_value = 0
     kwargs = dict(
-        server_args=SimpleNamespace(speculative_num_draft_tokens=3),
+        verify_width=3,
         config=SimpleNamespace(max_bs=4, qcp_size=1, kvp_size=1),
         backend=backend,
         draft_backend=draft_backend,
@@ -540,6 +540,15 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
     draft_tokens: int,
     expected_workspace_bytes: int,
 ) -> None:
+    from math import ceil
+
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    # These synthetic shapes measure legacy verify staging on either test device.
+    monkeypatch.setattr(
+        "tokenspeed_kernel.ops.attention.gdn.gdn_retained_replay_supported",
+        lambda *args, **kwargs: False,
+    )
     monkeypatch.setattr(
         "tokenspeed_kernel.ops.attention.gdn.gdn_replay_commit_supported",
         lambda dtype: replay_supported,
@@ -558,20 +567,25 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
     )
     attn_config = AttnConfig(
         components=(target_spec, _tiny_linear_attn()),
+        speculative_num_draft_tokens=draft_tokens,
         **_model_wide_kwargs(device="cuda"),
     )
     draft_config = replace(
         attn_config,
         components=(replace(target_spec, cache_layer_types=(FULL_ATTENTION,)),),
     )
-    server_args = SimpleNamespace(
-        mapping=Mapping(rank=0, world_size=1),
+    server_args = ServerArgs(
+        model="unused",
         kv_offload_config=None,
-        block_size=64,
         max_total_tokens=None,
         speculative_num_draft_tokens=draft_tokens,
         speculative_eagle_topk=topk,
-        speculative_draft_tree=topk > 1,
+        speculative_algorithm="MTP",
+        speculative_num_steps=(
+            draft_tokens - 1
+            if topk == 1
+            else 1 + ceil((draft_tokens - topk - 1) / (topk * topk))
+        ),
         enable_replay_ssm=replay_enabled,
         enable_deferred_gdn_state=False,
         mamba_ssm_dtype="float32",
@@ -684,7 +698,7 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
             attn_config, AttentionBackend(attn_config, target_spec), backend, None
         )
         _prepare_fixed_workspaces(
-            server_args=server_args,
+            verify_width=width,
             config=attn_config,
             backend=root,
             draft_backend=None,

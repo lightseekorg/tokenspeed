@@ -24,6 +24,7 @@
 //! carrying its prompt's last chunk is handed to the device.
 
 use std::{
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -39,6 +40,66 @@ use crate::pd::Streams;
 mod native;
 #[path = "../../../../ts-pd/tests/support/mod.rs"]
 mod support;
+
+#[test]
+fn a_python_outbox_can_outlive_the_native_peer() {
+    interpreter();
+    let library = native::NativeLibrary::new();
+    let arena = vec![0u8; support::BYTES];
+    let address = arena.as_ptr() as usize;
+    let mut shutdown = crate::pd::Shutdown::default();
+    let (outbox, peers) = Python::attach(|py| -> PyResult<_> {
+        let locals = PyDict::new(py);
+        locals.set_item("library", library.path().to_str().unwrap())?;
+        locals.set_item("address", address)?;
+        locals.set_item("size", arena.len())?;
+        let layout = support::layout(Some(address as u64));
+        locals.set_item("layout", pyo3::types::PyBytes::new(py, layout.as_bytes()))?;
+        py.run(
+            pyo3::ffi::c_str!(
+                "from types import SimpleNamespace as Settings
+peer = Settings(mode='decode',
+    settings=Settings(library=library, local_ip='127.0.0.1', protocol='rdma',
+        ib_device='', regions=[(address, size)], engine_rank=0),
+    role_settings=Settings(arena_base=address, layout=layout, tp_size=1, tp_rank=0,
+        waiting_timeout_s=10.0, retirement_timeout_s=None, heartbeat_interval_s=1.0,
+        heartbeat_max_failures=2))
+bootstrap = Settings(transfer_peer=peer, epd_receive=None)"
+            ),
+            Some(&locals),
+            None,
+        )?;
+        let outbox = Py::new(py, crate::pd::Outbox::new())?;
+        let peers = crate::pd::start(
+            py,
+            &locals.get_item("bootstrap")?.unwrap(),
+            &outbox.borrow(py),
+            &mut shutdown,
+            None,
+        )?;
+        outbox.bind(py).call_method0("release_registration")?;
+        Ok((outbox, peers))
+    })
+    .unwrap();
+    drop(peers);
+    let (done, completion) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        shutdown.wait();
+        let _ = done.send(());
+    });
+    let completed_with_python_alive = completion.recv_timeout(Duration::from_secs(5));
+    let rejected = Python::attach(|py| {
+        let error = outbox.bind(py).call_method0("release_registration").err();
+        drop(outbox);
+        error.is_some_and(|e| {
+            e.is_instance_of::<PyRuntimeError>(py)
+                && e.to_string().contains("the host's PD peer is not running")
+        })
+    });
+    waiter.join().unwrap();
+    assert!(completed_with_python_alive.is_ok());
+    assert!(rejected);
+}
 
 /// A Prefill scheduler configured by `device_pages`, `token_budget`, and
 /// `deferred` decode allocation (16-token pages).
@@ -101,7 +162,7 @@ fn a_decode_peer_hears_of_a_prompt_when_the_plan_with_its_last_chunk_reaches_the
         "deferred",
     );
     let (mut mesh, group) = support::single_rank();
-    let streams = Streams::Prefill(pair.prefill_outbox.clone());
+    let streams = Arc::new(Streams::Prefill(pair.prefill_outbox.clone()));
     let (plane, _) = plane();
     // The rank joined no shared L2 pool.
     let shared_l2_handle =
@@ -275,7 +336,7 @@ class BlockingForwardPlane(Base):
         Python::attach(|py| Py::new(py, crate::shared_l2::Handle::new()).unwrap());
     let mut data_plane = PythonDataPlane::start(
         Python::attach(|py| plane.clone_ref(py)),
-        Some(Streams::Prefill(pair.prefill_outbox.clone())),
+        Some(Arc::new(Streams::Prefill(pair.prefill_outbox.clone()))),
         None,
         false,
         shared_l2_handle,

@@ -80,12 +80,49 @@ def test_null_hole_routes_to_dummy_slot() -> None:
 
 @requires_cuda
 def test_overflow_routes_to_dummy_slot() -> None:
-    """A position past the table's last column clamps and routes to slot 0
-    instead of reading out of bounds."""
+    """The last valid position maps to its page and overflow uses slot 0."""
     table = torch.tensor([[91, 12, 13, 14]], device="cuda", dtype=torch.int32)
-    cache_start = torch.tensor([64], device="cuda", dtype=torch.int32)  # column 4
-    locs = _uniform(table, cache_start, num_tokens=1)
-    assert int(locs[0, 0]) == 0
+    cache_start = torch.tensor([63], device="cuda", dtype=torch.int32)
+    locs = _uniform(table, cache_start, num_tokens=3)
+    assert locs.tolist() == [[14 * _P + _P - 1, 0, 0]]
+
+
+@requires_cuda
+def test_empty_page_table_routes_to_dummy_slot() -> None:
+    table = torch.empty((1, 0), device="cuda", dtype=torch.int32)
+    cache_start = torch.tensor([0], device="cuda", dtype=torch.int32)
+    assert _uniform(table, cache_start, num_tokens=2).tolist() == [[0, 0]]
+
+
+def test_empty_decode_preparations_preserve_outputs() -> None:
+    indices = torch.empty(0, dtype=torch.int64)
+    lengths = torch.empty(0, dtype=torch.int32)
+    out = torch.full((4,), -1, dtype=torch.int64)
+    seq_lens = torch.full((4,), -1, dtype=torch.int32)
+    block_end = torch.full_like(seq_lens, -1)
+    block_ids = torch.full((1, 4), -1, dtype=torch.int32)
+    fused_decode_input_prep(out, seq_lens, indices, lengths, 4)
+    dflash_prepare_decode(
+        lengths,
+        lengths,
+        indices,
+        lengths,
+        seq_lens,
+        block_end,
+        block_ids,
+        out,
+        3,
+        4,
+        32,
+    )
+    compute_out_cache_loc_uniform(
+        out, 4, lengths, torch.empty((0, 1), dtype=torch.int32), _P
+    )
+    compute_out_cache_loc_uniform(
+        out, 0, seq_lens, torch.ones((4, 1), dtype=torch.int32), _P
+    )
+    assert out.tolist() == seq_lens.tolist() == block_end.tolist() == [-1] * 4
+    assert block_ids.tolist() == [[-1] * 4]
 
 
 @requires_cuda
@@ -132,7 +169,8 @@ def test_dflash_prepare_writes_the_block_end_lengths() -> None:
     valid = torch.tensor([10, 20, 30, 95], dtype=torch.int32, device="cuda")
     prefix = torch.empty(4, dtype=torch.int32, device="cuda")
     block_end = torch.empty(4, dtype=torch.int32, device="cuda")
-    block_ids = torch.zeros(4, width, dtype=torch.int32, device="cuda")
+    block_ids_storage = torch.full((4, width + 2), -1, dtype=torch.int32, device="cuda")
+    block_ids = block_ids_storage[:, :width]
     positions = torch.empty(4, width, dtype=torch.int64, device="cuda")
     dflash_prepare_decode(
         output_tokens.view(-1),
@@ -154,6 +192,7 @@ def test_dflash_prepare_writes_the_block_end_lengths() -> None:
     assert torch.equal(
         block_ids[:, 0], output_tokens[torch.arange(4, device="cuda"), anchor]
     )
+    assert (block_ids_storage[:, 1:] == -1).all()
     assert torch.equal(
         positions, expected.long()[:, None] + torch.arange(width, device="cuda")
     )
