@@ -56,15 +56,15 @@ def _inputs(seq_lens: list[int], q_len: int, seed: int) -> dict:
         table[row, :n] = torch.arange(first + n - 1, first - 1, -1, device="cuda")
         first += n
     q_shape = (len(seq_lens) * q_len, HEADS_Q, HEAD_DIM)
-    return dict(
-        q=torch.randn(q_shape, device="cuda", generator=g).bfloat16(),
-        k_cache=torch.randn(shape, device="cuda", generator=g).bfloat16(),
-        v_cache=torch.randn(shape, device="cuda", generator=g).bfloat16(),
-        page_table=table,
-        cache_seqlens=torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
-        max_seqlen_k=max(seq_lens),
-        max_seqlen_q=q_len,
-    )
+    return {
+        "q": torch.randn(q_shape, device="cuda", generator=g).bfloat16(),
+        "k_cache": torch.randn(shape, device="cuda", generator=g).bfloat16(),
+        "v_cache": torch.randn(shape, device="cuda", generator=g).bfloat16(),
+        "page_table": table,
+        "cache_seqlens": torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
+        "max_seqlen_k": max(seq_lens),
+        "max_seqlen_q": q_len,
+    }
 
 
 @pytest.mark.parametrize(

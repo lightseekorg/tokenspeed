@@ -31,10 +31,10 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.activation.triton import (
     rmsnorm_gated_sigmoid,
 )
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (
     _select_mv,
     mm,
     mv_rmsnorm,
@@ -42,17 +42,15 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     mv_rmsnorm_gated_sigmoid_supported,
     mv_rmsnorm_supported,
 )
-from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
-    gluon_gemv_a16w16_gfx950 as registered_gemv,
-)
-from tokenspeed_kernel.ops.layernorm.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm.gluon import gluon_gemv_a16w16_gfx950 as registered_gemv
+from tokenspeed_kernel.ops.layernorm.triton import (
     rmsnorm_fused_parallel,
 )
-from tokenspeed_kernel_amd._triton import triton  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.decode_gemv import (  # noqa: E402
+from tokenspeed_kernel_amd._triton import triton
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.decode_gemv import (
     supports_gluon_rowcta_bf16_gemv_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
     _MFMA_MAX_BLOCK_N,
     _MFMA_NARROW_MAX_M,
     _PREFERRED_BUCKETS,

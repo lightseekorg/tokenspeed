@@ -134,10 +134,10 @@ def words(
 __all__ = [
     "fill",
     "fill_words",
-    "words",
     "mxfp4",
     "payloads",
     "random_mxfp4",
     "round_mxfp4",
     "softplus",
+    "words",
 ]

@@ -37,35 +37,33 @@ if not is_cdna4():
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
-from tokenspeed_kernel.ops.moe.routed_norm import (  # noqa: E402
+from tokenspeed_kernel.ops.moe.routed_norm import (
     routed_input_scale_rmsnorm_sum_gathered,
 )
-from tokenspeed_kernel.selection import kernel_override  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_common import (  # noqa: E402
+from tokenspeed_kernel.selection import kernel_override
+from tokenspeed_kernel_amd._triton import gl
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_common import (
     _compact_mxfp4_scale_tile,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
     gluon_moe_sorting,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
     B_LAYOUT_GDOT128,
     B_LAYOUT_MFMA16,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (
     invoke_gluon_mxfp4_moe_stage2_1x2,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.preprocess import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.preprocess import (
     _make_gdot128_scale_alias,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
     gluon_local_route_map,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
     swizzle_cdna4_mxfp4_scale,
 )
-
-# noqa: E402
 
 _A8W4_EP_APPLY = "gluon_mxfp4_a8w4_situ_ep_precomputed_moe_apply"
 
@@ -3087,7 +3085,9 @@ def test_route_sort_reuses_compilation_gfx950(use_minimum_route_chunks: bool) ->
         padded = ((counts + 15) // 16) * 16
         assert valid[0].item() == padded.sum().item()
         offset = 0
-        for expert, (count, extent) in enumerate(zip(counts.tolist(), padded.tolist())):
+        for expert, (count, extent) in enumerate(
+            zip(counts.tolist(), padded.tolist(), strict=True)
+        ):
             assert torch.all(
                 sorted_experts[offset // 16 : (offset + extent) // 16] == expert
             )

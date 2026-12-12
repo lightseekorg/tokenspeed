@@ -35,8 +35,8 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.moe import moe_finalize_add_shared  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe import finalize  # noqa: E402
+from tokenspeed_kernel.ops.moe import moe_finalize_add_shared
+from tokenspeed_kernel_amd.ops.gfx950.moe import finalize
 
 
 def _routes(tokens: int, top_k: int, width: int, seed: int):

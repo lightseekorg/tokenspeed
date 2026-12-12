@@ -179,21 +179,21 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
     kda_weight = bf16((6288, 7168), 7168**-0.5)
 
     def mix_kwargs(blocks, valid_blocks, write_idx, project=None):
-        return dict(
-            next_weight={None: None, "gather": qkv_weight, "local": kda_weight}[
+        return {
+            "next_weight": {None: None, "gather": qkv_weight, "local": kda_weight}[
                 project
             ],
-            gather_next_projection=project == "gather",
-            block_residual=blocks,
-            res_weight=res_weight,
-            rms_weight=rms_weight,
-            mix_eps=1e-6,
-            out_norm_weight=out_weight,
-            out_norm_eps=1e-5,
-            num_valid_blocks=valid_blocks,
-            block_write_idx=write_idx,
-            shared_reduced=None,
-        )
+            "gather_next_projection": project == "gather",
+            "block_residual": blocks,
+            "res_weight": res_weight,
+            "rms_weight": rms_weight,
+            "mix_eps": 1e-6,
+            "out_norm_weight": out_weight,
+            "out_norm_eps": 1e-5,
+            "num_valid_blocks": valid_blocks,
+            "block_write_idx": write_idx,
+            "shared_reduced": None,
+        }
 
     warmed = set()
     for rows in (848, 1024, 2048, 8192):
@@ -349,12 +349,12 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
         (partial,) = state.acquire_outputs(((rows, 7168),))
         gen.manual_seed(9100 + rank)
         attn_source = bf16((rows, 7168), 1 / 8)
-        attn_kwargs = dict(
-            eps=1e-6,
-            out_norm_weight=out_weight,
-            out_norm_eps=1e-5,
-            num_valid_blocks=4,
-        )
+        attn_kwargs = {
+            "eps": 1e-6,
+            "out_norm_weight": out_weight,
+            "out_norm_eps": 1e-5,
+            "num_valid_blocks": 4,
+        }
         partial.copy_(attn_source)
         shard_ref, mixed_ref = k3_state.attention_mix(
             partial,
@@ -411,7 +411,7 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
     gen.manual_seed(9201)
     prefix = bf16((local, 7168))
     blocks = bf16((8, rows, 7168))
-    kwargs = dict(prefix_is_sharded=True, norm_weight=norm, eps=1e-6)
+    kwargs = {"prefix_is_sharded": True, "norm_weight": norm, "eps": 1e-6}
 
     def tail():
         routed.copy_(sources[0])
@@ -426,7 +426,7 @@ def _check(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = tail()
-    for sign in (-1, 1, -1):
+    for _sign in (-1, 1, -1):
         for source in sources:
             source.neg_()
         torch.cuda.synchronize()

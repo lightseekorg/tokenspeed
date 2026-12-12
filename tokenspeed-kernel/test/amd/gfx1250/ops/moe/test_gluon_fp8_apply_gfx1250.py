@@ -39,13 +39,13 @@ if not is_cdna5():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.moe import (  # noqa: E402
+from tokenspeed_kernel.ops.moe import (
     moe_apply,
     moe_plan,
     moe_process_weights,
 )
-from tokenspeed_kernel.ops.moe._triton import common as _common  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx1250.moe.fp8 import block_experts  # noqa: E402
+from tokenspeed_kernel.ops.moe._triton import common as _common
+from tokenspeed_kernel_amd.ops.gfx1250.moe.fp8 import block_experts
 
 _KERNEL_NAME = "gluon_fp8_block_precomputed_moe_apply_gfx1250"
 _HIDDEN = 512

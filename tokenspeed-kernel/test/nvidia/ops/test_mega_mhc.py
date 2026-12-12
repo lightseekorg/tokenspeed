@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.residual import (
     prepare_mhc_decode_weight,
@@ -49,21 +49,21 @@ def _inputs(tokens, hidden, iters):
     def rand(*shape, dtype):
         return torch.randn(*shape, dtype=dtype, device="cuda")
 
-    return dict(
-        x=rand(tokens, hidden, dtype=torch.bfloat16),
-        residual=rand(tokens, 4, hidden, dtype=torch.bfloat16),
-        pre=torch.rand(tokens, 4, device="cuda"),
-        post=torch.rand(tokens, 4, device="cuda") * 2,
-        comb=torch.rand(tokens, 4, 4, device="cuda").softmax(-2),
-        weight=rand(24, 4 * hidden, dtype=torch.float32) * 0.03,
-        scale=torch.tensor([0.7, 1.1, 0.5], device="cuda"),
-        base=rand(24, dtype=torch.float32) * 0.1,
-        rms_eps=1e-20,
-        hc_eps=1e-6,
-        sinkhorn_iters=iters,
-        norm_weight=rand(hidden, dtype=torch.bfloat16) * 0.1 + 1,
-        norm_eps=1e-5,
-    )
+    return {
+        "x": rand(tokens, hidden, dtype=torch.bfloat16),
+        "residual": rand(tokens, 4, hidden, dtype=torch.bfloat16),
+        "pre": torch.rand(tokens, 4, device="cuda"),
+        "post": torch.rand(tokens, 4, device="cuda") * 2,
+        "comb": torch.rand(tokens, 4, 4, device="cuda").softmax(-2),
+        "weight": rand(24, 4 * hidden, dtype=torch.float32) * 0.03,
+        "scale": torch.tensor([0.7, 1.1, 0.5], device="cuda"),
+        "base": rand(24, dtype=torch.float32) * 0.1,
+        "rms_eps": 1e-20,
+        "hc_eps": 1e-6,
+        "sinkhorn_iters": iters,
+        "norm_weight": rand(hidden, dtype=torch.bfloat16) * 0.1 + 1,
+        "norm_eps": 1e-5,
+    }
 
 
 def _reference(a):
@@ -351,16 +351,18 @@ def test_shifted_mhc_direct_staging_needs_a_capable_mega_mhc(monkeypatch):
 
     tokens, hidden = 8, 1024
     args = _inputs(tokens, hidden, 20)
-    staging = dict(
-        y_fp8_out=torch.empty(tokens, hidden, device="cuda", dtype=torch.float8_e4m3fn),
-        y_routed_sf_out=torch.empty(
+    staging = {
+        "y_fp8_out": torch.empty(
+            tokens, hidden, device="cuda", dtype=torch.float8_e4m3fn
+        ),
+        "y_routed_sf_out": torch.empty(
             tokens, hidden // 128, device="cuda", dtype=torch.int32
         ),
-        y_shared_sf_out=torch.empty(
+        "y_shared_sf_out": torch.empty(
             hidden // 128, 128, device="cuda", dtype=torch.int32
         ).mT[:tokens],
-        shared_sf_block_m=64,
-    )
+        "shared_sf_block_m": 64,
+    }
     monkeypatch.setattr(real_api, "mega_mhc", legacy_mega_mhc)
     native.is_mega_mhc_direct_staging_available.cache_clear()
     try:

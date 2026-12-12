@@ -27,13 +27,13 @@ from utils import is_nvidia
 if not is_nvidia():
     pytest.skip("NVIDIA GPU required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.moe import EplbDispatch  # noqa: E402
-from tokenspeed_kernel.ops.moe._deep_gemm.mega_moe_stage import (  # noqa: E402
+from tokenspeed_kernel.ops.moe import EplbDispatch
+from tokenspeed_kernel.ops.moe._deep_gemm.mega_moe_stage import (
     _stage_mxfp4_mega_moe_inputs_kernel,
     stage_mega_moe_routing_inputs,
     stage_mxfp4_mega_moe_inputs,
 )
-from utils import assert_no_triton_compile  # noqa: E402
+from utils import assert_no_triton_compile
 
 
 def test_staging_maps_strided_ids_past_int32_offsets():
@@ -97,7 +97,7 @@ def test_int32_ids_stage_like_int64_ids(tokens):
     narrow = _stage(hidden, weights, ids)
     wide = _stage(hidden, weights, ids.long())
     assert torch.equal(narrow[2], ids.long())
-    for got, want in zip(narrow, wide):
+    for got, want in zip(narrow, wide, strict=True):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
@@ -136,7 +136,7 @@ def test_stage_matches_reference(tokens, size):
     ids = torch.randint(0, 384, (tokens, 6), device="cuda", dtype=torch.int32)
 
     for got, want in zip(
-        _stage(hidden, weights, ids), _reference(hidden, weights, ids)
+        _stage(hidden, weights, ids), _reference(hidden, weights, ids), strict=True
     ):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
@@ -230,7 +230,7 @@ def test_stage_reads_rows_past_int32_offsets():
 
     got = _stage(hidden, weights, ids)
     want = _reference(hidden.contiguous(), weights, ids)
-    for a, b in zip(got, want):
+    for a, b in zip(got, want, strict=True):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
@@ -270,7 +270,7 @@ def test_shared_scales_land_in_block_m_rows(tokens, block_m):
     )
     stage_mxfp4_mega_moe_inputs(hidden, weights, ids, *out, shared, block_m, None)
 
-    for got, want in zip(out, plain):
+    for got, want in zip(out, plain, strict=True):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
     rows = _shared_rows(tokens, block_m)
     assert torch.equal(shared[rows], plain[1])
@@ -333,7 +333,7 @@ def test_filler_rows_route_no_experts(tokens, live, padded):
 
     rows = tokens * live // padded
     # Codes and scales are staged for every row; routing only for live ones.
-    for got, want in zip(out[:2], plain[:2]):
+    for got, want in zip(out[:2], plain[:2], strict=True):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
     assert torch.equal(out[2][:rows], plain[2][:rows])
     assert torch.equal(out[3][:rows], plain[3][:rows])

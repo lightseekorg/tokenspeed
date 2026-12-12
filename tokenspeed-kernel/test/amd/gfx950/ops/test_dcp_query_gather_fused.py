@@ -202,7 +202,7 @@ def _worker(rank: int, port: int) -> None:
     ]
     alternating_graphs = [torch.cuda.CUDAGraph() for _ in alternating_inputs]
     alternating_outputs = []
-    for graph, q_a in zip(alternating_graphs, alternating_inputs):
+    for graph, q_a in zip(alternating_graphs, alternating_inputs, strict=True):
         with torch.cuda.graph(graph):
             alternating_outputs.append(
                 gather.gather_fused(q_a, packed_q_b, packed_w_uk, sanitize=False)
@@ -215,7 +215,7 @@ def _worker(rank: int, port: int) -> None:
             torch.cuda._sleep(500_000)
         alternating_graphs[index].replay()
     torch.cuda.synchronize()
-    for got, want in zip(alternating_outputs, alternating_expected):
+    for got, want in zip(alternating_outputs, alternating_expected, strict=True):
         _check(got, want)
 
     other = DcpQueryGather(dist.group.WORLD, rank, 8, device)
@@ -225,14 +225,16 @@ def _worker(rank: int, port: int) -> None:
         for _ in streams
     ]
     communicators = (gather, other)
-    for stream, communicator, q_a in zip(streams, communicators, inputs):
+    for stream, communicator, q_a in zip(streams, communicators, inputs, strict=True):
         with torch.cuda.stream(stream):
             communicator.gather_fused(q_a, packed_q_b, packed_w_uk, sanitize=False)
     for stream in streams:
         stream.synchronize()
     graphs = [torch.cuda.CUDAGraph() for _ in streams]
     concurrent = []
-    for graph, stream, communicator, q_a in zip(graphs, streams, communicators, inputs):
+    for graph, stream, communicator, q_a in zip(
+        graphs, streams, communicators, inputs, strict=True
+    ):
         with torch.cuda.graph(graph, stream=stream):
             concurrent.append(
                 communicator.gather_fused(q_a, packed_q_b, packed_w_uk, sanitize=False)
@@ -241,12 +243,12 @@ def _worker(rank: int, port: int) -> None:
         q_a.copy_(torch.randn(q_a.shape, device=device, generator=generator).bfloat16())
     expected = [reference(q_a) for q_a in inputs]
     for _ in range(8):
-        for graph, stream in zip(graphs, streams):
+        for graph, stream in zip(graphs, streams, strict=True):
             with torch.cuda.stream(stream):
                 graph.replay()
     for stream in streams:
         stream.synchronize()
-    for got, want in zip(concurrent, expected):
+    for got, want in zip(concurrent, expected, strict=True):
         _check(got, want)
 
     dist.barrier()

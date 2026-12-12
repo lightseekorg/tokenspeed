@@ -747,15 +747,15 @@ def test_mla_prefill_8wave_votes_on_maxima_in_compiled_code():
         "cu_seqlens_kv_ptr": "*i32",
     }
     signature = dict(pointers, batch_size="i32", max_seqlen_q="i32")
-    constexprs = dict(
-        Q_STRIDE_T=16 * 192, Q_STRIDE_H=192, K_STRIDE_T=16 * 192, K_STRIDE_H=192,
-        V_STRIDE_T=16 * 128, V_STRIDE_H=128, O_STRIDE_T=16 * 128, O_STRIDE_H=128,
-        LSE_STRIDE_T=16, LSE_STRIDE_H=1, N_HEADS=config.n_heads,
-        N_KV_HEADS=config.n_kv_heads, HEAD_DIM=config.head_dim,
-        ROPE_DIM=config.rope_dim, SM_SCALE=0.0721, IS_CAUSAL=True,
-        HAS_LSE=False, BLOCK_M=config.block_m, BLOCK_N=config.block_n,
-        NUM_WARPS=config.num_warps, IS_FP8=False,
-    )  # fmt: skip
+    constexprs = {
+        "Q_STRIDE_T": 16 * 192, "Q_STRIDE_H": 192, "K_STRIDE_T": 16 * 192, "K_STRIDE_H": 192,
+        "V_STRIDE_T": 16 * 128, "V_STRIDE_H": 128, "O_STRIDE_T": 16 * 128, "O_STRIDE_H": 128,
+        "LSE_STRIDE_T": 16, "LSE_STRIDE_H": 1, "N_HEADS": config.n_heads,
+        "N_KV_HEADS": config.n_kv_heads, "HEAD_DIM": config.head_dim,
+        "ROPE_DIM": config.rope_dim, "SM_SCALE": 0.0721, "IS_CAUSAL": True,
+        "HAS_LSE": False, "BLOCK_M": config.block_m, "BLOCK_N": config.block_n,
+        "NUM_WARPS": config.num_warps, "IS_FP8": False,
+    }  # fmt: skip
     attrs = {
         (index,): [["tt.divisibility", 16]]
         for index, name in enumerate(fn.arg_names)

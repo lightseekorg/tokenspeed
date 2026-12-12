@@ -32,11 +32,11 @@ from utils import assert_no_triton_compile, is_cdna5
 if not is_cdna5():
     pytest.skip("AMD CDNA5 is required for Gluon MLA tests", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.mla import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.mla import (
     mla_decode_with_kvcache,
     supports_mla_decode_query_blocks,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.decode import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.decode import (
     _mla_decode_fwd_kernel,
     _mla_decode_fwd_reduce_kernel,
     _query_block_shape,
@@ -298,15 +298,15 @@ def test_query_block_mla_projected_value_composes_on_query_axis():
 
 
 def test_query_block_support_on_cdna5():
-    common = dict(
-        q_dtype=torch.float8_e4m3fn,
-        kv_dtype=torch.float8_e4m3fn,
-        page_size=_PAGE_SIZE,
-        num_q_heads=12,
-        kv_lora_rank=_KV_LORA_RANK,
-        qk_rope_head_dim=_ROPE_DIM,
-        noncausal_block_size=1,
-    )
+    common = {
+        "q_dtype": torch.float8_e4m3fn,
+        "kv_dtype": torch.float8_e4m3fn,
+        "page_size": _PAGE_SIZE,
+        "num_q_heads": 12,
+        "kv_lora_rank": _KV_LORA_RANK,
+        "qk_rope_head_dim": _ROPE_DIM,
+        "noncausal_block_size": 1,
+    }
     assert supports_mla_decode_query_blocks(q_len=4, sliding_window=False, **common)
     assert supports_mla_decode_query_blocks(q_len=16, sliding_window=False, **common)
     assert not supports_mla_decode_query_blocks(q_len=4, sliding_window=True, **common)
@@ -352,19 +352,19 @@ def test_query_block_projected_value_fuses_merge_and_projection(
         if use_gate
         else None
     )
-    common = dict(
-        q=q,
-        kv_cache=cache,
-        page_table=table,
-        cache_seqlens=lengths,
-        max_seqlen_k=65_536,
-        qk_nope_head_dim=128,
-        kv_lora_rank=_KV_LORA_RANK,
-        qk_rope_head_dim=_ROPE_DIM,
-        softmax_scale=_SOFTMAX_SCALE,
-        value_weight=weights,
-        gate=gate,
-    )
+    common = {
+        "q": q,
+        "kv_cache": cache,
+        "page_table": table,
+        "cache_seqlens": lengths,
+        "max_seqlen_k": 65_536,
+        "qk_nope_head_dim": 128,
+        "kv_lora_rank": _KV_LORA_RANK,
+        "qk_rope_head_dim": _ROPE_DIM,
+        "softmax_scale": _SOFTMAX_SCALE,
+        "value_weight": weights,
+        "gate": gate,
+    }
     shape = (batch_size * queries, heads * value_dim)
     direct = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
     launch_gluon_mla_decode_query_blocks_projected_value_gfx1250(**common, out=direct)

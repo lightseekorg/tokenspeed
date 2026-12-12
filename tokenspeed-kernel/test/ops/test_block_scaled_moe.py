@@ -586,10 +586,7 @@ def test_folded_routes_are_the_slot_order_sum_of_local_rows(formats, impl, token
     device = "cpu" if impl == "torch" else "cuda"
     w13 = _weights(formats[0], 4, 64, 64, device)
     w2 = _weights(formats[1], 4, 64, 32, device)
-    if impl == "torch":
-        run = partial(_planned_routes, "torch")
-    else:
-        run = _routes_impl(impl)
+    run = partial(_planned_routes, "torch") if impl == "torch" else _routes_impl(impl)
 
     def routes(zero_remote_routes, fold_slots, fold_into=None):
         return run(
@@ -660,7 +657,7 @@ def test_gpu_quantizer_preserves_reference_payload(fmt, width):
     x[4, :16].zero_()
     expected = reference_block_quantize(x, fmt)
     actual = triton_block_quantize(x.cuda(), fmt)
-    for result, reference in zip(actual, expected):
+    for result, reference in zip(actual, expected, strict=True):
         if reference is not None:
             assert torch.equal(
                 result.cpu().view(torch.uint8), reference.view(torch.uint8)
@@ -920,7 +917,7 @@ def test_quantized_rows_do_not_depend_on_the_row_count(fmt):
     x[3] *= 1e-6
     many = triton_block_quantize(x, fmt)
     few = triton_block_quantize(x[:10], fmt)
-    for got, want in zip(few, many):
+    for got, want in zip(few, many, strict=True):
         if want is not None:
             assert torch.equal(got.view(torch.uint8), want[:10].view(torch.uint8))
 
@@ -942,7 +939,7 @@ def test_routed_inputs_do_not_depend_on_the_row_count(fmt):
     )
     (routes, counts), many = _routed_quantized_input(x, ids, 4, 2, fmt, None)
     _, few = _routed_quantized_input(x[:10], ids[:10], 4, 2, fmt, None)
-    for got, want in zip(few, many):
+    for got, want in zip(few, many, strict=True):
         if want is not None:
             assert torch.equal(got.view(torch.uint8), want[:10].view(torch.uint8))
     # Experts 2-5 are local; each lists its routes in route order.

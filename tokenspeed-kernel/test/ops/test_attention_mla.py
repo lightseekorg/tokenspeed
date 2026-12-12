@@ -84,19 +84,19 @@ def test_mla_prefill(
         v = v.to(dtype)
     softmax_scale = 1.0 / math.sqrt(qk_head_dim)
 
-    kwargs = dict(
-        q=q,
-        k=k,
-        v=v,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_kv=cu_seqlens_kv,
-        max_seqlen_q=max(q_lens),
-        max_seqlen_kv=max(kv_lens),
-        softmax_scale=softmax_scale,
-        is_causal=is_causal,
-        return_lse=True,
-        solution=solution,
-    )
+    kwargs = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "cu_seqlens_q": cu_seqlens_q,
+        "cu_seqlens_kv": cu_seqlens_kv,
+        "max_seqlen_q": max(q_lens),
+        "max_seqlen_kv": max(kv_lens),
+        "softmax_scale": softmax_scale,
+        "is_causal": is_causal,
+        "return_lse": True,
+        "solution": solution,
+    }
     out, lse = mla_prefill(**kwargs)
 
     refs = []
@@ -1481,7 +1481,11 @@ def test_gfx950_k3_decode_split_policy() -> None:
 
 
 # Real MLA widths: the fast windowed kernel is registered for these alone.
-_QUERY_BLOCK_DIMS = dict(kv_lora_rank=512, qk_rope_head_dim=64, qk_nope_head_dim=128)
+_QUERY_BLOCK_DIMS = {
+    "kv_lora_rank": 512,
+    "qk_rope_head_dim": 64,
+    "qk_nope_head_dim": 128,
+}
 
 
 def _windowed_decode(q, kv_cache, page_table, cache_seqlens, cache_len, window, block):
@@ -1590,18 +1594,18 @@ def test_query_block_support_declines_what_the_fast_kernel_never_declared() -> N
 def test_query_block_support_distinguishes_causal_fp8_from_other_masks() -> None:
     if not current_platform().is_cdna4:
         pytest.skip("causal FP8 query blocks target CDNA4")
-    probe = dict(
-        q_dtype=torch.float8_e4m3fn,
-        kv_dtype=torch.float8_e4m3fn,
-        page_size=64,
-        num_q_heads=12,
-        q_len=4,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        sliding_window=False,
-        noncausal_block_size=1,
-        solution="gluon",
-    )
+    probe = {
+        "q_dtype": torch.float8_e4m3fn,
+        "kv_dtype": torch.float8_e4m3fn,
+        "page_size": 64,
+        "num_q_heads": 12,
+        "q_len": 4,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "sliding_window": False,
+        "noncausal_block_size": 1,
+        "solution": "gluon",
+    }
     assert supports_mla_decode_query_blocks(**probe)
     # Ordinary decode, non-causal draft blocks, windows and BF16 queries keep
     # their existing kernels and flattened rows.

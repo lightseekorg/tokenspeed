@@ -27,8 +27,8 @@ from utils import assert_no_triton_compile, is_rdna4
 if not is_rdna4():
     pytest.skip("AMD RDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx120x.gemm.bf16_decode import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel_amd.ops.gfx120x.gemm.bf16_decode import (
     gluon_mm_bf16_decode_gfx120x,
 )
 

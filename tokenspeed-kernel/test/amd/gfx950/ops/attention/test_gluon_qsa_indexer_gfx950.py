@@ -32,17 +32,17 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel._triton import triton  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa.triton import (  # noqa: E402
+from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.ops.attention.dsa.triton import (
     triton_topk_from_logits,
 )
-from tokenspeed_kernel.ops.attention.qsa import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.qsa import (
     qsa_block_scores,
     qsa_block_topk_select,
     qsa_block_topk_stream,
     qwen4_exp_qsa_block_topk,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.indexer import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.indexer import (
     gluon_qsa_block_scores_gfx950,
     gluon_qsa_block_topk_select_gfx950,
     launch_gluon_qsa_block_scores_gfx950,
@@ -60,7 +60,7 @@ def _inputs(widths, contexts, heads=4, head_dim=128, seed=0):
     table = torch.randperm(len(widths) * pages, generator=generator) + 1
     table = table.view(len(widths), pages).int()
     requests, complete = [], []
-    for request, (width, context) in enumerate(zip(widths, contexts)):
+    for request, (width, context) in enumerate(zip(widths, contexts, strict=True)):
         for position in range(context - width, context):
             requests.append(request)
             complete.append((position + 1) // 4)
@@ -303,11 +303,11 @@ def test_gluon_qsa_block_topk_select_matches_portable_selection(
 
 def test_qsa_indexer_public_ops_match_portable_solution() -> None:
     query, key_cache, table, requests, complete = _inputs([4, 4], [3000, 6000])
-    kwargs = dict(
-        page_size=_PAGE_SIZE,
-        queries_per_request=4,
-        enable_pdl=False,
-    )
+    kwargs = {
+        "page_size": _PAGE_SIZE,
+        "queries_per_request": 4,
+        "enable_pdl": False,
+    }
     gluon = qsa_block_scores(
         query,
         key_cache,
@@ -331,10 +331,10 @@ def test_qsa_indexer_public_ops_match_portable_solution() -> None:
     valid = torch.arange(portable.shape[1], device="cuda")[None, :] < complete[:, None]
     torch.testing.assert_close(gluon[valid], portable[valid], rtol=1e-4, atol=1e-3)
     portable.masked_fill_(~valid, float("nan"))
-    select_kwargs = dict(
-        lengths=complete,
-        enable_pdl=False,
-    )
+    select_kwargs = {
+        "lengths": complete,
+        "enable_pdl": False,
+    }
     ids = qsa_block_topk_select(
         portable, 256, **select_kwargs, override=None, solution=None
     )
@@ -496,15 +496,15 @@ def test_gluon_qsa_block_topk_stream_rejects_a_budget_below_one_row() -> None:
 
 def test_qsa_stream_and_logits_paths_select_alike_on_gfx950() -> None:
     query, key_cache, table, requests, complete = _inputs([300], [9000])
-    common = dict(
-        page_size=_PAGE_SIZE,
-        block_topk=512,
-        queries_per_request=None,
-        max_partial_bytes=64 * table.shape[1] * _PAGE_SIZE * 4,
-        enable_pdl=False,
-        solution=None,
-        override=None,
-    )
+    common = {
+        "page_size": _PAGE_SIZE,
+        "block_topk": 512,
+        "queries_per_request": None,
+        "max_partial_bytes": 64 * table.shape[1] * _PAGE_SIZE * 4,
+        "enable_pdl": False,
+        "solution": None,
+        "override": None,
+    }
     stream = qsa_block_topk_stream(
         query, key_cache, table, requests, complete, **common
     )

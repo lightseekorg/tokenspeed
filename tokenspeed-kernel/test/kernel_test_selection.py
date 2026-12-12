@@ -168,7 +168,7 @@ class KernelTestSelection:
         """Each third-party package's families: those whose sources import it."""
         if self._thirdparty_users is None:
             users: dict[str, set[str]] = {}
-            for package, directory in PACKAGE_DIRECTORIES.items():
+            for _package, directory in PACKAGE_DIRECTORIES.items():
                 for file in sorted((self.repo_root / directory).rglob("*.py")):
                     path = file.relative_to(self.repo_root).as_posix()
                     family = self.module_family(self._source_module(path))

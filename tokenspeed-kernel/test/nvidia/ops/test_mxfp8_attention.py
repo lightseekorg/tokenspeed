@@ -210,17 +210,17 @@ def test_extend_mxfp8_matches_bf16(window_left: int):
     )
     q_fp8, q_sf = _quantize(q_bf16)
 
-    common = dict(
-        cu_seqlens_q=cu_q,
-        cu_seqlens_kv=cu_kv,
-        page_table=cache["page_table"],
-        cache_seqlens=cache_seqlens,
-        max_seqlen_q=max(extend_lens),
-        max_seqlen_k=2048,
-        is_causal=True,
-        window_left=window_left,
-        solution="fa4",
-    )
+    common = {
+        "cu_seqlens_q": cu_q,
+        "cu_seqlens_kv": cu_kv,
+        "page_table": cache["page_table"],
+        "cache_seqlens": cache_seqlens,
+        "max_seqlen_q": max(extend_lens),
+        "max_seqlen_k": 2048,
+        "is_causal": True,
+        "window_left": window_left,
+        "solution": "fa4",
+    }
     ref = mha_extend_with_kvcache(
         q=_dequant(q_fp8, q_sf),
         k_cache=cache["k_bf16"],

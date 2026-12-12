@@ -142,14 +142,14 @@ def _inputs(batch: int, heads: int, value_heads: int):
     )
     pool = storage[:, 0]
     pool[0].zero_()
-    parameters = dict(
-        A_log=torch.randn(value_heads, device="cuda"),
-        dt_bias=torch.randn(value_heads, device="cuda"),
-        a=a,
-        b=b,
-        scale=dim**-0.5,
-        use_qk_l2norm=True,
-    )
+    parameters = {
+        "A_log": torch.randn(value_heads, device="cuda"),
+        "dt_bias": torch.randn(value_heads, device="cuda"),
+        "a": a,
+        "b": b,
+        "scale": dim**-0.5,
+        "use_qk_l2norm": True,
+    }
     return (q, k, v), parameters, storage, pool
 
 

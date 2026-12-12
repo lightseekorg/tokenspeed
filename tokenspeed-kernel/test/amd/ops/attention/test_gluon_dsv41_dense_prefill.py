@@ -32,7 +32,7 @@ from tokenspeed_kernel.ops.attention import dsv41
 pytest.importorskip("tokenspeed_triton")
 pytest.importorskip("tokenspeed_kernel_amd", reason="AMD kernel package is optional")
 
-from utils import assert_no_triton_compile, is_cdna4, is_cdna5  # noqa: E402
+from utils import assert_no_triton_compile, is_cdna4, is_cdna5
 
 
 def _reference(

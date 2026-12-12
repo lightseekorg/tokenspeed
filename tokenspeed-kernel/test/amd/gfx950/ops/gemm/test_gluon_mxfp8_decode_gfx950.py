@@ -31,9 +31,9 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
+from tokenspeed_kernel.workspace import capture_session, zeroed_state
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
     gluon_mm_mxfp8_decode_gfx950,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,

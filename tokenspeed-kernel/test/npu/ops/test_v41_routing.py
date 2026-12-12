@@ -126,11 +126,11 @@ def test_mega_gate_with_checkpoint_router():
     ids = (scores + bias).topk(k).indices.sort(dim=1).values
     expected = scores.gather(1, ids)
     expected = expected / expected.sum(dim=1, keepdim=True) * factor
-    device_inputs = dict(
-        correction_bias=bias.npu(),
-        hidden_states=x.npu(),
-        gate_weight=weight.npu(),
-    )
+    device_inputs = {
+        "correction_bias": bias.npu(),
+        "hidden_states": x.npu(),
+        "gate_weight": weight.npu(),
+    }
     actual, indices = moe_topk(
         None,
         k,
@@ -228,12 +228,12 @@ def test_decode_gate_graph_replays_static_placement_and_live_rows(
         torch.empty((8, 6), dtype=torch.float32, device="npu"),
         torch.empty((8, 6), dtype=torch.int64, device="npu"),
     )
-    kwargs = dict(
-        hidden_states=x,
-        gate_weight=w,
-        correction_bias=bias,
-        topk_indices_dtype=torch.int64,
-    )
+    kwargs = {
+        "hidden_states": x,
+        "gate_weight": w,
+        "correction_bias": bias,
+        "topk_indices_dtype": torch.int64,
+    }
     args = (None, 6, "sqrt_softplus", "topk", True, 1.5)
     moe_topk(*args, **kwargs, prepared_routing=routing, out=dest)
     graph = torch.npu.NPUGraph()

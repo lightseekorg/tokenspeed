@@ -30,14 +30,14 @@ from utils import assert_no_triton_compile, is_cdna5
 if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (
     dsv4_linear_fp32,
     grouped_bf16_projection,
     grouped_bf16_projection_quantize_fp8,
 )
-from tokenspeed_kernel.ops.quantization import quantize_fp8  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm as mm_mod  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm as mm_mod
+from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     gluon_mm_a16w16_gfx1250,
 )
 

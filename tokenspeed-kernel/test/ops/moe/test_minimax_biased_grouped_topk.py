@@ -70,8 +70,8 @@ def test_fused_matches_reference(num_tokens, num_experts, topk, renormalize):
 
     # Weight for each chosen expert must match.
     for t in range(num_tokens):
-        fused_map = dict(zip(fused_i[t].tolist(), fused_w[t].tolist()))
-        ref_map = dict(zip(ref_i[t].tolist(), ref_w[t].tolist()))
+        fused_map = dict(zip(fused_i[t].tolist(), fused_w[t].tolist(), strict=True))
+        ref_map = dict(zip(ref_i[t].tolist(), ref_w[t].tolist(), strict=True))
         for e, w in ref_map.items():
             assert fused_map[e] == pytest.approx(w, rel=1e-5, abs=1e-6)
 
@@ -95,13 +95,13 @@ def test_nan_padding_rows_stay_in_range(num_experts, topk):
     logits[1] = float("nan")
     logits[3] = -float("inf")
     bias = torch.randn(num_experts, device="cuda", generator=gen)
-    kw = dict(
-        topk=topk,
-        renormalize=True,
-        num_expert_group=1,
-        topk_group=1,
-        routed_scaling_factor=1.0,
-    )
+    kw = {
+        "topk": topk,
+        "renormalize": True,
+        "num_expert_group": 1,
+        "topk_group": 1,
+        "routed_scaling_factor": 1.0,
+    }
     w, i = minimax_biased_grouped_topk(
         torch.empty(5, 8, device="cuda"), logits, bias, **kw
     )
@@ -125,13 +125,13 @@ def test_static_expert_map_applied_in_range():
     bias = torch.randn(num_experts, device="cuda", generator=gen)
     offset = 100  # physical = logical + 100 (mimics redundant-expert layout)
     l2p = torch.arange(offset, num_experts + offset, device="cuda", dtype=torch.int32)
-    kw = dict(
-        topk=topk,
-        renormalize=True,
-        num_expert_group=1,
-        topk_group=1,
-        routed_scaling_factor=1.0,
-    )
+    kw = {
+        "topk": topk,
+        "renormalize": True,
+        "num_expert_group": 1,
+        "topk_group": 1,
+        "routed_scaling_factor": 1.0,
+    }
     _, mapped = minimax_biased_grouped_topk(
         torch.empty(4, 8, device="cuda"),
         logits,
@@ -174,13 +174,13 @@ def test_bf16_weights_output(renormalize):
     gen = torch.Generator(device="cuda").manual_seed(11)
     logits = torch.randn(4, 896, device="cuda", generator=gen)
     bias = torch.randn(896, device="cuda", generator=gen)
-    kw = dict(
-        topk=16,
-        renormalize=renormalize,
-        num_expert_group=1,
-        topk_group=1,
-        routed_scaling_factor=1.0,
-    )
+    kw = {
+        "topk": 16,
+        "renormalize": renormalize,
+        "num_expert_group": 1,
+        "topk_group": 1,
+        "routed_scaling_factor": 1.0,
+    }
     w32, i32 = minimax_biased_grouped_topk(
         torch.empty(4, 8, device="cuda"), logits, bias, **kw
     )

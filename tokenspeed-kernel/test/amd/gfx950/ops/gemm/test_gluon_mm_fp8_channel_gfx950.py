@@ -27,13 +27,13 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("gfx950 required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (
     _mm_selected_kernel_name,
     mm,
     prepare_fp8_channel_weight,
 )
-from tokenspeed_kernel.ops.quantization import quantize_fp8  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
     FP8_CHANNEL_PREFERRED_MIN_M,
     gluon_mm_mxfp8_gfx950,
     gluon_mm_mxfp8_reduce_gfx950,

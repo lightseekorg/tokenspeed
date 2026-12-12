@@ -31,29 +31,29 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import fill, fill_words, payloads, words  # noqa: E402
-from tokenspeed_kernel.ops.quantization import (  # noqa: E402
+from monokernel_testing import fill, fill_words, words
+from tokenspeed_kernel.ops.quantization import (
     silu_and_mul_quantize_fp8_group32,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     layer,
     moe_input,
     shared,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     FLASH_TP4,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag
 
 STEP = 11
 LAYER = 4
 ROWS = [1, 6, 12, 48]
 H = FLASH_TP4.hidden
-I = FLASH_TP4.inter
+INTER = FLASH_TP4.inter
 
 
 def _assert_near(got, want, scales=None):
@@ -118,8 +118,8 @@ def test_shared_expert_matches_regular_kernels(rows):
     tag = launch_tag(STEP, LAYER)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
     x_codes, x_scales = _e4m3((rows, H), g)
-    w13, w13_s = _e4m3((2 * I, H), g)
-    w2, w2_s = _e4m3((H, I), g)
+    w13, w13_s = _e4m3((2 * INTER, H), g)
+    w2, w2_s = _e4m3((H, INTER), g)
     # The MoE input's E4M3 encoding, as xq stores it, and its flags.
     for r in range(rows):
         xw = torch.zeros(moe_input.xw_words(H), dtype=torch.int32, device="cuda")
@@ -154,13 +154,16 @@ def test_shared_expert_matches_regular_kernels(rows):
     gate_up = _regular_mm(x_codes, x_scales, w13, w13_s)
     h_codes, h_scales = silu_and_mul_quantize_fp8_group32(gate_up, 10.0)
     hsw = torch.stack(
-        [words(scratch, plan, "hsw", shared.hsw_words(I), row=r) for r in range(rows)]
+        [
+            words(scratch, plan, "hsw", shared.hsw_words(INTER), row=r)
+            for r in range(rows)
+        ]
     )
     # Packed rows (a sliced row keeps its parent's stride).
-    got_codes = torch.empty(rows, I // 4, dtype=torch.int32, device="cuda")
-    got_codes.copy_(hsw[:, : I // 4])
+    got_codes = torch.empty(rows, INTER // 4, dtype=torch.int32, device="cuda")
+    got_codes.copy_(hsw[:, : INTER // 4])
     got_codes = got_codes.view(torch.uint8)
-    got_scales = hsw[:, I // 4 :].to(torch.uint8).clone()
+    got_scales = hsw[:, INTER // 4 :].to(torch.uint8).clone()
     # The gate / up sums add in another order than the regular GEMM's (scaled
     # MFMA K steps on warp-group chains), and the sigmoid is TokenSpeed's
     # math, not its libdevice call: a code may land one step off where the

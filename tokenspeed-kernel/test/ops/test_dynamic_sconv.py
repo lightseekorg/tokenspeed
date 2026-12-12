@@ -112,7 +112,7 @@ def _case(device: str, prefill: bool, dynamic: bool, channels: int = 256) -> tup
         "cache_indices": torch.tensor([1, 2, -1], dtype=torch.int32, device=device),
         "has_initial_state": torch.tensor([True, False, True], device=device),
         "seq_lens": torch.tensor(
-            [a + b for a, b in zip(lengths, prefix_lengths)],
+            [a + b for a, b in zip(lengths, prefix_lengths, strict=True)],
             dtype=torch.int32,
             device=device,
         ),

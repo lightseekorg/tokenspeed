@@ -491,7 +491,9 @@ def test_reader_bytes_and_packed_queries(build_union, query_heads):
         for row in range(nrows):
             expected_queries[:, row] = q[start + row].view(2, -1, 256)
             actual = [
-                slot for slot, byte in zip(live_slots, members) if byte & (1 << row)
+                slot
+                for slot, byte in zip(live_slots, members, strict=True)
+                if byte & (1 << row)
             ]
             assert sorted(actual) == selected[start + row]
         assert all(byte < (1 << nrows) for byte in members)

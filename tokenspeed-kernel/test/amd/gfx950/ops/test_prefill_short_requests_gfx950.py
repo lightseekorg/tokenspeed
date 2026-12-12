@@ -36,10 +36,10 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (
     launch_gluon_mha_prefill_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.rmha.prefill import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.rmha.prefill import (
     launch_gluon_rel_mha_prefill_gfx950,
 )
 
@@ -108,7 +108,7 @@ def test_mha_prefill_short_requests(
             v,
             torch.tensor(cu, device="cuda", dtype=torch.int32),
             cu,
-            max(b - a for a, b in zip(cu, cu[1:])),
+            max(b - a for a, b in zip(cu, cu[1:], strict=False)),
             window_left=window_left,
             return_lse=True,
         )
@@ -129,7 +129,7 @@ def test_rel_mha_prefill_short_requests(
             rel,
             torch.tensor(cu, device="cuda", dtype=torch.int32),
             cu,
-            max(b - a for a, b in zip(cu, cu[1:])),
+            max(b - a for a, b in zip(cu, cu[1:], strict=False)),
             window_left=window_left,
             return_lse=True,
         )

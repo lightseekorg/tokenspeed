@@ -37,7 +37,7 @@ from utils import (
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (
     fp32_router_gemv_counters,
     fp32_router_gemv_execute,
     fp32_router_gemv_execute_with_mm,
@@ -46,8 +46,8 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     fp32_router_gemv_with_mm_supported,
     mm,
 )
-from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp32.router_gemv import (  # noqa: E402
+from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp32.router_gemv import (
     MAX_K,
     MAX_ROWS,
     gluon_fp32_router_gemv_gfx950,
@@ -375,9 +375,9 @@ def _compile_splitk(**config):
         "MULTIPLIER": 1.0,
         **config,
     }
-    signature = {name: "*fp32" for name in pointers}
+    signature = dict.fromkeys(pointers, "*fp32")
     signature.update(counter_ptr="*i32", M="i32")
-    signature.update({name: "constexpr" for name in constexprs})
+    signature.update(dict.fromkeys(constexprs, "constexpr"))
     attrs = {
         (index,): [["tt.divisibility", 16]]
         for index, name in enumerate(fn.arg_names)
@@ -398,8 +398,8 @@ def _compile_splitk(**config):
 @pytest.mark.parametrize(
     "config",
     [
-        dict(BLOCK_M=16, BLOCK_N=16, SPLIT_K=8, CHUNKS=1),
-        dict(BLOCK_M=32, BLOCK_N=16, SPLIT_K=16, CHUNKS=2),
+        {"BLOCK_M": 16, "BLOCK_N": 16, "SPLIT_K": 8, "CHUNKS": 1},
+        {"BLOCK_M": 32, "BLOCK_N": 16, "SPLIT_K": 16, "CHUNKS": 2},
     ],
 )
 def test_splitk_partials_bypass_l2_and_weights_stream(config) -> None:

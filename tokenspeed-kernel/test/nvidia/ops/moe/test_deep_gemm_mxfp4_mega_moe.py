@@ -32,7 +32,7 @@ from functools import partial
 import pytest
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_fp8_groups,
     dequantize_mxfp4,
@@ -98,6 +98,7 @@ class Experts(nn.Module):
         for name, value in zip(
             ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
             self.reference_weights,
+            strict=True,
         ):
             self.register_parameter(
                 name,

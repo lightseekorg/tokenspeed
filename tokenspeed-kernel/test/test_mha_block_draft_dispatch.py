@@ -230,14 +230,14 @@ def test_schedule_and_decode_share_draft_selection(
         mha._SCHEDULE_PREFERS[name] = lambda **kwargs: True
 
     for block_draft in (draft_first, not draft_first):
-        options = dict(
-            q=inputs["q"],
-            k_cache=inputs["k_cache"],
-            v_cache=inputs["v_cache"],
-            max_seqlen_q=inputs["max_seqlen_q"],
-            block_draft=block_draft,
-            solution="dispatch_test_schedule",
-        )
+        options = {
+            "q": inputs["q"],
+            "k_cache": inputs["k_cache"],
+            "v_cache": inputs["v_cache"],
+            "max_seqlen_q": inputs["max_seqlen_q"],
+            "block_draft": block_draft,
+            "solution": "dispatch_test_schedule",
+        }
         assert mha.mha_decode_takes_schedule(**options)
         schedule = mha.mha_decode_schedule(
             **options, cache_seqlens=inputs["cache_seqlens"]

@@ -26,21 +26,21 @@ from pathlib import Path
 import pytest
 import torch
 
-SERVED = dict(
-    tp_size=8,
-    hidden_size=7168,
-    latent_size=3584,
-    num_experts=896,
-    top_k=16,
-    num_groups=1,
-    topk_groups=1,
-    scoring_func="sigmoid",
-    linear_beta=25.0,
-    router_dtype=torch.bfloat16,
-    expert_dtype="mxfp4",
-    pdl=True,
-    batch_invariant=False,
-)
+SERVED = {
+    "tp_size": 8,
+    "hidden_size": 7168,
+    "latent_size": 3584,
+    "num_experts": 896,
+    "top_k": 16,
+    "num_groups": 1,
+    "topk_groups": 1,
+    "scoring_func": "sigmoid",
+    "linear_beta": 25.0,
+    "router_dtype": torch.bfloat16,
+    "expert_dtype": "mxfp4",
+    "pdl": True,
+    "batch_invariant": False,
+}
 
 
 def _supports(**overrides) -> bool:
@@ -91,12 +91,12 @@ def test_the_envelope_imports_no_cutlass():
     assert imported <= {"__future__", "torch"}
 
 
-ATTENTION_SERVED = dict(
-    projection_rows=6288,
-    o_proj_width=1536,
-    projection_dtype=torch.bfloat16,
-    o_proj_dtype=torch.bfloat16,
-)
+ATTENTION_SERVED = {
+    "projection_rows": 6288,
+    "o_proj_width": 1536,
+    "projection_dtype": torch.bfloat16,
+    "o_proj_dtype": torch.bfloat16,
+}
 
 
 def _attention_supports(**overrides) -> bool:

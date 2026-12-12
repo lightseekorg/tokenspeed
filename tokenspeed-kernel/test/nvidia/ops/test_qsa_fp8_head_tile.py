@@ -119,7 +119,7 @@ def test_fp8_target_and_draft_graphs_refresh_without_compilation(
             torch.testing.assert_close(output, expected, atol=1e-3, rtol=1e-2)
             torch.testing.assert_close(run(), output, atol=0, rtol=0)
             assert torch.count_nonzero(output[-query_width:]) == 0
-        assert qsa_sparse._COMPILED_KERNELS == compiled
+        assert compiled == qsa_sparse._COMPILED_KERNELS
     finally:
         pdl_enabled(previous)
 

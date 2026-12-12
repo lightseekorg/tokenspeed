@@ -87,7 +87,7 @@ def test_pack_gdn_projection_copies_the_row_strided_views(device: str):
 
     for rows in (1, 16):
         sources = views(rows)
-        for packed, source in zip(pack_gdn_projection(*sources), sources):
+        for packed, source in zip(pack_gdn_projection(*sources), sources, strict=True):
             assert packed.is_contiguous() and packed.data_ptr() % 16 == 0
             assert packed.data_ptr() != source.data_ptr()
             assert torch.equal(packed, source)
@@ -107,7 +107,7 @@ def test_pack_gdn_projection_reads_rows_past_int32_offsets(device: str):
     used.copy_(torch.randint(0, 256, used.shape, device=device, dtype=torch.uint8))
     b, a = used[:, qkv_dim:].split(heads, dim=-1)
     sources = (used[:, :qkv_dim], a, b)
-    for packed, source in zip(pack_gdn_projection(*sources), sources):
+    for packed, source in zip(pack_gdn_projection(*sources), sources, strict=True):
         assert torch.equal(packed, source)
 
 
@@ -623,7 +623,7 @@ def test_gdn_chunk_prefill_state_checkpoints_are_the_truncated_final_states(
         ),
         solution=solution,
     )
-    for i, (start, count) in enumerate(zip(starts, counts)):
+    for i, (start, count) in enumerate(zip(starts, counts, strict=True)):
         for j in range(count):
             end = start + (j + 1) * interval
             truncated = gdn_chunk_prefill(
@@ -1124,7 +1124,10 @@ def test_gdn_decode_mtp_tree_parents_match_per_path_reference(
                 path.append(node)
                 node = par[node]
             path = path[::-1]
-            pick = lambda x: x[bi : bi + 1, path]
+
+            def pick(x, bi=bi, path=path):
+                return x[bi : bi + 1, path]
+
             ref_out, ref_states = _torch_gdn_decode_reference(
                 pick(q),
                 pick(k),
@@ -1203,18 +1206,18 @@ def test_gdn_decode_mtp_output_state_matches_in_place(
         if tree
         else None
     )
-    common = dict(
-        A_log=A_log,
-        a=a,
-        dt_bias=dt_bias,
-        b=b,
-        initial_state_indices=read_idx,
-        output_state_indices=output_idx,
-        tree_ancestors=ancestors,
-        disable_state_update=False,
-        use_qk_l2norm=True,
-        solution=solution,
-    )
+    common = {
+        "A_log": A_log,
+        "a": a,
+        "dt_bias": dt_bias,
+        "b": b,
+        "initial_state_indices": read_idx,
+        "output_state_indices": output_idx,
+        "tree_ancestors": ancestors,
+        "disable_state_update": False,
+        "use_qk_l2norm": True,
+        "solution": solution,
+    }
     in_place = pool.clone()
     expected = gdn_decode_mtp(
         q,
@@ -1451,20 +1454,20 @@ def test_flashinfer_mtp_uninitialized_buffers(
             dtype=torch.float32,
         )
         expected_cache = cache.clone()
-    kwargs = dict(
-        q=q,
-        k=k,
-        v=v,
-        initial_state_indices=read_rows,
-        A_log=A_log,
-        a=a.to(q.dtype),
-        dt_bias=dt_bias,
-        b=b.to(q.dtype),
-        scale=dim**-0.5,
-        ssm_state_indices=output_rows,
-        disable_state_update=state_mode in ("readonly", "cache"),
-        use_qk_l2norm=True,
-    )
+    kwargs = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "initial_state_indices": read_rows,
+        "A_log": A_log,
+        "a": a.to(q.dtype),
+        "dt_bias": dt_bias,
+        "b": b.to(q.dtype),
+        "scale": dim**-0.5,
+        "ssm_state_indices": output_rows,
+        "disable_state_update": state_mode in ("readonly", "cache"),
+        "use_qk_l2norm": True,
+    }
     reference_mtp(
         **kwargs,
         initial_state=expected_pool,
@@ -1509,20 +1512,20 @@ def test_flashinfer_mtp_preserves_fp16_output_dtype(device: str, require) -> Non
         parameter_requires_grad=True,
     )
     read_rows = torch.tensor([1], dtype=torch.int32, device=device)
-    kwargs = dict(
-        q=q,
-        k=k,
-        v=v,
-        initial_state=pool,
-        initial_state_indices=read_rows,
-        a=a.to(q.dtype),
-        b=b.to(q.dtype),
-        scale=None,
-        disable_state_update=True,
-        use_qk_l2norm=True,
-        intermediate_states_buffer=None,
-        output_state_indices=None,
-    )
+    kwargs = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "initial_state": pool,
+        "initial_state_indices": read_rows,
+        "a": a.to(q.dtype),
+        "b": b.to(q.dtype),
+        "scale": None,
+        "disable_state_update": True,
+        "use_qk_l2norm": True,
+        "intermediate_states_buffer": None,
+        "output_state_indices": None,
+    }
     actual = gdn_decode_mtp(
         **kwargs,
         A_log=A_log,
@@ -1658,22 +1661,22 @@ def test_gdn_packed_decode_inputs(
     packed = torch.cat([x.flatten(2) for x in (q, k, v)], dim=-1)
     q, k, v = packed.split([heads * dim, heads * dim, value_heads * dim], dim=-1)
     gates = torch.stack((a, b), dim=-1)
-    inputs = dict(
-        q=q.view(batch, steps, heads, dim),
-        k=k.view(batch, steps, heads, dim),
-        v=v.view(batch, steps, value_heads, dim),
-        a=gates[..., 0],
-        b=gates[..., 1],
-        A_log=A_log,
-        dt_bias=dt_bias,
-        initial_state=pool,
-        initial_state_indices=reads,
-        scale=dim**-0.5,
-        use_qk_l2norm=True,
-        output_state_indices=None,
-        solution=solution,
-        override=None,
-    )
+    inputs = {
+        "q": q.view(batch, steps, heads, dim),
+        "k": k.view(batch, steps, heads, dim),
+        "v": v.view(batch, steps, value_heads, dim),
+        "a": gates[..., 0],
+        "b": gates[..., 1],
+        "A_log": A_log,
+        "dt_bias": dt_bias,
+        "initial_state": pool,
+        "initial_state_indices": reads,
+        "scale": dim**-0.5,
+        "use_qk_l2norm": True,
+        "output_state_indices": None,
+        "solution": solution,
+        "override": None,
+    }
     if op == "gdn_decode_step":
         actual = gdn_decode_step(**inputs)
     else:
@@ -1769,16 +1772,16 @@ def test_gdn_decode_mtp_replay_tree_keeps_node_states_out_of_the_pool(
     read_idx = torch.tensor([1, 3, 5, 7], device=device, dtype=torch.int32)
     output_idx = torch.arange(8, 8 + 4 * T, device=device, dtype=torch.int32).view(4, T)
     scale = q.shape[-1] ** -0.5
-    common = dict(
-        A_log=A_log,
-        a=a,
-        dt_bias=dt_bias,
-        b=b,
-        initial_state_indices=read_idx,
-        tree_ancestors=_tree_ancestors(parents, device),
-        scale=scale,
-        use_qk_l2norm=True,
-    )
+    common = {
+        "A_log": A_log,
+        "a": a,
+        "dt_bias": dt_bias,
+        "b": b,
+        "initial_state_indices": read_idx,
+        "tree_ancestors": _tree_ancestors(parents, device),
+        "scale": scale,
+        "use_qk_l2norm": True,
+    }
 
     pool_rows = pool.clone()
     want = gdn_decode_mtp(
@@ -1957,15 +1960,15 @@ def test_gdn_decode_mtp_random_trees_match_float64_reference(
     parents = [_random_tree(T, gen) for _ in range(3)] + [[t - 1 for t in range(T)]]
     read_idx = torch.tensor([0, 1, 2, 3], device=device, dtype=torch.int32)
     scale = q.shape[-1] ** -0.5
-    common = dict(
-        A_log=A_log,
-        a=a,
-        dt_bias=dt_bias,
-        b=b,
-        initial_state_indices=read_idx,
-        scale=scale,
-        use_qk_l2norm=True,
-    )
+    common = {
+        "A_log": A_log,
+        "a": a,
+        "dt_bias": dt_bias,
+        "b": b,
+        "initial_state_indices": read_idx,
+        "scale": scale,
+        "use_qk_l2norm": True,
+    }
     want_out, want_states = _torch_gdn_tree_reference(
         q,
         k,
@@ -1989,10 +1992,10 @@ def test_gdn_decode_mtp_random_trees_match_float64_reference(
     torch.testing.assert_close(replay_out.double(), want_out, rtol=2**-7, atol=1e-4)
     assert torch.equal(replay_pool, pool)
     torch.testing.assert_close(out.double(), want_out, rtol=2**-7, atol=1e-4)
-    state_tol = dict(rtol=1e-4, atol=1e-4)
+    state_tol = {"rtol": 1e-4, "atol": 1e-4}
     if state_dtype == torch.bfloat16:
         # The pool-row tree stores every node's state rounded to the pool dtype.
-        state_tol = dict(rtol=2**-7, atol=4e-3)
+        state_tol = {"rtol": 2**-7, "atol": 4e-3}
     torch.testing.assert_close(
         rows_pool[out_idx.long()].double(), want_states, **state_tol
     )
@@ -2019,16 +2022,16 @@ def test_gdn_decode_mtp_replay_tree_sizes_match_step_form(
     parents = [_random_tree(T, gen) for _ in range(3)] + [[t - 1 for t in range(T)]]
     read_idx = torch.tensor([0, 1, 2, 3], device=device, dtype=torch.int32)
     scale = q.shape[-1] ** -0.5
-    common = dict(
-        A_log=A_log,
-        a=a,
-        dt_bias=dt_bias,
-        b=b,
-        initial_state_indices=read_idx,
-        scale=scale,
-        use_qk_l2norm=True,
-        solution="triton",
-    )
+    common = {
+        "A_log": A_log,
+        "a": a,
+        "dt_bias": dt_bias,
+        "b": b,
+        "initial_state_indices": read_idx,
+        "scale": scale,
+        "use_qk_l2norm": True,
+        "solution": "triton",
+    }
     want, _ = _torch_gdn_tree_reference(
         q,
         k,
@@ -2102,18 +2105,18 @@ def test_gdn_decode_mtp_chunked_tree_fills_the_replay_payload(
         [-1, 0, 1, 1, 0, 4] + [t - 1 for t in range(6, T)],
         [-1, -1, 1, -1, 3, 3] + [t - 1 for t in range(6, T)],
     ]
-    common = dict(
-        A_log=A_log,
-        dt_bias=dt_bias,
-        initial_state=pool,
-        initial_state_indices=torch.tensor(
+    common = {
+        "A_log": A_log,
+        "dt_bias": dt_bias,
+        "initial_state": pool,
+        "initial_state_indices": torch.tensor(
             [0, 1, -1, 3], device=device, dtype=torch.int32
         ),
-        scale=K**-0.5,
-        use_qk_l2norm=True,
-        disable_state_update=True,
-        tree_ancestors=_tree_ancestors(parents, device),
-    )
+        "scale": K**-0.5,
+        "use_qk_l2norm": True,
+        "disable_state_update": True,
+        "tree_ancestors": _tree_ancestors(parents, device),
+    }
     want = gdn_decode_mtp(
         q,
         k,
@@ -2127,7 +2130,9 @@ def test_gdn_decode_mtp_chunked_tree_fills_the_replay_payload(
     mixed = torch.cat([t.reshape(rows, -1) for t in (q, k, v)], dim=1)
     q_view, k_view, v_view = (
         part.view(batch, T, -1, last)
-        for part, last in zip(mixed.split([H * K, H * K, HV * V], dim=1), (K, K, V))
+        for part, last in zip(
+            mixed.split([H * K, H * K, HV * V], dim=1), (K, K, V), strict=True
+        )
     )
     gates = torch.cat([b.reshape(rows, -1), a.reshape(rows, -1)], dim=1)
     b_view, a_view = (gate.view(batch, T, HV) for gate in gates.split(HV, dim=1))
@@ -2168,15 +2173,15 @@ def test_gdn_decode_mtp_chunked_tree_keeps_extreme_gates_finite(
     parents = [[t - 1 for t in range(T)]] * 4
     read_idx = torch.tensor([0, 1, 2, 3], device=device, dtype=torch.int32)
     scale = q.shape[-1] ** -0.5
-    common = dict(
-        A_log=A_log,
-        a=a,
-        dt_bias=dt_bias,
-        b=b,
-        initial_state_indices=read_idx,
-        scale=scale,
-        use_qk_l2norm=True,
-    )
+    common = {
+        "A_log": A_log,
+        "a": a,
+        "dt_bias": dt_bias,
+        "b": b,
+        "initial_state_indices": read_idx,
+        "scale": scale,
+        "use_qk_l2norm": True,
+    }
 
     out, _ = _tree_verify(q, k, v, pool, parents, rows=False, **common)
 
@@ -2238,16 +2243,16 @@ def test_gdn_decode_mtp_chunked_tree_hard_regimes_match_float64(
     start = torch.where(read_idx[:, None, None, None] >= 0, pool[read_idx.long()], 0.0)
     parents = [[t - 1 for t in range(T)], [-1, 0, 0] + list(range(2, T - 1))] * 2
     scale = 0.05
-    common = dict(
-        A_log=A_log,
-        a=a,
-        dt_bias=dt_bias,
-        b=b,
-        initial_state_indices=read_idx,
-        scale=scale,
-        use_qk_l2norm=use_qk_l2norm,
-        solution=solution,
-    )
+    common = {
+        "A_log": A_log,
+        "a": a,
+        "dt_bias": dt_bias,
+        "b": b,
+        "initial_state_indices": read_idx,
+        "scale": scale,
+        "use_qk_l2norm": use_qk_l2norm,
+        "solution": solution,
+    }
 
     out, _ = _tree_verify(q, k, v, pool, parents, rows=False, **common)
 
@@ -2292,7 +2297,12 @@ def test_gdn_tree_verify_wide_tiles_match_narrow_bit_for_bit(device: str, requir
     gen = torch.Generator().manual_seed(7)
     parents = [_random_tree(T, gen) for _ in range(wide_batch)]
     indices = torch.arange(wide_batch, device=device, dtype=torch.int32)
-    common = dict(A_log=A_log, dt_bias=dt_bias, use_qk_l2norm=True, solution="triton")
+    common = {
+        "A_log": A_log,
+        "dt_bias": dt_bias,
+        "use_qk_l2norm": True,
+        "solution": "triton",
+    }
     wide, _ = _tree_verify(
         q,
         k,
@@ -2419,9 +2429,14 @@ def test_gdn_chain_verify_matches_float64_reference(
     read_idx = torch.randperm(batch, device=device).to(torch.int32) + 1
     read_idx[1] = -1
     scale = q.shape[-1] ** -0.5
-    common = dict(
-        A_log=A_log, a=a, dt_bias=dt_bias, b=b, scale=scale, use_qk_l2norm=True
-    )
+    common = {
+        "A_log": A_log,
+        "a": a,
+        "dt_bias": dt_bias,
+        "b": b,
+        "scale": scale,
+        "use_qk_l2norm": True,
+    }
     out = _chain_verify(q, k, v, pool, read_idx, **common)
     start = torch.where(
         read_idx[:, None, None, None] >= 0, pool[read_idx.clamp(min=0).long()], 0.0
@@ -2472,9 +2487,14 @@ def test_gdn_chain_verify_keeps_extreme_gates_finite(
         pool.fill_(state_value)
     read_idx = torch.arange(4, device=device, dtype=torch.int32)
     scale = q.shape[-1] ** -0.5
-    common = dict(
-        A_log=A_log, a=a, dt_bias=dt_bias, b=b, scale=scale, use_qk_l2norm=True
-    )
+    common = {
+        "A_log": A_log,
+        "a": a,
+        "dt_bias": dt_bias,
+        "b": b,
+        "scale": scale,
+        "use_qk_l2norm": True,
+    }
     out = _chain_verify(q, k, v, pool, read_idx, **common)
     want, _ = _torch_gdn_tree_reference(
         q,
@@ -2510,14 +2530,14 @@ def test_gdn_chain_verify_reads_strided_rows_gates_and_state(
     )
     a, b = a.bfloat16(), b.bfloat16()
     rows = batch * T
-    common = dict(
-        A_log=A_log,
-        dt_bias=dt_bias,
-        initial_state=pool,
-        initial_state_indices=torch.arange(batch, device=device, dtype=torch.int32),
-        scale=None,
-        use_qk_l2norm=True,
-    )
+    common = {
+        "A_log": A_log,
+        "dt_bias": dt_bias,
+        "initial_state": pool,
+        "initial_state_indices": torch.arange(batch, device=device, dtype=torch.int32),
+        "scale": None,
+        "use_qk_l2norm": True,
+    }
     dense = gdn_chain_verify(q, k, v, a=a, b=b, **common)
     # [q | k | v] rows padded to a wider stride, gates at an odd column offset.
     widths = [q[0, 0].numel(), k[0, 0].numel(), v[0, 0].numel()]
@@ -2527,7 +2547,7 @@ def test_gdn_chain_verify_reads_strided_rows_gates_and_state(
     )
     views = []
     start = 0
-    for tensor, width in zip((q, k, v), widths):
+    for tensor, width in zip((q, k, v), widths, strict=True):
         view = packed[:, start : start + width]
         view.copy_(tensor.reshape(rows, width))
         views.append(view.view(batch, T, -1, tensor.shape[-1]))
@@ -2672,14 +2692,14 @@ def test_gdn_decode_page_strided_state(device: str, state_dtype, mode, require):
         if mode in ("tree", "readonly_tree")
         else None
     )
-    common = dict(
-        A_log=A_log,
-        a=a,
-        dt_bias=dt_bias,
-        b=b,
-        initial_state_indices=read_rows,
-        solution="triton",
-    )
+    common = {
+        "A_log": A_log,
+        "a": a,
+        "dt_bias": dt_bias,
+        "b": b,
+        "initial_state_indices": read_rows,
+        "solution": "triton",
+    }
 
     def run(source, destination):
         if mode == "step":
@@ -2753,7 +2773,7 @@ def test_gdn_decode_state_offsets_beyond_int32(device: str, require):
         pool_size=1,
         state_dtype=torch.float32,
     )
-    common = dict(A_log=A_log, a=a, dt_bias=dt_bias, b=b, solution="triton")
+    common = {"A_log": A_log, "a": a, "dt_bias": dt_bias, "b": b, "solution": "triton"}
     expected_state = pool.clone()
     expected = gdn_decode_step(
         q,
@@ -2851,14 +2871,14 @@ def test_gdn_mtp_state_offsets_beyond_int32(
         if mode in ("scatter", "tree")
         else None
     )
-    common = dict(
-        A_log=A_log,
-        a=a.bfloat16(),
-        dt_bias=dt_bias,
-        b=b.bfloat16(),
-        initial_state_indices=torch.tensor([2], device=device, dtype=torch.int32),
-        solution=solution,
-    )
+    common = {
+        "A_log": A_log,
+        "a": a.bfloat16(),
+        "dt_bias": dt_bias,
+        "b": b.bfloat16(),
+        "initial_state_indices": torch.tensor([2], device=device, dtype=torch.int32),
+        "solution": solution,
+    }
 
     def run(initial, output):
         if mode == "chain":
@@ -2920,18 +2940,22 @@ def test_gdn_default_selection_updates_page_strided_state(
     backing = torch.full((8, 2, 128, 128), 123.0, device=device, dtype=state_dtype)
     state = backing[::2]
     state.copy_(pool)
-    common = dict(
-        A_log=A_log,
-        a=a.bfloat16(),
-        dt_bias=dt_bias,
-        b=b.bfloat16(),
-        initial_state_indices=torch.tensor([1, 3], device=device, dtype=torch.int32),
-    )
+    common = {
+        "A_log": A_log,
+        "a": a.bfloat16(),
+        "dt_bias": dt_bias,
+        "b": b.bfloat16(),
+        "initial_state_indices": torch.tensor([1, 3], device=device, dtype=torch.int32),
+    }
     function = gdn_decode_step if steps == 1 else gdn_decode_mtp
     kwargs = (
         {}
         if steps == 1
-        else dict(disable_state_update=False, tree_ancestors=None, pending_replay=None)
+        else {
+            "disable_state_update": False,
+            "tree_ancestors": None,
+            "pending_replay": None,
+        }
     )
     expected_state = pool.clone()
     expected = function(
@@ -2983,21 +3007,21 @@ def test_gdn_registered_kernels_preserve_page_strided_state(
     )
     state = backing[:, :row_elements].view_as(pool)
     state.copy_(pool)
-    common = dict(
-        A_log=A_log,
-        a=a.bfloat16(),
-        dt_bias=dt_bias,
-        b=b.bfloat16(),
-        initial_state_indices=torch.tensor([1, 3], device=device, dtype=torch.int32),
-        solution=solution,
-    )
+    common = {
+        "A_log": A_log,
+        "a": a.bfloat16(),
+        "dt_bias": dt_bias,
+        "b": b.bfloat16(),
+        "initial_state_indices": torch.tensor([1, 3], device=device, dtype=torch.int32),
+        "solution": solution,
+    }
     kwargs = {}
     if mode != "step":
-        kwargs = dict(
-            disable_state_update=mode == "readonly",
-            tree_ancestors=None,
-            pending_replay=None,
-        )
+        kwargs = {
+            "disable_state_update": mode == "readonly",
+            "tree_ancestors": None,
+            "pending_replay": None,
+        }
         if mode == "scatter":
             kwargs["output_state_indices"] = torch.arange(
                 5, 5 + 2 * steps, device=device, dtype=torch.int32

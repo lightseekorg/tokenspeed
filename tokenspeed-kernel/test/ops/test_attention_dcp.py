@@ -218,9 +218,11 @@ def test_compact_owned_slots_matches_reference(
         lengths = torch.tensor(
             [0, 1, width // 2, width - 1, width, width + 9, -3], dtype=torch.int32
         )
-    geometry = dict(
-        rows_per_page=rows_per_page, virtual_block_count=virtual_count, degree=degree
-    )
+    geometry = {
+        "rows_per_page": rows_per_page,
+        "virtual_block_count": virtual_count,
+        "degree": degree,
+    }
     for rank in range(degree):
         expected, expected_counts = _compacted_reference(
             slots, lengths, rank=rank, **geometry
@@ -308,7 +310,7 @@ def test_compact_owned_slots_partitions_selection(device, degree):
 
 @requires_cuda
 def test_compact_owned_slots_graph_replay():
-    geometry = dict(rows_per_page=128, virtual_block_count=97, degree=8, rank=3)
+    geometry = {"rows_per_page": 128, "virtual_block_count": 97, "degree": 8, "rank": 3}
 
     def selection(rows, width, seed):
         return _owned_selection(
@@ -351,7 +353,7 @@ def test_compact_owned_slots_graph_replay():
 
 def test_compact_owned_slots_rejects_invalid_inputs():
     slots = torch.arange(8, dtype=torch.int64).view(2, 4)
-    geometry = dict(rows_per_page=1, virtual_block_count=9)
+    geometry = {"rows_per_page": 1, "virtual_block_count": 9}
     with pytest.raises(ValueError, match="owner rank"):
         compact_owned_slots(slots, None, degree=2, rank=2, **geometry)
     with pytest.raises(ValueError, match="usable pages"):
@@ -771,7 +773,7 @@ def test_partial_transport_and_merge(degree, dtype, dim, strided, use_sink):
     for owner in range(degree):
         received = torch.stack([payload[owner] for payload in sent])
         local_sink = None if sink is None else sink[owner * 2 : (owner + 1) * 2]
-        kwargs = dict(head_dim=dim, partial_dtype=dtype, sink=local_sink)
+        kwargs = {"head_dim": dim, "partial_dtype": dtype, "sink": local_sink}
         actual = dcp.combine_dcp_attention_partials(
             received, output_dtype=torch.float32, **kwargs
         )

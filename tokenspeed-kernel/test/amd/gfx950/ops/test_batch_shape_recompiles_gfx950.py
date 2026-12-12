@@ -141,7 +141,7 @@ def _check_batch_matches_single_requests(run, lengths, out, lse):
     cu = [0]
     for length in lengths:
         cu.append(cu[-1] + length)
-    for index, length in enumerate(lengths):
+    for index in range(len(lengths)):
         rows = slice(cu[index], cu[index + 1])
         single_out, single_lse = run(lengths, single=index)
         torch.testing.assert_close(out[rows], single_out, rtol=0, atol=0)
@@ -268,7 +268,7 @@ def test_mha_prefill_token_stride_and_request_count(window):
             max(seqlens),
             window_left=window,
         )
-        for start, end in zip(cu, cu[1:]):
+        for start, end in zip(cu, cu[1:], strict=False):
             expected, _ = torch_dense_attention(
                 q[start:end],
                 k[start:end],
@@ -357,7 +357,7 @@ def test_mha_extend_startup_warmup_covers_every_variant(
     def run(queries, prefix):
         lengths = [query + prefix for query in queries]
         cu_q, cu_kv = [0], [0]
-        for query, length in zip(queries, lengths):
+        for query, length in zip(queries, lengths, strict=True):
             cu_q.append(cu_q[-1] + query)
             cu_kv.append(cu_kv[-1] + length)
         q = queries_pool[: cu_q[-1]]
@@ -677,7 +677,7 @@ def test_iris_allreduce_sizes():
     flags = torch.zeros(1024, device=DEVICE, dtype=torch.int32)
     heaps = [1 << 40] * 8
     policy = comm.iris_arch_policy()
-    common = dict(RANK=0, WORLD_SIZE=8)
+    common = {"RANK": 0, "WORLD_SIZE": 8}
     common.update(WORDS_PER_LANE=2, ELEMENT_DTYPE=gl.bfloat16, ELEMENTS_PER_WORD=4)
     common.update(
         PEER_PAYLOAD_LOAD_CACHE=policy.peer_payload_load,
@@ -751,7 +751,7 @@ def test_iris_lamport_allreduce_row_count(moe):
     data = torch.empty(512, device=DEVICE, dtype=torch.bfloat16)
     epochs = torch.empty(8, device=DEVICE, dtype=torch.int32)
     peers = tuple((1 << 40) + rank * (1 << 24) for rank in range(8))
-    common = dict(RANK=0, WORLD_SIZE=8, MAX_ELEMENTS=7168 * 256, NUM_STAGES=3)
+    common = {"RANK": 0, "WORLD_SIZE": 8, "MAX_ELEMENTS": 7168 * 256, "NUM_STAGES": 3}
     common.update(PEER_SIGNAL_STORE_CACHE=".wt", num_warps=1, grid=(1,))
     kernel = iris_k3moe_lamport_allreduce_topk if moe else iris_lamport_allreduce
 

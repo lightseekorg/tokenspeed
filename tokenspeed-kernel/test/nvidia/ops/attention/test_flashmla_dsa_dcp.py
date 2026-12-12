@@ -66,21 +66,21 @@ def test_flashmla_dsa_dcp_partials(phase, q_len, degree):
     slots[1, :1] = 70
     slots[1, 1] = 130  # Excluded by topk_lens, even when the slot is valid.
     # Third row and some ranks have no candidates.
-    kwargs = dict(
-        q=query,
-        kv_cache=None if packed else dense,
-        sparse_kv_cache=sparse,
-        topk_lens=torch.tensor([4, 1, 0], device="cuda", dtype=torch.int32),
-        max_seqlen_k=256,
-        qk_nope_head_dim=128,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        softmax_scale=576**-0.5,
-        page_size=64,
-        return_lse=True,
-        solution="flashmla",
-        slot_order="selection",
-    )
+    kwargs = {
+        "q": query,
+        "kv_cache": None if packed else dense,
+        "sparse_kv_cache": sparse,
+        "topk_lens": torch.tensor([4, 1, 0], device="cuda", dtype=torch.int32),
+        "max_seqlen_k": 256,
+        "qk_nope_head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "softmax_scale": 576**-0.5,
+        "page_size": 64,
+        "return_lse": True,
+        "solution": "flashmla",
+        "slot_order": "selection",
+    }
     if packed:
         kwargs["q_len_per_req"] = q_len
     reference, ref_lse = attention(topk_slots=slots, **kwargs)
@@ -123,7 +123,7 @@ def test_flashmla_dsa_dcp_partials(phase, q_len, degree):
     merged = (torch.stack(outputs) * weights[..., None]).sum(0)
     sent = [
         dispatch_dcp_attention_partials(output.to(query.dtype), lse, degree=degree)
-        for output, lse in zip(outputs, lses)
+        for output, lse in zip(outputs, lses, strict=True)
     ]
     local_heads = query.shape[1] // degree
     for owner in range(degree):
@@ -252,29 +252,29 @@ def test_dsa_dcp_compacted_partials_match_masked(
     # Backends hand FP8-KV cores an FP8 query.
     q = torch.randn((tokens, K31_HEADS, 576), device="cuda").to(kv_dtype)
     slots, lengths = _k31_selection(tokens, seed=0)
-    geometry = dict(
-        rows_per_page=K31_BLOCK,
-        virtual_block_count=K31_VIRTUAL_COUNT,
-        degree=K31_DEGREE,
-    )
+    geometry = {
+        "rows_per_page": K31_BLOCK,
+        "virtual_block_count": K31_VIRTUAL_COUNT,
+        "degree": K31_DEGREE,
+    }
 
     def attend(kv_cache, topk_slots, topk_lens):
-        kwargs = dict(
-            q=q,
-            kv_cache=kv_cache,
-            sparse_kv_cache=None,
-            topk_slots=topk_slots,
-            topk_lens=topk_lens,
-            max_seqlen_k=K31_VIRTUAL_COUNT * K31_BLOCK,
-            qk_nope_head_dim=128,
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            softmax_scale=576**-0.5,
-            page_size=64,
-            return_lse=True,
-            solution=solution,
-            slot_order="selection",
-        )
+        kwargs = {
+            "q": q,
+            "kv_cache": kv_cache,
+            "sparse_kv_cache": None,
+            "topk_slots": topk_slots,
+            "topk_lens": topk_lens,
+            "max_seqlen_k": K31_VIRTUAL_COUNT * K31_BLOCK,
+            "qk_nope_head_dim": 128,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "softmax_scale": 576**-0.5,
+            "page_size": 64,
+            "return_lse": True,
+            "solution": solution,
+            "slot_order": "selection",
+        }
         if phase == "decode":
             return dsa_decode(q_len_per_req=q_len, **kwargs)
         return dsa_prefill(**kwargs)
@@ -438,7 +438,9 @@ def _check_candidates(raw, positions, lengths, causal, topk, logical, values):
         assert torch.isneginf(values[row, ~valid]).all()
         chosen_positions = logical[row, valid].tolist()
         assert len(set(chosen_positions)) == expected_count
-        expected_by_position = dict(zip(global_positions.tolist(), expected.tolist()))
+        expected_by_position = dict(
+            zip(global_positions.tolist(), expected.tolist(), strict=True)
+        )
         assert set(chosen_positions).issubset(expected_by_position)
         assert set(global_positions[forced].tolist()).issubset(chosen_positions)
         chosen_values = values[row, valid]
@@ -627,14 +629,14 @@ def test_deep_gemm_leaf_fills_a_send_buffer_from_strided_queries(monkeypatch):
     strided = projected[:, 2304:].view(rows, heads, 128)
     assert not strided.is_contiguous()
     weights = torch.randn((rows, heads), device="cuda", generator=generator)
-    kwargs = dict(
-        page_size=PAGE_SIZE,
-        topk=topk,
-        softmax_scale=0.1,
-        initial_tokens=INITIAL_TOKENS,
-        local_tokens=LOCAL_TOKENS,
-        solution="deep_gemm",
-    )
+    kwargs = {
+        "page_size": PAGE_SIZE,
+        "topk": topk,
+        "softmax_scale": 0.1,
+        "initial_tokens": INITIAL_TOKENS,
+        "local_tokens": LOCAL_TOKENS,
+        "solution": "deep_gemm",
+    }
 
     def by_position(logical, values):
         order = logical.argsort(dim=1)
@@ -1091,7 +1093,12 @@ def _assert_same_candidates(actual, expected, topk):
             positions = logical[row, live].tolist()
             bits = values[row, live].view(torch.int32).tolist()
             scores = values[row, live].tolist()
-            picks.append((dict(zip(positions, bits)), dict(zip(positions, scores))))
+            picks.append(
+                (
+                    dict(zip(positions, bits, strict=True)),
+                    dict(zip(positions, scores, strict=True)),
+                )
+            )
         (got_bits, got), (want_bits, want) = picks
         assert len(got) == len(want)
         assert sorted(got_bits.values()) == sorted(want_bits.values())

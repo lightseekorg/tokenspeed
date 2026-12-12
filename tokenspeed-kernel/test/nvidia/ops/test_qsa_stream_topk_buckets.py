@@ -159,5 +159,7 @@ def test_stream_topk_exact_fp32_bucket_boundaries(
                 expected[None].expand(rows, -1),
                 rtol=0,
                 atol=0,
-                msg=lambda message: f"{name}, frontier={frontier}: {message}",
+                msg=lambda message, name=name, frontier=frontier: (
+                    f"{name}, frontier={frontier}: {message}"
+                ),
             )

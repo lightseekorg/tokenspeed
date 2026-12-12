@@ -119,9 +119,9 @@ def test_reference_fma_rounds_exactly():
         b = torch.tensor(rng.gauss(0, 1) * 2 ** rng.randint(-30, 30)).item()
         c = torch.tensor(-a * b * (1 + rng.gauss(0, 2.0**-20))).item()
         cases.append((a, b, c))
-    a, b, c = (torch.tensor(column) for column in zip(*cases))
+    a, b, c = (torch.tensor(column) for column in zip(*cases, strict=True))
     got = fma32(a, b, c)
-    for (ai, bi, ci), gi in zip(cases, got.tolist()):
+    for (ai, bi, ci), gi in zip(cases, got.tolist(), strict=True):
         exact = Fraction(ai) * Fraction(bi) + Fraction(ci)
         assert gi == _round_to_fp32(exact), (ai, bi, ci)
 

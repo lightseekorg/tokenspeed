@@ -40,7 +40,7 @@ if not is_cdna4():
     )
 
 
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (
     _select_mv,
     _use_mv,
     bmm,
@@ -48,23 +48,21 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     mm,
     mv,
 )
-from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm.gluon import (
     warm_gluon_mm_a16w16_pipelined,
     warm_gluon_mm_a16w16_skinny,
 )
-from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
-from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
-from tokenspeed_kernel_amd._triton import triton  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import (  # noqa: E402
-    skinny as skinny_module,
-)
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (  # noqa: E402
+from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel.workspace import capture_session, zeroed_state
+from tokenspeed_kernel_amd._triton import triton
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import skinny as skinny_module
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
     launch_gluon_mm_a16w16_prefill_gfx950,
     launch_gluon_mm_a16w16_prefill_publish_rows_gfx950,
     launch_gluon_mm_a16w16_prefill_skip_rows_gfx950,
     supports_gluon_mm_a16w16_prefill_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
     DECODE_M_BUCKETS,
     DECODE_MIN_M,
     SPLITK_COUNTER_STRIDE,
@@ -91,12 +89,12 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
     supports_gluon_mm_a16w16_decode_add3_gfx950,
     supports_gluon_mm_a16w16_decode_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
     gluon_mm_a16w16_pipelined_gfx950,
     launch_gluon_mm_a16w16_pipelined_gfx950,
     supports_gluon_mm_a16w16_pipelined_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import (
     gluon_mm_a16w16_skinny_gfx950,
     gluon_mm_a16w16_skinny_reduce_gfx950,
     launch_gluon_mm_a16w16_skinny_gfx950,
@@ -1566,9 +1564,13 @@ def test_skinny_gemm_warmup_compiles_every_binary_from_any_row_count():
     # Nor does the hook inside warmup while the stream is capturing a graph.
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream), kernel_warmup(enabled=True):
-        with capture_session(graph), torch.cuda.graph(graph, stream=stream):
-            warm_gluon_mm_a16w16_skinny(below, weight)
+    with (
+        torch.cuda.stream(stream),
+        kernel_warmup(enabled=True),
+        capture_session(graph),
+        torch.cuda.graph(graph, stream=stream),
+    ):
+        warm_gluon_mm_a16w16_skinny(below, weight)
     stream.synchronize()
     assert not any(compiled_kernels(kernel) for kernel in kernels)
 
@@ -1828,9 +1830,13 @@ def test_pipelined_gemm_warmup_compiles_its_binary_from_any_row_count():
     assert not compiled_kernels(gluon_mm_a16w16_pipelined_gfx950)
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream), kernel_warmup(enabled=True):
-        with capture_session(graph), torch.cuda.graph(graph, stream=stream):
-            warm_gluon_mm_a16w16_pipelined(below, weight)
+    with (
+        torch.cuda.stream(stream),
+        kernel_warmup(enabled=True),
+        capture_session(graph),
+        torch.cuda.graph(graph, stream=stream),
+    ):
+        warm_gluon_mm_a16w16_pipelined(below, weight)
     stream.synchronize()
     assert not compiled_kernels(gluon_mm_a16w16_pipelined_gfx950)
 

@@ -308,7 +308,7 @@ def test_the_fused_order_does_not_depend_on_the_rows_around_a_row():
             _fused_sumsq,
             0,
         )
-        for full, one in zip(whole, alone):
+        for full, one in zip(whole, alone, strict=True):
             assert np.array_equal(full[row : row + 1], one)
 
 
@@ -374,7 +374,7 @@ def _skip_unless_triton_compiles_for_sm100():
         # 12.8 fail here; at the PTX version Triton derives from such a
         # ptxas, LLVM would abort the test process instead.
         _compile_for_sm100(empty, {}, ptx_version=86)
-    except Exception as exc:  # noqa: BLE001 - this host's Triton toolchain
+    except Exception as exc:  # Broad catch for host Triton toolchain errors.
         pytest.skip(f"Triton cannot compile for sm_100 here: {exc}")
 
 
@@ -395,18 +395,18 @@ def _rmsnorm_launch(hidden: int, residual: bool):
     weight = torch.empty(hidden, dtype=torch.bfloat16, device="meta")
     add = {}
     if residual:
-        add = dict(
-            residual=torch.empty_like(x),
-            round_residual_sum_bf16=True,
-            x_scale=1.0,
-            residual_scale=1.0,
-        )
+        add = {
+            "residual": torch.empty_like(x),
+            "round_residual_sum_bf16": True,
+            "x_scale": 1.0,
+            "residual_scale": 1.0,
+        }
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(layernorm, "_rmsnorm_kernel", RecordLaunch())
         layernorm.rmsnorm(x, weight, 1e-6, enable_pdl=True, **add)
     ((args, kwargs),) = launches
     names = layernorm._rmsnorm_kernel.arg_names
-    values = dict(zip(names, args))
+    values = dict(zip(names, args, strict=True))
     values.update((k, v) for k, v in kwargs.items() if k in names)
     return values, {k: v for k, v in kwargs.items() if k not in names}
 
@@ -644,7 +644,7 @@ def _call(state, tokens=4, hidden=4096, world=8, dtype=torch.bfloat16, **kwargs)
     residual = torch.zeros(tokens, hidden, dtype=dtype)
     post = torch.ones(hidden, dtype=dtype)
     weight = torch.ones(hidden, dtype=dtype)
-    args = dict(eps=1e-5, max_token_num=2048, norm_out_bf16=True)
+    args = {"eps": 1e-5, "max_token_num": 2048, "norm_out_bf16": True}
     args.update(kwargs)
     return state.op(x, residual, post, weight, 3, _Group(world), **args)
 
@@ -655,13 +655,13 @@ def test_a_served_call_launches_once_with_the_resolved_strategy(wrapper):
     out = _call(wrapper, tokens=4, x_scale=0.5, residual_scale=0.75)
     assert out is not None and out[0].shape == out[1].shape == (4, 4096)
     assert wrapper.ensured == [
-        dict(
-            rank=3,
-            group=wrapper.ensured[0]["group"],
-            max_token_num=2048,
-            hidden_dim=4096,
-            use_fp32_lamport=False,
-        )
+        {
+            "rank": 3,
+            "group": wrapper.ensured[0]["group"],
+            "max_token_num": 2048,
+            "hidden_dim": 4096,
+            "use_fp32_lamport": False,
+        }
     ]
     assert wrapper.captured == [ws]
     (args,) = wrapper.module.calls
@@ -684,15 +684,15 @@ def test_a_missing_pair_launches_with_unit_multipliers(wrapper):
 @pytest.mark.parametrize(
     "case",
     [
-        dict(world=1),
-        dict(tokens=0),
-        dict(max_token_num=0),
-        dict(max_token_num=-1),
-        dict(no_mnnvl=True),
-        dict(unarmed=True),
-        dict(hidden=2880),  # no whole-warp cluster partition
-        dict(hidden=4096, buffer=1024),  # the workspace cannot hold the call
-        dict(world=4),  # the workspace was armed for another world size
+        {"world": 1},
+        {"tokens": 0},
+        {"max_token_num": 0},
+        {"max_token_num": -1},
+        {"no_mnnvl": True},
+        {"unarmed": True},
+        {"hidden": 2880},  # no whole-warp cluster partition
+        {"hidden": 4096, "buffer": 1024},  # the workspace cannot hold the call
+        {"world": 4},  # the workspace was armed for another world size
     ],
 )
 def test_calls_no_kernel_serves_return_none_without_a_launch(wrapper, case):
@@ -711,9 +711,9 @@ def test_calls_no_kernel_serves_return_none_without_a_launch(wrapper, case):
 @pytest.mark.parametrize(
     "scales,launched",
     [
-        (dict(x_scale=0.5), (0.5, 1.0)),
-        (dict(residual_scale=0.5), (1.0, 0.5)),
-        (dict(x_scale=0.5, residual_scale=None), (0.5, 1.0)),
+        ({"x_scale": 0.5}, (0.5, 1.0)),
+        ({"residual_scale": 0.5}, (1.0, 0.5)),
+        ({"x_scale": 0.5, "residual_scale": None}, (0.5, 1.0)),
     ],
     ids=["x-scale-only", "residual-scale-only", "residual-scale-none"],
 )
@@ -735,12 +735,12 @@ def test_a_one_sided_pair_takes_one_for_the_missing_side(
 @pytest.mark.parametrize(
     "case",
     [
-        dict(dtype=torch.float16),
-        dict(x_scale=math.inf),
-        dict(residual_scale=math.nan),
-        dict(x_scale=math.inf, residual_scale=1.0),
-        dict(x_scale=True, residual_scale=1.0),
-        dict(x_scale=1, residual_scale=1.0),
+        {"dtype": torch.float16},
+        {"x_scale": math.inf},
+        {"residual_scale": math.nan},
+        {"x_scale": math.inf, "residual_scale": 1.0},
+        {"x_scale": True, "residual_scale": 1.0},
+        {"x_scale": 1, "residual_scale": 1.0},
     ],
 )
 def test_invalid_calls_raise_before_any_collective(wrapper, case):
@@ -814,13 +814,13 @@ def test_a_token_fp8_call_launches_the_fp8_entry(wrapper, bf16_out):
 @pytest.mark.parametrize(
     "case",
     [
-        dict(codes=torch.empty(4, 4096, dtype=torch.bfloat16)),
-        dict(codes=torch.empty(3, 4096, dtype=torch.float8_e4m3fn)),
-        dict(codes=torch.empty(4096, 4, dtype=torch.float8_e4m3fn).t()),
-        dict(scales=torch.empty(4, 1, dtype=torch.bfloat16)),
-        dict(scales=torch.empty(5, 1, dtype=torch.float32)),
-        dict(scales=torch.empty(4, 2, dtype=torch.float32)[:, :1]),
-        dict(no_fp8=True),
+        {"codes": torch.empty(4, 4096, dtype=torch.bfloat16)},
+        {"codes": torch.empty(3, 4096, dtype=torch.float8_e4m3fn)},
+        {"codes": torch.empty(4096, 4, dtype=torch.float8_e4m3fn).t()},
+        {"scales": torch.empty(4, 1, dtype=torch.bfloat16)},
+        {"scales": torch.empty(5, 1, dtype=torch.float32)},
+        {"scales": torch.empty(4, 2, dtype=torch.float32)[:, :1]},
+        {"no_fp8": True},
     ],
 )
 def test_invalid_token_fp8_calls_raise_before_any_collective(wrapper, case):
@@ -828,9 +828,9 @@ def test_invalid_token_fp8_calls_raise_before_any_collective(wrapper, case):
     codes, scales = _fp8_buffers()
     codes, scales = case.get("codes", codes), case.get("scales", scales)
     kwargs = (
-        dict(norm_out_bf16=False)
+        {"norm_out_bf16": False}
         if case.get("no_fp8")
-        else dict(token_fp8_out=(codes, scales))
+        else {"token_fp8_out": (codes, scales)}
     )
     with pytest.raises(ValueError):
         _call(wrapper, **kwargs)

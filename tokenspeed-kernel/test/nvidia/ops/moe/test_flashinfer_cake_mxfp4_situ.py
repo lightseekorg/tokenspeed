@@ -252,15 +252,15 @@ def test_no_tokens(experts) -> None:
 
 
 def test_warmup_counts_cover_every_kernel_set() -> None:
-    geometry = dict(
-        device_index=torch.cuda.current_device(),
-        num_experts=NUM_EXPERTS,
-        top_k=TOP_K,
-        hidden=HIDDEN,
-        intermediate=INTERMEDIATE,
-        num_local_experts=NUM_EXPERTS,
-        local_expert_offset=0,
-    )
+    geometry = {
+        "device_index": torch.cuda.current_device(),
+        "num_experts": NUM_EXPERTS,
+        "top_k": TOP_K,
+        "hidden": HIDDEN,
+        "intermediate": INTERMEDIATE,
+        "num_local_experts": NUM_EXPERTS,
+        "local_expert_offset": 0,
+    }
     max_tokens = 24576
     counts = cake_mxfp4_moe.warmup_token_counts(max_tokens, **geometry)
     warmed = {cake_mxfp4_moe.launch_forms(count, **geometry) for count in counts}

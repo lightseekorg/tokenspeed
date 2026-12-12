@@ -34,9 +34,7 @@ if not is_cdna5():
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import fused  # noqa: E402
-
-# noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import fused
 
 _KERNEL_NAME = "gluon_mxfp4_a8w4_situ_gfx1250_precomputed_moe_apply"
 
@@ -434,5 +432,5 @@ def test_gfx1250_small_route_fp8_quantize_matches_standalone(
     )
     torch.cuda.synchronize()
     assert torch.equal(routed.view(torch.uint8), expected.view(torch.uint8))
-    for actual, reference in zip(route[1:], plain[1:]):
+    for actual, reference in zip(route[1:], plain[1:], strict=True):
         assert torch.equal(actual, reference)

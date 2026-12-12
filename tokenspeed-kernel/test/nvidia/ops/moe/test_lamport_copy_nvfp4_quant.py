@@ -28,9 +28,9 @@ from utils import is_nvidia
 if not is_nvidia():
     pytest.skip("NVIDIA GPU required", allow_module_level=True)
 
-from flashinfer import fp4_quantize  # noqa: E402
-from tokenspeed_kernel.platform import current_platform, pdl_enabled  # noqa: E402
-from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.lamport_copy_nvfp4_quant import (  # noqa: E402
+from flashinfer import fp4_quantize
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.lamport_copy_nvfp4_quant import (
     LamportCopyNvfp4QuantKernel,
     compile_kernel,
     launch,
@@ -182,7 +182,9 @@ def test_gather_allocated_outputs_and_graph_replay(pdl, m):
     def check(outputs):
         assert outputs[0][0].data_ptr() != outputs[1][0].data_ptr()
         assert outputs[0][1].data_ptr() != outputs[1][1].data_ptr()
-        for (data, scales), scale in zip(outputs, (multiplier, multiplier * 2)):
+        for (data, scales), scale in zip(
+            outputs, (multiplier, multiplier * 2), strict=True
+        ):
             expected, expected_scales = fp4_quantize(
                 source[:m], scale, is_sf_swizzled_layout=False, enable_pdl=pdl
             )

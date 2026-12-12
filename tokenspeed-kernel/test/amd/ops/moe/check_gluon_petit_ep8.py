@@ -119,7 +119,7 @@ def main() -> None:
             )
             out = torch.empty((m, padded), dtype=torch.bfloat16, device=device)
 
-            def run() -> torch.Tensor:
+            def run(hidden=hidden, inputs=inputs, m=m, out=out) -> torch.Tensor:
                 config.quantize(hidden, out=inputs)
                 return config.run(
                     heap,

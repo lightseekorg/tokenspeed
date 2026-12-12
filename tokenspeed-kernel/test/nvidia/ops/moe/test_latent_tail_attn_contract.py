@@ -90,21 +90,21 @@ def test_the_epilogue_variant_is_part_of_the_compile_key() -> None:
     only in the epilogue would otherwise share a kernel that runs and returns
     the right shape.
     """
-    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (  # noqa: E501
+    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (
         _compile_key,
     )
 
-    common = dict(
-        rank=0,
-        tp_size=8,
-        latent_dim=7168,
-        hidden_dim=7168,
-        max_m=8,
-        max_token_ctas=8,
-        fp32_internal=True,
-        include_reduce_scatter=False,
-        include_routed=True,
-    )
+    common = {
+        "rank": 0,
+        "tp_size": 8,
+        "latent_dim": 7168,
+        "hidden_dim": 7168,
+        "max_m": 8,
+        "max_token_ctas": 8,
+        "fp32_internal": True,
+        "include_reduce_scatter": False,
+        "include_routed": True,
+    }
     residual = _compile_key(**common, residual_from_shared=True)
     rmsnorm = _compile_key(**common, residual_from_shared=False)
     assert residual != rmsnorm

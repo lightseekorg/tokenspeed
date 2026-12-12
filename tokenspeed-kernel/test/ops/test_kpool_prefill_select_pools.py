@@ -57,7 +57,7 @@ def _batch(prefixes: list[int], extends: list[int], seed: int) -> dict:
     request-major pool workspace with each row's range in it).
     """
     generator = torch.Generator(device="cuda").manual_seed(seed)
-    totals = [prefix + extend for prefix, extend in zip(prefixes, extends)]
+    totals = [prefix + extend for prefix, extend in zip(prefixes, extends, strict=True)]
     index_cols = max(totals) // _POOL // _PAGE + 1
     kv_cols = max(totals) // _KV_PAGE + 1
     requests = len(totals)

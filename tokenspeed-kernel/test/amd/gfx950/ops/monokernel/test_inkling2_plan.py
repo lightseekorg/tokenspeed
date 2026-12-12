@@ -26,7 +26,7 @@ import pytest
 # do not install.
 pytest.importorskip("tokenspeed_kernel_amd")
 
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2.plan import (
     FULL_SPLITS,
     GEOMETRIES,
     later_pass_plan,

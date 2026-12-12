@@ -210,16 +210,16 @@ def test_geometry_bind_uploads_device_rows_once(host_transfer_contract):
 
 def test_build_geometry_validates_row_shape_and_fields(host_transfer_contract):
     build = host_transfer_contract.build_host_transfer_geometry
-    base = dict(
-        rows=((0, 0, 100, 96, 80, 0, 4, 40),),
-        layer_slices=((0, 1),),
-        group_packing=(4,),
-        host_group_packing=(4,),
-        host_lcm_block_bytes=320,
-        num_host_lcm_blocks=2,
-        num_device_lcm_blocks=16,
-        num_device_buffers=1,
-    )
+    base = {
+        "rows": ((0, 0, 100, 96, 80, 0, 4, 40),),
+        "layer_slices": ((0, 1),),
+        "group_packing": (4,),
+        "host_group_packing": (4,),
+        "host_lcm_block_bytes": 320,
+        "num_host_lcm_blocks": 2,
+        "num_device_lcm_blocks": 16,
+        "num_device_buffers": 1,
+    }
 
     with pytest.raises(ValueError, match="8 columns"):
         build(**{**base, "rows": ((0, 0, 100, 96, 80, 0, 4),)})

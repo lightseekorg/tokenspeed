@@ -36,7 +36,7 @@ from utils import assert_no_cute_compile, is_nvidia
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 pytest.importorskip("cutlass")
-from tokenspeed_kernel import platform  # noqa: E402
+from tokenspeed_kernel import platform
 
 if (
     not platform.ArchVersion(10, 0)
@@ -45,18 +45,18 @@ if (
 ):
     pytest.skip("requires SM100 or SM103", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import (
     dsa_select_owned_candidates,
     dsa_select_owned_candidates_supported,
 )
-from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     rank_major_scores,
     select_through_threshold,
 )
-from tokenspeed_kernel.ops.attention.dsa.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
 )
-from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (  # noqa: E402
+from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     compact_owned_slots,
     virtual_slots_to_local,
 )

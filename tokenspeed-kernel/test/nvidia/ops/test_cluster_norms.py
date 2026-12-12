@@ -145,6 +145,7 @@ def test_cluster_boundary_agrees_with_triton_up_to_variance_rounding(
         cluster[:2],
         triton[:2],
         torch_post_norm_residual_pre_norm(*args, False, None, 1)[:2],
+        strict=True,
     ):
         if got is None:
             assert twin is None and ref is None

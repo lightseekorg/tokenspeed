@@ -42,26 +42,26 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import payloads, words  # noqa: E402
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+import muse_spark_standins as standins
+from monokernel_testing import payloads, words
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     draft_context,
     layer,
     moe_tail,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.qkvg import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.qkvg import (
     PROJ_WORDS,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.weights import (
     pack_layer,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
 )
 
@@ -258,30 +258,30 @@ def _layer_tensors(
     # The packer takes the regular path's tensors: the replicated pooler
     # and post-expert weights, and the router as the regular path stores
     # it (logits are x @ router); it slices this rank's part.
-    return dict(
-        rank=rank,
-        full=full,
-        qkvg=w["w_qkvg"].to(dev),
-        o=w["w_o"].to(dev),
-        alpha1=sh["alpha1"].to(dev),
-        beta1=sh["beta1"].to(dev),
-        pre_gain=sh["pre_gain"].to(dev),
-        router=sh["router"].t().to(dev),
-        router_bias=sh["bias"].to(dev),
-        pool=torch.cat(
+    return {
+        "rank": rank,
+        "full": full,
+        "qkvg": w["w_qkvg"].to(dev),
+        "o": w["w_o"].to(dev),
+        "alpha1": sh["alpha1"].to(dev),
+        "beta1": sh["beta1"].to(dev),
+        "pre_gain": sh["pre_gain"].to(dev),
+        "router": sh["router"].t().to(dev),
+        "router_bias": sh["bias"].to(dev),
+        "pool": torch.cat(
             [shards.rank_weights(r, length)["w_pool"] for r in range(WORLD)]
         ).to(dev),
-        experts=experts,
-        pre_exp_gain=sh["pre_exp_gain"].to(dev),
-        pen_gain=sh["pen_gain"].to(dev),
-        post=torch.cat(
+        "experts": experts,
+        "pre_exp_gain": sh["pre_exp_gain"].to(dev),
+        "pen_gain": sh["pen_gain"].to(dev),
+        "post": torch.cat(
             [shards.rank_weights(r, length)["w_post"] for r in range(WORLD)]
         ).to(dev),
-        post_gain=sh["post_gain"].to(dev),
-        alpha2=sh["alpha2"].to(dev),
-        beta2=sh["beta2"].to(dev),
-        in_gain=sh["in_gain"].to(dev),
-    )
+        "post_gain": sh["post_gain"].to(dev),
+        "alpha2": sh["alpha2"].to(dev),
+        "beta2": sh["beta2"].to(dev),
+        "in_gain": sh["in_gain"].to(dev),
+    }
 
 
 def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
@@ -588,9 +588,11 @@ def test_one_binary_serves_every_layer_step_and_length():
         ):
             compile_launch(index, step, seq_len, rows, width)
     # The guard is live: a row count the server did not warm compiles.
-    with pytest.raises(AssertionError, match="compiled 1 new"):
-        with assert_no_triton_compile(layer.gluon_muse_spark_layer_gfx950):
-            compile_launch(lay, 8, length, rows - 1, 16)
+    with (
+        pytest.raises(AssertionError, match="compiled 1 new"),
+        assert_no_triton_compile(layer.gluon_muse_spark_layer_gfx950),
+    ):
+        compile_launch(lay, 8, length, rows - 1, 16)
 
 
 # Serving admits a request's verify of 1 to 8 rows (any draft width): 2 to 4
@@ -754,7 +756,7 @@ def _tap_context_worker(rank: int, port: int) -> None:
                 torch.cuda.synchronize()
                 dist.barrier()
             written.append([c.cpu() for c in k_caches + v_caches])
-        for stored, captured_ in zip(*written):
+        for stored, captured_ in zip(*written, strict=True):
             assert torch.equal(stored, captured_)
         assert any(c.any() for c in written[0])
     finally:
@@ -867,7 +869,7 @@ def _zero_shard_worker(
         slices = [torch.empty_like(hp_own) for _ in present]
         dist.all_gather(slices, hp_own)
         kernel_hp = torch.zeros(rows, HIDDEN)
-        for r, part in zip(present, slices):
+        for r, part in zip(present, slices, strict=True):
             kernel_hp[:, r * OWNED : (r + 1) * OWNED] = part
         pooled, hp, gated1, h2, a, gated = _reference(
             sh, length, full, kernel_pooled, kernel_hp, dev, shards
@@ -952,7 +954,9 @@ def _two_gpu_cases(first: tuple, second: tuple) -> list:
     them every rank program runs every ``(full, rows)``."""
     return [
         pytest.param(full, rows, present, id=f"{full}-{rows}-{pair_id}")
-        for i, (present, pair_id) in enumerate(zip(standins.PAIRS, standins.PAIR_IDS))
+        for i, (present, pair_id) in enumerate(
+            zip(standins.PAIRS, standins.PAIR_IDS, strict=True)
+        )
         for full, rows in (first if i % 2 == 0 else second)
     ]
 
@@ -1033,16 +1037,16 @@ def _two_requests_worker(rank: int, port: int, full: bool, rows: int, present) -
         sh = inputs.layer_shared(42, lengths[0], rows)
         g = torch.Generator().manual_seed(7)
         reqs = [
-            dict(a=sh["a_in"], h=sh["h"], table=sh["table"]),
-            dict(
-                a=torch.randn(rows, HIDDEN, generator=g).to(torch.bfloat16),
-                h=torch.randn(rows, HIDDEN, generator=g) * 2,
-                table=(
+            {"a": sh["a_in"], "h": sh["h"], "table": sh["table"]},
+            {
+                "a": torch.randn(rows, HIDDEN, generator=g).to(torch.bfloat16),
+                "h": torch.randn(rows, HIDDEN, generator=g) * 2,
+                "table": (
                     int(sh["table"].max())
                     + 1
                     + torch.randperm((ends[1] + 63) // 64, generator=g)
                 ).to(torch.int32),
-            ),
+            },
         ]
         w = inputs.layer_rank_weights(rank, 3 * max(ends))
         weights = _pack(rank, dev, sh, ends[1], full, FULL_MODEL)
@@ -1598,7 +1602,9 @@ def test_both_kinds_of_layer_lay_the_scratch_out_alike(
             next_qkvg=next_qkvg,
             check_parity=check_parity,
         )
-        for kind, (warm_next, own_qkvg, next_qkvg) in zip((False, True), variants)
+        for kind, (warm_next, own_qkvg, next_qkvg) in zip(
+            (False, True), variants, strict=True
+        )
     )
     assert sliding.regions == full.regions
     assert sliding.peers == full.peers
@@ -1679,11 +1685,11 @@ def test_the_bench_stands_in_for_the_absent_ranks_flags_as_raised(
     for parity in (0, 1):
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64)
         # The fill kernel's store, before the first launch and after settling.
-        for payloads in (
+        for payload_values in (
             None,
             torch.full_like(gluon_inputs.absent_index(plan, parity, gpus), 7),
         ):
-            ghost = gluon_inputs.ghost_payloads(plan, parity, gpus, payloads)
+            ghost = gluon_inputs.ghost_payloads(plan, parity, gpus, payload_values)
             scratch[gluon_inputs.absent_index(plan, parity, gpus)] = ghost | (tag << 32)
             for name in plan.flags:
                 for row in range(rows):
@@ -1769,7 +1775,7 @@ def _absent_ranks_worker(
         slot = torch.cat(
             [
                 t[q // 64].long() * 64 + q % 64
-                for t, q in zip(tables, pos.view(requests, rows))
+                for t, q in zip(tables, pos.view(requests, rows), strict=True)
             ]
         )
         w = inputs.layer_rank_weights(rank, 64 * first)

@@ -30,10 +30,10 @@ pytest.importorskip(
     reason="tokenspeed-kernel-amd is required for Gluon latent input tests",
 )
 
-from tokenspeed_kernel.ops.moe import latent_moe_input_projections  # noqa: E402
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import triton  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (  # noqa: E402
+from tokenspeed_kernel.ops.moe import latent_moe_input_projections
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import triton
+from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (
     gluon_latent_input_decode_gfx1250,
     gluon_latent_input_decode_nosplit_gfx1250,
     launch_gluon_latent_input_decode_gfx1250,

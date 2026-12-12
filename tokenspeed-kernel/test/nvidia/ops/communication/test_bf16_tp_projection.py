@@ -124,7 +124,7 @@ def _worker(
         else:
             expected = (x.float() @ full_weight.T).to(torch.bfloat16)
 
-        def forward():
+        def forward(x=x, counts=counts, out=out):
             with helper.assert_no_cute_compile():
                 return project(state, x, weight, None, counts, out)
 

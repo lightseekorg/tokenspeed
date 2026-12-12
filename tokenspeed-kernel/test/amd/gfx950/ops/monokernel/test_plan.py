@@ -31,7 +31,7 @@ import pytest
 # do not install.
 pytest.importorskip("tokenspeed_kernel_amd")
 
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Plan,
     Stage,
     placement,
@@ -264,9 +264,7 @@ def test_poll_bound_changes_the_key_without_changing_layout(
 
 
 # Bounds past what the kernel's poll counters hold.
-@pytest.mark.parametrize(
-    "bounds", [dict(poll_check=2**32), dict(poll_timeout_shift=57)]
-)
+@pytest.mark.parametrize("bounds", [{"poll_check": 2**32}, {"poll_timeout_shift": 57}])
 def test_plan_rejects_poll_bounds_that_do_not_fit(bounds):
     with pytest.raises(ValueError, match="poll_"):
         Plan(grid=1, stages=(), regions=(), rows=1, chain=1, **bounds)

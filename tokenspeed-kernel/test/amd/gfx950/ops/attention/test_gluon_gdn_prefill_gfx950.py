@@ -30,16 +30,14 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.gdn import (
     GdnStateCheckpoints,
     _attention_format_signature,
     _chunk_prefill_traits,
     gdn_chunk_prefill,
 )
-from tokenspeed_kernel.selection import select_kernel  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.attention.gdn import (  # noqa: E402
-    prefill as _prefill,
-)
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel_amd.ops.gfx950.attention.gdn import prefill as _prefill
 
 DEVICE = "cuda"
 # Qwen3.8-Flash-Next at TP1: 16 key heads, 48 value heads, 128-wide heads.
@@ -167,9 +165,9 @@ def test_gluon_prefill_state_checkpoints_match_triton(lengths: list[int]) -> Non
     (expected, expected_states), (actual, actual_states) = results
     torch.testing.assert_close(actual.out, expected.out, atol=1e-3, rtol=1e-2)
     tol = (
-        dict(atol=1e-2, rtol=2e-2)
+        {"atol": 1e-2, "rtol": 2e-2}
         if max(lengths) > 4096
-        else dict(atol=4e-3, rtol=1e-2)
+        else {"atol": 4e-3, "rtol": 1e-2}
     )
     torch.testing.assert_close(actual_states, expected_states, **tol)
 

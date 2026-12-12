@@ -101,7 +101,7 @@ def test_uncovered_ngram_frontier(delta):
 
 
 if __name__ == "__main__":
-    import torch_npu
+    import torch_npu  # noqa: F401  # Registers torch.npu backend.
 
     try:
         prepare(int(sys.argv[1]), True)

@@ -131,7 +131,7 @@ def test_argmax_pair_writes_into_caller_buffer():
 
 
 @pytest.mark.parametrize("N", [8, 32, 64, 128, 256, 1024, 2048, 3072])
-def test_argmax_falls_back_for_small_N(N):
+def test_argmax_falls_back_for_small_n(N):
     """N ≤ 3072 (incl. all multiples) hangs the kernel on B200 (see
     ``_MIN_VOCAB_SIZE = 4096`` in cute_dsl.py). The wrapper must route every
     such N through ``torch.argmax``."""
@@ -143,7 +143,7 @@ def test_argmax_falls_back_for_small_N(N):
 
 
 @pytest.mark.parametrize("N", [257, 1023, 1025, 32001])
-def test_argmax_falls_back_for_unaligned_N(N):
+def test_argmax_falls_back_for_unaligned_n(N):
     _need_cuda()
     M = 4
     torch.manual_seed(N)
@@ -209,10 +209,7 @@ def test_argmax_falls_back_when_cute_unavailable(monkeypatch):
     monkeypatch.setattr(cute_dsl, "_CUTE_AVAILABLE", False)
     assert not cute_dsl.is_available()
 
-    if torch.cuda.is_available():
-        device = "cuda"
-    else:
-        device = "cpu"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
 
     # argmax: should match torch.argmax across kernel-eligible and ineligible shapes.
     for shape in [

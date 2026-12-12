@@ -536,7 +536,7 @@ def test_gather_large_element_offset():
             route_tile_rows=128,
         )
         results.append((output.view(torch.uint8), output_scales))
-    for actual, expected in zip(results[1], results[0]):
+    for actual, expected in zip(results[1], results[0], strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -577,11 +577,14 @@ def _check_release_resume(intermediate):
             assert ordinary == 0, ordinary
             saver.resume(tag="weights")
             for param, pointer, snapshot in zip(
-                (p for bank in banks for p in bank.parameters()), pointers, snapshots
+                (p for bank in banks for p in bank.parameters()),
+                pointers,
+                snapshots,
+                strict=True,
             ):
                 assert param.data_ptr() == pointer
                 torch.testing.assert_close(param.cpu(), snapshot, rtol=0, atol=0)
-            for case, reference in zip(cases, expected):
+            for case, reference in zip(cases, expected, strict=True):
                 torch.testing.assert_close(
                     run(plans[0], banks[0], *case).cpu(), reference, rtol=0, atol=0
                 )
@@ -753,7 +756,7 @@ def test_streamed_weight_shards_match_full_bank(small_case):
         shards.append((bank, prepared))
     views = {
         left.name: torch.cat((left.tensor, right.tensor))
-        for left, right in zip(shards[0][1].shards, shards[1][1].shards)
+        for left, right in zip(shards[0][1].shards, shards[1][1].shards, strict=True)
     }
     shards[0][1].bind(shards[0][0], views)
     x, ids, weights = inputs(513)

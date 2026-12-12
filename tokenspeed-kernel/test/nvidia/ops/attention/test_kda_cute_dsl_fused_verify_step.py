@@ -26,7 +26,7 @@ import dataclasses
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from utils import assert_no_cute_compile, is_nvidia, kernel_supported
 
 if not is_nvidia():
@@ -37,7 +37,7 @@ import tokenspeed_kernel.ops.attention.kda  # noqa: F401
 
 if not kernel_supported("cute_dsl_kda_fused_paged_verify_step"):
     pytest.skip("requires the CuTe DSL KDA verify step", allow_module_level=True)
-from kda_fused_verify_helpers import (  # noqa: E402
+from kda_fused_verify_helpers import (
     CORRECTION_FILL,
     DIM,
     HEADS,
@@ -50,15 +50,15 @@ from kda_fused_verify_helpers import (  # noqa: E402
     run_fused,
     run_verify,
 )
-from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.activation.triton import (
     rmsnorm_gated_sigmoid,
 )
-from tokenspeed_kernel.ops.attention.kda import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaQkvRing,
     kda_fused_paged_verify_fuses_producers,
 )
-from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (
     fused_kda_verify_conv_update,
 )
 
@@ -85,25 +85,25 @@ def _inputs(batch, *, seed, lower_bound=-5.0, f_a_pitch=0):
         state_indices[1] = 0
         state_indices[2] = -1
     slots = batch + 2
-    return dict(
-        mixed_qkv=projection[:, : 3 * WIDTH],
-        out_gate=projection[:, 3 * WIDTH : 4 * WIDTH],
-        f_a_out=projection[:, f_a],
-        beta_logits=projection[:, 4 * WIDTH + f_a_pitch + RANK :][:, :HEADS],
-        conv_weights=randn(3 * WIDTH, 4, scale=0.5).bfloat16(),
+    return {
+        "mixed_qkv": projection[:, : 3 * WIDTH],
+        "out_gate": projection[:, 3 * WIDTH : 4 * WIDTH],
+        "f_a_out": projection[:, f_a],
+        "beta_logits": projection[:, 4 * WIDTH + f_a_pitch + RANK :][:, :HEADS],
+        "conv_weights": randn(3 * WIDTH, 4, scale=0.5).bfloat16(),
         # Pages carry more channels than q|k|v, as serving pools may.
-        conv_states=randn(pages, 3 * WIDTH + 64, 3).bfloat16(),
-        f_b_weight=_grid(randn(WIDTH, RANK, scale=0.1), 9),
-        A_log=randn(HEADS, scale=0.5),
-        dt_bias=randn(HEADS * DIM, scale=0.5),
-        state_pool=randn(pages, HEADS, DIM, DIM, scale=0.02),
-        state_indices=state_indices,
-        query_start_loc=torch.arange(batch + 1, device="cuda", dtype=torch.int32),
-        slots=slots,
+        "conv_states": randn(pages, 3 * WIDTH + 64, 3).bfloat16(),
+        "f_b_weight": _grid(randn(WIDTH, RANK, scale=0.1), 9),
+        "A_log": randn(HEADS, scale=0.5),
+        "dt_bias": randn(HEADS * DIM, scale=0.5),
+        "state_pool": randn(pages, HEADS, DIM, DIM, scale=0.02),
+        "state_indices": state_indices,
+        "query_start_loc": torch.arange(batch + 1, device="cuda", dtype=torch.int32),
+        "slots": slots,
         # The step kernel is a window of one token, as the harness reads it.
-        window=1,
-        lower_bound=lower_bound,
-    )
+        "window": 1,
+        "lower_bound": lower_bound,
+    }
 
 
 def _split(x, prepared=None):
@@ -309,7 +309,7 @@ def test_far_ring_slots_past_int32_verify_like_near_ones():
     assert 2 * stride > 2**31
     near, far = run(near_ring), run(far_ring)
     assert torch.equal(far[0], near[0])
-    for got, want in zip(far[1][:3], near[1][:3]):
+    for got, want in zip(far[1][:3], near[1][:3], strict=True):
         assert torch.equal(got, want)
     assert torch.equal(far_ring[2:], near_ring[2:])
     # Each row's ring holds its source taps and its candidate at row 3.
@@ -346,7 +346,7 @@ def test_far_pages_of_a_pool_past_int32_verify_like_near_ones():
         )
     )
     assert torch.equal(far[0], near[0])
-    for got, want in zip(far[1], near[1]):
+    for got, want in zip(far[1], near[1], strict=True):
         assert torch.equal(got, want)
 
 
@@ -370,7 +370,7 @@ def test_strided_or_unaligned_inputs_match_split_producers(layout):
     actual = run_verify(x, records, None), buffers
     # The fallback runs the reference producers, so every result is exact.
     assert torch.equal(expected[0], actual[0])
-    for ref, got in zip(expected[1], actual[1]):
+    for ref, got in zip(expected[1], actual[1], strict=True):
         assert torch.equal(ref, got)
 
 
@@ -406,7 +406,7 @@ def test_fused_output_norm_matches_the_norm_kernel(batch, weight_dtype):
     norm = make_output_norm(x, weight_dtype)
     plain, plain_records = run_fused(x)
     normed, normed_records = run_fused(x, output_norm=norm)
-    for got, want in zip(normed_records, plain_records):
+    for got, want in zip(normed_records, plain_records, strict=True):
         assert torch.equal(got, want)
     rows = x["mixed_qkv"].shape[0]
     expected = rmsnorm_gated_sigmoid(

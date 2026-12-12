@@ -206,19 +206,19 @@ def test_captured_mixed_sizes_replay(armed):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        for x, out in zip(inputs, outputs):
+        for x, out in zip(inputs, outputs, strict=True):
             trtllm_workspace_allreduce(x, armed, fp32_acc=False, out=out)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        for x, out in zip(inputs, outputs):
+        for x, out in zip(inputs, outputs, strict=True):
             trtllm_workspace_allreduce(x, armed, fp32_acc=False, out=out)
     for step in range(3):
         for i, x in enumerate(inputs):
             x.copy_(_inputs(x.shape[0], seed=100 * step + i))
         graph.replay()
         torch.cuda.synchronize()
-        for x, out in zip(inputs, outputs):
+        for x, out in zip(inputs, outputs, strict=True):
             rows = x.shape[0]
             if rows * H * 2 >= PLAIN_ALL_REDUCE_MIN_BYTES:
                 ok = torch.equal(out, _fold32(x))

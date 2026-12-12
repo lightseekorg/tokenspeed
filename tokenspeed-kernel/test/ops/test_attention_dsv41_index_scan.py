@@ -137,7 +137,7 @@ def test_index_scan_capacity_launches_and_scratch(device):
         ]
         pages[:, :128].copy_(table)
 
-        def run():
+        def run(pages=pages):
             full = dsv41.index_topk(
                 q,
                 w,
@@ -384,22 +384,22 @@ def run_index_topk_full_and_reindex(
     dsv41.cache_scatter(keys, cache, torch.arange(pages * 64, device=device), "index")
     table = torch.arange(pages, dtype=torch.int32, device=device).expand(tokens, -1)
     lens = torch.tensor(visible, dtype=torch.int32, device=device)
-    kwargs = dict(
-        index_q=q,
-        weights=w,
-        index_cache=cache,
-        page_table=table,
-        visible_lens=lens,
-        candidate_blocks=None,
-        topk=topk,
-        candidate_topk=candidate_topk,
-        candidate_block_size=8,
-        query_chunk_size=2,
-        score_chunk_size=64,
-        process_group=None,
-        out=None,
-        solution=solution,
-    )
+    kwargs = {
+        "index_q": q,
+        "weights": w,
+        "index_cache": cache,
+        "page_table": table,
+        "visible_lens": lens,
+        "candidate_blocks": None,
+        "topk": topk,
+        "candidate_topk": candidate_topk,
+        "candidate_block_size": 8,
+        "query_chunk_size": 2,
+        "score_chunk_size": 64,
+        "process_group": None,
+        "out": None,
+        "solution": solution,
+    }
     got = dsv41.index_topk(**kwargs)
     if match_triton:
         want = implementation.index_topk(

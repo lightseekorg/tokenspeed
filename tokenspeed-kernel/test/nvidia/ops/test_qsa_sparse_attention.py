@@ -80,7 +80,7 @@ def _prims_case(*, lengths, prefixes, kv_heads, shared_candidates, block_size, d
     torch.manual_seed(91)
     page_size, topk, head_dim = 64, 512, 256
     max_pages = (
-        max(p + n for p, n in zip(prefixes, lengths)) + page_size - 1
+        max(p + n for p, n in zip(prefixes, lengths, strict=True)) + page_size - 1
     ) // page_size
     table = (
         (torch.randperm(len(lengths) * max_pages, device=device) + 1)
@@ -96,7 +96,7 @@ def _prims_case(*, lengths, prefixes, kv_heads, shared_candidates, block_size, d
     positions = torch.cat(
         [
             torch.arange(prefix, prefix + length, device=device)
-            for prefix, length in zip(prefixes, lengths)
+            for prefix, length in zip(prefixes, lengths, strict=True)
         ]
     )
     requests = torch.repeat_interleave(
@@ -125,7 +125,7 @@ def _prims_case(*, lengths, prefixes, kv_heads, shared_candidates, block_size, d
         block_size,
         QSAWorkspace(),
         seq_lens=torch.tensor(
-            [prefix + length for prefix, length in zip(prefixes, lengths)],
+            [prefix + length for prefix, length in zip(prefixes, lengths, strict=True)],
             dtype=torch.int32,
             device=device,
         ),
@@ -157,14 +157,14 @@ def test_prims_qsa_fp8_queries_match_reference_and_replay(device):
     )
     fp8 = torch.float8_e4m3fn
     q, k, v = q.to(fp8), k.to(fp8), v.to(fp8)
-    kwargs = dict(
-        max_seqlen_q=4,
-        k_scale=0.5,
-        v_scale=0.75,
-        sparse_metadata=metadata,
-        override=None,
-        solution=None,
-    )
+    kwargs = {
+        "max_seqlen_q": 4,
+        "k_scale": 0.5,
+        "v_scale": 0.75,
+        "sparse_metadata": metadata,
+        "override": None,
+        "solution": None,
+    }
     kernel = select_qsa_sparse_attention_kernel(q, k, v, slots, **kwargs)
     assert kernel.name == "flashinfer_prims_qsa_sparse_attention"
 
@@ -206,16 +206,16 @@ def test_prims_qsa_prefill_matches_causal_reference(shared_candidates, device):
         block_size=4,
         device=device,
     )
-    kwargs = dict(
-        scale=1 / 16,
-        max_seqlen_q=None,
-        metadata_capacity_rows=None,
-        k_scale=0.75,
-        v_scale=1.25,
-        override="flashinfer_prims_qsa_sparse_attention",
-        solution=None,
-        sparse_metadata=metadata,
-    )
+    kwargs = {
+        "scale": 1 / 16,
+        "max_seqlen_q": None,
+        "metadata_capacity_rows": None,
+        "k_scale": 0.75,
+        "v_scale": 1.25,
+        "override": "flashinfer_prims_qsa_sparse_attention",
+        "solution": None,
+        "sparse_metadata": metadata,
+    }
     actual = qsa_sparse_attention(q, k, v, slots, **kwargs)
     expected = _reference(q, k, v, slots, 1 / 16, 0.75, 1.25)
     # PrimTS rounds the unnormalized probabilities to BF16 before PV. With
@@ -693,16 +693,16 @@ def test_prims_qsa_decode_matches_reference_and_refreshes_live_metadata(
         device=device,
     )
     q = torch.randn(q.shape[0], q_heads, 256, device=device, dtype=q.dtype)
-    kwargs = dict(
-        scale=1 / 16,
-        max_seqlen_q=query_width,
-        metadata_capacity_rows=None,
-        k_scale=None,
-        v_scale=None,
-        override=None,
-        solution="flashinfer_prims",
-        sparse_metadata=metadata,
-    )
+    kwargs = {
+        "scale": 1 / 16,
+        "max_seqlen_q": query_width,
+        "metadata_capacity_rows": None,
+        "k_scale": None,
+        "v_scale": None,
+        "override": None,
+        "solution": "flashinfer_prims",
+        "sparse_metadata": metadata,
+    }
     selected = select_qsa_sparse_attention_kernel(
         q,
         k,
@@ -897,14 +897,14 @@ def test_prims_qsa_prefill_fa2_fallback_matches_reference(
     )
     k, v = (k * 0.25).to(cache_dtype), (v * 0.25).to(cache_dtype)
     descale = 1.0 if cache_dtype == torch.float8_e4m3fn else None
-    kwargs = dict(
-        max_seqlen_q=None,
-        k_scale=descale,
-        v_scale=descale,
-        override=None,
-        solution="flashinfer",
-        sparse_metadata=metadata,
-    )
+    kwargs = {
+        "max_seqlen_q": None,
+        "k_scale": descale,
+        "v_scale": descale,
+        "override": None,
+        "solution": "flashinfer",
+        "sparse_metadata": metadata,
+    }
     selected = select_qsa_sparse_attention_kernel(q, k, v, slots, **kwargs)
     expected_kernel = (
         "flashinfer_fa2_fp8_qsa_sparse_attention"
@@ -1140,16 +1140,16 @@ def test_prims_qsa_replays_live_candidates(device):
         block_size=4,
         device=device,
     )
-    kwargs = dict(
-        scale=1 / 16,
-        max_seqlen_q=None,
-        metadata_capacity_rows=None,
-        k_scale=None,
-        v_scale=None,
-        override=None,
-        solution="flashinfer_prims",
-        sparse_metadata=metadata,
-    )
+    kwargs = {
+        "scale": 1 / 16,
+        "max_seqlen_q": None,
+        "metadata_capacity_rows": None,
+        "k_scale": None,
+        "v_scale": None,
+        "override": None,
+        "solution": "flashinfer_prims",
+        "sparse_metadata": metadata,
+    }
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -1190,16 +1190,16 @@ def test_prims_qsa_reuses_plan_across_ordered_streams(query_width, device):
         block_size=4,
         device=device,
     )
-    kwargs = dict(
-        scale=1 / 16,
-        max_seqlen_q=query_width,
-        metadata_capacity_rows=None,
-        k_scale=None,
-        v_scale=None,
-        override=None,
-        solution="flashinfer_prims",
-        sparse_metadata=metadata,
-    )
+    kwargs = {
+        "scale": 1 / 16,
+        "max_seqlen_q": query_width,
+        "metadata_capacity_rows": None,
+        "k_scale": None,
+        "v_scale": None,
+        "override": None,
+        "solution": "flashinfer_prims",
+        "sparse_metadata": metadata,
+    }
     warmup_stream = torch.cuda.Stream()
     capture_stream = torch.cuda.Stream()
     warmup_stream.wait_stream(torch.cuda.current_stream())
@@ -1237,16 +1237,16 @@ def test_prims_qsa_captures_many_layers_and_releases_cache_storage(device):
     q = torch.randn((1, 8, 256), device=device, dtype=q.dtype)
     layers = [(k * (1 + i / 100), v * ((i + 1) / 65)) for i in range(65)]
     cache_ref = weakref.ref(layers[0][0])
-    kwargs = dict(
-        scale=1 / 16,
-        max_seqlen_q=1,
-        metadata_capacity_rows=None,
-        k_scale=None,
-        v_scale=None,
-        override=None,
-        solution="flashinfer_prims",
-        sparse_metadata=metadata,
-    )
+    kwargs = {
+        "scale": 1 / 16,
+        "max_seqlen_q": 1,
+        "metadata_capacity_rows": None,
+        "k_scale": None,
+        "v_scale": None,
+        "override": None,
+        "solution": "flashinfer_prims",
+        "sparse_metadata": metadata,
+    }
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -1263,7 +1263,7 @@ def test_prims_qsa_captures_many_layers_and_releases_cache_storage(device):
     metadata.workspace.clear()
     graph.replay()
     torch.cuda.synchronize()
-    for output, (keys, values) in zip(outputs, layers):
+    for output, (keys, values) in zip(outputs, layers, strict=True):
         torch.testing.assert_close(
             output, _reference(q, keys, values, slots, 1 / 16), atol=4e-3, rtol=1e-2
         )
@@ -1293,16 +1293,16 @@ def test_qsa_sparse_attention_requires_dispatch_arguments(
     q = torch.empty((0, 6, 256), dtype=torch.bfloat16)
     cache = torch.zeros((2, 1, 256), dtype=q.dtype)
     slots = torch.empty((0, 2051), dtype=torch.int32)
-    kwargs = dict(
-        scale=1 / 16,
-        max_seqlen_q=None,
-        metadata_capacity_rows=None,
-        k_scale=None,
-        v_scale=None,
-        override=None,
-        solution=None,
-        sparse_metadata=None,
-    )
+    kwargs = {
+        "scale": 1 / 16,
+        "max_seqlen_q": None,
+        "metadata_capacity_rows": None,
+        "k_scale": None,
+        "v_scale": None,
+        "override": None,
+        "solution": None,
+        "sparse_metadata": None,
+    }
     output = qsa_sparse_attention(q, cache, cache, slots, **kwargs)
     torch.testing.assert_close(output, q)
 
@@ -1546,16 +1546,16 @@ def test_qsa_sparse_attention_ignores_nan_in_padding_write_slot(
     selected[:live_rows, :19] = torch.arange(64, 83, device=device)
     selected[:live_rows, 32:40] = 0
     selected[:live_rows, -3] = 128
-    kwargs = dict(
-        scale=1 / 16,
-        max_seqlen_q=query_width,
-        metadata_capacity_rows=None,
-        k_scale=1.0 if cache_dtype is torch.float8_e4m3fn else None,
-        v_scale=1.0 if cache_dtype is torch.float8_e4m3fn else None,
-        override=None,
-        solution=solution,
-        sparse_metadata=None,
-    )
+    kwargs = {
+        "scale": 1 / 16,
+        "max_seqlen_q": query_width,
+        "metadata_capacity_rows": None,
+        "k_scale": 1.0 if cache_dtype is torch.float8_e4m3fn else None,
+        "v_scale": 1.0 if cache_dtype is torch.float8_e4m3fn else None,
+        "override": None,
+        "solution": solution,
+        "sparse_metadata": None,
+    }
     qsa_sparse_attention(q, k_cache, v_cache, selected, **kwargs)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
@@ -1610,13 +1610,13 @@ def test_qsa_sparse_attention_blackwell_writes_a_caller_output(
     selected[:, :19] = torch.arange(64, 83, device=device)
     selected[:, -3] = 128
     unit = 1.0 if cache_dtype is torch.float8_e4m3fn else None
-    kwargs = dict(
-        scale=1 / 16,
-        max_seqlen_q=1,
-        metadata_capacity_rows=None,
-        k_scale=unit,
-        v_scale=unit,
-    )
+    kwargs = {
+        "scale": 1 / 16,
+        "max_seqlen_q": 1,
+        "metadata_capacity_rows": None,
+        "k_scale": unit,
+        "v_scale": unit,
+    }
 
     out = torch.full_like(q, float("nan"))
     result = cute_dsl_blackwell_qsa_sparse_attention(

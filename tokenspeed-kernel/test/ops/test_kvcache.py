@@ -987,9 +987,9 @@ def test_copy_state_rows_commits_verified_state(device: str) -> None:
     )
     torch.cuda.synchronize()
 
-    for actual, expected in zip(conv_committed, expected_conv):
+    for actual, expected in zip(conv_committed, expected_conv, strict=True):
         assert torch.equal(actual, expected)
-    for actual, expected in zip(ssm_committed, expected_ssm):
+    for actual, expected in zip(ssm_committed, expected_ssm, strict=True):
         assert torch.equal(actual, expected)
 
 

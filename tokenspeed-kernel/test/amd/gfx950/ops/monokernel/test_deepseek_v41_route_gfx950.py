@@ -31,21 +31,21 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import fill, fill_words, mxfp4, payloads, words  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe import (  # noqa: E402
+from monokernel_testing import fill, fill_words, mxfp4, payloads, words
+from tokenspeed_kernel_amd.ops.gfx950.moe import (
     launch_gluon_router_sqrt_softplus_topk_gemv_gfx950,
     launch_gluon_sqrt_softplus_topk_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     layer,
     moe_input,
     router,
     seam,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     FLASH_TP4,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag
 
 STEP = 9
 LAYER = 2

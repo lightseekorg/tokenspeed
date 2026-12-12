@@ -38,7 +38,7 @@ from utils import assert_no_cute_compile, is_nvidia, move_pages_past_int32
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 pytest.importorskip("cutlass")
-from tokenspeed_kernel import platform  # noqa: E402
+from tokenspeed_kernel import platform
 
 if (
     not platform.ArchVersion(10, 0)
@@ -47,14 +47,12 @@ if (
 ):
     pytest.skip("requires SM100 or SM103", allow_module_level=True)
 
-from ops import test_attention_dsa  # noqa: E402
-from tokenspeed_kernel import selection, signature  # noqa: E402
-from tokenspeed_kernel.ops.attention import dsa  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa._triton import (  # noqa: E402
-    topk as dsa_triton_topk,
-)
-from tokenspeed_kernel.ops.kvcache.index_k_scale import (  # noqa: E402
+from ops import test_attention_dsa
+from tokenspeed_kernel import selection, signature
+from tokenspeed_kernel.ops.attention import dsa
+from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl
+from tokenspeed_kernel.ops.attention.dsa._triton import topk as dsa_triton_topk
+from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     decode_index_k_scale,
     index_k_scale_dtype,
 )
@@ -102,9 +100,14 @@ def _case(lengths, q_len, *, seed, extra_pages=3, zero_keys=False):
         tokens, HEADS, device="cuda", dtype=torch.bfloat16, generator=generator
     )
     seq_lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
-    return dict(
-        q=q, weights=weights, seq_lens=seq_lens, table=table, cache=cache, q_len=q_len
-    )
+    return {
+        "q": q,
+        "weights": weights,
+        "seq_lens": seq_lens,
+        "table": table,
+        "cache": cache,
+        "q_len": q_len,
+    }
 
 
 def _row_lengths(seq_lens, q_len, width):

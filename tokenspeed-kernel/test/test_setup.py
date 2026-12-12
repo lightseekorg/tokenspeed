@@ -38,7 +38,7 @@ def _direct_requirements(path: Path) -> list[str]:
     requirements = []
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("-"):
+        if not line or line.startswith(("#", "-")):
             continue
         requirements.append(line)
     return requirements

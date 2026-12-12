@@ -129,18 +129,20 @@ def test_decode_scores(captured_logits, heads, q_len):
     q, q_scales, values = _mxfp4_query(4 * q_len, heads)
     weights = torch.rand(4 * q_len, heads, device="cuda")
     seq_lens_2d = seq_lens.repeat_interleave(q_len)[:, None].contiguous()
-    common = dict(
-        page_size=_PAGE,
-        topk=2048,
-        softmax_scale=_SCALE,
-        batch_invariant=False,
-        q_len_per_req=q_len,
-        index_k_cache=plane,
-        q_scales=q_scales,
-        seq_lens_2d=seq_lens_2d,
-        plan=dsa_ops.dsa_plan(page_size=_PAGE, seq_lens_2d=seq_lens_2d.view(4, q_len)),
-        slot_order="selection",
-    )
+    common = {
+        "page_size": _PAGE,
+        "topk": 2048,
+        "softmax_scale": _SCALE,
+        "batch_invariant": False,
+        "q_len_per_req": q_len,
+        "index_k_cache": plane,
+        "q_scales": q_scales,
+        "seq_lens_2d": seq_lens_2d,
+        "plan": dsa_ops.dsa_plan(
+            page_size=_PAGE, seq_lens_2d=seq_lens_2d.view(4, q_len)
+        ),
+        "slot_order": "selection",
+    }
     topk, counts = dsa_ops.dsa_decode_topk(
         q,
         weights,
@@ -378,13 +380,13 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
     table = torch.arange(slots // _PAGE, device="cuda", dtype=torch.int32)[None]
     ends = torch.arange(slots - tokens + 1, slots + 1, device="cuda", dtype=torch.int32)
     starts = torch.zeros_like(ends)
-    common = dict(
-        page_size=_PAGE,
-        topk=topk,
-        softmax_scale=_SCALE,
-        index_k_format=index_k_format,
-        logits_dtype=torch.bfloat16,
-    )
+    common = {
+        "page_size": _PAGE,
+        "topk": topk,
+        "softmax_scale": _SCALE,
+        "index_k_format": index_k_format,
+        "logits_dtype": torch.bfloat16,
+    }
     if mode == "prefill":
         reference = deep_gemm.fp8_fp4_mqa_logits(
             (query_values, query_scales),
@@ -485,9 +487,12 @@ def test_bf16_logits_cannot_override_an_fp32_only_scorer(mode):
     cache = torch.empty(_PAGE, 132, device="cuda", dtype=torch.uint8)
     lengths = torch.ones(1, device="cuda", dtype=torch.int32)
     table = torch.ones(1, 1, device="cuda", dtype=torch.int32)
-    common = dict(
-        logits_dtype=torch.bfloat16, topk=512, softmax_scale=1.0, page_size=_PAGE
-    )
+    common = {
+        "logits_dtype": torch.bfloat16,
+        "topk": 512,
+        "softmax_scale": 1.0,
+        "page_size": _PAGE,
+    }
     with pytest.raises(NoKernelFoundError, match="logits_dtype"):
         if mode == "prefill":
             dsa_ops.dsa_prefill_topk(
@@ -565,13 +570,13 @@ def test_mxfp4_prefolded_weights_skip_combine_and_match_raw(
     plan = dsa_ops.dsa_plan(page_size=_PAGE, seq_lens_2d=lengths)
 
     def run(w, scale):
-        common = dict(
-            page_size=_PAGE,
-            topk=topk,
-            softmax_scale=scale,
-            index_k_format="mxfp4",
-            logits_dtype=logits_dtype,
-        )
+        common = {
+            "page_size": _PAGE,
+            "topk": topk,
+            "softmax_scale": scale,
+            "index_k_format": "mxfp4",
+            "logits_dtype": logits_dtype,
+        }
         if mode == "prefill":
             return dsa_ops.dsa_prefill_topk(
                 query,

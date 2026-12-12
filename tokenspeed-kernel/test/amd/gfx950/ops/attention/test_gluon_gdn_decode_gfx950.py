@@ -32,18 +32,18 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.gdn import (
     _attention_format_signature,
     gdn_decode_mtp,
     gdn_decode_step,
     gdn_verify_fuses_output_norm,
 )
-from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm  # noqa: E402
-from tokenspeed_kernel.selection import select_kernel  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_mtp import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_mtp import (
     gluon_gdn_decode_mtp_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_step import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_step import (
     gluon_gdn_decode_step_gfx950,
 )
 

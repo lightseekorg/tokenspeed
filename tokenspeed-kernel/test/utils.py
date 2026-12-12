@@ -248,7 +248,7 @@ def assert_kpool_selections_match(
         request = req_ids[row]
         columns = {page: col for col, page in enumerate(kv_table[request].tolist())}
 
-        def pool_of(slot: int) -> int:
+        def pool_of(slot: int, columns: dict[int, int] = columns) -> int:
             column = columns[slot // kv_page_size]
             return (column * kv_page_size + slot % kv_page_size) // pool_size
 
@@ -399,7 +399,11 @@ def vmcnt_zero_before_barrier(
         index, state = work.pop()
         while index < end:
             old = seen.get(index)
-            new = state if old is None else tuple(a or b for a, b in zip(old, state))
+            new = (
+                state
+                if old is None
+                else tuple(a or b for a, b in zip(old, state, strict=True))
+            )
             if new == old:
                 break
             seen[index] = new

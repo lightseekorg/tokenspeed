@@ -30,12 +30,12 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.moe import moe_topk  # noqa: E402
-from tokenspeed_kernel.ops.moe.native import torch_sigmoid_bias_topk  # noqa: E402
-from tokenspeed_kernel.selection import NoKernelFoundError  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe import router_sigmoid_topk  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import mxfp4_gemm  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (  # noqa: E402
+from tokenspeed_kernel.ops.moe import moe_topk
+from tokenspeed_kernel.ops.moe.native import torch_sigmoid_bias_topk
+from tokenspeed_kernel.selection import NoKernelFoundError
+from tokenspeed_kernel_amd.ops.gfx950.moe import router_sigmoid_topk
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import mxfp4_gemm
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     preprocess_n16_mxfp4_weights,
 )
 

@@ -222,17 +222,14 @@ def test_decode_sigmoid_bias_topk_generalizes_expert_geometry(
     torch.cuda.synchronize()
 
     assert set(ids[0].tolist()) == set(expected_ids[0].tolist())
-    expected_by_id = {
-        expert_id: weight
-        for expert_id, weight in zip(
+    expected_by_id = dict(
+        zip(
             expected_ids[0].tolist(),
             expected_weights[0].tolist(),
+            strict=True,
         )
-    }
-    actual_by_id = {
-        expert_id: weight
-        for expert_id, weight in zip(ids[0].tolist(), weights[0].tolist())
-    }
+    )
+    actual_by_id = dict(zip(ids[0].tolist(), weights[0].tolist(), strict=True))
     assert actual_by_id.keys() == expected_by_id.keys()
     selected_ids = sorted(actual_by_id)
     torch.testing.assert_close(

@@ -32,8 +32,8 @@ from utils import is_nvidia
 if not (is_nvidia() and torch.cuda.is_available()):
     pytest.skip("NVIDIA GPU required", allow_module_level=True)
 
-from tokenspeed_kernel import host_memory  # noqa: E402
-from tokenspeed_kernel.ops.embedding import host_gather  # noqa: E402
+from tokenspeed_kernel import host_memory
+from tokenspeed_kernel.ops.embedding import host_gather
 
 _MIB = 1 << 20
 

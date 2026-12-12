@@ -98,7 +98,7 @@ def test_block_matches_serial(
     ]
 
     def run(which, count):
-        common = dict(offset_scale=width, sentinel=3.0, inverse_vocab_map=inverse)
+        common = {"offset_scale": width, "sentinel": 3.0, "inverse_vocab_map": inverse}
         if which == 0:
             for s in range(steps):
                 draft_sample_and_record(

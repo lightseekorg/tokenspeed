@@ -32,12 +32,12 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.activation.triton import attnres_partial_dual  # noqa: E402
-from tokenspeed_kernel.ops.gemm import linear_attnres_partials_available  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
+from tokenspeed_kernel.ops.activation.triton import attnres_partial_dual
+from tokenspeed_kernel.ops.gemm import linear_attnres_partials_available
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
     launch_gluon_gemv_a16w16_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.linear_attnres_partials_gfx950 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.linear_attnres_partials_gfx950 import (
     gluon_linear_attnres_partials_gemv_gfx950,
     gluon_linear_attnres_partials_gfx950,
     gluon_linear_attnres_partials_m4_gfx950,
@@ -221,7 +221,7 @@ def test_gemv_tokens_share_one_compile_and_replay_in_a_graph() -> None:
                     scratches[tokens],
                     outs[tokens],
                 )
-    for tokens, (view_hidden, view_blocks) in views.items():
+    for _tokens, (view_hidden, view_blocks) in views.items():
         view_hidden.copy_(torch.randn_like(view_hidden, dtype=torch.float32).bfloat16())
         view_blocks.copy_(torch.randn_like(view_blocks, dtype=torch.float32).bfloat16())
     graph.replay()

@@ -34,23 +34,23 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import fill, payloads, words  # noqa: E402
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+import muse_spark_standins as standins
+from monokernel_testing import fill, payloads, words
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     attn_tail,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Plan,
     launch_tag,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
 )
 
@@ -261,7 +261,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
             parts = [torch.empty_like(b) for _ in range(dist.get_world_size())]
             dist.all_gather(parts, b)
             whole_b = torch.zeros(rows, HIDDEN)  # the absent ranks' b is zero
-            for r, part in zip(ALL if present is None else present, parts):
+            for r, part in zip(ALL if present is None else present, parts, strict=True):
                 whole_b[:, r * OWNED : (r + 1) * OWNED] = part
             want_hp, want_u, hp_size, u_size = _reference_tail(k, whole_b, model)
             for row in range(rows):

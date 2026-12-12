@@ -40,22 +40,22 @@ if not (is_cdna4() or is_cdna5()):
         allow_module_level=True,
     )
 
-from ops.test_attention_dsa import _pack_index_k_cache  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
+from ops.test_attention_dsa import _pack_index_k_cache
+from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode,
     dsa_decode_projected_value,
     dsa_decode_projected_value_supported,
 )
-from tokenspeed_kernel.ops.attention.mla import mla_project_value  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.mla import mla_project_value
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (
     attention as gfx950_dsa_backend,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
     _trim_topk_slots_for_context,
 )
 
 if is_cdna4():
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (
         sparse_mla as dsa_topk_backend,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
@@ -67,17 +67,17 @@ if is_cdna4():
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
         gluon_dsa_logical_topk_gfx950 as gluon_logical_topk_indices,
     )
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (  # noqa: E402
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
         launch_gluon_dsa_decode_topk_fp8_gfx950 as gluon_dsa_decode_topk_fp8,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
         launch_gluon_dsa_prefill_topk_fp8_gfx950 as gluon_dsa_prefill_topk_fp8,
     )
 else:
-    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa import (  # noqa: E402
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa import (
         sparse_mla as dsa_topk_backend,
     )
-    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (  # noqa: E402
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
         launch_gluon_dsa_decode_gfx1250 as gluon_dsa_decode,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
@@ -86,7 +86,7 @@ else:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
         gluon_dsa_logical_topk_gfx1250 as gluon_logical_topk_indices,
     )
-    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (  # noqa: E402
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
         launch_gluon_dsa_decode_topk_fp8_gfx1250 as gluon_dsa_decode_topk_fp8,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
@@ -1124,7 +1124,9 @@ def test_dsa_prefill_topk_reuses_its_kernels_across_row_tiles() -> None:
         dsa_topk_backend._dsa_oneblock_manual_radix_topk_kernel,
         dsa_topk_backend._dsa_sampled_topk_kernel,
     ):
-        for (rows, cols), offset in zip(persistent + oneblock, (1, 3, 2, 5, 1, 4, 2)):
+        for (rows, cols), offset in zip(
+            persistent + oneblock, (1, 3, 2, 5, 1, 4, 2), strict=True
+        ):
             run(rows, cols, offset)
 
 
@@ -1953,7 +1955,7 @@ def test_dsa_persistent_topk_atomics_reach_l2_before_arrival(is_decode) -> None:
         "out",
         "lens_out",
     )
-    signature = {name: "*i32" for name in pointers}
+    signature = dict.fromkeys(pointers, "*i32")
     signature.update(
         logits="*fp32",
         logits_stride="i32",
@@ -1969,7 +1971,7 @@ def test_dsa_persistent_topk_atomics_reach_l2_before_arrival(is_decode) -> None:
         "TOPK": 2048,
         "BLOCK_N": 8192,
     }
-    signature.update({name: "constexpr" for name in constexprs})
+    signature.update(dict.fromkeys(constexprs, "constexpr"))
     signature = {name: signature[name] for name in fn.arg_names}
     attrs = {
         (index,): [["tt.divisibility", 16]]
@@ -2037,7 +2039,7 @@ def test_dsa_prefill_topk_gluon_long_row_uses_radix_path() -> None:
 def _dsa_visible_ranges(case: _DSACase, device: str) -> tuple[list[range], int]:
     if case.mode == "decode":
         assert case.visible_lens is not None
-        ranges = [range(0, int(visible_len)) for visible_len in case.visible_lens]
+        ranges = [range(int(visible_len)) for visible_len in case.visible_lens]
         return ranges, _round_up_to_page(max(case.visible_lens), 64)
 
     assert case.prefix_lens is not None

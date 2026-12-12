@@ -33,7 +33,7 @@ from utils import assert_no_triton_compile, compiled_kernels, is_cdna5
 if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
-from tokenspeed_kernel_amd.ops.gfx1250.transform.hadamard import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.transform.hadamard import (
     gluon_hadamard_transform_128_gfx1250,
 )
 

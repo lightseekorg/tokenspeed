@@ -168,14 +168,14 @@ def test_fused_router_matches_logits_path(experts: int, tokens: int) -> None:
     x = torch.randn(tokens, 4096, device="cuda").bfloat16()
     gate = (torch.randn(experts, 4096, device="cuda") * 0.05).bfloat16()
     bias = torch.randn(experts, device="cuda")
-    args = dict(
-        top_k=6,
-        score_function="sqrt_softplus",
-        selection_method="topk",
-        renormalize=True,
-        routed_scaling_factor=1.5,
-        correction_bias=bias,
-    )
+    args = {
+        "top_k": 6,
+        "score_function": "sqrt_softplus",
+        "selection_method": "topk",
+        "renormalize": True,
+        "routed_scaling_factor": 1.5,
+        "correction_bias": bias,
+    }
     try:
         weights, ids = moe_topk(None, hidden_states=x, gate_weight=gate, **args)
     except NoKernelFoundError:

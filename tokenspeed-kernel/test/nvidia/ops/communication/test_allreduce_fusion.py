@@ -125,7 +125,7 @@ def test_routes_follow_the_architecture(
     expected = ["LL", "LL", "BT", "BT", large_m_protocol, large_m_protocol]
     for routes in (profile.finalize_routes, profile.all_reduce_routes):
         assert [routes.select(m).protocol.name for m in rows] == expected
-    for m, protocol in zip(rows, expected):
+    for m, protocol in zip(rows, expected, strict=True):
         if protocol == "BT":
             tuning = profile.finalize_routes.select(m).preset
             collective = tuning.collective

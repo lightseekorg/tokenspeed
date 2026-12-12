@@ -37,7 +37,7 @@ from tokenspeed_kernel.numerics.torch.attention.kda import (
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.kda._triton.state_pages import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.kda._triton.state_pages import (
     _commit_state_pages_kernel,
     _verify_state_blocks_kernel,
     _verify_state_groups_kernel,
@@ -45,7 +45,7 @@ from tokenspeed_kernel.ops.attention.kda._triton.state_pages import (  # noqa: E
     verify_state_blocks,
     verify_state_groups,
 )
-from utils import assert_no_triton_compile  # noqa: E402
+from utils import assert_no_triton_compile
 
 
 def _two_slot_table(bs, *, generator, null_input_rows):
@@ -142,7 +142,7 @@ def test_a_group_off_the_gpu_keeps_its_own_resolve():
         live_pages_out=None,
         pad_page=-1,
     )
-    for table, page in zip((gpu, cpu), pages):
+    for table, page in zip((gpu, cpu), pages, strict=True):
         want = torch.full((6,), -1, dtype=torch.int32)
         want[:4] = torch_verify_state_blocks(table, batch_size=4).cpu()
         assert torch.equal(page.cpu(), want)
@@ -169,7 +169,7 @@ def test_grouped_resolve_matches_each_group_and_pads_the_graph_rows(
         live_pages_out=lives if live else None,
         pad_page=-1,
     )
-    for table, page, live_page in zip(tables, pages, lives):
+    for table, page, live_page in zip(tables, pages, lives, strict=True):
         want = torch.full((width,), -9, dtype=torch.int32, device="cuda")
         want[:padded_batch_size] = -1
         want[:batch_size] = torch_verify_state_blocks(table, batch_size=batch_size)

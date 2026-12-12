@@ -30,8 +30,8 @@ pytest.importorskip(
     reason="tokenspeed-kernel-amd is required for fused intermediate tests",
 )
 
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.packed_small import (  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.packed_small import (
     gluon_fp8_packed_small_activation_gfx950,
 )
 
@@ -46,13 +46,15 @@ def uses_reciprocal(groups):
 
 
 @gluon.jit
-def separate_activation(partials, output, rows, LIMIT: gl.constexpr, I: gl.constexpr):
+def separate_activation(
+    partials, output, rows, LIMIT: gl.constexpr, WIDTH: gl.constexpr
+):
     offsets = gl.program_id(0) * 256 + gl.arange(
         0, 256, gl.BlockedLayout([1], [64], [4], [0])
     )
-    row, col = offsets // I, offsets % I
-    gate = gl.load(partials + row * (2 * I) + col, row < rows, other=0.0)
-    up = gl.load(partials + row * (2 * I) + I + col, row < rows, other=0.0)
+    row, col = offsets // WIDTH, offsets % WIDTH
+    gate = gl.load(partials + row * (2 * WIDTH) + col, row < rows, other=0.0)
+    up = gl.load(partials + row * (2 * WIDTH) + WIDTH + col, row < rows, other=0.0)
     gate = gl.minimum(gate, LIMIT)
     up = gl.clamp(up, -LIMIT, LIMIT)
     activated = gate / (1.0 + gl.exp(-gate)) * up
@@ -158,7 +160,7 @@ def test_completion_matches_separate_and_graph(rows, width):
         partials[1].fill_(1.0e-14)
     bf16 = torch.empty((rows, width), device="cuda", dtype=torch.bfloat16)
     separate_activation[((rows * width + 255) // 256,)](
-        partials, bf16, rows, LIMIT=7.0, I=width, num_warps=4
+        partials, bf16, rows, LIMIT=7.0, WIDTH=width, num_warps=4
     )
     expected_q, expected_s = shared(bf16)
     actual_q, actual_s = torch.empty_like(expected_q), torch.empty_like(expected_s)
@@ -184,7 +186,7 @@ def test_completion_matches_separate_and_graph(rows, width):
         fused()
     partials.mul_(0.5)
     separate_activation[((rows * width + 255) // 256,)](
-        partials, bf16, rows, LIMIT=7.0, I=width, num_warps=4
+        partials, bf16, rows, LIMIT=7.0, WIDTH=width, num_warps=4
     )
     expected_q, expected_s = shared(bf16)
     graph.replay()

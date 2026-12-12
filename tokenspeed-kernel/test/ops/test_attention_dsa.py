@@ -661,21 +661,21 @@ def test_dsa_lse_partials_reconstruct_full_attention(packed, degree):
     slots[0, :4] = torch.tensor([64, 65, 128, 193], device="cuda")
     slots[1, :1] = 70
     # Third row and some ranks have no candidates.
-    kwargs = dict(
-        q=query,
-        kv_cache=None if packed else dense,
-        sparse_kv_cache=sparse,
-        topk_lens=None,
-        max_seqlen_k=256,
-        qk_nope_head_dim=128,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        softmax_scale=576**-0.5,
-        page_size=64,
-        return_lse=True,
-        solution="triton",
-        slot_order="selection",
-    )
+    kwargs = {
+        "q": query,
+        "kv_cache": None if packed else dense,
+        "sparse_kv_cache": sparse,
+        "topk_lens": None,
+        "max_seqlen_k": 256,
+        "qk_nope_head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "softmax_scale": 576**-0.5,
+        "page_size": 64,
+        "return_lse": True,
+        "solution": "triton",
+        "slot_order": "selection",
+    }
     reference, ref_lse = dsa_decode(topk_slots=slots, **kwargs)
     assert reference.dtype == query.dtype
     complete = dsa_decode(topk_slots=slots, **dict(kwargs, return_lse=False))
@@ -761,13 +761,13 @@ def test_dsa_sharded_index_candidates_global_windows(device, degree):
         owned = (table - 1) % degree == rank
         local_table = torch.where(owned, (table - 1) // degree + 1, -1)
         args = (q, weights, local, local_table, query_requests, causal_lens)
-        kwargs = dict(
-            page_size=page_size,
-            topk=topk,
-            softmax_scale=0.1,
-            initial_tokens=4,
-            local_tokens=8,
-        )
+        kwargs = {
+            "page_size": page_size,
+            "topk": topk,
+            "softmax_scale": 0.1,
+            "initial_tokens": 4,
+            "local_tokens": 8,
+        }
         offsets, scores = triton_dsa_index_candidates(*args, **kwargs)
         valid = offsets >= 0
         assert not valid.all()
@@ -1188,14 +1188,14 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
     cache, _ = _pack_index_k_cache(
         torch.randn(11 * page_size, 128, device=device), page_size
     )
-    kwargs = dict(
-        page_size=page_size,
-        topk=512,
-        softmax_scale=0.1,
-        initial_tokens=4,
-        local_tokens=8,
-        solution=None,
-    )
+    kwargs = {
+        "page_size": page_size,
+        "topk": 512,
+        "softmax_scale": 0.1,
+        "initial_tokens": 4,
+        "local_tokens": 8,
+        "solution": None,
+    }
 
     def plan():
         return plan_dsa_index_candidates(
@@ -1361,23 +1361,23 @@ def test_dsa_tensor_core_tiles(
     # An all-invalid row can have a positive live length.
     slots[3].fill_(-1)
     scale = (rank + rope_dim) ** -0.5
-    kwargs = dict(
-        q=query,
-        kv_cache=None if packed else torch.cat((latent, rope), dim=-1),
-        sparse_kv_cache=sparse,
-        topk_slots=slots,
-        topk_lens=lengths,
-        max_seqlen_k=width,
-        qk_nope_head_dim=128,
-        kv_lora_rank=rank,
-        qk_rope_head_dim=rope_dim,
-        softmax_scale=scale,
-        k_scale=0.7,
-        page_size=64,
-        return_lse=True,
-        solution="triton",
-        slot_order="selection",
-    )
+    kwargs = {
+        "q": query,
+        "kv_cache": None if packed else torch.cat((latent, rope), dim=-1),
+        "sparse_kv_cache": sparse,
+        "topk_slots": slots,
+        "topk_lens": lengths,
+        "max_seqlen_k": width,
+        "qk_nope_head_dim": 128,
+        "kv_lora_rank": rank,
+        "qk_rope_head_dim": rope_dim,
+        "softmax_scale": scale,
+        "k_scale": 0.7,
+        "page_size": 64,
+        "return_lse": True,
+        "solution": "triton",
+        "slot_order": "selection",
+    }
     supplied_out = torch.empty(
         heads, tokens, rank, device=device, dtype=torch.bfloat16
     ).transpose(0, 1)
@@ -1583,18 +1583,18 @@ def _token_major(q):
 
 
 def _records_kwargs(cache, slots, lengths):
-    return dict(
-        kv_cache=cache,
-        topk_slots=slots,
-        topk_lens=lengths,
-        qk_nope_head_dim=128,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        softmax_scale=_RECORDS_SCALE,
-        page_size=64,
-        solution="triton",
-        slot_order="selection",
-    )
+    return {
+        "kv_cache": cache,
+        "topk_slots": slots,
+        "topk_lens": lengths,
+        "qk_nope_head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "softmax_scale": _RECORDS_SCALE,
+        "page_size": 64,
+        "solution": "triton",
+        "slot_order": "selection",
+    }
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")

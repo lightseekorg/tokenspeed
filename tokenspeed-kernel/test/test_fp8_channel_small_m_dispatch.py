@@ -104,7 +104,7 @@ def _recording_kernels(monkeypatch, calls):
         kernel = select(*args, **kwargs)
 
         def run(A, B, A_scales, B_scales, out_dtype, **extra):
-            calls.append(dict(kernel=kernel.name, A=A, A_scales=A_scales))
+            calls.append({"kernel": kernel.name, "A": A, "A_scales": A_scales})
             return torch.zeros(A.shape[0], B.shape[1], dtype=out_dtype)
 
         return SelectedKernel(kernel.name, run)
@@ -213,7 +213,7 @@ class _LaunchRecorder:
 
     def __getitem__(self, grid):
         def launch(*args, **kwargs):
-            self.launches.append(dict(grid=grid, args=args, kwargs=kwargs))
+            self.launches.append({"grid": grid, "args": args, "kwargs": kwargs})
 
         return launch
 

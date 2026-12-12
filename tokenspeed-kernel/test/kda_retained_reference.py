@@ -153,23 +153,23 @@ def make_case(
         history,
         starts,
     )
-    return dict(
-        raw=raw,
-        conv=conv,
+    return {
+        "raw": raw,
+        "conv": conv,
         # The pages' taps before any round: a decode commit leaves them.
-        initial_conv=conv.clone(),
-        state=state,
-        reads=reads,
-        records=records,
-        weights=torch.randn(channels, 4, device="cuda", dtype=dtype) * 0.1,
-        gate=torch.randn(tokens, heads * dim, device="cuda", dtype=dtype) * 0.2,
-        beta=torch.randn(tokens, heads, device="cuda", dtype=dtype),
-        a=torch.randn(heads, device="cuda") * 0.1,
-        bias=torch.randn(heads * dim, device="cuda") * 0.1,
-        heads=heads,
-        width=width,
-        lower_bound=lower_bound,
-    )
+        "initial_conv": conv.clone(),
+        "state": state,
+        "reads": reads,
+        "records": records,
+        "weights": torch.randn(channels, 4, device="cuda", dtype=dtype) * 0.1,
+        "gate": torch.randn(tokens, heads * dim, device="cuda", dtype=dtype) * 0.2,
+        "beta": torch.randn(tokens, heads, device="cuda", dtype=dtype),
+        "a": torch.randn(heads, device="cuda") * 0.1,
+        "bias": torch.randn(heads * dim, device="cuda") * 0.1,
+        "heads": heads,
+        "width": width,
+        "lower_bound": lower_bound,
+    }
 
 
 # One layer's (descriptor, group index, scratch) per layout, kept for graph capture.
@@ -281,6 +281,7 @@ def check_fused_retained_append(
     for target, reference_field in zip(
         (history.correction, history.key, history.decay),
         (reference_history.correction, reference_history.key, reference_history.decay),
+        strict=True,
     ):
         prefix = torch.randn(
             pages.numel(), heads, accepted, dim, device="cuda", generator=generator
@@ -372,11 +373,13 @@ def check_fused_retained_append(
                 x["mixed_qkv"][begin : begin + width].to(records.qkv_ring.rows.dtype),
             )
     for actual, before in zip(
-        (x["state_pool"], x["conv_states"], retained_slot_state(history)), initial
+        (x["state_pool"], x["conv_states"], retained_slot_state(history)),
+        initial,
+        strict=True,
     ):
         torch.testing.assert_close(actual, before, atol=0, rtol=0)
     for field, before in zip(
-        (history.correction, history.key, history.decay), prefix_before
+        (history.correction, history.key, history.decay), prefix_before, strict=True
     ):
         torch.testing.assert_close(field[:, :, :accepted], before, atol=0, rtol=0)
     candidates = [
@@ -400,7 +403,7 @@ def check_fused_retained_append(
     ]
     torch.testing.assert_close(x["state_pool"], initial[0], atol=0, rtol=0)
     for field, before in zip(
-        (history.correction, history.key, history.decay), candidates
+        (history.correction, history.key, history.decay), candidates, strict=True
     ):
         torch.testing.assert_close(field, before, atol=0, rtol=0)
 
@@ -411,7 +414,7 @@ def reference(case):
     starts = records.query_start_loc.tolist()
     output = torch.zeros(case["raw"].shape[0], heads, 128, device="cuda")
     states, windows = [], []
-    for row, (begin, end) in enumerate(zip(starts[:-1], starts[1:])):
+    for row, (begin, end) in enumerate(zip(starts[:-1], starts[1:], strict=True)):
         page = int(case["reads"][row])
         running = endpoint(case["state"][page], records.history, row)
         # A seeded ring, not the page, holds a decoding request's taps.

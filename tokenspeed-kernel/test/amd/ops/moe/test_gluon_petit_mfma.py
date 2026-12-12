@@ -22,14 +22,15 @@
 
 import pytest
 import torch
+from tokenspeed_kernel._triton import gl as l
+from tokenspeed_kernel._triton import gluon as g
 from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
 
 load_petit_kernel()
 
-from lib.gemm.rocm.cdna4_ops import scaled_mfma_tile
-from lib.gemm.rocm.intrinsics import _native_call
-from tokenspeed_kernel._triton import gl as l
-from tokenspeed_kernel._triton import gluon as g
+# load_petit_kernel() adds vendored gluon_petit `lib` to sys.path.
+from lib.gemm.rocm.cdna4_ops import scaled_mfma_tile  # noqa: E402
+from lib.gemm.rocm.intrinsics import _native_call  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -68,7 +69,7 @@ def mma_scale_m16n16k128_fp4_fp4_f32(
 
 
 @g.jit
-def ScaledMxFp4Mfma(
+def scaled_mxfp4_mfma(
     opsel_a: l.constexpr, opsel_b: l.constexpr, a, scale_a, b, scale_b, acc
 ):
     # The native dispatch lambdas specialize both immediate selectors.
@@ -100,7 +101,7 @@ def _native_reference(acc, w, x, sx, sw, M: l.constexpr, N: l.constexpr):
             for m in l.static_range(M):
                 i: l.constexpr
                 i = n * M + m
-                result = ScaledMxFp4Mfma(
+                result = scaled_mxfp4_mfma(
                     2 * k + (n & 1),
                     2 * k + (m & 1),
                     w[k][n],

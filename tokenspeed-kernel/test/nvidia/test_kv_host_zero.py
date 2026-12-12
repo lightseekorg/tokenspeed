@@ -29,8 +29,8 @@ from utils import is_nvidia
 if not is_nvidia():
     pytest.skip("NVIDIA GPU required", allow_module_level=True)
 
-from cutlass import cute  # noqa: E402
-from tokenspeed_kernel.ops.kvcache import zero_byte_ranges  # noqa: E402
+from cutlass import cute
+from tokenspeed_kernel.ops.kvcache import zero_byte_ranges
 
 
 @pytest.mark.parametrize("extra_ranges", [0, 60])
@@ -93,8 +93,10 @@ def test_host_metadata_is_not_captured_as_temporary_cpu_storage():
     host = torch.full((32,), 173, dtype=torch.uint8, pin_memory=True)
     zero_byte_ranges(host, [(1, 3)], device="cuda")
     torch.cuda.synchronize()
-    with torch.cuda.graph(torch.cuda.CUDAGraph()):
-        # Metadata is rebuilt by the scheduler before model graph replay.
-        # Do not embed a temporary pinned CPU table in a replayable graph.
-        with pytest.raises(RuntimeError, match="outside CUDA graph capture"):
-            zero_byte_ranges(host, [(7, 3)], device="cuda")
+    # Metadata is rebuilt by the scheduler before model graph replay.
+    # Do not embed a temporary pinned CPU table in a replayable graph.
+    with (
+        torch.cuda.graph(torch.cuda.CUDAGraph()),
+        pytest.raises(RuntimeError, match="outside CUDA graph capture"),
+    ):
+        zero_byte_ranges(host, [(7, 3)], device="cuda")

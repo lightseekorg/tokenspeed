@@ -58,24 +58,24 @@ def test_common_weight_processing_prepares_every_deepep_solution(
 
     def prepare(**kwargs):
         assert events == ["weights"]
-        assert kwargs == dict(
-            group=group,
-            hidden_size=2048,
-            num_experts=64,
-            deepep_mode=mode,
-            max_dispatch_tokens_per_rank=capacity,
-        )
+        assert kwargs == {
+            "group": group,
+            "hidden_size": 2048,
+            "num_experts": 64,
+            "deepep_mode": mode,
+            "max_dispatch_tokens_per_rank": capacity,
+        }
         events.append("buffer")
 
     monkeypatch.setattr(deep_ep, "prepare_deepep_buffer", prepare)
-    plan = dict(
-        a2a_backend="deepep",
-        solution=solution,
-        weight_preprocessor=preprocess,
-        process_group=group,
-        deepep_mode=mode,
-        deepep_low_latency_max_num_tokens_per_gpu=capacity,
-    )
+    plan = {
+        "a2a_backend": "deepep",
+        "solution": solution,
+        "weight_preprocessor": preprocess,
+        "process_group": group,
+        "deepep_mode": mode,
+        "deepep_low_latency_max_num_tokens_per_gpu": capacity,
+    }
     assert moe.moe_process_weights(plan, weights) is state
     assert events == ["weights", "buffer"]
     assert "_deepep_dispatcher" not in plan
@@ -90,7 +90,7 @@ def test_non_deepep_plans_do_not_prepare_a_buffer(
     monkeypatch.setattr(deep_ep, "prepare_deepep_buffer", prepare)
     result = object()
     preprocessor = mock.Mock(return_value=result) if with_preprocessor else None
-    plan = dict(a2a_backend=backend, weight_preprocessor=preprocessor)
+    plan = {"a2a_backend": backend, "weight_preprocessor": preprocessor}
     # No communication geometry is required for ordinary plans.
     weights = object()
     assert moe.moe_process_weights(plan, weights) is (
@@ -105,13 +105,13 @@ def test_deepep_prepares_even_without_a_weight_preprocessor(monkeypatch):
     prepare = mock.Mock()
     monkeypatch.setattr(deep_ep, "prepare_deepep_buffer", prepare)
     group = object()
-    plan = dict(
-        a2a_backend="deepep",
-        weight_preprocessor=None,
-        process_group=group,
-        deepep_mode="auto",
-        deepep_low_latency_max_num_tokens_per_gpu=32,
-    )
+    plan = {
+        "a2a_backend": "deepep",
+        "weight_preprocessor": None,
+        "process_group": group,
+        "deepep_mode": "auto",
+        "deepep_low_latency_max_num_tokens_per_gpu": 32,
+    }
     assert (
         moe.moe_process_weights(
             plan, SimpleNamespace(hidden_size=3584, num_experts=896)
@@ -130,10 +130,10 @@ def test_deepep_prepares_even_without_a_weight_preprocessor(monkeypatch):
 def test_failed_weight_processing_does_not_start_buffer_collectives(monkeypatch):
     prepare = mock.Mock()
     monkeypatch.setattr(deep_ep, "prepare_deepep_buffer", prepare)
-    plan = dict(
-        a2a_backend="deepep",
-        weight_preprocessor=mock.Mock(side_effect=RuntimeError("bad weights")),
-    )
+    plan = {
+        "a2a_backend": "deepep",
+        "weight_preprocessor": mock.Mock(side_effect=RuntimeError("bad weights")),
+    }
     with pytest.raises(RuntimeError, match="bad weights"):
         moe.moe_process_weights(plan, SimpleNamespace(hidden_size=2048, num_experts=64))
     prepare.assert_not_called()
@@ -197,13 +197,13 @@ def test_prepare_allocates_once_and_runtime_dispatcher_reuses_it(
 ):
     group = SimpleNamespace(size=lambda: 4)
     capacity = None if mode == "normal" else 256
-    arguments = dict(
-        group=group,
-        hidden_size=2048,
-        num_experts=64,
-        deepep_mode=mode,
-        max_dispatch_tokens_per_rank=capacity,
-    )
+    arguments = {
+        "group": group,
+        "hidden_size": 2048,
+        "num_experts": 64,
+        "deepep_mode": mode,
+        "max_dispatch_tokens_per_rank": capacity,
+    }
     deep_ep.prepare_deepep_buffer(**arguments)
     deep_ep.prepare_deepep_buffer(**arguments)
     assert len(buffer_allocations) == 1
@@ -245,13 +245,13 @@ def test_prepare_allocates_once_and_runtime_dispatcher_reuses_it(
 def test_prepare_preserves_buffer_compatibility_checks(
     buffer_allocations, overrides, match
 ):
-    kwargs = dict(
-        group=SimpleNamespace(size=lambda: 4),
-        hidden_size=2048,
-        num_experts=64,
-        deepep_mode="auto",
-        max_dispatch_tokens_per_rank=256,
-    )
+    kwargs = {
+        "group": SimpleNamespace(size=lambda: 4),
+        "hidden_size": 2048,
+        "num_experts": 64,
+        "deepep_mode": "auto",
+        "max_dispatch_tokens_per_rank": 256,
+    }
     deep_ep.prepare_deepep_buffer(**kwargs)
     kwargs.update(overrides)
     with pytest.raises(ValueError, match=match):
@@ -286,13 +286,13 @@ def test_prepare_rejects_invalid_low_latency_capacity(monkeypatch, mode, capacit
 def test_invalid_geometry_fails_before_allocation(monkeypatch, override, message):
     acquire = mock.Mock()
     monkeypatch.setattr(deep_ep.DeepEPBuffer, "get_deepep_buffer", acquire)
-    arguments = dict(
-        group=object(),
-        hidden_size=2048,
-        num_experts=64,
-        deepep_mode="normal",
-        max_dispatch_tokens_per_rank=None,
-    )
+    arguments = {
+        "group": object(),
+        "hidden_size": 2048,
+        "num_experts": 64,
+        "deepep_mode": "normal",
+        "max_dispatch_tokens_per_rank": None,
+    }
     arguments.update(override)
     with pytest.raises(ValueError, match=message):
         deep_ep.prepare_deepep_buffer(**arguments)

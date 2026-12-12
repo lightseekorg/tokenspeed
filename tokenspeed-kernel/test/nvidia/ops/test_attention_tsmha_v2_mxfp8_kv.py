@@ -145,12 +145,12 @@ def _queries(batch, rows, mode, device, seed):
     q = torch.randn(total, NUM_Q_HEADS, HEAD_DIM, device=device, generator=gen)
     rel = 0.5 * torch.randn(total, NUM_Q_HEADS, EXTENT, device=device, generator=gen)
     tau = 1 + 0.25 * torch.rand(total, device=device, generator=gen)
-    kwargs = dict(
-        q=q.to(torch.bfloat16),
-        rel_logits=rel.to(torch.bfloat16),
-        tau=tau,
-        softmax_scale=SCALE,
-    )
+    kwargs = {
+        "q": q.to(torch.bfloat16),
+        "rel_logits": rel.to(torch.bfloat16),
+        "tau": tau,
+        "softmax_scale": SCALE,
+    }
     if mode == "fp32":
         kwargs.update(output_dtype=torch.float32, return_lse=True, gate=None, sink=None)
     else:
@@ -298,7 +298,9 @@ def test_mxfp8_kv_cuda_graph_replay(device, require) -> None:
         out = rel_mha_decode_with_kvcache(**kwargs)
     # New queries, shorter requests and requantized pages.
     fresh = _mxfp8_cache(kv_lens, device, 5)
-    for dst, src in zip((k_cache, v_cache, k_scale, v_scale, table), fresh):
+    for dst, src in zip(
+        (k_cache, v_cache, k_scale, v_scale, table), fresh, strict=True
+    ):
         dst.copy_(src)
     for name in ("q", "rel_logits", "tau", "gate", "sink"):
         kwargs[name].copy_(_queries(len(kv_lens), rows, "gated_bf16", device, 6)[name])

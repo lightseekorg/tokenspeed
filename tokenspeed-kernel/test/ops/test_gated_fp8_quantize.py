@@ -109,7 +109,7 @@ def test_gated_fp8_cuda_graph_uses_updated_inputs(normalize):
     x = torch.randn(64, 20 * 96, device="cuda", dtype=torch.bfloat16)
     gate = torch.randn_like(x)
     weight = torch.randn(96, device="cuda", dtype=torch.bfloat16) if normalize else None
-    kwargs = dict(norm_weight=weight, eps=1e-6, enable_pdl=pdl_enabled())
+    kwargs = {"norm_weight": weight, "eps": 1e-6, "enable_pdl": pdl_enabled()}
     quantize_fp8_with_gate(x, gate, **kwargs)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

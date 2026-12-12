@@ -31,17 +31,17 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from block_quantize_helpers import (  # noqa: E402
+from block_quantize_helpers import (
     triton_block_quantize,
     triton_block_quantize_values,
 )
-from tokenspeed_kernel.ops.moe._triton.block_scaled import _expert_mm  # noqa: E402
-from tokenspeed_kernel.ops.moe._triton.common import _routing  # noqa: E402
-from tokenspeed_kernel.ops.moe.block_scaled import (  # noqa: E402
+from tokenspeed_kernel.ops.moe._triton.block_scaled import _expert_mm
+from tokenspeed_kernel.ops.moe._triton.common import _routing
+from tokenspeed_kernel.ops.moe.block_scaled import (
     block_scaled_moe_routes,
     block_scaled_moe_routes_plan,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
     gluon_block_scaled_moe_routes_mm_gfx950,
 )
 
@@ -209,15 +209,15 @@ def test_registered_routes_preserve_bf16_boundaries(fmt, tokens, hidden, interme
     ids = torch.tensor([[10, 13], [11, 10]], device="cuda", dtype=torch.int32)
     ids = ids.repeat((tokens + 1) // 2, 1)[:tokens].contiguous()
     args = (x, *w13, *w2, weights, ids)
-    kwargs = dict(
-        experts=14,
-        expert_start=10,
-        gate_cap=4.0,
-        up_cap=25.0,
-        zero_remote_routes=True,
-        fold_slots=False,
-        fold_into=None,
-    )
+    kwargs = {
+        "experts": 14,
+        "expert_start": 10,
+        "gate_cap": 4.0,
+        "up_cap": 25.0,
+        "zero_remote_routes": True,
+        "fold_slots": False,
+        "fold_into": None,
+    }
 
     def routes(solution):
         # Both solutions read the experts in their loaded layout.

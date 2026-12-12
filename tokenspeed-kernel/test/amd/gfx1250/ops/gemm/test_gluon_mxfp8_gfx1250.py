@@ -32,10 +32,8 @@ if not is_cdna5():
     )
 
 
-from tokenspeed_kernel_amd.ops.gfx1250.gemm.mxfp8 import (  # noqa: E402
-    decode_mm as mxfp8_mm,
-)
-from tokenspeed_kernel_amd.ops.gfx1250.gemm.mxfp8 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.gemm.mxfp8 import decode_mm as mxfp8_mm
+from tokenspeed_kernel_amd.ops.gfx1250.gemm.mxfp8 import (
     launch_gluon_mm_fp8_blockscale_gfx1250,
     launch_gluon_mm_mxfp8_ue8m0_gfx1250,
 )

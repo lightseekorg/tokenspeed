@@ -197,7 +197,7 @@ def _check_across_gpus(rank, world_size, device, fmt, group, width):
 
     def sequence():
         outputs = []
-        for index, (values, residual) in enumerate(zip(inputs, residuals)):
+        for index, (values, residual) in enumerate(zip(inputs, residuals, strict=True)):
             outputs.append(state.run(values, residual, weight, EPS))
             if index == 2:
                 # Another collective on the group in between.
@@ -206,7 +206,7 @@ def _check_across_gpus(rank, world_size, device, fmt, group, width):
 
     def check(outputs, step):
         assert torch.all(outputs.pop(3) == world_size * (world_size + 1) / 2)
-        for rows, residual, out in zip(rows_sequence, residuals, outputs):
+        for rows, residual, out in zip(rows_sequence, residuals, outputs, strict=True):
             partials = _partials(world_size, rows, width, step, device)
             _assert_matches(out, partials, residual, weight, fmt, group)
 
@@ -218,7 +218,7 @@ def _check_across_gpus(rank, world_size, device, fmt, group, width):
     with torch.cuda.graph(graph):
         outputs = sequence()
     for step in range(1, 4):
-        for rows, values in zip(rows_sequence, inputs):
+        for rows, values in zip(rows_sequence, inputs, strict=True):
             values.copy_(_partials(world_size, rows, width, step, device)[rank])
         # A late rank finds its peers' rows already waiting, and its own
         # rows reach peers still polling.
@@ -365,7 +365,7 @@ def _check_moe_combine(state, rank, world_size, device, width, weight):
                     fp8_scales_out=scales,
                 )
             outputs[name] = (*out, codes, scales)
-        for want, got in zip(outputs["separate"], outputs["folded"]):
+        for want, got in zip(outputs["separate"], outputs["folded"], strict=True):
             if want is None:
                 assert got is None
             elif want.dtype == torch.float8_e4m3fn:

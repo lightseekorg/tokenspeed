@@ -39,7 +39,6 @@ from tokenspeed_kernel.ops.residual import (
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture
-from tokenspeed_kernel.registry import KernelRegistry
 from utils import assert_no_triton_compile, is_cdna4
 
 pytestmark = pytest.mark.skipif(
@@ -1151,14 +1150,14 @@ def test_fused_cute_graphs_share_ordered_generations(has_inject):
         counters.append(count)
     assert counters[0].data_ptr() == counters[1].data_ptr()
     for _ in range(5):
-        for stream, graph in zip(streams, graphs):
+        for stream, graph in zip(streams, graphs, strict=True):
             with torch.cuda.stream(stream):
                 graph.replay()
             # The shared persistent epochs require an ordering edge between
             # streams, matching the runtime's single model execution lane.
             stream.synchronize()
     torch.cuda.synchronize()
-    for results, refs in zip(outputs, expected):
+    for results, refs in zip(outputs, expected, strict=True):
         torch.testing.assert_close(results, refs, rtol=0.04, atol=0.04)
     counter = counters[0]
     assert counter[:clusters].cpu().tolist() == [generation + 30] * clusters
@@ -1180,7 +1179,7 @@ def test_fused_cluster_mix_is_deterministic(rows, dtype):
     tolerance = 0.04 if dtype == torch.bfloat16 else 0.008
     torch.testing.assert_close(outputs[0], expected, rtol=tolerance, atol=tolerance)
     for result in outputs[1:]:
-        for got, want in zip(result, outputs[0]):
+        for got, want in zip(result, outputs[0], strict=True):
             assert torch.equal(got, want)
 
 

@@ -61,32 +61,32 @@ def make_case(*, batch, tokens, dtype, state_dtype, tree, strided, heads, vheads
     ancestors = None
     if tree:
         masks = []
-        for request in range(batch):
+        for _request in range(batch):
             row = []
             for node in range(tokens):
                 parent = (node - 1) // 2 if node and node != 7 else -1
                 row.append((1 << node) | (row[parent] if parent >= 0 else 0))
             masks.append(row)
         ancestors = torch.tensor(masks, device="cuda", dtype=torch.int64)
-    return dict(
-        q=q,
-        k=k,
-        v=v,
-        a=a,
-        b=b,
-        A_log=rand(vheads, dtype=torch.float32),
-        dt_bias=rand(vheads, dtype=torch.float32),
-        initial_state=state,
-        initial_state_indices=indices,
-        scale=128**-0.5,
-        disable_state_update=True,
-        use_qk_l2norm=True,
-        intermediate_states_buffer=None,
-        output_state_indices=None,
-        output_state=None,
-        tree_ancestors=ancestors,
-        replay_payload=None,
-    )
+    return {
+        "q": q,
+        "k": k,
+        "v": v,
+        "a": a,
+        "b": b,
+        "A_log": rand(vheads, dtype=torch.float32),
+        "dt_bias": rand(vheads, dtype=torch.float32),
+        "initial_state": state,
+        "initial_state_indices": indices,
+        "scale": 128**-0.5,
+        "disable_state_update": True,
+        "use_qk_l2norm": True,
+        "intermediate_states_buffer": None,
+        "output_state_indices": None,
+        "output_state": None,
+        "tree_ancestors": ancestors,
+        "replay_payload": None,
+    }
 
 
 def recurrence(case):
@@ -831,7 +831,9 @@ def test_verify_kernel_warmup_preserves_inputs(tokens, solution):
     with kernel_warmup(enabled=True):
         actual = gdn_decode_mtp(**case, solution=solution, pending_replay=None)
     torch.testing.assert_close(actual.double(), expected, atol=1e-4, rtol=2**-7)
-    assert all(torch.equal(value, saved) for value, saved in zip(tensors, before))
+    assert all(
+        torch.equal(value, saved) for value, saved in zip(tensors, before, strict=True)
+    )
 
 
 @pytest.mark.parametrize("warmup_batch", [6, 1])
@@ -852,21 +854,23 @@ def test_general_verify_warmup_covers_batch_changes(warmup_batch, tokens):
     before = pool.clone()
 
     def inputs(batch):
-        return dict(
-            q=torch.randn(batch, tokens, 2, 32, device="cuda", dtype=torch.bfloat16),
-            k=torch.randn(batch, tokens, 2, 32, device="cuda", dtype=torch.bfloat16),
-            v=torch.randn(batch, tokens, 4, 24, device="cuda", dtype=torch.bfloat16),
-            a=torch.zeros(batch, tokens, 4, device="cuda", dtype=torch.bfloat16),
-            b=torch.zeros(batch, tokens, 4, device="cuda", dtype=torch.bfloat16),
-            A_log=torch.zeros(4, device="cuda", dtype=torch.float32),
-            dt_bias=torch.zeros(4, device="cuda", dtype=torch.float32),
-            initial_state=pool,
-            initial_state_indices=torch.ones(batch, device="cuda", dtype=torch.int32),
-            scale=32**-0.5,
-            use_qk_l2norm=True,
-            disable_state_update=True,
-            tree_ancestors=None,
-        )
+        return {
+            "q": torch.randn(batch, tokens, 2, 32, device="cuda", dtype=torch.bfloat16),
+            "k": torch.randn(batch, tokens, 2, 32, device="cuda", dtype=torch.bfloat16),
+            "v": torch.randn(batch, tokens, 4, 24, device="cuda", dtype=torch.bfloat16),
+            "a": torch.zeros(batch, tokens, 4, device="cuda", dtype=torch.bfloat16),
+            "b": torch.zeros(batch, tokens, 4, device="cuda", dtype=torch.bfloat16),
+            "A_log": torch.zeros(4, device="cuda", dtype=torch.float32),
+            "dt_bias": torch.zeros(4, device="cuda", dtype=torch.float32),
+            "initial_state": pool,
+            "initial_state_indices": torch.ones(
+                batch, device="cuda", dtype=torch.int32
+            ),
+            "scale": 32**-0.5,
+            "use_qk_l2norm": True,
+            "disable_state_update": True,
+            "tree_ancestors": None,
+        }
 
     with kernel_warmup(enabled=True):
         actual = gdn_decode_mtp(**inputs(warmup_batch), pending_replay=None)

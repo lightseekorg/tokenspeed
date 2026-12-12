@@ -30,10 +30,10 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.communication.iris import (  # noqa: E402
+from tokenspeed_kernel.ops.communication.iris import (
     fp8_group_quantize_into,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.heads import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.heads import (
     gluon_bmm_a16w16_heads_gfx950,
     launch_gluon_bmm_a16w16_heads_gfx950,
 )

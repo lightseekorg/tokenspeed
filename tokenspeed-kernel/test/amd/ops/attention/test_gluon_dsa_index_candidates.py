@@ -164,17 +164,17 @@ def test_gluon_owned_page_scorer_is_default_and_matches_reference(heads, group, 
         is None
     )
 
-    kwargs = dict(
-        page_size=PAGE_SIZE,
-        topk=topk,
-        softmax_scale=scale,
-        initial_tokens=0,
-        local_tokens=0,
-        solution=None,
-        pages=pages,
-        q_scales=q_scales,
-        query_group_size=group,
-    )
+    kwargs = {
+        "page_size": PAGE_SIZE,
+        "topk": topk,
+        "softmax_scale": scale,
+        "initial_tokens": 0,
+        "local_tokens": 0,
+        "solution": None,
+        "pages": pages,
+        "q_scales": q_scales,
+        "query_group_size": group,
+    }
     rows = requests.numel()
     # The head weights as a slice of a fused key and head-weight projection.
     fused = torch.randn(rows, HEAD_DIM + heads, device=device)

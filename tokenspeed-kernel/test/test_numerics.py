@@ -365,6 +365,7 @@ def test_verification_uses_signature_with_compatible_reference(fresh_registry) -
 
 
 class TestNumericsVerification:
+    @staticmethod
     def _get_verifiable_specs(
         dtype: torch.dtype, dtype_role: str, family: str | None = None
     ) -> list[KernelSpec]:

@@ -57,8 +57,8 @@ def _inputs(device, lengths, *, heads=HEADS):
 
 def _actual(inputs, state, bounds, cpu, layout, plan=None, plan_layer=0):
     return kda_paged_prefill(
-        capacity=None,
         *inputs,
+        capacity=None,
         initial_state=state,
         cu_seqlens=bounds,
         cu_seqlens_cpu=cpu,

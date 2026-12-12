@@ -28,12 +28,12 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.residual import (  # noqa: E402
+from tokenspeed_kernel.ops.residual import (
     gated_residual_mix,
     pad_gated_residual_projection_weight,
 )
-from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950 import hyperconnection  # noqa: E402
+from tokenspeed_kernel.profiling import ShapeCapture
+from tokenspeed_kernel_amd.ops.gfx950 import hyperconnection
 
 HC_COUNT = 4
 HIDDEN_SIZE = 2560
@@ -231,9 +231,11 @@ def test_mix_workspace_is_not_first_created_under_capture(monkeypatch):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
-    with pytest.raises(RuntimeError, match="run this row count eagerly"):
-        with torch.cuda.graph(graph, stream=stream):
-            _mix(inputs, "gluon_hyperconnection_mix_gfx950")
+    with (
+        pytest.raises(RuntimeError, match="run this row count eagerly"),
+        torch.cuda.graph(graph, stream=stream),
+    ):
+        _mix(inputs, "gluon_hyperconnection_mix_gfx950")
     assert hyperconnection._workspaces == {}
 
 

@@ -95,13 +95,13 @@ def test_only_communication_allocations_escape_weight_discard(
         communication.append(tracker.allocate(17))
 
     monkeypatch.setattr(deep_ep, "prepare_deepep_buffer", prepare)
-    plan = dict(
-        a2a_backend="deepep",
-        weight_preprocessor=preprocess,
-        process_group=object(),
-        deepep_mode="low_latency",
-        deepep_low_latency_max_num_tokens_per_gpu=32,
-    )
+    plan = {
+        "a2a_backend": "deepep",
+        "weight_preprocessor": preprocess,
+        "process_group": object(),
+        "deepep_mode": "low_latency",
+        "deepep_low_latency_max_num_tokens_per_gpu": 32,
+    }
 
     def initialize(operation):
         with tracker.resident():
@@ -129,13 +129,13 @@ def test_native_preparation_failure_restores_weight_allocator(monkeypatch):
         raise RuntimeError("native preparation failed")
 
     monkeypatch.setattr(deep_ep, "prepare_deepep_buffer", prepare)
-    plan = dict(
-        a2a_backend="deepep",
-        weight_preprocessor=None,
-        process_group=object(),
-        deepep_mode="low_latency",
-        deepep_low_latency_max_num_tokens_per_gpu=32,
-    )
+    plan = {
+        "a2a_backend": "deepep",
+        "weight_preprocessor": None,
+        "process_group": object(),
+        "deepep_mode": "low_latency",
+        "deepep_low_latency_max_num_tokens_per_gpu": 32,
+    }
 
     def initialize(operation):
         with tracker.resident():
@@ -154,13 +154,13 @@ def test_preparation_can_be_deferred_until_weights_finish_loading(monkeypatch):
     monkeypatch.setattr(
         deep_ep, "prepare_deepep_buffer", lambda **kwargs: prepared.append(kwargs)
     )
-    plan = dict(
-        a2a_backend="deepep",
-        weight_preprocessor=None,
-        process_group=object(),
-        deepep_mode="normal",
-        deepep_low_latency_max_num_tokens_per_gpu=32,
-    )
+    plan = {
+        "a2a_backend": "deepep",
+        "weight_preprocessor": None,
+        "process_group": object(),
+        "deepep_mode": "normal",
+        "deepep_low_latency_max_num_tokens_per_gpu": 32,
+    }
     moe.moe_process_weights(plan, Weights(), communication_initializer=pending.append)
     assert prepared == [] and len(pending) == 1
     pending[0]()

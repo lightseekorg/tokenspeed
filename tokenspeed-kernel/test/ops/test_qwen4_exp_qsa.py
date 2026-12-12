@@ -1318,7 +1318,11 @@ def test_qwen4_exp_qsa_grouped_scores_match_independent_queries(
     table = table[:, :columns]
     # Owning request IDs need not match the order of the uniform query runs.
     requests = torch.tensor(
-        [request for request, width in zip((2, 0, 1), widths) for _ in range(width)],
+        [
+            request
+            for request, width in zip((2, 0, 1), widths, strict=True)
+            for _ in range(width)
+        ],
         device=device,
         dtype=torch.int64,
     )
@@ -1370,7 +1374,7 @@ def test_qwen4_exp_qsa_grouped_scores_match_independent_queries(
     # differently even when both layouts agree with the reference.
     torch.testing.assert_close(scores[0], scores[1], rtol=1e-5, atol=1e-4)
     n_cols_padded = 1 << (max(num_blocks, block_topk) - 1).bit_length()
-    for logits, indices in zip(scores, selected):
+    for logits, indices in zip(scores, selected, strict=True):
         torch.testing.assert_close(logits, expected, rtol=1e-5, atol=1e-4)
         assert torch.isneginf(logits[-widths[-1] :]).all()
         assert (indices[-widths[-1] :] == -1).all()
@@ -1506,7 +1510,7 @@ def test_qwen4_exp_qsa_long_query_groups_match_independent_rows(
         )
     )
     torch.testing.assert_close(scores[0], scores[1], rtol=1e-5, atol=1e-4)
-    for logits, indices in zip(scores, selected):
+    for logits, indices in zip(scores, selected, strict=True):
         torch.testing.assert_close(logits, expected, rtol=1e-5, atol=1e-4)
         for row in range(rows):
             expected_ids = _expected_logits_ids(logits[row], 64, 1024)
@@ -1566,13 +1570,13 @@ def test_qwen4_exp_qsa_block_topk_logits_matches_stream(device: str) -> None:
         [num_blocks, 9000, 300], device=device, dtype=torch.int32
     )
 
-    kwargs = dict(
-        page_size=page_size,
-        block_topk=block_topk,
-        queries_per_request=1,
-        max_partial_bytes=32 * 1024 * 1024,
-        enable_pdl=False,
-    )
+    kwargs = {
+        "page_size": page_size,
+        "block_topk": block_topk,
+        "queries_per_request": 1,
+        "max_partial_bytes": 32 * 1024 * 1024,
+        "enable_pdl": False,
+    }
     stream = qwen4_exp_qsa_block_topk(
         query,
         key_cache,
@@ -1754,13 +1758,13 @@ def test_qwen4_exp_qsa_block_topk_logits_long_rows_match_stream(
     requests = torch.arange(rows, device=device, dtype=torch.long)
     complete_blocks = torch.tensor([num_blocks, 300], device=device, dtype=torch.int32)
 
-    kwargs = dict(
-        page_size=page_size,
-        block_topk=block_topk,
-        queries_per_request=1,
-        max_partial_bytes=32 * 1024 * 1024,
-        enable_pdl=False,
-    )
+    kwargs = {
+        "page_size": page_size,
+        "block_topk": block_topk,
+        "queries_per_request": 1,
+        "max_partial_bytes": 32 * 1024 * 1024,
+        "enable_pdl": False,
+    }
     stream = qwen4_exp_qsa_block_topk(
         query,
         key_cache,
@@ -1892,7 +1896,6 @@ def _reference_selected_slots(
     ratio: int,
     token_topk: int,
 ) -> torch.Tensor:
-    rows = blocks.shape[0]
     blocks = blocks.long()
     complete = complete.long()[:, None]
     logical = logical.long()[:, None]
@@ -2265,24 +2268,26 @@ def test_qwen4_exp_qsa_commit_verify_layers_rejects_bad_args(
     ratio, head_dim, recent_page_size = 4, 8, 64
     num_layers, bs, width = 2, 2, 4
     rows = bs * width
-    args = dict(
-        raw_addresses=torch.zeros(num_layers, device=device, dtype=torch.uint64),
-        position_addresses=torch.zeros(num_layers, device=device, dtype=torch.uint64),
-        staged_k=torch.zeros(
+    args = {
+        "raw_addresses": torch.zeros(num_layers, device=device, dtype=torch.uint64),
+        "position_addresses": torch.zeros(
+            num_layers, device=device, dtype=torch.uint64
+        ),
+        "staged_k": torch.zeros(
             num_layers, bs, width, 1, head_dim, device=device, dtype=torch.bfloat16
         ),
-        logical_positions=torch.arange(rows, device=device, dtype=torch.int64),
-        recent_locs=torch.arange(1, rows + 1, device=device, dtype=torch.int32),
-        position_values=torch.zeros(rows, 3, device=device, dtype=torch.int64),
-        accepted_lengths=torch.tensor([2, 3], device=device, dtype=torch.int64),
-        raw_cache=torch.zeros(
+        "logical_positions": torch.arange(rows, device=device, dtype=torch.int64),
+        "recent_locs": torch.arange(1, rows + 1, device=device, dtype=torch.int32),
+        "position_values": torch.zeros(rows, 3, device=device, dtype=torch.int64),
+        "accepted_lengths": torch.tensor([2, 3], device=device, dtype=torch.int64),
+        "raw_cache": torch.zeros(
             bs + 1, ratio, 1, head_dim, device=device, dtype=torch.bfloat16
         ),
-        position_cache=torch.zeros(bs + 1, 3, device=device, dtype=torch.int64),
-        recent_page_size=recent_page_size,
-        compress_ratio=ratio,
-        verify_width=width,
-    )
+        "position_cache": torch.zeros(bs + 1, 3, device=device, dtype=torch.int64),
+        "recent_page_size": recent_page_size,
+        "compress_ratio": ratio,
+        "verify_width": width,
+    }
     args[argument] = replace(args[argument])
     with pytest.raises(ValueError, match=error):
         qwen4_exp_qsa_commit_verify_layers(**args)

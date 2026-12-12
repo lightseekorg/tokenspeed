@@ -85,7 +85,9 @@ def test_pdl_persistent_cache_isolation(pdl_first, tmp_path, monkeypatch):
         tmp_path / "thirdparty/flashinfer/gdn_pdl.py",
         tmp_path / "ops/attention/gdn/_flashinfer/adapter.py",
     ]
-    for target, source in zip(adapter_sources, (pdl.__file__, adapter.__file__)):
+    for target, source in zip(
+        adapter_sources, (pdl.__file__, adapter.__file__), strict=True
+    ):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(Path(source).read_text())
     monkeypatch.setattr(pdl, "__file__", str(adapter_sources[0]))

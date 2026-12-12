@@ -81,12 +81,12 @@ def reference_layout(
 
 def outputs(scores, capacity):
     bs = scores.shape[0]
-    return dict(
-        rows_out=torch.empty(capacity, dtype=torch.int64, device=scores.device),
-        indptr_out=torch.empty(bs + 1, dtype=torch.int64, device=scores.device),
-        counts_out=torch.empty(bs, dtype=torch.int64, device=scores.device),
-        valid_out=torch.empty((), dtype=torch.bool, device=scores.device),
-    )
+    return {
+        "rows_out": torch.empty(capacity, dtype=torch.int64, device=scores.device),
+        "indptr_out": torch.empty(bs + 1, dtype=torch.int64, device=scores.device),
+        "counts_out": torch.empty(bs, dtype=torch.int64, device=scores.device),
+        "valid_out": torch.empty((), dtype=torch.bool, device=scores.device),
+    }
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
@@ -342,10 +342,10 @@ def test_unsupported_layout_rejected(case):
         scores = scores[:, ::2]
     kwargs = {}
     if case == "latest_stride":
-        kwargs = dict(
-            latest_scores=torch.randn(bs, 10, device="cuda")[:, ::2],
-            request_slots=torch.arange(bs, device="cuda"),
-        )
+        kwargs = {
+            "latest_scores": torch.randn(bs, 10, device="cuda")[:, ::2],
+            "request_slots": torch.arange(bs, device="cuda"),
+        }
     kwargs.setdefault("latest_scores", None)
     kwargs.setdefault("request_slots", None)
     kwargs.setdefault("active_count", None)

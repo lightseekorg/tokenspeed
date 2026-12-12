@@ -32,7 +32,7 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
     gluon_fp8_block_dequantize,
     warp_decode,
 )

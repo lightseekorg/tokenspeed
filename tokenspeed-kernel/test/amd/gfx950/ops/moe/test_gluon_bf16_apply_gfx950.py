@@ -36,8 +36,6 @@ from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
 
-# noqa: E402
-
 # DeepSeek-V3 TP=8 MoE reference shape.
 E = 256
 D = 7168

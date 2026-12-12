@@ -22,15 +22,17 @@
 
 import pytest
 import torch
+from utils import assert_no_cute_compile
 
 cutlass = pytest.importorskip("cutlass")
 cute = pytest.importorskip("cutlass.cute")
 
-from cuda.bindings import driver as cuda
-from cutlass.cute.runtime import from_dlpack
-from cutlass.cutlass_dsl import target_version
-from tokenspeed_kernel.thirdparty.cute_dsl.conversion import convert_e4m3_bf16
-from utils import assert_no_cute_compile
+from cuda.bindings import driver as cuda  # noqa: E402
+from cutlass.cute.runtime import from_dlpack  # noqa: E402
+from cutlass.cutlass_dsl import target_version  # noqa: E402
+from tokenspeed_kernel.thirdparty.cute_dsl.conversion import (  # noqa: E402
+    convert_e4m3_bf16,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,

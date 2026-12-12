@@ -27,7 +27,7 @@ from utils import assert_no_triton_compile, is_cdna4, is_cdna5
 if not (is_cdna4() or is_cdna5()):
     pytest.skip("AMD CDNA4 or CDNA5 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
     select_rows_torch,
 )
 
@@ -256,21 +256,21 @@ def test_select_rejects_layouts_the_kernel_would_misaddress():
     launch = launch_select
     for bad in (
         # Strided candidates would map picks to the wrong block ids.
-        dict(candidates=candidates[:, ::2]),
+        {"candidates": candidates[:, ::2]},
         # Too few candidate blocks for the logits width reads past each row.
-        dict(candidates=candidates[:, : width // 8 - 1]),
-        dict(row_out=rows[:, : topk - 1]),
-        dict(row_lens=torch.empty(2 * queries, dtype=torch.int32, device=DEVICE)[::2]),
-        dict(live_widths=torch.empty(queries + 1, dtype=torch.int32, device=DEVICE)),
+        {"candidates": candidates[:, : width // 8 - 1]},
+        {"row_out": rows[:, : topk - 1]},
+        {"row_lens": torch.empty(2 * queries, dtype=torch.int32, device=DEVICE)[::2]},
+        {"live_widths": torch.empty(queries + 1, dtype=torch.int32, device=DEVICE)},
     ):
-        args = dict(
-            logits=logits,
-            candidates=candidates[:, : width // 8],
-            live_widths=None,
-            topk=topk,
-            row_out=rows,
-            row_lens=lens,
-        )
+        args = {
+            "logits": logits,
+            "candidates": candidates[:, : width // 8],
+            "live_widths": None,
+            "topk": topk,
+            "row_out": rows,
+            "row_lens": lens,
+        }
         args.update(bad)
         with pytest.raises(ValueError):
             launch(**args)

@@ -92,7 +92,7 @@ def main() -> None:
         out = torch.empty(m, args.n, device="cuda")
         exact = x.double() @ weight.double().t()
         split_us = _graph_us(
-            lambda: triton_bf16x3_gemm_fp32(x, pieces, out),
+            lambda x=x, out=out: triton_bf16x3_gemm_fp32(x, pieces, out),
             args.calls,
             args.repeats,
         )
@@ -104,7 +104,7 @@ def main() -> None:
         if selected is not triton_bf16x3_gemm_fp32:
             routed["mv_us"] = round(
                 _graph_us(
-                    lambda: mv(x, weight, out, weight_split=pieces),
+                    lambda x=x, out=out: mv(x, weight, out, weight_split=pieces),
                     args.calls,
                     args.repeats,
                 ),
@@ -112,7 +112,9 @@ def main() -> None:
             )
             routed["mv_max_ulp_row"] = round(_ulp_row(out, exact), 2)
         torch_us = _graph_us(
-            lambda: torch.mm(x.float(), weight.t(), out=out), args.calls, args.repeats
+            lambda x=x, out=out: torch.mm(x.float(), weight.t(), out=out),
+            args.calls,
+            args.repeats,
         )
         torch_ulp = _ulp_row(out, exact)
         print(

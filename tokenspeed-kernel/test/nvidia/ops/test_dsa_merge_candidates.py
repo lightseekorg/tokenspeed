@@ -79,7 +79,7 @@ def test_cuda_merge_selects_the_portable_merges_candidates(degree, rows, topk):
 
 def _selected_scores(records: torch.Tensor, positions, counts, row: int) -> list:
     ids, bits = records[:, row].reshape(-1, 2).unbind(-1)
-    score = dict(zip(ids.tolist(), bits.view(torch.float32).tolist()))
+    score = dict(zip(ids.tolist(), bits.view(torch.float32).tolist(), strict=True))
     return sorted(score[p] for p in positions[row, : int(counts[row])].tolist())
 
 

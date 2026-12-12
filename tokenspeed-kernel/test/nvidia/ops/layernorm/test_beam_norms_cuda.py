@@ -81,8 +81,31 @@ NUM_LAYERS = 52  # Beam depth -> 104 depth-scale pairs (attention and MLP per la
 # ties, 2 and its neighbour.
 EDGES = tuple(
     int(word, 16)
-    for word in "0000 0001 0002 003F 0040 007E 007F 0080 0081 00FF 0100 3A80 3E80 "
-    "3EFF 3F00 3F7E 3F7F 3F80 3F81 3F82 3FFF 4000 4001".split()
+    for word in (
+        "0000",
+        "0001",
+        "0002",
+        "003F",
+        "0040",
+        "007E",
+        "007F",
+        "0080",
+        "0081",
+        "00FF",
+        "0100",
+        "3A80",
+        "3E80",
+        "3EFF",
+        "3F00",
+        "3F7E",
+        "3F7F",
+        "3F80",
+        "3F81",
+        "3F82",
+        "3FFF",
+        "4000",
+        "4001",
+    )
 )
 SIGNED_EDGES = EDGES + tuple(bits | 0x8000 for bits in EDGES)
 PAIRS_EDGES = tuple(itertools.product(SIGNED_EDGES, SIGNED_EDGES))
@@ -435,15 +458,21 @@ def _qk(name: str | None, inputs) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 QK_CELLS = (
-    [dict(tokens=t, heads=h) for t in (1, 8, 1024) for h in BEAM_HEADS]
+    [{"tokens": t, "heads": h} for t in (1, 8, 1024) for h in BEAM_HEADS]
     + [
-        dict(tokens=8, heads=(6, 1), layout="contiguous"),
-        dict(tokens=8, heads=(48, 8), positions_dtype=torch.int32),
-        dict(tokens=8, heads=(48, 8), kind="edge"),
-        dict(tokens=8, heads=(6, 1), kind="edge", positions_dtype=torch.int32),
+        {"tokens": 8, "heads": (6, 1), "layout": "contiguous"},
+        {"tokens": 8, "heads": (48, 8), "positions_dtype": torch.int32},
+        {"tokens": 8, "heads": (48, 8), "kind": "edge"},
+        {"tokens": 8, "heads": (6, 1), "kind": "edge", "positions_dtype": torch.int32},
     ]
     + [
-        dict(tokens=1, heads=h, kind="uniform", position=p, seed=SEED + p % 97)
+        {
+            "tokens": 1,
+            "heads": h,
+            "kind": "uniform",
+            "position": p,
+            "seed": SEED + p % 97,
+        }
         for p in BOUNDARIES
         for h in BEAM_HEADS
     ]

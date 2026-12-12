@@ -32,22 +32,22 @@ def _skip_unless_supported() -> None:
 
 
 def _plan(**overrides) -> dict:
-    kwargs = dict(
-        input_dtype=torch.bfloat16,
-        activation="silu",
-        routing_mode="precomputed_topk",
-        ep_size=1,
-        ispp=192,
-        hidden=2048,
-        swiglu_form=None,
-        activation_clamped=False,
-        expert_id_repeats=False,
-        fast_math=True,
-        combine_order="rank",
-        features=frozenset(),
+    kwargs = {
+        "input_dtype": torch.bfloat16,
+        "activation": "silu",
+        "routing_mode": "precomputed_topk",
+        "ep_size": 1,
+        "ispp": 192,
+        "hidden": 2048,
+        "swiglu_form": None,
+        "activation_clamped": False,
+        "expert_id_repeats": False,
+        "fast_math": True,
+        "combine_order": "rank",
+        "features": frozenset(),
         # On SM100 and SM103 FlashInfer's TRT-LLM kernel ranks first.
-        solution="triton",
-    )
+        "solution": "triton",
+    }
     kwargs.update(overrides)
     return kernel_moe_plan("fp8_channel", **kwargs)
 

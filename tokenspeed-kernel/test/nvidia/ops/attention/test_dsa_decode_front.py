@@ -39,7 +39,7 @@ from utils import assert_no_cute_compile, is_nvidia, move_pages_past_int32
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 pytest.importorskip("cutlass")
-from tokenspeed_kernel import platform  # noqa: E402
+from tokenspeed_kernel import platform
 
 if (
     not platform.ArchVersion(10, 0)
@@ -48,17 +48,15 @@ if (
 ):
     pytest.skip("requires SM100 or SM103", allow_module_level=True)
 
-from tokenspeed_kernel import selection, signature  # noqa: E402
-from tokenspeed_kernel.ops import gemm  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa._triton import (  # noqa: E402
-    topk as dsa_triton_topk,
-)
-from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton  # noqa: E402
-from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (  # noqa: E402
+from tokenspeed_kernel import selection, signature
+from tokenspeed_kernel.ops import gemm
+from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl
+from tokenspeed_kernel.ops.attention.dsa._triton import topk as dsa_triton_topk
+from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
+from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     virtual_slots_to_local,
 )
-from tokenspeed_kernel.ops.layernorm.cuda import rmsnorm_fused_parallel  # noqa: E402
+from tokenspeed_kernel.ops.layernorm.cuda import rmsnorm_fused_parallel
 
 if dsa_cute_dsl._decode_front is None:
     pytest.skip("the fused CuTe DSL decode front is not built", allow_module_level=True)
@@ -118,22 +116,22 @@ def _case(
         generator=generator,
     )
     slots = torch.randperm(PAGES * PAGE, device="cuda", generator=generator)[:rows]
-    return dict(
-        packed=packed,
-        q_a=q_a,
-        kv_a=latent[:, :LATENT],
-        key=key,
-        head_w=head_w,
-        q_gamma=1 + randn(Q_LORA) * 0.1,
-        kv_gamma=1 + randn(LATENT) * 0.1,
-        weight=weight.contiguous(),
-        k_gamma=(1 + randn(DIM) * 0.1).to(norm_dtype),
-        k_beta=(randn(DIM) * 0.1).to(norm_dtype),
-        plane=plane,
-        slots=slots.to(slot_dtype),
-        slot_owner=None,
-        index_k_format=index_k_format,
-    )
+    return {
+        "packed": packed,
+        "q_a": q_a,
+        "kv_a": latent[:, :LATENT],
+        "key": key,
+        "head_w": head_w,
+        "q_gamma": 1 + randn(Q_LORA) * 0.1,
+        "kv_gamma": 1 + randn(LATENT) * 0.1,
+        "weight": weight.contiguous(),
+        "k_gamma": (1 + randn(DIM) * 0.1).to(norm_dtype),
+        "k_beta": (randn(DIM) * 0.1).to(norm_dtype),
+        "plane": plane,
+        "slots": slots.to(slot_dtype),
+        "slot_owner": None,
+        "index_k_format": index_k_format,
+    }
 
 
 def _front(case, *, weights_dtype=torch.float32):
@@ -378,7 +376,7 @@ def test_far_pages_past_int32_offsets(index_k_format, slot_dtype) -> None:
     assert first * page_bytes > 2**31
     far["plane"] = pool.view(-1, row_bytes)
     far["slots"] = far["slots"] + first * PAGE
-    for got, want in zip(_front(far), _front(near)):
+    for got, want in zip(_front(far), _front(near), strict=True):
         if got is None:
             assert want is None
         else:
@@ -445,7 +443,7 @@ def test_the_front_replays_in_a_cuda_graph_without_tracing(
     case["packed"].copy_(fresh["packed"])
     case["plane"].copy_(plane)
     eager = _front(case, weights_dtype=weights_dtype)
-    for got, want in zip(replayed, eager):
+    for got, want in zip(replayed, eager, strict=True):
         if got is None:
             assert want is None
         else:

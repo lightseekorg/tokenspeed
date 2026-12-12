@@ -29,13 +29,13 @@ pytest.importorskip(
     reason="tokenspeed-kernel-amd is required for Gluon latent input tests",
 )
 
-import tokenspeed_kernel.ops.moe.gluon  # noqa: E402, F401
-from tokenspeed_kernel.registry import KernelRegistry  # noqa: E402
-from tokenspeed_kernel.selection import (  # noqa: E402
+import tokenspeed_kernel.ops.moe.gluon  # noqa: F401
+from tokenspeed_kernel.registry import KernelRegistry
+from tokenspeed_kernel.selection import (
     spec_matches_shape_traits,
     spec_matches_traits,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import (
     latent_input_largem,
     latent_input_mediumm,
     latent_input_small_batch,

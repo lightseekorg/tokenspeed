@@ -308,7 +308,9 @@ def test_msa_decode_qlen4_verify_matches_per_token_decode(
             num_pages * _BLOCK_SIZE, _HEAD_DIM, dtype=torch.bfloat16, device="cuda"
         )
         index_keys = []
-        for request, (prefix, total) in enumerate(zip(prefix_lens, total_lens)):
+        for request, (prefix, total) in enumerate(
+            zip(prefix_lens, total_lens, strict=True)
+        ):
             keys = torch.randn(total, _HEAD_DIM, dtype=torch.bfloat16, device="cuda")
             index_keys.append(keys)
             prefix_positions = torch.arange(prefix, device="cuda")
@@ -483,20 +485,20 @@ def test_msa_fp8_kv_descale_matches_dequant_reference(phase: str) -> None:
             new_tokens, _HEAD_DIM, dtype=torch.bfloat16, device="cuda"
         )
 
-        common = dict(
-            index_q=index_query,
-            index_k=index_key,
-            index_k_cache=index_key_cache,
-            slot_mapping=slot_mapping,
-            page_table=block_table,
-            cache_seqlens=seq_lens,
-            topk=_TOPK,
-            page_size=_BLOCK_SIZE,
-            index_scale=_HEAD_DIM**-0.5,
-            attention_scale=_HEAD_DIM**-0.5,
-            init_blocks=0,
-            local_blocks=1,
-        )
+        common = {
+            "index_q": index_query,
+            "index_k": index_key,
+            "index_k_cache": index_key_cache,
+            "slot_mapping": slot_mapping,
+            "page_table": block_table,
+            "cache_seqlens": seq_lens,
+            "topk": _TOPK,
+            "page_size": _BLOCK_SIZE,
+            "index_scale": _HEAD_DIM**-0.5,
+            "attention_scale": _HEAD_DIM**-0.5,
+            "init_blocks": 0,
+            "local_blocks": 1,
+        }
         if phase == "decode":
             op = msa_decode_with_kvcache
             common.update(max_seqlen_q=1, max_seqlen_k=total_len)
@@ -561,7 +563,7 @@ def _two_request_extend_case(kv_cache_dtype: torch.dtype):
     """Two ragged chunked-prefill requests sharing one paged cache."""
     prefix_lens = [2305, 517]
     new_tokens = [7, 129]
-    total_lens = [p + n for p, n in zip(prefix_lens, new_tokens)]
+    total_lens = [p + n for p, n in zip(prefix_lens, new_tokens, strict=True)]
     num_blocks = [math.ceil(total / _BLOCK_SIZE) for total in total_lens]
     total_kv_blocks = sum(num_blocks)
     assert total_kv_blocks == 25
@@ -607,34 +609,36 @@ def _two_request_extend_case(kv_cache_dtype: torch.dtype):
     slot_mapping = torch.cat(
         [
             slots_for(request, torch.arange(prefix, total, device="cuda"))
-            for request, (prefix, total) in enumerate(zip(prefix_lens, total_lens))
+            for request, (prefix, total) in enumerate(
+                zip(prefix_lens, total_lens, strict=True)
+            )
         ]
     )
-    kwargs = dict(
-        q=query,
-        index_q=index_query,
-        index_k=index_key,
-        k_cache=key_cache,
-        v_cache=value_cache,
-        index_k_cache=index_key_cache,
-        slot_mapping=slot_mapping,
-        page_table=block_table,
-        cache_seqlens=torch.tensor(total_lens, dtype=torch.int32, device="cuda"),
-        cu_seqlens_q=torch.tensor(
+    kwargs = {
+        "q": query,
+        "index_q": index_query,
+        "index_k": index_key,
+        "k_cache": key_cache,
+        "v_cache": value_cache,
+        "index_k_cache": index_key_cache,
+        "slot_mapping": slot_mapping,
+        "page_table": block_table,
+        "cache_seqlens": torch.tensor(total_lens, dtype=torch.int32, device="cuda"),
+        "cu_seqlens_q": torch.tensor(
             [0, new_tokens[0], total_q], dtype=torch.int32, device="cuda"
         ),
-        prefix_lens=torch.tensor(prefix_lens, dtype=torch.int32, device="cuda"),
-        max_seqlen_q=max(new_tokens),
-        max_seqlen_k=max(total_lens),
-        topk=_TOPK,
-        page_size=_BLOCK_SIZE,
-        index_scale=_HEAD_DIM**-0.5,
-        attention_scale=_HEAD_DIM**-0.5,
-        init_blocks=0,
-        local_blocks=1,
-        query_lens_cpu=new_tokens,
-        seq_lens_cpu=total_lens,
-    )
+        "prefix_lens": torch.tensor(prefix_lens, dtype=torch.int32, device="cuda"),
+        "max_seqlen_q": max(new_tokens),
+        "max_seqlen_k": max(total_lens),
+        "topk": _TOPK,
+        "page_size": _BLOCK_SIZE,
+        "index_scale": _HEAD_DIM**-0.5,
+        "attention_scale": _HEAD_DIM**-0.5,
+        "init_blocks": 0,
+        "local_blocks": 1,
+        "query_lens_cpu": new_tokens,
+        "seq_lens_cpu": total_lens,
+    }
     return kwargs
 
 
@@ -912,7 +916,7 @@ def _prefill_indexer_case(
         tokens, head_dim, device=device, dtype=torch.bfloat16, generator=generator
     )
     slots = []
-    for request, (query_len, kv_len) in enumerate(zip(qo_lens, kv_lens)):
+    for request, (query_len, kv_len) in enumerate(zip(qo_lens, kv_lens, strict=True)):
         for position in range(kv_len - query_len, kv_len):
             page = int(block_table[request, position // block_k].item())
             slots.append(page * block_k + position % block_k)
@@ -921,7 +925,9 @@ def _prefill_indexer_case(
     cu_seqlens_q = torch.zeros(requests + 1, device=device, dtype=torch.int32)
     cu_seqlens_q[1:] = torch.cumsum(torch.tensor(qo_lens, device=device), 0)
     prefix_lens = torch.tensor(
-        [k - q for q, k in zip(qo_lens, kv_lens)], device=device, dtype=torch.int32
+        [k - q for q, k in zip(qo_lens, kv_lens, strict=True)],
+        device=device,
+        dtype=torch.int32,
     )
     return minimax_indexer(
         index_q,

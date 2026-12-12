@@ -60,18 +60,18 @@ def test_fused_quantizer_checks_rounded_sorted_extent_before_allocation(sorted_r
         type_ignores=[],
     )
 
-    class AllocationReached(Exception):
+    class AllocationReachedError(Exception):
         pass
 
     def allocate(*args, **kwargs):
-        raise AllocationReached
+        raise AllocationReachedError
 
     env = {
         "torch": SimpleNamespace(bfloat16="bf16", float8_e4m3fn="fp8", empty=allocate),
         "triton": SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
     }
     exec(compile(ast.fix_missing_locations(module), "<quantizer-host>", "exec"), env)
-    expected = AllocationReached if sorted_rows <= 2**28 else ValueError
+    expected = AllocationReachedError if sorted_rows <= 2**28 else ValueError
     with pytest.raises(expected) as error:
         env["quantize_mxfp8"](
             SimpleNamespace(shape=(1, 256), dtype="bf16", device="unused"),

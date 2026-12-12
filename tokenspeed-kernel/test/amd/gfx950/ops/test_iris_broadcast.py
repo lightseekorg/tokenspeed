@@ -87,7 +87,7 @@ def _broadcast_worker(rank, world_size, device, subgroup):
     state.run(inputs[3])
 
     def broadcast_sequence():
-        for source, output in zip(inputs, outputs):
+        for source, output in zip(inputs, outputs, strict=True):
             output.copy_(source)
             state.run(output)
 
@@ -103,7 +103,7 @@ def _broadcast_worker(rank, world_size, device, subgroup):
     )
     for step in range(4):
         expected = []
-        for n, value in zip(counts, inputs):
+        for n, value in zip(counts, inputs, strict=True):
             torch.manual_seed(8000 + n + 17 * step + group_index)
             reference = torch.randint(
                 -2147483648,
@@ -119,7 +119,7 @@ def _broadcast_worker(rank, world_size, device, subgroup):
         if group_rank == step % peers.world_size:
             torch.cuda._sleep(10000)
         graph.replay()
-        for actual, reference in zip(outputs, expected):
+        for actual, reference in zip(outputs, expected, strict=True):
             torch.testing.assert_close(actual, reference, atol=0, rtol=0)
     torch.cuda.synchronize()
 

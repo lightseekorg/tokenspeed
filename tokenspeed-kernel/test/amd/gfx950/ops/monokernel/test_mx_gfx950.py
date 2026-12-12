@@ -29,10 +29,8 @@ import torch
 # do not install.
 pytest.importorskip("tokenspeed_kernel_amd")
 
-from tokenspeed_kernel.ops.quantization import (  # noqa: E402
-    quantize_mxfp4 as kernel_quantize_mxfp4,
-)
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization import quantize_mxfp4 as kernel_quantize_mxfp4
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     dequantize_mxfp4,
     mxfp4_scales,
     mxfp4_tiles,
@@ -218,7 +216,8 @@ if is_cdna4():
         """Each request row of a multi-row GEMV is bitwise its own one-row GEMV."""
         torch.manual_seed(rows)
         q, e, _ = zip(
-            *(_activation(torch.randn(k, device="cuda")) for _ in range(rows))
+            *(_activation(torch.randn(k, device="cuda")) for _ in range(rows)),
+            strict=True,
         )
         q, e = torch.stack(q), torch.stack(e)
         packed = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device="cuda")
@@ -274,7 +273,8 @@ if is_cdna4():
         k, n, split, nw = 2560, 256, 2, 4
         torch.manual_seed(rows)
         q, e, _ = zip(
-            *(_activation(torch.randn(k, device="cuda")) for _ in range(rows))
+            *(_activation(torch.randn(k, device="cuda")) for _ in range(rows)),
+            strict=True,
         )
         q, e = torch.stack(q), torch.stack(e)
         packed = torch.randint(
@@ -402,6 +402,7 @@ if is_cdna4():
         for name, value in zip(
             ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
             (w13.clone(), s13.clone(), w2, s2),
+            strict=True,
         ):
             bank.register_parameter(
                 name, torch.nn.Parameter(value, requires_grad=False)

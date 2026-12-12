@@ -149,7 +149,7 @@ def _alternating_graphs(rank, size, device, gloo):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        for graph, captured in zip(graphs, buffers):
+        for graph, captured in zip(graphs, buffers, strict=True):
             with torch.cuda.graph(graph, stream=stream):
                 for buffer in captured:
                     cute_dsl_ll_broadcast(state, buffer)
@@ -160,13 +160,13 @@ def _alternating_graphs(rank, size, device, gloo):
         for replay in range(300):
             which = int(torch.randint(0, 2, (1,), generator=generator))
             expected = [_words(b.numel(), 100 * replay + i, device) for i, b in enumerate(buffers[which])]  # fmt: skip
-            for buffer, values in zip(buffers[which], expected):
+            for buffer, values in zip(buffers[which], expected, strict=True):
                 buffer.copy_(
                     values if rank == state.root else torch.full_like(values, -1)
                 )
             graphs[which].replay()
             calls += len(buffers[which])
-            for buffer, values in zip(buffers[which], expected):
+            for buffer, values in zip(buffers[which], expected, strict=True):
                 assert torch.equal(buffer, values), replay
             if replay % 7 == 0:
                 values = _words(eager.numel(), 7 + replay, device)

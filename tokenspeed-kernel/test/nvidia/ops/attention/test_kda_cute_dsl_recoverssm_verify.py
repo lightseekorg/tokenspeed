@@ -48,11 +48,11 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 if not kernel_supported("cute_dsl_kda_recoverssm_verify"):
     pytest.skip("requires the CuTe DSL KDA recoverssm verify", allow_module_level=True)
-import tokenspeed_kernel.ops.attention.kda.cute_dsl as cute_dsl_module  # noqa: E402
-from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (  # noqa: E402
+import tokenspeed_kernel.ops.attention.kda.cute_dsl as cute_dsl_module
+from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     recoverssm_verify_supported,
 )
-from tokenspeed_kernel.ops.attention.kda.cute_dsl import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.kda.cute_dsl import (
     cute_dsl_kda_recoverssm_verify,
 )
 
@@ -116,7 +116,7 @@ def _inputs(
     dims = (key_dim, key_dim, value_dim)
     q, k, v = (
         part.view(1, tokens, heads, dim)
-        for part, dim in zip(conv.split(widths, dim=-1), dims)
+        for part, dim in zip(conv.split(widths, dim=-1), dims, strict=True)
     )
     if separate_rows:
         # Distinct aligned row pitches catch a token stride used for the wrong tensor.
@@ -145,24 +145,24 @@ def _inputs(
         torch.arange(batch) if serving_records else torch.randperm(slots)[:batch]
     )
     state = torch.randn(pages, heads, value_dim, key_dim, device=device)
-    return dict(
-        q=q,
-        k=k,
-        v=v,
-        raw_g=raw_g.view(1, tokens, heads, key_dim),
-        raw_beta=packed_beta[:, 8 : 8 + heads].to(beta_dtype).view(1, tokens, heads),
-        A_log=torch.randn(heads, device=device).mul_(0.1),
-        dt_bias=torch.randn(heads, key_dim, device=device).mul_(0.1),
-        checkpoint_state=state.mul_(state_scale).to(state_dtype),
-        query_start_loc=query_start_loc.to(device, index_dtype),
-        state_indices=state_indices.to(device, index_dtype),
-        spec_query_len=width,
-        lower_bound=lower_bound,
-        record_slots=record_slots.to(device, index_dtype),
-        capacity=capacity,
-        slots=slots,
-        serving_records=serving_records,
-    )
+    return {
+        "q": q,
+        "k": k,
+        "v": v,
+        "raw_g": raw_g.view(1, tokens, heads, key_dim),
+        "raw_beta": packed_beta[:, 8 : 8 + heads].to(beta_dtype).view(1, tokens, heads),
+        "A_log": torch.randn(heads, device=device).mul_(0.1),
+        "dt_bias": torch.randn(heads, key_dim, device=device).mul_(0.1),
+        "checkpoint_state": state.mul_(state_scale).to(state_dtype),
+        "query_start_loc": query_start_loc.to(device, index_dtype),
+        "state_indices": state_indices.to(device, index_dtype),
+        "spec_query_len": width,
+        "lower_bound": lower_bound,
+        "record_slots": record_slots.to(device, index_dtype),
+        "capacity": capacity,
+        "slots": slots,
+        "serving_records": serving_records,
+    }
 
 
 def _repitch(x, extra):
@@ -192,23 +192,23 @@ def _destinations(inputs):
         (slots * cap, heads * key_dim + KEY_GATE_ROW_PAD), KEY_GATE_FILL, device="cuda"
     )
     decay_rows = torch.full_like(key_gate_rows, KEY_GATE_FILL)
-    return dict(
-        out_rows=out_rows,
-        out=out_rows[:, :tokens],
-        correction_rows=correction_rows,
-        key_gate_rows=key_gate_rows,
-        decay_rows=decay_rows,
-        correction_cache=correction_rows[:, : heads * value_dim]
+    return {
+        "out_rows": out_rows,
+        "out": out_rows[:, :tokens],
+        "correction_rows": correction_rows,
+        "key_gate_rows": key_gate_rows,
+        "decay_rows": decay_rows,
+        "correction_cache": correction_rows[:, : heads * value_dim]
         .view(slots, cap, heads, value_dim)
         .transpose(1, 2),
-        kg_cache=key_gate_rows[:, : heads * key_dim]
+        "kg_cache": key_gate_rows[:, : heads * key_dim]
         .view(slots, cap, heads, key_dim)
         .transpose(1, 2),
-        decay_cache=decay_rows[:, : heads * key_dim]
+        "decay_cache": decay_rows[:, : heads * key_dim]
         .view(slots, cap, heads, key_dim)
         .transpose(1, 2),
-        length=torch.zeros(slots, 1, device="cuda", dtype=torch.int32),
-    )
+        "length": torch.zeros(slots, 1, device="cuda", dtype=torch.int32),
+    }
 
 
 def _run(verify, inputs, dest=None, **overrides):
@@ -676,15 +676,11 @@ def _sparse_state(inputs):
 
 UNADDRESSABLE_INPUTS = {
     "misaligned_rows": _misaligned_rows,
-    "misaligned_gate": lambda a: dict(raw_g=_shifted(a["raw_g"])),
-    "misaligned_state": lambda a: dict(
-        checkpoint_state=_shifted(a["checkpoint_state"])
-    ),
-    "sparse_state": lambda a: dict(checkpoint_state=_sparse_state(a)),
-    "strided_indices": lambda a: dict(state_indices=_strided(a["state_indices"], 32)),
-    "strided_starts": lambda a: dict(
-        query_start_loc=_strided(a["query_start_loc"], 34)
-    ),
+    "misaligned_gate": lambda a: {"raw_g": _shifted(a["raw_g"])},
+    "misaligned_state": lambda a: {"checkpoint_state": _shifted(a["checkpoint_state"])},
+    "sparse_state": lambda a: {"checkpoint_state": _sparse_state(a)},
+    "strided_indices": lambda a: {"state_indices": _strided(a["state_indices"], 32)},
+    "strided_starts": lambda a: {"query_start_loc": _strided(a["query_start_loc"], 34)},
 }
 UNADDRESSABLE_RECORDS = {
     "strided_correction_channels": "correction_cache",
@@ -750,7 +746,7 @@ def test_unaddressable_layouts_run_the_triton_verify(layout: str) -> None:
 
 def test_singleton_a_log_with_a_stride_runs_the_triton_verify() -> None:
     inputs = _inputs(batch=16, width=8, lower_bound=-5.0, seed=13, heads=1)
-    overrides = dict(A_log=_strided(inputs["A_log"], 2))
+    overrides = {"A_log": _strided(inputs["A_log"], 2)}
     triton = _run(vllm_triton_kda_recoverssm_verify, inputs, **overrides)
     cute = _run(cute_dsl_kda_recoverssm_verify, inputs, **overrides)
     assert not _supported(inputs, cute, **overrides)

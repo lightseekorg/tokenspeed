@@ -93,14 +93,20 @@ def test_qsa_publish_inputs_large_byte_offsets():
     )
     targets = tuple(torch.zeros_like(source) for source in sources)
     _publish(sources, targets)
-    assert all(torch.equal(source, target) for source, target in zip(sources, targets))
+    assert all(
+        torch.equal(source, target)
+        for source, target in zip(sources, targets, strict=True)
+    )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         _publish(sources, targets)
     sources[1].fill_(37)
     targets[1].zero_()
     graph.replay()
-    assert all(torch.equal(source, target) for source, target in zip(sources, targets))
+    assert all(
+        torch.equal(source, target)
+        for source, target in zip(sources, targets, strict=True)
+    )
 
 
 @pytest.fixture
@@ -120,7 +126,7 @@ def _check_graph_edges(graph, enabled):
 
     _, targets, edge_types = cuda_graph_edges(graph)
     tested = 0
-    for target, edge_type in zip(targets, edge_types):
+    for target, edge_type in zip(targets, edge_types, strict=True):
         target = cu.CUgraphNode(target)
         (kind,) = checked(cu.cuGraphNodeGetType(target))
         if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
@@ -153,7 +159,7 @@ def _check_replays(
         pdl_enabled(not enabled)
         graph.replay()
         if compare_outputs is None:
-            for result, reference in zip(actual, expected):
+            for result, reference in zip(actual, expected, strict=True):
                 if unordered_outputs:
                     result = result.sort(dim=-1).values
                     reference = reference.sort(dim=-1).values
@@ -370,10 +376,7 @@ def test_cute_dsl_qsa_stream_waits_before_query_copy_and_frontiers(
     ).repeat_interleave(width)
     capacity = pages * 64
     counts = [0, 1, 511, 512, 513, capacity // 2, capacity - 1, capacity]
-    if rows < 8:
-        counts = [capacity, 513][:rows]
-    else:
-        counts = (counts * ((rows + 7) // 8))[:rows]
+    counts = [capacity, 513][:rows] if rows < 8 else (counts * ((rows + 7) // 8))[:rows]
     complete = torch.tensor(
         counts,
         device="cuda",
@@ -694,8 +697,6 @@ def test_persistent_topk_waits_for_producers(
 def test_qsa_cuda_selection_orders_strided_score_copies(
     enabled, column_stride, columns, topk, restore_pdl, require
 ):
-    from cuda.bindings import driver as cu
-
     require("attention", "qsa_block_topk_select", "cuda", torch.float32, "logits")
     torch.manual_seed(449)
     rows = 3
@@ -777,7 +778,7 @@ def _check_native_topk_edge(graph, enabled, rows, columns, topk):
 
     _, targets, edge_types = cuda_graph_edges(graph)
     checked = 0
-    for target, edge_type in zip(targets, edge_types):
+    for target, edge_type in zip(targets, edge_types, strict=True):
         target = cu.CUgraphNode(target)
         error, kind = cu.cuGraphNodeGetType(target)
         assert error == cu.CUresult.CUDA_SUCCESS

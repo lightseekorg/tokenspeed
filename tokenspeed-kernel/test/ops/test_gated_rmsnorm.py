@@ -83,14 +83,14 @@ def test_gated_rmsnorm_rows_are_independent_of_their_neighbours(device):
     )
     z = torch.randn_like(x)
     weight = torch.randn(128, device=device, dtype=torch.bfloat16)
-    kwargs = dict(
-        eps=1e-6,
-        group_size=None,
-        norm_before_gate=True,
-        sigmoid_gate=False,
-        fp8_scale=None,
-        weights_independent=True,
-    )
+    kwargs = {
+        "eps": 1e-6,
+        "group_size": None,
+        "norm_before_gate": True,
+        "sigmoid_gate": False,
+        "fp8_scale": None,
+        "weights_independent": True,
+    }
     full = gated_rmsnorm(x, weight, z, **kwargs)
     for row in (0, ROWS_PER_ROW_BLOCK - 1, ROWS_PER_ROW_BLOCK, x.shape[0] - 1):
         alone = gated_rmsnorm(x[row : row + 1], weight, z[row : row + 1], **kwargs)
@@ -186,14 +186,14 @@ def test_gated_rmsnorm_row_loops_match_single_row_blocks(
 ) -> None:
     """Looping over row blocks writes the same bits as one row block per program."""
     x, z, weight = _model_norm_inputs(rows, device)
-    kwargs = dict(
-        eps=1e-6,
-        group_size=128,
-        norm_before_gate=norm_before_gate,
-        sigmoid_gate=sigmoid_gate,
-        fp8_scale=torch.tensor(0.05, device=device) if fp8 else None,
-        weights_independent=True,
-    )
+    kwargs = {
+        "eps": 1e-6,
+        "group_size": 128,
+        "norm_before_gate": norm_before_gate,
+        "sigmoid_gate": sigmoid_gate,
+        "fp8_scale": torch.tensor(0.05, device=device) if fp8 else None,
+        "weights_independent": True,
+    }
     monkeypatch.setattr(layernorm_triton, "GATED_RMSNORM_LOOP_MIN_PROGRAMS_PER_SM", 0)
     looped = gated_rmsnorm(x, weight, z, **kwargs)
     monkeypatch.setattr(
@@ -288,14 +288,14 @@ def test_one_group_weight_on_whole_rows_matches_one_row_per_group(device):
     wide = torch.randn(tokens, (heads + 3) * dim, device=device, dtype=torch.bfloat16)
     z = wide[:, 3 * dim :]
     weight = torch.randn(dim, device=device, dtype=torch.bfloat16)
-    kwargs = dict(
-        eps=1e-6,
-        group_size=dim,
-        norm_before_gate=True,
-        sigmoid_gate=False,
-        fp8_scale=None,
-        weights_independent=True,
-    )
+    kwargs = {
+        "eps": 1e-6,
+        "group_size": dim,
+        "norm_before_gate": True,
+        "sigmoid_gate": False,
+        "fp8_scale": None,
+        "weights_independent": True,
+    }
     rows = gated_rmsnorm(x, weight, z, **kwargs)
     per_group = gated_rmsnorm(
         x.view(-1, dim), weight, z.contiguous().view(-1, dim), **kwargs
@@ -310,13 +310,13 @@ def test_gated_rmsnorm_fp8_output_matches_quantized_bf16(device):
     z = torch.randn_like(x)
     weight = torch.randn(128, device=device, dtype=torch.bfloat16)
     scale = torch.tensor([0.05], device=device, dtype=torch.float32)
-    kwargs = dict(
-        eps=1e-6,
-        group_size=None,
-        norm_before_gate=True,
-        sigmoid_gate=False,
-        weights_independent=True,
-    )
+    kwargs = {
+        "eps": 1e-6,
+        "group_size": None,
+        "norm_before_gate": True,
+        "sigmoid_gate": False,
+        "weights_independent": True,
+    }
     bf16 = gated_rmsnorm(x, weight, z, fp8_scale=None, **kwargs)
     fp8 = gated_rmsnorm(x, weight, z, fp8_scale=scale, **kwargs)
     expected = (bf16.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)

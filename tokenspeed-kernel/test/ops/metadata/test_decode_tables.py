@@ -129,7 +129,7 @@ def test_cpu_decode_buffers(actual_bs, width, atoms):
             if g != 1
             else None
         )
-        for g, (capacity, floor) in enumerate(zip(pages, (4, 1, 1)))
+        for g, (capacity, floor) in enumerate(zip(pages, (4, 1, 1), strict=True))
     )
     expected_tables, expected_locations = tables.clone(), locations.clone()
     for g in range(3):

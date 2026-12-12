@@ -37,17 +37,17 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import payloads  # noqa: E402
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+import muse_spark_standins as standins
+from monokernel_testing import payloads
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     draft_attn,
     draft_layer,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Plan,
     launch_tag,
 )
@@ -100,7 +100,7 @@ def _gather(t: torch.Tensor, present) -> list[torch.Tensor]:
     if present is None:
         return got
     whole = [torch.zeros_like(t) for _ in range(WORLD)]
-    for r, part in zip(present, got):
+    for r, part in zip(present, got, strict=True):
         whole[r] = part
     return whole
 
@@ -363,7 +363,19 @@ def _two_requests_worker(
             v_cache = torch.cat([a["v_cache"], b["v_cache"]])
             cos_sin = max(a["cos_sin"], b["cos_sin"], key=len)
 
-            def run(rt, table, s, keys):
+            def run(
+                rt,
+                table,
+                s,
+                keys,
+                *,
+                last=last,
+                layer=layer,
+                weights=weights,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                cos_sin=cos_sin,
+            ):
                 if present is not None:
                     standins.standin_fill(
                         scratch,
@@ -375,12 +387,12 @@ def _two_requests_worker(
                         _copy(s, layer),
                         False,
                     )
-                outs = dict(
-                    residual_out=torch.zeros_like(rt["residual"]),
-                    out=None if last else torch.zeros_like(rt["x"]),
-                    final_gain=final_w[own].float().to(device) if last else None,
-                    normed=torch.zeros_like(rt["x"]) if last else None,
-                )
+                outs = {
+                    "residual_out": torch.zeros_like(rt["residual"]),
+                    "out": None if last else torch.zeros_like(rt["x"]),
+                    "final_gain": final_w[own].float().to(device) if last else None,
+                    "normed": torch.zeros_like(rt["x"]) if last else None,
+                }
                 draft_layer.launch_gluon_muse_spark_draft_layer_gfx950(
                     weights,
                     x=rt["x"],
@@ -504,6 +516,8 @@ def test_one_binary_serves_every_layer_step_and_length():
         for layer, step, prefix in ((3, 32, 3001), (2, 33, 900), (3, 34, 9000)):
             compile_launch(layer, step, prefix)
     # The guard is live: the last layer's plan compiles.
-    with pytest.raises(AssertionError, match="compiled 1 new"):
-        with assert_no_triton_compile(draft_layer.gluon_muse_spark_draft_layer_gfx950):
-            compile_launch(4, 35, 3000)
+    with (
+        pytest.raises(AssertionError, match="compiled 1 new"),
+        assert_no_triton_compile(draft_layer.gluon_muse_spark_draft_layer_gfx950),
+    ):
+        compile_launch(4, 35, 3000)

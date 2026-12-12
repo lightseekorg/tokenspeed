@@ -34,32 +34,32 @@ if not is_cdna4():
     )
 
 
-from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_warmup  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_stage1 import (  # noqa: E402
+from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_warmup
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_stage1 import (
     _stage1_mxfp4_direct_mfma_gluon,
     gluon_mxfp4_moe_route_groups_gfx950,
     gluon_mxfp4_moe_stage1_route_tiles_gfx950,
     invoke_stage1_mxfp4_mfma_decode_gluon,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_stage2 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_stage2 import (
     _stage2_mxfp4_direct_mfma_gluon,
     gluon_mxfp4_moe_stage2_route_tiles_gfx950,
     invoke_stage2_mxfp4_mfma_decode_gluon,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
     _extract_gluon_raw_s,
     _extract_gluon_raw_w,
     _quantize_mxfp4_activation,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
     _launch_mxfp4_route_tiles,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
     _ROUTE_TILE_CONFIGS,
     _RouteTileConfig,
     _select_route_tile_config,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
     _max_padded_route_capacity,
     _moe_sorting_stage1_kernel,
     _moe_sorting_stage2_kernel,
@@ -68,22 +68,22 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (  # noqa: E4
     gluon_moe_sorting,
     gluon_mxfp4_moe_sort_histogram_prefix_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
     gluon_mxfp4_moe_stage1_kernel,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (
     gluon_mxfp4_moe_stage2_1x2_kernel,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
     _local_route_map_kernel,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale import (
     _gather_package_cdna4_scale_kernel,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
     empty_swizzled_cdna4_mxfp4_scale,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (
     preprocess_gluon_mxfp4_gfx950_moe_weights,
 )
 
@@ -1254,7 +1254,16 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
         )
         destination = guarded[1:-1]
 
-        def run_reference():
+        def run_reference(
+            packed=packed,
+            scales=scales,
+            ids=ids,
+            intermediate=intermediate,
+            intermediate_scales=intermediate_scales,
+            weights=weights,
+            reference=reference,
+            reference_map=reference_map,
+        ):
             invoke_stage1_mxfp4_mfma_decode_gluon(
                 packed,
                 scales,
@@ -1288,7 +1297,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 PIPELINE_K=False,
             )
 
-        def run_actual(output):
+        def run_actual(output, packed=packed, scales=scales, weights=weights, ids=ids):
             return moe_apply(
                 plan,
                 (packed, scales),

@@ -125,6 +125,7 @@ def test_projected_gated_tanh_recurrence_rounds_the_whole_projection_once(
             static, state, padded, embedding, weight, shard_padding=(400, 250)
         ),
         (new_state, output),
+        strict=True,
     ):
         assert torch.equal(actual, expected)
     inputs = torch.cat((state, embedding[tokens.long()]), dim=-1)

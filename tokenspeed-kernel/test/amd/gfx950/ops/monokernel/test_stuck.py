@@ -30,11 +30,11 @@ import torch
 # do not install.
 pytest.importorskip("tokenspeed_kernel_amd")
 
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.mailbox import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.mailbox import (
     STUCK_WORDS,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Plan,
     Stage,
     launch_tag,

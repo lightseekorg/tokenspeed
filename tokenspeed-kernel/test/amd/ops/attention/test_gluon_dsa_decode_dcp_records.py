@@ -104,19 +104,19 @@ def _token_major(q):
 
 
 def _kwargs(cache, slots, lengths):
-    return dict(
-        kv_cache=cache,
-        topk_slots=slots,
-        topk_lens=lengths,
-        qk_nope_head_dim=128,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        softmax_scale=SCALE,
-        page_size=64,
-        q_len_per_req=4,
-        solution="gluon",
-        slot_order="selection",
-    )
+    return {
+        "kv_cache": cache,
+        "topk_slots": slots,
+        "topk_lens": lengths,
+        "qk_nope_head_dim": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "softmax_scale": SCALE,
+        "page_size": 64,
+        "q_len_per_req": 4,
+        "solution": "gluon",
+        "slot_order": "selection",
+    }
 
 
 def _supported(tokens, heads):

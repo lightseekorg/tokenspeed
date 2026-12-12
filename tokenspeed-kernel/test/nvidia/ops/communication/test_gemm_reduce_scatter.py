@@ -69,7 +69,9 @@ def _operands(size, block, n, k, seed, device):
 
 
 def _assert_matches(got, xs, ws, rows, block):
-    partials = [(x[rows].float() @ w.float().T).bfloat16() for x, w in zip(xs, ws)]
+    partials = [
+        (x[rows].float() @ w.float().T).bfloat16() for x, w in zip(xs, ws, strict=True)
+    ]
     expected = torch.stack(partials).float().sum(0).bfloat16()
     # One BF16 unit: a tie the switch rounds the other way.
     torch.testing.assert_close(got, expected, rtol=2**-7, atol=0, msg=str(block))
@@ -107,14 +109,14 @@ def _graph_replays_fresh_inputs(rank, size, rendezvous):
             cute_dsl_gemm_reduce_scatter(state, xs[rank], ws[rank]) for xs, ws in inputs
         ]
     for replay in range(3):
-        for i, (block, (xs, ws)) in enumerate(zip(blocks, inputs)):
+        for i, (block, (xs, _ws)) in enumerate(zip(blocks, inputs, strict=True)):
             fresh, _ = _operands(size, block, N, K, 20 + 2 * replay + i, device)
             xs.copy_(fresh)
         torch.cuda.synchronize()
         dist.barrier()
         graph.replay()
         torch.cuda.synchronize()
-        for block, (xs, ws), out in zip(blocks, inputs, outputs):
+        for block, (xs, ws), out in zip(blocks, inputs, outputs, strict=True):
             rows = slice(rank * block, (rank + 1) * block)
             _assert_matches(out, xs, ws, rows, block)
     dist.destroy_process_group()

@@ -66,18 +66,18 @@ def _register(
 
 
 def _plan(combine_order: str, **overrides) -> dict:
-    kwargs = dict(
-        input_dtype=torch.bfloat16,
-        routing_mode="precomputed_topk",
-        ep_size=1,
-        hidden=None,
-        swiglu_form=None,
-        activation_clamped=False,
-        expert_id_repeats=True,
-        fast_math=False,
-        combine_order=combine_order,
-        features=frozenset(),
-    )
+    kwargs = {
+        "input_dtype": torch.bfloat16,
+        "routing_mode": "precomputed_topk",
+        "ep_size": 1,
+        "hidden": None,
+        "swiglu_form": None,
+        "activation_clamped": False,
+        "expert_id_repeats": True,
+        "fast_math": False,
+        "combine_order": combine_order,
+        "features": frozenset(),
+    }
     kwargs.update(overrides)
     return moe_plan("unquant", **kwargs)
 

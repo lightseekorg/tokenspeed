@@ -22,22 +22,25 @@ import importlib
 
 import pytest
 import torch
+from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
 from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
 from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
+from utils import assert_no_triton_compile
 
 petit_kernel = load_petit_kernel()
 
-from lib.gemm.rocm.intrinsics import (
+# load_petit_kernel() adds vendored gluon_petit `lib` to sys.path.
+from lib.gemm.rocm.intrinsics import (  # noqa: E402
     BufferResource,
     amdgcn_cvt_scalef32_pk_fp4_f32,
     amdgcn_s_waitcnt_barrier,
     lds_load_masked,
     lds_store_masked,
 )
-from lib.moe.rocm.mem.input_mxfp4_packed import PackedInputState
-from lib.moe.rocm.memory_ops import MakeBufferResource
-from lib.tal.tensor_ops import (
+from lib.moe.rocm.mem.input_mxfp4_packed import PackedInputState  # noqa: E402
+from lib.moe.rocm.memory_ops import MakeBufferResource  # noqa: E402
+from lib.tal.tensor_ops import (  # noqa: E402
     atomic_add,
     atomic_or,
     group_gather,
@@ -47,8 +50,6 @@ from lib.tal.tensor_ops import (
     transpose_packed_bytes,
     wave_inclusive_sum,
 )
-from tokenspeed_kernel._triton import gl as l
-from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()

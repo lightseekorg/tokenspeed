@@ -37,19 +37,19 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import fill, payloads  # noqa: E402
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+import muse_spark_standins as standins
+from monokernel_testing import fill, payloads
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     moe_experts,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Plan,
     launch_tag,
 )
@@ -157,7 +157,7 @@ def _raw_experts(rank: int, device: torch.device, present):
     interleave gate / up. A rank outside ``present`` has zero shards (E2M1
     code 0 is +0 whatever the scale), so it puts exactly zero partials."""
     g = torch.Generator(device).manual_seed(500 + rank)
-    kw = dict(dtype=torch.uint8, generator=g, device=device)
+    kw = {"dtype": torch.uint8, "generator": g, "device": device}
     w13 = torch.randint(0, 256, (EXPERTS, 2 * INTER, POOLED // 2), **kw)
     s13 = torch.randint(122, 127, (EXPERTS, 2 * INTER, POOLED // 32), **kw)
     w2 = torch.randint(0, 256, (EXPERTS, POOLED, INTER // 2), **kw)

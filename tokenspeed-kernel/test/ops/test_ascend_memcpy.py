@@ -308,7 +308,7 @@ def test_batch_async_reuses_thread_local_scratch_and_resets_fail_index(monkeypat
                 device_id=0,
                 stream_ptr=0x3,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             worker_errors.append(exc)
 
     thread = threading.Thread(target=run_in_worker)

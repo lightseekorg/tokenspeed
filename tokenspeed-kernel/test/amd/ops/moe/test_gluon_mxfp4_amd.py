@@ -54,36 +54,34 @@ if not is_amd():
     )
 
 
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
     _quantize_mxfp4_activation,
     gluon_mxfp_dynamic_mxfp4_fused_moe,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
     gluon_mxfp_fused_moe as _gfx950_static_moe,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
     gluon_mxfp_precomputed_mxfp4_fused_moe,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (
     preprocess_gluon_mxfp4_gfx950_moe_weights,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import (  # noqa: E402
-    fused as gfx1250_fused,
-)
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.decode import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import fused as gfx1250_fused
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.decode import (
     decode_tile_config,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (
     _resolve_block_m,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (
     gluon_mxfp_precomputed_mxfp4_fused_moe as _gfx1250_static_moe,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.quantize import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.quantize import (
     launch_triton_quantize_mxfp4_activation_gfx1250,
     triton_quantize_mxfp4_activation_gfx1250,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (
     preprocess_gluon_mxfp4_gfx1250_moe_weights,
 )
 
@@ -1466,7 +1464,7 @@ def test_gfx1250_route_mxfp4_matches_route_then_quantize(num_tokens: int) -> Non
         assert torch.equal(
             getattr(route[0], name), getattr(expected_route[0], name)
         ), name
-    for actual, expected in zip(route[1:], expected_route[1:]):
+    for actual, expected in zip(route[1:], expected_route[1:], strict=True):
         assert torch.equal(actual, expected)
     assert scale.stride(0) % 16 == 0
     assert torch.equal(packed, expected_packed)
@@ -1548,21 +1546,21 @@ def _gfx1250_first_expert_matmul(
         gfx1250_fused.FnSpecs("situ", None, ("beta", "linear_beta"), reduction_n=2),
         (4.0, 25.0),
     )
-    kwargs = dict(
-        w_mx_scale=module.w13_precision_config.b_mx_scale,
-        x_format="e4m3",
-        x_global_scale=w13.act_scale,
-        a_ragged_metadata=ragged_metadata,
-        gather_indx=gather_indx,
-        fused_activation=fused_activation,
-        scale_preshuffle=True,
-        block_n=256,
-        block_k=256,
-        num_warps=4,
-        num_buffers=3,
-        decode=False,
-        partial_tdm=False,
-    )
+    kwargs = {
+        "w_mx_scale": module.w13_precision_config.b_mx_scale,
+        "x_format": "e4m3",
+        "x_global_scale": w13.act_scale,
+        "a_ragged_metadata": ragged_metadata,
+        "gather_indx": gather_indx,
+        "fused_activation": fused_activation,
+        "scale_preshuffle": True,
+        "block_n": 256,
+        "block_k": 256,
+        "num_warps": 4,
+        "num_buffers": 3,
+        "decode": False,
+        "partial_tdm": False,
+    }
     kwargs.update(overrides)
     return gfx1250_fused.gluon_mxfp_ragged_matmul(x_fp8, w13, None, **kwargs)
 

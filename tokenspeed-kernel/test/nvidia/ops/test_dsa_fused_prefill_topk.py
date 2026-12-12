@@ -241,7 +241,12 @@ def test_prefill_topk_takes_the_fused_kernel_and_matches_the_dense_path() -> Non
 def test_beats_dense_follows_the_measured_thresholds() -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    full = dict(rows=8 * sms, dense_rows=8 * sms, keys=200_000, max_row_keys=200_000)
+    full = {
+        "rows": 8 * sms,
+        "dense_rows": 8 * sms,
+        "keys": 200_000,
+        "max_row_keys": 200_000,
+    }
     assert fused_mqa_topk.beats_dense(device, topk=2048, **full)
     assert not fused_mqa_topk.beats_dense(
         device, topk=2048, **{**full, "max_row_keys": 60_000}

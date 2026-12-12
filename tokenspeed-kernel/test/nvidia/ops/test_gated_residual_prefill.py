@@ -24,7 +24,7 @@ from contextlib import nullcontext
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from tokenspeed_kernel.ops.residual import (
     gated_residual_prefill_packed_rows,
     try_gated_residual_prefill,

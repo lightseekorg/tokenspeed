@@ -51,20 +51,21 @@ def test_nested_warmup_restores_enclosing_state(outer, inner, failure):
             if failure
             else nullcontext()
         )
-        with expected:
-            with kernel_warmup(enabled=inner):
-                assert is_warming_up() is inner
-                if failure:
-                    raise RuntimeError("warmup failed")
+        with expected, kernel_warmup(enabled=inner):
+            assert is_warming_up() is inner
+            if failure:
+                raise RuntimeError("warmup failed")
         assert is_warming_up() is outer
     assert not is_warming_up()
 
 
 def test_failed_warmup_does_not_leak_into_serving():
-    with pytest.raises(RuntimeError, match="warmup failed"):
-        with kernel_warmup(enabled=True):
-            assert is_warming_up()
-            raise RuntimeError("warmup failed")
+    with (
+        pytest.raises(RuntimeError, match="warmup failed"),
+        kernel_warmup(enabled=True),
+    ):
+        assert is_warming_up()
+        raise RuntimeError("warmup failed")
     assert not is_warming_up()
 
 

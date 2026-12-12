@@ -216,7 +216,7 @@ def test_gpu_matches_cpu(n, v):
     f = rng.random(b, dtype=np.float32)
     cpu = run(p, q, candidates, u, f, "cpu")
     gpu = run(p, q, candidates, u, f, "cuda")
-    for a, b_ in zip(cpu, gpu):
+    for a, b_ in zip(cpu, gpu, strict=True):
         torch.testing.assert_close(a, b_, atol=0, rtol=0)
 
 
@@ -268,7 +268,7 @@ def test_gpu_graph_replay_reads_refreshed_probabilities_and_coins():
         graph.replay()
         expected = run(p, q[slots.long()], c, u, f, "cpu")
         for name, value in zip(
-            ("predicts", "accept_index", "accept_token_num"), expected
+            ("predicts", "accept_index", "accept_token_num"), expected, strict=True
         ):
             torch.testing.assert_close(args[name].cpu(), value, atol=0, rtol=0)
 

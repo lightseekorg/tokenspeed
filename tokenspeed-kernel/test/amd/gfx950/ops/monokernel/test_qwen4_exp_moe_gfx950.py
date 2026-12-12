@@ -30,35 +30,35 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import (  # noqa: E402
+from monokernel_testing import (
     fill,
     mxfp4,
     random_mxfp4,
     round_mxfp4,
 )
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (  # noqa: E402
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     preprocess_n16_mxfp4_weights,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     mailbox,
     schedule,
     trace,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     launch_tag,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (
     moe,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.layer import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.layer import (
     delta_plan,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.weights import (
     alternate_gate_up,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     dequantize_mxfp4,
     mxfp4_tiles,
     n32_scales,
@@ -148,6 +148,7 @@ class _Bank(torch.nn.Module):
         for name, value in zip(
             ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
             (w13, s13, w2, s2),
+            strict=True,
         ):
             self.register_parameter(
                 name, torch.nn.Parameter(value, requires_grad=False)

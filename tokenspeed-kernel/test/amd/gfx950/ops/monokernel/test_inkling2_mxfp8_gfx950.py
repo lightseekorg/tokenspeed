@@ -35,36 +35,34 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import fill, fill_words, payloads, words  # noqa: E402
-from test_inkling2_experts_gfx950 import (  # noqa: E402
+from monokernel_testing import fill, fill_words, payloads, words
+from test_inkling2_experts_gfx950 import (
     _route_ids,
     _route_pairs,
     _swiglu,
 )
-from tokenspeed_kernel.ops.moe._triton.block_scaled import (  # noqa: E402
+from tokenspeed_kernel.ops.moe._triton.block_scaled import (
     _quantized_buffers,
     _routed_quantized_input,
     _swiglu_quantize_routes,
 )
-from tokenspeed_kernel.ops.moe._triton.common import _routing  # noqa: E402
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (  # noqa: E402
+from tokenspeed_kernel.ops.moe._triton.common import _routing
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
     gluon_block_scaled_moe_routes_mm_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (
     experts,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
-    plan as ip,
-)
-
-DIMS = ip.GEOMETRIES[0]  # Inkling 2 Small
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import plan as ip
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (
     quant,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag
+
+DIMS = ip.GEOMETRIES[0]  # Inkling 2 Small
 
 NUM_WARPS = 8
 ROWS = [(1, 1), (8, 8), (16, 8), (32, 8), (64, 8)]

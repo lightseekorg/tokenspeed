@@ -105,7 +105,7 @@ def _merge(parts):
     weights = torch.exp(lse - total).nan_to_num(0.0)
     out = sum(
         w[..., None] * p[0].float().masked_fill(torch.isneginf(p[1])[..., None], 0)
-        for w, p in zip(weights, parts)
+        for w, p in zip(weights, parts, strict=True)
     )
     return out, total
 

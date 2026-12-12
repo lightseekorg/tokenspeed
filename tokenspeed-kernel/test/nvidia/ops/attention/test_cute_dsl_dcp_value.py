@@ -249,7 +249,7 @@ def _prefill_worker(rank, degree, port):
         from tokenspeed_kernel.ops.attention.mla.cute_dsl import create_dcp_value_tail
 
         group = dist.new_group(backend="gloo")
-        common = dict(timeout_ns=TIMEOUT_NS, eligible=True)
+        common = {"timeout_ns": TIMEOUT_NS, "eligible": True}
         tail = create_dcp_value_tail(
             group, device, heads=HEADS, rows=PREFILL_CAP, **common
         )
@@ -293,7 +293,7 @@ def _prefill_worker(rank, degree, port):
             dist.barrier()
             graph.replay()
             torch.cuda.synchronize()
-            for (rows, lse), latent in zip(inputs, latents):
+            for (rows, lse), latent in zip(inputs, latents, strict=True):
                 if not _same_bits(latent, _merged(rows, lse, degree)):
                     failures.append(("graph merge", rows.shape[0], seed))
         graph.reset()
@@ -350,7 +350,12 @@ def _refusal_worker(rank, degree, port):
         from tokenspeed_kernel.ops.attention.mla.cute_dsl import create_dcp_value_tail
 
         group = dist.new_group(backend="gloo")
-        common = dict(heads=HEADS, rows=CAP, timeout_ns=TIMEOUT_NS, eligible=True)
+        common = {
+            "heads": HEADS,
+            "rows": CAP,
+            "timeout_ns": TIMEOUT_NS,
+            "eligible": True,
+        }
         # One rank's refusal leaves every rank without a tail.
         mine = dict(common, eligible=rank != 1)
         assert create_dcp_value_tail(group, device, **mine) is None

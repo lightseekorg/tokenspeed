@@ -30,16 +30,16 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.activation.triton import silu_and_mul  # noqa: E402
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.activation.triton import silu_and_mul
+from tokenspeed_kernel.ops.gemm import (
     mxfp4_linear,
     mxfp4_swiglu_linear,
     prepare_mxfp4_linear,
 )
-from tokenspeed_kernel.ops.gemm.triton import triton_mm_mxfp4  # noqa: E402
-from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize  # noqa: E402
-from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4.mm import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm.triton import triton_mm_mxfp4
+from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize
+from tokenspeed_kernel.workspace import capture_session, zeroed_state
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4.mm import (
     gluon_mxfp4_linear_gfx950,
     gluon_mxfp4_linear_num_counters_gfx950,
     gluon_mxfp4_swiglu_linear_gfx950,

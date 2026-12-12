@@ -158,7 +158,7 @@ def test_unreadable_committed_file_is_skipped_loudly(tmp_path, caplog):
 class _Properties:
     """Device properties with an architecture that has no tuned file."""
 
-    gcnArchName = "gfx000"
+    gcnArchName = "gfx000"  # noqa: N815
 
 
 def test_gpu_without_file_is_skipped_loudly(caplog):
@@ -254,13 +254,15 @@ def _patched_tunable(fake):
 
 def test_online_tuning_extends_loaded_file_in_memory():
     fake = _FakeTunable(enabled=True, results=30)
-    with _patched_tunable(fake):
-        with tuning.hipblaslt_online_tuning(cold_bytes=512 * 2**20):
-            assert fake.tuning and fake.enabled
-            # New results go nowhere on disk; the committed file stays as is.
-            assert fake.filename == os.devnull
-            assert fake.rotating_mb == 512
-            fake.results = fake.results + [("op", "new", "solution", 1.0)]
+    with (
+        _patched_tunable(fake),
+        tuning.hipblaslt_online_tuning(cold_bytes=512 * 2**20),
+    ):
+        assert fake.tuning and fake.enabled
+        # New results go nowhere on disk; the committed file stays as is.
+        assert fake.filename == os.devnull
+        assert fake.rotating_mb == 512
+        fake.results = fake.results + [("op", "new", "solution", 1.0)]
     assert not fake.tuning and fake.enabled  # replay continues
     assert fake.filename == os.devnull
     assert fake.rotating_mb == 0
@@ -270,9 +272,8 @@ def test_online_tuning_extends_loaded_file_in_memory():
 
 def test_online_tuning_without_file_avoids_default_file():
     fake = _FakeTunable(enabled=False, results=0)
-    with _patched_tunable(fake):
-        with tuning.hipblaslt_online_tuning():
-            assert fake.tuning and fake.enabled
+    with _patched_tunable(fake), tuning.hipblaslt_online_tuning():
+        assert fake.tuning and fake.enabled
     # The file name is set before TunableOp's first lookup reads it.
     assert fake.calls.index(("set_filename", os.devnull)) < fake.calls.index(
         ("enable", True)
@@ -282,10 +283,12 @@ def test_online_tuning_without_file_avoids_default_file():
 
 def test_online_tuning_stops_on_error():
     fake = _FakeTunable(enabled=True, results=30)
-    with _patched_tunable(fake):
-        with pytest.raises(RuntimeError):
-            with tuning.hipblaslt_online_tuning():
-                raise RuntimeError("warmup failed")
+    with (
+        _patched_tunable(fake),
+        pytest.raises(RuntimeError),
+        tuning.hipblaslt_online_tuning(),
+    ):
+        raise RuntimeError("warmup failed")
     assert not fake.tuning and fake.rotating_mb == 0
 
 
@@ -326,12 +329,11 @@ def test_default_solution_rows_are_not_replayed(tmp_path, _no_replayed):
 
 def test_online_default_solutions_are_not_replayed(_no_replayed):
     fake = _FakeTunable(enabled=False, results=0)
-    with _patched_tunable(fake):
-        with tuning.hipblaslt_online_tuning():
-            fake.results = [
-                ("op", "tuned", "Gemm_Rocblas_1", 1.0),
-                ("op", "default", "Default", 1.0),
-            ]
+    with _patched_tunable(fake), tuning.hipblaslt_online_tuning():
+        fake.results = [
+            ("op", "tuned", "Gemm_Rocblas_1", 1.0),
+            ("op", "default", "Default", 1.0),
+        ]
     assert tuning.replays_hipblaslt_tuned_solution("op", "tuned")
     assert not tuning.replays_hipblaslt_tuned_solution("op", "default")
 
@@ -353,7 +355,7 @@ def test_online_tuning_is_noop_off_rocm():
     with (
         patch.object(torch.version, "hip", None),
         patch.object(tuning, "hipblaslt_online_tuning") as online,
+        hipblaslt.hipblaslt_online_tuning(),
     ):
-        with hipblaslt.hipblaslt_online_tuning():
-            pass
+        pass
     online.assert_not_called()

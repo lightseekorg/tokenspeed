@@ -145,7 +145,7 @@ def test_static_schedule_replays_in_cuda_graphs(experts_weights, monkeypatch):
     walked, _ = _engine(experts_weights, (4, 8), monkeypatch, scheduled=False)
     static, static_out = _engine(experts_weights, (4, 8), monkeypatch, scheduled=True)
     inputs = {b: _routing(b, 200 + b) for b in (4, 8)}
-    for b, (x, ids, live) in inputs.items():
+    for _b, (x, ids, live) in inputs.items():
         static.run(x, ids, live)  # compile and warm outside capture
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()

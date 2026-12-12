@@ -96,12 +96,12 @@ def test_output_quant_graph(rows, width, head, kind, pdl):
         if kind == "sigmoid"
         else torch.randn(head, device="cuda", dtype=torch.bfloat16)
     )
-    kwargs = dict(
-        head_dim=head,
-        eps=1e-6,
-        sigmoid_gate=kind != "norm_silu",
-        enable_pdl=pdl,
-    )
+    kwargs = {
+        "head_dim": head,
+        "eps": 1e-6,
+        "sigmoid_gate": kind != "norm_silu",
+        "enable_pdl": pdl,
+    }
     previous = pdl_enabled()
     pdl_enabled(pdl)
     try:
@@ -140,7 +140,7 @@ def test_output_quant_graph(rows, width, head, kind, pdl):
 def test_try_output_quant_pack_with_supported_and_unsupported_heads():
     x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
     z = torch.randn_like(x)
-    kwargs = dict(eps=0.0, sigmoid_gate=True, enable_pdl=False)
+    kwargs = {"eps": 0.0, "sigmoid_gate": True, "enable_pdl": False}
     packed = try_output_fp8_quant_pack(x, z, None, head_dim=128, **kwargs)
     assert packed is not None
     actual, scales = packed

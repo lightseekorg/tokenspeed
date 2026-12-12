@@ -50,15 +50,15 @@ from utils import is_nvidia
 if not is_nvidia():
     pytest.skip("NVIDIA GPU required", allow_module_level=True)
 
-from flashinfer.autotuner import AutoTuner  # noqa: E402
-from tokenspeed_kernel.ops.moe import (  # noqa: E402
+from flashinfer.autotuner import AutoTuner
+from tokenspeed_kernel.ops.moe import (
     moe_apply,
     moe_plan,
     moe_prepare_input_buffers,
     moe_process_weights,
 )
-from tokenspeed_kernel.ops.quantization.flashinfer import fp4_quantize  # noqa: E402
-from tokenspeed_kernel.ops.tuning import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization.flashinfer import fp4_quantize
+from tokenspeed_kernel.ops.tuning import (
     autotune,
     get_autotune_max_num_tokens,
     set_autotune_max_num_tokens,
@@ -257,14 +257,14 @@ def run_correctness(
     tokens = live_tokens if dist.get_rank() == 0 else max(1, live_tokens - 2)
     x, ids, weights = _inputs(tokens, w.num_experts, prequantized=prequantized)
 
-    def apply(inputs):
+    def apply(inputs, *, topk_ids=None, topk_weights=None):
         return moe_apply(
             plan,
             inputs,
             w,
             None,
-            topk_weights=weights,
-            topk_ids=ids,
+            topk_weights=weights if topk_weights is None else topk_weights,
+            topk_ids=ids if topk_ids is None else topk_ids,
             num_tokens_global=capacity * dist.get_world_size(),
             max_num_tokens_per_gpu=capacity,
             do_finalize=True,
@@ -285,15 +285,14 @@ def run_correctness(
     runner = get_runner(plan, w, prequantized=prequantized)
     if not prequantized:
         # Reject each short routing tensor before any GPU staging reads it.
-        for ids, weights in (
+        for bad_ids, bad_weights in (
             (external_inputs[1][:-1], external_inputs[2]),
             (external_inputs[1], external_inputs[2][:-1]),
         ):
             with pytest.raises(
                 ValueError, match="route rows must match activation rows"
             ):
-                apply(x)
-        x, ids, weights = external_inputs
+                apply(x, topk_ids=bad_ids, topk_weights=bad_weights)
     if prequantized:
         input_buffers = moe_prepare_input_buffers(plan, w)
         values_out, scales_out, ids_out, weights_out = input_buffers(tokens, capacity)
@@ -364,6 +363,7 @@ def run_correctness(
     for dst, src in zip(
         (*_input_tensors(x), ids, weights),
         (*_input_tensors(replacement), replacement_ids, replacement_weights),
+        strict=True,
     ):
         dst.copy_(src)
     expected = _reference(x, ids, weights, ref, capacity, activation)
@@ -552,19 +552,19 @@ def test_nvfp4_megamoe(tune, activation, prequantized, monkeypatch):
                             CombineFormat.parse("bf16"),
                             bf16_hidden_per_thread=hidden_per_thread,
                         )
-                        inputs = dict(
-                            combine_quant=cutlass_torch.from_dlpack(
+                        inputs = {
+                            "combine_quant": cutlass_torch.from_dlpack(
                                 terms, assumed_align=16
                             ),
-                            combine_sf=None,
-                            reduced_output=cutlass_torch.from_dlpack(
+                            "combine_sf": None,
+                            "reduced_output": cutlass_torch.from_dlpack(
                                 output, assumed_align=16
                             ),
-                            topk_score=None,
-                            stream=cuda.CUstream(
+                            "topk_score": None,
+                            "stream": cuda.CUstream(
                                 torch.cuda.current_stream().cuda_stream
                             ),
-                        )
+                        }
                         cute.compile(reducer, **inputs)(**inputs)
                         torch.testing.assert_close(
                             output, expected.to(out_dtype), atol=0, rtol=0
@@ -585,15 +585,19 @@ def test_nvfp4_megamoe(tune, activation, prequantized, monkeypatch):
                     CombineFormat.parse("32e4m3xe8m0"),
                     bf16_hidden_per_thread=8,
                 )
-                inputs = dict(
-                    combine_quant=cutlass_torch.from_dlpack(
+                inputs = {
+                    "combine_quant": cutlass_torch.from_dlpack(
                         combine_quant, assumed_align=16
                     ),
-                    combine_sf=cutlass_torch.from_dlpack(combine_sf, assumed_align=16),
-                    reduced_output=cutlass_torch.from_dlpack(output, assumed_align=16),
-                    topk_score=None,
-                    stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
-                )
+                    "combine_sf": cutlass_torch.from_dlpack(
+                        combine_sf, assumed_align=16
+                    ),
+                    "reduced_output": cutlass_torch.from_dlpack(
+                        output, assumed_align=16
+                    ),
+                    "topk_score": None,
+                    "stream": cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+                }
                 cute.compile(reducer, **inputs)(**inputs)
                 torch.testing.assert_close(
                     output, expected.to(torch.bfloat16), atol=0, rtol=0

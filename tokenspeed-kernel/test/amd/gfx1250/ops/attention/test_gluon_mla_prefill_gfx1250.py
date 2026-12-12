@@ -34,13 +34,13 @@ if not is_cdna5():
         "AMD CDNA5 is required for gfx1250 Gluon MLA tests", allow_module_level=True
     )
 
-from tokenspeed_kernel_amd.ops.gfx1250.attention.mla import prefill  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.attention.mla import prefill
 
 _SOFTMAX_SCALE = 192**-0.5
 
 
 def _run(device, q_lens, kv_lens, is_causal):
-    init = dict(device=device, dtype=torch.bfloat16)
+    init = {"device": device, "dtype": torch.bfloat16}
     q = torch.randn(sum(q_lens), 12, 192, **init).to(torch.float8_e4m3fn)
     k = torch.randn(sum(kv_lens), 12, 192, **init).to(torch.float8_e4m3fn)
     v = torch.randn(sum(kv_lens), 12, 128, **init).to(torch.float8_e4m3fn)

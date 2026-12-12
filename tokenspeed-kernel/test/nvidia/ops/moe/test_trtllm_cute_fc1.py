@@ -687,7 +687,7 @@ def _check_release_resume(top_k):
         )
         assert ordinary == 0, ordinary
         saver.resume(tag="weights")
-        for p, snapshot, ptr in zip(tracked, snapshots, pointers):
+        for p, snapshot, ptr in zip(tracked, snapshots, pointers, strict=True):
             assert p.data_ptr() == ptr
             torch.testing.assert_close(
                 p.detach().contiguous().view(torch.uint8).cpu(),

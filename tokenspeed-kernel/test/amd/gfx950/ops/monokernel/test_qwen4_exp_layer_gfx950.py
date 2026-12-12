@@ -31,26 +31,25 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import (  # noqa: E402
+from monokernel_testing import (
     random_mxfp4,
     round_mxfp4,
     softplus,
 )
-from qwen4_exp_reference import bf  # noqa: E402
-from qwen4_exp_reference import fp8_rows  # noqa: E402
-from qwen4_exp_reference import cos_sin as _cos_sin  # noqa: E402
-from qwen4_exp_reference import gemma, index_norm, rotate  # noqa: E402
-from tokenspeed_kernel.ops.attention.gdn import gdn_replay_commit  # noqa: E402
-from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (  # noqa: E402
+from qwen4_exp_reference import bf
+from qwen4_exp_reference import cos_sin as _cos_sin
+from qwen4_exp_reference import fp8_rows, gemma, index_norm, rotate
+from tokenspeed_kernel.ops.attention.gdn import gdn_replay_commit
+from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
     prepare_qwen4_exp_delta_layer,
     prepare_qwen4_exp_qsa_layer,
     qwen4_exp_delta_layer_decode,
     qwen4_exp_qsa_layer_decode,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     preprocess_n16_mxfp4_weights,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     dequantize_mxfp4,
 )
 
@@ -270,7 +269,7 @@ class _Ple:
         for b in range(4):
             sl = slice(b * HIDDEN, (b + 1) * HIDDEN)
 
-            def norm(x, gamma):
+            def norm(x, gamma, *, sl=sl):
                 return x * torch.rsqrt(x.square().mean() + 1e-6) * gamma[sl].float()
 
             kn = bf(norm(kv[sl], self.gk))
@@ -464,7 +463,10 @@ def test_qsa_layer_matches_tokenspeed_math(request, L, final, kv_dtype):
     ring = int(recent_table[L // 64])
     rope_position[ring] = (L // 4) * 4
     raw_before = raw_key.clone()
-    slot = lambda t: int(full_table[t // page]) * page + t % page  # noqa: E731
+
+    def slot(t):
+        return int(full_table[t // page]) * page + t % page
+
     complete = (L + 1) // 4
     if complete <= 512:
         attended = range(L)
@@ -725,7 +727,7 @@ def test_one_row_input_equals_repeated_streams(with_ple):
         )
         torch.cuda.synchronize()
         results.append((h_out, ssm[2], conv[2]))
-    for one_row, repeated in zip(*results):
+    for one_row, repeated in zip(*results, strict=True):
         assert torch.equal(one_row, repeated)
 
 

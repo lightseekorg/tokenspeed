@@ -88,7 +88,7 @@ def _check_column_all_gather(rank: int, world_size: int, device) -> None:
         expected = _column_shards(rows, world_size, local_hidden, device)
         assert gather.can_run(local)
 
-        def run():
+        def run(local=local, rows=rows):
             gathered = gather.run(local)
             if rows <= 16:
                 # Results within capacity borrow storage the next gather reuses.

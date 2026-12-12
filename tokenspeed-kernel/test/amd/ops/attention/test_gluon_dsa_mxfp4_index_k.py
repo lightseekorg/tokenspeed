@@ -155,16 +155,16 @@ def test_decode_scores(captured_logits, heads, q_len):
     ).to(torch.int32)
     q, q_scales, values = _mxfp4_query(4 * q_len, heads)
     weights = torch.rand(4 * q_len, heads, device="cuda")
-    common = dict(
-        page_size=_PAGE,
-        topk=2048,
-        softmax_scale=_SCALE,
-        batch_invariant=False,
-        q_len_per_req=q_len,
-        index_k_cache=plane,
-        q_scales=q_scales,
-        slot_order="selection",
-    )
+    common = {
+        "page_size": _PAGE,
+        "topk": 2048,
+        "softmax_scale": _SCALE,
+        "batch_invariant": False,
+        "q_len_per_req": q_len,
+        "index_k_cache": plane,
+        "q_scales": q_scales,
+        "slot_order": "selection",
+    }
     dsa_ops.dsa_decode_topk(
         q,
         weights,

@@ -230,7 +230,9 @@ def test_prims_separate_streams_keep_independent_scratch():
     streams = [torch.cuda.Stream(), torch.cuda.Stream()]
     graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
     queries = [q, (-q.float()).to(q.dtype)]
-    for stream, graph, query, output in zip(streams, graphs, queries, outputs):
+    for stream, graph, query, output in zip(
+        streams, graphs, queries, outputs, strict=True
+    ):
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             _call(
@@ -259,11 +261,11 @@ def test_prims_separate_streams_keep_independent_scratch():
                 k_scale=1.0,
                 solution="flashinfer_prims",
             )
-    for stream, graph in zip(streams, graphs):
+    for stream, graph in zip(streams, graphs, strict=True):
         with torch.cuda.stream(stream):
             graph.replay()
     torch.cuda.synchronize()
-    for query, output in zip(queries, outputs):
+    for query, output in zip(queries, outputs, strict=True):
         expected, _, bound = _reference(query, kv, slots, None, 1.0)
         _check_fp8_output(output, expected, bound)
 

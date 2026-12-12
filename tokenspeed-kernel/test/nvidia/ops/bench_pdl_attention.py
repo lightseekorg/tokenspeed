@@ -62,21 +62,21 @@ def _gdn(batch, steps, solution):
     writes = torch.arange(
         batch, batch * (steps + 1), device="cuda", dtype=torch.int32
     ).reshape(batch, steps)
-    args = dict(
-        q=q,
-        k=k,
-        v=v,
-        a=a,
-        b=b,
-        A_log=torch.randn(value_heads, device="cuda"),
-        dt_bias=torch.randn(value_heads, device="cuda"),
-        initial_state=state,
-        initial_state_indices=reads,
-        scale=dim**-0.5,
-        use_qk_l2norm=True,
-        solution=solution,
-        override=None,
-    )
+    args = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "a": a,
+        "b": b,
+        "A_log": torch.randn(value_heads, device="cuda"),
+        "dt_bias": torch.randn(value_heads, device="cuda"),
+        "initial_state": state,
+        "initial_state_indices": reads,
+        "scale": dim**-0.5,
+        "use_qk_l2norm": True,
+        "solution": solution,
+        "override": None,
+    }
 
     def forward():
         if steps == 1:
@@ -221,14 +221,14 @@ def main():
         )
         print(
             json.dumps(
-                dict(
-                    operation=args.operation,
-                    solution=args.solution,
-                    batch=batch,
-                    steps=args.steps,
-                    pdl=pdl_enabled(),
-                    graph_us=round(_measure(forward, 32, 100), 3),
-                )
+                {
+                    "operation": args.operation,
+                    "solution": args.solution,
+                    "batch": batch,
+                    "steps": args.steps,
+                    "pdl": pdl_enabled(),
+                    "graph_us": round(_measure(forward, 32, 100), 3),
+                }
             ),
             flush=True,
         )

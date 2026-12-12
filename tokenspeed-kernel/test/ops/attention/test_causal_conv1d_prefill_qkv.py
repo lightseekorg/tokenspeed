@@ -132,7 +132,7 @@ def test_qkv_conv_matches_conv_then_split(
         key_dim=key_dim,
         l2norm_head_dim=None,
     )
-    for rows, ref in zip(actual, expected):
+    for rows, ref in zip(actual, expected, strict=True):
         assert rows.is_contiguous()
         assert torch.equal(rows, ref.view(rows.shape))
     assert torch.equal(qkv_states, ref_states)
@@ -226,13 +226,13 @@ def test_row_qkv_conv_matches_conv_then_split_at_extreme_values():
     x[(pick >= 0.31) & (pick < 0.32)] = float("nan")
     weight[::7] *= 1e-20
     ref_states, qkv_states = states.clone(), states.clone()
-    kwargs = dict(
-        query_start_loc=boundaries,
-        cache_indices=slots,
-        has_initial_state=torch.tensor([True, False], device="cuda"),
-        activation="silu",
-        prefill_metadata=metadata,
-    )
+    kwargs = {
+        "query_start_loc": boundaries,
+        "cache_indices": slots,
+        "has_initial_state": torch.tensor([True, False], device="cuda"),
+        "activation": "silu",
+        "prefill_metadata": metadata,
+    }
     packed = causal_conv1d_fn(x, weight, None, conv_states=ref_states, **kwargs)
     expected = fused_qkv_split_gdn_prefill(
         packed.transpose(0, 1), 2, 2, 4, HEAD, HEAD, HEAD
@@ -475,9 +475,9 @@ def test_cute_qkv_launch_rejects_widths_off_the_thread_vector():
 @pytest.mark.parametrize(
     "variant",
     [
-        dict(cache_indices=None, has_initial_state=None),
-        dict(pad_slot_id=-2),
-        dict(bias=torch.float32),
+        {"cache_indices": None, "has_initial_state": None},
+        {"pad_slot_id": -2},
+        {"bias": torch.float32},
     ],
     ids=["unindexed_state", "padding_slot_-2", "fp32_bias"],
 )
@@ -487,13 +487,13 @@ def test_qkv_conv_outside_the_cute_traits_matches_conv_then_split(variant):
     x, weight, boundaries, metadata, slots, states, key_dim = _inputs(
         [9, 4], 2, 4, row_pad=0
     )
-    kwargs = dict(
-        query_start_loc=boundaries,
-        cache_indices=slots,
-        has_initial_state=torch.tensor([True, False], device="cuda"),
-        activation="silu",
-        prefill_metadata=metadata,
-    )
+    kwargs = {
+        "query_start_loc": boundaries,
+        "cache_indices": slots,
+        "has_initial_state": torch.tensor([True, False], device="cuda"),
+        "activation": "silu",
+        "prefill_metadata": metadata,
+    }
     kwargs.update(variant)
     bias_dtype = kwargs.pop("bias", None)
     bias = None if bias_dtype is None else torch.randn(x.shape[0], device="cuda")

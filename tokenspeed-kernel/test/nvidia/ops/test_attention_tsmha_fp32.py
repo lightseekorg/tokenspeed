@@ -123,24 +123,24 @@ def _decode_inputs(kv_lens, rows, page, device):
     total = len(kv_lens) * rows
     q = torch.randn(total, NUM_Q_HEADS, HEAD_DIM, device=device, dtype=DTYPE)
     rel = (0.5 * torch.randn(total, NUM_Q_HEADS, EXTENT, device=device)).to(DTYPE)
-    kwargs = dict(
-        q=q,
-        k_cache=k_cache,
-        v_cache=v_cache,
-        page_table=table,
-        cache_seqlens=torch.tensor(kv_lens, device=device, dtype=torch.int32),
-        max_seqlen_k=max(kv_lens),
-        rel_logits=rel,
-        cu_seqlens_q=torch.arange(len(kv_lens) + 1, device=device, dtype=torch.int32)
+    kwargs = {
+        "q": q,
+        "k_cache": k_cache,
+        "v_cache": v_cache,
+        "page_table": table,
+        "cache_seqlens": torch.tensor(kv_lens, device=device, dtype=torch.int32),
+        "max_seqlen_k": max(kv_lens),
+        "rel_logits": rel,
+        "cu_seqlens_q": torch.arange(len(kv_lens) + 1, device=device, dtype=torch.int32)
         * rows,
-        max_seqlen_q=rows,
-        window_left=-1,
-        softmax_scale=SCALE,
-        output_dtype=torch.float32,
-        return_lse=True,
-        gate=None,
-        sink=None,
-    )
+        "max_seqlen_q": rows,
+        "window_left": -1,
+        "softmax_scale": SCALE,
+        "output_dtype": torch.float32,
+        "return_lse": True,
+        "gate": None,
+        "sink": None,
+    }
     return kwargs, ks, vs
 
 
@@ -209,19 +209,19 @@ def test_fp32_prefill(device, require, window_left) -> None:
     k = torch.randn(total, NUM_KV_HEADS, HEAD_DIM, device=device, dtype=DTYPE)
     v = torch.randn_like(k)
     rel = (0.5 * torch.randn(total, NUM_Q_HEADS, EXTENT, device=device)).to(DTYPE)
-    kwargs = dict(
-        q=q,
-        k=k,
-        v=v,
-        rel_logits=rel,
-        cu_seqlens=torch.tensor(cpu, device=device, dtype=torch.int32),
-        cu_seqlens_cpu=cpu,
-        max_seqlen=max(lens),
-        window_left=window_left,
-        softmax_scale=SCALE,
-        output_dtype=torch.float32,
-        return_lse=True,
-    )
+    kwargs = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "rel_logits": rel,
+        "cu_seqlens": torch.tensor(cpu, device=device, dtype=torch.int32),
+        "cu_seqlens_cpu": cpu,
+        "max_seqlen": max(lens),
+        "window_left": window_left,
+        "softmax_scale": SCALE,
+        "output_dtype": torch.float32,
+        "return_lse": True,
+    }
     out, lse = rel_mha_prefill(**kwargs)
     tri_out, tri_lse = rel_mha_prefill(**kwargs, solution="triton")
     for b in range(len(lens)):
@@ -243,24 +243,24 @@ def test_fp32_extend(device, require, page, window_left) -> None:
         cpu.append(cpu[-1] + n)
     q = torch.randn(cpu[-1], NUM_Q_HEADS, HEAD_DIM, device=device, dtype=DTYPE)
     rel = (0.5 * torch.randn(cpu[-1], NUM_Q_HEADS, EXTENT, device=device)).to(DTYPE)
-    kwargs = dict(
-        q=q,
-        cu_seqlens_q=torch.tensor(cpu, device=device, dtype=torch.int32),
-        cu_seqlens_kv=torch.tensor(
+    kwargs = {
+        "q": q,
+        "cu_seqlens_q": torch.tensor(cpu, device=device, dtype=torch.int32),
+        "cu_seqlens_kv": torch.tensor(
             [0, kv_lens[0], sum(kv_lens)], device=device, dtype=torch.int32
         ),
-        k_cache=k_cache,
-        v_cache=v_cache,
-        page_table=table,
-        cache_seqlens=torch.tensor(kv_lens, device=device, dtype=torch.int32),
-        max_seqlen_q=max(q_lens),
-        max_seqlen_k=max(kv_lens),
-        rel_logits=rel,
-        window_left=window_left,
-        softmax_scale=SCALE,
-        output_dtype=torch.float32,
-        return_lse=True,
-    )
+        "k_cache": k_cache,
+        "v_cache": v_cache,
+        "page_table": table,
+        "cache_seqlens": torch.tensor(kv_lens, device=device, dtype=torch.int32),
+        "max_seqlen_q": max(q_lens),
+        "max_seqlen_k": max(kv_lens),
+        "rel_logits": rel,
+        "window_left": window_left,
+        "softmax_scale": SCALE,
+        "output_dtype": torch.float32,
+        "return_lse": True,
+    }
     out, lse = rel_mha_extend_with_kvcache(**kwargs)
     tri_out, tri_lse = rel_mha_extend_with_kvcache(**kwargs, solution="triton")
     for b in range(len(kv_lens)):

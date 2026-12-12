@@ -26,9 +26,9 @@ from utils import assert_no_triton_compile, compiled_kernels, is_cdna4
 if not is_cdna4():
     pytest.skip("gfx950 required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.gemm import mm, prepare_fp8_channel_weight  # noqa: E402
-from tokenspeed_kernel.ops.quantization import quantize_fp8  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import mm, prepare_fp8_channel_weight
+from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp8.skinny import (
     gluon_mm_fp8_skinny_gfx950,
     gluon_mm_fp8_skinny_reduce_gfx950,
     launch_gluon_mm_fp8_skinny_gfx950,
@@ -40,7 +40,7 @@ _K = 8192
 # Qwen3.8-Flash-Next's GDN/attention output projection and QSA indexer.
 _SHAPES = ((4608, _K), (2560, 6144), (640, 2560))
 # The first row each takes.
-_FIRST = {shape: 17 for shape in _SHAPES}
+_FIRST = dict.fromkeys(_SHAPES, 17)
 _NAME = "gluon_mm_fp8_skinny_gfx950"
 
 
@@ -342,9 +342,12 @@ def test_selected_inside_its_window_and_declined_outside(n, k):
     # the rows per token first, so the kernel serves it, as it serves those
     # quantized rows passed in.
     rows_bf16 = torch.randn(64, k, device="cuda").bfloat16()
-    online = dict(
-        A_scales=None, B_scales=weight_scales, out_dtype=torch.bfloat16, quant="fp8"
-    )
+    online = {
+        "A_scales": None,
+        "B_scales": weight_scales,
+        "out_dtype": torch.bfloat16,
+        "quant": "fp8",
+    }
     assert mm_kernel_name(rows_bf16, weight.t(), **online, features=None) == _NAME
     by_online = mm(rows_bf16, weight.t(), **online)
     online_codes, online_scales = quantize_fp8(rows_bf16, granularity="token")

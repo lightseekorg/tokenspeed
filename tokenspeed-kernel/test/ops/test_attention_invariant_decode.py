@@ -49,7 +49,7 @@ BLOCK = 8
 MAX_BS = 16
 PAGES_PER = SEQ // PAGE
 # One BF16 rounding of the output, and P rounded to BF16 before P @ V.
-TOLERANCE = dict(atol=2**-8, rtol=2**-7)
+TOLERANCE = {"atol": 2**-8, "rtol": 2**-7}
 LEAF = "triton_invariant_mha_decode_with_kvcache"
 
 
@@ -92,12 +92,12 @@ def decode(cache, bs, *, width=1, block_draft=False, lens=None, **options):
     if block_draft:
         page_table = page_table.repeat_interleave(BLOCK, dim=0)
         lens = lens.repeat_interleave(BLOCK)
-    kwargs = dict(
-        window_left=WINDOW_LEFT,
-        window_sink=WINDOW_SINK,
-        softmax_scale=HEAD_DIM**-0.5,
-        batch_invariant=True,
-    )
+    kwargs = {
+        "window_left": WINDOW_LEFT,
+        "window_sink": WINDOW_SINK,
+        "softmax_scale": HEAD_DIM**-0.5,
+        "batch_invariant": True,
+    }
     kwargs.update(options)
     return mha_decode_with_kvcache(
         q=q,
@@ -156,7 +156,7 @@ def test_a_bitwise_call_selects_the_invariant_leaf_and_only_it(cache, tmp_path):
 @pytest.mark.parametrize("bs", [2, 3, 8, 16])
 @pytest.mark.parametrize(
     "shape",
-    [dict(block_draft=True), dict(width=1), dict(width=4)],
+    [{"block_draft": True}, {"width": 1}, {"width": 4}],
     ids=["block-draft", "decode", "verify-width-4"],
 )
 def test_rows_do_not_move_with_the_batch(cache, bs, shape):
@@ -169,11 +169,11 @@ def test_rows_do_not_move_with_the_batch(cache, bs, shape):
 
 @pytest.mark.parametrize(
     "shape",
-    [dict(block_draft=True), dict(width=1), dict(width=4)],
+    [{"block_draft": True}, {"width": 1}, {"width": 4}],
     ids=["block-draft", "decode", "verify-width-4"],
 )
 @pytest.mark.parametrize(
-    "window", [dict(), dict(window_left=-1, window_sink=0)], ids=["window", "full"]
+    "window", [{}, {"window_left": -1, "window_sink": 0}], ids=["window", "full"]
 )
 def test_matches_dense_attention(cache, shape, window):
     out = decode(cache, 1, **shape, **window)

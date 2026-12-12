@@ -36,24 +36,24 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import (  # noqa: E402
+from monokernel_testing import (
     fill,
     payloads,
 )
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     mailbox,
     schedule,
     trace,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     launch_tag,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import qsa  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.layer import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import qsa
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.layer import (
     qsa_plan,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
 )
 
@@ -226,7 +226,9 @@ def test_qsa_stages_match_tokenspeed_math(request, L, far_qsa_page, kv_dtype):
         torch.testing.assert_close(got, proj, rtol=1e-2, atol=1e-2)
     proj = got  # downstream stages run on the kernel's own projections
 
-    slot = lambda t: int(full_table[t // PAGE]) * PAGE + t % PAGE  # noqa: E731
+    def slot(t):
+        return int(full_table[t // PAGE]) * PAGE + t % PAGE
+
     q = torch.stack(
         [
             _bf(rotate(_gemma(proj[h * 512 : h * 512 + 256], q_norm_w), cos_sin, L))

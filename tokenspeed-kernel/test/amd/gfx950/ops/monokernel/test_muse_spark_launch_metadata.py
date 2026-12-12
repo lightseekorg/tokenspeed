@@ -32,13 +32,13 @@ import torch
 # do not install.
 pytest.importorskip("tokenspeed_kernel_amd")
 
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     draft_context,
     draft_head,
     draft_layer,
     layer,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.weights import (
     LayerWeights,
 )
 

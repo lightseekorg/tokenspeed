@@ -73,7 +73,7 @@ def _check_routing(logits, ids, weights, routing):
     expert = routing.cta_idx_xy_to_batch_idx[:tiles].long().cpu()
     assert torch.equal(expert.bincount(minlength=512), tiles_per_expert)
     destination = routing.expanded_idx_to_permuted_idx[: ids.numel()].long().cpu()
-    assert ((0 <= destination) & (destination < padded)).all()
+    assert ((destination >= 0) & (destination < padded)).all()
     assert destination.unique().numel() == ids.numel()
     assert torch.equal(expert[destination // tile], expected_ids.flatten())
 

@@ -59,7 +59,7 @@ def test_spread_rows_selects_distinct_sorted_visible_rows() -> None:
     assert rows[2].tolist() == list(range(512))
     long_history = rows[3]
     assert (long_history[1:] > long_history[:-1]).all()
-    assert 0 <= long_history.min() and long_history.max() < 5000
+    assert long_history.min() >= 0 and long_history.max() < 5000
 
 
 def test_prefill_swa_indices_address_retained_prefix_and_chunk() -> None:
@@ -68,7 +68,7 @@ def test_prefill_swa_indices_address_retained_prefix_and_chunk() -> None:
         torch.tensor([200, 201]), prefix_begin=73, swa_window=128
     )
 
-    assert indices[0].tolist() == list(range(0, 128))
+    assert indices[0].tolist() == list(range(128))
     assert indices[1].tolist() == list(range(1, 129))
 
 

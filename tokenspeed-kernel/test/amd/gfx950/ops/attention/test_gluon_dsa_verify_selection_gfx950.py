@@ -35,23 +35,21 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("the decode selection pinned here is gfx950's", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import (
     _projected_value_traits,
 )
-from tokenspeed_kernel.ops.attention.mla import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.mla import (
     mla_absorb_prologue_folds,
 )
-from tokenspeed_kernel.selection import (  # noqa: E402
+from tokenspeed_kernel.selection import (
     NoKernelFoundError,
     select_kernel,
 )
-from tokenspeed_kernel.signature import (  # noqa: E402
+from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
-    attention as gfx950_dsa,
-)
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import attention as gfx950_dsa
 
 _TOPK = 2048
 _NOPE = 192

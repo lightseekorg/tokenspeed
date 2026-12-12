@@ -88,7 +88,7 @@ def _column_all_gather_worker(rank, world_size, device):
         )
         fused = rows <= 16 and current_platform().is_cdna4
 
-        def run():
+        def run(*, local=local, rows=rows, fused=fused):
             gathered = state.gather.run(local)
             if rows <= 16:
                 gathered = gathered.clone()  # Small outputs borrow shared storage.
@@ -289,7 +289,7 @@ def _lamport_gather_rmsnorm_worker(rank, world_size, device):
         full = torch.randn(rows, width, generator=gen, device=device).to(torch.bfloat16)
         local = torch.empty(rows, local_width, dtype=torch.bfloat16, device=device)
 
-        def run():
+        def run(*, local=local):
             # The MXFP4 sibling shares the mailboxes and stage counters.
             state.all_gather_rmsnorm_mxfp4_quant(local, weight, 1e-5, 1.0)
             return state.all_gather_rmsnorm(local, weight, 1e-5, 1.0)
@@ -422,7 +422,9 @@ def _muse_boundary_worker(rank, world_size, device, sharded):
 
     def sequence():
         outputs = []
-        for index, (values, stream, weight) in enumerate(zip(inputs, streams, posts)):
+        for index, (values, stream, weight) in enumerate(
+            zip(inputs, streams, posts, strict=True)
+        ):
             outputs.append(boundary(values, stream, weight))
             if sharded:
                 # Alternate Lamport and pull reductions over the boundary's scratch.
@@ -442,19 +444,21 @@ def _muse_boundary_worker(rank, world_size, device, sharded):
     with torch.cuda.graph(graph):
         outputs = sequence()
     for step in range(4):
-        for base, values in zip(bases, inputs):
+        for base, values in zip(bases, inputs, strict=True):
             values.copy_(contribution(base, rank, step))
         if rank == step:
             torch.cuda._sleep(10000)
         graph.replay()
-        for base, stream, weight, actual in zip(bases, streams, posts, outputs):
+        for base, stream, weight, actual in zip(
+            bases, streams, posts, outputs, strict=True
+        ):
             reduced = contribution(base, 0, step).float()
             for peer in range(1, world_size):
                 reduced.add_(contribution(base, peer, step).float())
             expected = _boundary_reference(
                 stream, reduced.bfloat16(), weight, alpha, beta, pre
             )
-            for got, reference in zip(actual, expected):
+            for got, reference in zip(actual, expected, strict=True):
                 torch.testing.assert_close(
                     got,
                     reference,
@@ -586,7 +590,7 @@ def _muse_collective_policy_worker(rank, world_size, device):
         expected = _boundary_reference(
             boundary_stream, reduced, None, coefficients, coefficients, pre_weight
         )
-        for actual, reference in zip(fused, expected):
+        for actual, reference in zip(fused, expected, strict=True):
             torch.testing.assert_close(
                 actual,
                 reference,
@@ -707,7 +711,7 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
     def check_rows(rows, stream):
         got = [t.clone() for t in fused(rows, stream)]
         want = unfused(rows, stream)
-        for index, (actual, expected) in enumerate(zip(got, want)):
+        for index, (actual, expected) in enumerate(zip(got, want, strict=True)):
             assert torch.equal(actual, expected), (
                 rows,
                 index,
@@ -773,7 +777,9 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
             first.replay()
             second.replay()
             torch.cuda.synchronize()
-            for index, (actual, expected) in enumerate(zip(fused_out, unfused_out)):
+            for index, (actual, expected) in enumerate(
+                zip(fused_out, unfused_out, strict=True)
+            ):
                 assert torch.equal(actual, expected), (
                     step,
                     rows,
@@ -1005,7 +1011,7 @@ def _muse_owned_packet_worker(rank, world_size, device):
         if rank == step:
             torch.cuda._sleep(10000)
         graph.replay()
-        for item, result, reference in zip(inputs, outputs, expected):
+        for item, result, reference in zip(inputs, outputs, expected, strict=True):
             rows = item[0]
             retained, packed_result, bf16_result, generic = result
             full, full_ids, full_weights = reference
@@ -1364,71 +1370,68 @@ def _sliding_tail_assembly() -> str:
     from tokenspeed_kernel_amd._extern import extern_compile_options
 
     pointers = {
-        name: kind
-        for name, kind in {
-            "q_ptr": "*fp8e4nv",
-            "k_cache_ptr": "*fp8e4nv",
-            "v_cache_ptr": "*fp8e4nv",
-            "page_table_ptr": "*i32",
-            "cache_seqlens_ptr": "*i32",
-            "mid_o_ptr": "*fp32",
-            "mid_lse_ptr": "*fp32",
-            "counters_ptr": "*i32",
-            "gate_ptr": "*bf16",
-            "weight_ptr": "*bf16",
-            "att_buffer": "*i32",
-            "epochs": "*i32",
-            "region": "*bf16",
-            "rs_peers": ("i64",) * 8,
-            "sums": "*i64",
-            "sums_peers": ("i64",) * 8,
-            "stream_ptr": "*fp32",
-            "post_weight_ptr": "*bf16",
-            "alpha_ptr": "*fp32",
-            "beta_ptr": "*fp32",
-            "pre_weight_ptr": "*bf16",
-            "out_stream_ptr": "*fp32",
-            "pre_fp32_ptr": "*fp32",
-            "pre_bf16_ptr": "*bf16",
-        }.items()
+        "q_ptr": "*fp8e4nv",
+        "k_cache_ptr": "*fp8e4nv",
+        "v_cache_ptr": "*fp8e4nv",
+        "page_table_ptr": "*i32",
+        "cache_seqlens_ptr": "*i32",
+        "mid_o_ptr": "*fp32",
+        "mid_lse_ptr": "*fp32",
+        "counters_ptr": "*i32",
+        "gate_ptr": "*bf16",
+        "weight_ptr": "*bf16",
+        "att_buffer": "*i32",
+        "epochs": "*i32",
+        "region": "*bf16",
+        "rs_peers": ("i64",) * 8,
+        "sums": "*i64",
+        "sums_peers": ("i64",) * 8,
+        "stream_ptr": "*fp32",
+        "post_weight_ptr": "*bf16",
+        "alpha_ptr": "*fp32",
+        "beta_ptr": "*fp32",
+        "pre_weight_ptr": "*bf16",
+        "out_stream_ptr": "*fp32",
+        "pre_fp32_ptr": "*fp32",
+        "pre_bf16_ptr": "*bf16",
     }
     pointers.update({"gate_stride": "i32", "rows": "i32"})
     kernel = _compile_gfx950(
         fn,
         pointers,
-        dict(
-            Q_STRIDE_B=1024,
-            Q_STRIDE_H=64,
-            Q_STRIDE_D=1,
-            SM_SCALE=0.125 * 1.4426950408889634,
-            PAGE_TABLE_STRIDE=4096,
-            PAGE_SIZE=64,
-            NUM_KV_SPLITS=8,
-            MAX_SEQLEN_Q=8,
-            NUM_Q_HEADS=16,
-            NUM_KV_HEADS=2,
-            HEAD_DIM=64,
-            BLOCK_M=64,
-            BLOCK_N=64,
-            WINDOW_LEFT=2047,
-            IS_FP8=True,
-            NUM_REQUESTS=1,
-            WIDTH=8192,
-            RANK=3,
-            WORLD_SIZE=8,
-            MAX_SHARD_ELEMENTS=16 * 1024,
-            MAX_ROWS=16,
-            PARTS=8,
-            GATE_EPS=1e-6,
-            POST_EPS=1e-6,
-            POST_WEIGHT_OFFSET=1.0,
-            PRE_EPS=1e-6,
-            PRE_WEIGHT_OFFSET=1.0,
-            POST_HAS_WEIGHT=True,
-            RESERVED_LDS=128 * 1024,
-            NUM_STAGES=2,
-            PEER_SIGNAL_STORE_CACHE=".wt",
-        ),
+        {
+            "Q_STRIDE_B": 1024,
+            "Q_STRIDE_H": 64,
+            "Q_STRIDE_D": 1,
+            "SM_SCALE": 0.125 * 1.4426950408889634,
+            "PAGE_TABLE_STRIDE": 4096,
+            "PAGE_SIZE": 64,
+            "NUM_KV_SPLITS": 8,
+            "MAX_SEQLEN_Q": 8,
+            "NUM_Q_HEADS": 16,
+            "NUM_KV_HEADS": 2,
+            "HEAD_DIM": 64,
+            "BLOCK_M": 64,
+            "BLOCK_N": 64,
+            "WINDOW_LEFT": 2047,
+            "IS_FP8": True,
+            "NUM_REQUESTS": 1,
+            "WIDTH": 8192,
+            "RANK": 3,
+            "WORLD_SIZE": 8,
+            "MAX_SHARD_ELEMENTS": 16 * 1024,
+            "MAX_ROWS": 16,
+            "PARTS": 8,
+            "GATE_EPS": 1e-6,
+            "POST_EPS": 1e-6,
+            "POST_WEIGHT_OFFSET": 1.0,
+            "PRE_EPS": 1e-6,
+            "PRE_WEIGHT_OFFSET": 1.0,
+            "POST_HAS_WEIGHT": True,
+            "RESERVED_LDS": 128 * 1024,
+            "NUM_STAGES": 2,
+            "PEER_SIGNAL_STORE_CACHE": ".wt",
+        },
         num_warps=4,
         options=extern_compile_options(),
     )
@@ -1883,7 +1886,7 @@ def _muse_lamport_gather_mxfp4_worker(rank, world_size, device):
             )
         generator = torch.Generator(device=device)
 
-        def update(phase):
+        def update(phase, *, generator=generator, rows=rows, local=local):
             generator.manual_seed(100 * rows + phase)
             full = torch.randn((rows, width), generator=generator, device=device)
             full = full.bfloat16()
@@ -1893,7 +1896,7 @@ def _muse_lamport_gather_mxfp4_worker(rank, world_size, device):
             raw_input.fill_((rank + 1) * (phase + 1) / 16)
             return full.abs().where(full == 0, full)
 
-        def run():
+        def run(*, local=local):
             raw()
             if rank == 0:
                 torch.cuda._sleep(20000)
@@ -1967,7 +1970,9 @@ def _muse_lamport_gather_mxfp4_topk_worker(rank, world_size, device):
         logits = torch.empty((rows, experts), dtype=torch.float32, device=device)
         generator = torch.Generator(device=device)
 
-        def update(phase):
+        def update(
+            phase, *, generator=generator, rows=rows, local=local, logits=logits
+        ):
             # Every rank draws the same rows and logits.
             generator.manual_seed(1000 * rows + phase)
             full = torch.randn((rows, width), generator=generator, device=device)
@@ -2111,7 +2116,9 @@ def _muse_routed_lamport_worker(rank, world_size, device):
         norm = torch.randn(4096, device=device).bfloat16() * 0.1
         indices = torch.arange(rows * 8, dtype=torch.int32, device=device)
 
-        def update(phase):
+        def update(
+            phase, *, indices=indices, mapping=mapping, routes=routes, values=values
+        ):
             owner = (indices + phase) % (world_size - 1 if phase == 3 else world_size)
             mapping.copy_(torch.where(owner == rank, indices, -1))
             routes.copy_(
@@ -2121,7 +2128,9 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 value.fill_((rank + 1) * (phase + 1) / 16)
                 value[0] = -0.0
 
-        def run():
+        def run(
+            *, routes=routes, mapping=mapping, rows=rows, weights=weights, norm=norm
+        ):
             raw(0)
             if rank == 0:
                 torch.cuda._sleep(20000)
@@ -2295,7 +2304,7 @@ def _muse_moetail_worker(rank, world_size, device):
     def update(phase):
         g = torch.Generator(device=device).manual_seed(2700 + phase)
         for rows in counts:
-            for x, stream in zip(xs[rows], streams[rows]):
+            for x, stream in zip(xs[rows], streams[rows], strict=True):
                 # Negative inputs make the zero row's products negative zeros.
                 x.copy_(-torch.rand(rows, 4096, device=device, generator=g).bfloat16())
                 stream.copy_(torch.randn(rows, 8192, device=device, generator=g))
@@ -2521,7 +2530,7 @@ def _muse_sliding_attention_tail_worker(rank, world_size, device, first_epoch):
     for phase in range(2, 4):
         update(phase)
         graph.replay()
-        for rows, got in zip(order, outputs):
+        for rows, got in zip(order, outputs, strict=True):
             check(rows, got, None)
     torch.cuda.synchronize()
     dist.barrier()
@@ -2610,16 +2619,28 @@ def _muse_decode_step_lamport_worker(rank, world_size, device):
             for count in (rows * 8 * width, 3 * 512)
         ]
 
-        def contribution(layer, peer, phase):
+        def contribution(layer, peer, phase, *, attn_base=attn_base):
             return (attn_base + (peer + 1) * (phase + 1) / 8 + layer).bfloat16()
 
-        def gather_rows(layer, phase):
+        def gather_rows(layer, phase, *, gather_full=gather_full):
             full = (gather_full * (phase + 1) + layer).bfloat16()
             # Negative zero is exchanged as zero; the empty marker stays unique.
             full[:, ::7] = -0.0
             return full
 
-        def update(phase):
+        def update(
+            phase,
+            *,
+            attn_inputs=attn_inputs,
+            gather_locals=gather_locals,
+            indices=indices,
+            mapping=mapping,
+            routes=routes,
+            route_values=route_values,
+            raw_inputs=raw_inputs,
+            contribution=contribution,
+            gather_rows=gather_rows,
+        ):
             for layer in range(layers):
                 attn_inputs[layer].copy_(contribution(layer, rank, phase))
                 gather_locals[layer].copy_(
@@ -2638,7 +2659,17 @@ def _muse_decode_step_lamport_worker(rank, world_size, device):
                 value.fill_((rank + 1) * (phase + 1) / 16)
                 value[0] = -0.0
 
-        def step():
+        def step(
+            *,
+            rows=rows,
+            attn_inputs=attn_inputs,
+            attn_streams=attn_streams,
+            gather_locals=gather_locals,
+            routes=routes,
+            mapping=mapping,
+            route_weights=route_weights,
+            raw_inputs=raw_inputs,
+        ):
             outputs = []
             for layer in range(layers):
                 branch = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
@@ -2729,7 +2760,7 @@ def _muse_decode_step_lamport_worker(rank, world_size, device):
             before = [epochs.clone() for epochs, _ in counters]
             graph.replay()
             torch.cuda.synchronize()
-            for (epochs, step_advance), previous in zip(counters, before):
+            for (epochs, step_advance), previous in zip(counters, before, strict=True):
                 torch.testing.assert_close(
                     epochs,
                     ((previous + step_advance) % 3).to(epochs.dtype),
@@ -2771,7 +2802,7 @@ def _muse_decode_step_lamport_worker(rank, world_size, device):
                 expected = _boundary_reference(
                     attn_streams[layer], reduced.bfloat16(), None, alpha, beta, pre
                 )
-                for got, reference in zip(boundary, expected):
+                for got, reference in zip(boundary, expected, strict=True):
                     torch.testing.assert_close(
                         got,
                         reference,
@@ -2917,7 +2948,7 @@ def _muse_int8_block16_payload_worker(rank, world_size, device):
                 source, rows, positions, cache, 1e-6, 0.125, payload="bf16", gate=gate
             )
             assert (got[3] is None) == (want[3] is None) == (not gate)
-            for part, actual, expected in zip("qkv", got, want):
+            for part, actual, expected in zip("qkv", got, want, strict=False):
                 assert torch.equal(
                     actual.view(torch.int16), expected.view(torch.int16)
                 ), (
@@ -3200,18 +3231,20 @@ def _muse_tp_route_scatter_worker(rank, world_size, device):
     for index, counts in enumerate(((64, 44), (128, 191), (49, 49))):
         staged_rows, copied_rows = counts
 
-        def update(phase):
+        def update(
+            phase, *, staged_rows=staged_rows, copied_rows=copied_rows, counts=counts
+        ):
             state.acquire_owned_route_input(staged_rows).copy_(
                 partial_routes(staged_rows, rank, phase)
             )
             plain.fill_(torch.nan)
             plain[: copied_rows * 8].copy_(partial_routes(copied_rows, rank, phase))
-            for weight, rows in zip(weights, counts):
+            for weight, rows in zip(weights, counts, strict=True):
                 weight[:rows].copy_(route_weights(rows, phase))
             prefill.copy_(partial_routes(prefill_rows, rank, phase))
             raw_input.fill_((rank + 1) * (phase + 1) / 16)
 
-        def run():
+        def run(*, staged_rows=staged_rows, copied_rows=copied_rows):
             outputs = [
                 state.reduce_scatter_routed_rmsnorm_sum_all_gather(
                     state.acquire_owned_route_input(staged_rows),
@@ -3238,9 +3271,9 @@ def _muse_tp_route_scatter_worker(rank, world_size, device):
             )
             return outputs, owned_copy
 
-        def check(results, phase):
+        def check(results, phase, *, counts=counts):
             outputs, owned = results
-            for output, rows in zip(outputs, counts):
+            for output, rows in zip(outputs, counts, strict=True):
                 # One BF16 ULP, with an absolute floor for sums that cancel.
                 torch.testing.assert_close(
                     output, reference(rows, phase), atol=2**-8, rtol=2**-7
@@ -3674,7 +3707,7 @@ def _muse_intermediate_exchange_worker(rank, world_size, device):
         graph.replay()
         torch.cuda.synchronize()
         for (full, full_scales, summed), (gathered, reference) in zip(
-            outputs, expected
+            outputs, expected, strict=True
         ):
             check_gather(rows, routes, full, full_scales, gathered)
             check_rows(rows, summed, reference)
@@ -3745,7 +3778,7 @@ def _muse_owned_stream_tap_worker(rank, world_size, device):
     for step in range(4):
         expected = [update(item, step) for item in inputs]
         graph.replay()
-        for (retained, tap, staged), full in zip(outputs, expected):
+        for (retained, tap, staged), full in zip(outputs, expected, strict=True):
             torch.testing.assert_close(
                 tap.view(torch.int16), full.view(torch.int16), atol=0, rtol=0
             )

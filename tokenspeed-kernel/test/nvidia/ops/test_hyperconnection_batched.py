@@ -88,7 +88,7 @@ def check(result, expected, dtype):
 
 
 def check_within(result, expected, atol, rtol):
-    for actual, wanted in zip(result, expected):
+    for actual, wanted in zip(result, expected, strict=True):
         if wanted is None:
             assert actual is None
         else:
@@ -396,7 +396,7 @@ def test_batched_fp64_and_changed_input_graph(rows):
         for output in outputs:
             check_within(output, expected, atol, rtol)
         for output in outputs[1:]:
-            for actual, first in zip(output, outputs[0]):
+            for actual, first in zip(output, outputs[0], strict=True):
                 assert torch.equal(actual, first)
 
 
@@ -470,15 +470,15 @@ def test_sm107_streaming_graph_replays_match_eager_bitwise(
     assert all(
         kernel.counter_activation_ready for kernel, _ in cute_fused._PLANS.values()
     )
-    for pair, results in zip(pairs[:3], eager):
-        for x, result in zip(pair, results):
+    for pair, results in zip(pairs[:3], eager, strict=False):
+        for x, result in zip(pair, results, strict=True):
             check(result, reference((x, *weights), 0.25), torch.bfloat16)
     staged = [pair[0].clone() for pair in pairs]
     static = [pair[0].clone() for pair in pairs]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         outputs = []
-        for source, x in zip(staged, static):
+        for source, x in zip(staged, static, strict=True):
             # Each input is written right before its call, as the model's norm does.
             x.copy_(source)
             outputs.append(mix((x, *weights), 0.25, True))
@@ -487,11 +487,11 @@ def test_sm107_streaming_graph_replays_match_eager_bitwise(
         # A broken READY wait corrupts about one replay in 500 at 324 rows.
         for replay in range(8000):
             # Alternating inputs leave the other input's activations in the workspace.
-            for source, pair in zip(staged, pairs):
+            for source, pair in zip(staged, pairs, strict=True):
                 source.copy_(pair[replay % 2])
             graph.replay()
-            for output, results in zip(outputs, eager):
-                for actual, wanted in zip(output, results[replay % 2]):
+            for output, results in zip(outputs, eager, strict=True):
+                for actual, wanted in zip(output, results[replay % 2], strict=True):
                     if wanted is not None:
                         mismatches += (actual != wanted).any()
     stream.synchronize()
@@ -544,7 +544,7 @@ def test_up_activation_reuse_across_token_tiles(
         torch.cuda.synchronize()
         expected = reference(values, 0.25)
         for output in outputs:
-            for tensor, wanted in zip(output, expected):
+            for tensor, wanted in zip(output, expected, strict=True):
                 if wanted is None:
                     assert tensor is None
                 else:
@@ -674,7 +674,7 @@ def test_serialized_stream_graphs_share_plans_and_workspaces(monkeypatch):
             side_effect=AssertionError("warmed stream graphs must reuse occupancy"),
         ),
     ):
-        for stream, stream_values in zip(streams, values):
+        for stream, stream_values in zip(streams, values, strict=True):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream):
                 output = mix(stream_values, 0.25, True)
@@ -801,8 +801,8 @@ def test_mid_batch_replay_with_limited_cluster_capacity(
             graph.replay()
         torch.cuda.synchronize()
         atol, rtol = (0.002, 0.008) if dtype == torch.bfloat16 else (0.0005, 0.002)
-        for actual, value in zip(outputs, values[3:]):
-            for tensor, expected in zip(actual, reference(value, 0.25)):
+        for actual, value in zip(outputs, values[3:], strict=True):
+            for tensor, expected in zip(actual, reference(value, 0.25), strict=True):
                 if expected is None:
                     assert tensor is None
                 else:
@@ -938,11 +938,11 @@ def test_dynamic_rows_reuse_plan_in_eager_and_capture(row_counts, dtype, monkeyp
             with torch.cuda.stream(stream):
                 eager = [mix(value, 0.25, True) for value in reversed(values)]
             stream.synchronize()
-            for actual, value in zip(outputs, values[1:]):
+            for actual, value in zip(outputs, values[1:], strict=True):
                 check(actual, reference(value, 0.25), dtype)
-            for actual, value in zip(eager, reversed(values)):
+            for actual, value in zip(eager, reversed(values), strict=True):
                 check(actual, reference(value, 0.25), dtype)
-    assert cute_fused._PLANS == plans
+    assert plans == cute_fused._PLANS
     assert cute_fused._WORKSPACES.keys() == workspaces.keys()
     assert all(
         cute_fused._WORKSPACES[key] is value for key, value in workspaces.items()
@@ -976,9 +976,8 @@ def test_startup_warms_full_tail_tiles_and_rounds(monkeypatch, has_inject):
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        with kernel_warmup(enabled=True):
-            forward(1)
+    with torch.cuda.stream(stream), kernel_warmup(enabled=True):
+        forward(1)
     stream.synchronize()
     plans = dict(cute_fused._PLANS)
     if has_inject and current_platform().arch_version == ArchVersion(10, 7):
@@ -998,12 +997,12 @@ def test_startup_warms_full_tail_tiles_and_rounds(monkeypatch, has_inject):
         graph.replay()
         torch.cuda.synchronize()
         expected = reference(values, 0.25)
-        for rows, actual in zip(row_counts, outputs):
+        for rows, actual in zip(row_counts, outputs, strict=True):
             expected_rows = tuple(
                 None if value is None else value[:rows] for value in expected
             )
             check(actual, expected_rows, torch.bfloat16)
-    assert cute_fused._PLANS == plans
+    assert plans == cute_fused._PLANS
 
 
 # Both override sources hide the call-site override alike; pair each with one setting.
@@ -1061,7 +1060,7 @@ def test_startup_warms_global_fused_override(
         with torch.cuda.stream(stream):
             for rows in row_counts:
                 forward(rows)
-                assert cute_fused._PLANS == plans
+                assert plans == cute_fused._PLANS
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
@@ -1071,9 +1070,9 @@ def test_startup_warms_global_fused_override(
             graph.replay()
             torch.cuda.synchronize()
             expected = reference(values, 0.25)
-            for rows, actual in zip(row_counts, outputs):
+            for rows, actual in zip(row_counts, outputs, strict=True):
                 check(actual, tuple(value[:rows] for value in expected), torch.bfloat16)
-        assert cute_fused._PLANS == plans
+        assert plans == cute_fused._PLANS
 
 
 @pytest.mark.parametrize("override_source", ["environment", "context"])
@@ -1130,9 +1129,11 @@ def test_dynamic_rows_reuse_round_bucket_and_workspace(dtype, enable_pdl, monkey
     values = [inputs(rows, dtype, True) for rows in (span + 1, span + 7, 2 * span - 1)]
     # A new scheduling-round bucket still needs warmup before capture.
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        with pytest.raises(RuntimeError, match="kernel plan.*warm up"):
-            mix(values[0], 0.25, True)
+    with (
+        torch.cuda.graph(graph, stream=stream),
+        pytest.raises(RuntimeError, match="kernel plan.*warm up"),
+    ):
+        mix(values[0], 0.25, True)
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         mix(values[0], 0.25, True)
@@ -1155,10 +1156,10 @@ def test_dynamic_rows_reuse_round_bucket_and_workspace(dtype, enable_pdl, monkey
                 value[0].mul_(factor)
             graph.replay()
             torch.cuda.synchronize()
-            for actual, value in zip(outputs, values):
+            for actual, value in zip(outputs, values, strict=True):
                 check(actual, reference(value, 0.25), dtype)
             check(one_round, reference(first, 0.25), dtype)
-    assert cute_fused._PLANS == plans
+    assert plans == cute_fused._PLANS
     assert set(cute_fused._WORKSPACES) == workspace_keys
 
 
@@ -1264,7 +1265,7 @@ def test_prefill_up_mix_dynamic_graph(dtype, enable_pdl, has_inject):
             graph.replay()
             expected = invoke(value, "triton_hyperconnection_mix")
             torch.cuda.synchronize()
-            for actual, wanted in zip(outputs, expected):
+            for actual, wanted in zip(outputs, expected, strict=True):
                 if wanted is None:
                     assert actual is None
                 else:
@@ -1419,7 +1420,7 @@ def test_prefill_up_mix_hc4_h2048_r256_dynamic_graph(dtype, enable_pdl, has_inje
         graph.replay()
         expected = invoke(value, "triton_hyperconnection_mix")
         torch.cuda.synchronize()
-        for actual, wanted in zip(outputs, expected):
+        for actual, wanted in zip(outputs, expected, strict=True):
             if wanted is None:
                 assert actual is None
             else:

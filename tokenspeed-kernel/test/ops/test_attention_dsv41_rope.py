@@ -496,11 +496,13 @@ def test_fused_rope_launches_reuse_compilation_across_token_counts():
     global_keys(17)
     # Token counts and cache page counts change every batch; neither may key
     # a new binary. (Above 512 tokens the global launch uses fewer warps.)
-    with assert_no_triton_compile(rope._index_key_norm_rope):
-        with assert_no_triton_compile(rope._global_rope_scatter):
-            for tokens in (1, 3, 64, 129, 500):
-                keys(tokens)
-                global_keys(tokens)
+    with (
+        assert_no_triton_compile(rope._index_key_norm_rope),
+        assert_no_triton_compile(rope._global_rope_scatter),
+    ):
+        for tokens in (1, 3, 64, 129, 500):
+            keys(tokens)
+            global_keys(tokens)
 
 
 def test_index_query_rope_reuses_compilation_across_weight_strides():

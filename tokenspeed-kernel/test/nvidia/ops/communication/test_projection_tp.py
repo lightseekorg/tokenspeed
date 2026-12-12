@@ -94,13 +94,18 @@ def _check_a2a(rank, device, size):
         )
         restored = torch.empty_like(inputs)
 
-        def exchange():
-            tokenspeed_a2a_lamport(state, inputs, inverse=False, out=shard)
-            tokenspeed_a2a_lamport(state, shard, inverse=True, out=restored)
+        def exchange(
+            lamport_state,
+            inputs=inputs,
+            shard=shard,
+            restored=restored,
+        ):
+            tokenspeed_a2a_lamport(lamport_state, inputs, inverse=False, out=shard)
+            tokenspeed_a2a_lamport(lamport_state, shard, inverse=True, out=restored)
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            exchange()
+            exchange(state)
         for capture in (False, True):
             # Include signed zero, infinities and NaN payloads, not just finite
             # numbers. Compare integers so all BF16 bit patterns are checked.
@@ -112,7 +117,7 @@ def _check_a2a(rank, device, size):
             if capture:
                 graph.replay()
             else:
-                exchange()
+                exchange(state)
             torch.testing.assert_close(
                 shard.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
             )
@@ -331,7 +336,7 @@ def _check_dlpack_offset(state, inputs, rank, size):
     for chunk in (False, True):
         storage = inputs.new_full((8 + inputs.numel(),), -1)
 
-        def exchange(out):
+        def exchange(out, chunk=chunk):
             if chunk:
                 state.chunk_module.exchange_chunk(
                     state.chunk_flag_peers,
@@ -389,7 +394,13 @@ def _check_prequantized_a2a(state, rank, device, size):
             size * rows, KDA_WIDTH // size, dtype=torch.bfloat16, device=device
         )
 
-        def exchange():
+        def exchange(
+            bf16=bf16,
+            bf16_out=bf16_out,
+            values=values,
+            scales=scales,
+            rows=rows,
+        ):
             tokenspeed_a2a_lamport(state, bf16, inverse=False, out=bf16_out)
             return tokenspeed_a2a_lamport_fp8(state, values, scales, rows)
 
@@ -416,7 +427,7 @@ def _check_prequantized_a2a(state, rank, device, size):
                 actual = captured
             else:
                 actual = exchange()
-            for tensor, ref in zip(actual, expected):
+            for tensor, ref in zip(actual, expected, strict=True):
                 torch.testing.assert_close(tensor.view(ref.dtype), ref, rtol=0, atol=0)
         graph.reset()
 

@@ -160,7 +160,7 @@ def test_mha_prefill_lse(
     # Reference: natural-log log-sum-exp over a causal MHA prefill.
     ref_outs = []
     ref_lses = []
-    for start, end in zip(cu_seqlens_cpu[:-1], cu_seqlens_cpu[1:]):
+    for start, end in zip(cu_seqlens_cpu[:-1], cu_seqlens_cpu[1:], strict=True):
         q_i = q[start:end].float()
         k_i = k[start:end].float()
         k_exp = k_i.repeat_interleave(group, dim=1)
@@ -278,7 +278,9 @@ def test_mha_extend_with_kvcache(
     max_query_seqlen = max(query_seqlens_list)
     max_cache_seqlen_used = max(
         prefix_len + query_len
-        for prefix_len, query_len in zip(prefix_seqlens_list, query_seqlens_list)
+        for prefix_len, query_len in zip(
+            prefix_seqlens_list, query_seqlens_list, strict=True
+        )
     )
     prefix_seqlens = torch.tensor(prefix_seqlens_list, device=device, dtype=torch.int32)
     query_seqlens = torch.tensor(query_seqlens_list, device=device, dtype=torch.int32)
@@ -653,13 +655,13 @@ def test_fa4_mha_fp8_kvcache_matches_bf16_on_dequant_inputs(
         dtype=torch.float8_e4m3fn,
     )
 
-    kwargs = dict(
-        page_table=page_table,
-        cache_seqlens=cache_seqlens,
-        max_seqlen_q=seqlen_q,
-        max_seqlen_k=max_seqlen_k,
-        solution="fa4",
-    )
+    kwargs = {
+        "page_table": page_table,
+        "cache_seqlens": cache_seqlens,
+        "max_seqlen_q": seqlen_q,
+        "max_seqlen_k": max_seqlen_k,
+        "solution": "fa4",
+    }
     if op == "extend":
         query_seqlens = torch.full(
             (batch_size,), seqlen_q, device=device, dtype=torch.int32

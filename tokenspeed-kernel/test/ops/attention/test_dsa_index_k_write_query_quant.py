@@ -77,13 +77,13 @@ def _inputs(rows: int, *, seed: int, norm_dtype: torch.dtype = torch.float32):
         norm_dtype
     )
     norm_bias = (randn(DIM) * 0.1).to(norm_dtype)
-    return dict(
-        index_k=keys_weights[:, :DIM],
-        head_weights=keys_weights[:, DIM:],
-        q=q,
-        norm_weight=norm_weight,
-        norm_bias=norm_bias,
-    )
+    return {
+        "index_k": keys_weights[:, :DIM],
+        "head_weights": keys_weights[:, DIM:],
+        "q": q,
+        "norm_weight": norm_weight,
+        "norm_bias": norm_bias,
+    }
 
 
 def _plane(pages: int, page_pad: int, *, seed: int):

@@ -338,9 +338,8 @@ def test_spawn_and_new_threads_inherit_mask_and_parent_restores():
         child = subprocess.check_output([sys.executable, "-c", code], text=True)
     assert json.loads(child) == list(selected)
     assert os.sched_getaffinity(0) == previous
-    with pytest.raises(FileNotFoundError):
-        with affinity_for_spawn(selected):
-            subprocess.run(["/nonexistent-affinity-test-program"], check=True)
+    with pytest.raises(FileNotFoundError), affinity_for_spawn(selected):
+        subprocess.run(["/nonexistent-affinity-test-program"], check=True)
     assert os.sched_getaffinity(0) == previous
 
 

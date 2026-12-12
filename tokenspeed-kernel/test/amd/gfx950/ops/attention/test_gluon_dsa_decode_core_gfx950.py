@@ -39,13 +39,11 @@ from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 if not is_cdna4():
     pytest.skip("gfx950's DSA decode core", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode,
     dsa_decode_projected_value,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
-    attention as gfx950_dsa,
-)
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import attention as gfx950_dsa
 
 _DIM = 576
 _RANK = 512

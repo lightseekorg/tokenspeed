@@ -36,7 +36,7 @@ from tokenspeed_kernel.ops.moe.native import torch_sigmoid_bias_topk
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-from utils import is_amd  # noqa: E402
+from utils import is_amd
 
 if is_amd():
     pytest.skip(
@@ -47,14 +47,12 @@ if is_amd():
         allow_module_level=True,
     )
 
-import tokenspeed_kernel.ops.moe.triton as moe_triton  # noqa: E402
-from tokenspeed_kernel.ops.moe import (  # noqa: E402
-    _moe_sigmoid_bias_topk as moe_sigmoid_bias_topk,
-)
-from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (  # noqa: E402
+import tokenspeed_kernel.ops.moe.triton as moe_triton
+from tokenspeed_kernel.ops.moe import _moe_sigmoid_bias_topk as moe_sigmoid_bias_topk
+from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
     kimi3_sigmoid_bias_topk,
 )
-from tokenspeed_kernel.ops.moe._triton.minimax_topk import (  # noqa: E402
+from tokenspeed_kernel.ops.moe._triton.minimax_topk import (
     minimax_biased_grouped_topk,
 )
 

@@ -310,7 +310,7 @@ def test_accumulate_counts_wrapper_forwards_actual_strides(
     args, kwargs = launches[0]
     assert kwargs["counts_row_stride"] == counts.stride(0)
     assert kwargs["counts_col_stride"] == counts.stride(1)
-    for name, tensor in zip(("pool_idx", "tokens", "weights"), args[1:]):
+    for name, tensor in zip(("pool_idx", "tokens", "weights"), args[1:], strict=True):
         assert kwargs[f"{name}_stride"] == tensor.stride(0)
     assert kwargs["pool_idx_stride"] == (0 if bs == 1 else 1)
 

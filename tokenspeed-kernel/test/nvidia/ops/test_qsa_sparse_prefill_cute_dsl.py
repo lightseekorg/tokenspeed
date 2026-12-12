@@ -137,14 +137,14 @@ def _case(prefix, heads, *, rows=11, slot_stride=2051, position_stride=1):
 def _kwargs(
     metadata, *, override=None, query_width=None, solution=None, scales=(1.0, 1.0)
 ):
-    return dict(
-        max_seqlen_q=query_width,
-        k_scale=scales[0],
-        v_scale=scales[1],
-        sparse_metadata=metadata,
-        override=override,
-        solution=solution,
-    )
+    return {
+        "max_seqlen_q": query_width,
+        "k_scale": scales[0],
+        "v_scale": scales[1],
+        "sparse_metadata": metadata,
+        "override": override,
+        "solution": solution,
+    }
 
 
 def _call(case, *, scales, override):

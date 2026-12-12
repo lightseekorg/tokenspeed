@@ -61,8 +61,8 @@ def test_ranked_scores_match_torch(flat: bool) -> None:
     out = torch.empty(_MAX_ROWS * _MAX_COLS, device=_DEVICE)  # published scores
     state = torch.zeros(_NUM_STATE, dtype=torch.int32, device=_DEVICE)
     # Cost tables of one context without measured widths: the verify is width 1.
-    i32 = dict(dtype=torch.int32, device=_DEVICE)
-    f64 = dict(dtype=torch.float64, device=_DEVICE)
+    i32 = {"dtype": torch.int32, "device": _DEVICE}
+    f64 = {"dtype": torch.float64, "device": _DEVICE}
     tables = (
         torch.zeros((1, 1, 2), **i32),
         torch.zeros((1, 1, 8), **f64),

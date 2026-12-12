@@ -30,22 +30,22 @@ from utils import assert_no_triton_compile, is_cdna5
 if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.quantization import quantize_fp8  # noqa: E402
-from tokenspeed_kernel.ops.residual import mhc_apply_pre_quantize_fp8  # noqa: E402
-from tokenspeed_kernel.ops.residual.gluon import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.residual import mhc_apply_pre_quantize_fp8
+from tokenspeed_kernel.ops.residual.gluon import (
     gluon_mhc_mixes_gfx1250,
     gluon_mhc_pre_gfx1250,
 )
-from tokenspeed_kernel.ops.residual.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.residual.triton import (
     triton_mhc_apply_pre,
     triton_mhc_post,
 )
-from tokenspeed_kernel.selection import select_kernel  # noqa: E402
-from tokenspeed_kernel.signature import (  # noqa: E402
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.mhc import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.mhc import (
     gluon_mhc_mixes_project_gfx1250,
     gluon_mhc_mixes_reduce_gfx1250,
     launch_gluon_mhc_apply_pre_gfx1250,
@@ -90,7 +90,9 @@ def _run(residual, weight, scale, base):
 
 
 def _assert_matches_reference(actual, residual, weight, scale, base) -> None:
-    for got, want in zip(actual, _reference(residual, weight, scale, base)):
+    for got, want in zip(
+        actual, _reference(residual, weight, scale, base), strict=True
+    ):
         assert got.dtype == torch.float32
         torch.testing.assert_close(got.double(), want, atol=1e-4, rtol=1e-4)
 

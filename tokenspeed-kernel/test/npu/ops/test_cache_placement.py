@@ -104,7 +104,7 @@ def test_compact_pages_exact(columns, subpages, reserve, rank):
         local_lengths=local_lengths,
         page_prefix=prefix,
     )
-    for actual, wanted in zip((output, local_lengths, prefix), expected):
+    for actual, wanted in zip((output, local_lengths, prefix), expected, strict=True):
         if wanted is not None:
             torch.testing.assert_close(actual.cpu(), wanted, rtol=0, atol=0)
 
@@ -147,7 +147,9 @@ def test_compact_pages_graph_replay(reserve):
         graph.replay()
         torch.npu.synchronize()
         expected = _reference(table, lengths, subpages=8, rank=0, reserve=reserve)
-        for actual, wanted in zip((output, local_lengths, prefix), expected):
+        for actual, wanted in zip(
+            (output, local_lengths, prefix), expected, strict=True
+        ):
             if wanted is not None:
                 torch.testing.assert_close(actual.cpu(), wanted, rtol=0, atol=0)
         assert pointers == (output.data_ptr(), local_lengths.data_ptr())

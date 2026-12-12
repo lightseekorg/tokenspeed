@@ -413,11 +413,11 @@ def test_sample_children_reads_strided_rows() -> None:
     )
     assert (packed_tables[2][0] >= 0).any() and (packed_tables[2][1] == -1).all()
     for actual, expected in zip(
-        [*map(lanes, in_place), *tables], packed[2:] + packed_tables
+        [*map(lanes, in_place), *tables], packed[2:] + packed_tables, strict=True
     ):
         assert torch.equal(actual, expected)
     # The lanes past the expanded ones keep their children.
-    for actual, before in zip(in_place, (tokens, scores)):
+    for actual, before in zip(in_place, (tokens, scores), strict=True):
         assert torch.equal(
             actual.view(reqs, k, k)[:, expanded:], before.view(reqs, k, k)[:, expanded:]
         )
@@ -1015,5 +1015,5 @@ def test_tree_verify_reads_rows_past_int32_offsets() -> None:
             coins_d, final_d, _no_top_k(rows), torch.zeros(rows, dtype=torch.int64, device=_DEVICE),
         )  # fmt: skip
         outs.append((*out, probas.clone()))
-    for actual, expected in zip(outs[1], outs[0]):
+    for actual, expected in zip(outs[1], outs[0], strict=True):
         assert torch.equal(actual, expected)

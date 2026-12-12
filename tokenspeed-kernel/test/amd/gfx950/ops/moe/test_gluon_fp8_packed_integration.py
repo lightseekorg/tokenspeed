@@ -31,7 +31,7 @@ pytest.importorskip(
     reason="tokenspeed-kernel-amd is required for packed FP8 MoE integration tests",
 )
 
-from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
     _copy_packed_fp8_shard,
     pack_fp8_weight_n16k32,
 )

@@ -29,9 +29,9 @@ from utils import is_nvidia
 if not is_nvidia():
     pytest.skip("NVIDIA GPU required", allow_module_level=True)
 
-from cuda.bindings import driver  # noqa: E402
-from tokenspeed_kernel._triton import tl, triton  # noqa: E402
-from tokenspeed_kernel.platform import current_platform  # noqa: E402
+from cuda.bindings import driver
+from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import current_platform
 
 _STACK = driver.CUlimit.CU_LIMIT_STACK_SIZE
 

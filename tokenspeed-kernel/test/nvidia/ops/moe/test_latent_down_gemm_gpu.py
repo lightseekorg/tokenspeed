@@ -67,7 +67,7 @@ def _launch(rank: int, m: int, tp: int = TP) -> tuple[torch.Tensor, ...]:
     In production that pointer is the multicast VA. Passing the mailbox's own
     address would verify the column fold only modulo the two coinciding.
     """
-    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (  # noqa: E501
+    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (
         FusedMulticastLatentDownGemmKernel,
     )
 
@@ -109,7 +109,7 @@ def test_the_block_lands_at_this_rank_s_columns(tp: int, rank: int, m: int) -> N
 
 def test_a_short_mailbox_is_refused_rather_than_overrun() -> None:
     """The kernel writes by row stride through a raw pointer."""
-    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (  # noqa: E501
+    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (
         FusedMulticastLatentDownGemmKernel,
     )
 
@@ -130,7 +130,7 @@ def test_a_short_mailbox_is_refused_rather_than_overrun() -> None:
 @pytest.mark.parametrize("m", [1, 8])
 def test_the_gather_re_arms_the_rows_it_consumed(m: int) -> None:
     """A slot handed back un-armed reads as arrived on its next round."""
-    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (  # noqa: E501
+    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (
         FusedMulticastLatentDownGemmKernel,
     )
     from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.lamport_copy import (
@@ -181,7 +181,7 @@ def test_a_result_of_negative_zero_is_not_left_looking_like_an_empty_slot(
     tp: int, m: int
 ) -> None:
     """A written word equal to the sentinel reads as "not arrived" and hangs."""
-    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (  # noqa: E501
+    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (
         FusedMulticastLatentDownGemmKernel,
     )
 
@@ -228,7 +228,7 @@ def test_the_widths_this_file_parametrizes_still_select_three_stores() -> None:
     the width back rather than quietly retiring the only sentinel witness these
     primitives have anywhere in the suite.
     """
-    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (  # noqa: E501
+    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (
         config_for_m,
     )
 
@@ -318,12 +318,12 @@ def test_the_gather_waits_for_every_word_of_a_fragment() -> None:
             for _ in range(600):
                 if all(
                     marker.exists() or child.poll() is not None
-                    for marker, child in zip(markers, children)
+                    for marker, child in zip(markers, children, strict=True)
                 ):
                     break
                 time.sleep(0.1)
             deadline = time.monotonic() + 6
-            for word, (marker, child) in enumerate(zip(markers, children)):
+            for word, (marker, child) in enumerate(zip(markers, children, strict=True)):
                 assert (
                     marker.exists() or child.poll() is not None
                 ), f"the child for word {word} never reached the gather"
@@ -425,9 +425,11 @@ def test_the_two_mailboxes_hold_their_own_sentinels_at_once() -> None:
         # Four kernels compile here; the bound is against a gather that spins on
         # the wrong word forever, not against a slow build.
         out, err = child.communicate(timeout=900)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         child.kill()
-        raise AssertionError("a gather never stopped waiting on the other sentinel")
+        raise AssertionError(
+            "a gather never stopped waiting on the other sentinel"
+        ) from exc
     assert child.returncode == 0, f"{out[-2000:]}\n{err[-2000:]}"
     assert "COMPLETED" in out
 

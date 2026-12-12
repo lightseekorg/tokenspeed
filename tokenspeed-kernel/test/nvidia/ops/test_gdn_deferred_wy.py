@@ -361,7 +361,7 @@ def _graph_kernel_edges(graph):
             names[handle] = name.decode()
     return [
         (names.get(source, ""), names.get(target, ""), edge_type)
-        for source, target, edge_type in zip(sources, targets, edge_types)
+        for source, target, edge_type in zip(sources, targets, edge_types, strict=True)
     ]
 
 

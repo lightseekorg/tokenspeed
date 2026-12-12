@@ -39,21 +39,21 @@ if not is_cdna5():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import (
     decode_warp_pipelined,
     down_warp_pipelined,
     gate_up_warp_pipelined,
     warp_pipelined,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (
     gluon_mxfp_precomputed_mxfp4_fused_moe,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (
     preprocess_gluon_mxfp4_gfx1250_moe_weights,
 )
 
-_SWIGLU = dict(swiglu_alpha=1.702, swiglu_limit=7.0, swiglu_beta=1.0)
-_SITU = dict(situ_beta=4.0, situ_linear_beta=25.0)
+_SWIGLU = {"swiglu_alpha": 1.702, "swiglu_limit": 7.0, "swiglu_beta": 1.0}
+_SITU = {"situ_beta": 4.0, "situ_linear_beta": 25.0}
 
 
 class Case(NamedTuple):
@@ -352,10 +352,10 @@ def test_prefill_short_down_k_matches_reference_gfx1250(
 def test_prefill_cluster_multicast_matches_single_workgroup_gfx1250(cta_m: int) -> None:
     case = Case(1024, 4, 1024, 1024, 4, "swiglu", True, False)
     layer = _make_layer(case, seed=7)
-    tiles = dict(
-        gate_up_tiles=warp_pipelined.PREFILL_GATE_UP_TILES,
-        down_tiles=warp_pipelined.PREFILL_DOWN_TILES,
-    )
+    tiles = {
+        "gate_up_tiles": warp_pipelined.PREFILL_GATE_UP_TILES,
+        "down_tiles": warp_pipelined.PREFILL_DOWN_TILES,
+    }
     single = _run_warp_pipelined(layer, case, decode=False, **tiles)
     clustered = _run_warp_pipelined(
         layer,
@@ -434,15 +434,15 @@ def test_upcast_indices_match_narrow_indices_gfx1250(
     case = (DECODE_CASES if decode else PREFILL_CASES)[1]
     layer = _make_layer(case, seed=3)
     tiles = (
-        dict(
-            gate_up_tiles=warp_pipelined.DECODE_TILES,
-            down_tiles=warp_pipelined.DECODE_TILES,
-        )
+        {
+            "gate_up_tiles": warp_pipelined.DECODE_TILES,
+            "down_tiles": warp_pipelined.DECODE_TILES,
+        }
         if decode
-        else dict(
-            gate_up_tiles=warp_pipelined.PREFILL_GATE_UP_TILES,
-            down_tiles=warp_pipelined.PREFILL_DOWN_TILES,
-        )
+        else {
+            "gate_up_tiles": warp_pipelined.PREFILL_GATE_UP_TILES,
+            "down_tiles": warp_pipelined.PREFILL_DOWN_TILES,
+        }
     )
     narrow = _run_warp_pipelined(layer, case, decode=decode, **tiles)
     monkeypatch.setattr(warp_pipelined, "should_upcast_indices", lambda *args: True)
@@ -456,15 +456,15 @@ def test_upcast_indices_match_narrow_indices_gfx1250(
 def test_token_count_does_not_recompile_gfx1250(decode: bool) -> None:
     case = Case(0, 16, 2048, 1536, 4, "swiglu", False, False)
     tiles = (
-        dict(
-            gate_up_tiles=warp_pipelined.DECODE_TILES,
-            down_tiles=warp_pipelined.DECODE_TILES,
-        )
+        {
+            "gate_up_tiles": warp_pipelined.DECODE_TILES,
+            "down_tiles": warp_pipelined.DECODE_TILES,
+        }
         if decode
-        else dict(
-            gate_up_tiles=warp_pipelined.PREFILL_GATE_UP_TILES,
-            down_tiles=warp_pipelined.PREFILL_DOWN_TILES,
-        )
+        else {
+            "gate_up_tiles": warp_pipelined.PREFILL_GATE_UP_TILES,
+            "down_tiles": warp_pipelined.PREFILL_DOWN_TILES,
+        }
     )
     warm, sweep = ((16, 1), (2, 3, 7, 12)) if decode else ((512, 777), (130, 999, 2047))
 
