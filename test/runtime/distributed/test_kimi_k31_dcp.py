@@ -79,6 +79,7 @@ def _sharded_layer(
     spec_width: int,
     index_topk: int,
     heads: int = _HEADS,
+    dsa_kernel_solution: str | None,
 ):
     from test.runtime.test_kimi_k31 import _k31_attention_stack
 
@@ -90,6 +91,7 @@ def _sharded_layer(
         index_topk=index_topk,
         kvp_size=2,
         kvp_rank=rank,
+        dsa_kernel_solution=dsa_kernel_solution,
     )
     _rank_heads(stack[0], rank)
     return stack
@@ -112,6 +114,7 @@ def _dense_case(
         spec_width=spec_width,
         index_topk=2048,
         heads=heads,
+        dsa_kernel_solution=None,
     )
     if heads * 2 >= 96 and torch.cuda.get_device_capability() == (10, 7):
         from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
@@ -120,6 +123,7 @@ def _dense_case(
             leaf for leaf in router.leaves.values() if isinstance(leaf, DSABackend)
         ]
         # SM107 decodes 96 gathered heads over 2048 slots with the batch-invariant core.
+        assert not leaf._dcp_padded_decode_query
         for _, mode, *selection in leaf._sparse_leaf_probes():
             if mode == "dsa_decode":
                 name, _ = leaf._resolve_sparse_leaf(mode, *selection)
@@ -149,8 +153,8 @@ def _dense_case(
     _assert_close_to_reference(replayed, reference[prompt + spec_width :], fraction)
 
 
-def _prepare_value_tail():
-    """Prepare the KVP group's decode exchange with the fused value tail.
+def _prepare_value_tail(heads: int):
+    """Prepare the KVP group's decode exchange with the fused value tail of ``heads`` heads.
 
     As the device setup does; returns the tail and a patch that counts its
     projecting calls.
@@ -172,7 +176,7 @@ def _prepare_value_tail():
         "gloo", group, dist.new_group(backend="gloo")
     )
     comm.prepare_decode_exchange(
-        group, _GROUP_TIMEOUT_S, value_heads=_HEADS, decode_rows=64, float_words=True
+        group, _GROUP_TIMEOUT_S, value_heads=heads, decode_rows=64, float_words=True
     )
     return (
         comm._VALUE_TAILS[group],
@@ -189,10 +193,13 @@ def _selection_case(
     fraction: float,
     fused_query: bool,
     value_tail: bool,
+    heads: int,
+    dsa_kernel_solution: str | None,
 ):
     """History past index_topk: the group selects what one rank holding the
     whole history selects, and attends it to the same output; with
-    ``value_tail`` its owned decode merges and projects in the fused tail."""
+    ``value_tail`` its owned decode merges and projects in the fused tail.
+    ``heads`` per rank and ``dsa_kernel_solution`` as ``_sharded_layer``."""
     from test.runtime.test_kimi_k31 import (
         _assert_close_to_reference,
         _k31_attention_stack,
@@ -206,15 +213,21 @@ def _selection_case(
     )
 
     sharded = _sharded_layer(
-        rank, kv_cache_dtype=kv_cache_dtype, spec_width=spec_width, index_topk=512
+        rank,
+        kv_cache_dtype=kv_cache_dtype,
+        spec_width=spec_width,
+        index_topk=512,
+        heads=heads,
+        dsa_kernel_solution=dsa_kernel_solution,
     )
     whole = _k31_attention_stack(
         kv_cache_dtype=kv_cache_dtype,
         spec_width=spec_width,
-        heads=_HEADS,
+        heads=heads,
         index_topk=512,
         kvp_size=1,
         kvp_rank=0,
+        dsa_kernel_solution=dsa_kernel_solution,
     )
     with torch.no_grad():
         for source, target in zip(
@@ -222,6 +235,13 @@ def _selection_case(
         ):
             target.copy_(source)
     whole[0].w_kc, whole[0].w_vc = sharded[0].w_kc, sharded[0].w_vc
+    if dsa_kernel_solution is not None:
+        from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
+        (leaf,) = [
+            leaf for leaf in sharded[2].leaves.values() if isinstance(leaf, DSABackend)
+        ]
+        assert leaf._dcp_padded_decode_query
     if fused_query:
         sharded[0].fuse_query_projections()
         whole[0].fuse_query_projections()
@@ -237,7 +257,7 @@ def _selection_case(
     run = dict(prompt=prompt, spec_width=spec_width, blocks=blocks)
     if value_tail:
         assert sharded[0].owned_decode_value_weight() is not None
-        tail, projecting = _prepare_value_tail()
+        tail, projecting = _prepare_value_tail(heads)
         torch.cuda.synchronize()
         before = int(tail.mailbox.ctrl[0])
         with projecting as tail_calls:
@@ -305,7 +325,11 @@ def _overlap_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
     blocks = [9, 2, 7, 4, 11, 6, 1, 8, 3, 10]
     run = dict(prompt=1200, spec_width=spec_width, blocks=blocks)
     attention, *rest = _sharded_layer(
-        rank, kv_cache_dtype=kv_cache_dtype, spec_width=spec_width, index_topk=512
+        rank,
+        kv_cache_dtype=kv_cache_dtype,
+        spec_width=spec_width,
+        index_topk=512,
+        dsa_kernel_solution=None,
     )
     expected = _prefill_then_decode_twice(attention, *rest, hidden, **run)
     aux = torch.cuda.Stream()
@@ -358,7 +382,11 @@ def _prefix_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
 
     stacks = [
         _sharded_layer(
-            rank, kv_cache_dtype=kv_cache_dtype, spec_width=spec_width, index_topk=512
+            rank,
+            kv_cache_dtype=kv_cache_dtype,
+            spec_width=spec_width,
+            index_topk=512,
+            dsa_kernel_solution=None,
         )
         for _ in range(2)
     ]
@@ -453,7 +481,15 @@ def test_kvp2_selects_and_attends_like_one_rank_holding_the_history(
     ranks, kv_cache_dtype, spec_width, fraction, fused_query
 ):
     ranks.run(
-        2, _selection_case, kv_cache_dtype, spec_width, fraction, fused_query, False
+        2,
+        _selection_case,
+        kv_cache_dtype,
+        spec_width,
+        fraction,
+        fused_query,
+        False,
+        _HEADS,
+        None,
     )
 
 
@@ -467,8 +503,41 @@ def test_kvp2_value_tail_merges_and_projects_like_one_rank(
         (10, 7),
     ):
         pytest.skip("the fused decode value tail runs on SM100, SM103 and SM107")
-    ranks.run(2, _selection_case, kv_cache_dtype, spec_width, fraction, False, True)
+    ranks.run(
+        2,
+        _selection_case,
+        kv_cache_dtype,
+        spec_width,
+        fraction,
+        False,
+        True,
+        _HEADS,
+        None,
+    )
     # The group keeps its decode exchange and value tail for its lifetime.
+    ranks.close()
+
+
+@pytest.mark.parametrize("spec_width", [1, 4])
+def test_kvp2_padded_decode_query_merges_and_projects_like_one_rank(ranks, spec_width):
+    """K3.1's 96 gathered heads (48 x KVP2) on an FP8 cache, trtllm-gen pinned:
+    the padded decode query's strided partials take the value tail as K3.1's
+    decode does, and select and attend as one rank holding the history."""
+    from tokenspeed_kernel.platform import current_platform
+
+    if torch.cuda.is_available() and not current_platform().is_blackwell:
+        pytest.skip("the padded decode query serves the trtllm-gen core")
+    ranks.run(
+        2,
+        _selection_case,
+        torch.float8_e4m3fn,
+        spec_width,
+        8e-2,
+        False,
+        True,
+        48,
+        "flashinfer_trtllm",
+    )
     ranks.close()
 
 
