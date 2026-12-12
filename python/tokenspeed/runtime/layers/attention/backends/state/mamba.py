@@ -2154,10 +2154,21 @@ class MambaAttnBackend(AttentionBackend):
                     )
                 # Read the committed window and write per-position states into the
                 # verify scratch. The accepted position is committed afterward.
-                if layer_id == self._state_layer_ids()[0]:
+                first_state_layer = layer_id == self._state_layer_ids()[0]
+                if first_state_layer:
                     self._seed_verify_scratch_batched(batch_size, draft_token_num)
+                # The first convolution waits for the seed of *all* layers before
+                # releasing its dependents. Later chain layers can read their seed
+                # rows while their projection is running on the same stream.
+                ready_history_row_step = None
+                conv_read = None
+                if conv_rows is not None and not first_state_layer:
+                    ready_history_row_step = draft_token_num + 1
+                else:
+                    conv_read = self._verify_scratch_base_rows(
+                        batch_size, draft_token_num
+                    )
                 conv_states = conv_scratch
-                conv_read = self._verify_scratch_base_rows(batch_size, draft_token_num)
                 conv_out = output_indices[:batch_size]
                 # shouldn't use contiguous here, because causal_conv1d_update
                 # support input non-contiguous
@@ -2171,6 +2182,7 @@ class MambaAttnBackend(AttentionBackend):
                     bias,
                     activation,
                     conv_state_indices=conv_read,
+                    ready_history_row_step=ready_history_row_step,
                     output_state_indices=conv_out,
                     parent_indices=self._tree_parents(batch_size),
                     out=None if conv_rows is None else conv_rows.transpose(1, 2),
