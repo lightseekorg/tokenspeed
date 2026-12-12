@@ -1297,7 +1297,11 @@ def prepare_v41_all_reduce_buffers(
 
     backend = get_global_backend()
     dtype = torch.bfloat16
-    if any(backend.iris.state(group, dtype) is None for group in capacities):
+    # Only these states have the two-shot's mailboxes in the heap reservation.
+    reserved = {
+        group for group in capacities if backend.iris.state(group, dtype) is None
+    }
+    if reserved:
         from tokenspeed_kernel.ops.communication.iris import create_iris_heap
 
         # At the minimum size plus the reservations, rather than sized for
@@ -1321,7 +1325,13 @@ def prepare_v41_all_reduce_buffers(
         # two-shot (TP4 CDNA4): it beat the producer pull at every decode
         # size. It sums in the two-shot pull's FP32 order, (r0 + r1) +
         # (r2 + r3); the one-shot pull below 160 KiB summed in rank order.
-        if state is not None and state.lamport_two_shot_supported(len(group), dtype):
+        # A state created before the reservation keeps its two-shot (the DSpark
+        # draft's call) or goes without one: the live heap cannot grow.
+        if (
+            state is not None
+            and state.lamport_two_shot_supported(len(group), dtype)
+            and (group in reserved or state.lamport_two_shot is not None)
+        ):
             state.enable_lamport_two_shot(producer_direct_numel)
     if prepared:
         logger.info(

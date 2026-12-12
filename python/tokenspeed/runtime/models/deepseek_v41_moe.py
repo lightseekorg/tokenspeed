@@ -717,8 +717,10 @@ class DeepseekV4MoE(nn.Module):
             return hidden_states if out is None else out.copy_(hidden_states)
         with nvtx_range("moe_select_experts"):
             topk_output = self._compute_topk_output(hidden_states, input_ids)
+        # The deferred finalize adds the shared expert, which split_shared keeps apart.
         deferred_finalize = (
-            hidden_states.dtype == torch.bfloat16
+            not split_shared
+            and hidden_states.dtype == torch.bfloat16
             and self.experts.supports_deferred_cuda_finalize
         )
         shared = None

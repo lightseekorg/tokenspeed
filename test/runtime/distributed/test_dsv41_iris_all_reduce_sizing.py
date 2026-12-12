@@ -144,6 +144,27 @@ def test_reservation_covers_every_new_group(v41, backend, monkeypatch):
     assert reserved == [8192 * (_ENGRAM_WIDTH + _HIDDEN) + 2 * producer]
 
 
+def test_two_shot_is_enabled_only_where_its_heap_is_reserved(v41, backend, monkeypatch):
+    from tokenspeed_kernel.ops.communication import iris
+
+    monkeypatch.setattr(iris, "create_iris_heap", lambda: None)
+    mapping = _mapping((0, 1, 2, 3))
+    producer = 32 * 6 * _HIDDEN
+    # A state this call creates was reserved with the two-shot's mailboxes.
+    fresh = Mock(lamport_two_shot=None)
+    backend.iris.state.side_effect = [None, fresh]
+    v41.prepare_v41_all_reduce_buffers(mapping, _HIDDEN, 0, 8192)
+    fresh.enable_lamport_two_shot.assert_called_once_with(producer)
+    # A state from before the reservation keeps its two-shot (the draft's
+    # call) or goes without one: the live heap cannot grow.
+    for two_shot, enabled in ((Mock(), True), (None, False)):
+        existing = Mock(lamport_two_shot=two_shot)
+        backend.iris.state.side_effect = None
+        backend.iris.state.return_value = existing
+        v41.prepare_v41_all_reduce_buffers(mapping, _HIDDEN, 0, 8192)
+        assert existing.enable_lamport_two_shot.called is enabled
+
+
 def test_capacity_is_bounded(v41, backend, monkeypatch):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 

@@ -597,8 +597,12 @@ class TestDeepseekV4Config:
             norm_topk_prob=True,
         )
         moe.experts = Mock(return_value=hidden_states * 2)
-        moe.experts.supports_deferred_cuda_finalize = False
-        routed, shared = moe.forward_normal(hidden_states, input_ids, 2, 2, True)
+        # Split outputs finalize the routed rows without the shared expert.
+        moe.experts.supports_deferred_cuda_finalize = True
+        with patch.object(deepseek_v4_model, "moe_finalize_fuse_shared") as finalize:
+            routed, shared = moe.forward_normal(hidden_states, input_ids, 2, 2, True)
+        assert moe.experts.call_args.kwargs["do_finalize"]
+        finalize.assert_not_called()
         torch.testing.assert_close(routed, hidden_states * 2, atol=0, rtol=0)
         torch.testing.assert_close(shared, hidden_states + 3, atol=0, rtol=0)
         with pytest.raises(ValueError, match="without out"):
