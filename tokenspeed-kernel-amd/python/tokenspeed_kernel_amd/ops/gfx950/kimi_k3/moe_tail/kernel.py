@@ -282,11 +282,14 @@ def gluon_kimi_k3_moe_tail_gfx950(
                 tag,
                 S,
                 (epoch, own, peers, rank, FLAGS_OFFSET, 6),
+                scratch + MSQ,
+                OUT_EPS,
             )
         if bid >= 188 and bid < 244:
             latent(
                 w_ld,
-                scratch + XT,
+                (scratch + XROW).to(gl.pointer_type(gl.bfloat16)),
+                scratch + XRDY,
                 scratch + LPART,
                 early_x,
                 red,
@@ -390,13 +393,8 @@ def gluon_kimi_k3_moe_tail_gfx950(
             )
     peer_parity = gl.load(epoch) % 2
     integers = union.reinterpret(gl.int32, [UNION_BYTES // 4], shared)
-    load_latq(
-        own + peer_parity * PEER_HALF + LATQ,
-        integers,
-        tag,
-        S,
-        (epoch, own, peers, rank, FLAGS_OFFSET, 11),
-    )
+    # The routing first: the first gate/up task's weight loads go out before
+    # the wait for the quantized latent rows, which they then overlap.
     nu = load_route(
         scratch + ROUTE,
         route_rows,
@@ -410,6 +408,13 @@ def gluon_kimi_k3_moe_tail_gfx950(
     total = nu * 12
     task = 255 - bid
     ops_a = ug_loads(w13, w13s, route_expert, gl.minimum(task, total - 1))
+    load_latq(
+        own + peer_parity * PEER_HALF + LATQ,
+        integers,
+        tag,
+        S,
+        (epoch, own, peers, rank, FLAGS_OFFSET, 11),
+    )
     av = floats
     # Alternate full tasks so a prefetch can stay in its matrix operand registers.
     while task + 256 < total:

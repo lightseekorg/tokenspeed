@@ -244,8 +244,11 @@ def stage_mix(
     guard,
 ):
     """Mix the slice's columns by the source weights, then apply the
-    post-attention RMS norm (its weight words from :func:`slice_loads`);
-    write the rows as BF16 (``xbuf``) and as tagged pairs (``xt``)."""
+    post-attention RMS norm (its weight words from :func:`slice_loads`).
+    Before the norm's sums of squares meet, publish the mixed rows times the
+    norm weight as tagged pairs (``xt``, for the router); then write the
+    normalized rows as BF16 (``xbuf``, for the latent and shared
+    projections)."""
     tid = thread_ids()
     NS: gl.constexpr = NB + 1
     got = poll_pairs(wgt, (tid,), tag, tid < S * (NS + 1), "gpu", guard)[0]
@@ -269,6 +272,30 @@ def stage_mix(
     )
     sq = butterfly(sq, (16, 8, 4, 2, 1))
     put_pair(msq, task * S + token, sq, tag, (tid < S * 32) & (tid % 32 == 0), "gpu")
+    # The router takes the rows before the norm's 1 / rms (it scales its
+    # logits by it, :func:`router`): publish them now.
+    norms = unpack_bf4(norm_words)
+    base = token * 7168 + task * 128 + col
+    unnormalized = ()
+    for j in gl.static_range(4):
+        x = mixed[j] * norms[j]
+        unnormalized += (x.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.uint32),)
+    put_pair(
+        xt,
+        base // 2,
+        unnormalized[0] | (unnormalized[1] << 16),
+        tag,
+        tid < S * 32,
+        "gpu",
+    )
+    put_pair(
+        xt,
+        base // 2 + 1,
+        unnormalized[2] | (unnormalized[3] << 16),
+        tag,
+        tid < S * 32,
+        "gpu",
+    )
     gl.barrier()
     g, tt = tid // S, tid % S
     idx = ()
@@ -285,15 +312,10 @@ def stage_mix(
         total = total + red.gather(128 + g * S + token, 0)
     rs = gl.rsqrt(total * (1.0 / 7168) + OUT_EPS)
     xvalues = ()
-    norms = unpack_bf4(norm_words)
     for j in gl.static_range(4):
         x = mixed[j] * rs * norms[j]
         xvalues += (x.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.uint32),)
     word0, word1 = xvalues[0] | (xvalues[1] << 16), xvalues[2] | (xvalues[3] << 16)
-    base = token * 7168 + task * 128 + col
-    at = base // 2
-    put_pair(xt, at, word0, tag, tid < S * 32, "gpu")
-    put_pair(xt, at + 1, word1, tag, tid < S * 32, "gpu")
     store_bf4(xbuf, base, word0, word1, tid < S * 32, "gpu")
     publish(
         xrdy,
