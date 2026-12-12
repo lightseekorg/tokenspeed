@@ -525,7 +525,7 @@ if current_platform().is_amd:
             SHIFTED_DECODE_MAX_TOKENS < tokens < SHIFTED_MIN_TOKENS
             or hidden == 0
             or hidden % 128
-            or weight_terms.shape != (2, 24, 4 * hidden)
+            or weight_terms.shape != (4, 24, 4 * hidden)
             or not weight_terms.is_contiguous()
         ):
             return None
@@ -703,8 +703,8 @@ if current_platform().is_amd:
                 with H a positive multiple of 128.
 
         Returns:
-            The two BF16 weight terms ``[2, 24, 4 * H]``, or None for mixers
-            the shifted kernels do not serve.
+            The BF16 weight terms ``[4, 24, 4 * H]``, or None for mixers the
+            shifted kernels do not serve.
         """
         if not (
             weight.is_cuda
