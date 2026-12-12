@@ -1214,6 +1214,57 @@ def test_routed_pull_stores_reach_l2_before_release():
     assert releases[1][2], releases
 
 
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_pull_twoshot_gather_issues_every_peer_load_before_a_store(world_size):
+    """The two-shot pull reads every peer's reduced partition before storing.
+
+    Its gather copies each peer's partition to the output. The compiler must
+    assume a store may alias a later peer's buffer, so a load-store pair per
+    peer waits for every remote read in turn. Each run of buffer loads that a
+    store follows (the reduction's input loads, then the gather's) must hold
+    a load from every peer.
+    """
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_arch_policy,
+    )
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_pull_twoshot_allreduce as fn,
+    )
+
+    kernel = _compile_gfx950(
+        fn,
+        {
+            "input_ptr": "*bf16",
+            "scratch_ptr": "*bf16",
+            "output_ptr": "*bf16",
+            "flags": "*i32",
+            "epochs": "*i32",
+            "heaps": ("i64",) * world_size,
+            "numel": "i32",
+        },
+        {
+            "RANK": 1,
+            "BLOCK": 2048,
+            "NUM_SUBGROUPS": 4,
+            "WAIT_VMEM": iris_arch_policy(ArchVersion(9, 5)).wait_vmem,
+        },
+        num_warps=4,
+        unspecialized=("numel",),
+    )
+    loads_before_stores = []
+    loads = 0
+    for line in kernel.asm["amdgcn"].splitlines():
+        line = line.strip()
+        if line.startswith("buffer_load"):
+            loads += 1
+        elif line.startswith("buffer_store"):
+            if loads:
+                loads_before_stores.append(loads)
+            loads = 0
+    assert len(loads_before_stores) >= 2, loads_before_stores
+    assert min(loads_before_stores) >= world_size, loads_before_stores
+
+
 def test_route_sum_gather_lamport_polling_codegen():
     """Keep the expert TP8 route-sum gather's polls batched on the retry path.
 
