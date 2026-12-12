@@ -102,7 +102,7 @@ def test_hybrid_hy4_pool_index_k_views_and_tail_state():
             dsa_layer_ids=(0,),
         ),
         token_keys=torch.randn((1, 8, 4, 128), dtype=torch.bfloat16),
-        group_pos0=torch.randint(0, 100, (8, 3), dtype=torch.int64),
+        group_pos0=torch.randint(0, 100, (1, 8, 4, 3), dtype=torch.int64),
         row_by_layer={0: 0},
     )
 
@@ -114,7 +114,7 @@ def test_hybrid_hy4_pool_index_k_views_and_tail_state():
     idx_buf, tail_keys, pos0 = pool.get_hy4_kpool_buffers(0)
     assert idx_buf is buf
     assert tail_keys.shape == (8, 4, 128)
-    assert pos0.shape == (8, 3)
+    assert pos0.shape == (8, 4, 3)
 
     # SWA layer must raise loudly if index_k is requested
     with pytest.raises(ValueError, match="SWA layer 1"):
@@ -123,16 +123,20 @@ def test_hybrid_hy4_pool_index_k_views_and_tail_state():
     rows = pool.kpool_tail_slot_rows(3)
     assert len(rows) == 2
     assert rows[0].shape == (1, 4, 128)
-    assert rows[1].shape == (3,)
+    assert rows[1].shape == (1, 4, 3)
 
 
 def test_hy4_router_shared_topk_slots_lifecycle():
     router = Hy4FlashCacheGroupRouter.__new__(Hy4FlashCacheGroupRouter)
     router._hy4_shared_topk_slots = {}
+    router._hy4_shared_prefill_topk_slots = {}
 
     t25 = torch.tensor([[0, 1, 2, -1]], dtype=torch.int32)
+    p25 = torch.tensor([[3, 4, 5, -1]], dtype=torch.int32)
     router.record_shared_topk_slots(25, t25)
+    router.record_shared_prefill_topk_slots(25, p25)
     assert router.get_shared_topk_slots(25) is t25
+    assert router.get_shared_prefill_topk_slots(25) is p25
     assert router.get_shared_topk_slots(29) is None
 
     router.clear_shared_topk_slots_for_layer(25)
@@ -340,3 +344,57 @@ def test_fp8_kv_attention_allocates_bf16_output_buffers(monkeypatch):
         slots=torch.arange(3, dtype=torch.int64),
     )
     assert sparse_out.dtype == torch.bfloat16
+
+
+def test_hy4_pool_options_workspace_bytes_includes_per_layer_ring_pos0():
+    opts = Hy4FlashPoolOptions(
+        index_kpool=4,
+        tail_extra_slots=6,
+        index_head_dim=128,
+        num_request_slots=10,
+        dsa_layer_ids=(0, 3, 7),
+    )
+    assert opts.tail_width == 10
+    expected_keys = 3 * 10 * 10 * 128 * torch.bfloat16.itemsize
+    expected_pos0 = 3 * 10 * 10 * 3 * torch.int64.itemsize
+    assert opts.workspace_bytes == expected_keys + expected_pos0
+
+
+def test_dfly_mixed_batch_context_slot_resolution():
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution.drafter.dfly import DFly
+
+    router = Hy4FlashCacheGroupRouter.__new__(Hy4FlashCacheGroupRouter)
+    router._hy4_shared_topk_slots = {}
+    router._hy4_shared_prefill_topk_slots = {}
+
+    # 1 extend (5 prefill tokens, last_row=4) + 1 decode (verify_width=2, global rows 5..6, last_row=6).
+    prefill_slots = torch.arange(5 * 4, dtype=torch.int32).view(5, 4)
+    decode_slots = torch.tensor([[100, 101, -1], [200, 201, 202]], dtype=torch.int32)
+    router.record_shared_prefill_topk_slots(0, prefill_slots)
+    router.record_shared_topk_slots(0, decode_slots)
+
+    drafter = DFly.__new__(DFly)
+    drafter.verify_width = 2
+    drafter.target_index_layers = (0,)
+    drafter.target_index_topk = 4
+
+    base_ctx = SimpleNamespace(
+        attn_backend=router,
+        bs=2,
+        num_extends=1,
+        input_num_tokens=7,
+        output_layout=SimpleNamespace(num_prefill_outputs=1),
+    )
+    last_rows = torch.tensor([4, 6], dtype=torch.int64)
+    ctx_lens = torch.tensor([5, 10], dtype=torch.int32)
+
+    slots_list, lens_list = drafter._resolve_context_slots_per_layer(
+        base_ctx, last_rows, ctx_lens
+    )
+    assert len(slots_list) == 1
+    assert slots_list[0].shape == (2, 4)
+    assert torch.equal(slots_list[0][0], prefill_slots[4])
+    assert torch.equal(slots_list[0][1], torch.tensor([200, 201, 202, -1], dtype=torch.int32))
+    assert torch.equal(lens_list[0], torch.tensor([4, 3], dtype=torch.int32))

@@ -50,7 +50,6 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     FULL_ATTENTION,
     CacheGroupSpec,
-    apply_pd_transfer_policies,
 )
 
 HY4_FLASH_LOGICAL_BLOCK_TOKENS = 64
@@ -80,7 +79,13 @@ class Hy4FlashPoolOptions:
             * self.index_head_dim
             * torch.bfloat16.itemsize
         )
-        pos0_bytes = self.num_request_slots * 3 * torch.int64.itemsize
+        pos0_bytes = (
+            len(self.dsa_layer_ids)
+            * self.num_request_slots
+            * self.tail_width
+            * 3
+            * torch.int64.itemsize
+        )
         return token_key_bytes + pos0_bytes
 
 
@@ -279,7 +284,10 @@ class Hy4FlashRecipe(CacheRecipe):
                 )
             )
         if self.pd_disaggregation_enabled:
-            specs = apply_pd_transfer_policies(specs)
+            raise NotImplementedError(
+                "Hy4-flash cache does not yet support PD disaggregation because "
+                "compressed-indexer tail workspace is not transferred"
+            )
         return tuple(
             (group_spec, tuple(fields_by_group[group_spec.group_id]))
             for group_spec in specs

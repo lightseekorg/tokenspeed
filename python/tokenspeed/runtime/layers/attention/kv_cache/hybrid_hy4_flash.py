@@ -106,7 +106,7 @@ class HybridHy4FlashTokenToKVPool(MLATokenToKVPool):
         workspace = getattr(self.arena, attribute, None)
         if workspace is None:
             with self.arena.memory_saver_adapter.region(
-                tag="kv_cache", enable_cpu_backup=False
+                tag="kv_cache", enable_cpu_backup=self.arena.backup_device_kv
             ):
                 token_keys = torch.zeros(
                     (
@@ -119,7 +119,12 @@ class HybridHy4FlashTokenToKVPool(MLATokenToKVPool):
                     device=self.arena.device,
                 )
                 group_pos0 = torch.zeros(
-                    (options.num_request_slots, 3),
+                    (
+                        len(options.dsa_layer_ids),
+                        options.num_request_slots,
+                        options.tail_width,
+                        3,
+                    ),
                     dtype=torch.int64,
                     device=self.arena.device,
                 )
@@ -182,12 +187,16 @@ class HybridHy4FlashTokenToKVPool(MLATokenToKVPool):
             nope, rope = gathered.split((latent_dim, self.qk_rope_head_dim), dim=-1)
             return nope.contiguous(), rope.contiguous()
 
-        output = torch.empty(
-            (loc.numel(), 1, cache.shape[-1]),
+        nope = torch.empty(
+            (loc.numel(), 1, latent_dim),
             device=cache.device,
             dtype=out_dtype,
         )
-        nope, rope = output.split((latent_dim, self.qk_rope_head_dim), dim=-1)
+        rope = torch.empty(
+            (loc.numel(), 1, self.qk_rope_head_dim),
+            device=cache.device,
+            dtype=out_dtype,
+        )
         get_mla_kv_buffer_triton(cache, loc, nope, rope)
         return nope, rope
 
@@ -239,12 +248,12 @@ class HybridHy4FlashTokenToKVPool(MLATokenToKVPool):
                 f"layer {layer_id} has no Hy4-flash compressed-indexer tail cache"
             ) from exc
         ws = self._hy4_kpool_tail_workspace
-        return index_k, ws.token_keys[row], ws.group_pos0
+        return index_k, ws.token_keys[row], ws.group_pos0[row]
 
     def kpool_tail_slot_rows(self, slot: int) -> list[torch.Tensor]:
         """Export one request slot's compressed-indexer tail state for retraction."""
         ws = self._hy4_kpool_tail_workspace
-        return [ws.token_keys[:, slot], ws.group_pos0[slot]]
+        return [ws.token_keys[:, slot], ws.group_pos0[:, slot]]
 
     @torch.no_grad()
     @override

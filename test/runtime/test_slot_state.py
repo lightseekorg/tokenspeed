@@ -254,7 +254,7 @@ def _hy4_kpool_pool() -> HybridHy4FlashTokenToKVPool:
     pool._hy4_kpool_tail_workspace = _Hy4KPoolTailWorkspace(
         options=None,
         token_keys=torch.zeros((2, POOL_ROWS, 4, HIDDEN), dtype=torch.bfloat16),
-        group_pos0=torch.zeros((POOL_ROWS, 3), dtype=torch.int64),
+        group_pos0=torch.zeros((2, POOL_ROWS, 4, 3), dtype=torch.int64),
         row_by_layer={0: 0, 1: 1},
     )
     return pool

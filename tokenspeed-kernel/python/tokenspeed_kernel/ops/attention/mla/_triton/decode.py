@@ -332,7 +332,7 @@ def mla_decode_fwd(
         HAS_LSE=lse is not None,
         WINDOW_LEFT=window_left,
         NONCAUSAL_BLOCK_SIZE=noncausal_block_size,
-        Q_LEN=q_len,
+        Q_LEN=q.shape[1],
         num_warps=8,
         num_stages=2,
     )
