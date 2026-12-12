@@ -5001,3 +5001,23 @@ Each CTA walks the stages in plan order and runs its tasks of each stage. A
 stage reads only regions that earlier stages write, so the launch cannot
 deadlock. A task issues its weight loads before it polls its
 inputs. Thus weights stream while earlier stages compute.
+
+### gfx120x decode monokernels
+
+`ops/gfx120x/monokernel/` holds the RDNA4 building blocks, and `qwen3_5/` the
+layer kernels of Qwen3.8-27B (the dense Qwen3.5 architecture):
+`gluon_qwen3_5_delta_layer_gfx120x` and
+`gluon_qwen3_5_attention_layer_gfx120x`.
+[`gfx120x/monokernel/README.md`](gfx120x/monokernel/README.md) describes
+both.
+
+#### Contract
+
+- MXFP4 projections of Qwen3.8-27B's shapes, BF16 activations, a BF16 paged
+  KV cache, FP32 recurrent state; 1 to `MAX_ROWS` requests of one token each.
+- A launch has 64 CTAs of 16 warps with `waves_per_eu=8`, two per WGP, all
+  resident at the same time.
+- The caller owns the mailbox scratch buffer, the step counter and the shared
+  workspace (`scratch_pairs`, `WORKSPACE_BYTES`).
+- The kernels read and write the regular path's caches and layouts, and follow
+  its math and rounding points.
