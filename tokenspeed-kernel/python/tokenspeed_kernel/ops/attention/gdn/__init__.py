@@ -747,6 +747,21 @@ class GdnRetainedReplay:
     previous_lengths: torch.Tensor
 
 
+@dataclass(frozen=True)
+class GdnFlashInferReplay:
+    """Private slot state, prepared cursors and caller-owned verify output."""
+
+    state: torch.Tensor
+    keys: torch.Tensor
+    updates: torch.Tensor
+    gates: torch.Tensor
+    slots: torch.Tensor
+    lengths: torch.Tensor
+    bases: torch.Tensor
+    output: torch.Tensor
+    flush_min: int
+
+
 def _validate_retained_replay(replay, q, k, v, a, b, state, indices) -> None:
     batch, tokens, heads, key_dim = q.shape
     value_heads, value_dim = v.shape[2:]
@@ -935,7 +950,7 @@ def gdn_decode_mtp(
     output_state_indices: torch.Tensor | None = None,
     output_state: torch.Tensor | None = None,
     tree_ancestors: torch.Tensor | None,
-    pending_replay: GdnPendingReplay | GdnRetainedReplay | None,
+    pending_replay: GdnPendingReplay | GdnRetainedReplay | GdnFlashInferReplay | None,
     replay_payload: torch.Tensor | None = None,
     output_norm: KdaOutputNorm | None = None,
     override: str | None = None,
@@ -1090,6 +1105,44 @@ def gdn_decode_mtp(
         and output_state_indices is None
         and output_state is None
     )
+    if isinstance(pending_replay, GdnFlashInferReplay):
+        if (
+            not output_only
+            or tree_ancestors is not None
+            or replay_payload is not None
+            or output_norm is not None
+            or not use_qk_l2norm
+            or override
+            or solution
+        ):
+            raise ValueError(
+                "FlashInfer retained replay requires the raw output-only normalized chain"
+            )
+        # The descriptor owns a kernel-specific state layout selected at allocation.
+        from tokenspeed_kernel.thirdparty.flashinfer.gdn_fp16_history import (
+            verify_fp16_history,
+        )
+
+        h = pending_replay
+        return verify_fp16_history(
+            q,
+            k,
+            v,
+            a=a,
+            b=b,
+            A_log=A_log.float(),
+            dt_bias=dt_bias.float(),
+            state=h.state,
+            keys=h.keys,
+            updates=h.updates,
+            gates=h.gates,
+            pages=h.slots,
+            lengths=h.lengths,
+            bases=h.bases,
+            output=h.output,
+            scale=head_dim**-0.5 if scale is None else scale,
+            flush_min=h.flush_min,
+        )
     traits = {
         "head_dim": head_dim,
         "value_head_dim": v.shape[-1],

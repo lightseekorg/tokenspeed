@@ -221,6 +221,29 @@ def test_history_capacity_prefill_worker_skips_retained_history(
         _create_attn_config(args, model)
 
 
+def test_flashinfer_verify_uses_private_history_only_on_the_target(model_and_args):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention="gdn")
+    args = prepare_server_args(
+        [
+            base.model,
+            "--gdn-verify-backend",
+            "flashinfer",
+            "--speculative-algorithm",
+            "MTP",
+            "--speculative-num-steps",
+            "3",
+            "--speculative-num-draft-tokens",
+            "4",
+        ]
+    )
+    args.mapping.rank = 0
+    target = _create_attn_config(args, model).component(LinearAttnConfig)
+    draft = _create_attn_config(args, model, is_draft=True).component(LinearAttnConfig)
+    assert (target.gdn_verify_backend, target.history_capacity) == ("flashinfer", 16)
+    assert (draft.gdn_verify_backend, draft.history_capacity) == ("triton", None)
+
+
 def test_history_capacity_below_gdn_verify_window_is_refused(model_and_args):
     model, base = model_and_args
     model.model_profile = _profile(_custom_attention, linear_attention="gdn")

@@ -158,6 +158,7 @@ def make_case(
     tree,
     defer_recurrent_state,
     history_capacity=None,
+    gdn_verify_backend="triton",
     enable_memory_saver=False,
     preallocate_workspace=True,
 ):
@@ -229,6 +230,7 @@ def make_case(
         num_v_heads=vheads,
         head_v_dim=value_head_dim,
         history_capacity=history_capacity,
+        gdn_verify_backend=gdn_verify_backend,
     )
     backend = GdnAttnBackend(
         replace(config, components=(spec, linear), max_resident_requests=8),

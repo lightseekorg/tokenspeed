@@ -487,3 +487,24 @@ KDA. GDN seeds an empty execution slot from the dense input page, then
 writes candidate inputs to the ring. Acceptance advances the head by the
 committed prefix length. State writeback copies the accepted ring's trailing
 taps to the destination convolution page.
+
+#### Publishing FlashInfer FP16 retained history
+
+`--gdn-verify-backend flashinfer` selects the retained Rubin verify kernel on
+a BF16 chain with 2–8 positions. The default remains Triton. The backend
+reserves private FP16 state and its history per execution slot when sizing
+the cache. The public checkpoints remain BF16.
+
+`publish_fp16_history` folds accepted K/U/G ring entries
+and writes the final BF16 checkpoint directly to the destination state page.
+It preserves FlashInfer's intermediate FP16 rounding. A row with no history
+copies its private base, and padding leaves the public pool untouched. The
+caller supplies the layer-to-cache-group mapping and owns slot and page
+lifetimes. Stopped and retracted requests publish before the slot is reused.
+
+`verify_fp16_history` compiles the installed FlashInfer Rubin kernel for
+the Q/K/V token pitches of the convolution and the dynamic strides of the
+projection gates. The batch and pool lengths stay dynamic. It writes directly
+into a caller-owned output, so sequential layers reuse the buffer after
+their consumers finish. The adapter uses round-to-nearest and the
+nonpersistent, single-device launch.

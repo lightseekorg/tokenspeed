@@ -897,13 +897,17 @@ def _run_with_cuda_memory_saver(check, *, timeout=90):
         )
 
 
-def _check_retained_gdn_on_cuda():
+def _check_retained_gdn_on_cuda(backend="triton"):
     from test.runtime.test_gdn_deferred_state import case, conv, fold, refresh, run
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     reference = case(False, enable_memory_saver=True)
     retained = case(
-        False, history_capacity=9, enable_memory_saver=True, preallocate_workspace=False
+        False,
+        history_capacity=9,
+        gdn_verify_backend=backend,
+        enable_memory_saver=True,
+        preallocate_workspace=False,
     )
     with saver.named_region("attention_state"):
         slots = torch.tensor([1, 8], device="cuda", dtype=torch.int32)
@@ -924,13 +928,27 @@ def _check_retained_gdn_on_cuda():
         # two records per slot and the whole seeded convolution ring are live.
         history = retained.backend._retained_history
         tensors = (
-            history.records[:, 1:3, :2],
+            *(
+                (
+                    history.state,
+                    history.keys,
+                    history.updates,
+                    history.gates,
+                    history.output,
+                    history.bases,
+                )
+                if backend == "flashinfer"
+                else (history.records[:, 1:3, :2],)
+            ),
             history.ring[:, 1:3],
             history.slot_state[1:3],
             history.decode_slots,
             *retained.backend._verify_base_cache.values(),
             *retained.backend._verify_grid_cache.values(),
         )
+        # Unused record and output lanes may contain arbitrary floating-point bits.
+        # Preserve their bit patterns across unmap/remap, including NaNs.
+        tensors = [tensor.view(torch.uint8) for tensor in tensors]
         _check_weights_release_and_resume(
             saver, [(tensor, tensor.data_ptr(), tensor.cpu()) for tensor in tensors]
         )
@@ -955,6 +973,16 @@ def test_retained_gdn_workspace_survives_weights_release():
         pytest.skip("requires NVIDIA SM90+ with CUDA VMM memory-saver hooks")
     pytest.importorskip("cutlass")
     _run_with_cuda_memory_saver(_check_retained_gdn_on_cuda, timeout=300)
+
+
+def _check_fi_gdn_on_cuda():
+    _check_retained_gdn_on_cuda("flashinfer")
+
+
+def test_flashinfer_retained_gdn_survives_weights_release():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("requires NVIDIA SM107")
+    _run_with_cuda_memory_saver(_check_fi_gdn_on_cuda, timeout=300)
 
 
 def _check_qwen_flat_kv_on_cuda():
