@@ -3329,6 +3329,10 @@ state layout of the decode pool.
   convolution window. Taps accumulate unrounded in FP32 and SiLU uses an
   approximate reciprocal, so outputs differ from the separate rows
   convolution by rounding; windows are bit-identical.
+  Full chunks after the first load their taps directly from the packed rows
+  without masking. First and partial chunks use masked boundary loads.
+  Filter widths from two to five are supported. The weight load masks padded
+  columns for three- and five-tap filters.
 - `cu_seqlens` (`[N + 1]`) delimits the sequences, which may be empty. The
   initial and final states are FP32 `[N, H, V, K]`.
 - Every kernel reads the live bounds from `cu_seqlens` on device: each
@@ -3347,6 +3351,9 @@ state layout of the decode pool.
   `[rows, H, V, K]` FP32 or BF16 buffer: the in-forward State checkpoints,
   without a second scan. A time-split walk stores from the group that walks
   the chunk. The returned output and final state are unchanged.
+- gfx950 stages transposed gated keys in chunk-major memory, with zero
+  values in a partial chunk past its live tokens. The time-group summary
+  stages U only for value rows and supplies zeros for its transfer rows.
 - Token, sequence, chunk, time-group and checkpoint counts are runtime
   values. Row blocks and warp counts come from a fixed menu.
 
@@ -3373,6 +3380,10 @@ chain holds M and B in a three-slot ring filled two groups ahead, and a split
 whose full-width chain would have 16 or more groups walks half-width row
 blocks while a group spans at most 13 chunks, which halves the group count
 and so the serial chain.
+
+The unsplit gfx950 BF16 walk also considers 16 value rows per two-wave
+program for a single sequence with 16 heads and 8 to 14 planned chunks.
+The same CU bound determines whether that width can fill the device.
 
 gfx1250 loads every tile with TDM, picks WMMA layouts whose results feed the
 next product without leaving registers, walks with the `coexec` scheduler

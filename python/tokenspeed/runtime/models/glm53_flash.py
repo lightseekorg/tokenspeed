@@ -36,15 +36,14 @@ from typing import Protocol
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.attention.dsa.triton import workspace_topk_to_global_slots
+from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 from tokenspeed_kernel.ops.residual import (
     mhc_post,
     mhc_pre,
     try_mhc_pre_quantize_fp8,
 )
 from tokenspeed_kernel.ops.transform import hadamard_transform
-from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 
 from tokenspeed.runtime.configs.glm53_flash_config import (
@@ -728,18 +727,12 @@ class Glm53FlashKDA(nn.Module):
             lower_bound=self.lower_bound,
             layer_id=self.layer_id,
             seq_len=num_tokens,
+            output_norm=KdaOutputNorm(
+                output_gate, self.o_norm.weight, self.o_norm.variance_epsilon
+            ),
         )
         core_output = core_output.reshape(
             num_tokens, self.local_num_heads * self.head_dim
-        )
-        core_output = rmsnorm_gated_sigmoid(
-            core_output.contiguous(),
-            output_gate.contiguous(),
-            self.o_norm.weight,
-            self.o_norm.variance_epsilon,
-            self.local_num_heads,
-            self.head_dim,
-            enable_pdl=pdl_enabled(),
         )
         return self.o_proj(core_output, out=out)[0]
 

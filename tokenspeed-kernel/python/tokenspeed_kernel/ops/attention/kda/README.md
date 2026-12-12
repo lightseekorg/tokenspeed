@@ -250,10 +250,32 @@ windows (`window < 4`), and FP32 states keep the existing staging path.
 ## Output norm and prefill
 
 `kda_fused_paged_verify` accepts explicit `output_norm: KdaOutputNorm | None`.
-The CuTe fused producers apply gated RMSNorm in their epilogue using the BF16
-core output and return `[tokens, heads * head_dim]`; other retained kernels
-apply the same norm after attention. A missing norm returns ordinary attention
-output. The norm's FP32 math and rounding order follow `rmsnorm_gated_sigmoid`.
+The CuTe fused producers and supported gfx950 retained producers apply gated
+RMSNorm in their epilogue using the BF16 core output and return
+`[tokens, heads * head_dim]`; other retained kernels apply the same norm after
+attention. A missing norm returns ordinary attention output. The norm's FP32
+math and rounding order follow `rmsnorm_gated_sigmoid`.
+
+The gfx950 whole-head retained verify kernel assigns adjacent value rows to
+the same lanes. Eight lanes still share each row's key reduction.
+The verifier loads four taps together from contiguous convolution banks.
+For sixteen heads with a four-token window and capacity sixteen, a zero
+accepted count skips both the shared-memory writes and their replay.
+
+For four-token gfx950 retained verify with eight V splits and inline gate
+projection, each program reads its own V16 panel from shared memory and
+loads its four convolution taps together when the tap bank is contiguous.
+
+At gfx950 batches of four through sixteen with a four-token window, sixteen
+128-channel heads and contiguous record channels, retained preparation
+folds 32 value rows at a time. It applies two records per unrolled step to
+limit register use. A seeded request that keeps its page and whose history
+fits writes the snapshot and skips the page and packed-token bounds checks.
+
+GLM-5.3-Flash's KDA layer supplies its output gate, RMSNorm weight and epsilon
+through this descriptor. Its output projection consumes the backend's
+normalized result, including when the selected kernel applies the norm after
+attention.
 
 Prefill keeps the capacity-aware scan, native state layout, prepared CuTe plans,
 and cuDNN graph paths. Each layer's retained source is gathered and

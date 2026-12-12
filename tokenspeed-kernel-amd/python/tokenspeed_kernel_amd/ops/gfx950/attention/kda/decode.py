@@ -393,6 +393,20 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     panel_value_offsets = gl.arange(0, panel_rows, layout=value_layout)
 
     panels_per_split: gl.constexpr = panel_count // VALUE_SPLITS
+    # In low-batch four-token verify, each program owns one V16 panel.
+    # Contiguous tap weights let those same lanes load all four taps at once.
+    OWN_VALUE_PANEL: gl.constexpr = (
+        TOKENS_PER_SEQUENCE == 4
+        and VALUE_SPLITS == 8
+        and WARPS == 4
+        and panel_count == VALUE_SPLITS
+        and STAGED_RECORDS == 0
+        and BATCH_TOKENS
+        and raw_g is None
+        and norm_gate is None
+        and CONV_WEIGHT_ROW_STRIDE == 4
+        and CONV_WEIGHT_COL_STRIDE == 1
+    )
 
     # Start the first state load before preparing the token vectors.
     off_pipe = ()
@@ -437,11 +451,25 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
     qkv_history2 = gl.load(
         qkv_ring_rows + history_row2 * QKV_RING_ROW_STRIDE + qkv_channel
     ).to(gl.float32)
-    qkv_weight_base = conv_weights + qkv_channel * CONV_WEIGHT_ROW_STRIDE
-    weight0 = gl.load(qkv_weight_base)
-    weight1 = gl.load(qkv_weight_base + CONV_WEIGHT_COL_STRIDE)
-    weight2 = gl.load(qkv_weight_base + 2 * CONV_WEIGHT_COL_STRIDE)
-    weight3 = gl.load(qkv_weight_base + 3 * CONV_WEIGHT_COL_STRIDE)
+    if OWN_VALUE_PANEL:
+        qkv_layout: gl.constexpr = gl.BlockedLayout([2], [64], [WARPS], [0])
+        tap_layout: gl.constexpr = gl.BlockedLayout([2, 4], [64, 1], [WARPS, 1], [1, 0])
+        channels = gl.convert_layout(qkv_channel, gl.SliceLayout(1, tap_layout))
+        taps = gl.arange(0, 4, layout=gl.SliceLayout(0, tap_layout))
+        weights = gl.load(conv_weights + channels[:, None] * 4 + taps[None, :])
+        even, odd = gl.split(weights.reshape([4 * D, 2, 2]))
+        weight0, weight2 = gl.split(even)
+        weight1, weight3 = gl.split(odd)
+        weight0 = gl.convert_layout(weight0, qkv_layout)
+        weight1 = gl.convert_layout(weight1, qkv_layout)
+        weight2 = gl.convert_layout(weight2, qkv_layout)
+        weight3 = gl.convert_layout(weight3, qkv_layout)
+    else:
+        qkv_weight_base = conv_weights + qkv_channel * CONV_WEIGHT_ROW_STRIDE
+        weight0 = gl.load(qkv_weight_base)
+        weight1 = gl.load(qkv_weight_base + CONV_WEIGHT_COL_STRIDE)
+        weight2 = gl.load(qkv_weight_base + 2 * CONV_WEIGHT_COL_STRIDE)
+        weight3 = gl.load(qkv_weight_base + 3 * CONV_WEIGHT_COL_STRIDE)
     decay_channel = head_idx * D + local_offset
     a_value = gl.exp(gl.load(a_log + head_idx).to(gl.float32))
 
@@ -657,7 +685,18 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
         )
         beta_value = beta_inputs[token_offset].to(gl.float32)
         beta_value = 1.0 / (1.0 + gl.exp(-beta_value))
-        if panel_rows == 16:
+        if OWN_VALUE_PANEL:
+            # View the existing shared row in panel-sized slices, then select
+            # this program's part of the value vector.
+            shared_panels = vectors.reinterpret(
+                gl.float32, [4 * panel_count, panel_rows], shared_layout
+            )
+            value_panels = (
+                shared_panels.index(2 * panel_count + value_split_idx).load(
+                    value_layout
+                ),
+            )
+        elif panel_rows == 16:
             value_panels = _kda_value_panels(vectors, D, value_layout)
         else:
             value_panels = ()
@@ -692,8 +731,11 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
             raw_pipe = raw_pipe + (prefetch_raw,)
     if STAGED_RECORDS > 0:
         gl.barrier()
-    for panel_idx in gl.static_range(panel_count):
-        if value_split_idx == panel_idx // panels_per_split:
+    for panel_idx in gl.static_range(1 if OWN_VALUE_PANEL else panel_count):
+        if OWN_VALUE_PANEL or value_split_idx == panel_idx // panels_per_split:
+            panel_begin = (
+                value_split_idx if OWN_VALUE_PANEL else panel_idx
+            ) * panel_rows
             if VALUE_SPLITS == 1:
                 panel_offsets = off_pipe[0]
                 running = raw_pipe[0]
@@ -711,7 +753,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                 else:
                     off_pipe = off_pipe[1:] + (off_pipe[-1],)
                     raw_pipe = raw_pipe[1:] + (raw_pipe[-1],)
-            elif panel_idx % panels_per_split == 0:
+            elif OWN_VALUE_PANEL or panel_idx % panels_per_split == 0:
                 panel_offsets = first_offsets
                 running = first_raw
             else:
@@ -753,7 +795,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                 d_head_stride,
                 d_pos_stride,
                 d_channel_stride,
-                panel_idx * panel_rows + panel_value_offsets,
+                panel_begin + panel_value_offsets,
                 key_offsets,
                 STAGED_RECORDS,
             )
@@ -783,7 +825,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                         output
                         + output_base
                         + token_offset * H * D
-                        + panel_idx * panel_rows
+                        + panel_begin
                         + panel_value_offsets,
                         panel_out.to(output.dtype.element_ty),
                         mask=token_offset < token_count,
@@ -793,7 +835,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx950(
                     + slot * u_slot_stride
                     + head_idx.to(gl.int64) * u_head_stride
                     + (start + token_offset) * u_pos_stride
-                    + (panel_idx * panel_rows + panel_value_offsets).to(gl.int64)
+                    + (panel_begin + panel_value_offsets).to(gl.int64)
                     * u_channel_stride,
                     delta,
                     mask=token_offset < token_count,
@@ -916,10 +958,14 @@ def gluon_kda_retained_verify_head_gfx950(
     gl.static_assert(D == 128, "head verify holds one 128 x 128 state")
     gl.static_assert(WARPS == 8, "head verify lays the state over eight waves")
     gl.static_assert(TOKEN_WIDTH == 8, "head verify stages eight token rows")
+    SKIP_EMPTY_HISTORY: gl.constexpr = (
+        H == 16 and TOKENS_PER_SEQUENCE == 4 and CAPACITY == 16
+    )
     head_idx = gl.program_id(0)
     sequence_idx = gl.program_id(1).to(gl.int64)
 
-    state_layout: gl.constexpr = gl.BlockedLayout([1, 4], [8, 8], [WARPS, 1], [1, 0])
+    # Keep adjacent value rows in the same lanes and preserve the key reduction.
+    state_layout: gl.constexpr = gl.BlockedLayout([2, 4], [8, 8], [WARPS, 1], [1, 0])
     key_layout: gl.constexpr = gl.SliceLayout(0, state_layout)
     value_layout: gl.constexpr = gl.SliceLayout(1, state_layout)
     key_offsets = gl.arange(0, D, layout=key_layout)
@@ -1016,11 +1062,31 @@ def gluon_kda_retained_verify_head_gfx950(
     history2 = gl.load(
         qkv_ring_rows + history_row2 * QKV_RING_ROW_STRIDE + conv_channels
     ).to(gl.float32)
-    weight_base = conv_weights + conv_channels * CONV_WEIGHT_ROW_STRIDE
-    weight0 = gl.load(weight_base)
-    weight1 = gl.load(weight_base + CONV_WEIGHT_COL_STRIDE)
-    weight2 = gl.load(weight_base + 2 * CONV_WEIGHT_COL_STRIDE)
-    weight3 = gl.load(weight_base + 3 * CONV_WEIGHT_COL_STRIDE)
+    # Each lane loads all four taps for its two convolution channels.
+    if CONV_WEIGHT_ROW_STRIDE == 4 and CONV_WEIGHT_COL_STRIDE == 1:
+        tap_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 2, 4], [1, 64, 1], [4, 2, 1], [2, 1, 0]
+        )
+        weight_channels = gl.convert_layout(
+            conv_channels, gl.SliceLayout(2, tap_layout)
+        )
+        tap_layout_1d: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(0, tap_layout))
+        taps = gl.arange(0, 4, layout=tap_layout_1d)
+        taps = gl.expand_dims(gl.expand_dims(taps, 0), 0)
+        weights = gl.load(conv_weights + weight_channels[:, :, None] * 4 + taps)
+        even, odd = gl.split(weights.reshape([4, D, 2, 2]))
+        weight0, weight2 = gl.split(even)
+        weight1, weight3 = gl.split(odd)
+        weight0 = gl.convert_layout(weight0, token_layout)
+        weight1 = gl.convert_layout(weight1, token_layout)
+        weight2 = gl.convert_layout(weight2, token_layout)
+        weight3 = gl.convert_layout(weight3, token_layout)
+    else:
+        weight_base = conv_weights + conv_channels * CONV_WEIGHT_ROW_STRIDE
+        weight0 = gl.load(weight_base)
+        weight1 = gl.load(weight_base + CONV_WEIGHT_COL_STRIDE)
+        weight2 = gl.load(weight_base + 2 * CONV_WEIGHT_COL_STRIDE)
+        weight3 = gl.load(weight_base + 3 * CONV_WEIGHT_COL_STRIDE)
 
     gate_layout: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, WARPS]
@@ -1159,15 +1225,23 @@ def gluon_kda_retained_verify_head_gfx950(
         retained_u = gl.allocate_shared_memory(gl.float32, [STAGED_RECORDS, D], flat1)
         retained_k = gl.allocate_shared_memory(gl.float32, [STAGED_RECORDS, D], flat1)
         retained_d = gl.allocate_shared_memory(gl.float32, [STAGED_RECORDS, D], flat1)
-        retained_u.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(staged_u)
-        retained_k.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(staged_k)
-        retained_d.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(staged_d)
+        # The CTA-wide zero count bypasses replay, so there are no LDS readers.
+        if not SKIP_EMPTY_HISTORY or start > 0:
+            retained_u.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(
+                staged_u
+            )
+            retained_k.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(
+                staged_k
+            )
+            retained_d.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(
+                staged_d
+            )
     # Each token's correction and output, stored once every token has run.
     deltas = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, D], flat1)
     outputs = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, D], flat1)
     gl.barrier()
 
-    if STAGED_RECORDS > 0:
+    if STAGED_RECORDS > 0 and (not SKIP_EMPTY_HISTORY or start > 0):
         for position in gl.static_range(STAGED_RECORDS):
             if position < start:
                 u = retained_u.index(position).load(value_layout)
