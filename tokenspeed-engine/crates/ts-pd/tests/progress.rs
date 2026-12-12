@@ -169,3 +169,53 @@ fn a_queued_decode_keeps_its_prefill_waiting_for_a_destination_until_its_loop_st
     expect_cancelled(&mut pair.prefill, next, &mut mesh, &group);
     assert!(stopped.elapsed() >= Duration::from_millis(1500));
 }
+
+#[test]
+fn a_transfer_whose_write_does_not_return_is_not_reported_and_its_decode_gives_up() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let mut pair = pair_with_waiting_timeout(
+        library.path().to_path_buf(),
+        &source,
+        &destination,
+        Duration::from_secs(60),
+        Duration::from_millis(2500),
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "stuck-write";
+    pair.prefill.register(rid, &pair.bootstrap).unwrap();
+    pair.decode.register(rid, &pair.bootstrap).unwrap();
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.to_owned())
+    );
+    pair.admit(rid);
+    assert_eq!(
+        next_event(&mut pair.prefill, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.to_owned())
+    );
+    // The prompt is computed and its first write never returns: both loops
+    // run, but the transfer makes no progress, so the decode's wait for the
+    // KV runs out.
+    library.block_writes();
+    pair.send(rid, 17, Vec::new()).unwrap();
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    let sent = Instant::now();
+    let events = poll_for(
+        &mut [&mut pair.prefill, &mut pair.decode],
+        &mut mesh,
+        &group,
+        Duration::from_secs(5),
+    );
+    assert!(events[1].contains(&PdEvent::Failed(rid.to_owned())));
+    assert!(sent.elapsed() >= Duration::from_millis(2500));
+    // The decode's cancellation failed the prefill's room; it retires once
+    // the write returns.
+    assert_eq!(events[0], [PdEvent::Failed(rid.to_owned())]);
+    library.release_writes();
+    assert_eq!(
+        next_event(&mut pair.prefill, &mut mesh, &group),
+        PdEvent::Stopped(rid.to_owned())
+    );
+}
