@@ -2,6 +2,20 @@
 
 Per-op notes for `ops/moe/`.
 
+## Squared-ReLU expert routes
+
+`relu2_moe_routes` applies two expert projections to BF16 activations. It
+rounds the up projection to BF16 before squaring its positive part. Weights
+may be BF16 or packed E2M1 with an E8M0 scale per 32 input values. The
+Triton kernel decodes packed weights tile by tile. The output has one row per
+selected route, with zero-filled rows for experts owned by other EP ranks.
+
+Ergo uses `expert_norm_combine` to apply each expert's FP32 RMSNorm scale
+to its complete down projection. Normalized rows round to BF16 before the
+weighted FP32 sum. With TP, the runtime first reduces the FP32 partial
+projections across the TP/EP group. With pure EP, it reduces the per-token
+weighted sum.
+
 ## Original block-scaled expert rows
 
 `block_scaled_moe_routes` consumes original NVFP4 or MXFP8 weights and returns

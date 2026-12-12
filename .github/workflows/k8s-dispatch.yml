@@ -23,6 +23,8 @@ on:
           - all
           - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-gsm8k-amd.yaml
           - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-gsm8k.yaml
+          - test/ci/eval/ergo-mxfp4-dspark-evalscope-gsm8k.yaml
+          - test/ci/eval/ergo-mxfp4-evalscope-gsm8k.yaml
           - test/ci/eval/glm-5.2-nvfp4-mtp-evalscope-aime26.yaml
           - test/ci/eval/glm-5.3-flash-fp8-mtp-evalscope-aime26.yaml
           - test/ci/eval/glm-5.3-flash-mxfp4-mtp-evalscope-aime26-amd.yaml
@@ -60,9 +62,11 @@ on:
           - test/ci/perf/qwen3.5-397b-a17b-nvfp4-evalscope-agentic-b200-8gpu.yaml
           - test/ci/perf/qwen3.5-397b-a17b-nvfp4-evalscope-agentic.yaml
           - test/ci/perf/qwen3.5-397b-a17b-nvfp4-evalscope-longctx.yaml
+          - test/ci/perf/qwen3.8-flash-next-mxfp4-monokernel-gsm8k-single-request-mi35x.yaml
           - test/ci/ut/deepseek-v4.1-flash-pd-1p1d.yaml
           - test/ci/ut/qwen3.5-122b-a10b-nvfp4-epd-1e1p2d.yaml
           - test/ci/ut/qwen3.5-397b-a17b-nvfp4-pd-1p1d.yaml
+          - test/ci/ut/ut-dsv41-dp-local-graphs.yaml
           - test/ci/ut/ut-runtime-1gpu-part-i.yaml
           - test/ci/ut/ut-runtime-1gpu-part-ii.yaml
           - test/ci/ut/ut-runtime-2gpu.yaml

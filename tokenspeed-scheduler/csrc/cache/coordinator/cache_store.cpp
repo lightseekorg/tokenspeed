@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "cache/coordinator/gds_capacity_units.h"
 #include "cache/prefix/prefix_matcher.h"
 #include "utils.h"
 
@@ -492,6 +493,69 @@ std::vector<CacheKey> CacheStore::ExpandPrefixKeys(std::span<const std::string> 
         keys.insert(keys.end(), std::make_move_iterator(group_keys.begin()), std::make_move_iterator(group_keys.end()));
     }
     return keys;
+}
+
+void CacheStore::initGdsRanker() {
+    checkpoints_.SetGdsRanker(nullptr);
+    if (gds_ranker_) {
+        gds_ranker_->Shutdown();
+        gds_ranker_.reset();
+    }
+    if (!UsesGds()) return;
+
+    GdsRankConfig cfg;
+    cfg.prefix_granularity = prefix_granularity_;
+    cfg.num_groups = groups_.size();
+    cfg.num_state_groups = metadata_.num_state_groups;
+    cfg.has_host_tier = host_pool_ != nullptr;
+    cfg.has_disk_tier = disk_pool_ != nullptr;
+    cfg.write_back_evictions = write_back_evictions_;
+    cfg.prefill_cost = *eviction_config_.prefill_cost;
+    cfg.host_cost_divisor = eviction_config_.host_cost_divisor;
+    cfg.disk_cost_divisor = eviction_config_.disk_cost_divisor;
+    cfg.disk_block_costs = eviction_config_.disk_block_costs;
+
+    const GdsCapacityUnits dev_units{pool_, groups_.size()};
+    cfg.device_scale = dev_units.Scale();
+    std::optional<GdsCapacityUnits> host_units;
+    if (host_pool_ != nullptr) {
+        host_units.emplace(*host_pool_, groups_.size());
+        cfg.host_scale = host_units->Scale();
+    }
+
+    cfg.group_is_state.reserve(groups_.size());
+    cfg.group_is_prefix_closed.reserve(groups_.size());
+    cfg.group_is_sliding.reserve(groups_.size());
+    cfg.group_is_replayable.reserve(groups_.size());
+    cfg.group_sliding_window.reserve(groups_.size());
+    cfg.group_sink_blocks.reserve(groups_.size());
+    cfg.group_blocks_per_boundary.reserve(groups_.size());
+    cfg.group_block_granularity.reserve(groups_.size());
+    cfg.device_group_weights.reserve(groups_.size());
+    cfg.host_group_weights.reserve(groups_.size());
+    cfg.host_group_packing.reserve(groups_.size());
+
+    for (std::size_t g = 0; g < groups_.size(); ++g) {
+        const auto& spec = groups_[g].Spec();
+        cfg.group_is_state.push_back(spec.attn_kind == AttnKind::kState);
+        cfg.group_is_prefix_closed.push_back(groups_[g].Matcher().IsPrefixClosed());
+        cfg.group_is_sliding.push_back(spec.attn_kind == AttnKind::kSlidingWindow);
+        cfg.group_is_replayable.push_back(spec.replayable);
+        cfg.group_sliding_window.push_back(spec.attn_kind == AttnKind::kSlidingWindow ? spec.sliding_window : 0);
+        cfg.group_sink_blocks.push_back(
+            spec.attn_kind == AttnKind::kSlidingWindow ? groups_[g].Allocator().KeptHeadBlocks() : 0);
+        cfg.group_blocks_per_boundary.push_back(BlocksPerBoundary(static_cast<std::int32_t>(g)));
+        cfg.group_block_granularity.push_back(
+            spec.attn_kind == AttnKind::kState ? 0 : metadata_.geometry[g].BlockGranularity());
+        cfg.device_group_weights.push_back(dev_units.Weight(static_cast<std::uint32_t>(g)));
+        if (host_pool_ != nullptr) {
+            cfg.host_group_weights.push_back(host_units->Weight(static_cast<std::uint32_t>(g)));
+            cfg.host_group_packing.push_back(host_pool_->Packing(g));
+        }
+    }
+
+    gds_ranker_ = std::make_unique<GdsRankWorker>(std::move(cfg));
+    checkpoints_.SetGdsRanker(gds_ranker_.get());
 }
 
 void CacheStore::SetMutationSink(CacheMutationSink sink) {
