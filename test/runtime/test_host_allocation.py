@@ -35,6 +35,8 @@ import pytest
 import torch
 
 from tokenspeed.runtime.cache.host_allocation import (
+    _NODE_MASK_BITS,
+    pages_on_node,
     allocate_host_buffer,
     host_register_enabled,
 )
@@ -284,3 +286,10 @@ def test_host_buffer_pages_land_on_the_bound_node(register_chunk_bytes):
     page = buffers[-1][: mmap.PAGESIZE]
     page.fill_(23)
     assert torch.all(page.to("cuda", non_blocking=True) == 23).item()
+
+
+@pytest.mark.parametrize("bad_node", [-1, -64, _NODE_MASK_BITS, _NODE_MASK_BITS + 1])
+def test_pages_on_node_rejects_out_of_range_numa_node(bad_node):
+    with pytest.raises(ValueError, match="out of range"):
+        with pages_on_node(bad_node):
+            pass
