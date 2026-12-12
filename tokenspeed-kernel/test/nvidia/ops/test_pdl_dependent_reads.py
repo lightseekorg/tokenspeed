@@ -43,7 +43,6 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     select_through_threshold,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
-    _compact,
     _launch_compact_bounded,
     gather_index_candidates,
     mask_index_scores,
@@ -842,39 +841,6 @@ def _case_dsa_prefill_logits_fp8():
     return real, run
 
 
-def _case_dsa_compact_index_pages():
-    torch.manual_seed(210)
-    rows, cols, page_size = 8, 16, 64
-    real = torch.randint(1, 64, (rows, cols), dtype=torch.int32, device=DEVICE)
-    requests = torch.arange(rows, dtype=torch.int32, device=DEVICE)
-    causal_lens = torch.full(
-        (rows,), cols * page_size, dtype=torch.int32, device=DEVICE
-    )
-
-    def run(table):
-        pages = torch.empty((rows, cols), dtype=torch.int32, device=DEVICE)
-        positions = torch.empty_like(pages)
-        lengths = torch.empty((rows, 1), dtype=torch.int32, device=DEVICE)
-        _compact[(rows,)](
-            table,
-            requests,
-            causal_lens,
-            pages,
-            positions,
-            lengths,
-            table.shape[0],
-            table.shape[1],
-            table.stride(0),
-            page_size,
-            triton.next_power_of_2(table.shape[1]),
-            ENABLE_PDL=True,
-            launch_pdl=True,
-        )
-        return (pages, positions, lengths)
-
-    return real, run
-
-
 def _case_dsa_compact_index_pages_bounded():
     torch.manual_seed(211)
     rows, cols, out_cols, page_size = 8, 16, 8, 64
@@ -1405,7 +1371,6 @@ _CASES = {
     "dsa_combine_topk_weights": _case_dsa_combine_topk_weights,
     "dsa_decode_topk_fp8": _case_dsa_decode_topk_fp8,
     "dsa_prefill_logits_fp8": _case_dsa_prefill_logits_fp8,
-    "dsa_compact_index_pages": _case_dsa_compact_index_pages,
     "dsa_compact_index_pages_bounded": _case_dsa_compact_index_pages_bounded,
     "dsa_mask_index_scores": _case_dsa_mask_index_scores,
     "dsa_gather_index_candidates": _case_dsa_gather_index_candidates,

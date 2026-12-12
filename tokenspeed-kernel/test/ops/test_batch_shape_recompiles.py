@@ -353,12 +353,14 @@ def test_dsa_index_candidates_table_width():
             scores, torch.where(live, score, -float("inf")), rtol=0, atol=0
         )
 
-    # _compact buckets the column range to a power of two; stay in one bucket.
     run(16, 3)
     run(9, 4)
-    with assert_no_triton_compile(ic._compact, ic._mask_scores, ic._gather_candidates):
-        for cols, rows in ((10, 3), (11, 5), (13, 6), (15, 3)):
+    with assert_no_triton_compile(
+        ic._compact_bounded, ic._mask_scores, ic._gather_candidates
+    ):
+        for cols, rows in ((10, 3), (11, 5), (13, 6), (15, 3), (17, 4), (33, 3)):
             run(cols, rows)
+        run(1025, 5)
 
 
 def test_dsa_mark_forced_logits_width():

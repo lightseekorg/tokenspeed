@@ -26,6 +26,7 @@ import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.dsa import (
     dsa_pack_fp8_sparse_kv,
+    torch_dsa_compact_index_pages,
     torch_dsa_logits_topk,
     torch_dsa_sparse_attention,
 )
@@ -1040,6 +1041,70 @@ def test_deep_gemm_sharded_index_candidates_global_windows(device, degree):
             torch.argsort(reference[row], descending=True, stable=True)[:count].tolist()
         )
         assert actual == expected
+
+
+@pytest.mark.parametrize("causal_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("page", [16, 64])
+def test_dsa_compact_index_pages_mixed_rows_graph_replay(device, page, causal_dtype):
+    """Decode's full-width compaction matches the reference on mixed rows.
+
+    One batch of very different rows is checked on eager calls with new lengths
+    and on a captured graph replaying them: each row's bound is read on the device.
+    """
+    from tokenspeed_kernel.ops.attention.dsa._triton import index_candidates
+    from utils import assert_no_triton_compile
+
+    # Absent (-1) and null (0) pages, a mapped last column, request 3 unmapped.
+    generator = torch.Generator().manual_seed(page)
+    cols = 4099
+    table = torch.randint(1, 1 << 20, (4, cols), generator=generator)
+    absent = torch.rand((4, cols), generator=generator)
+    table[absent < 0.4] = -1
+    table[(absent >= 0.4) & (absent < 0.45)] = 0
+    table[0, -1] = 77
+    table[3] = -1
+    table = table.to(device=device, dtype=torch.int32)
+    width = cols * page
+    rows = [
+        (0, width),  # reaches the table's last column
+        (0, width + 999),  # past the table
+        (1, 1),
+        (2, page + 1),
+        (1, 6000),
+        (-1, width),
+        (4, width),  # past the table's requests
+        (2, 0),
+        (3, width),
+        (2, width // 2 + 3),
+    ]
+    requests = torch.tensor([r for r, _ in rows], dtype=torch.int32, device=device)
+    causal = torch.tensor([n for _, n in rows], dtype=causal_dtype, device=device)
+
+    def check(actual):
+        expected = torch_dsa_compact_index_pages(
+            table.cpu(), requests.cpu(), causal.cpu(), page
+        )
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
+
+    def run():
+        return index_candidates.compact_index_pages(table, requests, causal, page)
+
+    check(run())
+    full = causal.clone()
+    with assert_no_triton_compile(index_candidates._compact_bounded):
+        for scale in (7, 300, 1, 4096):
+            causal.copy_(torch.minimum(full, full // scale + scale))
+            check(run())
+
+    causal.copy_(full)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    causal.copy_(full.flip(0))
+    graph.replay()
+    torch.cuda.synchronize()
+    check(captured)
 
 
 @pytest.mark.parametrize("heads", [16, 32, 64])
