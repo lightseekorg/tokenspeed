@@ -423,7 +423,9 @@ def create_paged_row_all_gather_state(
                 build_paged_row_all_gather_state,
             )
         except Exception as exc:
-            logger.warning("paged_row_all_gather: kernel module import failed: %r", exc)
+            logger.warning(
+                f"paged_row_all_gather: kernel module import failed: {exc!r}"
+            )
             local_ok = False
     mode_code = (
         sum(
@@ -465,11 +467,10 @@ def create_paged_row_all_gather_state(
     if not ok:
         if group.rank() == 0:
             logger.info(
-                "paged_row_all_gather: ranks %s keep their all-gather (a rank "
+                f"paged_row_all_gather: ranks {ranks} keep their all-gather (a rank "
                 "is not eligible, or lacks an SM100 or SM103 GPU, group size, a "
-                "slot under %d GiB, fabric or kernel module)",
-                ranks,
-                PAGED_ROW_ALL_GATHER_SLOT_BYTES_LIMIT >> 30,
+                f"slot under {PAGED_ROW_ALL_GATHER_SLOT_BYTES_LIMIT >> 30} GiB, "
+                "fabric or kernel module)"
             )
         return None
     return build_paged_row_all_gather_state(
@@ -576,7 +577,7 @@ def create_ll_exchange_state(
                 build_ll_exchange_state,
             )
         except Exception as exc:
-            logger.warning("ll_exchange: kernel module import failed: %r", exc)
+            logger.warning(f"ll_exchange: kernel module import failed: {exc!r}")
             local_ok = False
     # MIN over the group; a negated value gives its MAX.
     votes = torch.tensor(
@@ -664,7 +665,7 @@ def create_ll_broadcast_state(
                 LLBroadcastState,
             )
         except Exception as exc:
-            logger.warning("ll_broadcast: kernel module import failed: %r", exc)
+            logger.warning(f"ll_broadcast: kernel module import failed: {exc!r}")
             local_ok = False
     # MIN over the group; a negated value gives its MAX.
     votes = torch.tensor(

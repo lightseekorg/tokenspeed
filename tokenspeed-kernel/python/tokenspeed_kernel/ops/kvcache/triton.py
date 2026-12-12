@@ -2555,9 +2555,9 @@ def _log_unaligned_store() -> None:
     """Say once that store_kv_cache writes a cache whose rows are off
     _CACHE_ROW_ALIGN_BYTES, which takes slower, unvectorized stores."""
     logger.warning(
-        "store_kv_cache: a K / V cache's rows are not %d-byte aligned, "
-        "so its writes are not vectorized",
-        _CACHE_ROW_ALIGN_BYTES.value,
+        f"store_kv_cache: a K / V cache's rows are not "
+        f"{_CACHE_ROW_ALIGN_BYTES.value}-byte aligned, so its writes are not "
+        f"vectorized"
     )
 
 

@@ -377,10 +377,8 @@ class KernelRegistry:
                 # A built-in module may import after a plugin declared its override.
                 # Loading the base implementation must not change that declaration.
                 logger.debug(
-                    "Keeping kernel %r from %s; ignoring built-in declaration from %s",
-                    spec.name,
-                    previous.registration_module,
-                    spec.registration_module,
+                    f"Keeping kernel {spec.name!r} from {previous.registration_module}; "
+                    f"ignoring built-in declaration from {spec.registration_module}"
                 )
                 return
             if spec.name in self._by_name:

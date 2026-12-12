@@ -934,8 +934,8 @@ class IrisAllReduceResidualRMSNorm:
                 torch.cuda.current_device()
             )
             logger.info(
-                "Iris AR+RMSNorm symmetric-heap buffer allocated: %s GB",
-                free_gpu_memory_begin - free_gpu_memory_after,
+                "Iris AR+RMSNorm symmetric-heap buffer allocated: "
+                f"{free_gpu_memory_begin - free_gpu_memory_after!s} GB",
             )
 
         self._rank_start = 0

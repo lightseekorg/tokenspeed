@@ -235,7 +235,7 @@ def find_hipblaslt_tuned_file(arch_name: str) -> str | None:
         try:
             sections = hipblaslt_file_sections(path)
         except OSError as e:
-            logger.warning("Ignoring tuned BLAS solutions %s: %s", path, e)
+            logger.warning(f"Ignoring tuned BLAS solutions {path}: {e}")
             continue
         if any(stamp.get("GCN_ARCH_NAME") == arch_name for stamp, _ in sections):
             stamped.append(path)
@@ -307,18 +307,16 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
     """
     tunable = torch.cuda.tunable
     if torch.version.hip is None:
-        logger.warning("Ignoring tuned BLAS solutions %s: not a ROCm build", path)
+        logger.warning(f"Ignoring tuned BLAS solutions {path}: not a ROCm build")
         return False
     if path is None:
         arch_name = _current_arch_name()
         path = find_hipblaslt_tuned_file(arch_name)
         if path is None:
             logger.warning(
-                "No tuned BLAS solutions for %s in %s: "
+                f"No tuned BLAS solutions for {arch_name} in {TUNED_CONFIG_DIR}: "
                 "no gcn_arch= file is committed with this architecture's stamp; "
-                "GEMMs run untuned, with the BLAS libraries' default solutions",
-                arch_name,
-                TUNED_CONFIG_DIR,
+                "GEMMs run untuned, with the BLAS libraries' default solutions"
             )
             return False
     # Lookups only: no tuning on a miss and no untuned-shape log. TunableOp
@@ -335,33 +333,30 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
     try:
         sections = hipblaslt_file_sections(path)
     except OSError as e:
-        logger.warning("Ignoring tuned BLAS solutions %s: %s", path, e)
+        logger.warning(f"Ignoring tuned BLAS solutions {path}: {e}")
         _disable_tunable()
         return False
     rows = next((rows for stamp, rows in sections if stamp == current), None)
     if rows is None:
         mismatches = [_stamp_mismatch(stamp, current) for stamp, _ in sections]
         logger.warning(
-            "Ignoring tuned BLAS solutions %s: no section was made for "
-            "the running stack (per section, file vs running: %s); "
-            "GEMMs use default solutions",
-            path,
-            mismatches,
+            f"Ignoring tuned BLAS solutions {path}: no section was made for "
+            f"the running stack (per section, file vs running: {mismatches}); "
+            "GEMMs use default solutions"
         )
         _disable_tunable()
         return False
     if not _read_section(current, rows):
         logger.warning(
-            "Could not load tuned BLAS solutions %s; GEMMs use default solutions",
-            path,
+            f"Could not load tuned BLAS solutions {path}; GEMMs use default "
+            "solutions"
         )
         _disable_tunable()
         return False
     _add_replayed(row.split(",") for row in rows)
     logger.info(
-        "Loaded %d tuned BLAS solutions (TunableOp) from %s",
-        len(tunable.get_results()),
-        path,
+        f"Loaded {len(tunable.get_results())} tuned BLAS solutions (TunableOp) "
+        f"from {path}"
     )
     return True
 
@@ -410,9 +405,8 @@ def hipblaslt_online_tuning(cold_bytes: int = 512 * 2**20) -> Iterator[None]:
         tunable.set_rotating_buffer_size(rotating_mb)
         _add_replayed(tunable.get_results())
         logger.info(
-            "Tuned %d BLAS solutions (TunableOp) online in %.1fs",
-            len(tunable.get_results()) - loaded,
-            time.perf_counter() - tic,
+            f"Tuned {len(tunable.get_results()) - loaded} BLAS solutions "
+            f"(TunableOp) online in {time.perf_counter() - tic:.1f}s"
         )
 
 

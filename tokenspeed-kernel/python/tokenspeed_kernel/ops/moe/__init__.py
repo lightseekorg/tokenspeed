@@ -2176,9 +2176,8 @@ def _select_moe_apply(
 @functools.cache
 def _log_fp32_correction_bias_fallback(kernel_name: str) -> None:
     logger.info(
-        "MoE kernel %s cannot add the correction bias in FP32 while "
-        "routing; layers that need it plan precomputed top-k",
-        kernel_name,
+        f"MoE kernel {kernel_name} cannot add the correction bias in FP32 while "
+        "routing; layers that need it plan precomputed top-k"
     )
 
 

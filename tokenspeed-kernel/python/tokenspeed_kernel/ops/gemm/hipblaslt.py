@@ -74,7 +74,7 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
     if path is None:
         return _load_default()
     if torch.version.hip is None:
-        logger.warning("Ignoring tuned BLAS solutions %s: not a ROCm build", path)
+        logger.warning(f"Ignoring tuned BLAS solutions {path}: not a ROCm build")
         return False
     return tuning.load_hipblaslt_tuned_solutions(path)
 

@@ -1202,8 +1202,7 @@ def create_gluon_dcp_value_tail(
             )
         except Exception as exc:
             logger.warning(
-                "gluon dcp value tail: kernel module import failed: %r",
-                exc,
+                f"gluon dcp value tail: kernel module import failed: {exc!r}"
             )
             local_ok = False
         else:

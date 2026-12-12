@@ -108,15 +108,10 @@ class PLEHostCache:
         validate_ple_hot_cache_geometry(ngram_heads, head_dim, vocab_start, vocab_end)
         launch = ple_staged_gather()
         logger.info(
-            "PLE hot cache enabled: slots=%d, storage=%s, heads=%d, head_dim=%d; "
-            "eager lookups with %d..%d tokens use the cache; "
-            "other sizes and CUDA graph capture/replay use regular host gather",
-            slot_count,
-            table.dtype,
-            ngram_heads,
-            table.shape[1],
-            self.MIN_TOKENS,
-            self.MAX_TOKENS,
+            f"PLE hot cache enabled: slots={slot_count}, storage={table.dtype}, "
+            f"heads={ngram_heads}, head_dim={table.shape[1]}; "
+            f"eager lookups with {self.MIN_TOKENS}..{self.MAX_TOKENS} tokens use the cache; "
+            "other sizes and CUDA graph capture/replay use regular host gather"
         )
         self.slot_count = slot_count
         self._slot_bits = slot_count.bit_length() - 1

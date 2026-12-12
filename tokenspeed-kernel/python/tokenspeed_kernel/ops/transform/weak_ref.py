@@ -78,9 +78,8 @@ def _load():
     except Exception as exc:  # pragma: no cover - host without a C++ toolchain
         _load_failed = True
         logger.warning(
-            "Using PyTorch's non-owning storage view because the weak_ref_tensor "
-            "extension could not load (%s).",
-            exc,
+            f"Using PyTorch's non-owning storage view because the weak_ref_tensor "
+            f"extension could not load ({exc!s})."
         )
     return _module
 

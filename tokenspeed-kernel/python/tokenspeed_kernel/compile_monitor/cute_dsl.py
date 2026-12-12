@@ -150,9 +150,8 @@ def install_cute_dsl_hooks(monitor: CompileMonitor) -> CuteDslHooks | None:
     unsupported = _unsupported_change()
     if unsupported is not None:
         logger.warning(
-            "CuTe DSL compilations are not monitored: %s in this "
-            "cutlass-dsl; update tokenspeed_kernel.compile_monitor.cute_dsl",
-            unsupported,
+            f"CuTe DSL compilations are not monitored: {unsupported} in this "
+            "cutlass-dsl; update tokenspeed_kernel.compile_monitor.cute_dsl"
         )
         return None
     hooks = CuteDslHooks(monitor)

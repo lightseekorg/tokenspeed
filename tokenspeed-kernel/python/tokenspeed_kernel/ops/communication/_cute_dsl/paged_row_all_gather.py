@@ -847,7 +847,7 @@ def build_paged_row_all_gather_state(
         torch.cuda.current_stream(device).synchronize()
         allocated = 1
     except Exception as exc:
-        logger.warning("paged_row_all_gather: workspace allocation failed: %r", exc)
+        logger.warning(f"paged_row_all_gather: workspace allocation failed: {exc!r}")
         allocated = 0
     (all_allocated,) = agree(allocated)
     if not all_allocated:
@@ -918,7 +918,7 @@ def build_paged_row_all_gather_state(
         torch.cuda.synchronize(device)
         prepared = 1
     except Exception as exc:
-        logger.warning("paged_row_all_gather: state setup failed: %r", exc)
+        logger.warning(f"paged_row_all_gather: state setup failed: {exc!r}")
         prepared = 0
     has_mc, all_prepared = agree(int(multicast_ptr != 0), prepared)
     mode = next(
@@ -932,7 +932,7 @@ def build_paged_row_all_gather_state(
             with torch.cuda.device(device):
                 compiled = compile_paged_row_all_gather(row_bytes, degree, mode)
         except Exception as exc:
-            logger.warning("paged_row_all_gather: compile failed: %r", exc)
+            logger.warning(f"paged_row_all_gather: compile failed: {exc!r}")
         compile_s = time.perf_counter() - start
         (all_compiled,) = agree(int(compiled is not None))
         if not all_compiled:
@@ -948,7 +948,7 @@ def build_paged_row_all_gather_state(
                 if mode is None
                 else "state setup or compile failed on some rank"
             )
-            logger.info("paged_row_all_gather: %s", reason)
+            logger.info(f"paged_row_all_gather: {reason}")
         return None
 
     state = PagedRowAllGatherState(
@@ -978,12 +978,8 @@ def build_paged_row_all_gather_state(
     state.device_bytes = free_before - torch.cuda.mem_get_info(device)[0]
     if group.rank() == 0:
         logger.info(
-            "paged_row_all_gather: %s mode on %d ranks, %d CTAs, %.1f MiB "
-            "workspace, compiled in %.1f s",
-            mode,
-            degree,
-            state.num_ctas,
-            total / 2**20,
-            compile_s,
+            f"paged_row_all_gather: {mode} mode on {degree} ranks, "
+            f"{state.num_ctas} CTAs, {total / 2**20:.1f} MiB workspace, compiled "
+            f"in {compile_s:.1f} s"
         )
     return state

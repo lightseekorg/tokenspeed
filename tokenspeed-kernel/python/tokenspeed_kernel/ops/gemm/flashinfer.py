@@ -1354,9 +1354,8 @@ def _flashinfer_tgv() -> _FlashInferTgv | None:
         )
     except ImportError as error:
         logger.warning(
-            "FlashInfer TGV is unavailable (%s); decode-sized BF16 GEMMs "
-            "on small weights keep cuBLASLt",
-            error,
+            f"FlashInfer TGV is unavailable ({error}); decode-sized BF16 GEMMs "
+            "on small weights keep cuBLASLt"
         )
         return None
     try:
@@ -1366,9 +1365,8 @@ def _flashinfer_tgv() -> _FlashInferTgv | None:
         )
     except TypeError as error:
         logger.warning(
-            "FlashInfer's TGV launcher changed (%s); decode-sized BF16 "
-            "GEMMs on small weights keep cuBLASLt",
-            error,
+            f"FlashInfer's TGV launcher changed ({error}); decode-sized BF16 "
+            "GEMMs on small weights keep cuBLASLt"
         )
         return None
     arch = platform.arch_version
@@ -1377,9 +1375,8 @@ def _flashinfer_tgv() -> _FlashInferTgv | None:
     tactics = resolve_tgv_tactics(_TGV_CUTE_EXT_TACTIC_CONFIGS, tiles)
     if tactics is None:
         logger.warning(
-            "FlashInfer's TGV tactic table lacks one of %s; "
-            "decode-sized BF16 GEMMs on small weights keep cuBLASLt",
-            tiles,
+            f"FlashInfer's TGV tactic table lacks one of {tiles}; "
+            "decode-sized BF16 GEMMs on small weights keep cuBLASLt"
         )
         return None
     return _FlashInferTgv(

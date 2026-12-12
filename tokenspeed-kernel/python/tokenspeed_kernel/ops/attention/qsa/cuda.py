@@ -69,11 +69,10 @@ def warn_if_cuda_topk_unavailable(
     _topk_availability_reported = True
     if reason is not None:
         logger.warning(
-            "[tokenspeed_kernel] cuda_qsa_block_topk_select not registered: %s. "
+            f"[tokenspeed_kernel] cuda_qsa_block_topk_select not registered: {reason}. "
             "Rebuild/reinstall tokenspeed-kernel's dsv4_attention CUDA group and "
             "restart (ops/attention/qsa/README.md). "
-            "TOKENSPEED_KERNEL_VERBOSE=1 logs the selected implementation.",
-            reason,
+            "TOKENSPEED_KERNEL_VERBOSE=1 logs the selected implementation."
         )
 
 

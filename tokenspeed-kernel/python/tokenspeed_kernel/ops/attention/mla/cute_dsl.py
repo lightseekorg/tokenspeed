@@ -396,7 +396,7 @@ def create_dcp_value_tail(
                 DcpValueMailbox,
             )
         except Exception as exc:
-            logger.warning("dcp_value: kernel module import failed: %r", exc)
+            logger.warning(f"dcp_value: kernel module import failed: {exc!r}")
             local_ok = False
     votes = torch.tensor([int(local_ok), heads, -heads, rows, -rows], dtype=torch.int64)
     dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=group)
