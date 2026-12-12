@@ -336,23 +336,10 @@ def ascend_bf16_mega_gate(
         ep_rank=ep_rank,
         mask=valid_rows,
         force_random=force_random,
-        to_physical_map=replica_map if force_random is None else None,
-        logical_count=replica_counts if force_random is None else None,
+        to_physical_map=replica_map,
+        logical_count=replica_counts,
         out=(out[1], out[0]) if out is not None else None,
         scoring_func="sqrtsoftplus",
         bias=correction_bias.contiguous() if correction_bias is not None else None,
     )
-    if force_random is not None and replica_map is not None and ids.numel():
-        # The native random branch emits logical IDs even when a replica map
-        # is supplied. Remap in the final ID buffer, preserving masked -1s.
-        _map_random_gate_ids[(triton.cdiv(ids.numel(), 128),)](
-            ids,
-            replica_map,
-            replica_counts,
-            ids.numel(),
-            ep_rank,
-            top_k,
-            replica_map.shape[1],
-            128,
-        )
     return weights, ids

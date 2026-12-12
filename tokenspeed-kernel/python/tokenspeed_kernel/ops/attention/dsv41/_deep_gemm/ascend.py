@@ -100,6 +100,7 @@ def _prepare_paged_mqa_inputs(
     SafeTable,
     Ends,
     RequestIds,
+    RowHasHole,
     PAGES,
     CACHE_PAGES,
     ROW_STRIDE,
@@ -108,50 +109,117 @@ def _prepare_paged_mqa_inputs(
     TILE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    chunk = tl.program_id(1)
-    page = chunk * TILE + tl.arange(0, TILE)
-    physical = tl.load(
-        Table + row * ROW_STRIDE + page.to(tl.int64) * COL_STRIDE,
-        page < PAGES,
-        other=0,
-    )
-    safe = tl.where((physical >= 0) & (physical < CACHE_PAGES), physical, 0)
-    tl.store(SafeTable + row * PAGES + page, safe, page < PAGES)
-    if chunk == 0:
-        length = tl.load(Lengths + row * LEN_STRIDE).to(tl.int64)
-        end = tl.minimum(tl.maximum(length, 0), PAGES * 64)
-        tl.store(Ends + row, end)
-        if OrderedRequestIds is None:
-            request = row
-        else:
-            request = tl.load(OrderedRequestIds + row)
-            # The scheduler reads the last length in each adjacent request run.
-            # Give padding its own ID so it cannot truncate live requests.
-            request = tl.where((end > 0) & (request >= 0), request, -2147483648 + row)
-        tl.store(RequestIds + row, request)
+    length = tl.load(Lengths + row * LEN_STRIDE).to(tl.int64)
+    end = tl.minimum(tl.maximum(length, 0), PAGES * 64)
+    tl.store(Ends + row, end)
+    if OrderedRequestIds is None:
+        request = row
+    else:
+        request = tl.load(OrderedRequestIds + row)
+        # The scheduler reads the last length in each adjacent request run.
+        # Give padding its own ID so it cannot truncate live requests.
+        request = tl.where((end > 0) & (request >= 0), request, -2147483648 + row)
+    tl.store(RequestIds + row, request)
+    active_pages = (end + 63) // 64
+    num_chunks = (active_pages + TILE - 1) // TILE
+    has_hole = tl.zeros((), dtype=tl.int32)
+    offs = tl.arange(0, TILE)
+    for chunk in range(0, num_chunks):
+        page = chunk * TILE + offs
+        in_bounds = page < PAGES
+        physical = tl.load(
+            Table + row * ROW_STRIDE + page.to(tl.int64) * COL_STRIDE,
+            in_bounds,
+            other=0,
+        )
+        valid = (physical >= 0) & (physical < CACHE_PAGES)
+        safe = tl.where(valid, physical, 0)
+        tl.store(SafeTable + row * PAGES + page, safe, in_bounds)
+        hole = in_bounds & (page.to(tl.int64) * 64 < end) & (~valid)
+        has_hole = has_hole | (tl.sum(hole.to(tl.int32), 0) != 0).to(tl.int32)
+    tl.store(RowHasHole + row, has_hole)
 
 
 def _paged_mqa_inputs(table, lengths, cache_pages, ordered_request_ids=None):
-    # DeepGEMM requires valid physical addresses even on inactive pages.
+    # DeepGEMM requires valid physical addresses on all active pages [0, cdiv(end, 64)).
     # Keep the original table for excluding holes before logical selection.
     rows, pages = table.shape
     safe_table = torch.empty((rows, pages), dtype=torch.int32, device=table.device)
     ends = safe_table.new_empty(rows)
     requests = safe_table.new_empty(rows)
-    _prepare_paged_mqa_inputs[(rows, triton.cdiv(pages, 512))](
+    row_has_hole = safe_table.new_empty(rows)
+    tile = 2048
+    _prepare_paged_mqa_inputs[(rows,)](
         table,
         lengths,
         ordered_request_ids,
         safe_table,
         ends,
         requests,
+        row_has_hole,
         pages,
         cache_pages,
         *table.stride(),
         lengths.stride(0),
-        512,
+        tile,
     )
-    return safe_table, ends, requests
+    return safe_table, ends, requests, row_has_hole
+
+
+def _cached_paged_mqa_inputs(
+    table, lengths, cache_pages, ordered_request_ids, index_metadata
+):
+    if index_metadata is None:
+        return _paged_mqa_inputs(table, lengths, cache_pages, ordered_request_ids)
+    key = (
+        "inputs",
+        torch.npu.current_stream(table.device).npu_stream,
+        cache_pages,
+        table.data_ptr(),
+        table.shape,
+        table.stride(),
+        lengths.data_ptr(),
+        lengths.shape,
+        lengths.stride(),
+        (
+            None
+            if ordered_request_ids is None
+            else (
+                ordered_request_ids.data_ptr(),
+                ordered_request_ids.shape,
+                ordered_request_ids.stride(),
+            )
+        ),
+    )
+    saved = index_metadata.paged.get(key)
+    if saved is None:
+        inputs = _paged_mqa_inputs(table, lengths, cache_pages, ordered_request_ids)
+        index_metadata.paged[key] = (table, lengths, ordered_request_ids, inputs)
+        return inputs
+    return saved[3]
+
+
+def _cached_paged_mqa_meta(ends, heads, requests, index_metadata):
+    context = ends[:, None]
+    if index_metadata is None:
+        return context, deep_gemm.get_paged_mqa_logits_metadata(
+            context, heads, indices=requests
+        )
+    key = (
+        "meta",
+        torch.npu.current_stream(ends.device).npu_stream,
+        heads,
+        ends.data_ptr(),
+        ends.shape,
+        requests.data_ptr(),
+        requests.shape,
+    )
+    saved = index_metadata.paged.get(key)
+    if saved is None:
+        meta = deep_gemm.get_paged_mqa_logits_metadata(context, heads, indices=requests)
+        index_metadata.paged[key] = (ends, requests, context, meta)
+        return context, meta
+    return saved[2], saved[3]
 
 
 @triton.jit
@@ -185,12 +253,14 @@ def _mask_unselectable_pages(
     MASK_FUTURE: tl.constexpr,
     TILE: tl.constexpr,
     Latest=None,
+    RowHasHole=None,
 ):
     row = tl.program_id(0).to(tl.int64)
     first_page = tl.program_id(1).to(tl.int64) * TILE
-    end = tl.load(L + row * L0).to(tl.int64)
+    has_hole = True if RowHasHole is None else (tl.load(RowHasHole + row) != 0)
     if Latest is not None:
         if tl.program_id(1) == 0:
+            end = tl.load(L + row * L0).to(tl.int64)
             # An eight-key block belongs to one page. Resolve that page before
             # reading its score: another shard can mask its logits concurrently.
             last = tl.maximum(end - 1, 0)
@@ -213,16 +283,21 @@ def _mask_unselectable_pages(
             )
             tl.store(Latest + row, latest)
     if MASK_FUTURE:
+        end = tl.load(L + row * L0).to(tl.int64)
         # The generic TopK path consumes the full logits width.
         pages = first_page + tl.arange(0, TILE)
         _mask_index_page_tile(S, T, row, pages, end, S0, T0, T1, NP, PAGES, True)
     else:
-        # DeepSelect reads only [0, end). Check interior holes through the
-        # last visible page, even when a replay grows beyond the capture length.
-        visible_pages = tl.minimum(PAGES, (tl.maximum(end, 0) + 63) // 64)
-        for first in range(first_page, visible_pages, tl.num_programs(1) * TILE):
-            pages = first + tl.arange(0, TILE)
-            _mask_index_page_tile(S, T, row, pages, end, S0, T0, T1, NP, PAGES, False)
+        if has_hole:
+            end = tl.load(L + row * L0).to(tl.int64)
+            # DeepSelect reads only [0, end). Check interior holes through the
+            # last visible page, even when a replay grows beyond the capture length.
+            visible_pages = tl.minimum(PAGES, (tl.maximum(end, 0) + 63) // 64)
+            for first in range(first_page, visible_pages, tl.num_programs(1) * TILE):
+                pages = first + tl.arange(0, TILE)
+                _mask_index_page_tile(
+                    S, T, row, pages, end, S0, T0, T1, NP, PAGES, False
+                )
 
 
 @triton.jit(do_not_specialize=["PAGE_STRIDE", "ROW_STRIDE", "BYTE_STRIDE"])
@@ -341,12 +416,177 @@ def _pack_sparse_candidate_blocks(
     tl.store(LiveRows + row, length)
 
 
+@triton.jit(do_not_specialize=["N", "CAP", "C0", "L0", "BC0", "K"])
+def _sparse_validated_bounds(
+    Blocks,
+    BlockCounts,
+    ClampedEnds,
+    Ends,
+    LiveRows,
+    N,
+    CAP,
+    C0,
+    L0,
+    BC0,
+    K,
+    TILE: tl.constexpr,
+):
+    # Validated candidates are already strictly increasing, unique, in-range,
+    # non-hole block IDs from Full MQA's DeepSelect. Only the last valid block
+    # can be partially causal, so live_rows is O(1) per query row.
+    row = tl.program_id(0).to(tl.int64) * TILE + tl.arange(0, TILE)
+    mask = row < N
+    cnt = tl.load(BlockCounts + row * BC0, mask, other=0).to(tl.int64)
+    cnt = tl.minimum(tl.maximum(cnt, 0), CAP.to(tl.int64))
+    end = tl.load(ClampedEnds + row * L0, mask, other=0).to(tl.int64)
+    has_blocks = mask & (cnt > 0) & (end > 0)
+    last_col = tl.maximum(cnt - 1, 0)
+    last_block = tl.load(Blocks + row * C0 + last_col, has_blocks, other=-1).to(
+        tl.int64
+    )
+    last_causal_block = (end - 1) // 8
+    tail_tokens = (end - 1) % 8 + 1
+    tail_missing = tl.where(
+        has_blocks & (last_block == last_causal_block), 8 - tail_tokens, 0
+    )
+    length = tl.where(has_blocks, cnt * 8 - tail_missing, 0).to(tl.int32)
+    active = length > K
+    tl.store(Ends + row, tl.where(active, length, 0), mask)
+    tl.store(LiveRows + row, length, mask)
+
+
+@triton.jit(do_not_specialize=["COUNT", "CAP", "C0", "T0", "T1", "TC", "NP", "L0", "K"])
+def _pack_sparse_candidate_blocks_real(
+    Blocks,
+    Table,
+    Lengths,
+    Logical,
+    Indices,
+    Ends,
+    LiveRows,
+    COUNT,
+    CAP,
+    C0,
+    T0,
+    T1,
+    TC,
+    NP,
+    L0,
+    K,
+    TILE: tl.constexpr,
+):
+    # Compact valid unique non-hole logical block IDs in ascending order while
+    # keeping real page-table block IDs so DeepGEMM shares K across a request's
+    # consecutive queries.
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, TILE)
+    block = tl.load(Blocks + row * C0 + col, col < COUNT, -1).to(tl.int64)
+    prev = tl.load(Blocks + row * C0 + col - 1, (col > 0) & (col < COUNT), -1)
+    end = tl.minimum(
+        tl.maximum(tl.load(Lengths + row * L0).to(tl.int64), 0), TC.to(tl.int64) * 64
+    )
+    keep = (
+        (col < COUNT)
+        & (block >= 0)
+        & (block <= (end - 1) // 8)
+        & (block != prev)
+        & (end > 0)
+    )
+    page = tl.load(Table + row * T0 + block // 8 * T1, keep, other=-1).to(tl.int64)
+    keep &= (page >= 0) & (page < NP)
+    rank = tl.cumsum(keep.to(tl.int32), 0)
+    blocks = tl.sum(keep.to(tl.int32), 0)
+    dst = tl.where(keep, rank - 1, blocks + col - rank)
+    dest = row * CAP + dst
+    logical_val = tl.where(keep, block, -1).to(tl.int32)
+    tl.store(Logical + dest, logical_val, col < CAP)
+    tl.store(Indices + dest, tl.where(keep, block, 0).to(tl.int32), col < CAP)
+    length = tl.sum(tl.where(keep, tl.minimum(end - block * 8, 8), 0).to(tl.int32), 0)
+    active = length > K
+    tl.store(Ends + row, tl.where(active, length, 0))
+    tl.store(LiveRows + row, length)
+
+
 def _sparse_candidate_geometry(
-    cache, table, visible, candidates, topk, capacity, paged_mqa
+    cache,
+    table,
+    visible,
+    candidates,
+    topk,
+    capacity,
+    paged_mqa,
+    ordered_request_ids=None,
+    index_metadata=None,
 ):
     n, count = candidates.shape
+    if paged_mqa:
+        safe_table, clamped_ends, requests, _ = _cached_paged_mqa_inputs(
+            table, visible, cache.size(0), ordered_request_ids, index_metadata
+        )
+        validated = (
+            index_metadata.validated_candidates.get(
+                (candidates.data_ptr(), candidates.shape, candidates.stride())
+            )
+            if index_metadata is not None
+            and count == capacity
+            and candidates.is_contiguous()
+            else None
+        )
+        if (
+            validated is not None
+            and validated[2] == (table.data_ptr(), table.shape, table.stride())
+            and validated[3] == (visible.data_ptr(), visible.shape, visible.stride())
+        ):
+            _, block_counts, _, _ = validated
+            ends, live_rows = safe_table.new_empty((2, n)).unbind()
+            tile = 64
+            _sparse_validated_bounds[(triton.cdiv(n, tile),)](
+                candidates,
+                block_counts,
+                clamped_ends,
+                ends,
+                live_rows,
+                n,
+                capacity,
+                candidates.stride(0),
+                clamped_ends.stride(0),
+                block_counts.stride(0),
+                topk,
+                tile,
+            )
+            meta = deep_gemm.get_paged_sparse_mqa_logits_metadata(
+                ends, safe_table, requests, 64, candidates, torch.int8, 8
+            )
+            return candidates, None, None, ends, live_rows, meta
+        ordered = candidates.sort(dim=1).values.contiguous()
+        logical, indices = torch.empty(
+            (2, n, capacity), device=table.device, dtype=torch.int32
+        ).unbind()
+        ends, live_rows = safe_table.new_empty((2, n)).unbind()
+        _pack_sparse_candidate_blocks_real[(n,)](
+            ordered,
+            table,
+            visible,
+            logical,
+            indices,
+            ends,
+            live_rows,
+            count,
+            capacity,
+            ordered.stride(0),
+            *table.stride(),
+            table.size(1),
+            cache.size(0),
+            visible.stride(0),
+            topk,
+            triton.next_power_of_2(capacity),
+        )
+        meta = deep_gemm.get_paged_sparse_mqa_logits_metadata(
+            ends, safe_table, requests, 64, indices, torch.int8, 8
+        )
+        return logical, None, None, ends, live_rows, meta
     ordered = candidates.sort(dim=1).values.contiguous()
-    # The synthetic sparse page table maps each compact block to one page.
+    # The non-paged fallback gathers each compact block directly from cache.
     logical, pages, indices = torch.empty(
         (3, n, capacity), device=table.device, dtype=torch.int32
     ).unbind()
@@ -372,14 +612,7 @@ def _sparse_candidate_geometry(
         topk,
         triton.next_power_of_2(capacity),
     )
-    meta = (
-        deep_gemm.get_paged_sparse_mqa_logits_metadata(
-            contexts, pages, requests, 64, indices, torch.int8, 8
-        )
-        if paged_mqa
-        else None
-    )
-    return logical, pages, indices, ends, live_rows, meta
+    return logical, pages, indices, ends, live_rows, None
 
 
 def _deepselect_sparse(
@@ -394,6 +627,9 @@ def _deepselect_sparse(
     capacity,
     paged_mqa,
     index_metadata,
+    ordered_request_ids=None,
+    slots=None,
+    empty_block_counts=None,
 ):
     topk = rows.size(1)
     reuse = (
@@ -412,13 +648,30 @@ def _deepselect_sparse(
                 (t.data_ptr(), t.shape, t.stride())
                 for t in (table, visible, candidates)
             ),
+            (
+                None
+                if ordered_request_ids is None
+                else (
+                    ordered_request_ids.data_ptr(),
+                    ordered_request_ids.shape,
+                    ordered_request_ids.stride(),
+                )
+            ),
         )
         saved = index_metadata.sparse.get(key)
     else:
         saved = None
     if saved is None:
         geometry = _sparse_candidate_geometry(
-            cache, table, visible, candidates, topk, capacity, paged_mqa
+            cache,
+            table,
+            visible,
+            candidates,
+            topk,
+            capacity,
+            paged_mqa,
+            ordered_request_ids=ordered_request_ids,
+            index_metadata=index_metadata,
         )
         if reuse:
             # Keep the candidate view alive so its address cannot be recycled.
@@ -440,8 +693,10 @@ def _deepselect_sparse(
         rows.size(1),
         rows,
         lengths,
+        slots=slots,
         candidate_blocks=logical,
         candidate_counts=live_rows,
+        empty_block_counts=empty_block_counts,
     )
 
 
@@ -458,10 +713,12 @@ def _reindex(
     paged,
     prefill,
     index_metadata,
+    slots=None,
+    empty_block_counts=None,
 ):
     count = candidates.size(1)
     if not count:
-        return
+        return False
     # Paged sparse MQA takes a multiple of eight blocks (one 64-row page).
     capacity = (count + 7) // 8 * 8
     direct = paged and weights.size(1) <= 32
@@ -473,6 +730,14 @@ def _reindex(
         # Decode requires the same native selection contract in Full and Reindex.
         require_ascend_deep_select()
         use_deep_select = True
+    ordered_request_ids = (
+        index_metadata.source.acquire()[2]
+        if direct
+        and not prefill
+        and index_metadata is not None
+        and index_metadata.source is not None
+        else None
+    )
     offsets = None if use_deep_select else torch.arange(8, device=cache.device)
     for start in range(0, len(weights), tile):
         stop = min(start + tile, len(weights))
@@ -489,6 +754,17 @@ def _reindex(
                 capacity,
                 direct,
                 index_metadata,
+                ordered_request_ids=(
+                    None
+                    if ordered_request_ids is None
+                    else ordered_request_ids[start:stop]
+                ),
+                slots=None if slots is None else slots[start:stop],
+                empty_block_counts=(
+                    None
+                    if empty_block_counts is None
+                    else empty_block_counts[start:stop]
+                ),
             )
             continue
         end = visible[start:stop].clamp(0, table.size(1) * 64)
@@ -522,6 +798,7 @@ def _reindex(
             rows[start:stop],
             lengths[start:stop],
         )
+    return use_deep_select
 
 
 @triton.jit(
@@ -699,7 +976,9 @@ def _deepselect(
     )
 
 
-def _prepare_candidate_blocks(scores, ends, table, num_pages, alignment_bytes):
+def _prepare_candidate_blocks(
+    scores, ends, table, num_pages, alignment_bytes, row_has_hole=None
+):
     from tokenspeed_kernel.thirdparty.ascend.candidate_blocks import candidate_block_max
 
     rows, pages = table.shape
@@ -729,6 +1008,7 @@ def _prepare_candidate_blocks(scores, ends, table, num_pages, alignment_bytes):
         False,
         64,
         Latest=latest,
+        RowHasHole=row_has_hole,
     )
     candidate_block_max(
         scores[:, :width], ends.contiguous(), latest, maxima[:, :blocks], counts
@@ -737,15 +1017,39 @@ def _prepare_candidate_blocks(scores, ends, table, num_pages, alignment_bytes):
 
 
 def _select_visible_logits(
-    scores, ends, table, num_pages, topk, candidate_topk, out, slots=None
+    scores,
+    ends,
+    table,
+    num_pages,
+    topk,
+    candidate_topk,
+    out,
+    slots=None,
+    index_metadata=None,
+    visible=None,
+    row_has_hole=None,
 ):
     rows, counts, blocks, block_counts = out
     if candidate_topk:
         input_alignment, _ = deep_select_alignment()
         maxima, block_ends = _prepare_candidate_blocks(
-            scores, ends, table, num_pages, input_alignment
+            scores, ends, table, num_pages, input_alignment, row_has_hole=row_has_hole
         )
         _deepselect(maxima, block_ends, candidate_topk, blocks, block_counts)
+        if (
+            index_metadata is not None
+            and visible is not None
+            and blocks.is_contiguous()
+            and blocks.size(1) % 8 == 0
+        ):
+            index_metadata.validated_candidates[
+                (blocks.data_ptr(), blocks.shape, blocks.stride())
+            ] = (
+                blocks,
+                block_counts,
+                (table.data_ptr(), table.shape, table.stride()),
+                (visible.data_ptr(), visible.shape, visible.stride()),
+            )
     else:
         shards = min(8, triton.cdiv(table.size(1), 64))
         _mask_unselectable_pages[(len(ends), shards)](
@@ -759,6 +1063,7 @@ def _select_visible_logits(
             table.size(1),
             False,
             64,
+            RowHasHole=row_has_hole,
         )
     _deepselect(
         scores,
@@ -838,9 +1143,22 @@ def ascend_deep_gemm_dsv41_index_topk(
     # Full decode scores paged K in place. DeepSelect consumes those logits
     # under the same per-query visible bounds as dense prefill logits.
     native_dense = use_deep_select and paged and runs is not None
-    # Paged Full writes every output row, including empty rows and an empty
-    # candidate pool's count. Other paths may write only a prefix of each row.
-    if not (use_deep_select and paged):
+    paged_reindex = (
+        candidate_blocks is not None
+        and paged
+        and (runs is None or is_deep_select_available())
+        and blocks.size(1) == 0
+        and bool(
+            tokens
+            and width
+            and index_cache.size(0)
+            and candidate_blocks.size(1)
+            and weights.size(1) <= 32
+        )
+    )
+    # Paged Full and paged direct Reindex write every output row (including
+    # zeroing block_lengths for Reindex), so skip redundant pre-fill launches.
+    if not ((use_deep_select and paged) or paged_reindex):
         rows.fill_(-1)
         lengths.zero_()
         blocks.fill_(-1)
@@ -850,7 +1168,7 @@ def ascend_deep_gemm_dsv41_index_topk(
             slots.out.fill_(-1)
         return out
     if candidate_blocks is not None:
-        _reindex(
+        fused_slots = _reindex(
             index_q,
             weights,
             index_cache,
@@ -863,8 +1181,10 @@ def ascend_deep_gemm_dsv41_index_topk(
             paged,
             runs is not None,
             index_metadata,
+            slots=slots,
+            empty_block_counts=block_lengths if paged_reindex else None,
         )
-        if slots is not None:
+        if slots is not None and not fused_slots:
             write_global_slots(
                 rows,
                 slots.positions,
@@ -955,7 +1275,7 @@ def ascend_deep_gemm_dsv41_index_topk(
                 del scores
                 continue
             if paged_full:
-                safe_table, ends, requests = _paged_mqa_inputs(
+                safe_table, ends, requests, row_has_hole = _cached_paged_mqa_inputs(
                     page_table[start:stop],
                     visible_lens[start:stop],
                     index_cache.size(0),
@@ -964,10 +1284,10 @@ def ascend_deep_gemm_dsv41_index_topk(
                         if ordered_request_ids is None
                         else ordered_request_ids[start:stop]
                     ),
+                    index_metadata,
                 )
-                context = ends[:, None]
-                meta = deep_gemm.get_paged_mqa_logits_metadata(
-                    context, heads, indices=requests
+                context, meta = _cached_paged_mqa_meta(
+                    ends, heads, requests, index_metadata
                 )
                 scores = deep_gemm.fp8_fp4_paged_mqa_logits(
                     (q[0].unsqueeze(1), q[1]),
@@ -981,6 +1301,7 @@ def ascend_deep_gemm_dsv41_index_topk(
                     use_ascend_kv_layout=False,
                 )
             else:
+                row_has_hole = None
                 ends = visible_lens[start:stop].clamp(0, width).int().contiguous()
                 origins_tile = origins[start - base : stop - base]
                 scores = deep_gemm.fp8_fp4_mqa_logits(
@@ -997,6 +1318,9 @@ def ascend_deep_gemm_dsv41_index_topk(
                     candidate_topk,
                     tuple(t[start:stop] for t in out),
                     None if slots is None else slots[start:stop],
+                    index_metadata=index_metadata,
+                    visible=visible_lens[start:stop],
+                    row_has_hole=row_has_hole,
                 )
                 del scores
                 continue

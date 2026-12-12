@@ -69,6 +69,22 @@ def _verify_chain_greedy_torch(
 
     bs = batch_size
     n = num_draft_tokens
+    if candidates.device.type == "npu" and 1 <= n <= 1024 and bs > 0:
+        # Bypass the sampling-chain CUDA extension on NPU and avoid AICPU
+        # cumprod/argmax kernels in the PyTorch fallback.
+        from tokenspeed_kernel.ops.sampling.triton import verify_chain_greedy_triton
+
+        verify_chain_greedy_triton(
+            predicts,
+            accept_index,
+            accept_token_num,
+            candidates,
+            target_predict,
+            bs,
+            n,
+            active_mask=active_mask,
+        )
+        return
 
     # For i in 1..n-1: candidates[b, i] accepted iff it equals target_predict[b, i-1].
     # Accepted prefix length per row = longest-leading-1s of the match array.

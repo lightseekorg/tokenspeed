@@ -2526,11 +2526,15 @@ def _prefill_indices(
     )
 
 
-def selection_table(positions, requests, table, ratio):
+def selection_table(
+    positions, requests, table, ratio, *, active_only: bool | None = None
+):
     """Gather indexer page rows and visible lengths for logical queries [N].
 
     Returns int32 table[N,table_width] with null/invalid request entries -1,
     and int32 visible lengths[N]. ratio is raw tokens per global cache row.
+    When active_only is True, only page columns covering [0, visible_len) are
+    guaranteed to be populated.
     """
     if not positions.is_cuda and not (
         positions.device.type == "npu" and current_platform().is_ascend_950
@@ -2552,7 +2556,9 @@ def selection_table(positions, requests, table, ratio):
                 )
             )
         return out, ((positions + 1).clamp_min(0) // ratio).to(torch.int32)
-    return _kernel("selection_table", positions)(positions, requests, table, ratio)
+    return _kernel("selection_table", positions)(
+        positions, requests, table, ratio, active_only=active_only
+    )
 
 
 def prefill_addresses(

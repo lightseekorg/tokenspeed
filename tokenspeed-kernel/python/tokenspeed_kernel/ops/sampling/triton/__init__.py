@@ -49,9 +49,12 @@ from tokenspeed_kernel.ops.sampling.triton.draft_tree import (
 )
 from tokenspeed_kernel.ops.sampling.triton.dspark_block import (
     dspark_block_candidate_tiles,
+    dspark_block_greedy_ascend,
+    dspark_block_greedy_ascend_supported,
     dspark_block_greedy_resolve,
     dspark_block_greedy_step,
     dspark_markov_shard_logits,
+    verify_chain_greedy_triton,
 )
 from tokenspeed_kernel.ops.sampling.triton.dspark_markov import (
     DsparkMarkovSampleWorkspace,
@@ -132,9 +135,12 @@ __all__ = [
     "domino_start_streams",
     "domino_take_best",
     "dspark_block_candidate_tiles",
+    "dspark_block_greedy_ascend",
+    "dspark_block_greedy_ascend_supported",
     "dspark_block_greedy_resolve",
     "dspark_block_greedy_step",
     "dspark_markov_shard_logits",
+    "verify_chain_greedy_triton",
     "DsparkMarkovSampleWorkspace",
     "dspark_markov_sample_workspace",
     "triton_dspark_markov_softmax",

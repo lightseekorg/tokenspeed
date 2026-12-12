@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
@@ -1630,7 +1631,20 @@ class DeepseekV41DSpark(BaseDrafter):
             draft_ctx,
             confidence_hidden_out=capture,
         )
-        local_logits = self.model.local_base_logits(draft_hidden, self.lm_head.weight)
+        step_major = (
+            self._sampled_workspace is None
+            and draft_hidden.device.type == "npu"
+            and current_platform().is_ascend_950
+            and int(self.draft_model.mapping.attn.tp_size) == 1
+        )
+        logits_input = (
+            draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
+        )
+        local_logits = self.model.local_base_logits(logits_input, self.lm_head.weight)
+        if step_major:
+            # Keep [batch, block, vocab] shape while each [:, step, :] slice is
+            # contiguous [batch, vocab] for zero-copy DeepGEMM + argmax.
+            local_logits = local_logits.transpose(0, 1)
         # The greedy step's shard offsets come from the Markov projection, so
         # the target head's logits must span its local vocabulary.
         markov_vocab = int(self.model.markov_projection.num_embeddings_per_partition)
@@ -1651,6 +1665,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 self.candidates,
                 self.partials,
                 next_tokens[num_extends:, 1:],
+                mutate_logits=True,
             )
         else:
             slots = self.input_buffers.req_pool_indices_buf[num_extends : base_ctx.bs]

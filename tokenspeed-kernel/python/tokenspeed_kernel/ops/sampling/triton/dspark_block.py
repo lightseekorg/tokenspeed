@@ -42,13 +42,18 @@ logits' dtype, then its sum with the base logits.
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import current_platform
 
 __all__ = [
     "dspark_block_candidate_tiles",
+    "dspark_block_greedy_ascend_supported",
+    "dspark_block_greedy_ascend",
     "dspark_block_greedy_resolve",
     "dspark_block_greedy_step",
     "dspark_markov_shard_logits",
+    "verify_chain_greedy_triton",
 ]
 
 _INT64_MIN = tl.constexpr(-(1 << 63))
@@ -411,6 +416,173 @@ def dspark_block_greedy_resolve(
         N_TILES=n_tiles,
         N_TILES_PAD=triton.next_power_of_2(n_tiles),
         num_warps=4,
+    )
+
+
+def dspark_block_greedy_ascend_supported(
+    base_logits: torch.Tensor,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    num_valid: int,
+    tp_size: int,
+) -> bool:
+    """Whether Ascend 950 DeepGEMM BF16 accumulation can run the greedy walk."""
+    return (
+        tp_size == 1
+        and base_logits.device.type == "npu"
+        and current_platform().is_ascend_950
+        and has_optional_package("deep_gemm")
+        and base_logits.ndim == 3
+        and base_logits.dtype == torch.float32
+        and base_logits.stride(2) == 1
+        and base_logits.stride(0) % 32 == 0
+        and embedding.ndim == 2
+        and projection.ndim == 2
+        and embedding.dtype == torch.bfloat16
+        and projection.dtype == torch.bfloat16
+        and embedding.is_contiguous()
+        and projection.is_contiguous()
+        and num_valid > 0
+        and num_valid <= base_logits.shape[2]
+        and num_valid <= projection.shape[0]
+        and num_valid % 32 == 0
+        and embedding.shape[1] == projection.shape[1]
+        and embedding.shape[1] % 64 == 0
+    )
+
+
+def dspark_block_greedy_ascend(
+    base_logits: torch.Tensor,
+    anchor_ids: torch.Tensor,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    vocab_start: int,
+    num_valid: int,
+    output: torch.Tensor,
+    *,
+    mutate_logits: bool = False,
+) -> None:
+    """Run TP1 greedy DSpark block sampling via Ascend DeepGEMM BF16 accumulation."""
+    from tokenspeed_kernel_npu.ops.fp8_projection import ascend_deepgemm_bf16_add_fp32
+
+    rows, block, _ = base_logits.shape
+    _check_output_column(output, rows, block)
+    if rows == 0:
+        return
+    vocab_size = embedding.shape[0]
+    proj_slice = projection[:num_valid]
+    previous_idx = anchor_ids.clamp(0, vocab_size - 1).to(torch.int64)
+    for step in range(block):
+        bigram = embedding.index_select(0, previous_idx)
+        step_logits = base_logits[:, step, :num_valid]
+        if not mutate_logits:
+            step_logits = step_logits.clone()
+        ascend_deepgemm_bf16_add_fp32(bigram, proj_slice, step_logits)
+        winner = torch.argmax(step_logits, dim=-1)
+        if vocab_start:
+            winner = winner + vocab_start
+        output[:, step].copy_(winner)
+        if step + 1 < block:
+            previous_idx = (
+                winner
+                if vocab_start == 0 and num_valid <= vocab_size
+                else winner.clamp(0, vocab_size - 1)
+            )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "BS",
+        "N",
+        "C0",
+        "C1",
+        "T0",
+        "T1",
+        "P0",
+        "AI0",
+        "AI1",
+        "AN0",
+        "AM0",
+    ]
+)
+def _verify_chain_greedy_triton_kernel(
+    Predicts,
+    AcceptIndex,
+    AcceptNum,
+    Candidates,
+    TargetPredict,
+    ActiveMask,
+    BS,
+    N,
+    C0,
+    C1,
+    T0,
+    T1,
+    P0,
+    AI0,
+    AI1,
+    AN0,
+    AM0,
+    HAS_MASK: tl.constexpr,
+    TILE_N: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    in_bs = b < BS
+    if HAS_MASK:
+        active = in_bs & (tl.load(ActiveMask + b * AM0, mask=in_bs, other=0) != 0)
+    else:
+        active = in_bs
+    j = tl.arange(0, TILE_N)
+    in_n = (j < N) & active
+    t = tl.load(TargetPredict + b * T0 + j * T1, mask=in_n, other=0).to(tl.int32)
+    c_next = tl.load(
+        Candidates + b * C0 + (j + 1) * C1, mask=(j < (N - 1)) & active, other=-1
+    ).to(tl.int32)
+    is_mismatch = (j < (N - 1)) & (c_next != t)
+    prefix_mismatch = tl.cumsum(is_mismatch.to(tl.int32), 0)
+    leading = (j < (N - 1)) & (prefix_mismatch == 0)
+    num_accepted = tl.sum(leading.to(tl.int32), 0)
+    flat = b * N + j.to(tl.int64)
+    tl.store(Predicts + flat * P0, t, mask=in_n)
+    idx_val = tl.where(j <= num_accepted, flat.to(tl.int32), -1)
+    tl.store(AcceptIndex + b * AI0 + j * AI1, idx_val, mask=in_n)
+    tl.store(AcceptNum + b * AN0, num_accepted, mask=active)
+
+
+def verify_chain_greedy_triton(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    target_predict: torch.Tensor,
+    batch_size: int,
+    num_draft_tokens: int,
+    active_mask: torch.Tensor | None = None,
+) -> None:
+    """Verify greedy draft chains in one Triton pass (avoids AICPU ops on NPU)."""
+    if batch_size <= 0 or num_draft_tokens <= 0:
+        return
+    tile_n = max(4, triton.next_power_of_2(num_draft_tokens))
+    _verify_chain_greedy_triton_kernel[(batch_size,)](
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        target_predict,
+        active_mask if active_mask is not None else candidates,
+        batch_size,
+        num_draft_tokens,
+        candidates.stride(0),
+        candidates.stride(1),
+        target_predict.stride(0),
+        target_predict.stride(1),
+        predicts.stride(0),
+        accept_index.stride(0),
+        accept_index.stride(1),
+        accept_token_num.stride(0),
+        active_mask.stride(0) if active_mask is not None else 0,
+        HAS_MASK=active_mask is not None,
+        TILE_N=tile_n,
     )
 
 
