@@ -459,9 +459,9 @@ def _slot_rows(cache: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_extend_warmup_compiles_the_context_write_into_slot_0():
+def test_extend_warmup_compiles_the_context_write_with_null_slots():
     """The extend warmup runs an extend's per-layer K/V write, whose K norm
-    is at head width, and lands every row in the dummy slot 0."""
+    is at head width, while leaving the reserved dummy slot untouched."""
     from test.runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool
 
     from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
@@ -502,16 +502,15 @@ def test_extend_warmup_compiles_the_context_write_into_slot_0():
     drafter.warmup_extend(64)
     torch.cuda.synchronize()
     for cache in (key, value):
-        assert (_slot_rows(cache)[1:] == 7).all()
-        assert (_slot_rows(cache)[0] == 0).all()
+        assert (_slot_rows(cache) == 7).all()
 
     taps = torch.randn(48, model.context_in_features, device=device)
     positions = torch.arange(48, device=device)
-    slots = torch.arange(1, 49, dtype=torch.int32, device=device)
+    slots = torch.arange(128, 176, dtype=torch.int32, device=device)
     with _kernel_test_utils().assert_no_cute_compile():
         drafter._write_native_cache(taps, positions, slots)
         torch.cuda.synchronize()
-    assert (_slot_rows(key)[1:49] != 7).all()
+    assert (_slot_rows(key)[128:176] != 7).all()
 
 
 def _warmup_worker(rank, world_size, port, error_dict):

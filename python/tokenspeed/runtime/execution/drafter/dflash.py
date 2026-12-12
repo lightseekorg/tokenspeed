@@ -1123,8 +1123,8 @@ class DFlash(BaseDrafter):
 
     def warmup_extend(self, num_tokens: int) -> None:
         """Write the context of ``num_tokens`` rows of zero taps, as an extend
-        does (``_write_native_cache``), all into slot 0, the dummy slot padded
-        rows write to. The projection ends in a column all-gather over the
+        does (``_write_native_cache``), with slot 0 destinations, which paged
+        writers skip. The projection ends in a column all-gather over the
         attention TP group, and the per-layer K/V write runs kernels such as
         the K norm at head width; a decode warmup whose context write takes
         the draft monokernels or the fused write reaches neither. Warm both
@@ -1650,6 +1650,7 @@ class DFlash(BaseDrafter):
             self._fused_kv_num_kv_heads,
             self._fused_kv_head_dim,
             self._fused_kv_rotary_dim,
+            skip_zero_slot=True,
         )
 
     @staticmethod

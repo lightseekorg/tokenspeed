@@ -493,7 +493,12 @@ from one first bound to that pool:
 `bs` is the request count being prepared (the padded graph batch under
 replay); `actual_bs` is the live-request count. Requests in `[actual_bs, bs)`
 are padding and must resolve to the null page 0 / dummy slot so they never
-touch a live request's cache. Eager passes `bs == actual_bs` (unpadded — no
+touch a live request's cache. Native MHA and fused DFlash KV stores skip
+these slot-0 destinations rather than racing distinct padded rows onto the
+null page. Standalone KV scatter keeps zero-based destinations unless the
+caller explicitly selects the reserved-zero policy; negative slots are always
+skipped. Live-row arithmetic is unchanged in every numerical envelope.
+Eager passes `bs == actual_bs` (unpadded — no
 wasted FLOPs);
 `actual_bs == 0` is the idle replay. Eager idle bypasses the wrapper entirely
 (`execute_idle_forward` calls `model_runner.forward(IDLE)` directly). With a
@@ -1849,7 +1854,8 @@ clears the initial metadata tensor defaults in FlashInfer's single-query plan
 in place. Each launch passes the current logical candidates and row layout to
 the initialized plan.
 
-BF16 and FP8 QSA padding writes land in slot 0 and may contain NaN/Inf.
+Native BF16 QSA padding stores skip slot 0. FP8 QSA padding writes
+can still land in slot 0 and may contain NaN/Inf.
 The FP4 writer masks slot 0. FA2 and the direct-slot
 CuTe kernel read invalid candidates from the zero-initialized slot 1 of the
 reserved null page. TMA gather masks the entire null page before scoring.

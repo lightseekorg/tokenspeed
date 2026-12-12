@@ -237,7 +237,7 @@ class _WritePool:
     """Per-layer ``[pages, page, heads, dim]`` K and V planes that the stacked
     scatter and the per-layer ``set_kv_buffer`` both write, as the paged pool does."""
 
-    PAGES = 4
+    PAGES = 5
 
     def __init__(self, layers: int):
         shape = (self.PAGES, 128, KV_HEADS, HEAD_DIM)
@@ -263,7 +263,12 @@ class _WritePool:
         from tokenspeed_kernel.ops.kvcache.triton import store_kv_cache
 
         store_kv_cache(
-            cache_k, cache_v, self.k[layer.layer_id], self.v[layer.layer_id], loc
+            cache_k,
+            cache_v,
+            self.k[layer.layer_id],
+            self.v[layer.layer_id],
+            loc,
+            skip_zero_slot=True,
         )
 
 
@@ -283,16 +288,17 @@ def _written_rows(drafter: DFlash, count: int, *, decode_only: bool):
         device="cuda",
         dtype=torch.bfloat16,
     )
-    # Positions inside one page of the pool and distinct, so every row is its own slot.
+    # Positions and slots are distinct; page 0 remains reserved for padding.
     positions = torch.arange(count, device="cuda", dtype=torch.int64) + 5
-    slots = torch.arange(count, device="cuda", dtype=torch.int64)
+    slots = torch.arange(count, device="cuda", dtype=torch.int64) + 128
     model = drafter.draft_model_runner.model
     # Hand both writes the same projected context rows: only the K|V write differs.
     model.project_target_hidden = lambda _taps: rows
     drafter._write_native_cache(taps, positions, slots, decode_only=decode_only)
-    # [layers, pages * page rows, heads, dim]: every row written, not only page 0.
-    flat = (
-        lambda planes: torch.stack(planes).flatten(1, 2)[:, :count].clone()
+    # [layers, pages * page rows, heads, dim]: gather only the live pages.
+    assert all(torch.count_nonzero(p[0]) == 0 for p in pool.k + pool.v)
+    flat = lambda planes: (
+        torch.stack(planes).flatten(1, 2)[:, 128 : 128 + count].clone()
     )  # noqa: E731
     return flat(pool.k), flat(pool.v)
 

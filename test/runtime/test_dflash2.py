@@ -28,6 +28,7 @@ from unittest import mock
 import pytest
 import torch
 from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path
+from tokenspeed_kernel.platform import current_platform
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
@@ -469,7 +470,11 @@ def test_only_the_documented_backends_apply_per_layer_sliding_windows() -> None:
         if _get_backend_cls(name, arch).supports_layer_sliding_window
     }
 
-    assert claiming == _WINDOW_AWARE_BACKENDS & set(_BACKEND_REGISTRY)
+    expected = _WINDOW_AWARE_BACKENDS & set(_BACKEND_REGISTRY)
+    if current_platform().is_npu:
+        # Ascend MLA does not implement per-layer sliding-window attention.
+        expected -= {"tokenspeed_mla"}
+    assert claiming == expected
 
 
 def test_a_sliding_window_draft_rejects_a_backend_that_drops_the_window() -> None:
