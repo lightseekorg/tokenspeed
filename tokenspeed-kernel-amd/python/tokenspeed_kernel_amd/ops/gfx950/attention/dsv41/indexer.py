@@ -1064,7 +1064,7 @@ def _group_second_half(heads, weight, partial):
 
 
 @gluon.jit
-def _group_block_max(scores, block_max, base, vis, positions, live):
+def _group_block_max(scores, block_max, base, vis, positions, live, MASKED: gl.constexpr):  # fmt: skip
     # The tile's 8 block maxima (lane L holds key L), the newest finite block
     # +inf, stored by each block's first lane at the row's maxima from base / 8:
     # one store instruction a row, as the scorer's vmcnt waits count (a buffer
@@ -1088,13 +1088,23 @@ def _group_block_max(scores, block_max, base, vis, positions, live):
         pack=1,
     )
     block = positions // 8
-    m = gl.where((block == (vis - 1) // 8) & (m > -float("inf")), float("inf"), m)
-    gl.amd.cdna4.buffer_store(
-        stored_value=m,
-        ptr=block_max + base // 8,
-        offsets=block,
-        mask=live & (positions % 8 == 0) & (block < (vis + 7) // 8),
-    )
+    if MASKED:
+        m = gl.where((block == (vis - 1) // 8) & (m > -float("inf")), float("inf"), m)
+        gl.amd.cdna4.buffer_store(
+            stored_value=m,
+            ptr=block_max + base // 8,
+            offsets=block,
+            mask=live & (positions % 8 == 0) & (block < (vis + 7) // 8),
+        )
+    else:
+        # A tile below every row's last visible key (all rows live): whole
+        # blocks, none the newest.
+        gl.amd.cdna4.buffer_store(
+            stored_value=m,
+            ptr=block_max + base // 8,
+            offsets=block,
+            mask=positions % 8 == 0,
+        )
 
 
 @gluon.jit
@@ -1107,8 +1117,11 @@ def _group_store(s0, s1, ok, logits, base, live, vis, positions, width, bm, MASK
         gl.reshape(gl.sum(x, axis=0), [_GROUP_TILE]), gl.SliceLayout(0, _GROUP_OUT)
     )
     if BLOCK_MAX:
-        stored = gl.where(ok & (positions < vis), scores, -float("inf"))
-        _group_block_max(stored, bm, base, vis, positions, live)
+        if MASKED:
+            stored = gl.where(ok & (positions < vis), scores, -float("inf"))
+        else:
+            stored = gl.where(ok, scores, -float("inf"))
+        _group_block_max(stored, bm, base, vis, positions, live, MASKED)
     if MASKED:
         bound = gl.minimum((vis + 7) // 8 * 8, width)
         gl.store(
@@ -1285,8 +1298,8 @@ def _group_reach(group, live):
 
 @gluon.jit
 def _group_full(group, live):
-    # Columns below every row's visible end (tiles there need no masks); 0
-    # unless the run covers the whole group.
+    # Columns below every row's visible end (tiles ending before it need no
+    # masks and hold no newest block); 0 unless the run covers the whole group.
     whole = live[0] & live[1] & live[2] & live[3] & live[4] & live[5]
     vmin = gl.minimum(
         gl.minimum(
@@ -1641,7 +1654,7 @@ def gluon_dsv41_index_grouped_gfx950(
                                 # unmasked tile, that tile's 6 buffer stores (12 with the
                                 # block maxima). wait_group counts only the copies, so it
                                 # would wait for the stores.
-                                if (i > 0) & ((start + i) * _GROUP_TILE <= full):
+                                if (i > 0) & ((start + i) * _GROUP_TILE < full):
                                     lanes = _group_wait_vmcnt(
                                         columns, 11 + 6 * BLOCK_MAX
                                     )
@@ -1663,7 +1676,7 @@ def gluon_dsv41_index_grouped_gfx950(
                                 keys = _KeyTile.load(
                                     stage_values, stage_scales, dot_b, b_item
                                 )
-                                if (start + i + 1) * _GROUP_TILE <= full:
+                                if (start + i + 1) * _GROUP_TILE < full:
                                     _group_tile(
                                         group, keys, live, ok, logits, positions,
                                         width, block_max, mfma, False, BLOCK_MAX,
