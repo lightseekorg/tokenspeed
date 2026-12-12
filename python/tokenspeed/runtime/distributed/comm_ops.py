@@ -470,6 +470,14 @@ def all_reduce_mhc_norm(
     )
 
 
+def defers_all_reduce_to_mhc_post() -> bool:
+    """Whether a deferred producer all-reduce completes in all_reduce_mhc_post.
+
+    See ``CommBackend.defers_all_reduce_to_mhc_post``.
+    """
+    return get_global_backend().defers_all_reduce_to_mhc_post()
+
+
 def supports_all_reduce_mhc_post(x: torch.Tensor, group: Group) -> bool:
     """Select all_reduce_mhc_post before scheduling the producer's all-reduce.
 

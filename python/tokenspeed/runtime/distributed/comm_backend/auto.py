@@ -570,6 +570,11 @@ class AutoBackend(CommBackend):
             x, residual, post, comb, pre, weight, eps, group
         )
 
+    def defers_all_reduce_to_mhc_post(self) -> bool:
+        # The AMD fusion is Iris's all-reduce + mHC post; CUDA's is TRT-LLM's
+        # all-reduce + mHC post + norm.
+        return current_platform().is_amd
+
     def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
         """Admit Iris's fused all-reduce and mHC post where all_reduce_mhc_post runs it."""
         return (

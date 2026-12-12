@@ -378,13 +378,24 @@ class CommBackend(ABC):
 
         return False
 
+    def defers_all_reduce_to_mhc_post(self) -> bool:
+        """Whether a deferred producer all-reduce completes in all_reduce_mhc_post.
+
+        Such a backend fuses the reduction with the mHC post alone, and the
+        consumer computes its own input; otherwise all_reduce_mhc_norm fuses
+        the post and the consumer's input norm.
+        """
+        return False
+
     def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
         """Whether ``all_reduce_mhc_post`` fuses a producer output shaped like ``x``.
 
         Selects fusion before the producer runs: ``x`` describes the
         anticipated [T, H] BF16 output, in producer-direct or ordinary memory.
-        Depends on the spec, the group and prepared state only, so every rank
-        agrees.
+        The answer depends on that spec, the group, the backend configuration
+        (platform, routing, deterministic and batch-invariant collectives) and
+        the prepared state. The configuration must stay fixed and alike on
+        every rank until the fused operation runs, so every rank agrees.
         """
         return False
 

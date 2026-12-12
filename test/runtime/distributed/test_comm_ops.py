@@ -96,6 +96,17 @@ class TestAutoBackendTopology:
         backend._rsag.all_reduce.assert_not_called()
         backend._iris.all_reduce.assert_not_called()
 
+    class _IrisPost:
+        """A one-rank Iris stand-in: its fused result is the mHC post itself."""
+
+        def supports_all_reduce_mhc_post(self, x, group):
+            return x.shape[-1] % 128 == 0
+
+        def all_reduce_mhc_post(self, tensor, residual, post, comb, group, addend):
+            partial = tensor if addend is None else tensor + addend
+            mixed = torch.einsum("tij,tih->tjh", comb, residual)
+            return post.unsqueeze(-1) * partial.unsqueeze(-2) + mixed
+
     @pytest.mark.parametrize("amd", [False, True])
     @pytest.mark.parametrize("deterministic", [False, True])
     def test_mhc_post_fusion_follows_the_iris_route(
@@ -114,24 +125,28 @@ class TestAutoBackendTopology:
         )
         monkeypatch.setattr(backend, "route", lambda *args: auto.Route.TIERED)
         monkeypatch.setattr(backend, "_iris_maps_world", lambda: True)
-        x = torch.empty(72, 5120, dtype=torch.bfloat16)
+        backend._iris = self._IrisPost()
         group = (0, 1, 2, 3)
-        supported = backend.supports_all_reduce_mhc_post(x, group)
-        if amd and not deterministic:
-            assert supported is backend._iris.supports_all_reduce_mhc_post.return_value
-            backend._iris.supports_all_reduce_mhc_post.assert_called_once_with(x, group)
-        else:
-            assert supported is False
-            backend._iris.supports_all_reduce_mhc_post.assert_not_called()
-        args = (x, Mock(), Mock(), Mock(), group)
-        addend = Mock()
-        result = backend.all_reduce_mhc_post(*args, addend)
+        assert backend.defers_all_reduce_to_mhc_post() is amd
+        admitted = amd and not deterministic
+        assert backend.supports_all_reduce_mhc_post(torch.empty(3, 256), group) is (
+            admitted
+        )
+        # Iris's own answer stands where routing admits it.
+        assert backend.supports_all_reduce_mhc_post(torch.empty(3, 200), group) is False
+        generator = torch.Generator().manual_seed(0)
+        x, addend = torch.randn(2, 3, 256, generator=generator)
+        residual = torch.randn(3, 4, 256, generator=generator)
+        post = torch.rand(3, 4, generator=generator)
+        comb = torch.rand(3, 4, 4, generator=generator)
+        result = backend.all_reduce_mhc_post(x, residual, post, comb, group, addend)
         if amd:
-            assert result is backend._iris.all_reduce_mhc_post.return_value
-            backend._iris.all_reduce_mhc_post.assert_called_once_with(*args, addend)
+            expected = post.unsqueeze(-1) * (x + addend).unsqueeze(-2) + (
+                comb.unsqueeze(-1) * residual.unsqueeze(-2)
+            ).sum(-3)
+            torch.testing.assert_close(result, expected)
         else:
             assert result is None
-            backend._iris.all_reduce_mhc_post.assert_not_called()
 
     def test_group_spans_nodes(self, backend):
         assert not backend._group_spans_nodes((0, 1, 2, 3))

@@ -142,6 +142,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_reduce_mhc_norm,
     all_reduce_mhc_post,
     can_acquire_all_reduce_outputs,
+    defers_all_reduce_to_mhc_post,
     supports_all_reduce_mhc_norm,
     supports_all_reduce_mhc_post,
     token_all_gather_rows,
@@ -3711,13 +3712,15 @@ class V41HCPost:
     def finish(self, residual: torch.Tensor) -> torch.Tensor:
         """Materialize the HC stream at a stage end or before Engram.
 
-        On AMD a deferred reduction runs here, fused with the post
+        Where the backend defers a reduction to all_reduce_mhc_post
+        (defers_all_reduce_to_mhc_post), it runs here, fused with the post
         (all_reduce_mhc_post, admitted by supports_all_reduce_mhc_post).
         """
         if self.reduce_group is None:
             return v41_hc_post(self.x, residual, self.post, self.comb)
-        # CUDA boundaries prohibit deferral before the producer is run.
-        if not _v41_reduces_in_post():
+        # all_reduce_mhc_norm boundaries prohibit deferral before the producer
+        # is run.
+        if not defers_all_reduce_to_mhc_post():
             raise RuntimeError("HC post with a deferred reduction cannot be finished")
         reduced = all_reduce_mhc_post(
             self.x,
@@ -3793,20 +3796,16 @@ def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) 
         residual.record_stream(fork.aux_stream)
 
 
-def _v41_reduces_in_post() -> bool:
-    """Whether a deferred reduction fuses into the HC post alone (AMD)."""
-    return current_platform().is_amd
-
-
 def _v41_supports_reduce_fusion(
     x: torch.Tensor, norm_weight: torch.Tensor, group: Group
 ) -> bool:
     """Whether the consumer's HC join can take the producer's all-reduce.
 
-    CUDA fuses the post and the next input norm (all_reduce_mhc_norm); AMD
-    fuses the post (all_reduce_mhc_post) and the consumer computes its input.
+    The backend fuses the post and the next input norm (all_reduce_mhc_norm),
+    or the post alone (all_reduce_mhc_post) and the consumer computes its
+    input (defers_all_reduce_to_mhc_post).
     """
-    if _v41_reduces_in_post():
+    if defers_all_reduce_to_mhc_post():
         return supports_all_reduce_mhc_post(x, group)
     return supports_all_reduce_mhc_norm(x, norm_weight, group)
 
@@ -3845,7 +3844,7 @@ def _v41_hc_post_pre(
         return residual, None, None, None
     if isinstance(pending, V41HCJoined):
         return residual, pending.x, (pending.pre, pending.post, pending.comb), None
-    if pending.reduce_group is not None and _v41_reduces_in_post():
+    if pending.reduce_group is not None and defers_all_reduce_to_mhc_post():
         return pending.finish(residual), None, None, None
     if pending.reduce_group is not None:
         residual, x = all_reduce_mhc_norm(
@@ -4748,7 +4747,7 @@ class DeepseekV41DecoderLayer(nn.Module):
 
         Returns:
             The MoE output. With a deferred reduction that fuses into the HC
-            post (_v41_reduces_in_post), a layer with a shared expert returns
+            post (defers_all_reduce_to_mhc_post), a layer with a shared expert returns
             the unreduced ``(routed, shared)`` instead, which that reduction
             adds itself.
         """
@@ -4802,7 +4801,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             target = _all_reduce_output(
                 tuple(x.shape), x, self.comm_manager.mapping.moe.tp_ep_group
             )
-        if defer_reduce and all_reduced and _v41_reduces_in_post():
+        if defer_reduce and all_reduced and defers_all_reduce_to_mhc_post():
             # The deferred fused reduction reads the routed and shared outputs
             # and adds them itself (V41HCPost.addend). Expert-owned
             # communication (MegaMoE) returned above, so forward_normal runs.

@@ -3243,8 +3243,26 @@ class ProducerLamportTwoShot:
     ) -> None:
         """Reduce ``numel`` elements of ``input`` (plus ``addend``) into ``output``.
 
-        With ``mhc`` = (residual [T, 4, H], post [T, 4], comb [T, 4, 4]),
-        ``output`` receives the new residual streams instead of the sum.
+        Collective: every rank calls it with the same ``numel`` and operand
+        shapes.
+
+        Args:
+            input: Contiguous BF16 partial of at least ``numel`` elements, in
+                ordinary or producer-direct memory; read locally.
+            output: Contiguous BF16 result: ``numel`` elements of the sum, or
+                with ``mhc`` the new residual streams [T, 4, H].
+            numel: Payload elements, T x H with ``mhc``. Must satisfy can_run:
+                whole TILE-element tiles per rank within the capacity.
+            addend: Optional contiguous BF16 second term with ``input``'s
+                layout; the partial is input + addend, rounded as a BF16 add.
+            mhc: Optional (residual, post, comb): contiguous BF16 residual
+                [T, 4, H] with H a multiple of TILE, FP32 post [T, 4] and FP32
+                comb [T, 4 input, 4 output]. ``output`` then receives the hc=4
+                mHC post of the sum (gluon_mhc_post_gfx950's arithmetic)
+                instead of the sum.
+
+        Raises:
+            ValueError: When can_run refuses ``numel``.
         """
         if not self.can_run(numel):
             raise ValueError(
