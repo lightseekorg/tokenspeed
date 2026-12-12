@@ -709,7 +709,10 @@ class DeepseekV4MoE(nn.Module):
         ``split_shared`` the routed and shared outputs return unsummed, as
         ``(routed, shared)``, for a reduction that adds them itself; a layer
         without a separate shared output returns its single tensor.
+        ``split_shared`` and ``out`` are mutually exclusive.
         """
+        if split_shared and out is not None:
+            raise ValueError("split_shared returns the MoE outputs without out")
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return hidden_states if out is None else out.copy_(hidden_states)
         with nvtx_range("moe_select_experts"):

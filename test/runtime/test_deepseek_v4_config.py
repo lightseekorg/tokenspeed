@@ -601,6 +601,10 @@ class TestDeepseekV4Config:
         routed, shared = moe.forward_normal(hidden_states, input_ids, 2, 2, True)
         torch.testing.assert_close(routed, hidden_states * 2, atol=0, rtol=0)
         torch.testing.assert_close(shared, hidden_states + 3, atol=0, rtol=0)
+        with pytest.raises(ValueError, match="without out"):
+            moe.forward_normal(
+                hidden_states, input_ids, 2, 2, True, torch.empty_like(hidden_states)
+            )
         moe.shared_experts = None
         torch.testing.assert_close(
             moe.forward_normal(hidden_states, input_ids, 2, 2, True),

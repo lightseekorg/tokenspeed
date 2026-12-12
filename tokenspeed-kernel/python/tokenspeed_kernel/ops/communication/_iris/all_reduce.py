@@ -2937,9 +2937,9 @@ def _iris_lamport_twoshot_mhc_post_load(
     Returns the four FP32 input streams, the four post weights and the
     sixteen comb weights (input-major).
     """
-    token = first // HIDDEN
+    token = (first // HIDDEN).to(gl.int64)
     column = first % HIDDEN + offsets
-    base = token.to(gl.int64) * (4 * HIDDEN)
+    base = token * (4 * HIDDEN)
     streams = ()
     for i in gl.static_range(4):
         streams += (
@@ -2972,9 +2972,9 @@ def _iris_lamport_twoshot_mhc_post_store(
     input streams 0..3.
     """
     streams, weights, combs = operands
-    token = first // HIDDEN
+    token = (first // HIDDEN).to(gl.int64)
     column = first % HIDDEN + offsets
-    base = token.to(gl.int64) * (4 * HIDDEN)
+    base = token * (4 * HIDDEN)
     x = values.to(gl.float32)
     for j in gl.static_range(4):
         value = weights[j] * x
