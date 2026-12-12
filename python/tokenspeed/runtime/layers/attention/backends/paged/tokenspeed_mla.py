@@ -441,9 +441,12 @@ class CuteDSLMLABackend(PagedMLABackend):
     def init_cuda_graph_state(self, max_bs: int) -> None:
         super().init_cuda_graph_state(max_bs)
         # These rows also belong to the initialization lifecycle, not a graph
-        # capture's allocation pool. Reinitialization must replace them too.
+        # capture's allocation pool. Reinitialization must replace them too,
+        # and eager init avoids lazy allocation inside torch.inference_mode().
         self._block_page_table_buf = None
         self._block_seq_lens_buf = None
+        if self.block_decode_active:
+            self._init_block_row_buffers()
         self._decode_split_kvs_buf = torch.ones(
             max_bs, dtype=torch.int32, device=self.device
         )
@@ -465,7 +468,6 @@ class CuteDSLMLABackend(PagedMLABackend):
         if self._dcp is None:
             return
         if self.block_decode_active:
-            self._ensure_block_row_buffers()
             table, lengths = self._block_page_table_buf, self._block_seq_lens_buf
         else:
             table, lengths = self.page_table_buf, self.seq_lens_buf
@@ -493,14 +495,13 @@ class CuteDSLMLABackend(PagedMLABackend):
             )
         self._refresh_split_kvs(self.seq_lens_buf[: seq_lens.shape[0]], q_len)
 
-    def _ensure_block_row_buffers(self) -> None:
-        """Resident per-request rows behind the block entries, sized once.
+    def _init_block_row_buffers(self) -> None:
+        """Allocate resident per-request rows behind the block entries.
 
-        Allocated against the graph buffers' capacity so a captured graph
-        records a block that outlives it.
+        Sized against the graph buffers' capacity during ``init_cuda_graph_state``
+        so a captured graph records storage that outlives capture and never
+        allocates inside ``torch.inference_mode()``.
         """
-        if self._block_page_table_buf is not None:
-            return
         max_bs = self.page_table_buf.shape[0] // max(self.block_decode_expansion, 1)
         self._block_page_table_buf = torch.zeros(
             (max_bs, self.page_table_buf.shape[1]),
@@ -511,6 +512,15 @@ class CuteDSLMLABackend(PagedMLABackend):
             max_bs, dtype=self.seq_lens_buf.dtype, device=self.seq_lens_buf.device
         )
 
+    def _require_block_row_buffers(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return eager block row buffers or fail fast if uninitialized."""
+        if self._block_page_table_buf is None or self._block_seq_lens_buf is None:
+            raise RuntimeError(
+                "MLA block row buffers are uninitialized; call "
+                "init_cuda_graph_state() before refreshing block decode metadata."
+            )
+        return self._block_page_table_buf, self._block_seq_lens_buf
+
     def fill_block_decode_seq_lens(self, bs: int, block_seq_lens: torch.Tensor) -> None:
         """Broadcast, keeping the per-request row the query-axis fold reads.
 
@@ -518,28 +528,29 @@ class CuteDSLMLABackend(PagedMLABackend):
         written there too rather than derived from the expanded view per layer;
         one launch writes both.
         """
-        self._copy_block_decode_seq_lens(bs, block_seq_lens)
+        block_seq_lens_buf = self._copy_block_decode_seq_lens(bs, block_seq_lens)
         if self._dcp is not None:
             self._dcp.refresh_lengths(
-                self._decode_views(bs).dcp, self._block_seq_lens_buf[:bs]
+                self._decode_views(bs).dcp, block_seq_lens_buf[:bs]
             )
-        self._refresh_split_kvs(self._block_seq_lens_buf[:bs], self.spec_num_tokens)
+        self._refresh_split_kvs(block_seq_lens_buf[:bs], self.spec_num_tokens)
 
     def _copy_block_decode_seq_lens(
         self, bs: int, block_seq_lens: torch.Tensor
-    ) -> None:
-        self._ensure_block_row_buffers()
+    ) -> torch.Tensor:
+        _, block_seq_lens_buf = self._require_block_row_buffers()
         expansion = self.block_decode_expansion
         broadcast_block_lengths(
             block_seq_lens[:bs],
             self.spec_num_tokens,
             self.max_context_len,
             causal=False,
-            rows_out=self._block_seq_lens_buf[:bs],
+            rows_out=block_seq_lens_buf[:bs],
             entries_out=self.decode_seq_lens_buffer[: bs * expansion].view(
                 bs, expansion
             ),
         )
+        return block_seq_lens_buf
 
     def _refresh_split_kvs(self, seq_lens: torch.Tensor, q_len: int) -> None:
         """Recompute the batch's per-request split-KV plan in place.
@@ -602,7 +613,7 @@ class CuteDSLMLABackend(PagedMLABackend):
             return metadata
         if self.block_decode_active:
             expanded_bs = bs * self.block_decode_expansion
-            self._ensure_block_row_buffers()
+            block_page_table_buf, block_seq_lens_buf = self._require_block_row_buffers()
             metadata = CuteDSLMLADecodeMetadata(
                 page_table=self.page_table_buf[:expanded_bs],
                 max_seq_len_k=self.max_context_len,
@@ -612,8 +623,8 @@ class CuteDSLMLABackend(PagedMLABackend):
                 # The rows the block entries were expanded from. Re-deriving
                 # them from the expanded view costs a strided copy per layer
                 # instead of one write per forward.
-                block_page_table=self._block_page_table_buf[:bs],
-                block_seq_lens=self._block_seq_lens_buf[:bs],
+                block_page_table=block_page_table_buf[:bs],
+                block_seq_lens=block_seq_lens_buf[:bs],
             )
         else:
             metadata = CuteDSLMLADecodeMetadata(
@@ -651,8 +662,8 @@ class CuteDSLMLABackend(PagedMLABackend):
             # the capture seeding needs the same safe baseline).
             spec = self.spec_num_tokens
             max_num_pages = self.page_table_buf.shape[1]
-            self._ensure_block_row_buffers()
-            rows = self._block_page_table_buf[:bs]
+            block_page_table_buf, _ = self._require_block_row_buffers()
+            rows = block_page_table_buf[:bs]
             num_pages = min(page_table.shape[1], max_num_pages)
             rows[:, :num_pages].copy_(page_table[:bs, :num_pages])
             if num_pages < max_num_pages:
