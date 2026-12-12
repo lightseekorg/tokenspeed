@@ -105,7 +105,12 @@ class Mxfp4DownKernel:
         stages: int,
         enable_pdl: bool,
     ):
-        if hidden % _TILE_M or k % _TILE_K or tile_n % 8 or not 8 <= tile_n <= 128:
+        if (
+            hidden % _TILE_M != 0
+            or k % _TILE_K != 0
+            or tile_n % 8 != 0
+            or not 8 <= tile_n <= 128
+        ):
             raise ValueError("unsupported down projection geometry")
         if mma_k not in (32, 64):
             raise ValueError(f"unsupported block-scaled MMA K {mma_k}")
