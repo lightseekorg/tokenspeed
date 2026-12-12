@@ -99,10 +99,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
     RoundStats,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
-    RUN_DIR_W_TABLE,
     VerifyCaps,
     gpu_arch,
     resolve_verify_caps,
+    run_dir_w_table,
 )
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
@@ -540,7 +540,7 @@ class EagleHarness(Eagle4):
                 "python -m tokenspeed.runtime.execution.drafter.eagle_harness."
                 "offline_w build (docs/configuration/speculative-decoding.md).",
                 harness.data_path,
-                RUN_DIR_W_TABLE,
+                run_dir_w_table(verify_num),
             )
         return DevicePolicy(
             cost_data,

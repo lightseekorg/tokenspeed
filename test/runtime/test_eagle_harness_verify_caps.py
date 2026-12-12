@@ -42,6 +42,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # 
     gpu_arch,
     parse_w_table,
     resolve_verify_caps,
+    run_dir_w_table,
     target_key,
     w_table_caps,
 )
@@ -127,6 +128,14 @@ def test_measured_target_runs_its_table() -> None:
     assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(table, "measured")
 
 
+def test_measured_h32_table() -> None:
+    table = MEASURED_W_TABLES[(*QWEN, 32, "gfx950")]
+    caps = [table.cap(bs, 0, 32) for bs in (1, 4, 5, 15, 16, 256)]
+    assert caps == [32, 32, 16, 16, 8, 8]
+    assert table.window == 32
+    assert resolve_verify_caps(QWEN, 32, "gfx950") == VerifyCaps(table, "measured")
+
+
 def test_run_dir_table_overrides_the_measured(tmp_path) -> None:
     assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)).source == "measured"
     (tmp_path / RUN_DIR_W_TABLE).write_text(_TABLE)
@@ -137,6 +146,42 @@ def test_run_dir_table_overrides_the_measured(tmp_path) -> None:
     (tmp_path / RUN_DIR_W_TABLE).write_text('{"step": 0}')
     with pytest.raises(ValueError):
         resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path))
+
+
+def test_run_dir_table_of_the_verify_window(tmp_path) -> None:
+    run = str(tmp_path)
+    h16 = '{"step": 1024, "caps": {"24": [8]}, "window": 16}'
+    h32 = '{"step": 1024, "caps": {"4": [16], "24": [8]}, "window": 32}'
+    (tmp_path / run_dir_w_table(16)).write_text(h16)
+    (tmp_path / run_dir_w_table(32)).write_text(h32)
+    (tmp_path / RUN_DIR_W_TABLE).write_text(_TABLE)
+    # Each window its own table, the window-free one for the others.
+    assert resolve_verify_caps(QWEN, 16, "gfx950", run).w_table == parse_w_table(h16)
+    assert resolve_verify_caps(QWEN, 32, "gfx950", run).w_table == parse_w_table(h32)
+    assert resolve_verify_caps(QWEN, 8, "gfx950", run).w_table == parse_w_table(_TABLE)
+    assert parse_w_table(h32).window == 32 and parse_w_table(_TABLE).window is None
+    assert parse_w_table(h32).to_json()["window"] == 32
+    assert "window" not in parse_w_table(_TABLE).to_json()
+    # A table names another window: an error, not a silent fallback.
+    (tmp_path / RUN_DIR_W_TABLE).write_text(h32)
+    with pytest.raises(ValueError, match="verify window 32"):
+        resolve_verify_caps(QWEN, 8, "gfx950", run)
+
+
+def test_environment_table_of_another_window_fails(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "TOKENSPEED_EAGLE_HARNESS_W_TABLE",
+        '{"step": 1, "caps": {"1": [8]}, "window": 32}',
+    )
+    assert resolve_verify_caps(QWEN, 32, "gfx950").source == "env"
+    with pytest.raises(ValueError, match="verify window 32"):
+        resolve_verify_caps(QWEN, 16, "gfx950")
+    monkeypatch.setenv(
+        "TOKENSPEED_EAGLE_HARNESS_W_TABLE",
+        '{"step": 1, "caps": {"1": [8]}, "window": 0}',
+    )
+    with pytest.raises(ValueError):
+        resolve_verify_caps(QWEN, 16, "gfx950")
 
 
 @pytest.mark.parametrize(
