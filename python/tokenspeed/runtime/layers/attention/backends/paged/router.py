@@ -662,7 +662,8 @@ class CacheGroupRouter(AttentionBackend):
             bs = locations.numel() // window
             if bs == 1:
                 return locations[:rows]
-            return locations.view(bs, window)[:, : rows // bs].reshape(-1)
+            # contiguous: a one-row verify's reshape is a strided view.
+            return locations.view(bs, window)[:, : rows // bs].reshape(-1).contiguous()
         if not forward_mode.is_extend_or_mixed():
             raise ValueError(
                 f"{locations.numel()} {forward_mode.name.lower()} write slots for {rows} rows"

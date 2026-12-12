@@ -1050,6 +1050,8 @@ class ModelExecutor:
         self.attn_backend.bind_tree_verify(verify_inputs)
         self.tree_spec.verify_inputs = verify_inputs
         self.drafter.bind_tree(self.tree_spec)
+        if getattr(self.drafter, "root_verify_decodes", False):
+            self.attn_backend.set_root_verify_decode(True)
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput

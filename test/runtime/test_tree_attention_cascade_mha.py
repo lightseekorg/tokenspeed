@@ -124,6 +124,7 @@ def _layer(dim: int, sliding_window_size: int = -1):
         scaling=dim**-0.5,
         logit_cap=0.0,
         sliding_window_size=sliding_window_size,
+        sliding_window_sink=0,
         fp8_kv_scales=None,
     )
 
@@ -435,13 +436,15 @@ def test_tree_cascade_graph_replay_matches_eager(lane_rows, kv_dtype):
 
 
 @pytest.mark.parametrize("bs", [1, 3])
-@pytest.mark.parametrize("rows", [4, 8, 16])
+@pytest.mark.parametrize("rows", [1, 4, 8, 16])
 def test_a_narrower_tree_verify_matches_the_padded_window(rows, bs):
     """Requests verifying the first ``rows`` nodes of their 32-node windows
     (the EAGLE-Harness verify width buckets) attend as those rows of the
     full-window verify do: each node sees only itself and earlier nodes, so
-    the window keys past ``rows``, unwritten in a narrower round (here NaN),
-    are masked out. Several requests read the packed mask words."""
+    the window keys past ``rows``, unwritten in a narrower round (here NaN,
+    or large for one row), are masked out. Several requests read the packed
+    mask words. One row (a W=0 round's root) decodes over the committed
+    prefix and itself."""
     gen = torch.Generator().manual_seed(rows + bs)
     nodes, dim = 32, 128
     seq_lens = [300 + 17 * i + nodes for i in range(bs)]
@@ -468,9 +471,12 @@ def test_a_narrower_tree_verify_matches_the_padded_window(rows, bs):
     padded = padded.view(bs, nodes, HQ, dim)[:, :rows].float().cpu()
 
     values = pool.get_value_buffer(0)
+    # One row decodes as a plain decode does: past its length it masks the
+    # keys but reads the values, which are stale there (finite), not NaN.
+    unwritten = float("nan") if rows > 1 else 1e4
     for b, seq_len in enumerate(seq_lens):
         for pos in range(seq_len - nodes + rows, seq_len):
-            values[int(table[b, pos // PAGE]) * PAGE + pos % PAGE] = float("nan")
+            values[int(table[b, pos // PAGE]) * PAGE + pos % PAGE] = unwritten
     backend.refresh_decode_metadata(bs, bs, lens, table)
     inputs.pack(bs, rows)
     narrow_q = q.view(bs, nodes, HQ, dim)[:, :rows].reshape(bs * rows, HQ, dim)

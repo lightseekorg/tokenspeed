@@ -83,7 +83,9 @@ def test_w_table_parses_inline_and_file(tmp_path) -> None:
         '{"step": 64, "caps": {"0": [8]}}',
         '{"step": 64, "caps": {"x": [8]}}',
         '{"step": 64, "caps": {"1": []}}',
-        '{"step": 64, "caps": {"1": [0]}}',
+        '{"step": 64, "caps": {"1": [0, 8]}}',  # W=0 is the whole row
+        '{"step": 64, "caps": {"1": [-1]}}',
+        '{"step": 64, "caps": {"1": [0], "4": [8]}}',  # caps after W=0
         '{"step": 64, "caps": {"1": [true]}}',
         '{"step": 64, "caps": {"1": 8}}',
         '{"step": 64, "caps": {"1": [8]}, "stpe": 1}',  # an unknown key
@@ -109,6 +111,21 @@ def test_w_table_reads_the_nearest_lower_batch_and_last_bucket() -> None:
     assert table.cap(20, 5000, 12) == 12
 
 
+def test_w_table_w0_rows_from_a_batch_size() -> None:
+    table = parse_w_table(
+        '{"step": 1024, "caps": {"4": [16, 8], "96": [0], "128": [0]}}'
+    )
+    assert table.w0_from == 96 and parse_w_table(_TABLE).w0_from == 0
+    assert parse_w_table('{"step": 64, "caps": {"1": [0, 0]}}').w0_from == 1
+    # Where rounds cannot be W=0, a W=0 row reads as the nearest lower
+    # drafting row (no cap below the first).
+    assert table.widths(95) == table.widths(96) == table.widths(500) == (16, 8)
+    assert table.cap(200, 5000, 16) == 8
+    assert parse_w_table('{"step": 64, "caps": {"8": [0]}}').cap(8, 0, 16) == 16
+    caps = w_table_caps(table, 100, 16, [1024] * 100, [2] * 100)
+    assert caps[3] == [16, 16] and caps[4] == caps[100] == [8, 8]
+
+
 def test_w_table_caps_per_cost_interval() -> None:
     table = parse_w_table('{"step": 1024, "caps": {"2": [4, 8, 16]}}')
     # Cost intervals of 512 tokens: interval 0 holds [0, 1024), i [(i+1)512,
@@ -125,6 +142,8 @@ def test_measured_target_runs_its_table() -> None:
     table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950")]
     assert [table.cap(bs, 0, 16) for bs in (1, 16, 23, 24, 256)] == [16, 16, 16, 8, 8]
     assert table.cap(24, 64 * 1024, 16) == 8
+    # W=0 from 96 requests.
+    assert table.w0_from == 96
     assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(table, "measured")
 
 

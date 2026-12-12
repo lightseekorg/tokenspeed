@@ -637,11 +637,11 @@ def _verify_one_request(backend, pool, inputs, rows):
     )
 
 
-@pytest.mark.parametrize("rows", [4, 8, 16])
+@pytest.mark.parametrize("rows", [1, 4, 8, 16])
 @pytest.mark.parametrize("replay", [False, True])
 def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
     """One request verifying the first ``rows`` nodes of a 32-node tree (the
-    EAGLE-Harness verify width buckets) outputs those rows of the full
+    EAGLE-Harness verify width buckets; one row: a W=0 round's root) outputs those rows of the full
     verify and commits the same accepted path: the nodes come in tree order,
     so none of the first ``rows`` reads a later one."""
     nodes = 32
@@ -738,7 +738,7 @@ def _verify_requests(backend, pool, inputs, width, nodes):
 
 
 @pytest.mark.parametrize(
-    ("nodes", "rows"), [(32, 4), (32, 8), (32, 16), (16, 4), (8, 4)]
+    ("nodes", "rows"), [(32, 1), (32, 4), (32, 8), (32, 16), (16, 1), (16, 4), (8, 4)]
 )
 @pytest.mark.parametrize("replay", [False, True])
 def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(

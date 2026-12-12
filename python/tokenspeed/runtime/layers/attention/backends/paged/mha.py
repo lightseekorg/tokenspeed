@@ -622,12 +622,15 @@ class MHAAttnBackend(PagedAttentionBackend):
 
         k_cache, v_cache = self._get_kv_cache(layer, token_to_kv_pool)
         sinks = kwargs.get("sinks")
+        # A tree verify of the root alone decodes it over the committed prefix.
+        root_seq_lens = self._tree_root_seq_lens(bs, max_seqlen_q)
+        cache_seqlens = metadata.seq_lens if root_seq_lens is None else root_seq_lens
         schedule = self._decode_schedule(
             layer,
             q,
             k_cache,
             v_cache,
-            metadata.seq_lens,
+            cache_seqlens,
             max_seqlen_q,
             sinks,
             scale_kwargs,
@@ -637,7 +640,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             k_cache=k_cache,
             v_cache=v_cache,
             page_table=metadata.page_table,
-            cache_seqlens=metadata.seq_lens,
+            cache_seqlens=cache_seqlens,
             window_left=layer.sliding_window_size,
             window_sink=layer.sliding_window_sink,
             logit_cap=layer.logit_cap,

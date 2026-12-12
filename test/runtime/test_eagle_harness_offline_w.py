@@ -206,6 +206,55 @@ def test_build_costs_an_eager_batchs_verifies_at_the_full_window() -> None:
     assert table.rows == ((16, (32, 32)),)
 
 
+def test_build_scores_w0_and_makes_the_rows_from_its_first_win_w0() -> None:
+    # Root verify (width 1) 5 ms, 1 ms dearer in the second interval.
+    costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
+    data = {bs: _cost(costs) for bs in (8, 64, 96, 128)}
+    al = {1: 1.0, 8: 3.0, 16: 3.1}
+
+    def logs(bs: int, w0_ms: float | None) -> dict:
+        e = {8: {"rounds": 100, "ms": 30.0, "requests": 100 * bs, "al": al}}
+        if w0_ms is not None:
+            # W=0 rounds: time at width 1, no curve.
+            e[1] = {"rounds": 100, "ms": w0_ms, "requests": 0, "al": {}}
+        return e
+
+    # Buckets 0, 1 read interval 0, buckets 2, 3 interval 1. Width 8 wins
+    # the drafting widths: 3.0 / 30 ms (31 ms in interval 1), so W=0 wins
+    # below 10 ms (below 31 / 3 ms with its root verify 1 ms dearer).
+    accept = {
+        8: logs(8, 9.5),
+        64: logs(64, 8.5),
+        96: logs(96, 9.4),
+        128: logs(128, 8.0),
+    }
+    kw = {"verify_num": 16, "max_context": 4096}
+    table, report = build_w_table(data, accept, **kw)
+    # bs8 loses interval 1 (10.5 ms); bs64 wins every bucket, but bs96 does
+    # not (10.4 ms): W=0 from 128.
+    w8 = (8, 8, 8, 8)
+    assert table.rows == ((8, w8), (64, w8), (96, w8), (128, (0,)))
+    assert report[128][2][0] == (1.0, 9.0, round(1000 * 128 / 9.0, 1))
+    accept[96] = logs(96, 8.9)
+    table, _ = build_w_table(data, accept, **kw)
+    assert table.w0_from == 64
+    assert compact_w_table(table, 16) == WTable(step=1024, rows=((8, (8,)), (64, (0,))))
+    # Without W=0 logs (or too few rounds) no row is W=0.
+    accept[128][1]["rounds"] = 5
+    assert build_w_table(data, accept, **kw)[0].w0_from == 0
+    for bs in accept:
+        accept[bs].pop(1, None)
+    assert build_w_table(data, accept, **kw)[0].w0_from == 0
+
+
+def test_parse_accept_logs_reads_w0_rounds(tmp_path) -> None:
+    log = tmp_path / "w0.log"
+    log.write_text("x EAGLE-Harness accept curves: bs96 w1 300r 25.00ms\n")
+    assert parse_accept_logs([str(log)]) == {
+        96: {1: {"rounds": 300, "ms": 25.0, "requests": 0, "al": {}}}
+    }
+
+
 def test_build_needs_a_well_measured_curve() -> None:
     data = {4: _cost([{1: 10.0, 8: 11.0}])}
     accept = {4: {8: {"rounds": 5, "ms": 20.0, "requests": 20, "al": _AL}}}

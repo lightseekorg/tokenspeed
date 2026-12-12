@@ -90,6 +90,13 @@ class WTable:
     and a round whose mean cached length is ``L`` reads that row's entry
     ``L // step``, its last for longer contexts.
 
+    A row of zeros (``[0]``) is W=0: its rounds draft nothing and verify
+    each request's root alone (:attr:`w0_from`). W=0 is per batch size (the
+    host decides it before the round's context is known), and every row from
+    the first W=0 row is W=0. Where rounds cannot be W=0 (device-chained
+    rounds, full-window-only verifies), a W=0 row reads as the nearest lower
+    drafting row (no cap below the first).
+
     ``window`` is the verify window it was built for (None: any).
 
     Its JSON (``TOKENSPEED_EAGLE_HARNESS_W_TABLE``, ``w_table_h<W>.json``):
@@ -109,11 +116,20 @@ class WTable:
         sizes = [bs for bs, _ in self.rows]
         if sizes != sorted(set(sizes)):
             raise ValueError(f"verify width table: batch sizes {sizes} unsorted")
+        w0 = False
         for bs, widths in self.rows:
-            if bs < 1 or not widths or min(widths) < 1:
+            zero = bool(widths) and max(widths) == 0
+            if bs < 1 or not widths or (min(widths) < 1 and not zero):
                 raise ValueError(
                     f"verify width table: batch {bs}: needs BS >= 1 and caps >= 1"
+                    " (or all 0: W=0)"
                 )
+            if w0 and not zero:
+                raise ValueError(
+                    f"verify width table: batch {bs}: caps after a W=0 row"
+                    " (every row from the first W=0 row is W=0)"
+                )
+            w0 = w0 or zero
         if self.window is not None and self.window < 1:
             raise ValueError(f"verify width table: window {self.window} is not >= 1")
 
@@ -124,7 +140,8 @@ class WTable:
         Raises:
             ValueError: ``data`` is not ``{"step": S, "caps": {"BS": [W,
                 ...]}}`` (plus ``"window"`` and ``"meta"``) with integers
-                ``S, BS, W >= 1`` (and window).
+                ``S, BS, W >= 1`` (and window), or rows of ``W = 0`` from some
+                ``BS`` on.
         """
         if not isinstance(data, dict) or set(data) - {"step", "caps", "window", "meta"}:
             raise ValueError(
@@ -152,11 +169,21 @@ class WTable:
             data["window"] = self.window
         return data
 
+    @property
+    def w0_from(self) -> int:
+        """The batch size from which rounds are W=0 (0: none)."""
+        for bs, widths in self.rows:
+            if max(widths) == 0:
+                return bs
+        return 0
+
     def widths(self, bs: int) -> tuple[int, ...] | None:
-        """The caps per context bucket of ``bs`` requests (None: no cap)."""
+        """The caps per context bucket of ``bs`` requests (None: no cap),
+        where its rounds draft: a W=0 row reads as the nearest lower
+        drafting row."""
         found = None
         for first_bs, widths in self.rows:
-            if first_bs > bs:
+            if first_bs > bs or max(widths) == 0:
                 break
             found = widths
         return found
@@ -252,9 +279,13 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # tokens and the curves of a chat (60 rounds, c1-c256) and an 8k-prefix
     # (c32, c64) benchmark: width 8 from 24 requests at every context (below,
     # width 16 accepts 15-17% more tokens for 7-14% longer rounds; from 24,
-    # width 8 keeps 75-85% of them for 21-32% shorter rounds).
+    # width 8 keeps 75-85% of them for 21-32% shorter rounds). W=0 from 96
+    # requests (``offline_w build --max-context 2048``): there W=0 wins up to
+    # ~3k tokens of context (7-8% at none) but loses 22-26% at 15k, so it is
+    # built for chat contexts (60-round chat: +19.5% at c256, +2.9% at c128;
+    # 8k-prefix c128: -4%).
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
-        {"step": 1024, "caps": {"24": [8]}}
+        {"step": 1024, "caps": {"24": [8], "96": [0]}}
     ),
     # The same with H32, the same benchmarks: width 32 below 5 requests
     # (2-17% more tokens per round time than width 16), 16 from 5 and 8

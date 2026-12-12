@@ -210,6 +210,9 @@ class ForwardContext:
     # Set on the draft forwards that narrow verify-shaped rows to the
     # ``gather_ids`` live rows; its presence is the narrowing flag.
     draft_narrowing: DraftNarrowing | None = None
+    # Set on a draft first step whose outputs nothing reads (an EAGLE-Harness
+    # W=0 round's): it writes the draft layer's K/V and stops there.
+    draft_kv_only: bool = False
     # The drafter's consumer of this target forward's captured taps, attached
     # by the drafter (prepare_target_forward) on the decode rounds whose taps
     # it consumes; None means the taps are only collected in aux_hidden_states.

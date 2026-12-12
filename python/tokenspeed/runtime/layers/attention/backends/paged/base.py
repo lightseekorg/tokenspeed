@@ -229,6 +229,15 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
             window=nodes,
         )
 
+    def _tree_root_seq_lens(self, bs: int, q_len: int) -> torch.Tensor | None:
+        """A one-row verify's key lengths when a tree is bound: each request
+        verifies its root alone (an EAGLE-Harness W=0 round), which sees the
+        committed prefix and itself, not the window keys past it (never
+        written that round); else None. ``seq_lens`` include the window."""
+        if self.tree_verify is None or q_len != 1:
+            return None
+        return self.tree_prefix_lens_buf[:bs] + 1
+
     # ------------------------------------------------------------------
     # Static shape / lifecycle
     # ------------------------------------------------------------------

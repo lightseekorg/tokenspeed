@@ -1174,8 +1174,9 @@ class TestCacheGroupRouterTest:
 
     def test_a_narrower_tree_verify_writes_its_windows_first_slots(self):
         """One request verifying the first rows of its tree window (the
-        EAGLE-Harness verify width buckets) writes those rows' window slots;
-        without a bound tree the rows must cover the window."""
+        EAGLE-Harness verify width buckets, down to the root alone) writes
+        those rows' window slots; without a bound tree the rows must cover the
+        window."""
         router, _ = self._router(spec=4)
         refresh = dict(forward_mode=ForwardMode.DECODE, block_tables=self._tables(bs=1))
         router.refresh_decode_metadata(
@@ -1215,6 +1216,10 @@ class TestCacheGroupRouterTest:
         assert window.tolist() == [25, 26, 27, 0, 8, 9, 10, 11]
         narrow = router.padded_write_locations(_layer(FULL), ForwardMode.DECODE, 4)
         assert narrow.tolist() == [25, 26, 8, 9]
+        # One row each (an EAGLE-Harness W=0 round): a dense vector, as the
+        # prologue requires.
+        roots = router.padded_write_locations(_layer(FULL), ForwardMode.DECODE, 2)
+        assert roots.tolist() == [25, 8] and roots.is_contiguous()
         with pytest.raises(ValueError, match="8 decode write slots for 3 rows"):
             router.padded_write_locations(_layer(FULL), ForwardMode.DECODE, 3)
 
