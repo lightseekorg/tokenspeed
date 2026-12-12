@@ -290,7 +290,9 @@ class Fp8LinearMethod(LinearMethodBase):
         (``post_load_weights`` and ``post_quant_warmup``), which also covers
         live weight updates: the first call keeps each result, and later calls
         copy into that buffer, so captured CUDA graphs keep reading the same
-        address.
+        address. The loader makes the first call inside the weights memory
+        region (weights_region around load_model), so both buffers follow the
+        weights' release and resume policy.
         """
         if (
             not self.block_quant
