@@ -324,6 +324,13 @@ class EagleHarness(Eagle4):
         self._round_slots = self._round_slots - {slot}
 
     @override
+    def on_remote_spec_candidates_landed(self, slot: int) -> None:
+        """A remote prefill's candidates fill the slot's whole window,
+        whatever request the last round ran in it: they verify the full
+        window."""
+        self._round_slots = self._round_slots - {slot}
+
+    @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
         self._sampling_backend = sampling_backend
         if self.harness.sampled_trees:
@@ -821,7 +828,8 @@ class EagleHarness(Eagle4):
         round's ``verify_num``, which its finalize (run by ``complete_round``,
         before this) mirrors to the host. The mirror holds the last round's
         alone: a request that round did not draft for (another request's
-        prefill ran it) verifies its older tree at the full window."""
+        prefill ran it, or a retraction restore or remote prefill put its
+        tree back since) verifies that tree at the full window."""
         capacities = self.decode_graph_query_capacities(padded_bs)
         if len(capacities) == 1:
             return capacities[0]

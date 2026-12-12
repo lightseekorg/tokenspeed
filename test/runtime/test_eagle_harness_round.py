@@ -37,7 +37,9 @@ import os
 import random
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest  # noqa: E402
@@ -89,6 +91,7 @@ from tokenspeed.runtime.execution.forward_batch_info import (  # noqa: E402
     ForwardMode,
 )
 from tokenspeed.runtime.execution.input_buffer import InputBuffers  # noqa: E402
+from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E402
 from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
     ForwardOutputLayout,
 )
@@ -832,6 +835,45 @@ def test_a_restored_request_verifies_the_full_window(tmp_path) -> None:
     image = torch.empty(drafter.slot_state_bytes(), dtype=torch.uint8)
     drafter.export_slot_state(1, image, None, admission_id=1)
     drafter.import_slot_state(1, image, None, admission_id=2)
+    # The host indices ``stage_input_buffers`` copies from the decode batch.
+    rounds.buffers.req_pool_indices_host = (1,)
+    width = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(1), actual_bs=1, padded_bs=1
+    )
+    assert width == NODES
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_landed_remote_candidates_verify_the_full_window(tmp_path) -> None:
+    """A PD decode node lands a remote prefill's candidates
+    (``ModelExecutor.write_remote_spec_candidate_ids``) in a slot the last
+    round drafted for another request (which then finished): they verify at
+    the full window, not that round's width."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    rng = random.Random(3)
+    for slot in (0, 1):
+        rounds.draft(1, rng, slots=[slot])
+        rounds.finish_round(1)
+        drafter.complete_round()
+    verify_num = int(drafter.policy.verify_num.item())
+    assert next(w for w in (8, 16, NODES) if w >= verify_num) < NODES
+    landed = []
+    executor = SimpleNamespace(
+        device_module=SimpleNamespace(stream=lambda stream: nullcontext()),
+        execution_stream=None,
+        runtime_states=SimpleNamespace(
+            write_remote_spec_candidate_ids=lambda slot, ids: landed.append(slot)
+        ),
+        drafter=drafter,
+    )
+    ModelExecutor.write_remote_spec_candidate_ids(executor, 1, [0] * NODES)
+    assert landed == [1]
+    # The host indices ``stage_input_buffers`` copies from the decode batch.
     rounds.buffers.req_pool_indices_host = (1,)
     width = drafter.prepare_decode_graph_token_layout(
         rounds.decode_ctx(1), actual_bs=1, padded_bs=1
