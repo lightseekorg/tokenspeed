@@ -365,6 +365,10 @@ class Envs:
     # Independent projection groups retain attention's local token ownership.
     TOKENSPEED_KIMI_K3_QKV_PROJ_TP_SIZE = EnvInt(1)
     TOKENSPEED_KIMI_K3_O_PROJ_TP_SIZE = EnvInt(1)
+    # From this many rows Kimi K3's TP8 MoE tail reduce-scatters its rows,
+    # projects this rank's share and all-gathers them; fewer all-reduce and
+    # project every row.
+    TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS = EnvInt(40)
 
     # Scheduler
     # The ts-host binary each engine rank runs; by default the one installed

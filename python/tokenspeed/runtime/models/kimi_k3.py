@@ -2445,8 +2445,18 @@ def _pair_attnres_scores(layers, start: int, end: int) -> None:
 
 
 _IRIS_MAX_TOKENS = 8192
+
+
+def _k3_row_shard_min_tokens() -> int:
+    """Rows from which the TP8 MoE tail reduce-scatters its rows: the
+    variable when set, else 129 on gfx1250 (past the rows the Lamport window
+    all-reduces; measured with the two-shot on a31, Dec 12) and 40 elsewhere."""
+    import os
+
+    if os.environ.get("TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS"):
+        return envs.TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS.get()
+    return 129 if current_platform().is_cdna5 else 40
 _IRIS_BASELINE_PRODUCER_DIRECT_MAX_TOKENS = 48
-_IRIS_MOE_ROW_SHARD_MIN_TOKENS = 40
 # Most rows the LM head group's greedy argmax and DSpark walk reduce through
 # its word MAX; more (a prefill's rows) keep the all-reduce.
 _IRIS_WORD_MAX_ROWS = 1024
@@ -2621,7 +2631,7 @@ def prepare_k3_all_reduce_buffers(
         if tp8_moe
         and mapping.pp_size == 1
         and (hidden_size, routed_hidden_size) == (7168, 3584)
-        and max_num_tokens >= _IRIS_MOE_ROW_SHARD_MIN_TOKENS
+        and max_num_tokens >= _k3_row_shard_min_tokens()
         else 0
     )
     prepared = False
@@ -2802,6 +2812,7 @@ class KimiLinearMoE(nn.Module):
         self.mapping = mapping
         self.comm: K3MoeTailComm | None = None
         self.iris_state: K3IrisState | None = None
+        self.row_shard_min_tokens = _k3_row_shard_min_tokens()
         # Decoder layers inspect this even when attention DP skips native setup.
         self.native_latent_moe: LatentMoELayer | None = None
         if mapping.attn.dp_size > 1 and mapping.moe.tp_ep_size > 1:
@@ -3641,7 +3652,7 @@ class KimiLinearMoE(nn.Module):
             and not slot_rows
             and (current_platform().is_cdna4 or current_platform().is_cdna5)
             and self.mapping.pp_size == 1
-            and _IRIS_MOE_ROW_SHARD_MIN_TOKENS <= num_tokens <= _IRIS_MAX_TOKENS
+            and self.row_shard_min_tokens <= num_tokens <= _IRIS_MAX_TOKENS
             and self.mapping.attn.tp_size == 8
             and self.mapping.moe.tp_size == 8
             and self.mapping.moe.ep_size == 1

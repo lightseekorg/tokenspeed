@@ -29,10 +29,11 @@ every rank's block.
 
 Past four rows the GEMV senders' per-row work outgrows the weight read, so
 MFMA senders project 16 x 16 tiles instead and push each as one contiguous
-block; reducers then gather 1024 elements of every slot at a time.
+block; reducers then gather 1024 elements of every slot at a time. CDNA5
+projects the same tiles with WMMA senders at every row count.
 """
 
-from tokenspeed_kernel._triton import gl, gluon
+from tokenspeed_kernel._triton import gl, gluon, triton
 from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_lamport_push,
     _iris_sanitize_lamport_bf16,
@@ -43,6 +44,8 @@ from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
     _k3_gather_warmup_variants,
 )
 from tokenspeed_kernel.warmup import register_triton_warmup
+
+hip_utils = triton.language.extra.hip.utils
 
 # Each row's block starts on its own pair of 512-element Lamport tiles.
 K3_GATHER_ROW_STRIDE = 1024
@@ -544,6 +547,239 @@ def _k3moe_mfma_send(
 
 
 @gluon.jit
+def _k3moe_wmma_send(
+    latent_ptr,
+    norm_weight_ptr,
+    weight_ptr,
+    prefix_ptr,
+    shared_ptr,
+    epochs,
+    regions,
+    program,
+    M,
+    latent_stride,
+    prefix_stride,
+    shared_stride,
+    eps,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    K: gl.constexpr,
+    LOCAL_WIDTH: gl.constexpr,
+    MAX_ELEMENTS: gl.constexpr,
+    CHUNK: gl.constexpr,
+    HAS_NORM: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+):
+    """``_k3moe_mfma_send``'s contiguous tile with CDNA5 WMMA.
+
+    Subgroup s owns the CHUNK-wide K slices s, s + NUM_WARPS, ... of the tile:
+    it copies their weights to LDS, loads their latent straight into WMMA
+    operand registers, and runs one WMMA chain over them; the subgroups'
+    partial tiles are then summed. A tile's whole weight block is in flight
+    at once.
+    """
+    gl.static_assert(NUM_WARPS == 8 and CHUNK == 64)
+    gl.static_assert(K % (NUM_WARPS * CHUNK) == 0)
+    STEPS: gl.constexpr = K // (NUM_WARPS * CHUNK)
+    COLUMN_TILES: gl.constexpr = LOCAL_WIDTH // 16
+    first_row = (program // COLUMN_TILES) * 16
+    first_column = (program % COLUMN_TILES) * 16
+    # One subgroup a batch of the [slice, row, column] accumulator.
+    wmma: gl.constexpr = gl.amd.AMDWMMALayout(
+        version=3,
+        transposed=True,
+        warp_bases=[[1, 0, 0], [2, 0, 0], [4, 0, 0]],
+        reg_bases=[],
+        instr_shape=[16, 16, 32],
+        rank=3,
+    )
+    dot_a: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=wmma, k_width=8)
+    dot_b: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=wmma, k_width=8)
+
+    # Copies complete apart from loads: the norm group, then the weight block,
+    # go first, so the weights' HBM latency overlaps the latent's L2 latency.
+    if HAS_NORM:
+        norm_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 1, 8], [4, 1, 8], [1, 1, NUM_WARPS], [2, 1, 0]
+        )
+        n_slices = gl.arange(
+            0, NUM_WARPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, norm_layout))
+        )
+        n_k = gl.arange(
+            0, CHUNK, layout=gl.SliceLayout(0, gl.SliceLayout(1, norm_layout))
+        )
+        n_offsets = n_slices[:, None, None] * CHUNK + n_k[None, None, :]
+        staged_norm = gl.allocate_shared_memory(
+            norm_weight_ptr.dtype.element_ty,
+            [STEPS, NUM_WARPS, 1, CHUNK],
+            gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0]),
+        )
+        for step in gl.static_range(STEPS):
+            gl.amd.cdna5.async_copy.global_to_shared(
+                staged_norm.index(step),
+                norm_weight_ptr + n_offsets + step * NUM_WARPS * CHUNK,
+            )
+        gl.amd.cdna5.async_copy.commit_group()
+    copy_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 8, 1], [1, 8, 4], [NUM_WARPS, 1, 1], [1, 2, 0]
+    )
+    b_slices = gl.arange(
+        0, NUM_WARPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, copy_layout))
+    )
+    b_k = gl.arange(0, CHUNK, layout=gl.SliceLayout(0, gl.SliceLayout(2, copy_layout)))
+    b_columns = first_column + gl.arange(
+        0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, copy_layout))
+    )
+    b_offsets = (
+        b_slices[:, None, None] * CHUNK
+        + b_k[None, :, None]
+        + b_columns[None, None, :] * K
+    )
+    staged_weights = ()
+    for step in gl.static_range(STEPS):
+        staged_weights += (
+            gl.allocate_shared_memory(
+                weight_ptr.dtype.element_ty,
+                [NUM_WARPS, CHUNK, 16],
+                gl.SwizzledSharedLayout(8, 1, 8, order=[1, 2, 0]),
+            ),
+        )
+    for step in gl.static_range(STEPS):
+        gl.amd.cdna5.async_copy.global_to_shared(
+            staged_weights[step],
+            weight_ptr + b_offsets + step * NUM_WARPS * CHUNK,
+            cache_modifier=".cg",
+        )
+    gl.amd.cdna5.async_copy.commit_group()
+
+    # Every lane stores whole 32-bit words, so the reducers' empty test stays exact.
+    store_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 4], [8, 4], [NUM_WARPS, 1], [1, 0]
+    )
+    tile_rows = gl.arange(0, 16, layout=gl.SliceLayout(1, store_layout))
+    tile_columns = gl.arange(0, 16, layout=gl.SliceLayout(0, store_layout))
+    out_rows = first_row + tile_rows
+    out_columns = first_column + tile_columns
+    valid = (out_rows < M)[:, None] & (out_columns >= 0)[None, :]
+    columns = RANK * LOCAL_WIDTH + out_columns
+    prefix = gl.amd.cdna4.buffer_load(
+        prefix_ptr,
+        (gl.multiple_of(out_rows * prefix_stride, 8)[:, None] + columns[None, :]).to(
+            gl.int32
+        ),
+        mask=valid,
+        other=0.0,
+    )
+    shared = gl.amd.cdna4.buffer_load(
+        shared_ptr,
+        (gl.multiple_of(out_rows * shared_stride, 8)[:, None] + columns[None, :]).to(
+            gl.int32
+        ),
+        mask=valid,
+        other=0.0,
+    )
+    # One contiguous 256-element tile: 512-byte stores per peer, in one Lamport tile.
+    block = program * 256
+    elements = block + tile_rows[:, None] * 16 + tile_columns[None, :]
+    stage = gl.load(epochs + block // 512).to(gl.uint32) % 3
+
+    a_slices = gl.arange(
+        0, NUM_WARPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, dot_a))
+    )
+    a_rows = first_row + gl.arange(
+        0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(2, dot_a))
+    )
+    a_k = gl.arange(0, CHUNK, layout=gl.SliceLayout(0, gl.SliceLayout(1, dot_a)))
+    # Rows past M repeat row M - 1 instead of masking; rows never mix or get stored.
+    a_rows = gl.minimum(a_rows, M - 1)
+    # Strides are multiples of eight elements, so row loads stay 16-byte vectors.
+    a_offsets = (
+        gl.multiple_of(a_rows * latent_stride, 8)[None, :, None]
+        + a_slices[:, None, None] * CHUNK
+        + a_k[None, None, :]
+    ).to(gl.int32)
+    latent = ()
+    for step in gl.static_range(STEPS):
+        latent += (
+            gl.amd.cdna4.buffer_load(latent_ptr, a_offsets + step * NUM_WARPS * CHUNK),
+        )
+    # Keep the norm from starting before every copy and load has issued.
+    gl.amd.hint.sched_barrier()
+
+    if HAS_NORM:
+        # Triton RMSNorm's FP32 ops and one BF16 rounding; only the sum order differs.
+        # The sum of squares' exchange publishes every subgroup's norm copy.
+        gl.amd.cdna5.async_copy.wait_group(1)
+        squares = gl.zeros((NUM_WARPS, 16), gl.float32, gl.SliceLayout(2, dot_a))
+        for step in gl.static_range(STEPS):
+            x = latent[step].to(gl.float32)
+            squares += gl.sum(x * x, axis=2)
+        inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / K + eps)
+        normalized = ()
+        for step in gl.static_range(STEPS):
+            x = latent[step].to(gl.float32)
+            normalized += (
+                (
+                    (x * inverse_rms[None, :, None])
+                    * staged_norm.index(step).load(dot_a).to(gl.float32)
+                ).to(gl.bfloat16),
+            )
+        latent = normalized
+
+    # The block lands at once; a chain of waits would add a barrier a step.
+    gl.amd.cdna5.async_copy.wait_group(0)
+    accumulator = gl.zeros((NUM_WARPS, 16, 16), gl.float32, wmma)
+    for step in gl.static_range(STEPS):
+        accumulator = gl.amd.cdna5.wmma(
+            latent[step], staged_weights[step].load(dot_b), accumulator
+        )
+    # Sum the subgroups' partial tiles in one LDS exchange: each thread reads
+    # every subgroup's copy of its store_layout elements.
+    sum_layout: gl.constexpr = gl.BlockedLayout(
+        [NUM_WARPS, 1, 4], [1, 8, 4], [1, NUM_WARPS, 1], [2, 1, 0]
+    )
+    partials = gl.allocate_shared_memory(
+        gl.float32,
+        [NUM_WARPS, 16, 16],
+        gl.SwizzledSharedLayout(1, 1, 1, order=[2, 1, 0]),
+    )
+    partials.store(accumulator)
+    gl.barrier()
+    sums = gl.convert_layout(
+        gl.sum(partials.load(sum_layout), axis=0), store_layout
+    )
+
+    # Add residual then shared output before one BF16 rounding, as the add3 epilogue.
+    sums += prefix.to(gl.float32)
+    sums += shared.to(gl.float32)
+    values = _iris_sanitize_lamport_bf16(sums.to(gl.bfloat16))
+
+    offsets = (
+        (stage * (WORLD_SIZE * MAX_ELEMENTS)).to(gl.int32)
+        + RANK * MAX_ELEMENTS
+        + elements
+    )
+    published = ()
+    for _ in gl.static_range(1, WORLD_SIZE):
+        published += (values,)
+    _iris_lamport_push(
+        published,
+        regions,
+        0,
+        offsets,
+        valid,
+        gl.program_id(0),
+        RANK,
+        WORLD_SIZE,
+        PEER_SIGNAL_STORE_CACHE,
+    )
+    # Write through: the reducer may poll the own slot from another XCD.
+    own = gl.multiple_of(regions[RANK].to(gl.pointer_type(gl.bfloat16)), 16)
+    gl.amd.cdna4.buffer_store(values, own, offsets, mask=valid, cache=".wt")
+
+
+@gluon.jit
 def _k3moe_gather_reduce(
     region,
     epochs,
@@ -632,8 +868,12 @@ def _k3moe_tile_gather_reduce(
     gl.static_assert(NUM_WARPS == WORLD_SIZE)
     gl.static_assert((16 * LOCAL_WIDTH) % 1024 == 0)
     REDUCERS_PER_ROW_TILE: gl.constexpr = 16 * LOCAL_WIDTH // 1024
-    # Thread t polls 8 words of slot t // 64, so a retry votes with one lane mask.
-    layout: gl.constexpr = gl.BlockedLayout([1, 8], [64, 1], [NUM_WARPS, 1], [1, 0])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // hip_utils.num_warps()
+    # Thread t polls 8 words of slot t // 64, so a wave64 retry votes with one
+    # lane mask; a wave32 lane owns threads 2l and 2l + 1.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [64 // SUBGROUP_SIZE, 8], [SUBGROUP_SIZE, 1], [NUM_WARPS, 1], [1, 0]
+    )
     thread = gl.arange(0, 64 * NUM_WARPS, layout=gl.SliceLayout(1, layout))
     word = gl.arange(0, 8, layout=gl.SliceLayout(0, layout))
     slot = thread // 64
@@ -1246,6 +1486,79 @@ def iris_k3moe_mfma_lamport_gather(
             PEER_SIGNAL_STORE_CACHE,
             HAS_MIX or HAS_BANK,
             RUN,
+        )
+
+
+@gluon.jit(do_not_specialize=("M", "latent_stride", "prefix_stride", "shared_stride"))
+def iris_k3moe_wmma_lamport_gather(
+    latent_ptr,
+    norm_weight_ptr,
+    weight_ptr,
+    prefix_ptr,
+    shared_ptr,
+    out_ptr,
+    region,
+    epochs,
+    regions,
+    M,
+    latent_stride,
+    prefix_stride,
+    shared_stride,
+    eps,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    K: gl.constexpr,
+    LOCAL_WIDTH: gl.constexpr,
+    MAX_ELEMENTS: gl.constexpr,
+    CHUNK: gl.constexpr,
+    HAS_NORM: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+):
+    """``iris_k3moe_mfma_lamport_gather`` without ``HAS_MIX``, for CDNA5.
+
+    Same contract, grid and mailbox layout, with WMMA senders.
+    """
+    gl.static_assert(LOCAL_WIDTH % 32 == 0)
+    senders = (LOCAL_WIDTH // 16) * ((M + 15) // 16)
+    program = gl.program_id(0)
+    # Reducers are the last programs, so every sender dispatches before they spin.
+    if program >= senders:
+        _k3moe_tile_gather_reduce(
+            region,
+            epochs,
+            out_ptr,
+            program - senders,
+            M,
+            WORLD_SIZE,
+            LOCAL_WIDTH,
+            MAX_ELEMENTS,
+            NUM_WARPS,
+        )
+    else:
+        _k3moe_wmma_send(
+            latent_ptr,
+            norm_weight_ptr,
+            weight_ptr,
+            prefix_ptr,
+            shared_ptr,
+            epochs,
+            regions,
+            program,
+            M,
+            latent_stride,
+            prefix_stride,
+            shared_stride,
+            eps,
+            RANK,
+            WORLD_SIZE,
+            K,
+            LOCAL_WIDTH,
+            MAX_ELEMENTS,
+            CHUNK,
+            HAS_NORM,
+            NUM_WARPS,
+            PEER_SIGNAL_STORE_CACHE,
         )
 
 
