@@ -302,6 +302,7 @@ def _moe_tensors(mlp) -> tuple[dict, bool]:
         "router_w": mlp.gate.weight.data,
         "shared_gate_w": mlp.shared_expert_gate.weight.data,
         "experts": fmt,
+        "top_k": mlp.topk.topk_config.top_k,
     }
     if fmt == "bf16":
         dense = _bf16_all((mlp.shared_expert.gate_up_proj, mlp.shared_expert.down_proj))
@@ -599,6 +600,13 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
             "k_norm_w": self.k_norm.weight.data,
             "iq_norm_w": indexer.q_layernorm.weight.data,
             "ik_norm_w": indexer.k_layernorm.weight.data,
+            # The indexer's selection: blocks of compress_ratio tokens, the
+            # top block_topk of them.
+            "index_compress": indexer.compress_ratio,
+            "index_topk_blocks": indexer.block_topk,
+            # The longest context: the positions of the rotary cache. The
+            # kernel sizes its block scores and selection for it.
+            "index_max_positions": cos_sin.shape[0],
             "out": out,
             "mlp_mixer": _mixer(self.mlp_hyper_connection),
             **moe_tensors,

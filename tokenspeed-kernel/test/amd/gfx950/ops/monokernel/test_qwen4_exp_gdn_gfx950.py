@@ -18,23 +18,25 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Qwen3.8-Flash-Next Gated DeltaNet stages of the decode monokernel."""
+"""Qwen4-Exp Gated DeltaNet stages of the decode monokernel, at the
+Qwen3.8-Flash-Next and Qwen4-35B-A3B dimensions."""
 
 from __future__ import annotations
 
 import pytest
 import torch
-from qwen4_exp_reference import a16w8, fp8_rows
 from utils import is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+import qwen4_exp_reference as qref  # noqa: E402
 from monokernel_testing import (  # noqa: E402
     fill,
     payloads,
     softplus,
 )
+from qwen4_exp_reference import a16w8, fp8_rows  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
     mailbox,
@@ -52,10 +54,9 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
     bf16_tiles,
 )
 
-HIDDEN, QKV, VALUE, HEAD = 2560, 10240, 6144, 128
+HEAD = 128
 STEP = 9
 TAG = launch_tag(STEP, 0)
-PLAN = delta_plan(False, 1, 1, "mxfp4").only(("b1", "b3"))
 
 
 @gluon.jit
@@ -83,34 +84,45 @@ def _gdn_kernel(
 # "fp8": a weight-only FP8 in_proj_qkvzba (E4M3 rows, FP32 row scales), whose
 # projections match TokenSpeed's FP8-weight decode GEMV.
 @pytest.mark.parametrize("weights_format", ["bf16", "fp8"])
-def test_gated_deltanet_matches_tokenspeed_math(weights_format):
+@pytest.mark.parametrize("geo", qref.GEOMETRIES)
+def test_gated_deltanet_matches_tokenspeed_math(geo, weights_format):
+    hidden, qkv_width, value, value_heads = (
+        geo.hidden,
+        geo.qkv,
+        geo.value,
+        geo.value_heads,
+    )
+    key = geo.key_heads * HEAD
+    plan = delta_plan(geo.delta_dims(), False, 1, 1, "mxfp4").only(("b1", "b3"))
     torch.manual_seed(0)
     dev = "cuda"
-    mixed = torch.randn(HIDDEN, device=dev).bfloat16()
+    mixed = torch.randn(hidden, device=dev).bfloat16()
     # in_proj_qkvzba: q | k | v, z, then b | a.
-    in_proj = (torch.randn(QKV + VALUE + 96, HIDDEN, device=dev) * 0.02).bfloat16()
+    in_proj = (
+        torch.randn(qkv_width + value + 2 * value_heads, hidden, device=dev) * 0.02
+    ).bfloat16()
     in_scale = None
     if weights_format == "fp8":
         in_proj, in_scale = fp8_rows(in_proj)
-    conv_w = (torch.randn(QKV, 4, device=dev) * 0.5).bfloat16()
-    conv_state = torch.randn(3, QKV, 3, device=dev).bfloat16()
-    a_log = torch.randn(48, device=dev) * 0.5
-    dt_bias = torch.randn(48, device=dev) * 0.5
+    conv_w = (torch.randn(qkv_width, 4, device=dev) * 0.5).bfloat16()
+    conv_state = torch.randn(3, qkv_width, 3, device=dev).bfloat16()
+    a_log = torch.randn(value_heads, device=dev) * 0.5
+    dt_bias = torch.randn(value_heads, device=dev) * 0.5
     norm_w = (1 + 0.1 * torch.randn(HEAD, device=dev)).bfloat16()
-    ssm = torch.randn(3, 48, HEAD, HEAD, device=dev) * 0.1
+    ssm = torch.randn(3, value_heads, HEAD, HEAD, device=dev) * 0.1
     slots = torch.tensor([1, 2], dtype=torch.int32, device=dev)
     conv_before, ssm_before = conv_state.clone(), ssm.clone()
 
-    scratch = torch.zeros(PLAN.scratch_pairs, dtype=torch.int64, device=dev)
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=dev)
     fill(
         scratch,
-        PLAN,
+        plan,
         "a_xbf",
         mixed.view(-1, 2).contiguous().view(torch.int32).flatten(),
         TAG,
     )
     step = torch.full((1,), STEP, dtype=torch.int32, device=dev)
-    _gdn_kernel[(PLAN.grid,)](
+    _gdn_kernel[(plan.grid,)](
         scratch,
         step,
         (
@@ -136,7 +148,7 @@ def test_gated_deltanet_matches_tokenspeed_math(weights_format):
             slots[1:],
         ),
         None,
-        PLAN.key,
+        plan.key,
         num_warps=8,
     )
     torch.cuda.synchronize()
@@ -146,39 +158,49 @@ def test_gated_deltanet_matches_tokenspeed_math(weights_format):
         proj = a16w8(mixed[None], in_proj, in_scale)[0]
     else:
         proj = (in_proj.float() @ mixed.float()).bfloat16()
-    window = torch.cat([conv_before[1].float(), proj[:QKV, None].float()], 1)
+    window = torch.cat([conv_before[1].float(), proj[:qkv_width, None].float()], 1)
     conv = window * conv_w.float()
     conv = conv[:, 0] + conv[:, 1] + conv[:, 2] + conv[:, 3]
     qkv = (conv * torch.sigmoid(conv)).bfloat16()
-    got = payloads(scratch, PLAN, "qkvz", 8192, TAG).view(torch.bfloat16)
-    torch.testing.assert_close(got[:QKV].float(), qkv.float(), rtol=2e-2, atol=2e-2)
+    got = payloads(scratch, plan, "qkvz", (qkv_width + value) // 2, TAG).view(
+        torch.bfloat16
+    )
     torch.testing.assert_close(
-        got[QKV:].float(), proj[QKV : QKV + VALUE].float(), rtol=1e-2, atol=1e-2
+        got[:qkv_width].float(), qkv.float(), rtol=2e-2, atol=2e-2
+    )
+    torch.testing.assert_close(
+        got[qkv_width:].float(),
+        proj[qkv_width : qkv_width + value].float(),
+        rtol=1e-2,
+        atol=1e-2,
     )
     if weights_format == "fp8":
         # The z rows against the regular FP8-weight GEMV: at most one BF16
         # step apart (the FP32 sums run in another order).
         torch.testing.assert_close(
-            got[QKV:].float(), proj[QKV : QKV + VALUE].float(), rtol=2**-7, atol=1e-5
+            got[qkv_width:].float(),
+            proj[qkv_width : qkv_width + value].float(),
+            rtol=2**-7,
+            atol=1e-5,
         )
-    new_conv = torch.cat([conv_before[1][:, 1:], proj[:QKV, None]], 1)
+    new_conv = torch.cat([conv_before[1][:, 1:], proj[:qkv_width, None]], 1)
     torch.testing.assert_close(
         conv_state[2].float(), new_conv.float(), rtol=1e-2, atol=1e-2
     )
     assert torch.equal(conv_state[1], conv_before[1])
 
-    ba = proj[QKV + VALUE :].float()
-    got_ba = payloads(scratch, PLAN, "ba", 96, TAG).view(torch.float32)
+    ba = proj[qkv_width + value :].float()
+    got_ba = payloads(scratch, plan, "ba", 2 * value_heads, TAG).view(torch.float32)
     torch.testing.assert_close(got_ba, ba, rtol=1e-2, atol=1e-3)
 
     # Recurrence and gated norm on the kernel's own projections.
-    q, k, v = got[:QKV].float().split([2048, 2048, VALUE])
-    z = got[QKV:].float()
-    b, a = got_ba.split(48)
+    q, k, v = got[:qkv_width].float().split([key, key, value])
+    z = got[qkv_width:].float()
+    b, a = got_ba.split(value_heads)
     ref_state = ssm_before[1].clone()
     outputs = []
-    for vh in range(48):
-        kh = vh // 3
+    for vh in range(value_heads):
+        kh = vh // (value_heads // geo.key_heads)
         qn = q[kh * HEAD : (kh + 1) * HEAD]
         kn = k[kh * HEAD : (kh + 1) * HEAD]
         qn = qn / torch.sqrt((qn * qn).sum() + 1e-6)
@@ -195,5 +217,5 @@ def test_gated_deltanet_matches_tokenspeed_math(weights_format):
     torch.testing.assert_close(ssm[2], ref_state, rtol=1e-4, atol=1e-5)
     assert torch.equal(ssm[1], ssm_before[1])
     y = torch.cat(outputs)
-    obf = payloads(scratch, PLAN, "obf", 3072, TAG).view(torch.bfloat16)
+    obf = payloads(scratch, plan, "obf", value // 2, TAG).view(torch.bfloat16)
     torch.testing.assert_close(obf.float(), y, rtol=1e-2, atol=1e-2)
