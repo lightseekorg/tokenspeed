@@ -351,6 +351,200 @@ def _mxfp4_quantize_cdna4_scale_tiled_kernel(
     )
 
 
+# Sorted rows each padding program of the sorted-scale quantizer covers, and
+# its token programs' rows and scale columns.
+_SORTED_SCALE_PAD_ROWS = 256
+_SORTED_SCALE_TILE = (4, 16)
+
+
+@triton.jit(do_not_specialize=["M", "token_programs"])
+def _mxfp4_quantize_sorted_scale_kernel(
+    x_ptr,
+    out_ptr,
+    route_rank_ptr,
+    sorted_ids_ptr,
+    num_valid_ids_ptr,
+    scale_ptr,
+    zero_ptr,
+    x_row_stride,
+    out_row_stride,
+    zero_row_stride,
+    scale_mblock_stride,
+    # The token row count follows the batch; runtime so every batch shape
+    # shares one binary.
+    M,
+    token_programs,
+    K_SCALE: tl.constexpr,
+    TOPK: tl.constexpr,
+    ZERO_OUT: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K_SCALE: tl.constexpr,
+    PAD_ROWS: tl.constexpr,
+):
+    """Quantize token rows to E2M1 and write their scales in sorted-route order.
+
+    Token programs quantize ``BLOCK_M`` rows as the tiled quantizer does,
+    store the token-order codes, and write each row's scales at the sorted
+    slot of every one of its routes (``route_rank``, -1 for none). The other
+    programs write 127 (2^0) to the scales of padding slots, as
+    ``_gather_package_cdna4_scale_kernel`` does. With ``ZERO_OUT``, token
+    programs also zero their tile of ``zero_ptr`` (the atomic stage 2 output).
+    The scale byte of sorted row ``r`` and scale ``k`` sits at
+    ``(r // 32) * scale_mblock_stride + (k // 8) * 256 + (k % 4) * 64 +
+    (r % 16) * 4 + (k % 8 // 4) * 2 + r % 32 // 16``.
+    """
+    pid_m = tl.program_id(0)
+    pid_ks = tl.program_id(1)
+    offs_ks = pid_ks * BLOCK_K_SCALE + tl.arange(0, BLOCK_K_SCALE)
+    valid_ks = offs_ks < K_SCALE
+    k_part = (offs_ks // 8) * 256 + (offs_ks % 4) * 64 + (offs_ks % 8 // 4) * 2
+    if pid_m < token_programs:
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_block = tl.arange(0, BLOCK_SIZE)
+        valid_m = offs_m < M
+        m_e = tl.expand_dims(tl.expand_dims(offs_m, 1), 2)
+        ks_e = tl.expand_dims(tl.expand_dims(offs_ks, 0), 2)
+        block_e = tl.expand_dims(tl.expand_dims(offs_block, 0), 0)
+        valid = tl.expand_dims(tl.expand_dims(valid_m, 1), 2) & tl.expand_dims(
+            tl.expand_dims(valid_ks, 0), 2
+        )
+        x = tl.load(
+            x_ptr + m_e * x_row_stride + ks_e * BLOCK_SIZE + block_e,
+            mask=valid,
+            other=0.0,
+        )
+        packed, scale_byte = _mxfp4_quantize_blocks(x.to(tl.float32))
+        pack_e = tl.expand_dims(tl.expand_dims(tl.arange(0, 16), 0), 0)
+        tl.store(
+            out_ptr + m_e * out_row_stride + ks_e * 16 + pack_e,
+            packed,
+            mask=tl.expand_dims(tl.expand_dims(valid_m, 1), 2)
+            & tl.expand_dims(tl.expand_dims(valid_ks, 0), 2),
+        )
+        for slot in tl.static_range(TOPK):
+            rank = tl.load(
+                route_rank_ptr + offs_m * TOPK + slot, mask=valid_m, other=-1
+            )
+            row_part = (
+                (rank // 32) * scale_mblock_stride + (rank % 16) * 4 + (rank % 32) // 16
+            )
+            tl.store(
+                scale_ptr + tl.expand_dims(row_part, 1) + tl.expand_dims(k_part, 0),
+                scale_byte,
+                mask=tl.expand_dims(rank >= 0, 1) & tl.expand_dims(valid_ks, 0),
+            )
+        if ZERO_OUT:
+            tl.store(
+                zero_ptr + m_e * zero_row_stride + ks_e * BLOCK_SIZE + block_e,
+                tl.zeros(x.shape, x.dtype),
+                mask=valid,
+            )
+    else:
+        rows = (pid_m - token_programs) * PAD_ROWS + tl.arange(0, PAD_ROWS)
+        in_range = rows < tl.load(num_valid_ids_ptr)
+        token = tl.load(sorted_ids_ptr + rows, mask=in_range, other=0) & 0xFFFFFF
+        padding = in_range & (token >= M)
+        pad_part = (
+            (rows // 32) * scale_mblock_stride + (rows % 16) * 4 + (rows % 32) // 16
+        )
+        tl.store(
+            scale_ptr + tl.expand_dims(pad_part, 1) + tl.expand_dims(k_part, 0),
+            tl.full([PAD_ROWS, BLOCK_K_SCALE], 127, tl.uint8),
+            mask=tl.expand_dims(padding, 1) & tl.expand_dims(valid_ks, 0),
+        )
+
+
+def quantize_mxfp4_sorted_scale(
+    activations: torch.Tensor,
+    route_rank: torch.Tensor,
+    sorted_ids: torch.Tensor,
+    num_valid_ids: torch.Tensor,
+    top_k: int,
+    zero_out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize rows to E2M1 with their scales gathered into sorted-route order.
+
+    One launch replaces ``_quantize_mxfp4_activation`` followed by
+    ``gather_package_cdna4_scale(..., flatten_topk=False)`` and writes the
+    same bytes for every valid and padding slot.
+
+    Args:
+        activations: BF16/FP16 ``[M, K]`` with unit inner stride.
+        route_rank: int32 ``[M * top_k]`` sorted slot of each route, -1 when
+            not local (``gluon_moe_sorting(route_rank=...)``).
+        sorted_ids: the sort's ``(slot << 24) | token`` slots.
+        num_valid_ids: the sort's device valid extent.
+        top_k: routes per token.
+        zero_out: optional ``[M, K]`` tensor in the activations' dtype with
+            unit inner stride, zeroed by the same launch.
+
+    Returns:
+        Token-order E2M1 codes ``[M, K // 2]`` and the sorted-route CDNA4
+        scales ``[rows_pad, K // 32]``.
+    """
+    rows, k = activations.shape
+    k_scale = k // MXFP4_BLOCK
+    if (
+        activations.dtype not in (torch.bfloat16, torch.float16)
+        or activations.stride(1) != 1
+        or k % MXFP4_BLOCK
+        or k_scale % _ALIGN_K_SCALE_SWIZZLE
+    ):
+        raise ValueError(
+            "sorted-scale MXFP4 quantize needs 16-bit [M, K] rows with unit inner "
+            f"stride and K/32 divisible by {_ALIGN_K_SCALE_SWIZZLE}"
+        )
+    if route_rank.shape != (rows * top_k,) or route_rank.dtype != torch.int32:
+        raise ValueError("route_rank must be int32 [M * top_k]")
+    if zero_out is not None and (
+        zero_out.shape != activations.shape
+        or zero_out.dtype != activations.dtype
+        or zero_out.stride(1) != 1
+    ):
+        raise ValueError("zero_out must match the activations with unit inner stride")
+    sorted_rows = int(sorted_ids.shape[0])
+    rows_pad = triton.cdiv(sorted_rows, _NON_K_PRESHUFFLE_BLOCK_SIZE) * (
+        _NON_K_PRESHUFFLE_BLOCK_SIZE
+    )
+    codes = torch.empty((rows, k // 2), dtype=torch.uint8, device=activations.device)
+    scale = torch.empty(
+        (rows_pad, k_scale), dtype=torch.uint8, device=activations.device
+    )
+    if rows == 0 or sorted_rows == 0:
+        return codes, scale
+    block_m, block_k_scale = _SORTED_SCALE_TILE
+    token_programs = triton.cdiv(rows, block_m)
+    grid = (
+        token_programs + triton.cdiv(sorted_rows, _SORTED_SCALE_PAD_ROWS),
+        triton.cdiv(k_scale, block_k_scale),
+    )
+    _mxfp4_quantize_sorted_scale_kernel[grid](
+        activations,
+        codes,
+        route_rank,
+        sorted_ids,
+        num_valid_ids,
+        scale,
+        activations if zero_out is None else zero_out,
+        activations.stride(0),
+        codes.stride(0),
+        0 if zero_out is None else zero_out.stride(0),
+        k_scale * _NON_K_PRESHUFFLE_BLOCK_SIZE,
+        rows,
+        token_programs,
+        K_SCALE=k_scale,
+        TOPK=top_k,
+        ZERO_OUT=zero_out is not None,
+        BLOCK_SIZE=MXFP4_BLOCK,
+        BLOCK_M=block_m,
+        BLOCK_K_SCALE=block_k_scale,
+        PAD_ROWS=_SORTED_SCALE_PAD_ROWS,
+        num_warps=4,
+    )
+    return codes, scale
+
+
 def _as_gather_tensor(gather_indx: Any | None) -> torch.Tensor | None:
     if gather_indx is None:
         return None

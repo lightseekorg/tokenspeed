@@ -56,6 +56,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
     _dynamic_fp8_quantize,
     _quantize_mxfp4_activation,
     fp8_quantize,
+    quantize_mxfp4_sorted_scale,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
     _ROUTING_METHOD_RENORMALIZE,
@@ -2106,6 +2107,27 @@ def _package_prefill_reduces(
     return rows > (2048 if activation_format == "e2m1" else 64)
 
 
+def _package_fuses_activation_scale(
+    hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
+    activation_format: str,
+    routes: int,
+) -> bool:
+    """Whether one launch quantizes the tokens into sorted-route scales.
+
+    Decode-sized E2M1 calls with BF16 input, up to 8192 routes: the launch
+    quantizes the tokens and writes their scales at every route's sorted
+    slot, which the sort records.
+    """
+    return (
+        activation_format == "e2m1"
+        and x_quantized is None
+        and not isinstance(hidden_states, tuple)
+        and hidden_states.stride(1) == 1
+        and 0 < routes <= 8192
+    )
+
+
 def _package_prefill_row_representatives(
     min_rows: int,
     max_rows: int,
@@ -2408,6 +2430,11 @@ def _maybe_gluon_package_mxfp4_prefill(
         swiglu_args=(swiglu_alpha, swiglu_limit, swiglu_beta),
         situ_linear_beta=situ_linear_beta,
     )
+    fuse_scale = _package_fuses_activation_scale(
+        hidden_states, x_quantized, activation_format, n_tokens * top_k
+    )
+    # The atomic stage 2 accumulates into out; the fused quantize zeroes it.
+    zero_out = fuse_scale and do_finalize and not force_reduce
     routes, q_inter, stage2_scale, out = _package_prefill_gate_up(
         hidden_states,
         x_quantized,
@@ -2428,6 +2455,8 @@ def _maybe_gluon_package_mxfp4_prefill(
         output_k=_package_stage2_k(package_w2_scale),
         deterministic_order=False,
         out=out,
+        fuse_scale=fuse_scale,
+        zero_out=zero_out,
     )
     stage2_out = _package_prefill_down(
         q_inter,
@@ -2444,6 +2473,7 @@ def _maybe_gluon_package_mxfp4_prefill(
         initialize_unowned_routes=do_finalize or activation_format != "e2m1",
         activation_format=activation_format,
         logical_k=inter_dim,
+        out_initialized=zero_out,
     )
     if not do_finalize:
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
@@ -2506,10 +2536,15 @@ def _package_prefill_gate_up(
     output_k: int,
     deterministic_order: bool,
     out: torch.Tensor | None,
+    fuse_scale: bool,
+    zero_out: bool,
 ) -> tuple[MXFP4SortedRoutes, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sort routes and run the gate/up GEMM into sorted block-scaled rows.
 
-    ``b_layout`` names the W13 bank layout (``B_LAYOUT_*``).
+    ``b_layout`` names the W13 bank layout (``B_LAYOUT_*``). With
+    ``fuse_scale`` (``_package_fuses_activation_scale``) the sort runs as one
+    chunk and one launch quantizes the tokens into sorted-route scales; with
+    ``zero_out`` that launch also zeroes ``out``.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
         gluon_moe_sorting,
@@ -2528,6 +2563,11 @@ def _package_prefill_gate_up(
     top_k = int(topk_ids.shape[1])
     n_experts = int(package_w13.shape[0])
     sort_block_m = config.block_m
+    route_rank = (
+        torch.empty((n_tokens * top_k,), dtype=torch.int32, device=device)
+        if fuse_scale
+        else None
+    )
     # A single route chunk fuses the short-prefill histogram and prefix scan.
     # Larger prefills retain chunk ordering for the stage-1 activation gather.
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, out = (
@@ -2543,6 +2583,10 @@ def _package_prefill_gate_up(
             deterministic_order=deterministic_order,
             expert_start=expert_start,
             out=out,
+            # The one-program histogram stays faster than the chunked sort
+            # through 3072 routes.
+            single_chunk=fuse_scale and n_tokens * top_k <= 3072,
+            route_rank=route_rank,
         )
     )
 
@@ -2555,6 +2599,15 @@ def _package_prefill_gate_up(
             hidden_states,
             sorted_ids,
             num_valid_ids,
+        )
+    elif fuse_scale:
+        q_hidden, stage1_scale = quantize_mxfp4_sorted_scale(
+            hidden_states,
+            route_rank,
+            sorted_ids,
+            num_valid_ids,
+            top_k,
+            out if zero_out else None,
         )
     else:
         q_hidden, q_hidden_scale = _resolve_mxfp4_activation(
@@ -2665,10 +2718,12 @@ def _package_prefill_down(
     initialize_unowned_routes: bool,
     activation_format: str,
     logical_k: int,
+    out_initialized: bool = False,
 ) -> torch.Tensor:
     """Run the down GEMM over sorted block-scaled rows.
 
-    ``b_layout`` names the W2 bank layout (``B_LAYOUT_*``).
+    ``b_layout`` names the W2 bank layout (``B_LAYOUT_*``). ``out_initialized``
+    says an atomic stage 2's ``out`` is already zero.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (
         invoke_gluon_mxfp4_moe_stage2_1x2,
@@ -2702,6 +2757,7 @@ def _package_prefill_down(
         force_reduce=force_reduce,
         input_sorted=True,
         a_format=activation_format,
+        out_initialized=out_initialized,
         wide_tile=_stage2_wide_tile(
             routes.wide_tiles,
             routes.block_m,
@@ -2867,6 +2923,8 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
         output_k=inter_dim,
         deterministic_order=True,
         out=None,
+        fuse_scale=False,
+        zero_out=False,
     )
     return routes
 

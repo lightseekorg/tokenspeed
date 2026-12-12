@@ -1985,8 +1985,12 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     *,
     b_layout: int,
     wide_tile: bool,
+    out_initialized: bool = False,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
+
+    ``out_initialized`` says ``out`` is already zero, so the atomic epilogue
+    skips zeroing it.
 
     ``b_layout`` names the W2 bank layout (``B_LAYOUT_*`` of
     ``prefill_stage1``): the MFMA16 shuffle, which this function applies
@@ -2244,7 +2248,8 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
         # `out`. Caller's `out` must be zero-initialised so the first
         # accumulator lands on a clean slate. We zero it here -- one
         # bf16 fill is cheap relative to skipping the scratch + reduce.
-        out.zero_()
+        if not out_initialized:
+            out.zero_()
         c_ptr = out
         c_stride_m = out.stride(0)
         c_stride_n = out.stride(1)
