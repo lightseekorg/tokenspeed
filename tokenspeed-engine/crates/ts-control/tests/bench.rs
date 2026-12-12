@@ -110,7 +110,7 @@ fn bench_commit_decode() {
         let mut state = RequestState::new(vec![0; 16], 1 << 30, BTreeSet::new(), true, None, false);
         p.assign_admission(&mut state);
         p.assign_admission(&mut state);
-        p.register(rid.clone(), state);
+        p.register(rid.clone(), state, &SamplingParams::default());
         let _ = p
             .commit(
                 &batch(&[(rid.as_str(), 16, 0, 16)], 1),

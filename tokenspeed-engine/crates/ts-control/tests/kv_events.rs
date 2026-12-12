@@ -994,7 +994,7 @@ result = ts.Scheduler(cfg)
             false,
         );
         processor.assign_admission(&mut state);
-        processor.register(rid.clone(), state);
+        processor.register(rid.clone(), state, &ts_wire::SamplingParams::default());
         pending_specs.push(RequestSpec {
             admission_id: 0,
             request_id: rid,

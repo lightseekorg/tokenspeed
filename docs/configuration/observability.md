@@ -235,11 +235,29 @@ The following table describes the request lifecycle log events:
 
 | Event | When it appears | Fields besides `rid` |
 | --- | --- | --- |
-| `ts_request_accepted` | The engine registers the request. | Role, session ID when present, input tokens, and effective maximum new tokens |
+| `ts_request_accepted` | The engine registers the request. | Role, session ID when present, input tokens, sampling and stopping parameters, streaming and logprob settings, and any structured-output constraint |
 | `ts_prefill_kv_transfer_queued` | A prefill rank queues the final KV chunk for a data transfer. | Bootstrap room, rank, token range `[start_idx, end_idx)`, and block count across cache groups |
 | `ts_decode_kv_transfer_success` | The decode replica confirms receipt of KV and the bootstrap token. | Bootstrap room, rank, cached tokens, and output token count |
 | `ts_decode_kv_transfer_failed` | The decode replica confirms transfer failure. | Bootstrap room (also retained as `room` for compatibility), rank, and failure reason when available |
 | `ts_request_finished` | The engine releases the request or refuses it at admission. | Role, prompt, cached and completion token counts, finish and abort reasons, `e2e_latency_s` when the frontend supplied a creation time, and optional `request_stats` |
+
+The accepted event records the resolved `temperature`, `top_p`, `top_k`,
+`min_p`, `seed`, `frequency_penalty`, `presence_penalty`, `repetition_penalty`,
+`min_new_tokens`, `max_new_tokens`, and `ignore_eos`. It also records the effective
+`stop_token_ids` (including model EOS IDs, or empty with `ignore_eos`) and any
+request-supplied `thinking_budget`.
+For example, a zero-temperature request logs `temperature=1.0`, `top_k=1`, and
+`seed=0` after greedy normalization. A disabled top-k logs its internal value
+of 1073741824. A constrained request also logs the full `json_schema`, `regex`,
+`ebnf`, or `structural_tag` it carries after ingress processing. On reasoning
+models that wrap a JSON schema in a structural tag, the log shows that tag.
+
+`stream` and `stream_interval` describe how the engine delivers outputs. The
+interval is in tokens and includes the server default when a streaming request
+omits its override. Non-streaming requests show the engine's periodic flush
+interval. `return_logprob`, `logprob_start_len`, `top_logprobs_num`, and
+`return_full_vocab_topk` describe the logprobs requested. The start position
+is resolved against the prompt length and applies when logprobs are enabled.
 
 These events are enabled for every request at the default `INFO` log level, with
 `WARN` for a failed transfer. They are independent of the request-stats flag.

@@ -242,7 +242,7 @@ pub fn admit_one(
     match ingress::admit(request, &limits(config)).expect("request has a rid") {
         Admitted::Run(mut admission) => {
             processor.assign_admission(&mut admission.state);
-            processor.register(admission.rid, admission.state);
+            processor.register(admission.rid, admission.state, &admission.sampling_params);
             admission.spec
         }
         Admitted::Refused { state, .. } => panic!(

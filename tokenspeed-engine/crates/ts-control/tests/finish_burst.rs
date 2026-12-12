@@ -169,7 +169,11 @@ fn processor(specs: &[RequestSpec]) -> OutputProcessor {
             false,
         );
         p.assign_admission(&mut state);
-        p.register(r.request_id.clone(), state);
+        p.register(
+            r.request_id.clone(),
+            state,
+            &ts_wire::SamplingParams::default(),
+        );
     }
     p
 }

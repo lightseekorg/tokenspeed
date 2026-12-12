@@ -22,10 +22,43 @@
 
 use std::collections::BTreeSet;
 use ts_control::{
+    ingress::{admit, Admitted, IngressLimits, LogprobServability},
     output::{FinishLog, OutputProcessor, Role},
     request::RequestState,
     request_stats::wall_seconds,
 };
+use ts_wire::{SamplingParams, TokenizedGenerateReqInput};
+
+fn register(p: &mut OutputProcessor, request: TokenizedGenerateReqInput) {
+    let limits = IngressLimits {
+        vocab_size: 128,
+        eos_token_ids: vec![2],
+        top_k_exclusive_max: None,
+        max_model_len: 128,
+        max_req_input_len: 120,
+        enable_output_logprobs: true,
+        requires_bootstrap: false,
+        multimodal: false,
+        grammar: true,
+        reasoning: None,
+        reasoning_usage: None,
+        logprobs: LogprobServability {
+            full_vocab_top_k: 4,
+            supports_prompt_logprobs: true,
+            logprob_order: "torch".into(),
+            blockwise_logprob_order: true,
+            pipeline_parallel: false,
+            disaggregated: true,
+            lm_head_tp_under_dp: false,
+            computes_prompt_logprobs: false,
+        },
+    };
+    let Some(Admitted::Run(mut admission)) = admit(request, &limits) else {
+        panic!("expected the request to be admitted");
+    };
+    p.assign_admission(&mut admission.state);
+    p.register(admission.rid, admission.state, &admission.sampling_params);
+}
 
 #[test]
 fn request_events_pair_admission_with_completion_and_transfer_failure() {
@@ -41,7 +74,7 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
         tracing::subscriber::with_default(subscriber, || {
             let mut p = OutputProcessor::new(
                 None,
-                1,
+                4,
                 None,
                 Role::Decode,
                 false,
@@ -52,10 +85,32 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
                 false,
                 None,
             );
-            let mut state = RequestState::new(vec![5, 6], 1, BTreeSet::new(), true, None, false);
-            state.created_time = wall_seconds() - 1.0;
-            p.assign_admission(&mut state);
-            p.register("ok".to_owned(), state);
+            let params = SamplingParams {
+                max_new_tokens: Some(1),
+                temperature: 0.75,
+                top_p: 0.9,
+                top_k: 8,
+                min_p: 0.05,
+                seed: Some(42),
+                frequency_penalty: 0.25,
+                presence_penalty: -0.5,
+                repetition_penalty: 1.1,
+                min_new_tokens: 1,
+                ignore_eos: true,
+                stream_interval: Some(3),
+                thinking_budget: Some(0),
+                json_schema: Some("{\n\"type\": \"integer\"\n}".into()),
+                ..SamplingParams::default()
+            };
+            register(
+                &mut p,
+                TokenizedGenerateReqInput {
+                    input_ids: Some(vec![5, 6]),
+                    created_time: wall_seconds() - 1.0,
+                    stream: true,
+                    ..TokenizedGenerateReqInput::new("ok", params)
+                },
+            );
             p.remote_prefill_done(
                 "ok",
                 7,
@@ -65,15 +120,37 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
                 (std::time::SystemTime::now(), std::time::Instant::now()),
             );
             p.finish_remote_prefill_only("ok");
-            let mut failed = RequestState::new(vec![8, 9], 3, BTreeSet::new(), true, None, false);
-            p.assign_admission(&mut failed);
-            p.register("failed".to_owned(), failed);
+            let full_vocab = SamplingParams {
+                max_new_tokens: Some(3),
+                stop_token_ids: Some(vec![9]),
+                ..SamplingParams::default()
+            };
+            register(
+                &mut p,
+                TokenizedGenerateReqInput {
+                    input_ids: Some(vec![8, 9]),
+                    return_logprob: true,
+                    top_logprobs_num: 4,
+                    return_full_vocab_topk: true,
+                    ..TokenizedGenerateReqInput::new("failed", full_vocab)
+                },
+            );
             p.fail_transfer("failed");
             p.fail_transfer("failed");
-            let mut duplicate =
-                RequestState::new(vec![10, 11], 1, BTreeSet::new(), true, None, false);
-            p.assign_admission(&mut duplicate);
-            p.register("duplicate".to_owned(), duplicate);
+            let greedy = SamplingParams {
+                max_new_tokens: Some(1),
+                temperature: 0.0,
+                regex: Some("[a-z]+".into()),
+                ..SamplingParams::default()
+            };
+            register(
+                &mut p,
+                TokenizedGenerateReqInput {
+                    input_ids: Some(vec![10, 11]),
+                    stream: true,
+                    ..TokenizedGenerateReqInput::new("duplicate", greedy)
+                },
+            );
             let mut refused = RequestState::new(vec![12], 1, BTreeSet::new(), true, None, false);
             refused.abort("duplicate request ID", true, Some(409));
             assert_eq!(
@@ -109,6 +186,23 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
                 "rid=\"ok\"",
                 "input_tokens=2",
                 "max_new_tokens=1",
+                "temperature=0.75",
+                "top_p=0.9",
+                "top_k=8",
+                "min_p=0.05",
+                "seed=42",
+                "frequency_penalty=0.25",
+                "presence_penalty=-0.5",
+                "repetition_penalty=1.1",
+                "min_new_tokens=1",
+                "ignore_eos=true",
+                "stop_token_ids={}",
+                "thinking_budget=0",
+                "stream=true",
+                "stream_interval=3",
+                "return_logprob=false",
+                "return_full_vocab_topk=false",
+                r#"json_schema="{\n\"type\": \"integer\"\n}""#,
             ],
             &[
                 "event=ts_request_finished",
@@ -118,14 +212,32 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
                 "cached_tokens=1",
                 "e2e_latency_s=",
             ],
-            &["event=ts_request_accepted", "rid=\"failed\""],
+            &[
+                "event=ts_request_accepted",
+                "rid=\"failed\"",
+                "stop_token_ids={2, 9}",
+                "stream=false",
+                "stream_interval=50",
+                "return_logprob=true",
+                "logprob_start_len=1",
+                "top_logprobs_num=4",
+                "return_full_vocab_topk=true",
+            ],
             &[
                 "event=ts_request_finished",
                 "rid=\"failed\"",
                 "completion_tokens=0",
                 "finish_reason=\"abort\"",
             ],
-            &["event=ts_request_accepted", "rid=\"duplicate\""],
+            &[
+                "event=ts_request_accepted",
+                "rid=\"duplicate\"",
+                "temperature=1.0 ",
+                "top_k=1 ",
+                "seed=0 ",
+                "stream_interval=4",
+                r#"regex="[a-z]+""#,
+            ],
             &[
                 "event=ts_request_finished",
                 "rid=\"duplicate\"",
@@ -145,6 +257,9 @@ fn request_events_pair_admission_with_completion_and_transfer_failure() {
             }
         }
         assert!(!lines[3].contains("e2e_latency_s="));
+        for field in ["json_schema=", "regex=", "ebnf=", "structural_tag="] {
+            assert!(!lines[2].contains(field), "{log}");
+        }
         assert_eq!(
             log.matches("RequestStats(").count(),
             if request_stats { 3 } else { 0 }

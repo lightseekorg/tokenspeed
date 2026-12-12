@@ -30,11 +30,14 @@ use std::{
 use ts_metrics::PdPhase;
 use ts_scheduler::{profile, ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView};
 
-use ts_wire::output::FinishDetails;
+use ts_wire::{output::FinishDetails, SamplingParams};
 
 use crate::{
     codec::{Reader, Writer},
-    request::{AbortCode, FinishReason, InputLogprobs, PrefillExecutionTiming, RequestState},
+    request::{
+        AbortCode, FinishReason, InputLogprobs, PrefillExecutionTiming, RequestState,
+        FORCED_STREAM_INTERVAL,
+    },
     request_stats::{self, wall_seconds, PdMilestone, RequestTimings},
     request_timing::EventStamp,
 };
@@ -1058,7 +1061,12 @@ impl OutputProcessor {
 
     /// Register a request whose identity was assigned before data-plane admission.
     /// An abort that arrived before it applies now.
-    pub fn register(&mut self, rid: String, mut state: RequestState) {
+    pub fn register(
+        &mut self,
+        rid: String,
+        mut state: RequestState,
+        sampling_params: &SamplingParams,
+    ) {
         assert_ne!(state.admission, 0, "assign an identity before registration");
         state.request_timing.accepted = Some(EventStamp::now());
         if let Some(index) = self.pending_aborts.iter().position(|(id, _)| *id == rid) {
@@ -1079,6 +1087,28 @@ impl OutputProcessor {
                 session_id = state.session_id.as_deref(),
                 input_tokens = state.prompt_len,
                 max_new_tokens = state.max_new_tokens,
+                temperature = sampling_params.temperature,
+                top_p = sampling_params.top_p,
+                top_k = sampling_params.top_k,
+                min_p = sampling_params.min_p,
+                seed = sampling_params.seed,
+                frequency_penalty = sampling_params.frequency_penalty,
+                presence_penalty = sampling_params.presence_penalty,
+                repetition_penalty = sampling_params.repetition_penalty,
+                min_new_tokens = sampling_params.min_new_tokens,
+                ignore_eos = sampling_params.ignore_eos,
+                stop_token_ids = ?state.stop_token_ids,
+                thinking_budget = sampling_params.thinking_budget,
+                stream = state.stream,
+                stream_interval = state.streaming_interval(self.stream_interval).unwrap_or(FORCED_STREAM_INTERVAL),
+                return_logprob = state.return_logprob,
+                logprob_start_len = state.logprob_start_len,
+                top_logprobs_num = state.top_logprobs_num,
+                return_full_vocab_topk = state.full_vocab_top_k > 0,
+                json_schema = sampling_params.json_schema.as_deref(),
+                regex = sampling_params.regex.as_deref(),
+                ebnf = sampling_params.ebnf.as_deref(),
+                structural_tag = sampling_params.structural_tag.as_deref(),
                 "event=ts_request_accepted"
             );
         }
@@ -2555,7 +2585,7 @@ mod tests {
 
     fn register_state(p: &mut OutputProcessor, rid: String, mut state: RequestState) {
         p.assign_admission(&mut state);
-        p.register(rid, state);
+        p.register(rid, state, &SamplingParams::default());
     }
 
     fn register(p: &mut OutputProcessor, rid: &str, prompt: i64, max_new: i64, stop: &[i32]) {

@@ -4836,8 +4836,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.data_plane.admit(&admissions)?;
         let mut submissions = Vec::with_capacity(admissions.len());
         for (admission, room_lease) in admissions.into_iter().zip(room_leases) {
-            self.outputs
-                .register(admission.rid.clone(), admission.state);
+            self.outputs.register(
+                admission.rid.clone(),
+                admission.state,
+                &admission.sampling_params,
+            );
             let submission = Submission {
                 rid: admission.rid,
                 spec: admission.spec,
