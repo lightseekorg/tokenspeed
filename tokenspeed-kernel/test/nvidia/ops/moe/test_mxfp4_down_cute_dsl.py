@@ -32,6 +32,8 @@ lookup must agree with FlashInfer's own.
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.moe.cute_dsl import cute_dsl_mxfp4_down
@@ -186,6 +188,57 @@ def test_down_matches_trtllm_fc2_bitwise(
         assert split[0][rows].abs().amax() > 0
 
 
+@requires_down
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="Kimi-K3's SM107 decode route tiles",
+)
+def test_down_runs_kimi_k3_decode_rows(monkeypatch) -> None:
+    """Kimi-K3 TP8's routed experts take the down kernel at every decode width past the decode chain.
+
+    A FlashInfer whose tuned FC2 configs the kernel does not reproduce keeps the
+    fused FC2 instead, which only this test notices.
+    """
+    from tokenspeed_kernel.ops import tuning
+    from tokenspeed_kernel.ops.moe.flashinfer import (
+        flashinfer_trtllm_mxfp4_situ_moe_weights,
+    )
+
+    experts, hidden, top_k = 896, 3584, 16
+    raw = make_mxfp4_moe_weights(
+        experts,
+        hidden,
+        ISPP,
+        torch.Generator().manual_seed(20261212),
+        device="cpu",
+        scale_range=(118, 123),
+    )
+    w = _MoEWeights(raw, experts, 0)
+    w.top_k, w.hidden_size = top_k, hidden
+    w = w.cuda()
+    flashinfer_trtllm_mxfp4_situ_moe_weights({}, w)
+
+    def routes(rows: int):
+        generator = torch.Generator().manual_seed(rows)
+        x = (torch.randn(rows, hidden, generator=generator) * 4.0).bfloat16()
+        ids = torch.rand(rows, experts, generator=generator).topk(top_k).indices
+        weights = torch.rand(rows, top_k, generator=generator) + 0.1
+        weights = (weights / weights.sum(-1, keepdim=True)).bfloat16()
+        return x.cuda(), ids.int().cuda(), weights.cuda()
+
+    monkeypatch.setattr(tuning, "_autotune_max_num_tokens", 512)
+    with (
+        torch.no_grad(),
+        tuning.autotune(tune_mode=True, tuning_buckets=None, round_up=None),
+    ):
+        _apply(w, *routes(512))
+    # Its decode graph widths at an 8-token verify window, from 72 rows up.
+    for rows in (72, 128, 192, 256, 384, 512):
+        with torch.no_grad():
+            names = _launched(lambda route=routes(rows): _apply(w, *route))
+        assert any("Mxfp4DownKernel" in name for name in names), (rows, names)
+
+
 def _route_tables(*, tile: int, num_tiles: int, num_experts: int, seed: int):
     """Route tiles on random experts, every third one partly filled."""
     generator = torch.Generator().manual_seed(seed)
@@ -283,7 +336,7 @@ def test_down_matches_each_unsplit_fc2_config(tile: int) -> None:
 
 
 @requires_down
-def test_gate_keeps_fused_call_for_split_k_unaligned_k_and_extras() -> None:
+def test_gate_keeps_fused_call_for_split_k_unaligned_k_and_extras(caplog) -> None:
     from tokenspeed_kernel.ops.moe import flashinfer as moe_flashinfer
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import MoeGemmConfigs
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
@@ -317,7 +370,17 @@ def test_gate_keeps_fused_call_for_split_k_unaligned_k_and_extras() -> None:
 
     planned = plan(unsplit[0])
     assert planned is not None and planned.fc1_config == fc1
-    assert plan(split[0]) is None
+    moe_flashinfer._warn_mxfp4_down_declined.cache_clear()
+    with caplog.at_level(logging.WARNING, logger=moe_flashinfer.__name__):
+        assert plan(split[0]) is None
+        assert plan(split[0]) is None
+    # A layer the down kernel serves says once why it keeps the fused FC2.
+    declines = [
+        r.getMessage()
+        for r in caplog.records
+        if "fused trtllm-gen FC2" in r.getMessage()
+    ]
+    assert len(declines) == 1 and f"FC2 config {split[0]}" in declines[0]
     # The split path applies neither expert biases nor a clamp limit.
     w.w13_weight_bias = torch.zeros(NUM_EXPERTS, 2 * ISPP, device="cuda")
     assert plan(unsplit[0]) is None

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import logging
 import math
 import os
 import warnings
@@ -52,6 +53,7 @@ from tokenspeed_kernel.signature import (
     format_signatures,
 )
 
+logger = logging.getLogger(__name__)
 platform = current_platform()
 _FUSED_NVFP4_ROUTING = os.environ.get("TOKENSPEED_FUSED_NVFP4_ROUTING") == "1"
 
@@ -2704,6 +2706,16 @@ if platform.is_nvidia:
             mma_k=fc2.mma_k,
         )
 
+    @functools.cache
+    def _warn_mxfp4_down_declined(
+        ispp: int, hidden: int, tile_n: int, reason: str
+    ) -> None:
+        """Log once that a layer a down kernel serves keeps the fused FC2."""
+        logger.warning(
+            f"MXFP4 SiTU experts (intermediate {ispp}, hidden {hidden}, tile {tile_n}) "
+            f"keep the fused trtllm-gen FC2: {reason}"
+        )
+
     def _mxfp4_down_plan(
         candidates: list[KernelSpec],
         w: torch.nn.Module,
@@ -2725,12 +2737,28 @@ if platform.is_nvidia:
         Returns:
             The kernel and the configs it follows, or ``None`` to keep the fused call.
         """
-        if not candidates or configs is None or configs.tile_n != tile_n:
+        if not candidates:
+            return None
+        shape = (w.intermediate_size_per_partition, hidden, tile_n)
+        if configs is None:
+            from flashinfer.autotuner import AutoTuner
+
+            # While tuning the lookup has no tactic yet by design.
+            if not AutoTuner.get().is_tuning_mode:
+                _warn_mxfp4_down_declined(*shape, "no tuned tactic for the shape")
+            return None
+        if configs.tile_n != tile_n:
+            _warn_mxfp4_down_declined(
+                *shape, f"the tuned tactic routes tiles of {configs.tile_n} rows"
+            )
             return None
         kernel = _mxfp4_down_kernel(
             candidates, w, hidden, tile_n, configs.fc2_config, device_index
         )
         if kernel is None:
+            _warn_mxfp4_down_declined(
+                *shape, f"no down kernel reproduces FC2 config {configs.fc2_config}"
+            )
             return None
         return _Mxfp4DownPlan(
             down=kernel.down, fc1_config=configs.fc1_config, mma_k=kernel.mma_k

@@ -634,7 +634,11 @@ FC2's bit for bit.
 
 **Fallback.** Split-K FC2 configs, larger route tiles (R128c4 scales), layers
 with biases or a clamp limit, untuned shapes and calls without a routing slot
-keep the fused FlashInfer call.
+keep the fused FlashInfer call. Where a registered down kernel fits the layer
+but the tuned tactic still keeps the fused FC2 (no tactic, another route tile,
+or an FC2 config no kernel reproduces, as a new FlashInfer cubin set could
+give), one warning per shape names the reason; a GPU test checks that Kimi-K3
+TP8's decode widths on SM107 take the down kernel.
 
 ### NVFP4 squared ReLU
 
