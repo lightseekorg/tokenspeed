@@ -403,17 +403,6 @@ def _score_select_packed(
                     PACKED=True,
                     num_warps=4,
                 )
-                # The block select lists the blocks in ascending order.
-                select_rows(
-                    compact,
-                    blocks,
-                    live_widths,
-                    topk,
-                    row_out[start:end],
-                    row_lens[start:end],
-                    window=packed,
-                    ordered=True,
-                )
             else:
                 select_rows(
                     buffer,
@@ -424,6 +413,19 @@ def _score_select_packed(
                     row_lens[start:end],
                     window=packed,
                 )
+        if within:
+            # Every window gathered its rows' best blocks into compact, a buffer
+            # no window reuses: one select over all rows, the blocks listed in
+            # ascending order by the block select.
+            select_rows(
+                compact,
+                blocks,
+                live_widths,
+                topk,
+                row_out[start:end],
+                row_lens[start:end],
+                ordered=True,
+            )
 
 
 def _logical_from_scan(columns: torch.Tensor, candidate_blocks: torch.Tensor | None):
