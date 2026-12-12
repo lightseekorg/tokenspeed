@@ -154,7 +154,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         layer.scheme = scheme
         return CompressedTensorsLinearMethod(self)
 
-    def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+    def get_supported_act_dtypes(self) -> list[torch.dtype]:
         return [torch.float16, torch.bfloat16]
 
     @classmethod
@@ -191,7 +191,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         )
         if is_4bit_group32:
             if weight_quant.type == QuantizationType.INT and (
-                self._is_wNa16_group_channel(weight_quant, input_quant)
+                self._is_wna16_group_channel(weight_quant, input_quant)
             ):
                 return "mxint4"
             if weight_quant.type == QuantizationType.FLOAT:
@@ -269,9 +269,10 @@ class CompressedTensorsConfig(QuantizationConfig):
         kv_cache_scheme = config.get("kv_cache_scheme")
         if kv_cache_scheme is not None:
             logger.warning(
-                f"compressed-tensors kv_cache_scheme {kv_cache_scheme} is not "
-                "applied: the KV cache dtype follows --kv-cache-dtype, which "
-                "keeps the model dtype by default."
+                "compressed-tensors kv_cache_scheme %s is not applied: the KV "
+                "cache dtype follows --kv-cache-dtype, which keeps the model "
+                "dtype by default.",
+                kv_cache_scheme,
             )
 
         return cls(
@@ -297,13 +298,13 @@ class CompressedTensorsConfig(QuantizationConfig):
             2. A list of layer names to ignore for sparsity
         """
         if not (sparsity_config := config.get(SPARSITY_CONFIG_NAME)):
-            return dict(), []
+            return {}, []
 
         sparsity_config = SparsityCompressionConfig.model_validate(sparsity_config)
-        sparse_scheme_map: dict[str, SparsityCompressionConfig] = {
-            target: sparsity_config for target in sparsity_config.targets or list()
-        }
-        sparsity_ignore_list = sparsity_config.ignore or list()
+        sparse_scheme_map: dict[str, SparsityCompressionConfig] = dict.fromkeys(
+            sparsity_config.targets or [], sparsity_config
+        )
+        sparsity_ignore_list = sparsity_config.ignore or []
         return sparse_scheme_map, sparsity_ignore_list
 
     @classmethod
@@ -315,7 +316,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         :return: A dictionary mapping target layer names to their corresponding
             quantization_args for weights and input activations
         """
-        target_scheme_map: dict[str, Any] = dict()
+        target_scheme_map: dict[str, Any] = {}
         quant_format = cast(str, config.get("format"))
 
         # The quant_config has multiple config_groups, each containing
@@ -327,7 +328,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         # pydantic model, which is used to verify the structure of the
         # quant_config and also store the details for later use.
 
-        config_groups = config.get("config_groups", dict())
+        config_groups = config.get("config_groups", {})
         for _, quant_config in config_groups.items():
             targets = quant_config.get("targets")
             for target in targets:
@@ -353,7 +354,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                             )
                     else:
                         target_scheme_map[target]["input_activations"] = (
-                            QuantizationArgs.model_validate(  # noqa: E501
+                            QuantizationArgs.model_validate(
                                 quant_config.get("input_activations")
                             )
                         )
@@ -433,17 +434,11 @@ class CompressedTensorsConfig(QuantizationConfig):
             QuantizationStrategy.TENSOR,
             QuantizationStrategy.CHANNEL,
         ]
-        if not (
-            is_symmetric_weight
-            and is_static_weight  # noqa: SIM103
-            and is_per_tensor_or_channel_weight
-        ):
-            return False
+        return (
+            is_symmetric_weight and is_static_weight and is_per_tensor_or_channel_weight
+        )
 
-        # All conditions satisfied.
-        return True
-
-    def _is_wNa16_group_channel(
+    def _is_wna16_group_channel(
         self, weight_quant: BaseModel, input_quant: BaseModel
     ) -> bool:
         input_quant_none = input_quant is None
@@ -475,7 +470,7 @@ class CompressedTensorsConfig(QuantizationConfig):
             )
 
         # Detect If Mixed Precision
-        if self._is_wNa16_group_channel(weight_quant, input_quant):
+        if self._is_wna16_group_channel(weight_quant, input_quant):
             if (
                 self.quant_format == CompressionFormat.pack_quantized.value
                 and weight_quant.num_bits in WNA16_SUPPORTED_BITS
@@ -585,7 +580,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         # Raise error if device does not support the scheme
         # (e.g. fp8 needs ada lovelace)
         self._check_scheme_supported(scheme.get_min_capability())
-        logger.debug(f"Using scheme: {scheme.__class__.__name__!s} for {layer_name!s}")
+        logger.debug("Using scheme: %s for %s", scheme.__class__.__name__, layer_name)
         return scheme
 
     @staticmethod
@@ -656,7 +651,6 @@ class CompressedTensorsConfig(QuantizationConfig):
 
 
 class CompressedTensorsLinearMethod(LinearMethodBase):
-
     def __init__(self, quantization_config: CompressedTensorsConfig):
         self.quantization_config = quantization_config
 

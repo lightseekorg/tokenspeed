@@ -177,7 +177,7 @@ def rel_mha_extend_mxfp8(
     if whole:
         return parts[0]
     results = []
-    for pieces in zip(*parts) if return_lse else (parts,):
+    for pieces in zip(*parts, strict=True) if return_lse else (parts,):
         full = pieces[0].new_zeros((q.shape[0], *pieces[0].shape[1:]))
         torch.cat(pieces, out=full[: cu_q_cpu[num_reqs]])
         results.append(full)
@@ -337,9 +337,11 @@ class InklingAttnBackend(AttentionBackend):
             device=attn_config.device,
         )
         logger.info(
-            f"Inkling {('draft ' if is_draft else '')!s}conv state pool: {num_layers:d} "
-            f"layers x {attn_config.max_resident_requests + 2:d} slots, "
-            f"{conv_pool.mem_usage_bytes() / (1 << 20):.1f} MiB",
+            "Inkling %sconv state pool: %d layers x %d slots, %.1f MiB",
+            "draft " if is_draft else "",
+            num_layers,
+            attn_config.max_resident_requests + 2,
+            conv_pool.mem_usage_bytes() / (1 << 20),
         )
         kv_dequant_scratch = None
         shape = (
@@ -354,8 +356,9 @@ class InklingAttnBackend(AttentionBackend):
             )
             kv_dequant_scratch = (k, torch.zeros_like(k))
             logger.info(
-                f"Inkling MXFP8 KV dequant scratch: {rows:d} tokens, "
-                f"{2 * k.numel() * k.element_size() / (1 << 30):.2f} GiB"
+                "Inkling MXFP8 KV dequant scratch: %d tokens, %.2f GiB",
+                rows,
+                2 * k.numel() * k.element_size() / (1 << 30),
             )
         return cls(
             inner,
@@ -490,7 +493,7 @@ class InklingAttnBackend(AttentionBackend):
         self.conv_columns = conv_columns_for_pool(cache_pool)
         self._conv_geometry_latched = self._conv_geometry(cache_pool)
         logger.info(
-            f"Inkling ShortConv checkpoint groups: {self.conv_columns['groups']!s}"
+            "Inkling ShortConv checkpoint groups: %s", self.conv_columns["groups"]
         )
 
     @property
@@ -868,7 +871,7 @@ class InklingAttnBackend(AttentionBackend):
             or lhs.storage_offset() != rhs.storage_offset()
             or lhs.shape != rhs.shape
             or lhs.stride() != rhs.stride()
-            for lhs, rhs in zip(existing, buffers)
+            for lhs, rhs in zip(existing, buffers, strict=True)
         ):
             raise RuntimeError(
                 f"ShortConv checkpoint stream {key!r} changed storage buffer"
@@ -930,7 +933,7 @@ class InklingAttnBackend(AttentionBackend):
             # The FP32-output decode kernel dequantizes the MXFP8 pages it
             # reads; the query stays BF16.
             k_sf, v_sf = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
-            scale_kwargs = dict(k_scale=k_sf, v_scale=v_sf)
+            scale_kwargs = {"k_scale": k_sf, "v_scale": v_sf}
         elif inner.is_fp8:
             q = q.to(torch.float8_e4m3fn)
         k_cache, v_cache = inner._get_kv_cache(layer, token_to_kv_pool)

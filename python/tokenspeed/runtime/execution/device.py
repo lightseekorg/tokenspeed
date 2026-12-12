@@ -246,7 +246,7 @@ def _collect_lifecycle_error(
 ) -> None:
     try:
         action()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         errors.append(exc)
 
 
@@ -430,7 +430,7 @@ class DeviceBuild:
 
     specs: DeviceSpecs
     transfer: Any
-    handle: "DeviceHandle"
+    handle: DeviceHandle
     host_cache: HostCacheResources | None
     shared_l2_client_config: SharedL2ClientConfig | None
     encoder_model_facts: Any
@@ -592,7 +592,7 @@ class DeviceHandle:
     def execute(
         self,
         execution_plan,
-        planned: "PlannedForward | None",
+        planned: PlannedForward | None,
         *,
         cache_ops: Sequence,
         retirement_slots: Sequence[int] = (),
@@ -1281,10 +1281,12 @@ class DeviceHandle:
         self.settle()
         placement = _recording_expert_placement()
         executor = self._executor
-        with executor.device_module.stream(executor.execution_stream):
-            with allow_host_sync("expert load dump"):
-                physical = placement.physical_load.cpu()
-                record = placement.load_record(physical)
+        with (
+            executor.device_module.stream(executor.execution_stream),
+            allow_host_sync("expert load dump"),
+        ):
+            physical = placement.physical_load.cpu()
+            record = placement.load_record(physical)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         torch.save(record, path)
         return record
@@ -1313,9 +1315,11 @@ class DeviceHandle:
             else _recording_expert_placement()
         )
         executor = self._executor
-        with executor.device_module.stream(executor.execution_stream):
-            with allow_host_sync("expert load snapshot"):
-                return placement.snapshot_load()
+        with (
+            executor.device_module.stream(executor.execution_stream),
+            allow_host_sync("expert load snapshot"),
+        ):
+            return placement.snapshot_load()
 
     def set_expert_recording(self, enabled: bool) -> None:
         """Toggle expert-load recording at the edges of a short window."""
@@ -1539,7 +1543,7 @@ class DeviceHandle:
         except Exception as exc:
             # The reply carries only the message; keep the traceback that
             # explains a failed (and, under the memory saver, poisoning) load.
-            logger.exception(f"weight operation {type(req).__name__} failed")
+            logger.exception("weight operation %s failed", type(req).__name__)
             if loads_weights and state is not None and state.updating:
                 state.finish_update(success=False)
             return False, str(exc)
@@ -1671,14 +1675,16 @@ def arm_data_plane_sync_debug(device: str) -> None:
         )
     if torch.device(device).type != "cuda":
         logger.info(
-            f"Data-plane sync check unavailable on {device!s}: sync-debug mode "
-            "is a CUDA facility"
+            "Data-plane sync check unavailable on %s: sync-debug mode is a CUDA "
+            "facility",
+            device,
         )
         return
     torch.cuda.set_sync_debug_mode(mode)
     logger.info(
-        f"Data-plane sync debug armed ({mode!s}): host synchronizations on the "
-        "serving path are reported"
+        "Data-plane sync debug armed (%s): host synchronizations on the serving path "
+        "are reported",
+        mode,
     )
 
 
@@ -1744,8 +1750,7 @@ def _capture_serving_graphs(executor, server_args: ServerArgs) -> None:
     device_module.empty_cache()
     after = device_module.memory_reserved() - device_module.memory_allocated()
     logger.info(
-        f"post-capture allocator cache: {before / 2**30:.2f} -> "
-        f"{after / 2**30:.2f} GiB"
+        "post-capture allocator cache: %.2f -> %.2f GiB", before / 2**30, after / 2**30
     )
     # Tuning and capture draw from the generator; this is the state startup leaves.
     set_random_seed(48)
@@ -2247,9 +2252,10 @@ def build_device_side(
             )
             if global_rank == server_args.mapping.attn.tp_group[0]:
                 logger.info(
-                    f"Attention TP group {server_args.mapping.attn.tp_group} "
-                    f"broadcasts {pack_bytes} B of sampler outputs "
-                    f"{'in one hop' if one_hop else 'through its collective'}"
+                    "Attention TP group %s broadcasts %s B of sampler outputs %s",
+                    server_args.mapping.attn.tp_group,
+                    pack_bytes,
+                    "in one hop" if one_hop else "through its collective",
                 )
     if communication_first:
         prepare_multimodal()
@@ -2284,9 +2290,9 @@ def build_device_side(
     post_profile_bytes = recv_pool_bytes(server_args, model_config.is_multimodal_active)
     if post_profile_bytes:
         logger.info(
-            f"KV cache budget leaves out the {post_profile_bytes / (1 << 30):.2f} GiB "
-            "EPD receive pool (TOKENSPEED_EPD_RECV_POOL_SLOTS x "
-            "TOKENSPEED_EPD_RECV_POOL_SLOT_MB)"
+            "KV cache budget leaves out the %.2f GiB EPD receive pool "
+            "(TOKENSPEED_EPD_RECV_POOL_SLOTS x TOKENSPEED_EPD_RECV_POOL_SLOT_MB)",
+            post_profile_bytes / (1 << 30),
         )
 
     @startup_phase("kv.build")
@@ -2323,7 +2329,7 @@ def build_device_side(
     refusal = _cudagraph_probe_refusal(server_args)
     if refusal is not None:
         logger.info(
-            f"CUDA-graph memory reserve off, startup residue unreserved: {refusal}"
+            "CUDA-graph memory reserve off, startup residue unreserved: %s", refusal
         )
     probing = refusal is None
     narrowing = narrowing_prefill_model(target.model)
@@ -2391,7 +2397,7 @@ def build_device_side(
         device_module = torch.get_device_module(server_args.device)
         pinned = device_module.memory_reserved() - device_module.memory_allocated()
         logger.info(
-            f"startup allocator cache after empty_cache: {pinned / 2**30:.2f} GiB"
+            "startup allocator cache after empty_cache: %.2f GiB", pinned / 2**30
         )
     if probing:
         # Consumers above keep the probe's: they read only block-count-invariant fields.
@@ -2707,7 +2713,7 @@ def build_device_side(
             peer_specs = tuple(
                 default if spec.transfer_policy is None else spec
                 for spec, default in zip(
-                    peer_specs, apply_pd_transfer_policies(peer_specs)
+                    peer_specs, apply_pd_transfer_policies(peer_specs), strict=True
                 )
             )
         transfer_contract = CacheTransferContract(

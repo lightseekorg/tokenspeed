@@ -30,6 +30,7 @@ Inkling/DFlash2/DSpark cases do.
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from dataclasses import dataclass, field
 from types import ModuleType
@@ -134,10 +135,8 @@ def register_drafter(
 
     def undo() -> None:
         if model_cls is not None:
-            try:
+            with contextlib.suppress(ValueError):
                 entries.scoped.remove((model_cls, drafter_cls))
-            except ValueError:
-                pass
         else:
             entries.default = prior_default
         entries.defaults_to_base_checkpoint = prior_defaults_to_base
@@ -290,7 +289,7 @@ def get_drafter_impl(
         InklingForConditionalGenerationNextN,
     )
 
-    DRAFTER_MAPPING = {
+    drafter_mapping = {
         "EAGLE3": Eagle,
         "EAGLE4": Eagle4,
         "MTP": Eagle,
@@ -335,4 +334,4 @@ def get_drafter_impl(
         from tokenspeed.runtime.execution.drafter.mtp import Mtp
 
         return Mtp
-    return DRAFTER_MAPPING[spec_algo]
+    return drafter_mapping[spec_algo]

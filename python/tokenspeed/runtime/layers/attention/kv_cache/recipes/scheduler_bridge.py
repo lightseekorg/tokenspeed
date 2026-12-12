@@ -99,17 +99,17 @@ def cache_group_config(
     # tokens one block-table slot of a history group spans. A state group's
     # blocks cover no span; the scheduler reads 0 as "no span" and rejects
     # anything else for a State group.
-    kwargs = dict(
-        group_id=spec.group_id,
-        block_granularity=(
+    kwargs = {
+        "group_id": spec.group_id,
+        "block_granularity": (
             int(spec.block_granularity) if spec.attn_kind != "state" else 0
         ),
-        total_pages=int(total_pages),
-        attn_kind=attn_kind,
-        cache_blocks_per_lcm_block=int(cache_blocks_per_lcm_block),
-        shard_count=spec.shard_count,
-        checkpoint_granularity=spec.checkpoint_granularity or 1,
-    )
+        "total_pages": int(total_pages),
+        "attn_kind": attn_kind,
+        "cache_blocks_per_lcm_block": int(cache_blocks_per_lcm_block),
+        "shard_count": spec.shard_count,
+        "checkpoint_granularity": spec.checkpoint_granularity or 1,
+    }
     if spec.transfer_policy is not None:
         mapped_policy = _TRANSFER_POLICY_MAP.get(spec.transfer_policy)
         if mapped_policy is None:

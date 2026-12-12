@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Any
+from typing import Any, ClassVar
 
 from transformers.configuration_utils import PretrainedConfig
 
@@ -383,7 +383,7 @@ class Inkling2MMConfig(PretrainedConfig):
     # The one architecture a checkpoint of this model type declares.
     architecture = "Inkling2ForConditionalGeneration"
     has_no_defaults_at_init = True
-    sub_configs = {
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
         "text_config": Inkling2ModelConfig,
         "vision_config": Inkling2VisionConfig,
     }
@@ -589,9 +589,9 @@ class Inkling2MTPConfig(PretrainedConfig):
             dspark_block_size=draft.block_size - 1,
             dspark_target_layer_ids=list(features),
             mask_token_id=0,
-            dflash_config=dict(
-                num_target_layers=num_visits,
-                target_layer_ids=list(features[:-1]),
-            ),
+            dflash_config={
+                "num_target_layers": num_visits,
+                "target_layer_ids": list(features[:-1]),
+            },
         )
         return cls(**values)

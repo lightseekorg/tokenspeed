@@ -69,9 +69,13 @@ def _prefer_local_numa(address: int, length: int, nodes: tuple[int, ...]) -> Non
             policy = 1 if len(nodes) == 1 else 3  # PREFERRED / INTERLEAVE.
         if bind(address, length, policy, mask, maxnode, 0) != 0:
             raise OSError(ctypes.get_errno(), f"mbind(policy={policy}) failed")
-        logger.info(f"PLE shared-memory NUMA policy={policy}, GPU host nodes={nodes}")
+        logger.info(
+            "PLE shared-memory NUMA policy=%s, GPU host nodes=%s",
+            policy,
+            nodes,
+        )
     except (OSError, AttributeError) as exc:
-        logger.warning(f"Cannot set PLE shared-memory NUMA policy: {exc!s}")
+        logger.warning("Cannot set PLE shared-memory NUMA policy: %s", exc)
 
 
 class PLESharedTable:
@@ -95,7 +99,7 @@ class PLESharedTable:
         try:
             node = host_memory.host_numa_node(device)
         except (RuntimeError, AttributeError, OSError) as exc:
-            logger.warning(f"Cannot query PLE GPU NUMA topology: {exc}")
+            logger.warning("Cannot query PLE GPU NUMA topology: %s", exc)
             node = None
         topology = self._exchange(node, len(ranks))
         readers = [mapping.rank] if peer else local
@@ -114,7 +118,11 @@ class PLESharedTable:
             else None
         )
         if self.is_writer:
-            logger.info(f"PLE {layout} host table: backend=mmap, NUMA nodes={nodes}")
+            logger.info(
+                "PLE %s host table: backend=mmap, NUMA nodes=%s",
+                layout,
+                nodes,
+            )
 
     def _mmap_tables(self, ranks, owners, nbytes, nodes):
         path = None

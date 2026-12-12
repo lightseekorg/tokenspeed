@@ -31,6 +31,7 @@ strings, n > 1 or HTTP surface, which are SMG's and Dynamo's.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import os
 import signal
@@ -217,7 +218,7 @@ class WireDriver:
         def accept() -> None:
             try:
                 accepted["frontend"] = pending.wait()
-            except Exception as error:  # noqa: BLE001 - re-raised below
+            except Exception as error:
                 accepted["error"] = error
 
         waiter = threading.Thread(target=accept, daemon=True)
@@ -313,10 +314,8 @@ class WireDriver:
                 time.sleep(0.2)
         # Whatever is left of the process group: ranks the launcher could not
         # stop, or all of it when the launcher itself did not stop.
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(self.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         self.process.wait()
 
     def __enter__(self) -> WireDriver:

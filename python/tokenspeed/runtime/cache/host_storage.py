@@ -133,7 +133,7 @@ def _compute_host_layout(
     host_lcm_block_bytes = _host_parent_bytes(
         [
             (specs[group.group_id], size)
-            for group, size in zip(layout.groups, host_cache_block_bytes)
+            for group, size in zip(layout.groups, host_cache_block_bytes, strict=True)
         ]
     )
     host_group_packing = tuple(

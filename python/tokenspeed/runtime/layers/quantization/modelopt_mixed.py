@@ -207,7 +207,7 @@ class ModelOptMixedConfig(QuantizationConfig):
         return section if isinstance(section, dict) else config
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "ModelOptMixedConfig":
+    def from_config(cls, config: dict[str, Any]) -> ModelOptMixedConfig:
         section = cls._quantization_section(config)
         quant_algo = section.get("quant_algo", "")
         if quant_algo != "MIXED_PRECISION":
@@ -415,7 +415,7 @@ _FP8_WEIGHT_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
 
 
 def _assert_routed_or_known(
-    quant_config: "ModelOptMixedConfig",
+    quant_config: ModelOptMixedConfig,
     module: str,
     tensor_name: str,
     weight: torch.Tensor,

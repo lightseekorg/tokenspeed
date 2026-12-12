@@ -370,7 +370,9 @@ class HostProcess:
         except OSError as error:
             # Metric cleanup must not interrupt cleanup of the other ranks.
             # Leave the latch unset so the next join/poll can retry.
-            logger.warning(f"Failed to clean exited host {self.pid} metrics: {error}")
+            logger.warning(
+                "Failed to clean exited host %s metrics: %s", self.pid, error
+            )
         else:
             self._metrics_cleaned = True
 
@@ -521,7 +523,7 @@ def start_rust_host(
                 popen.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 logger.error(
-                    f"Bootstrap process {popen.pid} did not exit after SIGKILL"
+                    "Bootstrap process %s did not exit after SIGKILL", popen.pid
                 )
             # This spawn failed before a HostProcess could own its cleanup.
             try:
@@ -529,7 +531,7 @@ def start_rust_host(
                     mark_process_dead(popen.pid, path=directory)
             except OSError as error:
                 logger.warning(
-                    f"Failed to clean exited host {popen.pid} metrics: {error}"
+                    "Failed to clean exited host %s metrics: %s", popen.pid, error
                 )
         parent.close()
         os.close(sentinel)
@@ -1266,7 +1268,7 @@ class HostDataPlane:
                     # Nothing waits on the release: log the leak rather than
                     # stop serving.
                     logger.exception(
-                        f"releasing the shared-memory features of {rid} failed"
+                        "releasing the shared-memory features of %s failed", rid
                     )
 
     def land(
@@ -1478,7 +1480,7 @@ class HostDataPlane:
                     free_rider=tuple(map(tuple, free_rider)),
                 )
                 for layer_id, (recv, send, local_copy, free_rider) in zip(
-                    layer_ids, moves
+                    layer_ids, moves, strict=True
                 )
             },
             draft=draft,
@@ -1524,7 +1526,7 @@ class MemoryMetricSampler(threading.Thread):
             device_module = torch.get_device_module(torch.device(self._device).type)
         except Exception as exc:
             logger.warning(
-                f"Cannot initialize memory metrics for {self._device}: {exc}"
+                "Cannot initialize memory metrics for %s: %s", self._device, exc
             )
             return
         warned = False
@@ -1536,7 +1538,10 @@ class MemoryMetricSampler(threading.Thread):
             except Exception as exc:
                 if not warned:
                     logger.warning(
-                        f"Cannot sample memory on {self._device} GPU {self._gpu_id}: {exc}"
+                        "Cannot sample memory on %s GPU %s: %s",
+                        self._device,
+                        self._gpu_id,
+                        exc,
                     )
                     warned = True
                 continue
@@ -1652,7 +1657,7 @@ class HostBootstrap:
         if envs.NVSHMEM_IB_TRAFFIC_CLASS.is_set():
             envs.NVSHMEM_IB_TRAFFIC_CLASS.set(envs.NVSHMEM_IB_TRAFFIC_CLASS.get())
             logger.info(
-                f"NVSHMEM_IB_TRAFFIC_CLASS={envs.NVSHMEM_IB_TRAFFIC_CLASS.get():d}"
+                "NVSHMEM_IB_TRAFFIC_CLASS=%d", envs.NVSHMEM_IB_TRAFFIC_CLASS.get()
             )
         configure_logger(server_args, prefix=f" ATTN TP RANK {attn_tp_rank}")
         install_jit_compile_check()

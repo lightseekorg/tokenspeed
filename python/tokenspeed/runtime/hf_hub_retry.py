@@ -107,9 +107,12 @@ def call_with_hf_rate_limit_retry(description: str, call: Callable[[], _T]) -> _
             waited_s += delay_s
             attempt += 1
             logger.warning(
-                f"Hugging Face Hub error ({response.status_code}) while {description}; "
-                f"retrying in {delay_s:.1f}s "
-                f"({HF_RATE_LIMIT_RETRY_BUDGET_S - waited_s:.0f}s of retry budget left)",
+                "Hugging Face Hub error (%s) while %s; retrying in %.1fs (%.0fs of "
+                "retry budget left)",
+                response.status_code,
+                description,
+                delay_s,
+                HF_RATE_LIMIT_RETRY_BUDGET_S - waited_s,
             )
             time.sleep(delay_s)
 

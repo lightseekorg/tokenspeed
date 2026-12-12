@@ -86,9 +86,11 @@ temp_dir = tempfile.gettempdir()
 
 def enable_hf_transfer():
     """automatically activates hf_transfer"""
-    if "HF_HUB_ENABLE_HF_TRANSFER" not in os.environ:
-        if importlib.util.find_spec("hf_transfer") is not None:
-            huggingface_hub.constants.HF_HUB_ENABLE_HF_TRANSFER = True
+    if (
+        "HF_HUB_ENABLE_HF_TRANSFER" not in os.environ
+        and importlib.util.find_spec("hf_transfer") is not None
+    ):
+        huggingface_hub.constants.HF_HUB_ENABLE_HF_TRANSFER = True
 
 
 enable_hf_transfer()
@@ -168,9 +170,10 @@ def with_hf_quant_layers(quant_cfg: dict, hf_quant: dict) -> dict:
     if not missing:
         return quant_cfg
     logger.warning(
-        f"config.json's quantization_config lacks {len(missing)} quantized "
-        f"layers that hf_quant_config.json lists (e.g. {next(iter(missing))}); "
-        "taking them from hf_quant_config.json"
+        "config.json's quantization_config lacks %s quantized layers that "
+        "hf_quant_config.json lists (e.g. %s); taking them from hf_quant_config.json",
+        len(missing),
+        next(iter(missing)),
     )
     layers.update(missing)
     return {**quant_cfg, "quantized_layers": layers}
@@ -287,7 +290,7 @@ def download_weights_from_hf(
                 allow_patterns = [pattern]
                 break
 
-    logger.info(f"Using model weights format {allow_patterns!s}")
+    logger.info("Using model weights format %s", allow_patterns)
 
     def download_weights() -> str:
         return snapshot_download(
@@ -346,9 +349,9 @@ def download_safetensors_index_file_from_hf(
         # If file not found on remote or locally, we should not fail since
         # only some models will have index_file.
         except huggingface_hub.utils.EntryNotFoundError:
-            logger.info(f"No {index_file!s} found in remote.")
+            logger.info("No %s found in remote.", index_file)
         except huggingface_hub.utils.LocalEntryNotFoundError:
-            logger.info(f"No {index_file!s} found in local cache.")
+            logger.info("No %s found in local cache.", index_file)
 
 
 # For models like Mistral-7B-v0.3, there are both sharded
@@ -439,14 +442,18 @@ def filter_safetensors_files_by_weight_names(
             filtered.append(f)
     if not filtered:
         logger.warning(
-            f"Weight-name shard filter matched nothing in {index_file_name}; "
-            f"falling back to loading all {len(hf_weights_files)} shards."
+            "Weight-name shard filter matched nothing in %s; falling back to loading "
+            "all %s shards.",
+            index_file_name,
+            len(hf_weights_files),
         )
         return hf_weights_files
     if len(filtered) < len(hf_weights_files):
         logger.info(
-            f"Loading {len(filtered)} of {len(hf_weights_files)} checkpoint "
-            "shards; the others hold no weights needed by this model."
+            "Loading %s of %s checkpoint shards; the others hold no weights needed "
+            "by this model.",
+            len(filtered),
+            len(hf_weights_files),
         )
     return filtered
 
@@ -474,7 +481,10 @@ def filter_files_not_needed_for_inference(hf_weights_files: list[str]) -> list[s
 # this makes it impossible to see the animation in the progress bar
 # but will avoid messing up with ray or multiprocessing, which wraps
 # each line of output with some prefix.
-_BAR_FORMAT = "{desc}: {percentage:3.0f}% Completed | {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]\n"  # noqa: E501
+_BAR_FORMAT = (
+    "{desc}: {percentage:3.0f}% Completed | {n_fmt}/{total_fmt} "
+    "[{elapsed}<{remaining}, {rate_fmt}]\n"
+)
 
 
 def np_cache_weights_iterator(
@@ -621,10 +631,14 @@ class CheckpointPrefetcher:
 
     def start(self) -> None:
         logger.info(
-            f"Prefetching {self._owned_files}/{len(self._files)} checkpoint shards "
-            f"as local reader {self._local_rank}/{self._local_world_size} into the OS page "
-            f"cache (window {self._window_bytes / 1024**3:.1f} GiB, "
-            f"up to {self._num_threads} range-reader threads)."
+            "Prefetching %s/%s checkpoint shards as local reader %s/%s into the OS "
+            "page cache (window %.1f GiB, up to %s range-reader threads).",
+            self._owned_files,
+            len(self._files),
+            self._local_rank,
+            self._local_world_size,
+            self._window_bytes / 1024**3,
+            self._num_threads,
         )
         self._start_time = time.perf_counter()
         for _ in range(min(self._num_threads, sum(self._ranges_remaining))):
@@ -666,8 +680,9 @@ class CheckpointPrefetcher:
                 self._read_range(self._files[idx], start, end)
             except Exception:
                 logger.warning(
-                    f"Failed to prefetch checkpoint shard {self._files[idx]}; "
-                    f"the consumer will fall back to demand paging for it.",
+                    "Failed to prefetch checkpoint shard %s; the consumer will fall "
+                    "back to demand paging for it.",
+                    self._files[idx],
                     exc_info=True,
                 )
             with self._cond:
@@ -680,8 +695,8 @@ class CheckpointPrefetcher:
                 all_read = self._files_read == self._owned_files
             if all_read:
                 logger.info(
-                    "Checkpoint prefetch finished after "
-                    f"{time.perf_counter() - self._start_time:.2f}s."
+                    "Checkpoint prefetch finished after %.2fs.",
+                    time.perf_counter() - self._start_time,
                 )
 
     def close(self) -> None:
@@ -730,7 +745,8 @@ def _madvise_sequential(tensors: Iterable[torch.Tensor]) -> None:
     for start, end in merged:
         if madvise(start, end - start, mmap.MADV_SEQUENTIAL):
             logger.debug(
-                f"Could not advise checkpoint mapping: {os.strerror(ctypes.get_errno())}"
+                "Could not advise checkpoint mapping: %s",
+                os.strerror(ctypes.get_errno()),
             )
 
 
@@ -843,7 +859,7 @@ def safetensors_filtered_weights_iterator(
                 if is_object_store_uri(st_file)
                 else safe_open(st_file, framework="pt", device="cpu")
             ) as handle:
-                for key in handle.keys():
+                for key in handle:
                     if accept is not None and not accept(key):
                         continue
                     yield key, handle.get_tensor(key)
@@ -1117,12 +1133,14 @@ def runai_streamer_weights_iterator(
         # never dropped relative to full-shard streaming or local loading.
         accepted_names = [
             name
-            for name in remote_file.keys()
+            for name in remote_file
             if weight_name_filter is None or weight_name_filter(name)
         ]
         logger.info(
-            f"Reading {len(accepted_names)} filtered tensor(s) from {path} "
-            "via byte-range requests instead of full-shard streaming."
+            "Reading %s filtered tensor(s) from %s via byte-range requests instead "
+            "of full-shard streaming.",
+            len(accepted_names),
+            path,
         )
         for name in accepted_names:
             yield name, remote_file.get_tensor(name)

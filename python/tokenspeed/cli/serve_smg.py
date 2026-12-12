@@ -467,7 +467,7 @@ def _declares_response_template(tokenizer: str | None) -> bool:
             from huggingface_hub import try_to_load_from_cache
 
             cached = try_to_load_from_cache(tokenizer, "tokenizer_config.json")
-        except Exception:  # noqa: BLE001 - missing package, invalid repo id
+        except Exception:  # Missing package or invalid repo id.
             return False
         if not isinstance(cached, str):
             return False
@@ -730,8 +730,8 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
                 "*.json",
             ],
         )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"HF tokenizer prewarm failed for {model_id!s}: {exc!s}")
+    except Exception as exc:
+        logger.warning("HF tokenizer prewarm failed for %s: %s", model_id, exc)
 
 
 def _gateway_args_with_defaults(
@@ -880,15 +880,15 @@ async def _stream_to(proc, tag: str) -> None:
 async def _drain_log(task: asyncio.Task, timeout: float = 2.0) -> None:
     try:
         await asyncio.wait_for(task, timeout=timeout)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
+    except (TimeoutError, asyncio.CancelledError):
         task.cancel()
 
 
-class _ShutdownDuringStartup(Exception):
+class _ShutdownDuringStartupError(Exception):
     pass
 
 
-class _ChildExitedDuringStartup(Exception):
+class _ChildExitedDuringStartupError(Exception):
     pass
 
 
@@ -913,12 +913,12 @@ async def _probe_or_stop(probe_coro, stop_event: asyncio.Event, *, procs: dict):
         t.cancel()
     for task, label in proc_tasks.items():
         if task in done:
-            raise _ChildExitedDuringStartup(
+            raise _ChildExitedDuringStartupError(
                 f"{label} subprocess exited with rc={task.result()} during "
                 f"startup; see [{label}] log lines above for the cause"
             )
     if stop_task in done:
-        raise _ShutdownDuringStartup()
+        raise _ShutdownDuringStartupError()
     return probe_task.result()
 
 
@@ -949,10 +949,9 @@ async def run_smg(
     stop = _stop_event if _stop_event is not None else asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
+        # Windows: signal handlers via asyncio aren't supported. Out of scope.
+        with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
-        except NotImplementedError:
-            pass  # Windows: signal handlers via asyncio aren't supported. Out of scope.
 
     try:
         # Seeds the engine's derived ports (its torch.distributed store, ...)
@@ -1031,14 +1030,14 @@ async def run_smg(
             return rc_gateway
         return 0
 
-    except _ChildExitedDuringStartup as exc:
-        logger.error(f"startup failed: {exc!s}")
+    except _ChildExitedDuringStartupError as exc:
+        logger.error("startup failed: %s", exc)
         return 1
-    except _ShutdownDuringStartup:
+    except _ShutdownDuringStartupError:
         logger.info("shutdown signal received during startup; exiting cleanly")
         return 0
     except TimeoutError as exc:
-        logger.error(f"startup failed: {exc!s}")
+        logger.error("startup failed: %s", exc)
         return 1
     except KeyboardInterrupt:
         logger.info("interrupted; exiting cleanly")
@@ -1155,7 +1154,7 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
             port=user_port,
             handshake=layout.remote_handshake,
         )
-        logger.info(f"follower node: exec {' '.join(argv)}")
+        logger.info("follower node: exec %s", " ".join(argv))
         sys.stdout.flush()
         sys.stderr.flush()
         os.execv(argv[0], argv)

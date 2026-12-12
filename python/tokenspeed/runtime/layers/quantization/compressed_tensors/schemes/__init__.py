@@ -33,9 +33,9 @@ from tokenspeed.runtime.layers.quantization.compressed_tensors.schemes.compresse
 )
 
 __all__ = [
+    "WNA16_SUPPORTED_BITS",
     "CompressedTensorsScheme",
     "CompressedTensorsW8A8Fp8",
     "CompressedTensorsW8A8Int8",
     "CompressedTensorsWNA16",
-    "WNA16_SUPPORTED_BITS",
 ]

@@ -26,14 +26,14 @@ from collections.abc import Callable
 
 import torch
 from tokenspeed_kernel.ops.sampling.cuda import (
-    fused_topk_topp_available as _FUSED_TOPK_TOPP_AVAILABLE,
-)
-from tokenspeed_kernel.ops.sampling.cuda import (
+    fused_topk_topp_available,
     fused_topk_topp_renorm,
     fused_topk_topp_workspace_size,
 )
 
 from tokenspeed.runtime.sampling.sampling_params import _TOP_K_FUSED_MAX
+
+_FUSED_TOPK_TOPP_AVAILABLE = fused_topk_topp_available
 
 # Minimum vocabulary width for the multi-block radix fused_topk_topp extension.
 _FUSED_TOPK_TOPP_MIN_VOCAB = 1024

@@ -222,7 +222,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         bias_map = getattr(sp, "logit_bias", None) if sp is not None else None
         if bias_map:
             vocab = self._logit_bias.shape[1]
-            raw_ids = [int(tid) for tid in bias_map.keys()]
+            raw_ids = [int(tid) for tid in bias_map]
             assert all(0 <= tid < vocab for tid in raw_ids), (
                 f"logit_bias contains out-of-vocab token id(s); "
                 f"vocab_size={vocab}, offending="

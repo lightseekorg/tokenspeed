@@ -129,10 +129,11 @@ def count_dspark_stages(
                 filename=index_filename,
                 revision=revision,
             )
-        except Exception as exc:  # noqa: BLE001 - fail closed below
+        except Exception as exc:
             logger.debug(
-                f"Unable to resolve DSpark safetensors index for {model_path!s}: "
-                f"{exc!s}",
+                "Unable to resolve DSpark safetensors index for %s: %s",
+                model_path,
+                exc,
             )
             return None
     if not os.path.isfile(index_path):
@@ -242,7 +243,7 @@ def validate_block_widths(
     past_block = _DRAFTS_PAST_BLOCK[algorithm]
     if (
         allow_shorter
-        and 1 <= int(num_steps)
+        and int(num_steps) >= 1
         and (past_block or int(num_steps) < expected_steps)
         and int(num_draft_tokens) == int(num_steps) + 1
     ):

@@ -46,7 +46,7 @@ class DeepseekV41CachePool(CachePool):
     """
 
     requires_page_zeroing = True
-    layer_plane_bindings = {"swa": "swa_buffers"}
+    layer_plane_bindings: ClassVar[dict[str, str]] = {"swa": "swa_buffers"}
     #: Every cache read and write in DeepseekV41AttentionBackend and
     #: DeepseekV41DSparkModel reaches arena views through ``swa``,
     #: ``global_kv``, ``index_k``, ``compressor_tail``, ``dspark_kv``, or the

@@ -102,10 +102,7 @@ def _onesided_available(group: Group) -> bool:
             return False
 
         major, minor = torch.__version__.split("+", 1)[0].split(".")[:2]
-        if (int(major), int(minor)) < (2, 10):
-            return False
-
-        return True
+        return not (int(major), int(minor)) < (2, 10)
     except Exception:
         return False
 
@@ -136,7 +133,6 @@ def _resolve_backend(requested: DpSamplingBackend, group: Group) -> _ResolvedBac
 
 
 class DpSamplingComm:
-
     def __init__(
         self,
         *,
@@ -187,9 +183,14 @@ class DpSamplingComm:
         self._state = None
 
         logger.info(
-            f"DpSamplingComm backend={self._backend!s} tp_size={tp_size:d} rank="
-            f"{rank:d} max_pad_bs={max_pad_bs:d} "
-            f"num_tokens_per_req={num_tokens_per_req:d} vocab_size={vocab_size:d}",
+            "DpSamplingComm backend=%s tp_size=%d rank=%d max_pad_bs=%d "
+            "num_tokens_per_req=%d vocab_size=%d",
+            self._backend,
+            tp_size,
+            rank,
+            max_pad_bs,
+            num_tokens_per_req,
+            vocab_size,
         )
 
         n = num_tokens_per_req

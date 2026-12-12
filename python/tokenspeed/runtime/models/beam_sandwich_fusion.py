@@ -244,7 +244,7 @@ def install_beam_sandwich_fusion(model: Any) -> None:
     """
     refusal = beam_sandwich_fusion_refusal(model)
     if refusal:
-        logger.info(f"Beam sandwich all-reduce boundaries: unfused ({refusal})")
+        logger.info("Beam sandwich all-reduce boundaries: unfused (%s)", refusal)
         return
     for layer in model.layers:
         _swap(layer.comm_manager, BeamSandwichCommManager, BeamCommManager)
@@ -261,6 +261,7 @@ def install_beam_sandwich_fusion(model: Any) -> None:
     logger.info(
         "Beam sandwich all-reduce boundaries: through "
         "sandwich_rmsnorm_with_allreduce "
-        f"(x{len(boundaries)} per forward; fused where the MNNVL workspace serves "
-        "the call, one launch per slice of rows it holds)"
+        "(x%d per forward; fused where the MNNVL workspace serves "
+        "the call, one launch per slice of rows it holds)",
+        len(boundaries),
     )

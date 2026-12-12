@@ -105,7 +105,7 @@ class EncoderCudaGraphBatch(Protocol):
 
     def num_items(self) -> int: ...
 
-    def select(self, indices: list[int]) -> "EncoderCudaGraphBatch": ...
+    def select(self, indices: list[int]) -> EncoderCudaGraphBatch: ...
 
 
 class EncoderCudaGraphAdapter(Protocol):
@@ -196,7 +196,7 @@ class VisionEncoderBatch:
     def metadata_sequences(self) -> list[int]:
         return [t for t, _, _ in self._grid_rows]
 
-    def select(self, indices: list[int]) -> "VisionEncoderBatch":
+    def select(self, indices: list[int]) -> VisionEncoderBatch:
         """Sub-batch at ``indices``, preserving order."""
         cu = self.cu_input
         if indices:

@@ -402,13 +402,16 @@ def warn_past_rope_table(
     if physical_context_len > table_len:
         role = "draft" if model_config.is_draft_worker else "target"
         logger.warning(
-            f"physical context extent {physical_context_len!s} (context_len "
-            f"{context_len!s} + spec overshoot "
-            f"pad {physical_context_len - context_len!s}) exceeds the "
-            f"{table_len!s} positions of the {role} model's rope tables; "
-            "positions in the pad index past the precomputed rope tables. "
-            "Lower --max-model-len by at least "
-            f"{physical_context_len - table_len!s} to stay in bounds.",
+            "physical context extent %s (context_len %s + spec overshoot pad %s) "
+            "exceeds the %s positions of the %s model's rope tables; positions in "
+            "the pad index past the precomputed rope tables. Lower --max-model-len "
+            "by at least %s to stay in bounds.",
+            physical_context_len,
+            context_len,
+            physical_context_len - context_len,
+            table_len,
+            role,
+            physical_context_len - table_len,
         )
 
 
@@ -828,7 +831,7 @@ class ModelExecutor:
                 raise ValueError(
                     f"{config.spec_algo} speculative decoding requires a draft model"
                 )
-            DrafterImpl = get_drafter_impl(
+            drafter_cls = get_drafter_impl(
                 config.spec_algo,
                 None if draft_model_runner is None else draft_model_runner.model,
             )
@@ -837,9 +840,9 @@ class ModelExecutor:
                     EagleHarness,
                 )
 
-                DrafterImpl = partial(EagleHarness, harness=config.eagle_harness)
+                drafter_cls = partial(EagleHarness, harness=config.eagle_harness)
             with self.memory_saver_adapter.named_region("runtime_states"):
-                self.drafter = DrafterImpl(
+                self.drafter = drafter_cls(
                     spec_num_tokens=config.spec_num_tokens,
                     spec_num_steps=config.spec_num_steps,
                     draft_model_runner=draft_model_runner,
@@ -877,8 +880,9 @@ class ModelExecutor:
         )
         if self._samples_from_vocab_shard:
             logger.info(
-                f"Sampled rows stay vocab-sharded: the sampler selects "
-                f"{shard_top_k} candidates per shard instead of gathering logits"
+                "Sampled rows stay vocab-sharded: the sampler selects %s candidates "
+                "per shard instead of gathering logits",
+                shard_top_k,
             )
         if (
             self._pp_is_last_stage
@@ -902,9 +906,10 @@ class ModelExecutor:
         )
         if self._simulated_accept_length is not None:
             logger.info(
-                "Simulating speculative acceptance: every verify step keeps "
-                f"{self._simulated_accept_length / ACCEPT_LENGTH_SCALE:g} tokens "
-                f"per request on average, of up to {config.output_length:d}"
+                "Simulating speculative acceptance: every verify step keeps %g "
+                "tokens per request on average, of up to %d",
+                self._simulated_accept_length / ACCEPT_LENGTH_SCALE,
+                config.output_length,
             )
 
         self.tree_spec: TreeSpec | None = None
@@ -1426,8 +1431,9 @@ class ModelExecutor:
         # compile variants independently of FI, which may also profile tactics.
         # Prefill stays inside the actual buffer/request limits.
         logger.info(
-            f"Kernel startup warmup with {num_tokens} "
-            f"{'decode' if decode_only else 'prefill'} tokens"
+            "Kernel startup warmup with %s %s tokens",
+            num_tokens,
+            "decode" if decode_only else "prefill",
         )
 
         tic = time.time()
@@ -1524,7 +1530,7 @@ class ModelExecutor:
         if tune_mode:
             save_autotune_cache(cache_path, cpu_group, owner_rank)
 
-        logger.info(f"Kernel startup warmup finished in {time.time() - tic:.1f}s")
+        logger.info("Kernel startup warmup finished in %.1fs", time.time() - tic)
 
     def _warm_extend(self, num_tokens: int) -> None:
         """One dummy extend of ``num_tokens`` through the target and draft."""
@@ -1751,8 +1757,10 @@ class ModelExecutor:
                     routing_staged=False,
                 )
             logger.info(
-                f"Kernel warmup covered draft experts {layer.prefix!s} "
-                f"({layer.plan['apply_kernel_name']!s}, {layer.num_experts:d} experts)"
+                "Kernel warmup covered draft experts %s (%s, %d experts)",
+                layer.prefix,
+                layer.plan["apply_kernel_name"],
+                layer.num_experts,
             )
 
     @property
@@ -1803,8 +1811,9 @@ class ModelExecutor:
         if not self._pp_wire_logged:
             self._pp_wire_logged = True
             logger.info(
-                f"PP stage {self.config.pp_rank:d} recv wire: "
-                f"{[(tuple(shape), str(dtype)) for _, shape, dtype in spec]!s}",
+                "PP stage %d recv wire: %s",
+                self.config.pp_rank,
+                [(tuple(shape), str(dtype)) for _, shape, dtype in spec],
             )
         tensors = [
             pp_recv(
@@ -1826,8 +1835,9 @@ class ModelExecutor:
         if not self._pp_wire_logged:
             self._pp_wire_logged = True
             logger.info(
-                f"PP stage {self.config.pp_rank:d} send wire: "
-                f"{[(tuple(t.shape), str(t.dtype)) for t in tensors]!s}",
+                "PP stage %d send wire: %s",
+                self.config.pp_rank,
+                [(tuple(t.shape), str(t.dtype)) for t in tensors],
             )
         for tensor in tensors:
             pp_send(tensor, self.config.pp_rank + 1, self.config.pp_group)
@@ -2329,10 +2339,15 @@ class ModelExecutor:
             return
         self._last_dp_sampling_route_log = route_key
         logger.debug(
-            f"Batch-DP route: forward_mode={ctx.forward_mode.name.lower()!s} bs={bs:d} "
-            f"effective_bs={effective_bs:d} "
-            f"use_graph={use_graph!s} bucket_bs={bucket_bs:d} dp_sampling="
-            f"{dp_sampling!s} min_bs={runtime.min_bs:d}",
+            "Batch-DP route: forward_mode=%s bs=%d effective_bs=%d use_graph=%s "
+            "bucket_bs=%d dp_sampling=%s min_bs=%d",
+            ctx.forward_mode.name.lower(),
+            bs,
+            effective_bs,
+            use_graph,
+            bucket_bs,
+            dp_sampling,
+            runtime.min_bs,
         )
 
     @maybe_inference_mode()
@@ -3591,17 +3606,24 @@ class ModelExecutor:
                     multimodal_context
                 )
                 logger.info(
-                    "mm_timing forward_execute_ms total="
-                    f"{(time.perf_counter() - timing_start) * 1000.0:.3f} input_fill="
-                    f"{input_fill_ms:.3f} "
-                    f"mrope={mrope_ms:.3f} sampling={sampling_prep_ms:.3f} "
-                    f"forward_step={forward_step_ms:.3f} output_d2h={output_d2h_ms:.3f}"
-                    " "
-                    f"mode={forward_mode.name!s} bs={bs!s} total_tokens="
-                    f"{total_tokens!s} graph={graph_capable!s} padded_bs="
-                    f"{graph_padded_bs!s} "
-                    f"has_mm={has_mm!s} mm_count={mm_count!s} mm_delta_count="
-                    f"{mm_delta_count!s}",
+                    "mm_timing forward_execute_ms total=%.3f input_fill=%.3f "
+                    "mrope=%.3f sampling=%.3f forward_step=%.3f output_d2h=%.3f "
+                    "mode=%s bs=%s total_tokens=%s graph=%s padded_bs=%s has_mm=%s "
+                    "mm_count=%s mm_delta_count=%s",
+                    (time.perf_counter() - timing_start) * 1000.0,
+                    input_fill_ms,
+                    mrope_ms,
+                    sampling_prep_ms,
+                    forward_step_ms,
+                    output_d2h_ms,
+                    forward_mode.name,
+                    bs,
+                    total_tokens,
+                    graph_capable,
+                    graph_padded_bs,
+                    has_mm,
+                    mm_count,
+                    mm_delta_count,
                 )
 
         return ModelExecutionResult(
@@ -3658,7 +3680,7 @@ class ModelExecutor:
         """
         if plan is None:
             return None
-        if max(map(sum, zip(plan.row_starts, plan.counts))) > total_tokens:
+        if max(map(sum, zip(plan.row_starts, plan.counts, strict=True))) > total_tokens:
             raise RuntimeError("input logprob plan names rows past the forward's input")
         counts = torch.tensor(plan.counts, dtype=torch.int64)
         slots_cpu = torch.repeat_interleave(torch.arange(len(plan.counts)), counts)

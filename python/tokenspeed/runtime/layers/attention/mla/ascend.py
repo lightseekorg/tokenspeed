@@ -177,7 +177,7 @@ class AscendMLAAttention(KimiLinearMLAAttention):
             attended[begin:end].copy_(
                 self._prefill_sequence(
                     query[begin:end].contiguous(),
-                    lambda first, last: backend.read_prefill_rows(
+                    lambda first, last, sequence=sequence: backend.read_prefill_rows(
                         kv, sequence, first, last
                     ),
                     prefix=prefix,

@@ -78,7 +78,7 @@ def render_logo(version: str = __version__, *, color: bool = True) -> str:
 
     rows = [
         f"{token_open}{token}{close} {speed_open}{speed}{close}"
-        for token, speed in zip(_TOKEN_LINES, _SPEED_LINES)
+        for token, speed in zip(_TOKEN_LINES, _SPEED_LINES, strict=True)
     ]
     footer = f"{_TAGLINE} · v{version}"
     pad = max(0, (_BANNER_WIDTH - len(footer)) // 2)

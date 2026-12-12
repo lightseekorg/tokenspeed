@@ -276,7 +276,9 @@ def plan_prefix_chunks(prefix_lens_cpu: torch.Tensor, capacity: int) -> Chunks:
     consumed = [0] * batch_size
     starts, ends = [], []
     while consumed != lengths:
-        remaining = [length - start for length, start in zip(lengths, consumed)]
+        remaining = [
+            length - start for length, start in zip(lengths, consumed, strict=True)
+        ]
         active = sorted(
             (i for i, length in enumerate(remaining) if length),
             key=remaining.__getitem__,
@@ -293,7 +295,9 @@ def plan_prefix_chunks(prefix_lens_cpu: torch.Tensor, capacity: int) -> Chunks:
                     allocated[rest] = share + (position < remainder)
                 break
         starts.append(consumed)
-        consumed = [start + size for start, size in zip(consumed, allocated)]
+        consumed = [
+            start + size for start, size in zip(consumed, allocated, strict=True)
+        ]
         ends.append(consumed)
     start_tensor = torch.tensor(starts, dtype=torch.int32).reshape(-1, batch_size)
     end_tensor = torch.tensor(ends, dtype=torch.int32).reshape(-1, batch_size)

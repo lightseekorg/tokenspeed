@@ -101,7 +101,7 @@ class MoonViTConfig:
     activation_func: str
 
     @classmethod
-    def from_config(cls, config) -> "MoonViTConfig":
+    def from_config(cls, config) -> MoonViTConfig:
         if isinstance(config, cls):
             return config
 

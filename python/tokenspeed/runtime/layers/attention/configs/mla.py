@@ -64,25 +64,27 @@ class MLAConfig(SoftmaxAttnConfig):
                 server_args.speculative_algorithm, is_draft
             ),
         )
-        return dict(
-            backend_name=(
+        return {
+            "backend_name": (
                 server_args.attention_backend
                 if not is_draft
                 else server_args.drafter_attention_backend
             ),
-            num_attention_heads=model_config.num_attention_heads,
-            num_kv_heads=model_config.num_key_value_heads,
-            head_dim=model_config.head_dim,
-            attn_tp_size=server_args.attn_tp_size or server_args.mapping.attn.tp_size,
-            kv_lora_rank=model_config.kv_lora_rank,
-            qk_nope_head_dim=model_config.qk_nope_head_dim,
-            qk_rope_head_dim=model_config.qk_rope_head_dim,
-            v_head_dim=model_config.v_head_dim,
-            scaling=model_config.scaling,
-            kv_cache_dim=model_config.kv_lora_rank + model_config.qk_rope_head_dim,
-            cache_layer_types=cache_layer_types,
-            min_kv_split=server_args.min_kv_split,
-        )
+            "num_attention_heads": model_config.num_attention_heads,
+            "num_kv_heads": model_config.num_key_value_heads,
+            "head_dim": model_config.head_dim,
+            "attn_tp_size": (
+                server_args.attn_tp_size or server_args.mapping.attn.tp_size
+            ),
+            "kv_lora_rank": model_config.kv_lora_rank,
+            "qk_nope_head_dim": model_config.qk_nope_head_dim,
+            "qk_rope_head_dim": model_config.qk_rope_head_dim,
+            "v_head_dim": model_config.v_head_dim,
+            "scaling": model_config.scaling,
+            "kv_cache_dim": model_config.kv_lora_rank + model_config.qk_rope_head_dim,
+            "cache_layer_types": cache_layer_types,
+            "min_kv_split": server_args.min_kv_split,
+        }
 
     @classmethod
     def generate(

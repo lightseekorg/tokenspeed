@@ -39,27 +39,28 @@ def pinned_host_observation():
     reusable cached allocations. Neither statistic is process RSS or PSS.
     """
     if torch.version.cuda is None and torch.version.hip is None:
-        return dict(status="unsupported_platform")
+        return {"status": "unsupported_platform"}
     if not torch.cuda.is_initialized():
-        return dict(status="cuda_not_initialized")
+        return {"status": "cuda_not_initialized"}
     try:
-        return dict(status="ok", stats=torch.cuda.memory.host_memory_stats())
+        return {"status": "ok", "stats": torch.cuda.memory.host_memory_stats()}
     except Exception as error:
-        return dict(status="error", error=f"{type(error).__name__}: {error}")
+        return {"status": "error", "error": f"{type(error).__name__}: {error}"}
 
 
 def emit_host_observation(log: logging.Logger, marker: str, row: dict) -> None:
     """Diagnostics must not mask allocation failures or block release/resume."""
     try:
-        log.info(f"{marker} {json.dumps(row, separators=(',', ':'))}")
+        log.info("%s %s", marker, json.dumps(row, separators=(",", ":")))
     except Exception as error:
         # Third-party snapshots may contain non-JSON values. Publish an explicit
         # loss record without those values; logging itself may also be unavailable.
         try:
-            failure = dict(
-                event="observation_error", error=f"{type(error).__name__}: {error}"
-            )
-            log.warning(f"{marker} {json.dumps(failure, separators=(',', ':'))}")
+            failure = {
+                "event": "observation_error",
+                "error": f"{type(error).__name__}: {error}",
+            }
+            log.warning("%s %s", marker, json.dumps(failure, separators=(",", ":")))
         except Exception:
             pass
 
@@ -75,16 +76,16 @@ def trace_pinned_host_allocation(owner: str, payload_bytes: int):
     if os.environ.get("TOKENSPEED_MEMORY_SAVER_TRACE") != "1":
         yield
         return
-    row = dict(
-        event="pinned_host_allocation",
-        owner=owner,
-        payload_bytes=payload_bytes,
-        pid=os.getpid(),
-        host=socket.gethostname(),
-        before_time_ns=time.time_ns(),
-        before=pinned_host_observation(),
-        allocation_succeeded=False,
-    )
+    row = {
+        "event": "pinned_host_allocation",
+        "owner": owner,
+        "payload_bytes": payload_bytes,
+        "pid": os.getpid(),
+        "host": socket.gethostname(),
+        "before_time_ns": time.time_ns(),
+        "before": pinned_host_observation(),
+        "allocation_succeeded": False,
+    }
     try:
         yield
         row["allocation_succeeded"] = True

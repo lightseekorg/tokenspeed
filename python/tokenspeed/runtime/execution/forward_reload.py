@@ -164,7 +164,7 @@ class ForwardReloader:
             capture_seconds=finished - capture_started,
         )
         if self._is_planner:
-            logger.info(f"forward reload: {message}")
+            logger.info("forward reload: %s", message)
         return True, message
 
     def _safe_plan(self, modules: Sequence[str] | None) -> ReloadPlan:

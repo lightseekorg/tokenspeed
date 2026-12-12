@@ -49,11 +49,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     kda_paged_prefill_stores_state_checkpoints,
     kda_paged_prefill_supports_capacity,
     kda_prefill_takes_plan,
-)
-from tokenspeed_kernel.ops.attention.kda import (
-    kda_recurrent_layout as kda_recurrent_layout_default,
-)
-from tokenspeed_kernel.ops.attention.kda import (
+    kda_recurrent_layout,
     kda_reset_retained_length,
     kda_retained_supported,
     kda_verify_conv_update,
@@ -91,6 +87,7 @@ if TYPE_CHECKING:
 
 
 KDA_PREFILL_BACKENDS = ("auto", "triton", "flashkda", "cutedsl_kda", "cudnn")
+kda_recurrent_layout_default = kda_recurrent_layout
 
 
 def resolve_kda_backend(kda_backend: str) -> str:
@@ -1303,7 +1300,9 @@ class KdaAttnBackend(CapacityPrefillBackend):
         """
         checkpoints = self.forward_metadata.state_checkpoints
         starts = cu_seqlens_cpu[checkpoints.rows]
-        spans = list(zip(starts.tolist(), (starts + checkpoints.offsets).tolist()))
+        spans = list(
+            zip(starts.tolist(), (starts + checkpoints.offsets).tolist(), strict=True)
+        )
         prefix_cu_seqlens_cpu = torch.cat(
             (torch.zeros(1, dtype=torch.int64), checkpoints.offsets.cumsum(0))
         )

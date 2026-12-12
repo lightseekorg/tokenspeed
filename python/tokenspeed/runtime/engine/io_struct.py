@@ -478,8 +478,9 @@ class IsSleepingReqOutput(BaseReq, kw_only=True):
 
 
 class AbortReq(BaseReq, kw_only=True):
-    # The request id rides in the ``rid`` base field.
     pass
+
+    # The request id rides in the ``rid`` base field.
 
 
 class GetInternalStateReq(BaseReq, kw_only=True):
@@ -601,7 +602,7 @@ class MsgpackEncoder:
             "a precise msgspec-compatible type."
         )
 
-    def _stash(self, buf) -> "msgspec.msgpack.Ext | int":
+    def _stash(self, buf) -> msgspec.msgpack.Ext | int:
         """Inline small buffers as an ext raw view; frame out large ones."""
         if buf.nbytes < self._size_threshold:
             return msgspec.msgpack.Ext(CUSTOM_TYPE_RAW_VIEW, buf)

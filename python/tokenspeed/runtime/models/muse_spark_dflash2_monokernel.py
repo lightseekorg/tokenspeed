@@ -473,17 +473,17 @@ class DFlash2MonokernelState(MonokernelState):
             token_to_kv_pool.get_kv_buffer(layer.self_attn.attn.layer_id)
             for layer in self.layers
         ]
-        operands = dict(
-            taps=taps.contiguous(),
-            positions=positions,
-            slots=slots,
-            k_caches=tuple(k.view(-1, 1, k.shape[-1]) for k, _ in caches),
-            v_caches=tuple(v.view(-1, 1, v.shape[-1]) for _, v in caches),
-            cos_sin=self.layers[0].self_attn.rotary_emb.cos_sin_cache,
-            scratch=self.context_scratch,
-            step=self.step[:1],
-            peer_bases=self.bases,
-        )
+        operands = {
+            "taps": taps.contiguous(),
+            "positions": positions,
+            "slots": slots,
+            "k_caches": tuple(k.view(-1, 1, k.shape[-1]) for k, _ in caches),
+            "v_caches": tuple(v.view(-1, 1, v.shape[-1]) for _, v in caches),
+            "cos_sin": self.layers[0].self_attn.rotary_emb.cos_sin_cache,
+            "scratch": self.context_scratch,
+            "step": self.step[:1],
+            "peer_bases": self.bases,
+        }
         rows = taps.shape[0]
         if rows not in self.context_compiled:
             muse_spark_draft_context_decode(self.context, compile_only=True, **operands)
@@ -651,25 +651,25 @@ class DFlash2MonokernelLayer(MonokernelLayer):
         out = torch.empty_like(hidden_states)
         res_out = torch.empty_like(residual)
         last = self.last
-        operands = dict(
-            x=hidden_states,
-            residual=residual,
-            residual_out=res_out,
-            out=None if last else out,
-            final_gain=state.final_gain if last else None,
-            normed=out if last else None,
-            seq_len=request_seq_lens(leaf, ctx.bs),
-            positions=state.positions,
-            slots=backend.write_locations(attn, ctx.forward_mode)[:rows],
-            page_table=view.page_table[: ctx.bs],
-            k_cache=k_cache.view(-1, 1, k_cache.shape[-1]),
-            v_cache=v_cache.view(-1, 1, v_cache.shape[-1]),
-            cos_sin=self.self_attn.rotary_emb.cos_sin_cache,
-            scratch=state.scratch,
-            step=state.step[:1],
-            peer_bases=state.bases,
-            layer_index=self.layer_id,
-        )
+        operands = {
+            "x": hidden_states,
+            "residual": residual,
+            "residual_out": res_out,
+            "out": None if last else out,
+            "final_gain": state.final_gain if last else None,
+            "normed": out if last else None,
+            "seq_len": request_seq_lens(leaf, ctx.bs),
+            "positions": state.positions,
+            "slots": backend.write_locations(attn, ctx.forward_mode)[:rows],
+            "page_table": view.page_table[: ctx.bs],
+            "k_cache": k_cache.view(-1, 1, k_cache.shape[-1]),
+            "v_cache": v_cache.view(-1, 1, v_cache.shape[-1]),
+            "cos_sin": self.self_attn.rotary_emb.cos_sin_cache,
+            "scratch": state.scratch,
+            "step": state.step[:1],
+            "peer_bases": state.bases,
+            "layer_index": self.layer_id,
+        }
         if (last, rows) not in state.compiled:
             # A launch traps when its peers' values do not come within about
             # a minute, and a first launch compiles for longer on some ranks
@@ -782,17 +782,19 @@ class DraftHeadMonokernel:
         """
         device = hidden_states.device
         rows = hidden_states.shape[0]
-        operands = dict(
-            x=hidden_states.contiguous(),
-            first_token=first_token,
-            anchor=torch.empty(first_token.shape[0], dtype=torch.int64, device=device),
-            cand_ids=torch.empty(rows, TOPK, dtype=torch.int64, device=device),
-            unary=torch.empty(rows, TOPK, dtype=torch.float32, device=device),
-            scores=torch.empty(rows, TOPK, TOPK, dtype=torch.float32, device=device),
-            scratch=self.scratch,
-            step=self.step,
-            peer_bases=self.bases,
-        )
+        operands = {
+            "x": hidden_states.contiguous(),
+            "first_token": first_token,
+            "anchor": torch.empty(
+                first_token.shape[0], dtype=torch.int64, device=device
+            ),
+            "cand_ids": torch.empty(rows, TOPK, dtype=torch.int64, device=device),
+            "unary": torch.empty(rows, TOPK, dtype=torch.float32, device=device),
+            "scores": torch.empty(rows, TOPK, TOPK, dtype=torch.float32, device=device),
+            "scratch": self.scratch,
+            "step": self.step,
+            "peer_bases": self.bases,
+        }
         if rows not in self.compiled:
             muse_spark_draft_head_decode(self.fused, compile_only=True, **operands)
             dist.barrier(group=self.cpu_group)
@@ -855,14 +857,16 @@ def enable_draft_monokernels(model: torch.nn.Module) -> None:
     state = DFlash2MonokernelState(
         model, max(f.scratch_pairs for f in fused), rank, context
     )
-    for layer, prepared in zip(model.layers, fused):
+    for layer, prepared in zip(model.layers, fused, strict=True):
         layer.fused = prepared
         layer.monokernel_state = state
     model.layers[-1].last = True
     model.monokernel_state = state
     logger.info(
-        f"Decode monokernel: {len(fused)} of {len(model.layers)} {name} layers, and the "
-        "context write"
+        "Decode monokernel: %d of %d %s layers, and the context write",
+        len(fused),
+        len(model.layers),
+        name,
     )
 
 
@@ -898,15 +902,15 @@ def context_tensors(model: torch.nn.Module) -> dict[str, torch.Tensor]:
 
 __all__ = [
     "BLOCK_ROWS",
+    "MAX_REQUESTS",
     "DFlash2MonokernelLayer",
     "DFlash2MonokernelState",
-    "MAX_REQUESTS",
     "DraftHeadMonokernel",
+    "config_reasons",
     "enable_draft_monokernels",
     "head_reasons",
-    "mailbox_scratches",
     "layer_tensors",
-    "config_reasons",
+    "mailbox_scratches",
     "model_reasons",
     "takes_head",
     "takes_monokernels",

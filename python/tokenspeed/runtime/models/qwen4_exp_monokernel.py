@@ -351,7 +351,7 @@ def forward_chain(rows: int, ctx: ForwardContext) -> int | None:
     """
     if not (
         ctx.forward_mode.is_decode()
-        and 1 <= ctx.bs
+        and ctx.bs >= 1
         and rows <= MAX_ROWS
         and rows % ctx.bs == 0
     ):
@@ -864,7 +864,9 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
             layer.warm = layers[index + 1].fused.late_weights
         layer.monokernel_state = state
     model.monokernel_state = state
-    logger.info(f"Decode monokernel: all {len(layers)} {type(model).__name__} layers")
+    logger.info(
+        "Decode monokernel: all %d %s layers", len(layers), type(model).__name__
+    )
 
 
 __all__ = [

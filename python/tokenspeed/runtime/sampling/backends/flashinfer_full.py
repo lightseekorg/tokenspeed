@@ -25,11 +25,7 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.sampling.cuda import (
     chain_speculative_sampling_target_only,
-)
-from tokenspeed_kernel.ops.sampling.cuda import (
-    fused_topk_topp_available as _FUSED_TOPK_TOPP_AVAILABLE,
-)
-from tokenspeed_kernel.ops.sampling.cuda import (
+    fused_topk_topp_available,
     fused_topk_topp_renorm,
 )
 from tokenspeed_kernel.ops.sampling.flashinfer import (
@@ -65,6 +61,9 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
+
+
+_FUSED_TOPK_TOPP_AVAILABLE = fused_topk_topp_available
 
 
 class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
@@ -105,7 +104,6 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
     _SUPPORTS_DP_VERIFY = False
 
     def __init__(self, config: SamplingBackendConfig) -> None:
-
         super().__init__(config)
 
         if config.max_req_pool_size <= 0 or config.vocab_size <= 0:
@@ -178,7 +176,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         bias_map = getattr(sp, "logit_bias", None) if sp is not None else None
         if bias_map:
             vocab = self._logit_bias.shape[1]
-            raw_ids = [int(tid) for tid in bias_map.keys()]
+            raw_ids = [int(tid) for tid in bias_map]
             assert all(0 <= tid < vocab for tid in raw_ids), (
                 f"logit_bias contains out-of-vocab token id(s); "
                 f"vocab_size={vocab}, offending={[t for t in raw_ids if not 0 <= t < vocab]}"
@@ -192,7 +190,6 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             self._logit_bias[pool_idx, token_ids] = bias_values
 
     def reset_capture_state(self) -> None:
-
         # Warm-up iterations route all pool indices to row 0, which
         # accumulates sampled tokens into _counts[0]. Zero it so the graph
         # captures reads against a clean baseline. _logit_bias[0] is only
@@ -283,7 +280,6 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         logits_output: LogitsProcessorOutput,
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-
         logits = logits_output.next_token_logits.float()
 
         # Grammar bitmask apply — captured inside the CUDA graph. Buffer is

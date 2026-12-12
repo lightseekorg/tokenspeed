@@ -49,6 +49,7 @@ so under KVP each rank copies exactly the blocks it owns.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import mmap
 import os
@@ -186,7 +187,9 @@ class _BlockTransferAccumulator:
             self._device_chunks = [[] for _ in range(self._num_groups)]
             self._host_chunks = [[] for _ in range(self._num_groups)]
         assert self._host_chunks is not None
-        for group, (device_ids, host_ids) in enumerate(zip(device_groups, host_groups)):
+        for group, (device_ids, host_ids) in enumerate(
+            zip(device_groups, host_groups, strict=True)
+        ):
             if device_ids.size:
                 self._device_chunks[group].append(device_ids)
                 self._host_chunks[group].append(host_ids)
@@ -209,7 +212,7 @@ class _BlockTransferAccumulator:
         host_out: list[np.ndarray] = []
         counts: list[int] = []
         total = 0
-        for d_list, h_list in zip(self._device_chunks, self._host_chunks):
+        for d_list, h_list in zip(self._device_chunks, self._host_chunks, strict=True):
             if not d_list:
                 device_out.append(_EMPTY_BLOCK_ARRAY)
                 host_out.append(_EMPTY_BLOCK_ARRAY)
@@ -486,9 +489,11 @@ class HostCacheExecutor:
                     aligned_l2_blocks = aligned_blocks
                     if host_size_gb > 0:
                         logger.warning(
-                            f"Reduced Host L2 from {host_lcm_blocks} to "
-                            f"{aligned_blocks} LCM blocks to keep alignment padding "
-                            f"within its {reservation / 1e9:.2f} GB pinned reservation"
+                            "Reduced Host L2 from %s to %s LCM blocks to keep "
+                            "alignment padding within its %.2f GB pinned reservation",
+                            host_lcm_blocks,
+                            aligned_blocks,
+                            reservation / 1e9,
                         )
                         host_lcm_blocks = aligned_blocks
         # The L2 blocks every rank's share holds beside the pool. Agreeing on
@@ -517,17 +522,20 @@ class HostCacheExecutor:
             # --kvstore-size that does not fit is refused below instead,
             # after accounting for alignment within its original reservation.
             logger.warning(
-                "Capped the compact Host L2 from "
-                f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
-                f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
-                "rank, fitting alignment padding within the requested pinned "
-                "reservation and every rank's Host memory share: "
-                f"--kvstore-ratio {host_ratio} asks for more. The "
-                f"{nprocs_per_node} ranks of a node pin Host memory together, "
-                "under the pinned allocator settings; this rank's share "
-                f"is {share_bytes / 1e9:.2f} GB (the node's available Host "
-                f"memory, from {share_source}, over its ranks, less "
-                f"{host_headroom_bytes / 1e9:.2f} GB headroom each)"
+                "Capped the compact Host L2 from %.2f GB to %.2f GB per rank, "
+                "fitting alignment padding within the requested pinned reservation "
+                "and every rank's Host memory share: --kvstore-ratio %s asks for "
+                "more. The %s ranks of a node pin Host memory together, under the "
+                "pinned allocator settings; this rank's share is %.2f GB (the node's "
+                "available Host memory, from %s, over its ranks, less %.2f GB "
+                "headroom each)",
+                host_lcm_blocks * host_lcm_block_bytes / 1e9,
+                fitting_l2_blocks * host_lcm_block_bytes / 1e9,
+                host_ratio,
+                nprocs_per_node,
+                share_bytes / 1e9,
+                share_source,
+                host_headroom_bytes / 1e9,
             )
             host_lcm_blocks = fitting_l2_blocks
         # The ranks' mirrored schedulers share one page count per Host tier,
@@ -587,10 +595,12 @@ class HostCacheExecutor:
             purpose="the compact Host cache",
         )
         logger.info(
-            f"Host pinned memory budget: L2 payload={l2_bytes / 1e9:.2f} GB, "
-            f"L2 reservation={l2_pinned_bytes / 1e9:.2f} GB, "
-            f"snapshot reservation={pool_pinned_bytes / 1e9:.2f} GB, "
-            f"rank share={share_bytes / 1e9:.2f} GB"
+            "Host pinned memory budget: L2 payload=%.2f GB, L2 reservation=%.2f GB, "
+            "snapshot reservation=%.2f GB, rank share=%.2f GB",
+            l2_bytes / 1e9,
+            l2_pinned_bytes / 1e9,
+            pool_pinned_bytes / 1e9,
+            share_bytes / 1e9,
         )
 
         # A GPU's stores to the other node's pages are several times slower and stall its kernels.
@@ -661,9 +671,12 @@ class HostCacheExecutor:
                 )
         if l2_tier:
             logger.info(
-                f"Allocated {l2_bytes / 1000000000.0:.2f} GB compact Host L2 ("
-                f"{host_lcm_blocks!s} LCM blocks, {host_lcm_block_bytes!s} bytes/block, "
-                f"NUMA node {host_node!s})",
+                "Allocated %.2f GB compact Host L2 (%s LCM blocks, %s bytes/block, "
+                "NUMA node %s)",
+                l2_bytes / 1000000000.0,
+                host_lcm_blocks,
+                host_lcm_block_bytes,
+                host_node,
             )
         if attn_tp_rank == 0:
             logger.info(
@@ -886,14 +899,14 @@ class HostCacheExecutor:
         ):
             if storage is None or storage.num_host_lcm_blocks < 1:
                 continue
-            launch = dict(
-                device_buffers=self.layout.buffers,
-                host_buffer=storage.host_buffer,
-                geometry=geometry,
-                stream=self.load_stream,
-                prerequisite_stream=device_module.current_stream(),
-                backend=self.transfer_backend,
-            )
+            launch = {
+                "device_buffers": self.layout.buffers,
+                "host_buffer": storage.host_buffer,
+                "geometry": geometry,
+                "stream": self.load_stream,
+                "prerequisite_stream": device_module.current_stream(),
+                "backend": self.transfer_backend,
+            }
             warmed_layer_ready = False
             for group_index in group_indices:
                 lane.start_d2h([(group_index, 1, 1)], **launch)
@@ -1263,7 +1276,7 @@ class HostCacheExecutor:
         ):
             raise ValueError("ragged cache operation batch")
         for op_id, groups, sources, destinations in zip(
-            operation_ids, group_ids, src_blocks, dst_blocks
+            operation_ids, group_ids, src_blocks, dst_blocks, strict=True
         ):
             d_groups, h_groups = self._translate_columnar_op(
                 op_id,
@@ -1310,7 +1323,7 @@ class HostCacheExecutor:
         ):
             raise ValueError("ragged cache operation batch")
         for op_id, groups, sources, destinations, pinned in zip(
-            op_ids, group_ids, src_pages, dst_pages, source_pinned
+            op_ids, group_ids, src_pages, dst_pages, source_pinned, strict=True
         ):
             d_groups, h_groups = self._translate_columnar_op(
                 op_id,
@@ -1368,7 +1381,9 @@ class HostCacheExecutor:
         if not (len(groups) == len(sources) == len(destinations)):
             raise ValueError(f"ragged cache operation {op_id}")
         rows = []
-        for group, source, destination in zip(groups, sources, destinations):
+        for group, source, destination in zip(
+            groups, sources, destinations, strict=True
+        ):
             device_block_id, host_block_id = (
                 (source, destination) if source_is_device else (destination, source)
             )
@@ -1399,7 +1414,7 @@ class HostCacheExecutor:
         ):
             raise ValueError("ragged cache operation batch")
         for op_id, groups, sources, destinations in zip(
-            operation_ids, group_ids, src_blocks, dst_blocks
+            operation_ids, group_ids, src_blocks, dst_blocks, strict=True
         ):
             # An op with no rows at all is a malformed plan: the scheduler
             # would hold a ticket for a copy nobody performs.
@@ -1464,7 +1479,9 @@ class HostCacheExecutor:
         for tier in (HostTier.L2, HostTier.SNAPSHOT_POOL):
             rows = [
                 transfer
-                for transfer, source_tier in zip(op.transfers, op.source_tier)
+                for transfer, source_tier in zip(
+                    op.transfers, op.source_tier, strict=True
+                )
                 if HostTier(source_tier) is tier
             ]
             if not rows:
@@ -1563,8 +1580,9 @@ class HostCacheExecutor:
         """
         if self.attn_tp_rank == 0:
             logger.info(
-                f"[snapshot] store started: operations={len(ops):d} blocks="
-                f"{len(transfers):d}",
+                "[snapshot] store started: operations=%d blocks=%d",
+                len(ops),
+                len(transfers),
             )
         transfer_timing = self._transfer_timing(
             "snapshot_store", len(ops), (), transfers
@@ -1609,7 +1627,7 @@ class HostCacheExecutor:
         rows_by_tier: dict[HostTier, Sequence[tuple[int, int, int]]],
         *,
         prerequisite_stream,
-        observations: ObservationBatch = ObservationBatch(),
+        observations: ObservationBatch | None = None,
     ) -> None:
         """Copy both tiers' rows and the slot state into the restored requests.
 
@@ -1623,14 +1641,18 @@ class HostCacheExecutor:
         validated at collection; an op with no rows restores its slot state
         alone.
         """
+        if observations is None:
+            observations = ObservationBatch()
         if get_is_capture_mode():
             raise RuntimeError("a snapshot restore must run outside graph capture")
         l2_rows = rows_by_tier[HostTier.L2]
         pool_rows = rows_by_tier[HostTier.SNAPSHOT_POOL]
         if self.attn_tp_rank == 0:
             logger.info(
-                f"[snapshot] restore started: operations={len(ops):d} "
-                f"l2_blocks={len(l2_rows):d} pool_blocks={len(pool_rows):d}",
+                "[snapshot] restore started: operations=%d l2_blocks=%d pool_blocks=%d",
+                len(ops),
+                len(l2_rows),
+                len(pool_rows),
             )
         # Behind the plan's zeroing, store fence and forwards in flight on the
         # stream the caller named.
@@ -1710,8 +1732,10 @@ class HostCacheExecutor:
         op_ids = _ordered_unique(op_ids)
         if self.attn_tp_rank == 0:
             logger.info(
-                f"[L2] writeback started: operations={len(op_ids):d} blocks="
-                f"{len(transfers):d} pinned={lane is self._pinned_write_lane!s}",
+                "[L2] writeback started: operations=%d blocks=%d pinned=%s",
+                len(op_ids),
+                len(transfers),
+                lane is self._pinned_write_lane,
             )
         transfer_timing = self._transfer_timing(
             "write_back", len(op_ids), transfers, ()
@@ -1741,8 +1765,10 @@ class HostCacheExecutor:
         transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
         *,
         prerequisite_stream,
-        observations: ObservationBatch = ObservationBatch(),
+        observations: ObservationBatch | None = None,
     ) -> int | None:
+        if observations is None:
+            observations = ObservationBatch()
         if self._load_poisoned:
             raise RuntimeError(
                 "L2 cache executor is poisoned after failed Host-load retirement"
@@ -1772,8 +1798,9 @@ class HostCacheExecutor:
             return None
         if self.attn_tp_rank == 0:
             logger.info(
-                f"[L2] load started: operations={len(op_ids):d} blocks="
-                f"{len(transfers):d}",
+                "[L2] load started: operations=%d blocks=%d",
+                len(op_ids),
+                len(transfers),
             )
 
         # The device handle orders the prerequisite stream behind the
@@ -1869,7 +1896,7 @@ class HostCacheExecutor:
                 )
                 finish = device_module.Event()
                 finish.record(self.load_stream)
-                for load_events, consumer_count in active_trackers:
+                for load_events, _consumer_count in active_trackers:
                     load_events.set_completion(finish)
             else:
                 for load_events, _ in active_trackers:
@@ -1966,14 +1993,12 @@ class HostCacheExecutor:
                 self._load_poisoned = True
                 add_note = getattr(original_error, "add_note", None)
                 if add_note is not None:
-                    try:
+                    with contextlib.suppress(BaseException):
                         add_note(
                             "Host-load retirement failed; executor poisoned: "
                             f"retirement error={retirement_error!r}; "
                             f"synchronize error={sync_error!r}"
                         )
-                    except BaseException:
-                        pass
 
     def poll_results(self) -> list:
         """The completed ops' ACKs, both tiers; event queries only, never blocks."""

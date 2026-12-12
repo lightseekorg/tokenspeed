@@ -241,7 +241,8 @@ class EnvField:
             return self.parse(value)
         except ValueError as e:
             warnings.warn(
-                f'Invalid value for {self.name}: {e}, using default "{self.default}"'
+                f'Invalid value for {self.name}: {e}, using default "{self.default}"',
+                stacklevel=2,
             )
             return self.default
 
@@ -312,16 +313,16 @@ class EnvInt(EnvField):
     def parse(self, value: str) -> int:
         try:
             return int(value)
-        except ValueError:
-            raise ValueError(f'"{value}" is not a valid integer value')
+        except ValueError as exc:
+            raise ValueError(f'"{value}" is not a valid integer value') from exc
 
 
 class EnvFloat(EnvField):
     def parse(self, value: str) -> float:
         try:
             return float(value)
-        except ValueError:
-            raise ValueError(f'"{value}" is not a valid float value')
+        except ValueError as exc:
+            raise ValueError(f'"{value}" is not a valid float value') from exc
 
 
 class Envs:

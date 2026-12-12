@@ -259,7 +259,9 @@ class WeightMemoryState:
             self.failed = True
             return
         try:
-            for model, expected in zip(self.models, self.parameter_layouts):
+            for model, expected in zip(
+                self.models, self.parameter_layouts, strict=True
+            ):
                 actual = {
                     name: _layout(value)
                     for name, value in model.named_parameters(remove_duplicate=False)

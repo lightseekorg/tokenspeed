@@ -324,7 +324,7 @@ def grouped_topk_gpu(
         tmp_scores,
         k=topk,
         dim=-1,
-        sorted=(True if num_fused_shared_experts > 0 else False),
+        sorted=(num_fused_shared_experts > 0),
     )
     if num_fused_shared_experts:
         topk_ids[:, -1] = torch.randint(
@@ -471,7 +471,6 @@ def simulated_router_logits(router_logits: torch.Tensor) -> torch.Tensor:
 
 
 class TopK(torch.nn.Module):
-
     def __init__(
         self,
         top_k: int,
@@ -640,7 +639,6 @@ def select_experts(
     expert_location_dispatch_info: ExpertLocationDispatchInfo | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> StandardTopKOutput:
-
     top_k = topk_config.top_k
     use_grouped_topk = topk_config.use_grouped_topk
     topk_group = topk_config.topk_group

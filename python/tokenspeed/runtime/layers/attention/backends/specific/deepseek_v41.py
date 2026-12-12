@@ -2177,10 +2177,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 self._partitioned_index_layers.add(layer_id)
                 if self.spec.indexer_query_rank == 0:
                     logging.getLogger(__name__).info(
-                        f"V4.1 indexer QCP: layer={layer_id}, "
-                        f"layout=interleave, size={partition.size}, "
-                        f"global_rows={partition.total_rows}, local_rows={n}, "
-                        f"local_projection={projected_partition is not None}"
+                        "V4.1 indexer QCP: layer=%d, layout=interleave, size=%d, "
+                        "global_rows=%d, local_rows=%d, local_projection=%s",
+                        layer_id,
+                        partition.size,
+                        partition.total_rows,
+                        n,
+                        projected_partition is not None,
                     )
         # The windows below partition all n query rows, and index_topk fully
         # writes each window's IDs and lengths, including empty/padded history.
@@ -2202,13 +2205,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         query_tile = 1024 if canonical_prefill else 256
         if forward_mode.is_decode():
             query_tile = max(1, n)
-        if kvp_decode:
-            windows = [
-                (span.offset, span.offset + span.count, span)
-                for span in spans
-                if span.count
-            ]
-        elif canonical_prefill:
+        if kvp_decode or canonical_prefill:
             windows = [
                 (span.offset, span.offset + span.count, span)
                 for span in spans
@@ -3549,7 +3546,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         if not parts:
             return None
         if all(isinstance(part, slice) for part in parts) and all(
-            left.stop == right.start for left, right in zip(parts, parts[1:])
+            left.stop == right.start
+            for left, right in zip(parts, parts[1:], strict=False)
         ):
             return slice(parts[0].start, parts[-1].stop)
         return torch.cat([self._prefill_rows(part) for part in parts])
@@ -4386,9 +4384,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             ):
                 if layer_id not in self._attention_exchange_layers:
                     logging.getLogger(__name__).info(
-                        f"V4.1 prefill attention QCP: layer={layer_id}, "
-                        f"size={len(group)}, rows={batch_q.shape[0]}, "
-                        f"local_heads={batch_q.shape[1]}"
+                        "V4.1 prefill attention QCP: layer=%d, size=%d, rows=%d, "
+                        "local_heads=%d",
+                        layer_id,
+                        len(group),
+                        batch_q.shape[0],
+                        batch_q.shape[1],
                     )
                     self._attention_exchange_layers.add(layer_id)
                 if query_rope_cache is not None:

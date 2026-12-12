@@ -458,15 +458,15 @@ def get_config(
                 if _is_speculators_dspark_config(raw):
                     return _convert_speculators_dspark_config(raw), True
                 return raw, False
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             raise RuntimeError(
                 f"Config file not found in {model}. Please check the path."
-            )
-        except json.JSONDecodeError:
+            ) from exc
+        except json.JSONDecodeError as exc:
             raise RuntimeError(
                 f"Failed to decode JSON from config file in {model}. "
                 "Please ensure the file is valid JSON."
-            )
+            ) from exc
 
     config = None
     raw_config = None
@@ -535,10 +535,10 @@ def get_config(
                     )
                 else:
                     logger.warning(
-                        "Cannot derive an immutable Hugging Face commit from "
-                        f"{model_path!s}; "
+                        "Cannot derive an immutable Hugging Face commit from %s; "
                         "parsing custom config code from the local snapshot. "
                         "Remote-code sibling imports may fail in this layout.",
+                        model_path,
                     )
     else:
         model_path = resolved_dir
@@ -573,18 +573,18 @@ def get_config(
     # extract 'text_config'
     text_config = get_hf_text_config(config)
 
-    # quantization config will copy to text_config
-    if hasattr(text_config, "quantization_config"):
-        # An explicit null describes an unquantized checkpoint, just like
-        # omitted metadata. Some registered config classes declare it eagerly.
-        if (
-            text_config.quantization_config is not None
-            and "modules_to_not_convert" in text_config.quantization_config
-        ):
-            text_config.quantization_config["ignored_layers"] = (
-                text_config.quantization_config["modules_to_not_convert"]
-            )
-            del text_config.quantization_config["modules_to_not_convert"]
+    # quantization config will copy to text_config.
+    # An explicit null describes an unquantized checkpoint, just like
+    # omitted metadata. Some registered config classes declare it eagerly.
+    if (
+        hasattr(text_config, "quantization_config")
+        and text_config.quantization_config is not None
+        and "modules_to_not_convert" in text_config.quantization_config
+    ):
+        text_config.quantization_config["ignored_layers"] = (
+            text_config.quantization_config["modules_to_not_convert"]
+        )
+        del text_config.quantization_config["modules_to_not_convert"]
 
     if is_draft_worker and isinstance(config, (Inkling2MMConfig, Inkling2MTPConfig)):
         if speculative_algorithm != "DSPARK":
@@ -999,7 +999,8 @@ def get_tokenizer(
         if not isinstance(loaded_tokenizer, PreTrainedTokenizerFast):
             warnings.warn(
                 "Using a slow tokenizer. This might cause a significant "
-                "slowdown. Consider using a fast tokenizer instead."
+                "slowdown. Consider using a fast tokenizer instead.",
+                stacklevel=2,
             )
 
         if use_v41_encoder:
@@ -1048,10 +1049,10 @@ def get_tokenizer(
                 )
             elif trust_remote_code:
                 logger.warning(
-                    "Cannot derive an immutable Hugging Face commit from "
-                    f"{tokenizer_path!s}; "
-                    "parsing custom tokenizer code from the local snapshot. "
-                    "Remote-code sibling imports may fail in this layout.",
+                    "Cannot derive an immutable Hugging Face commit from %s; parsing "
+                    "custom tokenizer code from the local snapshot. Remote-code "
+                    "sibling imports may fail in this layout.",
+                    tokenizer_path,
                 )
 
     if tokenizer is None:

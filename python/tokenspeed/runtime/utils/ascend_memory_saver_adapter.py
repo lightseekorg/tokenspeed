@@ -122,9 +122,8 @@ class AscendMemorySaverAdapter(NpuMemorySaver, TorchMemorySaverAdapter):
     @contextmanager
     def allocation_region(self, key: PoolKey):
         # HCCL initialization belongs to the runtime, not the allocator library.
-        with _defer_communication_initializers():
-            with super().allocation_region(key):
-                yield
+        with _defer_communication_initializers(), super().allocation_region(key):
+            yield
 
     def validate_startup(
         self,

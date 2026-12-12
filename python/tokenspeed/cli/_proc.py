@@ -109,7 +109,7 @@ async def spawn_engine(
     """Spawn the headless engine with PIPE stdio, its ranks dialing the
     gateway's ``handshake`` ``(host, port)``."""
     cmd = engine_argv(args, host=host, port=port, handshake=handshake)
-    logger.info(f"spawn engine: {' '.join(cmd)}")
+    logger.info("spawn engine: %s", " ".join(cmd))
     return await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -144,7 +144,7 @@ async def spawn_gateway(
         # Every attention-DP rank registers on the worker's one socket set.
         cmd += ["--zmq-engine-count", str(engine_count)]
     cmd += args
-    logger.info(f"spawn gateway: {' '.join(cmd)}")
+    logger.info("spawn gateway: %s", " ".join(cmd))
     return await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -172,7 +172,7 @@ async def wait_http_ready(
                 ) as resp:
                     if resp.status == 200:
                         return
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 last_err = exc
             await asyncio.sleep(poll_interval)
     detail = f" (last error: {last_err!r})" if last_err is not None else ""
@@ -186,7 +186,7 @@ async def terminate_then_kill(proc, *, drain_timeout: float) -> None:
     proc.terminate()
     try:
         await asyncio.wait_for(proc.wait(), timeout=drain_timeout)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         with contextlib.suppress(Exception):

@@ -73,7 +73,9 @@ class DpForwardMetadata:
 
         global_forward_mode = [
             int(ForwardMode.from_num_extends(num_extends, batch_size))
-            for num_extends, batch_size in zip(global_num_extends, global_batch_size)
+            for num_extends, batch_size in zip(
+                global_num_extends, global_batch_size, strict=True
+            )
         ]
         return cls(
             global_num_tokens=list(global_num_tokens),
@@ -81,7 +83,7 @@ class DpForwardMetadata:
             global_num_decodes=[
                 batch_size - num_extends
                 for batch_size, num_extends in zip(
-                    global_batch_size, global_num_extends
+                    global_batch_size, global_num_extends, strict=True
                 )
             ],
             global_forward_mode=global_forward_mode,
@@ -131,7 +133,7 @@ class RequestHistorySeeds:
     def __post_init__(self) -> None:
         if not len(self.slots) == len(self.prefix_lengths) == len(self.tokens):
             raise ValueError("request history seed fields must have equal lengths")
-        for prefix_length, tokens in zip(self.prefix_lengths, self.tokens):
+        for prefix_length, tokens in zip(self.prefix_lengths, self.tokens, strict=True):
             if len(tokens) > prefix_length:
                 raise ValueError(
                     f"request history seed has {len(tokens)} tokens for a "
@@ -260,7 +262,7 @@ class PlannedForward:
     forward_op: Any
     admission_ids: tuple[int, ...]
     sampling_params_list: list
-    dp_metadata: "DpForwardMetadata | None"
+    dp_metadata: DpForwardMetadata | None
     grammar_inputs: Any
     multimodal_context: Any
     ngram_inputs: NGramInputs | None

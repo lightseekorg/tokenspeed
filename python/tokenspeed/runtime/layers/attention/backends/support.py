@@ -96,9 +96,9 @@ def resolve_cuda_graph_support(*backends) -> CudaGraphSupport:
         backend = stack.pop()
         declared = backend.cuda_graph_support
         if not declared.decode_graph:
-            logger.info(f"Decode CUDA graphs disabled by {type(backend).__name__!s}")
+            logger.info("Decode CUDA graphs disabled by %s", type(backend).__name__)
         if not declared.prefill_graph:
-            logger.info(f"Prefill CUDA graphs disabled by {type(backend).__name__!s}")
+            logger.info("Prefill CUDA graphs disabled by %s", type(backend).__name__)
         resolved = resolved & declared
         stack.extend(backend.child_backends())
     return resolved

@@ -75,8 +75,9 @@ def freeze_startup_heap() -> None:
     threshold0, threshold1, _ = gc.get_threshold()
     gc.set_threshold(threshold0, threshold1, _SERVING_GEN2_THRESHOLD)
     logger.info(
-        f"Froze {gc.get_freeze_count():d} startup objects out of garbage "
-        "collection; full collections now run between rounds"
+        "Froze %d startup objects out of garbage collection; full collections now "
+        "run between rounds",
+        gc.get_freeze_count(),
     )
 
 

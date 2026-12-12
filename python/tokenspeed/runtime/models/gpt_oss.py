@@ -218,7 +218,6 @@ class GptOssAttention(nn.Module):
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
     ):
-
         if hidden_states.shape[0] == 0:
             return hidden_states, ctx, None
         qkv, _ = self.qkv_proj(hidden_states)
@@ -226,7 +225,6 @@ class GptOssAttention(nn.Module):
         return None, ctx, (q, k, v, positions)
 
     def forward_core(self, intermediate_state):
-
         hidden_states, ctx, inner_state = intermediate_state
         if inner_state is None:
             return hidden_states
@@ -241,7 +239,6 @@ class GptOssAttention(nn.Module):
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
     ) -> torch.Tensor:
-
         s = self.forward_prepare(
             positions=positions,
             hidden_states=hidden_states,
@@ -333,7 +330,6 @@ class GptOssSparseMoeBlock(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
     ) -> torch.Tensor:
-
         # router_logits: (num_tokens, n_experts)
         if hidden_states.shape[0] == 0:
             router_logits = hidden_states.new_empty(0, self.router.weight.shape[0])
@@ -379,7 +375,6 @@ def get_attention_sliding_window_size(config):
 
 
 class GptOssDecoderLayer(BaseMoEDecoderLayer):
-
     def __init__(
         self,
         config: GptOssConfig,
@@ -399,7 +394,6 @@ class GptOssDecoderLayer(BaseMoEDecoderLayer):
         )
 
     def resolve_attn(self, prefix: str) -> nn.Module:
-
         config = self.config
         head_dim = getattr(
             config, "head_dim", config.hidden_size // config.num_attention_heads
@@ -426,7 +420,6 @@ class GptOssDecoderLayer(BaseMoEDecoderLayer):
         )
 
     def resolve_mlp(self, prefix: str) -> nn.Module:
-
         config = self.config
 
         return GptOssSparseMoeBlock(
@@ -543,9 +536,8 @@ class GptOssForCausalLM(BaseCausalLM):
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
-        weight_name_mapping: dict = None,
+        weight_name_mapping: dict | None = None,
     ):
-
         quant_config_name = (
             self.quant_config.get_name() if self.quant_config is not None else None
         )
@@ -558,8 +550,8 @@ class GptOssForCausalLM(BaseCausalLM):
     def _load_normal_weights(
         self,
         weights,
-        weight_name_mapping: dict = None,
-        other_loaded_param_names: set = None,
+        weight_name_mapping: dict | None = None,
+        other_loaded_param_names: set | None = None,
     ):
 
         attn_tp_rank = self.mapping.attn.tp_rank
@@ -600,7 +592,7 @@ class GptOssForCausalLM(BaseCausalLM):
             fused_load_style="local_tensor",
             transpose_local_tensor_non_bias=True,
         )
-        params_checker = {k: False for k in params_dict}
+        params_checker = dict.fromkeys(params_dict, False)
 
         for name, loaded_weight in weights:
             if weight_name_mapping and name in weight_name_mapping:
@@ -720,7 +712,7 @@ class GptOssForCausalLM(BaseCausalLM):
             else:
                 slices = tuple(
                     slice(0, min(p, n))
-                    for p, n in zip(param.shape, narrow_weight.shape)
+                    for p, n in zip(param.shape, narrow_weight.shape, strict=True)
                 )
                 param.data[slices].copy_(narrow_weight[slices])
 
@@ -906,10 +898,7 @@ class GptOssForCausalLM(BaseCausalLM):
                 # Down_proj is sharded along the (input) intermediate
                 # dimension.
                 if kind == "bias":
-                    if moe_tp_rank != 0:
-                        narrow = torch.zeros_like(weight)
-                    else:
-                        narrow = weight
+                    narrow = torch.zeros_like(weight) if moe_tp_rank != 0 else weight
                 elif kind == "weight":
                     narrow = weight[:, moe_tp_rank_start // 2 : moe_tp_rank_end // 2]
                 else:  # weight_scale

@@ -26,7 +26,7 @@ import itertools
 import json
 import os
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -51,10 +51,8 @@ _ids = itertools.count()
 
 def _emit(record: dict) -> None:
     # Diagnostics must not replace a model-loading exception or fail startup.
-    try:
-        logger.info(f"startup_timing {json.dumps(record, separators=(',', ':'))}")
-    except Exception:
-        pass
+    with suppress(Exception):
+        logger.info("startup_timing %s", json.dumps(record, separators=(",", ":")))
 
 
 @contextmanager

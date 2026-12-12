@@ -437,7 +437,9 @@ def plan_prefix_history_gather(
         # The same windows on every rank, which holds the same host table.
         end, owned = first + 1, counts[first]
         while end < len(counts) and (max_loops is None or end - first < max_loops):
-            joined = [mine + more for mine, more in zip(owned, counts[end])]
+            joined = [
+                mine + more for mine, more in zip(owned, counts[end], strict=True)
+            ]
             if max_send_rows is not None and max(joined) > max_send_rows:
                 break
             owned, end = joined, end + 1
@@ -857,19 +859,24 @@ def prepare_prefix_history_transport(
     if state is None:
         if log:
             logger.info(
-                f"KVP history group {group} keeps its NCCL all-gather: "
-                f"{reason or 'the fused all-gather is unavailable on some rank'}"
+                "KVP history group %s keeps its NCCL all-gather: %s",
+                group,
+                reason or "the fused all-gather is unavailable on some rank",
             )
         return
     _FUSED_HISTORY_TRANSPORTS[group] = FusedHistoryTransport(state)
     if log:
         logger.info(
-            f"KVP history group {group} gathers through the fused all-gather: "
-            f"{state.mode}, {state.num_ctas} CTAs, "
-            f"{state.workspace.numel() / 2**20:.1f} MiB workspace, "
-            f"{state.device_bytes / 2**20:.1f} MiB device memory, "
-            f"{state.cap_bytes // state.row_bytes} rows of {state.row_bytes} B per "
-            "rank and slot"
+            "KVP history group %s gathers through the fused all-gather: "
+            "%s, %d CTAs, %.1f MiB workspace, %.1f MiB device memory, "
+            "%d rows of %d B per rank and slot",
+            group,
+            state.mode,
+            state.num_ctas,
+            state.workspace.numel() / 2**20,
+            state.device_bytes / 2**20,
+            state.cap_bytes // state.row_bytes,
+            state.row_bytes,
         )
 
 
@@ -1076,7 +1083,9 @@ class PrefixHistoryGather:
                     if following is not None:
                         self._launch(pool, following, 0)
                 bounds = window.loop_bounds
-                for loop, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
+                for loop, (start, end) in enumerate(
+                    zip(bounds[:-1], bounds[1:], strict=True)
+                ):
                     keys = pool.read_latent_rows(
                         rows, window.gathered_index[start:end], dst_dtype
                     )

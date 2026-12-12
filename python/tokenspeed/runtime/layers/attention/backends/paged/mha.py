@@ -614,7 +614,7 @@ class MHAAttnBackend(PagedAttentionBackend):
         if self.is_mxfp8:
             q, q_sf = self._quantize_mxfp8_tokens(q)
             k_sf, v_sf = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
-            scale_kwargs = dict(q_scale=q_sf, k_scale=k_sf, v_scale=v_sf)
+            scale_kwargs = {"q_scale": q_sf, "k_scale": k_sf, "v_scale": v_sf}
         elif self.is_fp8:
             # A no-op on the prologue's decode query (see query_dtype).
             q = q.to(self.kv_cache_dtype)
@@ -963,7 +963,7 @@ class MHAAttnBackend(PagedAttentionBackend):
         if self.is_mxfp8:
             q, q_sf = self._quantize_mxfp8_tokens(q)
             k_sf, v_sf = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
-            scale_kwargs = dict(q_scale=q_sf, k_scale=k_sf, v_scale=v_sf)
+            scale_kwargs = {"q_scale": q_sf, "k_scale": k_sf, "v_scale": v_sf}
         elif self.is_fp8:
             q = q.to(self.kv_cache_dtype)
             scale_kwargs = _fp8_scale_kwargs(layer)

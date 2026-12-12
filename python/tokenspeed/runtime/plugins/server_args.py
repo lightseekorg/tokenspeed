@@ -174,7 +174,7 @@ def normalize_extra_server_args(values: dict) -> dict:
     unknown = result.keys() - known
     if unknown:
         raise ValueError(f"Unknown extra server arguments: {sorted(unknown)}")
-    for namespace, schema in _SCHEMAS.items():
+    for _namespace, schema in _SCHEMAS.items():
         hints = get_type_hints(schema.config_type)
         names = {field.name for field in _argument_fields(schema.config_type)}
         options = {key: value for key, value in result.items() if key in names}

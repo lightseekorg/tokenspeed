@@ -194,7 +194,9 @@ class MSAAttnBackend(PagedAttentionBackend):
         max_extend_seq_len = max(extend_seq_lens_cpu)
         prefix_lens_cpu = [int(x) for x in extend_prefix_lens_cpu[:bs].tolist()]
         max_extend_prefix_len = max(prefix_lens_cpu)
-        seq_lens_cpu = [p + e for p, e in zip(prefix_lens_cpu, extend_seq_lens_cpu)]
+        seq_lens_cpu = [
+            p + e for p, e in zip(prefix_lens_cpu, extend_seq_lens_cpu, strict=True)
+        ]
 
         self.forward_extend_metadata = MSAExtendMetadata(
             page_table=page_table[:bs],
@@ -440,10 +442,10 @@ class MSAHybridAttnBackend(AttentionBackend):
         )
         self.sparse_layer_ids = spec.sparse_layer_ids
         logger.info(
-            "Created MiniMax hybrid attention backend: "
-            f"{len(spec.compute_layer_types) - len(spec.sparse_layer_ids):d} dense "
-            "layers, "
-            f"{len(spec.sparse_layer_ids):d} sparse layers",
+            "Created MiniMax hybrid attention backend: %d dense layers, "
+            "%d sparse layers",
+            len(spec.compute_layer_types) - len(spec.sparse_layer_ids),
+            len(spec.sparse_layer_ids),
         )
 
     def _router_for_layer(self, layer_id: int):

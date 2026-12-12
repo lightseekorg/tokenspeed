@@ -65,7 +65,7 @@ def _no_default_group_split():
             default_pg.bound_device_id = saved_bound_device_id
 
 
-def _assert_not_split(pg: "dist.ProcessGroup", device: "torch.device") -> None:
+def _assert_not_split(pg: dist.ProcessGroup, device: torch.device) -> None:
     """Raise if ``pg`` ended up as a split of another NCCL communicator.
 
     ``ProcessGroupNCCL`` creates its underlying communicator lazily, so the

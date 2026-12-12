@@ -279,18 +279,26 @@ class CacheArena:
             },
         )
         logger.info(
-            f"Allocated cache arena: device_bytes={self.allocated_device_bytes:d}, "
-            f"host_bytes={self.allocated_host_bytes:d}, logical_plan_bytes={plan.arena_bytes:d}, prefix_granularity="
-            f"{plan.prefix_granularity:d}, num_lcm_blocks={plan.num_lcm_blocks:d}, "
-            f"device {device!s}",
+            "Allocated cache arena: device_bytes=%d, host_bytes=%d, "
+            "logical_plan_bytes=%d, prefix_granularity=%d, "
+            "num_lcm_blocks=%d, device %s",
+            self.allocated_device_bytes,
+            self.allocated_host_bytes,
+            plan.arena_bytes,
+            plan.prefix_granularity,
+            plan.num_lcm_blocks,
+            device,
         )
         if self.offload_config is not None:
             logger.info(
-                f"Sparse KV hot pool: rows={self.offload_config.device_rows}, "
-                f"buffer_rows={self.offload_config.buffer_tokens}, "
-                f"request_slots={self.offload_config.request_slots}, "
-                f"persistent_bytes={self.storage_plan.persistent_workspace_bytes}, "
-                f"temporary_budget_bytes={self.storage_plan.temporary_workspace_bytes}"
+                "Sparse KV hot pool: rows=%s, buffer_rows=%s, "
+                "request_slots=%s, persistent_bytes=%s, "
+                "temporary_budget_bytes=%s",
+                self.offload_config.device_rows,
+                self.offload_config.buffer_tokens,
+                self.offload_config.request_slots,
+                self.storage_plan.persistent_workspace_bytes,
+                self.storage_plan.temporary_workspace_bytes,
             )
 
     @property

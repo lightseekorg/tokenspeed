@@ -180,9 +180,7 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
         for name, tensor in weights:
             if "talker." in name or "code2wav." in name:
                 continue
-            if name.startswith("thinker.audio_tower.") or name.startswith(
-                "audio_tower."
-            ):
+            if name.startswith(("thinker.audio_tower.", "audio_tower.")):
                 if self.audio_tower is None:
                     continue
                 loaded_name = self.audio_tower.load_weight(name, tensor)

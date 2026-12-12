@@ -219,13 +219,13 @@ def refresh_dcp_page_table_metadata(
         # Replay setup may run outside the warmup inference context.
         with torch.inference_mode(False):
             local = torch.empty_like(page_table, memory_format=torch.contiguous_format)
-            common = dict(
-                virtual_page_table=page_table,
-                local_page_table=local,
-                virtual_block_count=virtual_block_count,
-                degree=degree,
-                rank=rank,
-            )
+            common = {
+                "virtual_page_table": page_table,
+                "local_page_table": local,
+                "virtual_block_count": virtual_block_count,
+                "degree": degree,
+                "rank": rank,
+            }
             if isinstance(layout, CompactDCPLayout):
                 previous = CompactDCPMetadata(
                     **common,

@@ -383,7 +383,9 @@ class IrisBackend(CommBackend):
             self._create(group, dtype, *requested)
         else:
             available = (state.staged_max_numel, state.producer_direct_max_numel)
-            if any(have < need for have, need in zip(available, requested)):
+            if any(
+                have < need for have, need in zip(available, requested, strict=True)
+            ):
                 raise RuntimeError(
                     "all-reduce buffers were initialized below the requested "
                     f"capacities: available={available}, requested={requested}"

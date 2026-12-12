@@ -18,11 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -43,7 +42,7 @@ class Fp8Config(QuantizationConfig):
     weight_scale_dtype = torch.float32
 
     # Keep GDN BA (including fused QKVZBA), conv and Mamba projections floating.
-    ONLINE_IGNORED_LAYERS = [
+    ONLINE_IGNORED_LAYERS: ClassVar[list[str]] = [
         "re:.*conv1d.*",
         r"re:.*\.in_proj_(a|b|ba|qkvzba)$",
         r"re:.*\.mixer\.(in_proj|out_proj).*",
@@ -54,7 +53,7 @@ class Fp8Config(QuantizationConfig):
         is_checkpoint_fp8_serialized: bool = False,
         activation_scheme: str = "dynamic",
         ignored_layers: list[str] | None = None,
-        weight_block_size: list[int] = None,
+        weight_block_size: list[int] | None = None,
         scale_fmt: str | None = None,
         modules_to_convert: list[str] | None = None,
     ) -> None:

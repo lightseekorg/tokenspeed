@@ -99,7 +99,7 @@ def _walk(obj, path: str, out: dict, seen: set, depth: int):
         return
     if isinstance(obj, (str, bytes, int, float, bool, complex)):
         return
-    if isinstance(obj, _SKIPPED_CALLABLE_TYPES) or isinstance(obj, torch.nn.Module):
+    if isinstance(obj, (_SKIPPED_CALLABLE_TYPES, torch.nn.Module)):
         return
     if _is_backend_like(obj):
         return

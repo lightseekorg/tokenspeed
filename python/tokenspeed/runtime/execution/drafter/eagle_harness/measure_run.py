@@ -208,7 +208,13 @@ def attention_samples(
             tables = page_table.repeat_interleave(rows, dim=0)
             prefix_lens, q_len = prefix.repeat_interleave(rows), 1
 
-        def prefix_half() -> tuple[torch.Tensor, torch.Tensor]:
+        def prefix_half(
+            *,
+            prefix=prefix,
+            tables=tables,
+            prefix_lens=prefix_lens,
+            q_len=q_len,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             if not trtllm and not causal:
                 # Lanes ride as query heads of one decode per request, as
                 # serving folds them (MHAAttnBackend._lane_prefix_decode).
@@ -272,7 +278,7 @@ def attention_samples(
                 return_lse=True,
             )
 
-        def layer() -> torch.Tensor:
+        def layer(*, seq_lens=seq_lens) -> torch.Tensor:
             if tree_q_dtype is not None:
                 return tree_decode_attention(
                     q.to(tree_q_dtype), k_cache, v_cache, page_table, seq_lens, mask,

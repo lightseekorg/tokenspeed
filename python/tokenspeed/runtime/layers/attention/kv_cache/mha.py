@@ -126,8 +126,9 @@ class MHATokenToKVPool(CachePool):
 
         k_size, v_size = self.get_kv_size_bytes()
         logger.info(
-            f"KV Cache is allocated. K size: {k_size / GB:.2f} GB, V size: "
-            f"{v_size / GB:.2f} GB.",
+            "KV Cache is allocated. K size: %.2f GB, V size: %.2f GB.",
+            k_size / GB,
+            v_size / GB,
         )
 
     layer_plane_bindings: ClassVar[dict[str, str]] = {
@@ -504,7 +505,13 @@ class MHATokenToKVPoolFP4(MHATokenToKVPool):
         self.store_dtype = torch.uint8
         super()._bind_layer_planes()
         for layer_id, (k, v, ks, vs) in enumerate(
-            zip(self.k_buffer, self.v_buffer, self.k_scale_buffer, self.v_scale_buffer)
+            zip(
+                self.k_buffer,
+                self.v_buffer,
+                self.k_scale_buffer,
+                self.v_scale_buffer,
+                strict=True,
+            )
         ):
             if k is None and v is None and ks is None and vs is None:
                 continue

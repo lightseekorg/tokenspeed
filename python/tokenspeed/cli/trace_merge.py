@@ -61,10 +61,11 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
-__all__ = ["merge_all_ranks", "merge_proton_viztracer", "main"]
+__all__ = ["main", "merge_all_ranks", "merge_proton_viztracer"]
 
 # Proton labels its single synthetic process (pid 0) "Trace"; rename it so
 # the lanes are recognizable next to the VizTracer process in a merged view.

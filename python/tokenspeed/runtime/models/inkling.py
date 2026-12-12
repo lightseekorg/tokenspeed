@@ -1073,7 +1073,6 @@ class InklingSparseMoeBlock(nn.Module):
 
 
 class InklingDecoderLayer(nn.Module):
-
     def __init__(
         self,
         config: InklingModelConfig,
@@ -1159,10 +1158,7 @@ class InklingDecoderLayer(nn.Module):
             attn_out = self.attn_sconv(attn_out, ctx)
         mlp_input, residual = self.mlp_norm(attn_out, residual)
 
-        if self.is_moe:
-            mlp_out = self.mlp(mlp_input, ctx)
-        else:
-            mlp_out = self.mlp(mlp_input)
+        mlp_out = self.mlp(mlp_input, ctx) if self.is_moe else self.mlp(mlp_input)
         if self.mlp_sconv is not None:
             mlp_out = self.mlp_sconv(mlp_out, ctx)
         if ctx.attn_backend.enable_layerwise_cache_ready:
@@ -1345,7 +1341,7 @@ class InklingHMLPPatchEncoder(nn.Module):
         )
         self.layers = nn.ModuleDict()
         for i, (start_scale, end_scale) in enumerate(
-            zip(self.scales[:-1], self.scales[1:])
+            zip(self.scales[:-1], self.scales[1:], strict=True)
         ):
             shuffle_mult = (
                 (end_scale[0] // start_scale[0])
@@ -1370,7 +1366,7 @@ class InklingHMLPPatchEncoder(nn.Module):
         ``(num_patches, decoder_dmodel)``."""
         num_patches, T, H, W, _ = x.shape
         for i, (start_scale, end_scale) in enumerate(
-            zip(self.scales[:-1], self.scales[1:])
+            zip(self.scales[:-1], self.scales[1:], strict=True)
         ):
             t_fold = end_scale[0] // start_scale[0]
             hw_fold = end_scale[1] // start_scale[1]
@@ -2160,8 +2156,9 @@ class InklingForConditionalGeneration(nn.Module):
 
         if dropped:
             logger.warning(
-                f"Inkling load_weights dropped {len(dropped):d} checkpoint tensors "
-                f"(first: {dropped[:8]!s})",
+                "Inkling load_weights dropped %d checkpoint tensors (first: %s)",
+                len(dropped),
+                dropped[:8],
             )
         if not loaded:
             raise RuntimeError("Inkling load_weights consumed no checkpoint tensors")

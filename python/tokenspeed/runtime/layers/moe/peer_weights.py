@@ -104,10 +104,14 @@ class MoEPeerWeights:
             binding.next_layer = order[index + 1] if index + 1 < len(order) else None
         self._finalized = True
         logger.info(
-            f"DWDP weights ready: owners={self.partition.size}, "
-            f"owned_experts={self.partition.count}/{self.partition.num_experts}, "
-            f"layers={len(order)}, physical_bytes={self.store.physical_bytes}, "
-            f"staging_bytes={self.store.staging_bytes}"
+            "DWDP weights ready: owners=%d, owned_experts=%d/%d, "
+            "layers=%d, physical_bytes=%d, staging_bytes=%d",
+            self.partition.size,
+            self.partition.count,
+            self.partition.num_experts,
+            len(order),
+            self.store.physical_bytes,
+            self.store.staging_bytes,
         )
 
     def attach_dense_weights(self, dense: DensePeerWeights) -> None:

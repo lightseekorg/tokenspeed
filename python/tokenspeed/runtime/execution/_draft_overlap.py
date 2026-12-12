@@ -124,7 +124,7 @@ def resolve_draft_overlap(
         raise ValueError(f"{DRAFT_GRAPH_OVERLAP_ENV} must be 0 or 1")
     if setting == "0":
         if log:
-            logger.info(f"Draft graph overlap off ({DRAFT_GRAPH_OVERLAP_ENV}=0)")
+            logger.info("Draft graph overlap off (%s=0)", DRAFT_GRAPH_OVERLAP_ENV)
         return False
     reason = ineligibility()
     if reason is not None and setting == "1":

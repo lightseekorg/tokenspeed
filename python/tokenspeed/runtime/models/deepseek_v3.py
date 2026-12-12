@@ -1846,31 +1846,31 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
     def attention_kwargs(self, prefix: str) -> dict:
         """Keyword arguments of ``attention_cls``."""
         config = self.config
-        return dict(
-            config=config,
-            hidden_size=config.hidden_size,
-            num_heads=config.num_attention_heads,
-            qk_nope_head_dim=config.qk_nope_head_dim,
-            qk_rope_head_dim=config.qk_rope_head_dim,
-            v_head_dim=config.v_head_dim,
-            q_lora_rank=(
+        return {
+            "config": config,
+            "hidden_size": config.hidden_size,
+            "num_heads": config.num_attention_heads,
+            "qk_nope_head_dim": config.qk_nope_head_dim,
+            "qk_rope_head_dim": config.qk_rope_head_dim,
+            "v_head_dim": config.v_head_dim,
+            "q_lora_rank": (
                 config.q_lora_rank if hasattr(config, "q_lora_rank") else None
             ),
-            kv_lora_rank=config.kv_lora_rank,
-            rope_theta=get_rope_theta(config),
-            rope_scaling=getattr(config, "rope_scaling", None),
-            max_position_embeddings=getattr(config, "max_position_embeddings", 8192),
-            quant_config=(
+            "kv_lora_rank": config.kv_lora_rank,
+            "rope_theta": get_rope_theta(config),
+            "rope_scaling": getattr(config, "rope_scaling", None),
+            "max_position_embeddings": getattr(config, "max_position_embeddings", 8192),
+            "quant_config": (
                 None
                 if "self_attn" in getattr(config, "disable_quant_module", [])
                 else self.quant_config
             ),
-            layer_id=self.layer_id,
-            prefix=add_prefix("self_attn", prefix),
-            reduce_attn_results=False,
-            alt_stream=self.alt_stream,
-            mapping=self.mapping,
-        )
+            "layer_id": self.layer_id,
+            "prefix": add_prefix("self_attn", prefix),
+            "reduce_attn_results": False,
+            "alt_stream": self.alt_stream,
+            "mapping": self.mapping,
+        }
 
     def resolve_attn(self, prefix: str) -> nn.Module:
         return self.attention_cls(**self.attention_kwargs(prefix))
@@ -1909,13 +1909,11 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
     def _is_moe_layer(layer_id: int, is_nextn: bool, config):
         if is_nextn:
             return True
-        if (
+        return (
             config.n_routed_experts is not None
             and layer_id >= config.first_k_dense_replace
             and layer_id % config.moe_layer_freq == 0
-        ):
-            return True
-        return False
+        )
 
     def forward_attn(
         self,
@@ -2158,7 +2156,7 @@ class DeepseekV3ForCausalLM(BaseCausalLM):
         if name.endswith(_OPTIONAL_MISSING_WEIGHT_SUFFIXES):
             return None
 
-        logger.warning(f"The {name!s} is not in the model.")
+        logger.warning("The %s is not in the model.", name)
         return None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -2345,7 +2343,8 @@ def _draft_rope_scaling(rope_scaling: dict | None) -> dict | None:
         return rope_scaling
     if "factor" in rope_scaling:
         logger.warning(
-            f"EAGLE3 MLA draft ignores unsupported rope_scaling {rope_scaling!s}",
+            "EAGLE3 MLA draft ignores unsupported rope_scaling %s",
+            rope_scaling,
         )
     return None
 
@@ -2586,10 +2585,7 @@ class Eagle3MlaModel(nn.Module):
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         if captured_hidden_states is None:
             raise ValueError("Eagle3 MLA forward requires captured_hidden_states.")
-        if input_embeds is None:
-            embeds = self.embed_tokens(input_ids)
-        else:
-            embeds = input_embeds
+        embeds = self.embed_tokens(input_ids) if input_embeds is None else input_embeds
 
         hidden_states = captured_hidden_states
         if hidden_states.size(-1) != embeds.size(-1):
@@ -2805,8 +2801,8 @@ class Eagle3DeepseekV2ForCausalLM(DeepseekV3ForCausalLM):
             )
         else:
             logger.info(
-                "EAGLE3 draft keeps its own embedding; target shape "
-                f"{tuple(embed.shape)!s} differs",
+                "EAGLE3 draft keeps its own embedding; target shape %s differs",
+                tuple(embed.shape),
             )
         if head is not None and self.load_lm_head_from_target:
             del self.lm_head.weight

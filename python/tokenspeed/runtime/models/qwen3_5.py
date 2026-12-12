@@ -539,7 +539,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                         f"Chunk/shard mismatch: {len(chunks)=}, "
                         f"{len(loaded_shard_id)=}, {split_sizes=}"
                     )
-                for idx, chunk in zip(loaded_shard_id, chunks):
+                for idx, chunk in zip(loaded_shard_id, chunks, strict=True):
                     # Delegate each chunk to the param's original int-shard loader.
                     original_weight_loader(param, chunk, idx)
                 return
@@ -631,9 +631,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             query, key, value, z, b, a = self.fix_query_key_value_ordering(
                 projected_states_qkvz, projected_states_ba
             )
-            query, key, value = map(
-                lambda x: x.reshape(x.shape[0], -1), (query, key, value)
-            )
+            query, key, value = (x.reshape(x.shape[0], -1) for x in (query, key, value))
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
         # Each head normalized on its own, rows kept whole (z may be a strided view).

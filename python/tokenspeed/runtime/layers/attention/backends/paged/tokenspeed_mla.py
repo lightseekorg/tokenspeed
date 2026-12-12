@@ -584,11 +584,14 @@ class CuteDSLMLABackend(PagedMLABackend):
             return
         self._logged_block_layouts.add(key)
         logger.info(
-            "CuteDSL MLA block decode uses the "
-            f"{('query-axis' if q_len == self.spec_num_tokens else 'flattened')!s} "
-            "layout "
-            f"(heads={num_q_heads:d}, block={q_len:d}, page={self.kernel_page_size:d}, "
-            f"dtype={self.data_type!s}, window={sliding_window!s}).",
+            "CuteDSL MLA block decode uses the %s layout "
+            "(heads=%d, block=%d, page=%d, dtype=%s, window=%s).",
+            "query-axis" if q_len == self.spec_num_tokens else "flattened",
+            num_q_heads,
+            q_len,
+            self.kernel_page_size,
+            self.data_type,
+            sliding_window,
         )
 
     def _decode_views(self, bs: int) -> CuteDSLMLADecodeMetadata:
@@ -803,8 +806,10 @@ class CuteDSLMLABackend(PagedMLABackend):
 
         if not CuteDSLMLABackend._logged_decode:
             logger.info(
-                "CuteDSL MLA decode kernel invoked (tokenspeed_mla_decode, query_dtype="
-                f"{query.dtype!s}, kv_dtype={kv_cache.dtype!s})",
+                "CuteDSL MLA decode kernel invoked (tokenspeed_mla_decode, "
+                "query_dtype=%s, kv_dtype=%s)",
+                query.dtype,
+                kv_cache.dtype,
             )
             CuteDSLMLABackend._logged_decode = True
 
@@ -996,7 +1001,8 @@ class CuteDSLMLABackend(PagedMLABackend):
         if not CuteDSLMLABackend._logged_prefill:
             logger.info(
                 "CuteDSL MLA prefill kernel invoked (tokenspeed_mla_prefill, "
-                f"q_dtype={q.dtype})"
+                "q_dtype=%s)",
+                q.dtype,
             )
             CuteDSLMLABackend._logged_prefill = True
 

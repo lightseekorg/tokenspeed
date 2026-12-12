@@ -909,9 +909,11 @@ class DeepseekV41DSpark(BaseDrafter):
         steps = sum(counts.values())
         if steps % 1024 == 0:
             logger.info(
-                f"Adaptive DSpark budget decisions: steps={steps}, "
-                f"context_bounds={self._verify_budget_context_bounds}, "
-                f"counts={counts}"
+                "Adaptive DSpark budget decisions: steps=%s, context_bounds=%s, "
+                "counts=%s",
+                steps,
+                self._verify_budget_context_bounds,
+                counts,
             )
 
     def _prepare_dp_verify_budget(
@@ -1082,9 +1084,11 @@ class DeepseekV41DSpark(BaseDrafter):
             return
         if graph_bs * self.spec_num_tokens > dsv41.VERIFY_LAYOUT_MAX_TOKENS:
             logger.info(
-                f"Adaptive DSpark retains native verification for capture bucket: "
-                f"batch_size={graph_bs}, verify_width={self.spec_num_tokens}, "
-                f"layout_limit={dsv41.VERIFY_LAYOUT_MAX_TOKENS}"
+                "Adaptive DSpark retains native verification for capture bucket: "
+                "batch_size=%s, verify_width=%s, layout_limit=%s",
+                graph_bs,
+                self.spec_num_tokens,
+                dsv41.VERIFY_LAYOUT_MAX_TOKENS,
             )
             return
         if graph_bs in self._verify_budget_buffers:
@@ -1152,7 +1156,7 @@ class DeepseekV41DSpark(BaseDrafter):
             if capacity == graph_bs * self.spec_num_tokens:
                 continue
 
-            def _allocate() -> None:
+            def _allocate(capacity: int = capacity) -> None:
                 """Launch verify_layout for the current capacity bucket."""
                 dsv41.verify_layout(
                     buffers.scores,
@@ -1353,7 +1357,7 @@ class DeepseekV41DSpark(BaseDrafter):
             except (OSError, ValueError, TypeError) as error:
                 self._verify_cache = None
                 logger.warning(
-                    f"Adaptive DSpark calibration cache unavailable: {error}"
+                    "Adaptive DSpark calibration cache unavailable: %s", error
                 )
         if tp > 1:
             payload = [profiles]
@@ -1382,7 +1386,9 @@ class DeepseekV41DSpark(BaseDrafter):
                 policy_ms=0.0,
             )
             logger.info(
-                f"Adaptive DSpark loaded {len(candidates)} calibration regions for BS={graph_bs}"
+                "Adaptive DSpark loaded %s calibration regions for BS=%s",
+                len(candidates),
+                graph_bs,
             )
 
     def _save_verify_calibration(self) -> None:
@@ -1393,7 +1399,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 self._verify_cache.save(self._cached_verify_profiles)
             except OSError as error:
                 logger.warning(
-                    f"Adaptive DSpark could not persist calibration: {error}"
+                    "Adaptive DSpark could not persist calibration: %s", error
                 )
                 self._verify_cache = None
 
@@ -1909,9 +1915,12 @@ class DeepseekV41DSpark(BaseDrafter):
                     ):
                         if drafter._verification_rank == 0:
                             logger.warning(
-                                f"Adaptive DSpark startup profile unavailable: "
-                                f"local_bs={bs}, context=[{lower}, {context}]; "
-                                "using full verification"
+                                "Adaptive DSpark startup profile unavailable: "
+                                "local_bs=%s, context=[%s, %s]; using full "
+                                "verification",
+                                bs,
+                                lower,
+                                context,
                             )
                         lower = context + 1
                         continue
@@ -1991,7 +2000,12 @@ class DeepseekV41DSpark(BaseDrafter):
                                     policy_ms=0.0,
                                 )
 
-                                def prepare():
+                                def prepare(
+                                    *,
+                                    bs=bs,
+                                    measured_context=measured_context,
+                                    q=q,
+                                ):
                                     ib.input_ids_buf[: bs * width].copy_(
                                         (
                                             torch.arange(bs * width, device=device)
@@ -2022,7 +2036,13 @@ class DeepseekV41DSpark(BaseDrafter):
 
                                 rank_sizes = [bs] * len(drafter._verification_group)
 
-                                def replay(*, rank_sizes=rank_sizes):
+                                def replay(
+                                    *,
+                                    bs=bs,
+                                    graphs=graphs,
+                                    q=q,
+                                    rank_sizes=rank_sizes,
+                                ):
                                     if q < bs * width:
                                         # Every rank profiles the same balanced
                                         # workload through the serving agreement.
@@ -2091,11 +2111,15 @@ class DeepseekV41DSpark(BaseDrafter):
                     drafter._save_verify_calibration()
                     if drafter._verification_rank == 0:
                         logger.info(
-                            f"Adaptive DSpark startup profile complete: local_bs={bs}, "
-                            f"context=[{lower}, {context}], "
-                            f"measured_context={measured_context}, "
-                            f"full_ms={profile.native_step_ms:.3f}, "
-                            f"adaptive_ms={dict(profile.adaptive_step_ms)}"
+                            "Adaptive DSpark startup profile complete: local_bs=%s, "
+                            "context=[%s, %s], measured_context=%s, full_ms=%.3f, "
+                            "adaptive_ms=%s",
+                            bs,
+                            lower,
+                            context,
+                            measured_context,
+                            profile.native_step_ms,
+                            dict(profile.adaptive_step_ms),
                         )
                     lower = context + 1
         finally:

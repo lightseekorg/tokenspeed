@@ -195,14 +195,14 @@ def configure_draft_target(
     released before profiling instead of being double-counted.
     """
     draft_model = draft_model_runner.model
-    DrafterImpl = get_drafter_impl(server_args.speculative_algorithm, draft_model)
+    drafter_cls = get_drafter_impl(server_args.speculative_algorithm, draft_model)
     if (
         draft_model_runner.model_config.requires_request_token_history
-        and not DrafterImpl.supports_request_token_history
+        and not drafter_cls.supports_request_token_history
     ):
         raise NotImplementedError(
             f"draft model requires request-token history, but drafter "
-            f"{DrafterImpl.__name__} does not thread it through its forwards"
+            f"{drafter_cls.__name__} does not thread it through its forwards"
         )
     if server_args.speculative_algorithm in ("DFLASH", "DSPARK"):
         if not isinstance(draft_model, TargetCaptureConfigurator):
@@ -213,7 +213,7 @@ def configure_draft_target(
         draft_model.configure_target(
             model_runner.model, model_runner.model_config.hf_text_config
         )
-    if DrafterImpl.shares_target_embed_head:
+    if drafter_cls.shares_target_embed_head:
         _share_target_embed_and_head(model_runner, draft_model)
     if server_args.speculative_draft_lm_head_quantization != "none":
         # The draft's quantized copy of the shared head is draft weight memory:

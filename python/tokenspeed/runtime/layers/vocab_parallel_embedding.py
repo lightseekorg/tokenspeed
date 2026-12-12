@@ -22,7 +22,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -261,7 +260,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         padding_size: padding size for the vocabulary.
         quant_config: quant config for the layer
         prefix: full name of the layer in the state dict
-    """  # noqa: E501
+    """
 
     def __init__(
         self,

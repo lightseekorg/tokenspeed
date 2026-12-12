@@ -598,7 +598,7 @@ class MuseSparkVisionTower(nn.Module):
         sparse_lengths = cumulative_lengths(sparse_sequence_lengths, device)
         full_max = max(full_sequence_lengths)
         sparse_max = max(sparse_sequence_lengths)
-        for layer_type, layer in zip(self.config.layer_types, self.layers):
+        for layer_type, layer in zip(self.config.layer_types, self.layers, strict=True):
             windowed = layer_type == WINDOW_ATTENTION
             value = layer(
                 value,
@@ -614,8 +614,8 @@ class MuseSparkVisionTower(nn.Module):
 
 
 __all__ = [
-    "MuseSparkVisionTower",
     "MuseSparkVisionConfig",
+    "MuseSparkVisionTower",
     "downsample_pixel_shuffle",
     "pixel_shuffle_permutation",
     "sparse_permutation",

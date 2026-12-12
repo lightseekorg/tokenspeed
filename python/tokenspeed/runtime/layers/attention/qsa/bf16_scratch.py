@@ -285,8 +285,10 @@ class QSABf16PrefillScratch:
             f"{plan.page_size} tokens"
         )
         logger.info(
-            f"{route}, {plan.max_rows} rows, "
-            f"{self.nbytes / (1 << 20):.1f} MiB reserved from the KV cache budget"
+            "%s, %d rows, %.1f MiB reserved from the KV cache budget",
+            route,
+            plan.max_rows,
+            self.nbytes / (1 << 20),
         )
 
     @property

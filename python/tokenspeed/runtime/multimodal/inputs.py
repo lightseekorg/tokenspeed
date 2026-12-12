@@ -56,7 +56,7 @@ def is_mm_pad_value(token_ids: torch.Tensor) -> torch.Tensor:
     return (token_ids >= _MM_PAD_BASE) & (token_ids <= _MM_PAD_MAX)
 
 
-def _modality_pad_tag(modality: "Modality") -> int:
+def _modality_pad_tag(modality: Modality) -> int:
     return {
         Modality.IMAGE: 0,
         Modality.VIDEO: 1,
@@ -64,7 +64,7 @@ def _modality_pad_tag(modality: "Modality") -> int:
     }[modality]
 
 
-def is_mm_pad_value_for(token_ids: torch.Tensor, modality: "Modality") -> torch.Tensor:
+def is_mm_pad_value_for(token_ids: torch.Tensor, modality: Modality) -> torch.Tensor:
     """Bool mask for hash-derived pad IDs belonging to ``modality``."""
     relative = token_ids - _MM_PAD_BASE
     return is_mm_pad_value(token_ids) & (
@@ -75,7 +75,7 @@ def is_mm_pad_value_for(token_ids: torch.Tensor, modality: "Modality") -> torch.
 
 def substitute_mm_pad_(
     token_ids: torch.Tensor,
-    substitute_ids: Mapping["Modality", int],
+    substitute_ids: Mapping[Modality, int],
 ) -> torch.Tensor:
     """Replace hash MM-pad positions with in-vocab draft token IDs, in place.
 

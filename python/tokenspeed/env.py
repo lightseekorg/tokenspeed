@@ -284,8 +284,7 @@ def get_gpu_topology() -> str | None:
         try:
             result = subprocess.run(
                 ["nvidia-smi", "topo", "-m"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 check=True,
             )
@@ -296,8 +295,7 @@ def get_gpu_topology() -> str | None:
         try:
             result = subprocess.run(
                 ["rocm-smi", "--showtopotype"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 check=True,
             )

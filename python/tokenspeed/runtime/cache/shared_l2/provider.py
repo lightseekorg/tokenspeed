@@ -76,8 +76,10 @@ def run_provider(
     engine.register(base, size_bytes)
     session = engine.session_id
     logger.info(
-        f"shared L2 provider {session} registered {size_bytes} bytes in "
-        f"{time.monotonic() - started:.1f}s"
+        "shared L2 provider %s registered %s bytes in %.1fs",
+        session,
+        size_bytes,
+        time.monotonic() - started,
     )
     connection = OwnerConnection(owner_address, timeout_ms=60_000)
     connection.request(

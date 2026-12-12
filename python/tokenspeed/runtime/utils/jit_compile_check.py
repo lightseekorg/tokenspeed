@@ -74,14 +74,17 @@ def mark_jit_compile_serving() -> None:
     cached = cute_compile_cache_stats()
     if cached is not None:
         logger.info(
-            f"CuTe DSL compile cache: {cached.hits:d} of {cached.keyed:d} "
-            "startup compilations loaded from disk"
+            "CuTe DSL compile cache: %d of %d startup compilations loaded from disk",
+            cached.hits,
+            cached.keyed,
         )
     stats = compile_stats()
     if stats is None:
         return
     logger.info(
-        f"Startup JIT-compiled {stats.startup_compiles:d} kernels in "
-        f"{stats.startup_seconds:.1f} s; compilations while serving are reported "
-        f"(TOKENSPEED_JIT_COMPILE_CHECK={envs.TOKENSPEED_JIT_COMPILE_CHECK.get()!s})"
+        "Startup JIT-compiled %d kernels in %.1f s; compilations while serving are "
+        "reported (TOKENSPEED_JIT_COMPILE_CHECK=%s)",
+        stats.startup_compiles,
+        stats.startup_seconds,
+        envs.TOKENSPEED_JIT_COMPILE_CHECK.get(),
     )

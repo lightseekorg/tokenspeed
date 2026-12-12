@@ -616,7 +616,7 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
     def _project_qkv_gate_a(
         self,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         comm_manager: CommManager,
         block_scale: torch.Tensor | None,
         attnres_partial_args: tuple | None,
@@ -710,7 +710,7 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
     def _project_q_latent_gated(
         self,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         comm_manager: CommManager,
         block_scale: torch.Tensor | None,
         attnres_partial_args: tuple | None = None,
@@ -798,7 +798,7 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         comm_manager,
         block_scale: torch.Tensor | None = None,
         attnres_partial_args: tuple | None = None,
@@ -864,7 +864,7 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         self,
         attn_output: torch.Tensor,
         gate: torch.Tensor | None,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         *,
         projection_out: torch.Tensor | RowWindows | None,
     ) -> torch.Tensor | ProjectedWindows:
@@ -898,7 +898,7 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         comm_manager,
         *,
         projection,
@@ -1271,7 +1271,7 @@ def _moe_tail_expert_layout(
     return None if shape is None else kimi_k3_moe_tail_expert_layout(shape)
 
 
-def _moe_tail_reads_layer(layer: "KimiLinearDecoderLayer") -> bool:
+def _moe_tail_reads_layer(layer: KimiLinearDecoderLayer) -> bool:
     """Whether the MoE tail reads ``layer``'s weights as the layer stores
     them: unquantized, unsplit attention projections whose o-projection
     input is gated (the tail takes it in BF16), BF16 router, latent and
@@ -2011,7 +2011,7 @@ class KimiLinearKDA(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         comm_manager,
         block_scale: torch.Tensor | None = None,
         attnres_partial_args: tuple | None = None,
@@ -2104,7 +2104,7 @@ class KimiLinearKDA(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         comm_manager,
         *,
         projection,
@@ -2129,7 +2129,7 @@ class KimiLinearKDA(nn.Module):
     def o_proj_input_and_norm(
         self,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         *,
         projection,
     ) -> tuple[torch.Tensor, KdaOutputNorm]:
@@ -2168,7 +2168,7 @@ class KimiLinearKDA(nn.Module):
         mixed_qkv: torch.Tensor,
         f_a_out: torch.Tensor,
         beta: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         output_norm: KdaOutputNorm | None,
     ) -> torch.Tensor:
         """Short conv, gates and the delta-rule recurrence: [T, heads * head_dim].
@@ -2362,7 +2362,7 @@ def prepare_k3_all_reduce_buffers(
     hidden_size: int,
     routed_hidden_size: int,
     max_num_tokens: int,
-    states: dict[tuple[int, ...], "K3IrisState"],
+    states: dict[tuple[int, ...], K3IrisState],
     pull_exchange_max_bytes: int = 0,
     word_max_rows: int = 0,
     topk_merge_max_rows: int = 0,
@@ -2781,14 +2781,14 @@ class KimiLinearMoE(nn.Module):
             not plan.owns_ep_communication
             and not plan.use_native
             and not plan.use_marlin
+            and not (plan.use_trtllm or plan.use_cutedsl or plan.use_cake)
         ):
-            if not (plan.use_trtllm or plan.use_cutedsl or plan.use_cake):
-                raise RuntimeError(
-                    "Kimi-K3 SiTU MoE requires the native, FlashInfer TRT-LLM, "
-                    "CuTe DSL (NVFP4/MXFP4), FlashInfer Cake (MXFP4), or "
-                    "Marlin (Hopper W4A16) backend; no portable SiTU Triton fallback "
-                    f"exists (selected MoE backend: {moe_backend.value!r})."
-                )
+            raise RuntimeError(
+                "Kimi-K3 SiTU MoE requires the native, FlashInfer TRT-LLM, "
+                "CuTe DSL (NVFP4/MXFP4), FlashInfer Cake (MXFP4), or "
+                "Marlin (Hopper W4A16) backend; no portable SiTU Triton fallback "
+                f"exists (selected MoE backend: {moe_backend.value!r})."
+            )
         self.gate = KimiLinearMoEGate(config.hidden_size, config.num_experts)
 
         # Leave routing unconstrained: the registry prefers a kernel-routing
@@ -3016,7 +3016,9 @@ class KimiLinearMoE(nn.Module):
             if self.execution_plan.owns_ep_communication:
                 if layer_index == config.first_k_dense_replace:
                     logger.info(
-                        f"K3 routed MoE: {moe_backend.value} SiTU MegaMoE (EP={mapping.moe.ep_size})",
+                        "K3 routed MoE: %s SiTU MegaMoE (EP=%d)",
+                        moe_backend.value,
+                        mapping.moe.ep_size,
                     )
                 return
             if all2all_backend is not All2AllBackend.AGRS:
@@ -3543,12 +3545,12 @@ class KimiLinearMoE(nn.Module):
             and up_proj.solution == "auto"
         ):
             tail_args = (routed, shared_partial, prefix_sum, up_proj.weight)
-            tail_kwargs = dict(
-                prefix_is_sharded=prefix_is_sharded,
-                norm_weight=norm.weight if norm is not None else None,
-                eps=norm.variance_epsilon if norm is not None else None,
-                shared_reduced=shared_reduced,
-            )
+            tail_kwargs = {
+                "prefix_is_sharded": prefix_is_sharded,
+                "norm_weight": norm.weight if norm is not None else None,
+                "eps": norm.variance_epsilon if norm is not None else None,
+                "shared_reduced": shared_reduced,
+            }
             if next_mix is not None:
                 mixed = self.iris_state.moe_tail_mix(
                     *tail_args,
@@ -4349,9 +4351,9 @@ class _MoeTailBinding:
 
     layer: KimiK3MoeTailLayer
     projection_weight: torch.Tensor | None
-    next_layer: "KimiLinearDecoderLayer | None"
+    next_layer: KimiLinearDecoderLayer | None
 
-    def serves(self, rows: int, ctx: "ForwardContext") -> bool:
+    def serves(self, rows: int, ctx: ForwardContext) -> bool:
         """Whether this forward runs the tail: a decode step of the tail's
         rows. Every rank of the group decides alike, so every rank launches
         the same layers' tails."""
@@ -4776,7 +4778,7 @@ class KimiLinearDecoderLayer(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         block_residual: torch.Tensor,
         stream: _ShardedResidualStream | None,
         banked: torch.Tensor | None,
@@ -4969,7 +4971,7 @@ class KimiLinearDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         block_residual: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
     ) -> _AttentionBankPremix | None:
         """The next layer's attention-input mix for our gathered MoE tail to
         apply, or None where the next layer would not run
@@ -5041,7 +5043,7 @@ class KimiLinearDecoderLayer(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         block_residual: torch.Tensor,
         premixed: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -5112,7 +5114,7 @@ class KimiLinearDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         block_residual: torch.Tensor,
         h: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
     ):
         """The attention input projection for ``o_proj_input`` on the tail
         path. It also produces the next layer's AttnRes block partials where
@@ -5159,7 +5161,7 @@ class KimiLinearDecoderLayer(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         block_residual: torch.Tensor,
         residual_stream: _ShardedResidualStream | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -5445,7 +5447,9 @@ class KimiLinearModel(nn.Module):
         if shared_parallel is not None:
             initialize_shared_expert_group(shared_parallel)
             logger.info(
-                f"K3 shared-expert TP enabled: tp_size={shared_parallel.tp_size}, num_groups={shared_parallel.dp_size}"
+                "K3 shared-expert TP enabled: tp_size=%d, num_groups=%d",
+                shared_parallel.tp_size,
+                shared_parallel.dp_size,
             )
 
         qkv_parallel, output_parallel = validate_projection_settings(
@@ -5710,7 +5714,7 @@ class KimiLinearModel(nn.Module):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         input_embeds: torch.Tensor | None = None,
         pp_inbound: PPStageState | None = None,
         **kwargs,
@@ -5888,7 +5892,7 @@ class KimiLinearModel(nn.Module):
 
     def _capture_tap(
         self,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         layer_idx: int,
         prefix_sum: torch.Tensor,
         block_residual: torch.Tensor,
@@ -5911,7 +5915,7 @@ class KimiLinearModel(nn.Module):
             aux_hidden_states.append(captured)
 
     def _write_dspark_context(
-        self, ctx: "ForwardContext", positions: torch.Tensor, projected_context
+        self, ctx: ForwardContext, positions: torch.Tensor, projected_context
     ) -> None:
         """Write the DSpark context of this forward's rows into the draft cache."""
         # Target and draft views share the full-history group's page-id
@@ -5943,7 +5947,7 @@ class KimiLinearModel(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
     ) -> tuple[torch.Tensor, list | None]:
         """Decode through the TP8 mailbox chain; returns the normalized output and
         the captured hidden states, as the ordinary forward does.
@@ -6473,7 +6477,9 @@ class KimiLinearForCausalLM(BaseCausalLM):
             )
         self.model.decode_chain = owner
         logger.info(
-            f"K3 decode MoE chain bound to {len(layers)} layers for batches {batches}"
+            "K3 decode MoE chain bound to %d layers for batches %s",
+            len(layers),
+            batches,
         )
         if not serve_attention:
             return True
@@ -6504,7 +6510,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
             ),
         )
         self.model.decode_batches = batches
-        logger.info(f"K3 decode attention chain bound to {len(decoders)} layers")
+        logger.info("K3 decode attention chain bound to %d layers", len(decoders))
         return True
 
     def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
@@ -6582,8 +6588,9 @@ class KimiLinearForCausalLM(BaseCausalLM):
         self.model.dflash_aux_stream = stream
         self.model._refresh_dflash_capture_fallback()
         logger.info(
-            "DFLASH/DSpark target capture: layers="
-            f"{tuple(self.model.layers_to_capture)!s} stream={stream!s}",
+            "DFLASH/DSpark target capture: layers=%s stream=%s",
+            tuple(self.model.layers_to_capture),
+            stream,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
@@ -6895,9 +6902,9 @@ class KimiLinearForCausalLM(BaseCausalLM):
                     merged.verify_load_complete()
                     # The ordinary DP Linear quant method owns GEMM preparation.
                     continue
-                if merged.fp8_channel_quant:
-                    merged.verify_fp8_load_complete()
-                elif getattr(merged, "fp8_block_quant", False):
+                if merged.fp8_channel_quant or getattr(
+                    merged, "fp8_block_quant", False
+                ):
                     merged.verify_fp8_load_complete()
 
         for layer in self.model.layers:
@@ -7108,7 +7115,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     def multimodal_input_embeds(
         self,
         input_ids: torch.Tensor,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         multimodal_context,
     ) -> torch.Tensor | None:
         if (
@@ -7134,7 +7141,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     @torch.no_grad()
     def forward(
         self,
-        ctx: "ForwardContext",
+        ctx: ForwardContext,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         **kwargs,
@@ -7181,7 +7188,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         def language_weights():
             nonlocal loaded_vision_weights, dropped_vision_weights
             for name, weight in weights:
-                if name.startswith("vision_tower.") or name.startswith("mm_projector."):
+                if name.startswith(("vision_tower.", "mm_projector.")):
                     if self.vision is None:
                         dropped_vision_weights += 1
                     else:
@@ -7201,10 +7208,10 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 pass
         if dropped_vision_weights:
             logger.warning(
-                f"Dropping {dropped_vision_weights:d} vision weights: multimodal path "
-                "is inactive.",
+                "Dropping %d vision weights: multimodal path is inactive.",
+                dropped_vision_weights,
             )
-        logger.debug(f"Loaded {loaded_vision_weights:d} Kimi-K3 vision tensors.")
+        logger.debug("Loaded %d Kimi-K3 vision tensors.", loaded_vision_weights)
 
     @classmethod
     def get_model_config_for_expert_location(

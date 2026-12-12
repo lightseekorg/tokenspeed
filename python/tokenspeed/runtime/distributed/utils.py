@@ -127,7 +127,7 @@ class StatelessProcessGroup:
             raise ValueError(
                 f"rank={self.rank} must be less than world_size={self.world_size}"
             )
-        self.broadcast_recv_src_counter = {i: 0 for i in range(self.world_size)}
+        self.broadcast_recv_src_counter = dict.fromkeys(range(self.world_size), 0)
 
     def expire_data(self) -> None:
         """Expire data that is older than `data_expiration_seconds` seconds."""

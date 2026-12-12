@@ -487,8 +487,11 @@ def sync_object_store_metadata(
         to_remove = [rel for rel in prev_objects if rel not in expected_objects]
 
         logger.info(
-            f"Syncing {len(to_download)} metadata file(s) "
-            f"(removing {len(to_remove)} stale) from {normalized} to {local_dir}"
+            "Syncing %s metadata file(s) (removing %s stale) from %s to %s",
+            len(to_download),
+            len(to_remove),
+            normalized,
+            local_dir,
         )
         for rel in to_remove:
             stale_target = _resolve_safe_target(local_dir, rel, normalized)
@@ -503,9 +506,11 @@ def sync_object_store_metadata(
                 size_bytes = os.path.getsize(target)
                 if size_bytes > _METADATA_WARN_BYTES:
                     logger.warning(
-                        f"Synced metadata object {rel!r} from {normalized} is "
-                        f"{size_bytes / (1024 * 1024):.1f} MiB (> "
-                        f"{_METADATA_WARN_BYTES // (1024 * 1024)} MiB)."
+                        "Synced metadata object %r from %s is %.1f MiB (> %s MiB).",
+                        rel,
+                        normalized,
+                        size_bytes / (1024 * 1024),
+                        _METADATA_WARN_BYTES // (1024 * 1024),
                     )
 
         _write_text_atomic(

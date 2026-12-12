@@ -579,7 +579,7 @@ class MuseSparkMonokernelState(MonokernelState):
         record = self.stuck
         if record.any():
             for line in record.describe(self.fused, sorted(self.launches)):
-                logger.error(f"decode monokernel stuck poll: {line}")
+                logger.error("decode monokernel stuck poll: %s", line)
             return
         path = record.path
         record.close(remove=True)
@@ -676,33 +676,33 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
         whole_rows = hands_whole_rows(index, served, state.tapped, state.store_taps)
         h_out = h.new_empty(rows, HIDDEN if whole_rows else OWNED)
         a_out = attention_input.new_empty(rows, HIDDEN)
-        operands = dict(
-            h=h,
-            a=attention_input[:rows],
-            h_out=h_out,
-            a_out=a_out,
-            seq_len=state.row_lengths(
+        operands = {
+            "h": h,
+            "a": attention_input[:rows],
+            "h_out": h_out,
+            "a_out": a_out,
+            "seq_len": state.row_lengths(
                 group_id, leaf.forward_decode_metadata.seq_lens, requests, chain
             ),
-            slot=slot[:rows],
-            page_table=view.page_table[:requests],
-            k_cache=k_cache.view(-1, 2, 64),
-            v_cache=v_cache.view(-1, 2, 64),
-            cos_sin=cos_sin,
-            scratch=state.scratch,
-            step=state.step[:1],
-            peer_bases=state.bases,
-            stuck_rec=state.stuck.tensor,
-            layer_index=index,
-            chain=chain,
-            whole_rows=whole_rows,
-            tap=None,
-            tap_slot=None,
+            "slot": slot[:rows],
+            "page_table": view.page_table[:requests],
+            "k_cache": k_cache.view(-1, 2, 64),
+            "v_cache": v_cache.view(-1, 2, 64),
+            "cos_sin": cos_sin,
+            "scratch": state.scratch,
+            "step": state.step[:1],
+            "peer_bases": state.bases,
+            "stuck_rec": state.stuck.tensor,
+            "layer_index": index,
+            "chain": chain,
+            "whole_rows": whole_rows,
+            "tap": None,
+            "tap_slot": None,
             # The next launching layer: past one row this launch ends with its
             # q | k | v projection (and that launch starts at its attention);
             # for one row it warms its QKVG weights into the MALL.
-            warm_next=served.get(index + 1),
-        )
+            "warm_next": served.get(index + 1),
+        }
         operands["proj_in"], operands["proj_out"] = projection_hand_off(
             index, rows, served, state.proj
         )
@@ -759,8 +759,11 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
     reserve_monokernel_heap(model)
     served = sum(layer.fused is not None for layer in layers)
     logger.info(
-        f"Decode monokernel: {served} of {len(layers)} {name} layers (the first "
-        "and the last keep the regular code)"
+        "Decode monokernel: %d of %d %s layers (the first and the last keep "
+        "the regular code)",
+        served,
+        len(layers),
+        name,
     )
 
 
@@ -810,8 +813,8 @@ __all__ = [
     "model_reasons",
     "prepare_layer",
     "prepare_monokernel_state",
-    "reserve_monokernel_heap",
     "projection_hand_off",
+    "reserve_monokernel_heap",
     "row_lengths",
     "takes_monokernels",
 ]

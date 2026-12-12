@@ -23,6 +23,7 @@
 import dataclasses
 import functools
 from collections.abc import Callable
+from typing import Any, ClassVar
 
 import torch
 from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
@@ -174,21 +175,24 @@ def prepare_logits_exchanges(model: nn.Module, *, max_tokens: int) -> None:
     """
     for owner in model.modules():
         processor = owner._modules.get("logits_processor")
-        if isinstance(processor, LogitsProcessor):
-            if processor.dp_lm_head_tp and processor._row_replicas == 1:
-                from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-                    initialize_communication,
-                )
+        if (
+            isinstance(processor, LogitsProcessor)
+            and processor.dp_lm_head_tp
+            and processor._row_replicas == 1
+        ):
+            from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+                initialize_communication,
+            )
 
-                initialize_communication(
-                    functools.partial(
-                        prepare_shard_exchange,
-                        processor.tp_group,
-                        owner.lm_head.num_embeddings_per_partition * processor.tp_size,
-                        max_tokens,
-                        torch.bfloat16,
-                    )
+            initialize_communication(
+                functools.partial(
+                    prepare_shard_exchange,
+                    processor.tp_group,
+                    owner.lm_head.num_embeddings_per_partition * processor.tp_size,
+                    max_tokens,
+                    torch.bfloat16,
                 )
+            )
 
 
 def prepare_logits_communication(model: nn.Module, *, max_tokens: int) -> None:
@@ -344,14 +348,13 @@ def _lm_head_matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.
 
 
 class LogitsProcessor(nn.Module):
-
     _LOGITS_AG_MAX_TOKENS = 128
     _LOGITS_AG_STATE_UNINITIALIZED = object()
-    _LOGITS_AG_STATES = {}
+    _LOGITS_AG_STATES: ClassVar[dict[Any, Any]] = {}
 
     _LOGITS_DIST_ARGMAX_MAX_TOKENS = 8192
     _LOGITS_DIST_ARGMAX_UNINITIALIZED = object()
-    _LOGITS_DIST_ARGMAX_STATES = {}
+    _LOGITS_DIST_ARGMAX_STATES: ClassVar[dict[Any, Any]] = {}
     # Prepare every dtype supported by the fused kernel; quantized weight
     # storage does not determine which logits dtype a forward emits.
     _LOGITS_DIST_ARGMAX_DTYPES = (torch.float16, torch.bfloat16, torch.float32)

@@ -1030,13 +1030,13 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         kv_buffer = cache.kv_cache.squeeze(-2)
         if kv_buffer.dim() == 2:
             kv_buffer = kv_buffer.unsqueeze(1)
-        latent_write = dict(
-            latent=latent_cache,
-            kv_buffer=kv_buffer,
-            slots=cache.slots,
-            write_mask=cache.write_mask,
-            sanitize=cache.sanitize,
-        )
+        latent_write = {
+            "latent": latent_cache,
+            "kv_buffer": kv_buffer,
+            "slots": cache.slots,
+            "write_mask": cache.write_mask,
+            "sanitize": cache.sanitize,
+        }
         gathered = gather.gather_fused(q_norm, self.packed_q_b, w_uk, **latent_write)
         local = gathered[gather.rank]
         return local, gathered.view(torch.uint8).view(gathered.shape[0], rows, -1)

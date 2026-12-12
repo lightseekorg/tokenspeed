@@ -163,11 +163,9 @@ def should_ignore_quant_layer(
                         break
             elif "experts" in prefix:
                 should_ignore_layer = any(
-                    [
-                        prefix in layer_name
-                        for layer_name in ignored_layers
-                        if "experts" in layer_name
-                    ]
+                    prefix in layer_name
+                    for layer_name in ignored_layers
+                    if "experts" in layer_name
                 )
 
     if should_ignore_layer is None:
@@ -180,10 +178,7 @@ def check_equal_or_regex_match(layer_name: str, targets: Iterable[str]) -> bool:
     Checks whether a layer_name is exactly equal or a regex match for
     if target starts with 're:' to any target in list.
     """
-    for target in targets:
-        if _is_equal_or_regex_match(layer_name, target):
-            return True
-    return False
+    return any(_is_equal_or_regex_match(layer_name, target) for target in targets)
 
 
 def find_matched_target(
@@ -365,7 +360,6 @@ def update_tensor_inplace(old: torch.Tensor, new: torch.Tensor) -> None:
 def replace_parameter(
     mod: torch.nn.Module, name: str, new: torch.Tensor | torch.nn.Parameter
 ) -> None:
-
     old = getattr(mod, name)
     if (
         type(old) is type(new)

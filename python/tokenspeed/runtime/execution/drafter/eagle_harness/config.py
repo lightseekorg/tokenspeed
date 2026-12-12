@@ -232,7 +232,7 @@ def decode_graph_floors(server_args: ServerArgs) -> tuple[tuple[int, int], ...]:
     )
     if server_args.disable_cuda_graph_padding:
         return tuple((bs, bs - 1) for bs in ladder)
-    return tuple(zip(ladder, [0, *ladder[:-1]]))
+    return tuple(zip(ladder, [0, *ladder[:-1]], strict=False))
 
 
 def chain_width_table(server_args: ServerArgs) -> ChainWidthTable:
@@ -290,7 +290,7 @@ def first_rank_value(load: Callable[[], _T], group: dist.ProcessGroup | None) ->
     if dist.get_rank(group) == 0:
         try:
             payload[0] = load()
-        except Exception as exc:  # noqa: BLE001 — raised on every rank below
+        except Exception as exc:
             payload[0] = exc
     dist.broadcast_object_list(payload, src=dist.get_global_rank(group, 0), group=group)
     if isinstance(payload[0], Exception):

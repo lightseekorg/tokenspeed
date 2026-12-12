@@ -92,7 +92,7 @@ def register_metric_reporter(
                     f"Metric reporter {name!r} is already registered; "
                     "pass override=True to replace it"
                 )
-            logger.warning(f"Plugin registration overrides metric reporter {name!r}")
+            logger.warning("Plugin registration overrides metric reporter %r", name)
         _REPORTERS[name] = MetricReporter(validate, create_sink, start_node)
 
         def undo() -> None:

@@ -610,7 +610,7 @@ class AscendDSATPKVPDecode:
             )
             if len(outputs) != 3 or any(
                 value.shape != shape or value.dtype != torch.float32
-                for value, shape in zip(outputs, expected)
+                for value, shape in zip(outputs, expected, strict=True)
             ):
                 raise ValueError(
                     "Fused DSA requires prepared FP32 SFA producer outputs"

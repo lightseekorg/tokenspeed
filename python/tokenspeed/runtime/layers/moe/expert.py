@@ -18,7 +18,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-
 import logging
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -131,7 +130,7 @@ class MoELayer(torch.nn.Module):
         swiglu_beta: float | None = None,
         w13_input_layout: str = "concatenated",
         with_bias=False,
-        routing_config: dict = {},
+        routing_config: dict | None = None,
         routing_mode: str | None = None,
         requires_deferred_finalize: bool = False,
         internal_activation_dtype_override: str | None = None,
@@ -144,6 +143,8 @@ class MoELayer(torch.nn.Module):
         expert_layout: str | None = None,
     ):
         super().__init__()
+        if routing_config is None:
+            routing_config = {}
         self.layer_index = layer_index
         self.peer_weights = peer_weights
         # Deployment-level override for the activation precision (e.g. a K3
@@ -234,7 +235,7 @@ class MoELayer(torch.nn.Module):
 
         # Routing config
         self.routing_config = routing_config
-        self._correction_bias = routing_config.get("correction_bias", None)
+        self._correction_bias = routing_config.get("correction_bias")
         self._routing_method_type = routing_config.get(
             "routing_method_type", RoutingMethodType.DeepSeekV3
         )
@@ -725,8 +726,11 @@ class MoELayer(torch.nn.Module):
             return
         padded = round_up(ispp, alignment)
         logger.info(
-            f"{self.prefix!s}: padding MoE intermediate size per partition {ispp:d} -> "
-            f"{padded:d} so {reason!s}",
+            "%s: padding MoE intermediate size per partition %d -> %d so %s",
+            self.prefix,
+            ispp,
+            padded,
+            reason,
         )
         self.intermediate_size = padded * self.tp_size
         self._spec = replace(self._spec, intermediate_size=self.intermediate_size)

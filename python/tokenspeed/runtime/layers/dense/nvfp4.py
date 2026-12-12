@@ -134,9 +134,12 @@ class Nvfp4LinearMethod(QuantizeMethodBase):
         """Compute alpha and input_scale_inv, swizzle block scales."""
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                f"[FP4_DENSE_POSTLOAD] w={layer.weight.shape!s}({layer.weight.dtype!s}) "
-                f"ws={layer.weight_scale.shape!s} is={layer.input_scale!s} "
-                f"ws2={layer.weight_scale_2!s}"
+                "[FP4_DENSE_POSTLOAD] w=%s(%s) ws=%s is=%s ws2=%s",
+                layer.weight.shape,
+                layer.weight.dtype,
+                layer.weight_scale.shape,
+                layer.input_scale,
+                layer.weight_scale_2,
             )
         input_scale = layer.input_scale.max().to(torch.float32)
         weight_scale_2 = layer.weight_scale_2.max().to(torch.float32)

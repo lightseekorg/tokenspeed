@@ -225,10 +225,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if self.ple_layer_index == 0 and offload_embedding:
             weight = self.lookup.ngram_embedding.weight
             logger.info(
-                "PLE offloading enabled: "
-                f"host_table={weight.device.type == 'cpu'}, "
-                f"pinned_memory={weight.is_pinned()}, "
-                f"storage_dtype={self.lookup.embed_store_dtype}"
+                "PLE offloading enabled: host_table=%s, pinned_memory=%s, "
+                "storage_dtype=%s",
+                weight.device.type == "cpu",
+                weight.is_pinned(),
+                self.lookup.embed_store_dtype,
             )
 
     @classmethod

@@ -396,20 +396,20 @@ def model_wide_kwargs(
     max_bs = server_args.max_num_seqs // (
         server_args.data_parallel_size or server_args.mapping.attn.dp_size
     )
-    kwargs = dict(
-        device=server_args.device,
-        dtype=model_config.dtype,
-        kv_cache_dtype=kv_cache_dtype,
-        kv_cache_mxfp8=kv_cache_mxfp8,
-        kv_cache_quant_method=server_args.kv_cache_quant_method,
-        context_len=model_config.context_len + server_args.spec_context_pad,
-        max_bs=max_bs,
-        max_resident_requests=max_bs + server_args.disaggregation_decode_extra_slots,
-        pd_disaggregation_enabled=server_args.disaggregation_mode != "null",
-        is_draft=is_draft,
-        draft_block_decode=draft_block_decode,
-        draft_block_causal=draft_block_causal,
-    )
+    kwargs = {
+        "device": server_args.device,
+        "dtype": model_config.dtype,
+        "kv_cache_dtype": kv_cache_dtype,
+        "kv_cache_mxfp8": kv_cache_mxfp8,
+        "kv_cache_quant_method": server_args.kv_cache_quant_method,
+        "context_len": model_config.context_len + server_args.spec_context_pad,
+        "max_bs": max_bs,
+        "max_resident_requests": max_bs + server_args.disaggregation_decode_extra_slots,
+        "pd_disaggregation_enabled": server_args.disaggregation_mode != "null",
+        "is_draft": is_draft,
+        "draft_block_decode": draft_block_decode,
+        "draft_block_causal": draft_block_causal,
+    }
     attn_mapping = server_args.mapping.attn
     # QCP shards the target's extend rows. A draft takes that shard only when it
     # plans the target's own sharded attention (an MTP depth). A draft with its

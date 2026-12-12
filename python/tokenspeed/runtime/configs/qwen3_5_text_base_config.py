@@ -26,6 +26,7 @@
 """Qwen3.5 text model configuration definitions."""
 
 import enum
+from typing import ClassVar
 
 from transformers.configuration_utils import PretrainedConfig
 from transformers.modeling_rope_utils import rope_config_validation
@@ -46,7 +47,7 @@ class HybridLayerType(enum.Enum):
     mamba2 = "mamba"
 
 
-class Qwen3_5BaseTextConfig(PretrainedConfig):
+class Qwen3_5BaseTextConfig(PretrainedConfig):  # noqa: N801
     r"""
     Shared text configuration base used by Qwen3.5 dense and MoE configs.
 
@@ -182,8 +183,8 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
     """
 
     model_type = "qwen3_5_text_base"
-    keys_to_ignore_at_inference = ["past_key_values"]
-    ignore_keys_at_rope_validation = {
+    keys_to_ignore_at_inference: ClassVar[list[str]] = ["past_key_values"]
+    ignore_keys_at_rope_validation: ClassVar[set[str]] = {
         "mrope_section",
         "mrope_interleaved",
     }
@@ -221,7 +222,7 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
         norm_topk_prob=True,
         output_router_logits=False,
         router_aux_loss_coef=0.001,
-        mlp_only_layers=[],
+        mlp_only_layers=None,
         layer_types=None,
         **kwargs,
     ):
@@ -261,7 +262,7 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
         self.norm_topk_prob = norm_topk_prob
         self.output_router_logits = output_router_logits
         self.router_aux_loss_coef = router_aux_loss_coef
-        self.mlp_only_layers = mlp_only_layers
+        self.mlp_only_layers = [] if mlp_only_layers is None else mlp_only_layers
 
     @property
     def layers_block_type(self):

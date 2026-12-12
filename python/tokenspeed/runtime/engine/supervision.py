@@ -78,11 +78,13 @@ def supervise_schedulers(
             proc.join(timeout=0)
             alive.remove(proc)
             if code == 0:
-                logger.info(f"scheduler {proc.pid} exited with code {code}")
+                logger.info("scheduler %s exited with code %s", proc.pid, code)
             else:
                 logger.error(
-                    f"scheduler {proc.pid} exited with code {code}; "
-                    "terminating the remaining scheduler(s)"
+                    "scheduler %s exited with code %s; terminating the remaining "
+                    "scheduler(s)",
+                    proc.pid,
+                    code,
                 )
                 failed = True
                 terminate()
@@ -95,8 +97,9 @@ def supervise_schedulers(
             remaining = terminate_requested_at[0] + exit_grace_s - time.monotonic()
             if remaining <= 0:
                 logger.error(
-                    f"{len(alive)} scheduler(s) still running {exit_grace_s:g}s "
-                    "after termination; killing them"
+                    "%s scheduler(s) still running %gs after termination; killing them",
+                    len(alive),
+                    exit_grace_s,
                 )
                 return True
             timeout = min(timeout, remaining)

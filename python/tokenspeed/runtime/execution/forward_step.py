@@ -180,7 +180,7 @@ def get_batch_sizes_to_capture(
             capture_bs.append(effective_max)
 
     if max(capture_bs) > max_bs:
-        capture_bs = list(sorted(set(capture_bs + [max_bs - 1] + [max_bs])))
+        capture_bs = sorted(set(capture_bs + [max_bs - 1] + [max_bs]))
 
     # Ascending and unique: padding bisects the ladder for a batch's graph.
     return sorted({bs for bs in capture_bs if 0 < bs <= effective_max})
@@ -686,7 +686,7 @@ class ForwardStepRunner:
         capture_range = tqdm.tqdm(capture_items) if rank == 0 else capture_items
         if rank == 0:
             batch_sizes = list(dict.fromkeys(plan.bs for plan in capture_items))
-            logger.info(f"Capturing batches: {batch_sizes!s}")
+            logger.info("Capturing batches: %s", batch_sizes)
         for plan in capture_range:
             bs = plan.bs
             variant = plan.graph_variant
@@ -1645,12 +1645,14 @@ class ForwardStepRunner:
                     else ""
                 )
                 logger.info(
-                    f"{'Local DP' if self.dp_local_graph else 'Adaptive'} "
-                    "decode graph replay: "
-                    f"{rank_info}request_capacity={padded_bs}, "
-                    f"target_query_capacity={(self._decode_query_tokens or padded_bs * self.max_tokens_per_req)}, "
-                    f"full_query_capacity={padded_bs * self.max_tokens_per_req}, "
-                    f"variant={graph_key[0]}"
+                    "%s decode graph replay: %srequest_capacity=%s, "
+                    "target_query_capacity=%s, full_query_capacity=%s, variant=%s",
+                    "Local DP" if self.dp_local_graph else "Adaptive",
+                    rank_info,
+                    padded_bs,
+                    self._decode_query_tokens or padded_bs * self.max_tokens_per_req,
+                    padded_bs * self.max_tokens_per_req,
+                    graph_key[0],
                 )
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)

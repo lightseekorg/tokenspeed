@@ -18,7 +18,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar
 
@@ -123,6 +122,8 @@ class QuantizationConfig(ABC):
         substring table. Only configs keyed by checkpoint module names
         (mixed precision) need to override; the default is a no-op.
         """
+
+        return
 
     @abstractmethod
     def get_supported_act_dtypes(self) -> list[torch.dtype]:

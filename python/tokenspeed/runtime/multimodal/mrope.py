@@ -342,7 +342,7 @@ def _compute_qwen35_mrope_positions_from_offsets(hf_config, input_ids, mm_items)
         if len(grid_rows) != len(offsets):
             return None
 
-        for (start, end), (t, h, w) in zip(offsets, grid_rows):
+        for (start, end), (t, h, w) in zip(offsets, grid_rows, strict=True):
             start = int(start)
             end = int(end)
             if start < 0 or end < start or end >= seq_len:

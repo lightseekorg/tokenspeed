@@ -622,12 +622,12 @@ class ExpertLocationMetadata:
             )
         num_local_physical_experts = num_physical_experts // ep_size
 
-        return dict(
-            model_config_for_expert_location=model_config_for_expert_location,
-            num_physical_experts=num_physical_experts,
-            num_local_physical_experts=num_local_physical_experts,
-            ep_size=ep_size,
-        )
+        return {
+            "model_config_for_expert_location": model_config_for_expert_location,
+            "num_physical_experts": num_physical_experts,
+            "num_local_physical_experts": num_local_physical_experts,
+            "ep_size": ep_size,
+        }
 
     @staticmethod
     def _init_raw(
@@ -1039,12 +1039,14 @@ def build_expert_placement(
         # state: allocate it here, outside that region.
         placement.rank_dispatch_map()
     logger.info(
-        f"Expert placement: {placement.num_logical_experts} logical experts on "
-        f"{placement.num_physical_experts} physical slots over "
-        f"ep_size={placement.ep_size} "
-        f"({placement.num_local_physical_experts} per rank), dispatch "
-        f"{server_args.ep_dispatch_algorithm}, load recording "
-        f"{'on' if placement.physical_load is not None else 'off'}"
+        "Expert placement: %s logical experts on %s physical slots over ep_size=%s "
+        "(%s per rank), dispatch %s, load recording %s",
+        placement.num_logical_experts,
+        placement.num_physical_experts,
+        placement.ep_size,
+        placement.num_local_physical_experts,
+        server_args.ep_dispatch_algorithm,
+        "on" if placement.physical_load is not None else "off",
     )
     return placement
 
@@ -1180,8 +1182,10 @@ def compute_initial_expert_location_metadata(
     if form in ("directory", "glob"):
         record_paths = _expert_load_record_paths(data, form)
         logger.info(
-            f"init_expert_location: EPLB placement from {len(record_paths)} merged "
-            f"expert load records in {data}"
+            "init_expert_location: EPLB placement from %s merged expert load records "
+            "in %s",
+            len(record_paths),
+            data,
         )
         return ExpertLocationMetadata.init_by_eplb(
             server_args,
@@ -1206,15 +1210,16 @@ def compute_initial_expert_location_metadata(
     # record is to derive a better placement. A bare map pins one exactly.
     if "logical_count" in data_dict:
         logger.info(
-            f"init_expert_location: EPLB placement from the logical_count in {data!s}"
+            "init_expert_location: EPLB placement from the logical_count in %s", data
         )
         return ExpertLocationMetadata.init_by_eplb(
             server_args, model_config, logical_count=data_dict["logical_count"]
         )
     elif "physical_to_logical_map" in data_dict:
         logger.info(
-            f"init_expert_location: placement pinned by the physical_to_logical_map "
-            f"in {data!s}"
+            "init_expert_location: placement pinned by the physical_to_logical_map "
+            "in %s",
+            data,
         )
         return ExpertLocationMetadata.init_by_mapping(
             server_args,

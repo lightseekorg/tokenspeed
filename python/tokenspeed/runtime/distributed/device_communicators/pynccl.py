@@ -22,7 +22,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-
 from contextlib import contextmanager
 
 # ===================== import region =====================
@@ -46,7 +45,6 @@ logger = get_colorful_logger(__name__)
 
 
 class PyNcclCommunicator:
-
     def __init__(
         self,
         group: ProcessGroup | StatelessProcessGroup,
@@ -99,7 +97,7 @@ class PyNcclCommunicator:
         self.available = True
         self.disabled = False
 
-        logger.info(f"Epsilon is using nccl=={self.nccl.ncclGetVersion()!s}")
+        logger.info("Epsilon is using nccl==%s", self.nccl.ncclGetVersion())
 
         if self.rank == 0:
             # get the unique id from NCCL

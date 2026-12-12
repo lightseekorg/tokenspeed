@@ -297,7 +297,7 @@ def compute_group_state_block_indices(
 
     if validate:
         for group_id, checkpoint, live, state_in, state_out in zip(
-            rows_by_group, checkpoints, lives, states_in, states_out
+            rows_by_group, checkpoints, lives, states_in, states_out, strict=True
         ):
             real = (checkpoint != -1) | (live != -1)
             if bool((state_in[has_history & real] <= 0).any()):
@@ -324,4 +324,7 @@ def compute_group_state_block_indices(
                     "table): two requests writing one working state page would "
                     "silently clobber each other"
                 )
-    return dict(zip(rows_by_group, states_in)), dict(zip(rows_by_group, states_out))
+    return (
+        dict(zip(rows_by_group, states_in, strict=True)),
+        dict(zip(rows_by_group, states_out, strict=True)),
+    )

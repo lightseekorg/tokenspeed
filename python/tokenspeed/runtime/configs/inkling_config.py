@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import copy
 import enum
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from transformers.configuration_utils import PretrainedConfig
 
@@ -65,7 +65,7 @@ class InklingConvStream(enum.IntEnum):
 
 
 def inkling_conv_stream_layout(
-    config: "InklingModelConfig", attn_tp_size: int
+    config: InklingModelConfig, attn_tp_size: int
 ) -> dict[InklingConvStream, tuple[int, int]]:
     """Channel layout of the per-layer sconv state cache.
 
@@ -103,8 +103,8 @@ def inkling_conv_stream_layout(
 
 
 def inkling_mtp_text_config(
-    config: "InklingModelConfig", num_steps: int | None = None
-) -> "InklingModelConfig":
+    config: InklingModelConfig, num_steps: int | None = None
+) -> InklingModelConfig:
     """Text config specialized for the Inkling MTP draft worker's depth blocks.
 
     The base decoder and the MTP head have independent local/full attention
@@ -140,7 +140,7 @@ def inkling_mtp_text_config(
     return cfg
 
 
-def inkling_conv_total_dim(config: "InklingModelConfig", attn_tp_size: int) -> int:
+def inkling_conv_total_dim(config: InklingModelConfig, attn_tp_size: int) -> int:
     """Total channel width of the per-layer sconv state buffer at this TP."""
     layout = inkling_conv_stream_layout(config, attn_tp_size)
     last_offset, last_dim = layout[InklingConvStream.MLP]
@@ -151,7 +151,7 @@ class InklingModelConfig(PretrainedConfig):
     """Text/decoder configuration (checkpoint ``model_type: inkling_model``)."""
 
     model_type = "inkling_model"
-    keys_to_ignore_at_inference = ["past_key_values"]
+    keys_to_ignore_at_inference: ClassVar[list[str]] = ["past_key_values"]
 
     def __init__(
         self,
@@ -471,8 +471,8 @@ class InklingMMConfig(PretrainedConfig):
     """
 
     model_type = "inkling_mm_model"
-    keys_to_ignore_at_inference = ["past_key_values"]
-    sub_configs = {
+    keys_to_ignore_at_inference: ClassVar[list[str]] = ["past_key_values"]
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
         "text_config": InklingModelConfig,
         "audio_config": InklingAudioConfig,
         "vision_config": InklingVisionConfig,

@@ -166,7 +166,7 @@ def load_cost_data(cost_dir: str) -> dict[int, BatchCost]:
         if len(target) != len(draft):
             raise ValueError(f"{path}: target and draft cost differ in intervals")
         intervals, model_ratio = [], []
-        for target_data, draft_data in zip(target, draft):
+        for target_data, draft_data in zip(target, draft, strict=True):
             target_cost = _interval_cost(target_data)
             draft_cost = _interval_cost(draft_data)
             intervals.append((target_cost, draft_cost))

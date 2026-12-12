@@ -339,7 +339,7 @@ class GroupTableStacks:
         if self.tables.is_cuda and g <= _PACKED_MAX_GROUPS:
             # Compile this geometry's packed fill now, not while serving.
             zeros = torch.zeros((g, 1), dtype=torch.int32, device=device)
-            self.fill(1, 1, dict(zip(self.group_ids, zeros.split(1))))
+            self.fill(1, 1, dict(zip(self.group_ids, zeros.split(1), strict=True)))
 
     # ------------------------------------------------------------------
     # Views
@@ -425,7 +425,7 @@ class GroupTableStacks:
             self.tables[:, :bs].zero_()
             return
         srcs = [block_tables[gid] for gid in self.group_ids]
-        for gid, src in zip(self.group_ids, srcs):
+        for gid, src in zip(self.group_ids, srcs, strict=True):
             if src.ndim != 2 or src.dtype != torch.int32:
                 raise RuntimeError(
                     f"cache group {gid!r} table must be a 2-D int32 tensor, got "
@@ -509,7 +509,7 @@ class GroupTableStacks:
             block_tables[gid] if actual_bs else self.tables[i]
             for i, gid in enumerate(self.group_ids)
         )
-        for gid, source in zip(self.group_ids, sources):
+        for gid, source in zip(self.group_ids, sources, strict=True):
             if (
                 source.ndim != 2
                 or source.dtype != torch.int32

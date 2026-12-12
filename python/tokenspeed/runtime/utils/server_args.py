@@ -1772,8 +1772,12 @@ class ServerArgs:
             derived.append(f"--dist-init-addr {self.dist_init_addr}")
         if derived:
             logger.info(
-                f"node {self.node_rank}/{self.nnodes} on {socket.gethostname()}: "
-                f"derived from {topology.source}: {' '.join(derived)}"
+                "node %s/%s on %s: derived from %s: %s",
+                self.node_rank,
+                self.nnodes,
+                socket.gethostname(),
+                topology.source,
+                " ".join(derived),
             )
 
     def resolve_parallelism(self):
@@ -1792,12 +1796,15 @@ class ServerArgs:
             if attn_dp_size is not None:
                 world_size *= attn_dp_size
             logger.info(
-                f"Inferred world_size ({world_size!s}) from attn_tp_size ("
-                f"{attn_tp_size!s}) x attn_dp_size ({attn_dp_size!s}) x pp_size "
-                f"({pp_size!s})",
+                "Inferred world_size (%s) from attn_tp_size (%s) x attn_dp_size (%s) "
+                "x pp_size (%s)",
+                world_size,
+                attn_tp_size,
+                attn_dp_size,
+                pp_size,
             )
         else:
-            logger.info(f"Specified world_size ({world_size!s})")
+            logger.info("Specified world_size (%s)", world_size)
 
         # Pipeline stages are the outermost split: every per-layer-type
         # parallelism resolves inside one stage's world.
@@ -1828,7 +1835,8 @@ class ServerArgs:
         if self.enable_expert_parallel and self.ep_size == 1:
             self.ep_size = stage_world_size
             logger.info(
-                f"--enable-expert-parallel: auto-setting ep_size={stage_world_size!s}",
+                "--enable-expert-parallel: auto-setting ep_size=%s",
+                stage_world_size,
             )
 
         # MoE parallel sizes default to consuming the full stage world unless
@@ -1970,7 +1978,7 @@ class ServerArgs:
             if self.mapping.nnodes != 1:
                 logger.warning("--mm-encoder-tp-mode data on nnodes>1 is experimental")
 
-        logger.info(f"Parallelism configuration:\n{self.mapping!s}")
+        logger.info("Parallelism configuration:\n%s", self.mapping)
 
     def _validate_decode_tp_layouts(self):
         """Constraints of the TP layouts over ranks holding different rows:
@@ -2014,9 +2022,10 @@ class ServerArgs:
                 self.disable_prefill_graph = True
         if attn.has_head_tp and self.mapping.nprocs_per_node % attn.head_tp_size:
             logger.warning(
-                f"attention head TP group of {attn.head_tp_size} ranks spans "
-                f"nodes ({self.mapping.nprocs_per_node} ranks per node); the "
-                "per-layer head exchanges will cross the network"
+                "attention head TP group of %s ranks spans nodes (%s ranks per "
+                "node); the per-layer head exchanges will cross the network",
+                attn.head_tp_size,
+                self.mapping.nprocs_per_node,
             )
         if self.tp_batch_invariant not in ("none", "attn", "attn+dense"):
             raise ValueError(
@@ -2244,9 +2253,10 @@ class ServerArgs:
             forced = self.debug_force_retraction_interval != 0
             if host_gb > 0 or ratio is not None or max_requests > 0 or forced:
                 logger.info(
-                    f"{self.disaggregation_mode!s} instance never retracts; ignoring "
-                    "the retraction snapshot pool arguments"
-                    + (" and --debug-force-retraction-interval" if forced else "")
+                    "%s instance never retracts; ignoring "
+                    "the retraction snapshot pool arguments%s",
+                    self.disaggregation_mode,
+                    " and --debug-force-retraction-interval" if forced else "",
                 )
             self.retraction_snapshot_host_gb = 0.0
             self.retraction_snapshot_ratio = 0.0
@@ -2412,9 +2422,10 @@ class ServerArgs:
                     "--enable-output-logprobs"
                 )
             logger.warning(
-                f"Synthetic acceptance length {length:.4f} enabled for benchmarking. "
-                "Generated text is synthetic and must not be used for correctness "
-                "or accuracy evaluation."
+                "Synthetic acceptance length %.4f enabled for benchmarking. "
+                "Generated text is synthetic and must not be used for correctness or "
+                "accuracy evaluation.",
+                length,
             )
 
         if self.min_kv_split is not None:
@@ -2698,9 +2709,10 @@ class ServerArgs:
             self.comm_fusion_max_num_tokens = -1
             self.enable_allreduce_fusion = False
             logger.info(
-                "allreduce is forbidden due to different attn_tp_size: "
-                f"{self.mapping.attn.tp_size!s} and dense_tp_size: "
-                f"{self.mapping.dense.tp_size!s}!",
+                "allreduce is forbidden due to different attn_tp_size: %s and "
+                "dense_tp_size: %s!",
+                self.mapping.attn.tp_size,
+                self.mapping.dense.tp_size,
             )
 
         if (
@@ -3108,8 +3120,8 @@ class ServerArgs:
         if self.disaggregation_mode == "decode":
             # Prefix caching stays configurable for decode servers.
             logger.info(
-                f"enable_prefix_caching={self.enable_prefix_caching!r} for decode "
-                "server",
+                "enable_prefix_caching=%r for decode server",
+                self.enable_prefix_caching,
             )
         elif self.disaggregation_mode == "encode":
             # Encode server: vision tower only, no LM / KV pool / prefix cache.
@@ -3126,8 +3138,8 @@ class ServerArgs:
         if self.disaggregation_mode == "encode":
             self.enable_kvstore = False
             logger.info(
-                f"{self.disaggregation_mode!s} instance has set enable_kvstore to "
-                "False!",
+                "%s instance has set enable_kvstore to False!",
+                self.disaggregation_mode,
             )
         elif not self.disable_kvstore:
             self.enable_kvstore = True
@@ -3364,12 +3376,11 @@ class ServerArgs:
                 "KVStore and disabled prefix caching are mutually exclusive "
                 "and cannot be used at the same time. Please use only one of them."
             )
-        if self.writes_state_checkpoints_in_forward:
-            if not self.enable_prefix_caching:
-                raise ValueError(
-                    "--enable-state-checkpoint-in-forward writes a checkpoint only "
-                    "the prefix cache can reuse; it requires prefix caching"
-                )
+        if self.writes_state_checkpoints_in_forward and not self.enable_prefix_caching:
+            raise ValueError(
+                "--enable-state-checkpoint-in-forward writes a checkpoint only "
+                "the prefix cache can reuse; it requires prefix caching"
+            )
         if self.shared_l2_config is not None:
             from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
 
@@ -3453,12 +3464,14 @@ class ServerArgs:
                 "--prefill-chunk-yield-tokens must be non-negative; got "
                 f"{self.prefill_chunk_yield_tokens}"
             )
-        if self.prefill_chunk_yield_tokens > 0:
-            if self.disaggregation_mode not in ("prefill", "decode"):
-                raise ValueError(
-                    "--prefill-chunk-yield-tokens is for prefill servers "
-                    "(--disaggregation-mode prefill; a decode server ignores it)"
-                )
+        if self.prefill_chunk_yield_tokens > 0 and self.disaggregation_mode not in (
+            "prefill",
+            "decode",
+        ):
+            raise ValueError(
+                "--prefill-chunk-yield-tokens is for prefill servers "
+                "(--disaggregation-mode prefill; a decode server ignores it)"
+            )
 
     def validate_chunked_prefill_size(self):
         """Refuse a --chunked-prefill-size the rest of the launch cannot use."""

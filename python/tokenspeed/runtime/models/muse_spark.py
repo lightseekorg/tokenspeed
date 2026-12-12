@@ -1595,7 +1595,7 @@ def _owned_heads_to_owners(o_proj: nn.Module) -> bool:
 
 def _heads_to_owners_applies(
     owned_global_rows: int | None,
-    iris: "MuseIrisState | None",
+    iris: MuseIrisState | None,
     forward_mode: ForwardMode,
     attention: nn.Module,
 ) -> bool:
@@ -3971,12 +3971,14 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 if buffer is not None
             )
             logger.info(
-                f"Muse Iris owned-row limit "
-                f"{producer.numel() // self.config.hidden_size} token rows; per-rank "
-                f"bytes: producer buffer {producer.numel() * producer.element_size()}, "
-                f"pull scratch {scratch.numel() * scratch.element_size()}, gather "
-                f"output {gather_output.numel() * gather_output.element_size()}, "
-                f"int8-block16 payload {payload_bytes}"
+                "Muse Iris owned-row limit %d token rows; per-rank bytes: "
+                "producer buffer %d, pull scratch %d, gather output %d, "
+                "int8-block16 payload %d",
+                producer.numel() // self.config.hidden_size,
+                producer.numel() * producer.element_size(),
+                scratch.numel() * scratch.element_size(),
+                gather_output.numel() * gather_output.element_size(),
+                payload_bytes,
             )
         elif (
             state.all_reduce.producer_direct_max_numel < capacity
@@ -4011,8 +4013,9 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             state.prepare_owned_gate()
             gate = state.owned_gate
             logger.info(
-                f"Muse owners' gate buffer for --owned-attention-output "
-                f"all-to-all: {gate.numel() * gate.element_size()} bytes a rank"
+                "Muse owners' gate buffer for --owned-attention-output "
+                "all-to-all: %d bytes a rank",
+                gate.numel() * gate.element_size(),
             )
         self.model.iris_state = state
         # Startup might not reduce any payload in the two-shot pull's window.
@@ -4325,10 +4328,14 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         )
         shape = list(copies[0].weight.shape) if copies else []
         logger.info(
-            f"--dense-fp8-small-m qkv: FP8 GEMMs for qkv_proj {shape} at "
-            f"{_DENSE_FP8_QKV_MIN_ROWS}-{_DENSE_FP8_MAX_ROWS} rows in {len(copies)} "
-            f"of {len(self.model.layers)} layers; FP8 weight copies take "
-            f"{total / 2**30:.2f} GiB on this rank"
+            "--dense-fp8-small-m qkv: FP8 GEMMs for qkv_proj %s at %d-%d rows "
+            "in %d of %d layers; FP8 weight copies take %.2f GiB on this rank",
+            shape,
+            _DENSE_FP8_QKV_MIN_ROWS,
+            _DENSE_FP8_MAX_ROWS,
+            len(copies),
+            len(self.model.layers),
+            total / 2**30,
         )
 
     def _warm_dense_fp8_boundaries(self) -> None:
@@ -4492,15 +4499,18 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         for layer in self.model.layers:
             layer.self_attn.prepare_owned_output_weight()
         fp8_value = global_server_args_dict["dense_fp8_small_m"]
-        if self.model.config.decode_monokernel and fp8_value != "none":
-            # A launch projects in BF16, so it must not take rows the regular
-            # path projects in FP8: refused before any copy is made.
-            if MONOKERNEL_MAX_ROWS >= _DENSE_FP8_QKV_MIN_ROWS:
-                raise ValueError(
-                    f"decode monokernels take up to {MONOKERNEL_MAX_ROWS} "
-                    f"rows, inside --dense-fp8-small-m {fp8_value}'s FP8 "
-                    f"window, which starts at {_DENSE_FP8_QKV_MIN_ROWS} rows"
-                )
+        # A launch projects in BF16, so it must not take rows the regular
+        # path projects in FP8: refused before any copy is made.
+        if (
+            self.model.config.decode_monokernel
+            and fp8_value != "none"
+            and MONOKERNEL_MAX_ROWS >= _DENSE_FP8_QKV_MIN_ROWS
+        ):
+            raise ValueError(
+                f"decode monokernels take up to {MONOKERNEL_MAX_ROWS} "
+                f"rows, inside --dense-fp8-small-m {fp8_value}'s FP8 "
+                f"window, which starts at {_DENSE_FP8_QKV_MIN_ROWS} rows"
+            )
         if fp8_value != "none":
             for layer in self.model.layers:
                 layer.self_attn.qkv_proj.prepare_fp8_weight()
@@ -4509,11 +4519,12 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         if self.model.config.decode_monokernel:
             if fp8_value != "none":
                 logger.info(
-                    f"--dense-fp8-small-m "
-                    f"{global_server_args_dict['dense_fp8_small_m']} with decode "
-                    f"monokernels: decode steps of 1-{MONOKERNEL_MAX_ROWS} rows "
-                    "the monokernels take stay BF16; regular decode steps "
-                    "take the FP8 QKV projection inside its row window"
+                    "--dense-fp8-small-m %s with decode monokernels: decode "
+                    "steps of 1-%d rows the monokernels take stay BF16; "
+                    "regular decode steps take the FP8 QKV projection inside "
+                    "its row window",
+                    global_server_args_dict["dense_fp8_small_m"],
+                    MONOKERNEL_MAX_ROWS,
                 )
             enable_decode_monokernels(self.model)
         # The BF16 route kernels' warmup only compiles, so disable_autotune keeps it.
