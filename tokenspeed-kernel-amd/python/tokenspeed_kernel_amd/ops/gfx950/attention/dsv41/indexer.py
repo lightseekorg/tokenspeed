@@ -1065,21 +1065,35 @@ def _group_second_half(heads, weight, partial):
 
 @gluon.jit
 def _group_block_max(scores, block_max, base, vis, positions, live):
-    # The tile's 8 block maxima (lane L holds key L: maxima of 8 lanes), the
-    # newest finite block +inf, at the row's maxima from base / 8: one store
-    # instruction a row, as the scorer's vmcnt waits count (a buffer store's
-    # mask needs no branch).
-    LB: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [1, 1], [1, 0])
-    x = gl.convert_layout(scores, gl.BlockedLayout([1], [64], [1], [0]))
-    m = gl.max(gl.convert_layout(gl.reshape(x, [8, 8]), LB), axis=1)
-    p = gl.convert_layout(positions, gl.BlockedLayout([1], [64], [1], [0]))
-    block = gl.max(gl.convert_layout(gl.reshape(p, [8, 8]), LB), axis=1) // 8
+    # The tile's 8 block maxima (lane L holds key L), the newest finite block
+    # +inf, stored by each block's first lane at the row's maxima from base / 8:
+    # one store instruction a row, as the scorer's vmcnt waits count (a buffer
+    # store's mask needs no branch). Inline asm: Gluon has no ALU operand read
+    # from another lane, and its reduction over 8 lanes takes several times the
+    # instructions; three DPP maxima (pairs, quads, 8-lane halves of a row)
+    # leave every lane its block's maximum. A DPP read of a VGPR needs 2 wait
+    # states after the VALU write of it, hence the s_nops (the compiler does
+    # not see the DPP read inside the asm).
+    m = gl.inline_asm_elementwise(
+        "s_nop 1\n"
+        "v_max_f32_dpp $0, $1, $1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n"
+        "s_nop 1\n"
+        "v_max_f32_dpp $0, $0, $0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n"
+        "s_nop 1\n"
+        "v_max_f32_dpp $0, $0, $0 row_half_mirror row_mask:0xf bank_mask:0xf",
+        "=&v,v",
+        [scores],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    block = positions // 8
     m = gl.where((block == (vis - 1) // 8) & (m > -float("inf")), float("inf"), m)
     gl.amd.cdna4.buffer_store(
         stored_value=m,
         ptr=block_max + base // 8,
         offsets=block,
-        mask=live & (block < (vis + 7) // 8),
+        mask=live & (positions % 8 == 0) & (block < (vis + 7) // 8),
     )
 
 
