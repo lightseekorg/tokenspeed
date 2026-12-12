@@ -2276,14 +2276,23 @@ def gluon_mhc_shifted_finish_decode_gfx950(
 # ===-----------------------------------------------------------------------===#
 
 _BOUNDARY_STREAM = gl.constexpr(cdna4.CachePolicy(nontemporal=True))
-# (most rows, SPLIT, G, NC, residual store) for H = 5120: a block's splits fill
-# one XCD's 32 CUs at most once.
+# (most rows, SPLIT, G, NC, residual store, PAIR) for H = 5120, without and
+# with FP8 codes: a block's splits fill one XCD's 32 CUs at most once. PAIR
+# takes the normalization off the gate splits; it pays where the gates and
+# the normalization (with codes) are both long.
 _BOUNDARY_CONFIGS = (
-    (128, 32, 1, 5, "nt"),
-    (256, 16, 1, 5, ".wt"),
-    (384, 10, 1, 8, ".wt"),
-    (512, 8, 1, 4, ".wt"),
-    (768, 5, 2, 4, ".wt"),
+    (128, 32, 1, 5, "nt", True),
+    (256, 16, 1, 5, ".wt", True),
+    (384, 10, 1, 8, ".wt", False),
+    (512, 8, 1, 4, ".wt", False),
+    (768, 5, 2, 4, ".wt", False),
+)
+_BOUNDARY_FP8_CONFIGS = (
+    (128, 32, 1, 5, "nt", True),
+    (256, 16, 1, 5, ".wt", True),
+    (384, 10, 1, 4, ".wt", True),
+    (512, 8, 1, 4, ".wt", False),
+    (768, 5, 2, 4, ".wt", False),
 )
 _BOUNDARY_MAX_TOKENS = 768
 _BOUNDARY_COUNTERS: dict[torch.device, torch.Tensor] = {}
@@ -2390,6 +2399,7 @@ def gluon_mhc_boundary_gfx950(
     NC: gl.constexpr,
     ITERS: gl.constexpr,
     RESIDUAL_CACHE: gl.constexpr,
+    PAIR: gl.constexpr,
     RMS_EPS: gl.constexpr,
     HC_EPS: gl.constexpr,
     SINKHORN_ITERS: gl.constexpr,
@@ -2415,7 +2425,11 @@ def gluon_mhc_boundary_gfx950(
     SPLIT_P: gl.constexpr = (
         32 if SPLIT > 16 else (16 if SPLIT > 8 else (8 if SPLIT > 4 else 4))
     )
-    TG: gl.constexpr = (BM + SPLIT - 1) // SPLIT
+    # PAIR: split s < GS runs the gates of tokens s, s + GS, ... and split
+    # s + GS normalizes split s's columns besides its own. Else split s runs
+    # the gates of tokens s, s + SPLIT, ... and normalizes its own columns.
+    GS: gl.constexpr = SPLIT // 2 if PAIR else SPLIT
+    TG: gl.constexpr = (BM + GS - 1) // GS
     bid = gl.program_id(0)
     j = bid // 8
     split = j % SPLIT
@@ -2600,6 +2614,10 @@ def gluon_mhc_boundary_gfx950(
         streams = new_s.reshape([NCP, G, 4, BM, 32]).load(CLC).to(gl.float32)
         xc = gl.where(x_live, gl.sum(streams * pre, axis=2).to(gl.bfloat16), 0.0)
         xcs = xcs + (xc,)
+        if PAIR:
+            if split < GS:
+                # Staged for the partner split's normalization.
+                cdna4.buffer_store(xc, x, x_tok * H + x_col + it * NC * 32, mask=x_live)
         xcf = xc.to(gl.float32)
         sq_x += gl.sum(xcf * xcf, axis=3)
         # Projection: wave (g, s) multiplies stream s's [32, 16] tiles.
@@ -2680,7 +2698,7 @@ def gluon_mhc_boundary_gfx950(
 
     # Split s runs the gates of tokens s, s + SPLIT, ... from every split's 32
     # slots of them (the waves repeat the sum over splits).
-    gate = (split < BM) & (tok0 + split < num_tokens)
+    gate = (split < GS) & (split < BM) & (tok0 + split < num_tokens)
     GP: gl.constexpr = gl.BlockedLayout(
         [SPLIT_P // 8 if SPLIT_P >= 8 else 1, 1, 4],
         [8 if SPLIT_P >= 8 else SPLIT_P, 1, 8 if SPLIT_P >= 8 else 64 // SPLIT_P],
@@ -2691,7 +2709,7 @@ def gluon_mhc_boundary_gfx950(
     gp_k = gl.arange(0, TG, layout=gl.SliceLayout(0, gl.SliceLayout(2, GP)))
     gp_l = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(1, GP)))
     gp_s = gp_s[:, None, None]
-    gp_t = split + gp_k[None, :, None] * SPLIT
+    gp_t = split + gp_k[None, :, None] * GS
     gparts = cdna4.buffer_load(
         partials,
         (gp_s * num_tokens + tok0 + gp_t) * 32 + gp_l[None, None, :],
@@ -2705,6 +2723,21 @@ def gluon_mhc_boundary_gfx950(
     squares = cdna4.buffer_load(
         collapse_squares, qs * num_tokens + qt, mask=(qt < num_tokens) & (qs < SPLIT)
     )
+    partner = (split >= GS) & (split - GS < GS)
+    p_col = x_col - GS * (G * HPG)
+    staged = ()
+    p_norm = ()
+    if PAIR:
+        p_live = x_live & partner
+        for it in gl.static_range(ITERS):
+            staged = staged + (
+                cdna4.buffer_load(x, x_tok * H + p_col + it * NC * 32, mask=p_live),
+            )
+            p_norm = p_norm + (
+                cdna4.buffer_load(
+                    norm_weight, p_col + it * NC * 32 + x_tok * 0, mask=p_live
+                ),
+            )
     if gate:
         tot_s = gl.allocate_shared_memory(
             gl.float32, [TG, 32], gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
@@ -2712,7 +2745,7 @@ def gluon_mhc_boundary_gfx950(
         tot_s.store(gl.sum(gparts, axis=0))
         gl.barrier()
         tot = tot_s.reshape([TG, 8, 4])
-        g_t = split + gk * SPLIT
+        g_t = split + gk * GS
         g_tok = tok0 + g_t
         g_ok = (g_t < BM) & (g_tok < num_tokens)
         sums = tot.slice(6, 1, 1).load(GL)
@@ -2748,12 +2781,115 @@ def gluon_mhc_boundary_gfx950(
             e = m * r + HC_EPS * 0.25
             m = m * r
         gl.store(next_comb + g_tok * 16 + gr * 4 + gc, m, mask=g_ok)
-    rstd = gl.rsqrt(gl.sum(squares, axis=1) / H + NORM_EPS)
-    rstd = gl.convert_layout(rstd, gl.SliceLayout(0, gl.SliceLayout(1, S3)))
-    rstd = rstd[None, None, :, None]
+    if PAIR:
+        if split >= GS:
+            rstd = gl.rsqrt(gl.sum(squares, axis=1) / H + NORM_EPS)
+            rstd = gl.convert_layout(rstd, gl.SliceLayout(0, gl.SliceLayout(1, S3)))
+            rstd = rstd[None, None, :, None]
+            _mhc_boundary_normalize(
+                xcs,
+                norm,
+                rstd,
+                x,
+                codes,
+                scales,
+                x_tok,
+                x_col,
+                x_live,
+                begin,
+                tok0,
+                num_tokens,
+                H,
+                NC,
+                NCP,
+                G,
+                HPG,
+                BM,
+                ITERS,
+                S3,
+                QUANT,
+            )
+            if partner:
+                _mhc_boundary_normalize(
+                    staged,
+                    p_norm,
+                    rstd,
+                    x,
+                    codes,
+                    scales,
+                    x_tok,
+                    p_col,
+                    x_live,
+                    begin - GS * (G * HPG),
+                    tok0,
+                    num_tokens,
+                    H,
+                    NC,
+                    NCP,
+                    G,
+                    HPG,
+                    BM,
+                    ITERS,
+                    S3,
+                    QUANT,
+                )
+    else:
+        rstd = gl.rsqrt(gl.sum(squares, axis=1) / H + NORM_EPS)
+        rstd = gl.convert_layout(rstd, gl.SliceLayout(0, gl.SliceLayout(1, S3)))
+        rstd = rstd[None, None, :, None]
+        _mhc_boundary_normalize(
+            xcs,
+            norm,
+            rstd,
+            x,
+            codes,
+            scales,
+            x_tok,
+            x_col,
+            x_live,
+            begin,
+            tok0,
+            num_tokens,
+            H,
+            NC,
+            NCP,
+            G,
+            HPG,
+            BM,
+            ITERS,
+            S3,
+            QUANT,
+        )
 
+
+@gluon.jit
+def _mhc_boundary_normalize(
+    values,
+    weights,
+    rstd,
+    x,
+    codes,
+    scales,
+    x_tok,
+    x_col,
+    x_live,
+    begin,
+    tok0,
+    num_tokens,
+    H: gl.constexpr,
+    NC: gl.constexpr,
+    NCP: gl.constexpr,
+    G: gl.constexpr,
+    HPG: gl.constexpr,
+    BM: gl.constexpr,
+    ITERS: gl.constexpr,
+    S3: gl.constexpr,
+    QUANT: gl.constexpr,
+):
+    # The RMSNorm of a split's collapse columns, and their FP8 codes.
     for it in gl.static_range(ITERS):
-        out = (xcs[it].to(gl.float32) * rstd * norm[it].to(gl.float32)).to(gl.bfloat16)
+        out = values[it].to(gl.float32) * rstd * weights[it].to(gl.float32)
+        out = out.to(gl.bfloat16)
         offsets = x_tok * H + x_col + it * NC * 32
         cdna4.buffer_store(out, x, offsets, mask=x_live)
         if QUANT:
@@ -2784,24 +2920,20 @@ def gluon_mhc_boundary_gfx950(
 
 
 def _mhc_boundary_config(
-    tokens: int, hidden_size: int, device: torch.device
+    tokens: int, hidden_size: int, quantize: bool, device: torch.device
 ) -> tuple | None:
-    """Return (SPLIT, G, NC, ITERS, residual store) of a one-launch boundary,
-    or None where the device or the shape has none."""
+    """Return (SPLIT, G, NC, ITERS, residual store, PAIR) of a one-launch
+    boundary, or None where the device or the shape has none."""
     if hidden_size != 5120 or tokens > _BOUNDARY_MAX_TOKENS:
         return None
     # Eight XCDs of 32 CUs: a block's splits all resident on one XCD.
     if torch.cuda.get_device_properties(device).multi_processor_count != 256:
         return None
-    for most, split, groups, chunks, cache in _BOUNDARY_CONFIGS:
+    configs = _BOUNDARY_FP8_CONFIGS if quantize else _BOUNDARY_CONFIGS
+    for most, split, groups, chunks, cache, pair in configs:
         if tokens <= most:
-            return (
-                split,
-                groups,
-                chunks,
-                hidden_size // (split * groups * chunks * 32),
-                cache,
-            )
+            iters = hidden_size // (split * groups * chunks * 32)
+            return split, groups, chunks, iters, cache, pair
     return None
 
 
@@ -2960,10 +3092,10 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
         outputs += (codes, scales)
     if tokens == 0:
         return outputs
-    config = _mhc_boundary_config(tokens, hidden_size, device)
+    config = _mhc_boundary_config(tokens, hidden_size, quantize, device)
     counters = _mhc_boundary_counters(device) if config is not None else None
     if counters is not None:
-        split, groups, chunks, iters, cache = config
+        split, groups, chunks, iters, cache, pair = config
         gluon_mhc_boundary_gfx950[(8 * split * triton.cdiv(tokens, 128),)](
             tokens,
             residual,
@@ -2991,6 +3123,7 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
             NC=chunks,
             ITERS=iters,
             RESIDUAL_CACHE=cache,
+            PAIR=pair,
             RMS_EPS=rms_eps,
             HC_EPS=hc_eps,
             SINKHORN_ITERS=sinkhorn_iters,
