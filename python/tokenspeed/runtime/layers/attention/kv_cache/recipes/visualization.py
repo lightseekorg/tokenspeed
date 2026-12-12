@@ -94,9 +94,11 @@ def format_cache_layout(plan: CacheMemoryPlan) -> str:
         + [
             [
                 group.group_id,
-                "independent"
-                if group.independent
-                else f"packing={group.cache_blocks_per_lcm_block}",
+                (
+                    "independent"
+                    if group.independent
+                    else f"packing={group.cache_blocks_per_lcm_block}"
+                ),
                 f"usable_blocks={group.page_count - 1:,}",
             ]
             for group in plan.groups

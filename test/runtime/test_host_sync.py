@@ -225,6 +225,7 @@ def test_arena_copy_block_byte_ranges_host_region_allows_host_sync(
     from types import SimpleNamespace
 
     import numpy as np
+
     from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
         CacheFieldSpec,

@@ -46,7 +46,11 @@ namespace tokenspeed {
 class ShadowOccupancy {
 public:
     ShadowOccupancy(const BlockPool& pool, std::span<const CacheGroup> groups)
-        : pool_{pool}, groups_{groups}, holes_by_bucket_(groups.size()), empty_parent_count_{pool.NumEmptyLcmBlocks()} {
+        : pool_{pool},
+          groups_{groups},
+          holes_by_bucket_(groups.size()),
+          empty_parent_count_{pool.NumEmptyLcmBlocks()},
+          has_l1_mapped_host_{pool.HasL1MappedHostGroups()} {
         for (std::size_t i = 0; i < groups_.size(); ++i) {
             const std::span<const std::int64_t> holes = pool_.FreeSlotsByBucket(static_cast<std::uint32_t>(i));
             holes_by_bucket_[i].assign(holes.begin(), holes.end());
@@ -69,7 +73,7 @@ public:
         const GroupAllocator& allocator = groups_[group_id].Allocator();
         std::vector<std::int64_t>& holes = holes_by_bucket_[group_id];
         const auto bucket = static_cast<std::size_t>(allocator.BucketOf(location));
-        if (pool_.IsL1MappedHostParent(location.lcm_block_id)) [[unlikely]] {
+        if (has_l1_mapped_host_ && pool_.IsL1MappedHostParent(location.lcm_block_id)) [[unlikely]] {
             --occupied;
             ++holes[bucket];
         } else if (occupied == 1) {
@@ -93,7 +97,7 @@ public:
         const GroupAllocator& allocator = groups_[group_id].Allocator();
         std::vector<std::int64_t>& holes = holes_by_bucket_[group_id];
         const auto bucket = static_cast<std::size_t>(allocator.BucketOf(location));
-        if (pool_.IsL1MappedHostParent(location.lcm_block_id)) [[unlikely]] {
+        if (has_l1_mapped_host_ && pool_.IsL1MappedHostParent(location.lcm_block_id)) [[unlikely]] {
             _assert(occupied < pool_.L1MappedHostBlockCount(group_id),
                     "restoring a location overflowed its L1 mapped host pool");
             ++occupied;
@@ -128,7 +132,7 @@ public:
         std::int64_t parents_needed = 0;
         for (std::size_t i = 0; i < groups_.size(); ++i) {
             const auto group_id = static_cast<std::uint32_t>(i);
-            if (pool_.IsL1MappedHostGroup(group_id)) [[unlikely]] {
+            if (has_l1_mapped_host_ && pool_.IsL1MappedHostGroup(group_id)) [[unlikely]] {
                 continue;
             }
             const std::span<std::int64_t> scratch =
@@ -162,7 +166,7 @@ public:
         std::int64_t l1_mapped_host_shortfall = 0;
         for (std::size_t i = 0; i < groups_.size(); ++i) {
             const auto group_id = static_cast<std::uint32_t>(i);
-            if (pool_.IsL1MappedHostGroup(group_id)) [[unlikely]] {
+            if (has_l1_mapped_host_ && pool_.IsL1MappedHostGroup(group_id)) [[unlikely]] {
                 l1_mapped_host_shortfall += L1MappedHostGroupShortfall(group_id, block_demands[i]);
                 continue;
             }
@@ -195,6 +199,7 @@ private:
     ParentOccupancy remaining_occupied_{&scratch_};
     std::vector<std::vector<std::int64_t>> holes_by_bucket_;
     std::int64_t empty_parent_count_{0};
+    bool has_l1_mapped_host_{false};
     // The demand with a fit's pairs in place, as wide as the widest group's
     // buckets (ParentsNeededForBucketsAndPairs).
     mutable std::vector<std::int64_t> pair_scratch_;

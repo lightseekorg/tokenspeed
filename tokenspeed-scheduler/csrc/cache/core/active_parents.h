@@ -90,12 +90,6 @@ public:
 private:
     friend class ParentRef;
 
-    std::uint32_t& refs(std::int32_t lcm_block_id) noexcept {
-        FatalCheck(lcm_block_id > 0 && static_cast<std::size_t>(lcm_block_id) < refs_.size(),
-                   "LCM block id is outside the counted pool");
-        return refs_[static_cast<std::size_t>(lcm_block_id)];
-    }
-
     std::uint32_t& l1MappedHostRefs(std::size_t group_index, std::int32_t slot_index) noexcept {
         FatalCheck(group_index < l1_mapped_host_refs_.size(), "L1 mapped host group is outside the counted pool");
         auto& slots = l1_mapped_host_refs_[group_index];
@@ -140,20 +134,16 @@ public:
         if (parents_ == nullptr) {
             return;
         }
-        if (parents_->pool_->IsL1MappedHostParent(location_.lcm_block_id)) [[unlikely]] {
-            const std::size_t idx = parents_->pool_->L1MappedHostParentIndex(location_.lcm_block_id);
-            std::uint32_t& count = parents_->l1MappedHostRefs(idx, location_.slot_index);
-            FatalCheck(count > 0, "a ParentRef outlived its L1 mapped host slot's count");
+        if (location_.lcm_block_id > 0 && static_cast<std::size_t>(location_.lcm_block_id) < parents_->refs_.size())
+            [[likely]] {
+            std::uint32_t& count = parents_->refs_[static_cast<std::size_t>(location_.lcm_block_id)];
+            FatalCheck(count > 0, "a ParentRef outlived its parent's count");
             if (--count == 0) {
-                --parents_->active_l1_mapped_host_[idx];
+                --parents_->num_active_;
             }
             return;
         }
-        std::uint32_t& count = parents_->refs(location_.lcm_block_id);
-        FatalCheck(count > 0, "a ParentRef outlived its parent's count");
-        if (--count == 0) {
-            --parents_->num_active_;
-        }
+        releaseCold();
     }
 
 private:
@@ -161,15 +151,33 @@ private:
         if (parents_ == nullptr) {
             return;
         }
-        if (parents_->pool_->IsL1MappedHostParent(location_.lcm_block_id)) [[unlikely]] {
-            const std::size_t idx = parents_->pool_->L1MappedHostParentIndex(location_.lcm_block_id);
-            if (parents_->l1MappedHostRefs(idx, location_.slot_index)++ == 0) {
-                ++parents_->active_l1_mapped_host_[idx];
+        if (location_.lcm_block_id > 0 && static_cast<std::size_t>(location_.lcm_block_id) < parents_->refs_.size())
+            [[likely]] {
+            if (parents_->refs_[static_cast<std::size_t>(location_.lcm_block_id)]++ == 0) {
+                ++parents_->num_active_;
             }
             return;
         }
-        if (parents_->refs(location_.lcm_block_id)++ == 0) {
-            ++parents_->num_active_;
+        retainCold();
+    }
+
+    [[gnu::cold, gnu::noinline]] void retainCold() noexcept {
+        FatalCheck(parents_->pool_->IsL1MappedHostParent(location_.lcm_block_id),
+                   "LCM block id is outside the counted pool");
+        const std::size_t idx = parents_->pool_->L1MappedHostParentIndex(location_.lcm_block_id);
+        if (parents_->l1MappedHostRefs(idx, location_.slot_index)++ == 0) {
+            ++parents_->active_l1_mapped_host_[idx];
+        }
+    }
+
+    [[gnu::cold, gnu::noinline]] void releaseCold() noexcept {
+        FatalCheck(parents_->pool_->IsL1MappedHostParent(location_.lcm_block_id),
+                   "LCM block id is outside the counted pool");
+        const std::size_t idx = parents_->pool_->L1MappedHostParentIndex(location_.lcm_block_id);
+        std::uint32_t& count = parents_->l1MappedHostRefs(idx, location_.slot_index);
+        FatalCheck(count > 0, "a ParentRef outlived its L1 mapped host slot's count");
+        if (--count == 0) {
+            --parents_->active_l1_mapped_host_[idx];
         }
     }
 

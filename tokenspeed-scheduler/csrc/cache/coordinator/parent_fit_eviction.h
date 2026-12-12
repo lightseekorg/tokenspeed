@@ -104,14 +104,15 @@ inline ParentFitOutcome PlanParentFitEviction(
         return {.status = ParentFitStatus::kFit, .eviction = std::move(result)};
     }
 
-    bool shared_short = shadow.SharedParentShortfall(block_demands) > 0;
+    const bool has_l1_mapped_host = pool.HasL1MappedHostGroups();
+    bool shared_short = has_l1_mapped_host ? shadow.SharedParentShortfall(block_demands) > 0 : true;
     std::vector<bool> cached_non_state(groups.size(), false);
     std::vector<std::uint32_t> state_groups;
     bool any_cached_non_state = false;
     std::size_t l1_mapped_host_short_groups = 0;
     for (std::size_t i = 0; i < groups.size(); ++i) {
         const auto g = static_cast<std::uint32_t>(i);
-        if (pool.IsL1MappedHostGroup(g)) {
+        if (has_l1_mapped_host && pool.IsL1MappedHostGroup(g)) {
             if (shadow.L1MappedHostGroupShortfall(g, block_demands[g]) > 0) {
                 ++l1_mapped_host_short_groups;
             }
@@ -142,14 +143,17 @@ inline ParentFitOutcome PlanParentFitEviction(
     // from that group. L1 mapped host hole cursors also exclude
     // request_reclaim_locations, so fall back if any reclaim belongs to one.
     if (std::ranges::any_of(request_reclaim_candidates, [&](const CacheEvictionCandidates::Candidate& candidate) {
-            return cached_non_state[candidate.group_id] || pool.IsL1MappedHostGroup(candidate.group_id);
+            return cached_non_state[candidate.group_id] ||
+                   (has_l1_mapped_host && pool.IsL1MappedHostGroup(candidate.group_id));
         })) {
         return {.status = ParentFitStatus::kIneligible};
     }
-    for (std::uint32_t g = 0; g < groups.size(); ++g) {
-        if (pool.IsL1MappedHostGroup(g) && shadow.L1MappedHostGroupShortfall(g, block_demands[g]) > 0 &&
-            groups[g].Index().NumEntries(pool) == 0) {
-            return {.status = ParentFitStatus::kImpossible};
+    if (has_l1_mapped_host) {
+        for (std::uint32_t g = 0; g < groups.size(); ++g) {
+            if (pool.IsL1MappedHostGroup(g) && shadow.L1MappedHostGroupShortfall(g, block_demands[g]) > 0 &&
+                groups[g].Index().NumEntries(pool) == 0) {
+                return {.status = ParentFitStatus::kImpossible};
+            }
         }
     }
 
@@ -172,7 +176,7 @@ inline ParentFitOutcome PlanParentFitEviction(
 
     std::vector<std::int64_t> pair_scratch;
     const auto short_of_holes = [&](std::uint32_t group_id) {
-        if (pool.IsL1MappedHostGroup(group_id)) {
+        if (has_l1_mapped_host && pool.IsL1MappedHostGroup(group_id)) {
             return shadow.L1MappedHostGroupShortfall(group_id, block_demands[group_id]) > 0;
         }
         const std::span<const std::int64_t> holes = shadow.HolesByBucket(group_id);
@@ -192,7 +196,7 @@ inline ParentFitOutcome PlanParentFitEviction(
     std::vector<std::optional<CacheEvictionCandidates::Candidate>> next_hole(groups.size());
     std::vector<PrefixCacheIndex::EvictionCursor> peek_cursors(groups.size());
     for (std::uint32_t g = 0; g < groups.size(); ++g) {
-        if (pool.IsL1MappedHostGroup(g)) {
+        if (has_l1_mapped_host && pool.IsL1MappedHostGroup(g)) {
             if (groups[g].Index().NumEntries(pool) > 0) {
                 hole_eligible[g] = true;
                 is_short[g] = short_of_holes(g);
@@ -413,7 +417,7 @@ inline ParentFitOutcome PlanParentFitEviction(
                 result.members.emplace_back(trigger.group_id, trigger.location);
                 result.entries.push_back({.trigger = trigger, .first_member = first_member, .num_members = 1});
                 is_short[best_hole_group] = short_of_holes(best_hole_group);
-                if (pool.IsL1MappedHostGroup(best_hole_group)) {
+                if (has_l1_mapped_host && pool.IsL1MappedHostGroup(best_hole_group)) {
                     if (!is_short[best_hole_group]) {
                         --l1_mapped_host_short_groups;
                     }

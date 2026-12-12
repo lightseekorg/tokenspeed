@@ -411,12 +411,12 @@ def _check_offload_memory_saver_release_resume(independent: bool) -> None:
                 if segment["device"] == torch.cuda.current_device()
                 and tuple(segment["segment_pool_id"]) == (0, 0)
             )
-            assert ordinary_bytes == 0, (
-                f"cycle {cycle}: ordinary bytes={ordinary_bytes}"
-            )
-            assert not any(_cuda_address_mapped(addr) for addr in device_addresses), (
-                f"cycle {cycle}: kv_cache offload buffer remained mapped"
-            )
+            assert (
+                ordinary_bytes == 0
+            ), f"cycle {cycle}: ordinary bytes={ordinary_bytes}"
+            assert not any(
+                _cuda_address_mapped(addr) for addr in device_addresses
+            ), f"cycle {cycle}: kv_cache offload buffer remained mapped"
             assert not host.is_pinned()
             for region_id, expected_ptr in host_addresses.items():
                 assert arena.regions[region_id].data_ptr() == expected_ptr
