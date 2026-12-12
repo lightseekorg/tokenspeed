@@ -597,6 +597,12 @@ def test_lamport_two_shot_capacity_and_admission():
     state.world_size, state.dtype = 2, torch.bfloat16
     with pytest.raises(RuntimeError, match="group of 4 ranks"):
         state.enable_lamport_two_shot(4096)
+    if current_platform().is_cdna4:
+        # Capacities are refused before any allocation.
+        peers = SimpleNamespace(world_size=4)
+        for max_numel in (511, 1 << 31):
+            with pytest.raises(ValueError, match="capacity"):
+                ProducerLamportTwoShot(peers, max_numel)
 
 
 def _check_lamport_two_shot(rank, device):

@@ -3026,6 +3026,8 @@ def iris_lamport_twoshot_bf16_allreduce_fused(
     element = gl.arange(0, VECTOR, layout=gl.SliceLayout(0, layout))
     offsets = pack[:, None] * VECTOR + element[None, :]
     total_elements = gl.multiple_of(total_elements, WORLD_SIZE * TILE)
+    # ProducerLamportTwoShot keeps total_elements below 2**31, so payload
+    # offsets (owner * shard + tile) fit int32; the residual's are int64.
     shard = gl.multiple_of(total_elements // WORLD_SIZE, TILE)
     stage = gl.load(epochs + gl.program_id(0)).to(gl.uint32).to(gl.uint64) % NUM_STAGES
     chunks = ()
@@ -3180,12 +3182,21 @@ class ProducerLamportTwoShot:
         )
 
     def __init__(self, peers: IrisGroup, max_numel: int):
-        assert current_platform().is_cdna4 and peers.world_size in (4, 8)
+        if not current_platform().is_cdna4 or peers.world_size not in (4, 8):
+            raise RuntimeError(
+                "The Lamport two-shot requires CDNA4 and a group of 4 or 8 ranks"
+            )
+        capacity = self.capacity(max_numel, peers.world_size)
+        # The kernel's payload offsets are int32: total_elements < 2**31.
+        if not 0 < capacity < 2**31:
+            raise ValueError(
+                f"Lamport two-shot capacity {capacity} must hold one tile per rank "
+                "and stay below 2**31 elements"
+            )
         self._arch = iris_arch_policy()
         self.peers = peers
         self.world_size = peers.world_size
-        self.max_numel = self.capacity(max_numel, self.world_size)
-        assert self.max_numel > 0
+        self.max_numel = capacity
         shard = self.max_numel // self.world_size
         self.region = peers.ctx.empty(
             (self.NUM_STAGES, 2, self.world_size, shard), dtype=torch.bfloat16
@@ -3219,7 +3230,11 @@ class ProducerLamportTwoShot:
         With ``mhc`` = (residual [T, 4, H], post [T, 4], comb [T, 4, 4]),
         ``output`` receives the new residual streams instead of the sum.
         """
-        assert self.can_run(numel)
+        if not self.can_run(numel):
+            raise ValueError(
+                f"Lamport two-shot cannot reduce {numel} elements: it takes whole "
+                f"{self.TILE}-element tiles per rank up to {self.max_numel}"
+            )
         grid = (numel // (self.world_size * self.TILE),)
         common = dict(
             RANK=self.peers.rank,
