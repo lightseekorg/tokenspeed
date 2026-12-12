@@ -593,6 +593,9 @@ if platform.is_amd:
         invoke_sigmoid_bias_topk_route_prefill_gluon,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
+        ROUTER_TOPK_MAX_EXPERTS as _GFX950_SIGMOID_ROUTER_MAX_EXPERTS,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
         ROUTER_TOPK_MAX_TOKENS as _GFX950_SIGMOID_ROUTER_MAX_TOKENS,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
@@ -672,10 +675,10 @@ if platform.is_amd:
         traits={
             # Beats the router GEMM (two hipBLASLt kernels) plus the top-k
             # kernel up to 32 rows; its token tiles re-read the weight too
-            # often beyond that. Each lane owns E / 64 experts (at most 8)
-            # and a program 16 experts per wave.
+            # often beyond that. A routing lane scans ceil(E / 64) keys per
+            # round; past 512 experts the separate kernels win.
             "tokens": frozenset(range(1, _GFX950_SIGMOID_ROUTER_MAX_TOKENS + 1)),
-            "experts": frozenset({128, 256, 512}),
+            "experts": frozenset(range(1, _GFX950_SIGMOID_ROUTER_MAX_EXPERTS + 1)),
             "hidden_alignment": frozenset({512}),
             "top_k": frozenset(range(1, 17)),
             "routing_kind": frozenset({"bias"}),

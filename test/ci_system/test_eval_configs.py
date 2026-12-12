@@ -237,7 +237,10 @@ def test_muse_spark_aime26_uses_validated_mxfp4_configuration(tp_size, ep_size):
         ["per-commit", "manual"] if (tp_size, ep_size) == (8, 1) else ["manual"]
     )
     assert task["triggers"] == expected_triggers
-    assert task["runner"]["labels"] == [f"amd-mi35x-{tp_size}gpu-test"]
+    expected_runner = (
+        "amd-mi355-8gpu" if tp_size == 8 else f"amd-mi35x-{tp_size}gpu-test"
+    )
+    assert task["runner"]["labels"] == [expected_runner]
     assert (
         flag_value(server_tokens, "--model")
         == "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4"
