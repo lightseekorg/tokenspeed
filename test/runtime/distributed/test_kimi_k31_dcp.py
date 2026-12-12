@@ -38,9 +38,9 @@ import torch.distributed as dist
 _TEST_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_TEST_DIR))  # ``ci_system``
 sys.path.insert(0, str(_TEST_DIR.parent))  # ``test.runtime.*``
-from test.runtime.rank_workers_test_utils import RankWorkers
+from test.runtime.rank_workers_test_utils import RankWorkers  # noqa: E402
 
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=240, suite="runtime-2gpu", exclusive_group="process-groups")
 
@@ -209,7 +209,7 @@ def _selection_case(
         generator=torch.Generator(device="cuda").manual_seed(7),
     )
     blocks = [9, 2, 7, 4, 11, 6, 1, 8, 3, 10]
-    run = dict(prompt=prompt, spec_width=spec_width, blocks=blocks)
+    run = {"prompt": prompt, "spec_width": spec_width, "blocks": blocks}
     if value_tail:
         assert sharded[0].owned_decode_value_weight() is not None
         tail, projecting = _prepare_value_tail()
@@ -278,7 +278,7 @@ def _overlap_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
         generator=torch.Generator(device="cuda").manual_seed(7),
     )
     blocks = [9, 2, 7, 4, 11, 6, 1, 8, 3, 10]
-    run = dict(prompt=1200, spec_width=spec_width, blocks=blocks)
+    run = {"prompt": 1200, "spec_width": spec_width, "blocks": blocks}
     attention, *rest = _sharded_layer(
         rank, kv_cache_dtype=kv_cache_dtype, spec_width=spec_width, index_topk=512
     )

@@ -38,7 +38,7 @@ import pytest
 import tokenspeed_kernel.ops.layernorm.qk_rmsnorm_ssmax as qk_facade
 import torch
 from tokenspeed_kernel.platform import ArchVersion, Platform, current_platform
-from torch.nn import functional as F
+from torch.nn import functional as F  # noqa: N812
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.layers.attention.gating import apply_attention_output_gate
@@ -57,9 +57,9 @@ from tokenspeed.runtime.models.beam import (
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from test.runtime.models.beam_fixture import tiny_config, tiny_weights
+from test.runtime.models.beam_fixture import tiny_config, tiny_weights  # noqa: E402
 
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu", disabled_on_runners=["amd-*"])
 
@@ -351,7 +351,7 @@ def test_norm_and_qk_boundaries(loaded):
             cos = torch.cat((phases, phases), dim=-1).cos()[:, None, :]
             sin = torch.cat((phases, phases), dim=-1).sin()[:, None, :]
 
-            def rotate(x):
+            def rotate(x, cos=cos, sin=sin):
                 left, right = x.float().chunk(2, dim=-1)
                 return (x.float() * cos + torch.cat((-right, left), -1) * sin).to(
                     x.dtype

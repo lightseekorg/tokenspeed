@@ -27,7 +27,6 @@ import os
 import queue
 from dataclasses import dataclass
 from test.test_utils import DEFAULT_PORT_FOR_SRT_TEST_RUNNER, calculate_rouge_l
-from typing import List, Optional, Tuple, Union
 
 import torch
 import transformers
@@ -46,7 +45,7 @@ DEFAULT_PROMPTS = [
     # "The capital of France is",
 ]
 dirpath = os.path.dirname(__file__)
-with open(os.path.join(dirpath, "long_prompt.txt"), "r") as f:
+with open(os.path.join(dirpath, "long_prompt.txt")) as f:
     long_prompt = f.read()
 DEFAULT_PROMPTS.append(long_prompt)
 
@@ -64,17 +63,17 @@ def get_dtype_str(torch_dtype):
 
 @dataclass
 class ModelOutput:
-    output_strs: List[str] = None
-    output_ids: List[int] = None
-    top_input_logprobs: List[torch.Tensor] = None
-    top_output_logprobs: List[torch.Tensor] = None
-    top_output_logprob_idx: List[List[int]] = None
-    embed_logits: List[torch.Tensor] = None
-    scores: List[float] = None
-    input_token_logprobs_lst: List[List[Tuple[float, int, None]]] = None
-    output_token_logprobs_lst: List[List[Tuple[float, int, None]]] = None
-    token_ids_input_logprobs: List[torch.Tensor] = None
-    token_ids_output_logprobs: List[torch.Tensor] = None
+    output_strs: list[str] = None
+    output_ids: list[int] = None
+    top_input_logprobs: list[torch.Tensor] = None
+    top_output_logprobs: list[torch.Tensor] = None
+    top_output_logprob_idx: list[list[int]] = None
+    embed_logits: list[torch.Tensor] = None
+    scores: list[float] = None
+    input_token_logprobs_lst: list[list[tuple[float, int, None]]] = None
+    output_token_logprobs_lst: list[list[tuple[float, int, None]]] = None
+    token_ids_input_logprobs: list[torch.Tensor] = None
+    token_ids_output_logprobs: list[torch.Tensor] = None
 
 
 class HFRunner:
@@ -86,9 +85,9 @@ class HFRunner:
         output_str_only: bool = False,
         trust_remote_code: bool = False,
         patch_model_do_sample_false: bool = False,
-        matryoshka_dim: Optional[int] = None,
+        matryoshka_dim: int | None = None,
         tp_size: int = 1,
-        max_model_len: Optional[int] = None,
+        max_model_len: int | None = None,
     ):
         self.model_type = model_type
         self.output_str_only = output_str_only
@@ -120,9 +119,9 @@ class HFRunner:
         out_queue,
         model_path,
         torch_dtype,
-        matryoshka_dim: Optional[int] = None,
+        matryoshka_dim: int | None = None,
         tp_size: int = 1,
-        max_model_len: Optional[int] = None,
+        max_model_len: int | None = None,
     ):
         # Apply model-specific patches
         monkey_patch_gemma2_sdpa()
@@ -140,7 +139,7 @@ class HFRunner:
             if self.trust_remote_code:
                 model_cls = AutoModelForCausalLM
             else:
-                model_arch = getattr(config, "architectures")[0]
+                model_arch = config.architectures[0]
                 model_cls = getattr(transformers, model_arch)
 
             # HFRunner is for reference outputs only, so load onto a single GPU.
@@ -202,13 +201,11 @@ class HFRunner:
 
     def forward(
         self,
-        prompts: Union[
-            List[List[str]], List[str], List[torch.Tensor]
-        ] = DEFAULT_PROMPTS,
-        image_data: Optional[List[str]] = None,
+        prompts: list[list[str]] | list[str] | list[torch.Tensor] = DEFAULT_PROMPTS,
+        image_data: list[str] | None = None,
         max_new_tokens: int = 8,
-        lora_paths: Optional[List[str]] = None,
-        token_ids_logprob: Optional[int] = None,
+        lora_paths: list[str] | None = None,
+        token_ids_logprob: int | None = None,
     ):
         self.in_queue.put(
             (prompts, image_data, max_new_tokens, lora_paths, token_ids_logprob)
@@ -216,13 +213,13 @@ class HFRunner:
         while True:
             try:
                 return self.out_queue.get(timeout=10)
-            except queue.Empty:
+            except queue.Empty as exc:
                 if not self.model_proc.is_alive():
                     raise RuntimeError(
                         f"HFRunner subprocess died with exit code "
                         f"{self.model_proc.exitcode} (likely OOM). "
                         f"Check GPU memory availability."
-                    )
+                    ) from exc
 
     def terminate(self):
         self.model_proc.terminate()
@@ -241,15 +238,15 @@ class HFRunner:
     @staticmethod
     def forward_generation_raw(
         base_model,
-        prompts: Union[List[str], List[torch.Tensor]],
+        prompts: list[str] | list[torch.Tensor],
         max_new_tokens: int,
         tokenizer,
         torch_dtype: torch.dtype,
-        lora_paths: Optional[List[str]] = None,
+        lora_paths: list[str] | None = None,
         output_str_only: bool = False,
-        token_ids_logprob: Optional[int] = None,
-        patch_model_do_sample_false: Optional[bool] = False,
-        max_model_len: Optional[int] = None,
+        token_ids_logprob: int | None = None,
+        patch_model_do_sample_false: bool | None = False,
+        max_model_len: int | None = None,
     ) -> ModelOutput:
         output_strs = []
         # Per-prompt list of (logprob, token_id) for each greedily generated
@@ -409,7 +406,7 @@ class RTRunner:
 
     def forward(
         self,
-        prompts: Union[List[str], List[torch.Tensor]] = DEFAULT_PROMPTS,
+        prompts: list[str] | list[torch.Tensor] = DEFAULT_PROMPTS,
         max_new_tokens: int = 8,
     ) -> "ModelOutput":
         """Greedy generation, one prompt at a time, with the sampled tokens'
@@ -432,7 +429,13 @@ class RTRunner:
             output_strs.append(text)
             output_ids.append(completion.output_ids)
             output_token_logprobs_lst.append(
-                list(zip(completion.output_token_logprobs, completion.output_ids))
+                list(
+                    zip(
+                        completion.output_token_logprobs,
+                        completion.output_ids,
+                        strict=True,
+                    )
+                )
             )
         return ModelOutput(
             output_strs=output_strs,
@@ -442,7 +445,7 @@ class RTRunner:
 
     def batch_forward(
         self,
-        prompts: Union[List[str], List[torch.Tensor]] = DEFAULT_PROMPTS,
+        prompts: list[str] | list[torch.Tensor] = DEFAULT_PROMPTS,
         max_new_tokens=8,
     ) -> "ModelOutput":
         """Greedy generation of every prompt at once; output strings only."""
@@ -476,7 +479,7 @@ def monkey_patch_gemma2_sdpa():
         config._attn_implementation = "sdpa"
         return config
 
-    setattr(Gemma2PreTrainedModel, "_check_and_enable_sdpa", _check_and_enable_sdpa)
+    Gemma2PreTrainedModel._check_and_enable_sdpa = _check_and_enable_sdpa
 
 
 def check_close_model_outputs(
@@ -487,7 +490,7 @@ def check_close_model_outputs(
     rouge_l_tolerance: float,
     debug_text: str = "",
     check_logprobs: bool = True,
-    extra_references: Optional[List[List[str]]] = None,
+    extra_references: list[list[str]] | None = None,
 ):
     # Compare output strings
     print(f"{hf_outputs.output_strs=}")

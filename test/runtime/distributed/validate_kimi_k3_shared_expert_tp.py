@@ -199,7 +199,7 @@ def main():
                 * 0.2
             )
 
-            def run():
+            def run(x=x, counts=counts):
                 with fork.scope(enable=True, overlap=True):
                     with fork.branch():
                         gathered = candidate.shared_communication.gather_inputs(
@@ -286,11 +286,11 @@ def main():
     if rank == 0:
         print(
             json.dumps(
-                dict(
-                    status="SHARED_EXPERT_INTEGRATION_PASSED",
-                    cases=cases,
-                    max_relative_l2=worst,
-                )
+                {
+                    "status": "SHARED_EXPERT_INTEGRATION_PASSED",
+                    "cases": cases,
+                    "max_relative_l2": worst,
+                }
             ),
             flush=True,
         )

@@ -35,19 +35,19 @@ import pytest
 import torch
 from torch import nn
 
-sys.path.insert(
-    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.models.minimax_m3 import (
     MiniMaxM3SparseForConditionalGeneration,
 )
 from tokenspeed.runtime.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from tokenspeed.runtime.models.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
+
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 class _TextModel(nn.Module):

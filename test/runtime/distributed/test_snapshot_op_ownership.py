@@ -46,7 +46,7 @@ import torch.multiprocessing as mp
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
@@ -84,11 +84,11 @@ def _contract(layout):
     return SimpleNamespace(
         group_specs=tuple(
             SimpleNamespace(group_id=group.group_id, shard_count=shard)
-            for group, shard in zip(layout.groups, SHARD_COUNTS)
+            for group, shard in zip(layout.groups, SHARD_COUNTS, strict=True)
         ),
         virtual_block_counts={
             group.group_id: 1 + DEVICE_LCM_BLOCKS * PACKING * shard
-            for group, shard in zip(layout.groups, SHARD_COUNTS)
+            for group, shard in zip(layout.groups, SHARD_COUNTS, strict=True)
         },
     )
 

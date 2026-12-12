@@ -32,8 +32,8 @@ from tokenspeed.runtime.utils import server_args as server_args_module
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from test.runtime.models.conftest import model_config as _model_config
-from test.runtime.models.conftest import server_args as _server_args
+from test.runtime.models.conftest import model_config as _model_config  # noqa: E402
+from test.runtime.models.conftest import server_args as _server_args  # noqa: E402
 
 GRAMMAR_NONE_WARNING = (
     "Beam was explicitly launched with --grammar-backend none; constrained "

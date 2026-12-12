@@ -100,7 +100,11 @@ def _check_candidates(result, counts, parts, topk):
     )
     for row in range(offsets.shape[0]):
         lookup = dict(
-            zip(offsets[row, valid[row]].tolist(), scores[row, valid[row]].tolist())
+            zip(
+                offsets[row, valid[row]].tolist(),
+                scores[row, valid[row]].tolist(),
+                strict=True,
+            )
         )
         chosen = result[row, : int(counts[row])].tolist()
         assert len(chosen) == len(set(chosen))
@@ -152,7 +156,9 @@ def _candidate_case(rank, use_pynccl):
                     (rows, topk * 2), dtype=torch.float32, device=device
                 )[:, ::2]
 
-                def refresh(phase):
+                def refresh(
+                    phase, rows=rows, topk=topk, offsets=offsets, scores=scores
+                ):
                     data = _candidate_inputs(rank, rows, topk, phase)
                     offsets.copy_(data[0])
                     scores.copy_(data[1])
@@ -447,7 +453,12 @@ def _partial_case(rank):
             ]
             sink = torch.tensor([-1.0, 0.5], device=device) if use_sink else None
 
-            def combine():
+            def combine(
+                output=output,
+                lse=lse,
+                sink=sink,
+                keep_all_heads=keep_all_heads,
+            ):
                 return combine_attention_partials(
                     output,
                     lse,

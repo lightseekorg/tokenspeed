@@ -122,7 +122,7 @@ def worker_main(rank: int, port: int) -> None:
         actual = run(share)
         torch.cuda.synchronize()
         assert len(actual) == len(expected)
-        for index, (a, b) in enumerate(zip(actual, expected)):
+        for index, (a, b) in enumerate(zip(actual, expected, strict=True)):
             assert torch.equal(a, b), f"mix {index} differs"
     finally:
         dist.destroy_process_group()

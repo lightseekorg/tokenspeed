@@ -75,12 +75,12 @@ def _backend(bs: int, n: int, vocab: int) -> FlashInferSamplingBackend:
 
 # Greedy (temperature 0 and top-k 1), uncut, top-k + top-p, top-p only and top-k only.
 SKIP_PARAMS = [
-    dict(temperature=0.0, top_k=-1, top_p=1.0),
-    dict(temperature=1.0, top_k=-1, top_p=1.0),
-    dict(temperature=0.8, top_k=20, top_p=0.95),
-    dict(temperature=0.7, top_k=1, top_p=1.0),
-    dict(temperature=0.7, top_k=-1, top_p=0.9),
-    dict(temperature=1.2, top_k=5, top_p=1.0),
+    {"temperature": 0.0, "top_k": -1, "top_p": 1.0},
+    {"temperature": 1.0, "top_k": -1, "top_p": 1.0},
+    {"temperature": 0.8, "top_k": 20, "top_p": 0.95},
+    {"temperature": 0.7, "top_k": 1, "top_p": 1.0},
+    {"temperature": 0.7, "top_k": -1, "top_p": 0.9},
+    {"temperature": 1.2, "top_k": 5, "top_p": 1.0},
 ]
 SKIP_BS, SKIP_N, SKIP_NC = 8, 16, 32
 

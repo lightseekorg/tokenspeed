@@ -31,7 +31,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=150, suite="runtime-2gpu", exclusive_group="process-groups")
 
@@ -175,7 +175,8 @@ def _worker(rank: int, port: int, world_size: int, backend_name: str) -> None:
             weights = [torch.empty_like(weight) for _ in range(world_size)]
             dist.all_gather(weights, weight)
             expected = sum(
-                part.float() @ shard.float().T for part, shard in zip(parts, weights)
+                part.float() @ shard.float().T
+                for part, shard in zip(parts, weights, strict=True)
             ).to(torch.bfloat16)
             torch.testing.assert_close(
                 reduced, expected[rank * rows : (rank + 1) * rows], atol=0, rtol=0
@@ -244,7 +245,7 @@ def _worker(rank: int, port: int, world_size: int, backend_name: str) -> None:
             torch.empty(world_size * rows, _SHARD, dtype=torch.bfloat16, device=device)
             for _ in inputs
         ]
-        for value, out in zip(inputs, outs):
+        for value, out in zip(inputs, outs, strict=True):
             projection_gather_mm(value, rows, weight, out, gather, backend)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
@@ -253,7 +254,7 @@ def _worker(rank: int, port: int, world_size: int, backend_name: str) -> None:
         gc.disable()
         try:
             with torch.cuda.graph(graph):
-                for value, out in zip(inputs, outs):
+                for value, out in zip(inputs, outs, strict=True):
                     projection_gather_mm(value, rows, weight, out, gather, backend)
         finally:
             gc.enable()
@@ -269,7 +270,7 @@ def _worker(rank: int, port: int, world_size: int, backend_name: str) -> None:
                     )
                 )
             graph.replay()
-            for value, out in zip(inputs, outs):
+            for value, out in zip(inputs, outs, strict=True):
                 torch.testing.assert_close(
                     out,
                     _gathered_reference(value, counts, rows, weight),

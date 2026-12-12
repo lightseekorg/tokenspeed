@@ -38,7 +38,7 @@ sys.path.insert(
     0,
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -190,9 +190,8 @@ def test_reader_exception_releases_before_another_forward(failed_layer):
     for index in range(failed_layer):
         with manager.read(index):
             pass
-    with pytest.raises(ValueError, match="reader failed"):
-        with manager.read(failed_layer):
-            raise ValueError("reader failed")
+    with pytest.raises(ValueError, match="reader failed"), manager.read(failed_layer):
+        raise ValueError("reader failed")
     manager.prefetch_first()
     for index, layer in enumerate(layers):
         with manager.read(index):
@@ -246,9 +245,11 @@ def test_peer_weight_update_and_sleep_wake_preserve_view_addresses():
 
     # A model that has not declared an owned writer is refused before any
     # session state opens or peer storage is quiesced.
-    with pytest.raises(RuntimeError, match="immutable"):
-        with weight_update_session([model], require_complete=False, cpu_group=None):
-            raise AssertionError("body must not run without an owned writer")
+    with (
+        pytest.raises(RuntimeError, match="immutable"),
+        weight_update_session([model], require_complete=False, cpu_group=None),
+    ):
+        raise AssertionError("body must not run without an owned writer")
     assert store.events == []
     assert not model._weight_update_active
     with pytest.raises(RuntimeError, match="immutable"):
@@ -257,14 +258,13 @@ def test_peer_weight_update_and_sleep_wake_preserve_view_addresses():
     manager.enable_owned_updates()
 
     # Preflight failure aborts before quiescing peer storage.
-    with pytest.raises(ValueError, match="bad checkpoint"):
-        with weight_update_session(
-            [model],
-            require_complete=False,
-            cpu_group=None,
-            preflight=lambda: (_ for _ in ()).throw(ValueError("bad checkpoint")),
-        ):
-            raise AssertionError("body must not run after preflight failure")
+    with pytest.raises(ValueError, match="bad checkpoint"), weight_update_session(
+        [model],
+        require_complete=False,
+        cpu_group=None,
+        preflight=lambda: (_ for _ in ()).throw(ValueError("bad checkpoint")),
+    ):
+        raise AssertionError("body must not run after preflight failure")
     assert store.events == []
     assert not model._weight_update_active
 
@@ -276,9 +276,11 @@ def test_peer_weight_update_and_sleep_wake_preserve_view_addresses():
 
     store.prepare_weight_update = _fail_prepare
     try:
-        with pytest.raises(RuntimeError, match="peer quiesce failed"):
-            with weight_update_session([model], require_complete=False, cpu_group=None):
-                raise AssertionError("body must not run after prepare failure")
+        with (
+            pytest.raises(RuntimeError, match="peer quiesce failed"),
+            weight_update_session([model], require_complete=False, cpu_group=None),
+        ):
+            raise AssertionError("body must not run after prepare failure")
     finally:
         store.prepare_weight_update = real_prepare
     assert not model._weight_update_active

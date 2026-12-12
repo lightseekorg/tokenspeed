@@ -26,7 +26,7 @@ from test.runtime.models.test_inkling2_config import _checkpoint
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from safetensors.torch import save_file
 from torch import nn
 
@@ -123,13 +123,13 @@ def test_default_loader_loads_native_draft_from_target_directory(
         device="cpu",
     )
     args.mapping.rank = 0
-    common = dict(
-        trust_remote_code=False,
-        model_override_args="{}",
-        dtype="bfloat16",
-        server_args=args,
-        context_length=40,
-    )
+    common = {
+        "trust_remote_code": False,
+        "model_override_args": "{}",
+        "dtype": "bfloat16",
+        "server_args": args,
+        "context_length": 40,
+    }
     metadata = ModelConfig(str(tmp_path), is_draft_worker=True, **common)
     target_metadata = ModelConfig(str(tmp_path), is_draft_worker=False, **common)
     assert metadata.quantization is None
@@ -171,17 +171,19 @@ def _native_weights(model):
             d = model.config.head_dim
             q = model.config.num_attention_heads * d
             kv = model.config.num_key_value_heads * d
-            for piece, chunk in zip(("q", "k", "v"), value.split([q, kv, kv])):
+            for piece, chunk in zip(
+                ("q", "k", "v"), value.split([q, kv, kv]), strict=True
+            ):
                 weights.append(
                     (name.replace("qkv_proj", piece + "_proj"), chunk.clone())
                 )
         elif ".kv_proj_ctx." in name:
-            for piece, chunk in zip(("k", "v"), value.chunk(2)):
+            for piece, chunk in zip(("k", "v"), value.chunk(2), strict=True):
                 weights.append(
                     (name.replace("kv_proj_ctx", piece + "_proj_ctx"), chunk.clone())
                 )
         elif ".gate_up_proj." in name:
-            for piece, chunk in zip(("gate", "up"), value.chunk(2)):
+            for piece, chunk in zip(("gate", "up"), value.chunk(2), strict=True):
                 weights.append(
                     (name.replace("gate_up_proj", piece + "_proj"), chunk.clone())
                 )
@@ -338,6 +340,7 @@ def test_packed_checkpoint_roundtrip_matches_native_projection_loading():
     for original, restored in zip(
         source.layers[0].self_attn.project_query_block(inputs),
         destination.layers[0].self_attn.project_query_block(inputs),
+        strict=True,
     ):
         assert torch.equal(original, restored)
 

@@ -65,10 +65,10 @@ class SingleGpuSaver:
 def test_observation_distinguishes_capacity_live_bytes_and_backup_policy():
     pools = {
         ("weights", False, False, "", 0): GpuPool(
-            (1, 1), [dict(total_size=100, allocated_size=60, active_size=80)]
+            (1, 1), [{"total_size": 100, "allocated_size": 60, "active_size": 80}]
         ),
         ("weights", True, False, "mmap", 0): GpuPool(
-            (1, 2), [dict(total_size=50, allocated_size=40, active_size=40)]
+            (1, 2), [{"total_size": 50, "allocated_size": 40, "active_size": 40}]
         ),
     }
     observed = adapter.memory_pool_observation(
@@ -79,7 +79,11 @@ def test_observation_distinguishes_capacity_live_bytes_and_backup_policy():
         (p["cpu_backup"], p["segment_bytes"], p["allocated_bytes"], p["active_bytes"])
         for p in observed[0]["pools"]
     ] == [(False, 100, 60, 80), (True, 50, 40, 40)]
-    assert observed[1] == dict(owner="persistent_buffers", initialized=False, pools=[])
+    assert observed[1] == {
+        "owner": "persistent_buffers",
+        "initialized": False,
+        "pools": [],
+    }
     assert len(pools) == 2
 
 
@@ -119,7 +123,8 @@ def test_device_metadata_preserves_pause_and_resume_observations(monkeypatch, ca
                         "mmap",
                         adapter.torch.device("cuda:0"),
                     ): GpuPool(
-                        (1, 2), [dict(total_size=50, allocated_size=40, active_size=40)]
+                        (1, 2),
+                        [{"total_size": 50, "allocated_size": 40, "active_size": 40}],
                     )
                 }
             )
@@ -171,8 +176,8 @@ def test_single_pool_observes_owner_totals_without_inferring_tag_policy(
         GpuPool(
             (1, 1),
             [
-                dict(total_size=100, allocated_size=60, active_size=80),
-                dict(total_size=50, allocated_size=40, active_size=40),
+                {"total_size": 100, "allocated_size": 60, "active_size": 80},
+                {"total_size": 50, "allocated_size": 40, "active_size": 40},
             ],
         )
     )
@@ -180,7 +185,7 @@ def test_single_pool_observes_owner_totals_without_inferring_tag_policy(
         GpuPool(
             (1, 2),
             [
-                dict(total_size=200, allocated_size=150, active_size=175),
+                {"total_size": 200, "allocated_size": 150, "active_size": 175},
             ],
         )
     )
@@ -243,6 +248,6 @@ def test_single_pool_observes_owner_totals_without_inferring_tag_policy(
 def test_observing_lazy_saver_does_not_initialize_it():
     saver = pytest.importorskip("torch_memory_saver").TorchMemorySaver()
     assert adapter.memory_pool_observation({"primary": saver}) == [
-        dict(owner="primary", initialized=False, pools=[])
+        {"owner": "primary", "initialized": False, "pools": []}
     ]
     assert saver._impl is None

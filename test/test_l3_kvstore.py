@@ -211,9 +211,9 @@ class TestStorageKeyTest:
         assert (prefix(eagle3_layers_to_capture=[2, 16, 29])) == (
             prefix(eagle3_layers_to_capture=[2, 16, 29])
         )
-        with pytest.raises((TypeError)):
+        with pytest.raises(TypeError):
             prefix(eagle3_layers_to_capture="2,16,29")
-        with pytest.raises((TypeError)):
+        with pytest.raises(TypeError):
             prefix(model_overrides=["rope_theta"])
         with pytest.raises(ValueError):
             prefix(kv_producer={})
@@ -899,7 +899,7 @@ class TestStorageKeyTest:
         with tempfile.TemporaryDirectory() as directory:
             with open(os.path.join(directory, "config.json"), "w") as handle:
                 handle.write("{}")
-            with pytest.raises((ValueError)):
+            with pytest.raises(ValueError):
                 self._checkpoint_id(
                     directory,
                     load_format="unknown-loader",
@@ -983,7 +983,7 @@ class TestStorageKeyTest:
             write_ext_def("a.py", "PROCESSOR = 'a-changed'\n")
             assert (id_a) != (extensible_id(yaml_a))
             assert (quoted_id) != (extensible_id(quoted_yaml))
-            with pytest.raises((ValueError)):
+            with pytest.raises(ValueError):
                 extensible_id("")
 
     def test_checkpoint_id_hashes_extension_code_for_quoted_key_and_flow_yaml(self):
@@ -1262,7 +1262,7 @@ class TestStorageKeyTest:
             assert (without_yaml) == (f"{commit}:auto")
 
     def test_checkpoint_id_rejects_blank_load_format(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             self._checkpoint_id(
                 "org/model",
                 hf_config=SimpleNamespace(_commit_hash="a" * 40),
@@ -1444,7 +1444,7 @@ class TestStorageKeyTest:
         assert (combined_a) != (combined_b)
         assert (combined_a[1]) == ("")
         assert (combined_b[1]) == ("")
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             share_l3_checkpoint_ids(
                 rank0,
                 rank=0,
@@ -1453,7 +1453,7 @@ class TestStorageKeyTest:
             )
 
     def test_checkpoint_id_rejects_unpinned_remote_without_commit(self) -> None:
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             l3_checkpoint_id(
                 "org/unpinned-model",
                 hf_config=SimpleNamespace(),

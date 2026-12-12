@@ -50,12 +50,18 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
-from tokenspeed.runtime.execution.context import ForwardContext
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
-from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
-from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
+    ForwardOutputLayout,
+)
+from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
+    SamplingBackendConfig,
+)
+from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
+    SamplingBatchInfo,
+)
+from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
 
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"

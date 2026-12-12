@@ -55,13 +55,13 @@ def dual_norm():
         for node in ast.parse(source.read_text()).body
         if isinstance(node, ast.ClassDef) and node.name == "FusedRMSNorm"
     )
-    namespace = dict(
-        torch=torch,
-        nn=nn,
-        RMSNorm=ReferenceNorm,
-        _platform=SimpleNamespace(is_npu=True),
-        _is_amd=False,
-    )
+    namespace = {
+        "torch": torch,
+        "nn": nn,
+        "RMSNorm": ReferenceNorm,
+        "_platform": SimpleNamespace(is_npu=True),
+        "_is_amd": False,
+    }
     exec(
         compile(ast.Module(body=[cls], type_ignores=[]), str(source), "exec"), namespace
     )

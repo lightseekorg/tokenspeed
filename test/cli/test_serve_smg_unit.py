@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -39,8 +40,8 @@ import pytest
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(REPO_ROOT, "python"))
 
-from tokenspeed.cli._argsplit import OrchestratorOpts, split_argv
-from tokenspeed.cli.serve_smg import (
+from tokenspeed.cli._argsplit import OrchestratorOpts, split_argv  # noqa: E402
+from tokenspeed.cli.serve_smg import (  # noqa: E402
     _DEFAULT_SMG_DISABLE_FLAGS,
     INKLING2_REASONING_PARSER,
     INKLING2_TOOL_CALL_PARSER,
@@ -1019,11 +1020,11 @@ def _release_after_ready(startup_done: asyncio.Event):
     return step
 
 
-async def _run(
-    engine, gateway, *, probe, layout=EngineLayout(1, None), terminate=None, **overrides
-):
+async def _run(engine, gateway, *, probe, layout=None, terminate=None, **overrides):
     """``run_smg`` with both spawns, the probe and teardown patched; returns
     its exit code and the spawn mocks."""
+    if layout is None:
+        layout = EngineLayout(1, None)
     spawn_engine = AsyncMock(return_value=engine)
     spawn_gateway = AsyncMock(return_value=gateway)
     kwargs = {
@@ -1035,13 +1036,15 @@ async def _run(
         "layout": layout,
         **overrides,
     }
-    with patch("tokenspeed.cli.serve_smg.spawn_engine", spawn_engine), patch(
-        "tokenspeed.cli.serve_smg.spawn_gateway", spawn_gateway
-    ), patch("tokenspeed.cli.serve_smg.wait_http_ready", side_effect=probe), patch(
-        "tokenspeed.cli.serve_smg.terminate_then_kill",
-        terminate if terminate is not None else AsyncMock(),
-    ), patch(
-        "tokenspeed.cli.serve_smg.kill_process_tree", lambda *a, **kw: None
+    with (
+        patch("tokenspeed.cli.serve_smg.spawn_engine", spawn_engine),
+        patch("tokenspeed.cli.serve_smg.spawn_gateway", spawn_gateway),
+        patch("tokenspeed.cli.serve_smg.wait_http_ready", side_effect=probe),
+        patch(
+            "tokenspeed.cli.serve_smg.terminate_then_kill",
+            terminate if terminate is not None else AsyncMock(),
+        ),
+        patch("tokenspeed.cli.serve_smg.kill_process_tree", lambda *a, **kw: None),
     ):
         rc = await run_smg(**kwargs)
     return rc, spawn_engine, spawn_gateway
@@ -1103,17 +1106,16 @@ async def test_gateway_starts_first_and_stops_first():
 
         return spawn
 
-    with patch(
-        "tokenspeed.cli.serve_smg.spawn_engine", spawned("engine", engine)
-    ), patch(
-        "tokenspeed.cli.serve_smg.spawn_gateway", spawned("gateway", gateway)
-    ), patch(
-        "tokenspeed.cli.serve_smg.wait_http_ready",
-        side_effect=_probe(
-            liveness=liveness, readiness=_release_after_ready(startup_done)
+    with (
+        patch("tokenspeed.cli.serve_smg.spawn_engine", spawned("engine", engine)),
+        patch("tokenspeed.cli.serve_smg.spawn_gateway", spawned("gateway", gateway)),
+        patch(
+            "tokenspeed.cli.serve_smg.wait_http_ready",
+            side_effect=_probe(
+                liveness=liveness, readiness=_release_after_ready(startup_done)
+            ),
         ),
-    ), patch(
-        "tokenspeed.cli.serve_smg.terminate_then_kill", side_effect=tracked_term
+        patch("tokenspeed.cli.serve_smg.terminate_then_kill", side_effect=tracked_term),
     ):
         rc = await run_smg(
             engine_args=[],
@@ -1276,20 +1278,23 @@ async def test_signal_handlers_installed_before_spawning_anything():
         call_order.append("spawn_gateway")
         raise RuntimeError("simulated spawn failure")
 
-    with patch.object(
-        real_loop, "add_signal_handler", side_effect=tracking_add_signal_handler
-    ), patch(
-        "tokenspeed.cli.serve_smg.spawn_gateway", side_effect=tracking_spawn_gateway
+    with (
+        patch.object(
+            real_loop, "add_signal_handler", side_effect=tracking_add_signal_handler
+        ),
+        patch(
+            "tokenspeed.cli.serve_smg.spawn_gateway", side_effect=tracking_spawn_gateway
+        ),
+        pytest.raises(RuntimeError, match="simulated spawn failure"),
     ):
-        with pytest.raises(RuntimeError, match="simulated spawn failure"):
-            await run_smg(
-                engine_args=[],
-                gateway_args=[],
-                opts=OrchestratorOpts(),
-                user_host="127.0.0.1",
-                user_port=8000,
-                layout=EngineLayout(1, None),
-            )
+        await run_smg(
+            engine_args=[],
+            gateway_args=[],
+            opts=OrchestratorOpts(),
+            user_host="127.0.0.1",
+            user_port=8000,
+            layout=EngineLayout(1, None),
+        )
 
     spawn_idx = call_order.index("spawn_gateway")
     assert call_order.index(f"add_signal_handler:{signal.SIGTERM}") < spawn_idx
@@ -1532,10 +1537,8 @@ def test_run_smg_from_args_sets_process_title(monkeypatch):
 
     from tokenspeed.cli.serve_smg import run_smg_from_args
 
-    try:
+    with contextlib.suppress(SystemExit):
         run_smg_from_args(Namespace(), ["--model", "/tmp/x"])
-    except SystemExit:
-        pass
     assert captured.get("title") == "ts-serve"
 
 
@@ -2061,9 +2064,11 @@ async def test_run_smg_probes_real_http_server(host, monkeypatch, capsys):
             f"[{host}]:{port}" if family == socket.AF_INET6 else f"{host}:{port}"
         )
         # Establish that the server is reachable before testing the launcher.
-        async with ClientSession() as session:
-            async with session.get(f"http://{authority}/liveness") as response:
-                assert response.status == 200
+        async with (
+            ClientSession() as session,
+            session.get(f"http://{authority}/liveness") as response,
+        ):
+            assert response.status == 200
         paths.clear()
         rc = await asyncio.wait_for(
             run_smg(

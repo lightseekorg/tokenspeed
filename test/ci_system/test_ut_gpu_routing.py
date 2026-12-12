@@ -63,15 +63,15 @@ def test_b200_fallback_keeps_every_task_eligible_without_slurm_dispatchers():
 
 def test_switch_preserves_selection_and_packs_four_with_remainder():
     entries = [
-        dict(
-            name=f"ut-{index}",
-            config=f"ut-{index}.yaml",
-            type="ut",
-            workflow_stage="unit-test",
-            runner="b200v2-1gpu",
-            optional=False,
-            changed_paths="test/runtime/test_example.py",
-        )
+        {
+            "name": f"ut-{index}",
+            "config": f"ut-{index}.yaml",
+            "type": "ut",
+            "workflow_stage": "unit-test",
+            "runner": "b200v2-1gpu",
+            "optional": False,
+            "changed_paths": "test/runtime/test_example.py",
+        }
         for index in range(5)
     ]
     other = [
@@ -103,12 +103,12 @@ def test_switch_preserves_selection_and_packs_four_with_remainder():
 
 def test_two_gpu_switch_is_independent_and_packs_pairs_with_remainder():
     entries = [
-        dict(
-            name=f"ut-{index}",
-            type="ut",
-            workflow_stage="unit-test",
-            runner="b200v2-2gpu",
-        )
+        {
+            "name": f"ut-{index}",
+            "type": "ut",
+            "workflow_stage": "unit-test",
+            "runner": "b200v2-2gpu",
+        }
         for index in range(3)
     ]
     single = {**entries[0], "name": "single", "runner": "b200v2-1gpu"}

@@ -34,7 +34,7 @@ from tokenspeed_kernel.ops.sampling.triton.verify import (
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
@@ -118,7 +118,7 @@ def test_greedy_chain_full_outputs_match_torch(device, bs, width, pattern):
     verify_chain_target_sampled(
         *actual, candidates, target, write_rejected_targets=True, enable_pdl=False
     )
-    for got, want in zip(actual, expected):
+    for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
@@ -154,7 +154,7 @@ def test_greedy_chain_graph_replay_refreshes_full_window(device):
         candidates.copy_(new_candidates)
         target.copy_(new_target)
         graph.replay()
-        for got, want in zip(actual, _reference(candidates, target)):
+        for got, want in zip(actual, _reference(candidates, target), strict=True):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
@@ -192,5 +192,7 @@ def test_greedy_chain_no_row_or_stride_specialization(device):
                 write_rejected_targets=True,
                 enable_pdl=False,
             )
-            for got, want in zip(out, _reference(strided_candidates, target[:8])):
+            for got, want in zip(
+                out, _reference(strided_candidates, target[:8]), strict=True
+            ):
                 torch.testing.assert_close(got, want, rtol=0, atol=0)

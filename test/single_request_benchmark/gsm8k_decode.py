@@ -272,7 +272,9 @@ def main() -> int:
                 send,
             )
             wall_s = time.perf_counter() - start
-            for i, ((_, answer), result) in enumerate(zip(prompts, results)):
+            for i, ((_, answer), result) in enumerate(
+                zip(prompts, results, strict=True)
+            ):
                 ok = is_correct(result.text, answer)
                 correct += ok
                 out.write(

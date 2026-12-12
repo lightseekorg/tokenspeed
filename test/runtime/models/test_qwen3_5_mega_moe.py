@@ -29,7 +29,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from tokenspeed_kernel.ops.tuning import autotune, is_autotuning
 from torch import nn
 

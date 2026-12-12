@@ -124,7 +124,7 @@ def _forward(
     plan_rows = torch.cat(
         [
             torch.arange(start, start + count)
-            for start, count in zip(plan.row_starts, plan.counts)
+            for start, count in zip(plan.row_starts, plan.counts, strict=True)
         ]
     )
     logits = hidden @ weight.T

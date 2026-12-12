@@ -19,9 +19,9 @@ import sys
 import tempfile
 import time
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterable
 
 from pipeline import (
     build_matrix,
@@ -386,11 +386,13 @@ def snapshot(repo: Path, artifact_root: Path, commit: str) -> Path:
         try:
             # Never replace an inode that another NFS client may be reading.
             os.link(temporary, target)
-        except FileExistsError:
+        except FileExistsError as exc:
             if not stat.S_ISREG(target.lstat().st_mode) or not filecmp.cmp(
                 temporary, target, shallow=False
             ):
-                raise ValueError(f"Existing snapshot does not match {commit}: {target}")
+                raise ValueError(
+                    f"Existing snapshot does not match {commit}: {target}"
+                ) from exc
     finally:
         temporary.unlink(missing_ok=True)
     return target
@@ -939,8 +941,8 @@ def scontrol_states(job_ids: list[str]) -> dict[str, dict[str, str]]:
         if result.returncode:
             continue
 
-        def field(name: str) -> str | None:
-            match = re.search(rf"(?:^|\s){re.escape(name)}=(\S+)", result.stdout)
+        def field(name: str, _stdout: str = result.stdout) -> str | None:
+            match = re.search(rf"(?:^|\s){re.escape(name)}=(\S+)", _stdout)
             return match.group(1) if match else None
 
         observed_id = field("JobId")
@@ -1239,7 +1241,7 @@ def write_report(
     (report_dir / "summary.md").write_text("\n".join(summary) + "\n")
     return all(
         submission.optional or row["state"] == "COMPLETED"
-        for submission, row in zip(submissions, rows)
+        for submission, row in zip(submissions, rows, strict=True)
     )
 
 

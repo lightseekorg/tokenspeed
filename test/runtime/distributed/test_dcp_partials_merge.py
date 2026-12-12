@@ -39,7 +39,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=120,
@@ -103,6 +103,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             "gloo", group, dist.new_group(backend="gloo")
         )
         backend = AutoBackend()
+        nccl = backend.nccl
         set_global_backend(backend)
         comm.prepare_decode_exchange(
             group, 120, value_heads=_HEADS, decode_rows=_ROWS, float_words=False
@@ -117,7 +118,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         def generic(output: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
             records = dispatch_dcp_attention_partials(output, lse, degree=degree)
             received = torch.empty_like(records)
-            backend.nccl.all_to_all_single(received.flatten(), records.flatten(), group)
+            nccl.all_to_all_single(received.flatten(), records.flatten(), group)
             return combine_dcp_attention_partials(
                 received,
                 head_dim=output.shape[-1],
@@ -131,7 +132,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
                 output, lse, group=group, rank=rank, **form
             )
 
-        head_sharded = dict(sink=None, keep_all_heads=False)
+        head_sharded = {"sink": None, "keep_all_heads": False}
         # Every size takes it, bit for bit: one mailbox use per mailbox of rows.
         sizes = (1, 17, _ROWS, _ROWS + 1, 5 * _ROWS - 3, 512, 513, 1024, 2014, 2048, 8192, 16384)  # fmt: skip
         for seed, tokens in enumerate(sizes):
@@ -174,7 +175,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             assert torch.equal(combined, generic(output, lse))
         dist.barrier()
         graph.reset()
-        set_global_backend(backend.nccl)
+        set_global_backend(nccl)
         del backend
         gc.collect()
         dist.barrier()

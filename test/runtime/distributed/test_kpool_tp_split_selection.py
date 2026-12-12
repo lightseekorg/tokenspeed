@@ -175,7 +175,7 @@ def _check_prefill(device: torch.device, group: tuple[int, ...], rank: int) -> N
         device,
         rows=sum(_EXTENDS) + _PADDING_ROWS,
         requests=len(_PREFIXES),
-        max_len=max(p + e for p, e in zip(_PREFIXES, _EXTENDS)),
+        max_len=max(p + e for p, e in zip(_PREFIXES, _EXTENDS, strict=True)),
     )
     plan = build_kpool_prefill_plan(
         prefix_lens_cpu=torch.tensor(_PREFIXES),

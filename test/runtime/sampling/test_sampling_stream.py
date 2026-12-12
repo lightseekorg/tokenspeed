@@ -66,7 +66,7 @@ def _config(sampling_stream: str, device: str) -> SamplingBackendConfig:
 
 
 def _sp(rid: str, **overrides) -> SamplingParams:
-    params = dict(temperature=1.0, top_k=-1, top_p=1.0, min_p=0.0)
+    params = {"temperature": 1.0, "top_k": -1, "top_p": 1.0, "min_p": 0.0}
     params.update(overrides)
     sp = SamplingParams(**params)
     sp.resolve_seed(rid)
@@ -104,17 +104,17 @@ def cpu_kernels(monkeypatch: pytest.MonkeyPatch):
         num_tokens_per_req=1,
     ):
         calls["gumbel"].append(
-            dict(
-                logits=logits,
-                req_pool_indices=req_pool_indices,
-                temperature_pool=temperature_pool,
-                top_k_pool=top_k_pool,
-                top_p_pool=top_p_pool,
-                seed_pool=seed_pool,
-                offsets_pool=offsets_pool,
-                out=out,
-                min_p_pool=min_p_pool,
-            )
+            {
+                "logits": logits,
+                "req_pool_indices": req_pool_indices,
+                "temperature_pool": temperature_pool,
+                "top_k_pool": top_k_pool,
+                "top_p_pool": top_p_pool,
+                "seed_pool": seed_pool,
+                "offsets_pool": offsets_pool,
+                "out": out,
+                "min_p_pool": min_p_pool,
+            }
         )
         out[: logits.shape[0]].copy_(torch.arange(logits.shape[0], dtype=torch.int32))
         return out[: logits.shape[0]]

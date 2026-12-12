@@ -30,15 +30,13 @@ import torch
 if not torch.cuda.is_available():
     pytest.skip("the value projection runs on a GPU", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.mla import mla_project_value  # noqa: E402
-from tokenspeed_kernel.ops.quantization.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.mla import mla_project_value
+from tokenspeed_kernel.ops.quantization.triton import (
     _fp8_token_group_quantize_kernel,
 )
 
-from tokenspeed.runtime.layers.attention.backends.paged import (  # noqa: E402
-    dsa as dsa_backend,
-)
-from tokenspeed.runtime.layers.attention.dcp.comm import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged import dsa as dsa_backend
+from tokenspeed.runtime.layers.attention.dcp.comm import (
     ValueProjection,
 )
 

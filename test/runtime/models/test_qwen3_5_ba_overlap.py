@@ -110,7 +110,7 @@ def test_ba_overlap_graph_replay_matches_serial(
             expected = project_and_pack(serial, norm, x)
             eager = project_and_pack(parallel, norm, x)
             graph.replay()
-            for a, e, v in zip(actual, expected, eager):
+            for a, e, v in zip(actual, expected, eager, strict=True):
                 torch.testing.assert_close(a, e, atol=0, rtol=0)
                 torch.testing.assert_close(v, e, atol=0, rtol=0)
     finally:
@@ -140,7 +140,7 @@ def test_ba_overlap_reuses_fork_across_captured_batches(monkeypatch, pdl):
                 x.normal_()
                 graph.replay()
                 reference = project_and_pack(serial, norm, x)
-                for a, b in zip(output, reference):
+                for a, b in zip(output, reference, strict=True):
                     torch.testing.assert_close(a, b, atol=0, rtol=0)
     finally:
         pdl_enabled(previous_pdl)

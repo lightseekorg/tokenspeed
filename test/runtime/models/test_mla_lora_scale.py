@@ -161,13 +161,13 @@ def test_q_lora_scale_needs_a_q_lora_rank():
 
 
 def _longcat_config(**overrides):
-    fields = dict(
-        hidden_size=HIDDEN,
-        q_lora_rank=Q_LORA,
-        kv_lora_rank=KV_LORA,
-        mla_scale_q_lora=True,
-        mla_scale_kv_lora=True,
-    )
+    fields = {
+        "hidden_size": HIDDEN,
+        "q_lora_rank": Q_LORA,
+        "kv_lora_rank": KV_LORA,
+        "mla_scale_q_lora": True,
+        "mla_scale_kv_lora": True,
+    }
     fields.update(overrides)
     return SimpleNamespace(**fields)
 

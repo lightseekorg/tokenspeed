@@ -43,10 +43,10 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (  # noqa: E402
     OrdinaryRecipe,
 )
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (  # noqa: E402
     pack,
 )
 
@@ -61,19 +61,19 @@ def _attn_config(family: str, pd_enabled: bool):
     from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
     from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 
-    common = dict(
-        backend_name="mla",
-        num_attention_heads=64,
-        num_kv_heads=64,
-        attn_tp_size=1,
-        head_dim=192,
-        kv_lora_rank=512,
-        qk_nope_head_dim=128,
-        qk_rope_head_dim=64,
-        v_head_dim=128,
-        scaling=1.0,
-        kv_cache_dim=576,
-    )
+    common = {
+        "backend_name": "mla",
+        "num_attention_heads": 64,
+        "num_kv_heads": 64,
+        "attn_tp_size": 1,
+        "head_dim": 192,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "scaling": 1.0,
+        "kv_cache_dim": 576,
+    }
     if family == "dsa":
         spec = DSAConfig(
             index_topk=1,

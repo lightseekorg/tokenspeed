@@ -160,11 +160,13 @@ def test_local_moves_keep_cycles_intact_and_switch_tables_after_weights():
     assert moves[0].local_copy == ((0, 1), (1, 2), (2, 0), (3, 0), (4, 3), (5, 0))
     assert moves[0].recv == () and moves[0].free_rider == ()
     assert moves[1].is_empty
-    with mock.patch.object(
-        dist, "batch_isend_irecv", side_effect=AssertionError("no P2P on one rank")
+    with (
+        mock.patch.object(
+            dist, "batch_isend_irecv", side_effect=AssertionError("no P2P on one rank")
+        ),
+        mock.patch.object(placement, "switch_layer", spy_switch),
     ):
-        with mock.patch.object(placement, "switch_layer", spy_switch):
-            updater.apply((0, 1), new_map, moves)
+        updater.apply((0, 1), new_map, moves)
     _assert_slots_hold(weights, placement, new_map)
     # The table switch of layer 0 ran after its slots held the new experts.
     assert order[0][:2] == ("tables", (0,))
@@ -235,14 +237,14 @@ def test_updater_rejects_mismatched_slot_tensors():
     old_map = torch.tensor([[0, 1, 2, 3]])
     placement = _placement(old_map, 0, (0, 0))
     good = {0: [torch.zeros(2, 3)]}
-    kwargs = dict(
-        process_group=mock.Mock(),
-        peer_ranks=(0, 1),
-        ep_rank=0,
-        all_to_all_ep=False,
-        num_groups=None,
-        num_nodes=1,
-    )
+    kwargs = {
+        "process_group": mock.Mock(),
+        "peer_ranks": (0, 1),
+        "ep_rank": 0,
+        "all_to_all_ep": False,
+        "num_groups": None,
+        "num_nodes": 1,
+    }
     ExpertLocationUpdater(placement, good, **kwargs)
     with pytest.raises(ValueError, match="one row per local slot"):
         ExpertLocationUpdater(placement, {0: [torch.zeros(3, 3)]}, **kwargs)

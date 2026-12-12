@@ -42,7 +42,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
@@ -131,7 +131,7 @@ def _prepare(
     admission_ids = list(range(admission_start, admission_start + BS))
     rids = [f"{rid}{i}" for i in range(BS)]
     params = []
-    for rid, k, p in zip(rids, top_k, top_p):
+    for rid, k, p in zip(rids, top_k, top_p, strict=True):
         sp = SamplingParams(temperature=1.0, top_k=k, top_p=p)
         sp.resolve_seed(rid)
         sp.normalize(None)

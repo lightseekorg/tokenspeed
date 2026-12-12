@@ -767,7 +767,7 @@ def test_kimi3_latent_projection_shard_slice_needs_column_parallel() -> None:
     """A projection with no column group has no block to report."""
     proj = latent_module.Kimi3LatentProjection(8, 16, shard_rank=1, shard_size=2)
     with pytest.raises(ValueError, match="column-parallel"):
-        proj.shard_slice
+        _ = proj.shard_slice
 
 
 def test_kimi3_latent_projection_replicated_forward_never_reduces(

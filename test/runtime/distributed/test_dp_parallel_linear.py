@@ -318,13 +318,13 @@ def _fp8_worker(rank, size, rendezvous):
         )
         with torch.device(device):
 
-            def make_linear():
-                kwargs = dict(
-                    parallel=parallel,
-                    params_dtype=torch.bfloat16,
-                    quant_config=config,
-                    prefix="projection",
-                )
+            def make_linear(kind=kind, k=k, n=n, stored_n=stored_n):
+                kwargs = {
+                    "parallel": parallel,
+                    "params_dtype": torch.bfloat16,
+                    "quant_config": config,
+                    "prefix": "projection",
+                }
                 if kind == "column":
                     return DPColumnParallelLinear(
                         k, n, padded_output_size=stored_n, **kwargs

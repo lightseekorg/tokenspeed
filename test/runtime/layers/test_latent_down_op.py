@@ -336,7 +336,7 @@ def _stub_op(rank: int, shard_dim: int, latent: int, seen: dict, max_m: int = 8)
             )
             for m in range(1, max_m + 1)
         },
-        gather_by_m={m: gather for m in range(1, max_m + 1)},
+        gather_by_m=dict.fromkeys(range(1, max_m + 1), gather),
         sentinel=latent_down._DOWN_SENTINEL,
         rank_major=False,
     )
@@ -766,18 +766,18 @@ def test_a_rank_major_producer_stores_compact_rows_into_its_own_block() -> None:
 
 def _initialize(**overrides):
     """Drive initialize with the shapes every rank agrees on, past the overrides."""
-    kwargs = dict(
-        group=_voting_group(),
-        hidden_size=7168,
-        latent_size=3584,
-        device=torch.device("cpu"),
-        block_index=0,
-        layer_count=92,
-        model_scope="s",
-        max_m=8,
-        publish_gemm=None,
-        rank_major=False,
-    )
+    kwargs = {
+        "group": _voting_group(),
+        "hidden_size": 7168,
+        "latent_size": 3584,
+        "device": torch.device("cpu"),
+        "block_index": 0,
+        "layer_count": 92,
+        "model_scope": "s",
+        "max_m": 8,
+        "publish_gemm": None,
+        "rank_major": False,
+    }
     kwargs.update(overrides)
     return latent_down.KimiK3LatentDownOp.initialize(**kwargs)
 
@@ -807,18 +807,24 @@ def test_a_disagreed_ceiling_is_refused_before_anything_is_allocated() -> None:
     hang later that looks like any other boot hang on this fabric.
     """
     built: list[int] = []
-    with _eligible(peer_ceiling=1024), _voting_ranks(built, _passing_vote, _stub_slot):
-        with pytest.raises(ValueError, match="size the down mailbox alike"):
-            _initialize(max_m=128)
+    with (
+        _eligible(peer_ceiling=1024),
+        _voting_ranks(built, _passing_vote, _stub_slot),
+        pytest.raises(ValueError, match="size the down mailbox alike"),
+    ):
+        _initialize(max_m=128)
     assert built == []
 
 
 def test_the_disagreement_names_what_each_rank_derived() -> None:
     """A bare "mismatch" would leave the next person nothing to look at."""
     built: list[int] = []
-    with _eligible(peer_ceiling=1024), _voting_ranks(built, _passing_vote, _stub_slot):
-        with pytest.raises(ValueError) as excinfo:
-            _initialize(max_m=128)
+    with (
+        _eligible(peer_ceiling=1024),
+        _voting_ranks(built, _passing_vote, _stub_slot),
+        pytest.raises(ValueError) as excinfo,
+    ):
+        _initialize(max_m=128)
     message = str(excinfo.value)
     assert "rank 0 derived 128" in message
     assert "7: 1024" in message
@@ -833,12 +839,13 @@ def test_an_agreed_ceiling_is_polled_once_not_once_per_layer() -> None:
         polls.append(int(value.item()))
         output.fill_(int(value.item()))
 
-    with _eligible(), _voting_ranks(built, _passing_vote, _stub_slot):
-        with mock.patch.object(
-            latent_down.dist, "all_gather_single", side_effect=counted
-        ):
-            for block in range(4):
-                _initialize(block_index=block, max_m=128)
+    with (
+        _eligible(),
+        _voting_ranks(built, _passing_vote, _stub_slot),
+        mock.patch.object(latent_down.dist, "all_gather_single", side_effect=counted),
+    ):
+        for block in range(4):
+            _initialize(block_index=block, max_m=128)
     assert polls == [128]
     assert len(built) == latent_down._DOWN_POOL_DEPTH
 
@@ -854,14 +861,14 @@ def test_an_agreed_ceiling_is_polled_once_not_once_per_layer() -> None:
 )
 def test_the_decline_reason_names_the_condition_that_failed(kwargs, expected) -> None:
     """A silent fallback is the failure mode; the reason is the whole point."""
-    args = dict(
-        hidden_size=7168,
-        latent_size=3584,
-        tp_size=8,
-        layer_count=92,
-        group=_voting_group(),
-        fused_producer=True,
-    )
+    args = {
+        "hidden_size": 7168,
+        "latent_size": 3584,
+        "tp_size": 8,
+        "layer_count": 92,
+        "group": _voting_group(),
+        "fused_producer": True,
+    }
     args.update(kwargs)
     with _eligible():
         reason = latent_down.KimiK3LatentDownOp._unavailable_reason(**args)
@@ -870,13 +877,13 @@ def test_the_decline_reason_names_the_condition_that_failed(kwargs, expected) ->
 
 def test_the_reason_predicate_still_backs_availability() -> None:
     """available() must stay exactly the negation, or the two can drift apart."""
-    args = dict(
-        hidden_size=7168,
-        latent_size=3584,
-        tp_size=8,
-        layer_count=92,
-        group=_voting_group(),
-    )
+    args = {
+        "hidden_size": 7168,
+        "latent_size": 3584,
+        "tp_size": 8,
+        "layer_count": 92,
+        "group": _voting_group(),
+    }
     with _eligible():
         assert latent_down.KimiK3LatentDownOp.available(**args)
         assert (
@@ -933,9 +940,11 @@ def test_a_decline_is_reported_once_not_once_per_block(caplog) -> None:
 
 
 def test_an_ungrouped_rank_says_so_rather_than_falling_back_silently(caplog) -> None:
-    with mock.patch.object(latent_down.dist, "is_initialized", return_value=False):
-        with caplog.at_level("INFO", logger=latent_down.logger.name):
-            assert _initialize() is None
+    with (
+        mock.patch.object(latent_down.dist, "is_initialized", return_value=False),
+        caplog.at_level("INFO", logger=latent_down.logger.name),
+    ):
+        assert _initialize() is None
     assert any("no process group" in r.getMessage() for r in caplog.records)
 
 
@@ -986,7 +995,7 @@ def test_a_rendezvous_failure_above_the_validated_arch_declines(
 def test_the_library_producer_keeps_its_ceiling_and_builds_no_fused_kernel() -> None:
     """Without the fused GEMM the ceiling is the caller's and no width is raised."""
     built: list = []
-    args = dict(hidden_size=8192, latent_size=4096, layer_count=62)
+    args = {"hidden_size": 8192, "latent_size": 4096, "layer_count": 62}
     reason = latent_down.KimiK3LatentDownOp._unavailable_reason
     with _eligible(), _voting_ranks(built, _passing_vote, _stub_slot):
         _initialize(**args, max_m=4, publish_gemm=_library_gemm)

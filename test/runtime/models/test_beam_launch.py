@@ -68,12 +68,17 @@ from tokenspeed.runtime.utils.server_args import kernel_override_env_key
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from test.runtime.models.beam_fixture import tiny_config, write_tiny_checkpoint
-from test.runtime.models.conftest import model_config as _model_config
-from test.runtime.models.conftest import server_args as _server_args
-from test.runtime.models.conftest import switch_platform as _switch_platform
+from test.runtime.models.beam_fixture import (  # noqa: E402
+    tiny_config,
+    write_tiny_checkpoint,
+)
+from test.runtime.models.conftest import model_config as _model_config  # noqa: E402
+from test.runtime.models.conftest import server_args as _server_args  # noqa: E402
+from test.runtime.models.conftest import (  # noqa: E402
+    switch_platform as _switch_platform,
+)
 
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu", disabled_on_runners=["amd-*"])
 

@@ -33,20 +33,9 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from tokenspeed_kernel.ops.residual import residual_gate_coefficients
 from tokenspeed_kernel.platform import current_platform
 from transformers import PretrainedConfig
-
-from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
-from tokenspeed.runtime.layers.linear import ColumnParallelLinear, RowParallelLinear
-
-sys.path.insert(
-    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
-
-from tokenspeed_kernel.ops.residual import residual_gate_coefficients
 
 from tokenspeed.runtime.configs.model_config import is_audio_model, is_multimodal_model
 from tokenspeed.runtime.configs.muse_spark_config import (
@@ -55,6 +44,8 @@ from tokenspeed.runtime.configs.muse_spark_config import (
     MuseSparkConfig,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
@@ -64,6 +55,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     hybrid_slab_group_size,
     layer_group_ids,
 )
+from tokenspeed.runtime.layers.linear import ColumnParallelLinear, RowParallelLinear
 from tokenspeed.runtime.layers.moe.down_columns import MoEDownColumns
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.layers.quantization.utils import should_exclude_quant_module
@@ -95,6 +87,13 @@ from tokenspeed.runtime.models.muse_spark_vision import (
     sparse_permutation,
 )
 from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
+
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
 requires_gpu = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a GPU"
@@ -246,10 +245,9 @@ def _tiny_model() -> MuseSparkForConditionalGeneration:
         )
 
 
-def _forward_context(mode: str, rows: int) -> "ForwardContext":
+def _forward_context(mode: str, rows: int) -> ForwardContext:
     """A one-request ForwardContext of ``rows`` rows in ``mode`` (DECODE or
     EXTEND); the attention backend and KV pool are left to the test."""
-    from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 
@@ -1846,7 +1844,7 @@ def test_dense_fp8_boundary_warmup_runs_on_a_real_model(
         model._warm_dense_fp8_boundaries()
 
 
-def _enabled_copy(name: str) -> "module._DenseFp8Weight":
+def _enabled_copy(name: str) -> module._DenseFp8Weight:
     """An enabled FP8 copy over the QKV window; a placeholder stands in for
     the converted weight, since the writers ask only the window."""
     fp8 = module._DenseFp8Weight(
@@ -1868,7 +1866,7 @@ def test_layer_boundaries_write_an_fp8_copy_only_where_it_is_read(
     layer = _tiny_model().model.layers[0]
     layer.self_attn.qkv_proj.dense_fp8 = _enabled_copy("qkv_proj")
     in_window = 33 <= rows <= 128
-    kwargs = dict(owned_rows=owned_rows, mailbox=mailbox)
+    kwargs = {"owned_rows": owned_rows, "mailbox": mailbox}
     assert layer.mlp_boundary_writes_fp8(rows, **kwargs) == (
         in_window and not owned_rows and not mailbox
     )
@@ -1880,9 +1878,11 @@ def test_weight_update_is_refused_with_dense_fp8_copies(
     model = _tiny_model()
     monkeypatch.setitem(module.global_server_args_dict, "dense_fp8_small_m", "qkv")
 
-    with pytest.raises(RuntimeError, match="dense-fp8-small-m"):
-        with weight_update_session([model], require_complete=False, cpu_group=None):
-            pass
+    with (
+        pytest.raises(RuntimeError, match="dense-fp8-small-m"),
+        weight_update_session([model], require_complete=False, cpu_group=None),
+    ):
+        pass
 
     assert not model._weight_update_active
 
@@ -2213,16 +2213,18 @@ def test_weight_update_is_refused_before_writing_with_a_column_split_down_copy(
     norm.data.fill_(1.0)
     before = norm.clone()
 
-    with pytest.raises(RuntimeError, match="column-split copy"):
-        with weight_update_session([model], require_complete=False, cpu_group=None):
-            model.load_weights(
-                [
-                    (
-                        "model.language_model.layers.0.input_layernorm.weight",
-                        before + 1,
-                    )
-                ]
-            )
+    with (
+        pytest.raises(RuntimeError, match="column-split copy"),
+        weight_update_session([model], require_complete=False, cpu_group=None),
+    ):
+        model.load_weights(
+            [
+                (
+                    "model.language_model.layers.0.input_layernorm.weight",
+                    before + 1,
+                )
+            ]
+        )
 
     assert torch.equal(norm, before)
     assert not model._weight_update_active

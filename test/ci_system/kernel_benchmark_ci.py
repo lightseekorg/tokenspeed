@@ -521,7 +521,7 @@ def compare_runs(
 
 
 def _comparison_counts(report: Mapping[str, Any]) -> dict[str, int]:
-    counts = {classification: 0 for classification in CLASSIFICATIONS}
+    counts = dict.fromkeys(CLASSIFICATIONS, 0)
     for comparison in report.get("comparisons", []):
         classification = comparison.get("classification")
         if classification in counts:
@@ -1118,7 +1118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args,
             revisions=(target_sha, merge_base_sha, candidate_sha),
         )
-    except Exception as exc:  # noqa: BLE001 - failures must become CI artifacts
+    except Exception as exc:
         report = _invalid_report(
             args=args,
             target_sha=target_sha,

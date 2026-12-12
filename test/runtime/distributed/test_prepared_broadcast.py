@@ -40,7 +40,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=90,
@@ -117,31 +117,33 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             torch.cuda.synchronize()
             return int(state.workspace[:8].view(torch.int64))
 
-        def broadcast(tensor: torch.Tensor, *, one_hop: bool) -> None:
+        def broadcast(comm_backend, tensor: torch.Tensor, *, one_hop: bool) -> None:
             expected = tensor.contiguous().clone()
             dist.broadcast(expected.view(torch.uint8), src=0)
             before = calls()
-            assert backend.broadcast_from_first_rank(tensor, group) == one_hop
+            assert comm_backend.broadcast_from_first_rank(tensor, group) == one_hop
             assert calls() == before + one_hop
             if one_hop:
                 assert torch.equal(tensor, expected)
 
         # Whole words that fit take the one-hop broadcast ...
         for words, seed in ((1, 10), (3, 20), (cap // 4, 30)):
-            broadcast(_bits(words, seed + rank, device), one_hop=True)
-        broadcast(_bits(32, 35 + rank, device).view(torch.int16), one_hop=True)
+            broadcast(backend, _bits(words, seed + rank, device), one_hop=True)
+        broadcast(backend, _bits(32, 35 + rank, device).view(torch.int16), one_hop=True)
         # ... unaligned and strided tensors are staged and land in place ...
         unaligned = torch.zeros(33, dtype=torch.int32, device=device)
         unaligned[1:] = _bits(32, 40 + rank, device)
-        broadcast(unaligned[1:], one_hop=True)
+        broadcast(backend, unaligned[1:], one_hop=True)
         assert int(unaligned[0]) == 0
         strided = torch.zeros(32, 2, dtype=torch.int32, device=device)
         strided[:, 0] = _bits(32, 50 + rank, device)
-        broadcast(strided[:, 0], one_hop=True)
+        broadcast(backend, strided[:, 0], one_hop=True)
         assert not strided[:, 1].any()
         # ... oversized calls and partial words keep the caller's broadcast.
-        broadcast(_bits(cap // 4 + 1, 60 + rank, device), one_hop=False)
-        broadcast(torch.zeros(6, dtype=torch.uint8, device=device), one_hop=False)
+        broadcast(backend, _bits(cap // 4 + 1, 60 + rank, device), one_hop=False)
+        broadcast(
+            backend, torch.zeros(6, dtype=torch.uint8, device=device), one_hop=False
+        )
 
         # The samplers' verify outputs: every rank ends with the first rank's pack.
         config = SamplingBackendConfig(

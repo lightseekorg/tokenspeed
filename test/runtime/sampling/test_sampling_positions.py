@@ -32,12 +32,20 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
-from tokenspeed_kernel.ops.sampling import prepare_sampling_offsets
+from tokenspeed_kernel.ops.sampling import prepare_sampling_offsets  # noqa: E402
 
-from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
-from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
-from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
+    SamplingBackendConfig,
+)
+from tokenspeed.runtime.sampling.backends.greedy import (  # noqa: E402
+    GreedySamplingBackend,
+)
+from tokenspeed.runtime.sampling.backends.triton import (  # noqa: E402
+    TritonSamplingBackend,
+)
+from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
+    SamplingBatchInfo,
+)
 
 
 @pytest.fixture(params=["cpu", "cuda"])

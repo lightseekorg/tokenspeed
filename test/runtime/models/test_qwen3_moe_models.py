@@ -15,20 +15,20 @@ from tokenspeed.runtime.utils.hf_transformers_utils import _CONFIG_REGISTRY, get
 
 
 def _tiny_qwen3_moe_config(**overrides) -> Qwen3MoeConfig:
-    fields = dict(
-        architectures=["Qwen3MoeForCausalLM"],
-        vocab_size=64,
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=1,
-        head_dim=8,
-        max_position_embeddings=128,
-        num_experts=4,
-        num_experts_per_tok=2,
-        moe_intermediate_size=8,
-    )
+    fields = {
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "vocab_size": 64,
+        "hidden_size": 16,
+        "intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 8,
+        "max_position_embeddings": 128,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 8,
+    }
     return Qwen3MoeConfig(**(fields | overrides))
 
 

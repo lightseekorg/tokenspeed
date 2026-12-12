@@ -340,7 +340,7 @@ def test_complete_loader_includes_native_vision_tensors() -> None:
     weights = _weights(model)
     loaded = model.load_weights(reversed(weights))
     assert loaded == set(dict(model.named_parameters()))
-    for name, parameter in model.visual.named_parameters():
+    for _, parameter in model.visual.named_parameters():
         torch.testing.assert_close(
             parameter, torch.ones_like(parameter), rtol=0, atol=0
         )

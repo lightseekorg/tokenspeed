@@ -155,7 +155,7 @@ def test_the_shards_are_every_requests_zigzag_segments(lengths, size):
         starts = [sum(lengths[:b]) for b in range(len(lengths))]
         assert plan.local_rows_per_request == tuple(
             sum(1 for row in expected[plan.rank] if s <= row < s + n)
-            for s, n in zip(starts, lengths)
+            for s, n in zip(starts, lengths, strict=True)
         )
         index = plan.local_index_of_row.tolist()
         assert [index[row] for row in expected[plan.rank]] == list(

@@ -18,7 +18,6 @@ import shlex
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import List, Optional
 
 from ci_system.ci_register import (
     CIRegistry,
@@ -61,9 +60,9 @@ class SuitePlan:
             counted before partitioning; None when they do not narrow the suite.
     """
 
-    tests: List[CIRegistry]
-    skipped: List[CIRegistry]
-    changed_selection: Optional[int]
+    tests: list[CIRegistry]
+    skipped: list[CIRegistry]
+    changed_selection: int | None
 
 
 def suite_argument_parser() -> argparse.ArgumentParser:
@@ -145,7 +144,7 @@ def suite_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def parse_suite_arguments(argv: List[str]) -> argparse.Namespace:
+def parse_suite_arguments(argv: list[str]) -> argparse.Namespace:
     """Parse and validate ``run_ci_suite.py`` arguments; exit on invalid ones."""
     parser = suite_argument_parser()
     args = parser.parse_args(argv)
@@ -186,7 +185,7 @@ def max_parallel_files(args: argparse.Namespace, runner_label: str) -> int:
     return args.max_parallel_files
 
 
-def suite_invocation(command: str) -> Optional[argparse.Namespace]:
+def suite_invocation(command: str) -> argparse.Namespace | None:
     """The arguments of ``command`` when it only runs ``run_ci_suite.py``.
 
     A command qualifies when it is ``python``/``python3`` running the script
@@ -209,12 +208,12 @@ def suite_invocation(command: str) -> Optional[argparse.Namespace]:
     return parse_suite_arguments(tokens[2:])
 
 
-def parse_changed_paths(text: str) -> List[str]:
+def parse_changed_paths(text: str) -> list[str]:
     """The changed paths CI lists in ``text``, one per line."""
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-def collect_runtime_tests(repo_root: Path) -> List[CIRegistry]:
+def collect_runtime_tests(repo_root: Path) -> list[CIRegistry]:
     """Every CI registration under ``test/runtime``, with absolute file names.
 
     Files without a registration are skipped with a warning.
@@ -233,8 +232,8 @@ def _repo_path(test: CIRegistry, repo_root: Path) -> str:
 
 
 def tests_reached(
-    registered: List[CIRegistry], changed_paths: List[str], repo_root: Path
-) -> Optional[set[str]]:
+    registered: list[CIRegistry], changed_paths: list[str], repo_root: Path
+) -> set[str] | None:
     """The repository paths of the ``registered`` files the changes reach.
 
     It is None when ``changed_paths`` is empty or a change can reach any test,
@@ -248,7 +247,7 @@ def tests_reached(
     return None if selected is None else set(selected)
 
 
-def _runner_label_skip_reason(test: CIRegistry, runner_label: str) -> Optional[str]:
+def _runner_label_skip_reason(test: CIRegistry, runner_label: str) -> str | None:
     """Return a non-None skip reason if `test` should be skipped on the
     runner identified by `runner_label`. None means the test is allowed.
     """
@@ -268,11 +267,11 @@ def _runner_label_skip_reason(test: CIRegistry, runner_label: str) -> Optional[s
 
 
 def filter_tests(
-    ci_tests: List[CIRegistry],
+    ci_tests: list[CIRegistry],
     device: DeviceBackend,
     suite: str,
     runner_label: str,
-) -> tuple[List[CIRegistry], List[CIRegistry]]:
+) -> tuple[list[CIRegistry], list[CIRegistry]]:
     """Filter tests by device backend, suite name, and runner label.
 
     Returns:
@@ -288,8 +287,8 @@ def filter_tests(
             f"Warning: Unknown suite {suite} for device {device.name}", file=sys.stderr
         )
 
-    enabled_tests: List[CIRegistry] = []
-    skipped_tests: List[CIRegistry] = []
+    enabled_tests: list[CIRegistry] = []
+    skipped_tests: list[CIRegistry] = []
     for t in ci_tests:
         if t.disabled is not None:
             skipped_tests.append(t)
@@ -307,10 +306,10 @@ def filter_tests(
 
 
 def plan_suite(
-    registered: List[CIRegistry],
+    registered: list[CIRegistry],
     args: argparse.Namespace,
     runner_label: str,
-    reached: Optional[set[str]],
+    reached: set[str] | None,
     repo_root: Path,
 ) -> SuitePlan:
     """The test files that the invocation with ``args`` runs.

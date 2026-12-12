@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sys
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest import mock
 
 import pytest
@@ -20,7 +21,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -44,7 +45,9 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa:
 from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
     drafter_accept_lengths,
 )
-from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
+    ForwardOutputLayout,
+)
 from tokenspeed.runtime.models.kimi_k3 import (  # noqa: E402
     KimiK3ForConditionalGeneration,
 )
@@ -97,7 +100,7 @@ def _head_layout(**overrides) -> SimpleNamespace:
     """The LM-head layout the factory compares between a target and the draft
     sharing its head (``_check_shared_head_layout``): the logits processor's
     group, width and attention-DP flag. Default: one replicated head."""
-    layout = dict(tp_group=None, tp_size=1, attn_tp_size=1, dp_lm_head_tp=False)
+    layout = {"tp_group": None, "tp_size": 1, "attn_tp_size": 1, "dp_lm_head_tp": False}
     layout.update(overrides)
     return SimpleNamespace(**layout)
 
@@ -447,7 +450,7 @@ STAGE_GROUP = (4, 5, 6, 7)
 class _RecordingRunner:
     """Stands in for ModelRunner: records what the factory asked to build."""
 
-    built: list[tuple[str, tuple[int, ...] | None, bool]] = []
+    built: ClassVar[list[tuple[str, tuple[int, ...] | None, bool]]] = []
 
     def __init__(
         self,

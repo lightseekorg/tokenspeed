@@ -148,7 +148,7 @@ def _time_us(fn, coordination, graphs, iters=200):
         graphs.append(cuda_graph)
         with torch.cuda.graph(cuda_graph):
             out = fn()
-    except Exception as exc:  # noqa: BLE001 -- reported on every rank below
+    except Exception as exc:
         error = exc
     failed = torch.tensor([int(error is not None)])
     dist.all_reduce(failed, group=coordination)
@@ -236,9 +236,17 @@ def _worker(rank, degree, rendezvous):
             expected = torch_dspark_block_greedy(base, anchors, embedding, projection)
             assert torch.equal(out.long(), expected), f"walk rows={rows} vs torch"
             walk_ref[rows] = out.clone()
-            walk_rccl_kernels |= _kernel_names(lambda: walk(local_base, anchors, out))
+            walk_rccl_kernels |= _kernel_names(
+                lambda local_base=local_base, anchors=anchors, out=out: walk(
+                    local_base, anchors, out
+                )
+            )
             walk_rccl_us[rows], graph, _ = _time_us(
-                lambda: walk(local_base, anchors, out), coordination, graphs
+                lambda local_base=local_base, anchors=anchors, out=out: walk(
+                    local_base, anchors, out
+                ),
+                coordination,
+                graphs,
             )
             replayed = _replayed(graph, out)
             assert torch.equal(replayed, walk_ref[rows]), f"walk rows={rows} replay"
@@ -248,9 +256,13 @@ def _worker(rank, degree, rendezvous):
             tokens = argmax(local_logits)
             assert torch.equal(tokens, torch.argmax(logits, dim=-1)), rows
             argmax_ref[rows] = tokens.clone()
-            argmax_rccl_kernels |= _kernel_names(lambda: argmax(local_logits))
+            argmax_rccl_kernels |= _kernel_names(
+                lambda local_logits=local_logits: argmax(local_logits)
+            )
             argmax_rccl_us[rows], graph, tokens = _time_us(
-                lambda: argmax(local_logits), coordination, graphs
+                lambda local_logits=local_logits: argmax(local_logits),
+                coordination,
+                graphs,
             )
             replayed = _replayed(graph, tokens)
             assert torch.equal(replayed, argmax_ref[rows]), f"argmax rows={rows}"
@@ -287,11 +299,19 @@ def _worker(rank, degree, rendezvous):
             torch.cuda.synchronize()
             assert int(exchange.state[0]) != epoch, f"walk rows={rows} skipped Iris"
             assert torch.equal(out, walk_ref[rows]), f"walk rows={rows} vs RCCL"
-            kernels = _kernel_names(lambda: walk(local_base, anchors, out))
+            kernels = _kernel_names(
+                lambda local_base=local_base, anchors=anchors, out=out: walk(
+                    local_base, anchors, out
+                )
+            )
             assert not any(map(_is_collective_library, kernels)), sorted(kernels)
             assert any("iris_pull_exchange" in name for name in kernels), kernels
             iris_us, graph, _ = _time_us(
-                lambda: walk(local_base, anchors, out), coordination, graphs
+                lambda local_base=local_base, anchors=anchors, out=out: walk(
+                    local_base, anchors, out
+                ),
+                coordination,
+                graphs,
             )
             replayed = _replayed(graph, out)
             assert torch.equal(replayed, walk_ref[rows]), f"walk rows={rows} replay"
@@ -306,11 +326,15 @@ def _worker(rank, degree, rendezvous):
             torch.cuda.synchronize()
             assert int(word_max.calls[0]) != calls, f"argmax rows={rows} skipped Iris"
             assert torch.equal(tokens, argmax_ref[rows]), f"argmax rows={rows}"
-            kernels = _kernel_names(lambda: argmax(local_logits))
+            kernels = _kernel_names(
+                lambda local_logits=local_logits: argmax(local_logits)
+            )
             assert not any(map(_is_collective_library, kernels)), sorted(kernels)
             assert any("iris_lamport_word_max" in name for name in kernels), kernels
             iris_us, graph, tokens = _time_us(
-                lambda: argmax(local_logits), coordination, graphs
+                lambda local_logits=local_logits: argmax(local_logits),
+                coordination,
+                graphs,
             )
             replayed = _replayed(graph, tokens)
             assert torch.equal(replayed, argmax_ref[rows]), f"argmax rows={rows} graph"

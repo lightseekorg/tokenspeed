@@ -242,7 +242,7 @@ def test_registered_vision_backend_preserves_rectangular_image_segments(
         assert bsz == len(lengths) and seq_len == max_seqlen == max(lengths)
         # Per-image SDPA keeps the reference reduction shapes and BF16 rounding.
         outputs = []
-        for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:]):
+        for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:], strict=True):
             output = torch.nn.functional.scaled_dot_product_attention(
                 q[start:end].transpose(0, 1).unsqueeze(0),
                 k[start:end].transpose(0, 1).unsqueeze(0),

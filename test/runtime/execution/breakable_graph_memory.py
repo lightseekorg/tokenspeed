@@ -247,10 +247,10 @@ def prefill_storage(saver):
             persistent.extend([ctx.gather_ids, ctx.query_shard.local_index_of_row])
         addresses = [tensor.data_ptr() for tensor in persistent]
 
-        def check(cycle):
+        def check(cycle, _contexts=contexts, _with_aux=with_aux):
             graph._input_embeds_buf.fill_(cycle)
             for (bucket, _), (capture, output) in graph._captures.items():
-                ctx = contexts[bucket]
+                ctx = _contexts[bucket]
                 with active_forward(ctx):
                     capture.replay(valid_rows=bucket)
                 expected = (
@@ -260,7 +260,7 @@ def prefill_storage(saver):
                     + ctx.gather_ids.cpu().sum()
                 ).expand(bucket, 16)
                 assert torch.equal(output.hidden_states.cpu(), expected)
-                if with_aux:
+                if _with_aux:
                     assert torch.equal(output.aux_hidden_states[0].cpu(), expected * 2)
 
         for cycle in range(3):

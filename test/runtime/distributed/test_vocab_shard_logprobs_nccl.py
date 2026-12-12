@@ -213,7 +213,7 @@ def _check(rank, world_size, device, group, **_):
                     results.append(_sample(backend, case, output, rows, device))
                 else:
                     results.append(_verify(backend, case, output, device))
-            for whole, shard in zip(*results):
+            for whole, shard in zip(*results, strict=True):
                 assert torch.equal(shard, whole), (step, masked)
 
 

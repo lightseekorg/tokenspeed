@@ -33,9 +33,9 @@ import torch.distributed as dist
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _TEST_DIR)  # ``ci_system``
 sys.path.insert(0, os.path.dirname(_TEST_DIR))  # ``test.runtime.*``
-from test.runtime.rank_workers_test_utils import RankWorkers
+from test.runtime.rank_workers_test_utils import RankWorkers  # noqa: E402
 
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=360, suite="runtime-2gpu", exclusive_group="process-groups")
 
@@ -144,7 +144,6 @@ def _check_column_projection(
     rank, world_size, device, parallel, config, input_size, output_size
 ):
     from tokenspeed_kernel.ops.communication.cute_dsl import (
-        create_fused_tp_column_projection_state,
         cute_dsl_fused_fp8_dp_column_linear,
     )
     from tokenspeed_kernel.ops.quantization import quantize_fp8
@@ -247,7 +246,7 @@ def _check_column_projection(
         x = torch.randn((counts[rank], input_size), device=device, dtype=torch.bfloat16)
         ctx = _context(rank, counts, counts)
         epoch = int(state.ready[0])
-        for left, right in zip(baseline, candidate):
+        for left, right in zip(baseline, candidate, strict=True):
             expected = left(x, ctx=ctx)[0]
             actual = right(x, ctx=ctx)[0]
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -680,14 +679,15 @@ def _check_row_projection(
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        for x, ctx in zip(xs, ctxs):
+        for x, ctx in zip(xs, ctxs, strict=True):
             candidate(x, ctx=ctx)
             fused(x, ctx)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with _capture_graph(graph, stream):
         outputs = [
-            (candidate(x, ctx=ctx)[0], fused(x, ctx)) for x, ctx in zip(xs, ctxs)
+            (candidate(x, ctx=ctx)[0], fused(x, ctx))
+            for x, ctx in zip(xs, ctxs, strict=True)
         ]
 
     # Reset after capture so replay itself crosses the 32-bit epoch boundary.
@@ -698,10 +698,10 @@ def _check_row_projection(
                 x.zero_()
             else:
                 x.copy_(torch.randn_like(x))
-        expected = [reference(x, ctx) for x, ctx in zip(xs, ctxs)]
+        expected = [reference(x, ctx) for x, ctx in zip(xs, ctxs, strict=True)]
         torch.cuda._sleep(100000 * ((rank + replay) % world_size))
         graph.replay()
-        for pair, ref in zip(outputs, expected):
+        for pair, ref in zip(outputs, expected, strict=True):
             for actual in pair:
                 torch.testing.assert_close(actual, ref, rtol=0, atol=0)
     graph.reset()
@@ -755,7 +755,7 @@ def _check_row_projection(
     )
     pairs = [quantized(counts) for counts in fp8_counts]
     contexts = [_context(rank, counts, counts) for counts in fp8_counts]
-    for (x, scale), ctx in zip(pairs, contexts):
+    for (x, scale), ctx in zip(pairs, contexts, strict=True):
         expected = reference(x, ctx, scale)
         destination = torch.full_like(expected, float("nan"))
         actual = candidate(x, scale=scale, ctx=ctx, out=destination)[0]
@@ -790,7 +790,7 @@ def _check_row_projection(
     with _capture_graph(graph, stream):
         fp8_outputs = [
             candidate(x, scale=scale, ctx=ctx)[0]
-            for (x, scale), ctx in zip(pairs[:-1], contexts[:-1])
+            for (x, scale), ctx in zip(pairs[:-1], contexts[:-1], strict=True)
         ]
         mixed_outputs = [
             (
@@ -798,27 +798,27 @@ def _check_row_projection(
                 candidate(pairs[i][0], scale=pairs[i][1], ctx=contexts[i])[0],
                 candidate(bf16_x, ctx=contexts[i])[0],
             )
-            for i, bf16_x in zip(mixed_indices, bf16_inputs)
+            for i, bf16_x in zip(mixed_indices, bf16_inputs, strict=True)
         ]
     for replay in range(3):
-        for counts, (x, scale) in zip(fp8_counts[:-1], pairs[:-1]):
+        for counts, (x, scale) in zip(fp8_counts[:-1], pairs[:-1], strict=True):
             new_x, new_scale = quantized(counts)
             x.copy_(new_x)
             scale.copy_(new_scale)
         expected = [
             reference(x, ctx, scale)
-            for (x, scale), ctx in zip(pairs[:-1], contexts[:-1])
+            for (x, scale), ctx in zip(pairs[:-1], contexts[:-1], strict=True)
         ]
         bf16_expected = [
             reference(bf16_x, contexts[i])
-            for i, bf16_x in zip(mixed_indices, bf16_inputs)
+            for i, bf16_x in zip(mixed_indices, bf16_inputs, strict=True)
         ]
         torch.cuda._sleep(100000 * ((rank + replay) % world_size))
         graph.replay()
-        for actual, ref in zip(fp8_outputs, expected):
+        for actual, ref in zip(fp8_outputs, expected, strict=True):
             torch.testing.assert_close(actual, ref, rtol=0, atol=0)
         for i, (bf16_output, same_bucket_fp8, same_bucket_bf16), ref in zip(
-            mixed_indices, mixed_outputs, bf16_expected
+            mixed_indices, mixed_outputs, bf16_expected, strict=True
         ):
             torch.testing.assert_close(bf16_output, ref, rtol=0, atol=0)
             torch.testing.assert_close(same_bucket_fp8, expected[i], rtol=0, atol=0)

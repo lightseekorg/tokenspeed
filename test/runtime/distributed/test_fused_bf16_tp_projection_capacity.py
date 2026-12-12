@@ -160,7 +160,7 @@ def _worker(rank, rendezvous):
         stream.wait_stream(torch.cuda.current_stream())
         retained = []
         with torch.cuda.stream(stream):
-            for case_index, (x, ctx) in enumerate(zip(inputs, contexts)):
+            for case_index, (x, ctx) in enumerate(zip(inputs, contexts, strict=True)):
                 expected = reference(x)
                 epoch = int(state.input_flags[0])
                 out = x.new_empty(caller_output_shape) if case_index == 0 else None
@@ -219,7 +219,9 @@ def _worker(rank, rendezvous):
                 torch.cuda.graph(graph, stream=stream),
             ):
                 outputs = []
-                for case_index, (x, ctx) in enumerate(zip(inputs[:-1], contexts[:-1])):
+                for case_index, (x, ctx) in enumerate(
+                    zip(inputs[:-1], contexts[:-1], strict=True)
+                ):
                     torch.cuda._sleep(25000 * ((rank + case_index) % world_size))
                     out = caller_outputs.get(case_index)
                     outputs.append(linear(x, ctx=ctx, out=out)[0])
@@ -238,12 +240,12 @@ def _worker(rank, rendezvous):
             epoch = int(state.input_flags[0])
             torch.cuda._sleep(25000 * ((rank + replay) % world_size))
             graph.replay()
-            for actual, ref in zip(outputs, expected):
+            for actual, ref in zip(outputs, expected, strict=True):
                 torch.testing.assert_close(actual, ref, rtol=0, atol=0)
             assert int(state.input_flags[0]) == epoch + len(outputs)
         graph.reset()
         release_dp_linear_communication(linear)
-        for actual, ref in retained + list(zip(outputs, expected)):
+        for actual, ref in retained + list(zip(outputs, expected, strict=True)):
             torch.testing.assert_close(actual, ref, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()

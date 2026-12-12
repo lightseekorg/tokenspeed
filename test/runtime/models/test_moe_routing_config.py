@@ -39,7 +39,7 @@ def _routing_configs(relpath: str) -> list[dict[str, ast.AST]]:
                     continue
                 entries = {
                     key.value: item
-                    for key, item in zip(value.keys, value.values)
+                    for key, item in zip(value.keys, value.values, strict=True)
                     if isinstance(key, ast.Constant) and isinstance(key.value, str)
                 }
                 configs.append(entries)

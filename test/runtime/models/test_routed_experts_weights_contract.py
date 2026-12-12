@@ -107,7 +107,7 @@ def test_gpt_oss_collects_every_layers_routed_weights_through_the_property():
     weights = model.routed_experts_weights_of_layer
     assert weights.keys() == slot_tensors.keys()
     for layer_id, tensors in weights.items():
-        assert all(t is s for t, s in zip(tensors, slot_tensors[layer_id]))
+        assert all(t is s for t, s in zip(tensors, slot_tensors[layer_id], strict=True))
     # The MoE block exposes the same accessor name as the other MoE models.
     block = gpt_oss.GptOssSparseMoeBlock.__new__(gpt_oss.GptOssSparseMoeBlock)
     torch.nn.Module.__init__(block)

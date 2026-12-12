@@ -213,7 +213,14 @@ def _worker(rank, rendezvous, runtime_kind):
                 drafter.finish_idle_forward(ctx)
             if rows:
 
-                def check_proposals():
+                def check_proposals(
+                    actual=actual,
+                    hidden_rows=hidden_rows,
+                    rows=rows,
+                    sampled=sampled,
+                    accepted=accepted,
+                    block_ids=block_ids,
+                ):
                     expected = torch.empty_like(actual)
                     first_query = 0 if runtime_kind == "dspark" else 1
                     proposal_hidden = hidden_rows[:, first_query:]

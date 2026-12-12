@@ -38,7 +38,7 @@ sys.path.insert(
     0,
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -126,9 +126,11 @@ def _contract(
     capacity: int = 64,
     page_bytes: int = 128,
     planes: tuple[CachePlaneLayout, ...] | None = None,
-    transfer_schema: CacheTransferSchema = CacheTransferSchema(),
+    transfer_schema: CacheTransferSchema | None = None,
     packing: int = 1,
 ) -> CacheTransferContract:
+    if transfer_schema is None:
+        transfer_schema = CacheTransferSchema()
     plan = CacheMemoryPlan(
         prefix_granularity=block_size,
         lcm_block_bytes=page_bytes,
@@ -323,10 +325,13 @@ def _recipe_contract(
     groups,
     *,
     q=128,
-    transfer_schema=CacheTransferSchema(),
+    transfer_schema=None,
     **solve,
 ):
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import pack
+
+    if transfer_schema is None:
+        transfer_schema = CacheTransferSchema()
 
     specs = tuple(spec for spec, _ in groups)
     plan = pack(
@@ -522,7 +527,7 @@ def test_cache_construction_resolves_draft_readiness_before_transfer():
         (("layer.0.kv",), ("layer.1.kv",)),
         (("layer.2.kv",), ("layer.3.kv",), ("layer.4.kv", "layer.5.kv")),
     )
-    for fields, steps in zip(resident, schedules):
+    for fields, steps in zip(resident, schedules, strict=True):
         physical_plan = SimpleNamespace(
             fields=[SimpleNamespace(field_id=field) for field in fields]
         )

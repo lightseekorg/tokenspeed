@@ -56,7 +56,7 @@ import torch.multiprocessing as mp
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=600, suite="runtime-2gpu", exclusive_group="process-groups")
 
@@ -319,10 +319,12 @@ def _assert_rows(world: _World, got, want, what: str) -> None:
         if len(got[layer_id]) != len(want[layer_id]):
             failure = f"layer {layer_id}: {len(got[layer_id])} loops"
             break
-        for loop, (pair, expected) in enumerate(zip(got[layer_id], want[layer_id])):
+        for loop, (pair, expected) in enumerate(
+            zip(got[layer_id], want[layer_id], strict=True)
+        ):
             if not all(
                 torch.equal(part.view(torch.int16), other.view(torch.int16))
-                for part, other in zip(pair, expected)
+                for part, other in zip(pair, expected, strict=True)
             ):
                 failure = f"layer {layer_id} loop {loop}: bytes differ"
                 break
@@ -1063,7 +1065,7 @@ def _case_late_release_flags(world: _World, transport):
         load.wait_stream(torch.cuda.current_stream())
         enqueued, gave_up = threading.Event(), threading.Event()
 
-        def release():
+        def release(enqueued=enqueued, gave_up=gave_up):
             if not enqueued.wait(60):
                 gave_up.set()
             with torch.cuda.device(world.device), torch.cuda.stream(load):
@@ -1208,9 +1210,8 @@ def _case_capture(world: _World):
         # thread_local: the NCCL watchdog thread queries events meanwhile.
         with torch.cuda.graph(
             torch.cuda.CUDAGraph(), stream=stream, capture_error_mode="thread_local"
-        ):
-            with pytest.raises(RuntimeError, match="launched under graph capture"):
-                list(_read(history, pool, layout, LATENT_LAYERS[-1]))
+        ), pytest.raises(RuntimeError, match="launched under graph capture"):
+            list(_read(history, pool, layout, LATENT_LAYERS[-1]))
         assert transport.state.epoch == epoch and not transport.holds(history)
 
         _prepare(history, layout)
@@ -1218,9 +1219,8 @@ def _case_capture(world: _World):
         next(reading)  # window 0 taken, the next launched: the last epoch
         with torch.cuda.graph(
             torch.cuda.CUDAGraph(), capture_error_mode="thread_local"
-        ):
-            with pytest.raises(RuntimeError, match="taken under graph capture"):
-                transport.taken(transport.state.epoch, history)
+        ), pytest.raises(RuntimeError, match="taken under graph capture"):
+            transport.taken(transport.state.epoch, history)
         # Resumed in a capture of its own stream, and in one on a stream of
         # the capture's own: either raises and leaves its windows in flight.
         for capture_stream in (stream, None):
@@ -1231,9 +1231,8 @@ def _case_capture(world: _World):
                 torch.cuda.CUDAGraph(),
                 stream=capture_stream,
                 capture_error_mode="thread_local",
-            ):
-                with pytest.raises(RuntimeError, match="under a graph capture"):
-                    next(reading)
+            ), pytest.raises(RuntimeError, match="under a graph capture"):
+                next(reading)
             assert transport.holds(history)
         _prepare(history, layout)
         assert not transport.holds(history)
@@ -1367,13 +1366,15 @@ def _case_failed_launch_or_drain_poisons(world: _World):
         if failing == "launch":
             gather = transport._gather
 
-            def gather_then_fail(*args):
+            def gather_then_fail(*args, gather=gather):
                 gather(*args)
                 raise RuntimeError("injected failure")
 
-            with patch.object(transport, "_gather", gather_then_fail):
-                with pytest.raises(RuntimeError, match="injected failure"):
-                    next(reading)
+            with (
+                patch.object(transport, "_gather", gather_then_fail),
+                pytest.raises(RuntimeError, match="injected failure"),
+            ):
+                next(reading)
         else:
             next(reading)  # window 0 taken, the next launched
             failed_wait = patch.object(
@@ -1469,7 +1470,7 @@ def _case_real_collectives_in_flight(world: _World, transport):
     readers = (_reader(world, layout, None), _reader(world, layout, transport))
     total = sum(range(1, len(group) + 1))
     loops = len(layout.chunks)
-    seen = {layer_id: 0 for layer_id in LATENT_LAYERS}
+    seen = dict.fromkeys(LATENT_LAYERS, 0)
     sizes = (16, 1024, 8192)
     overlaps, wrong = dict.fromkeys(sizes, 0), []
     current = {"fused": False}
@@ -1509,9 +1510,9 @@ def _case_real_collectives_in_flight(world: _World, transport):
                 wrong.append(tokens)
 
     for _ in range(3):
-        for fused, history in zip((False, True), readers):
+        for fused, history in zip((False, True), readers, strict=True):
             current["fused"] = fused
-            seen.update({layer_id: 0 for layer_id in LATENT_LAYERS})
+            seen.update(dict.fromkeys(LATENT_LAYERS, 0))
             got = _forward(history, pool, layout, between=all_reduces)
             _assert_rows(world, got, want, "reads with all-reduces in flight")
     _agree(world, f"wrong sums at {wrong}" if wrong else None, "the all-reduces")
@@ -1718,7 +1719,7 @@ def _trap_worker(
     try:
         history._launch(pool, layer_id, odd if case == "window" else 0)
         torch.cuda.synchronize()
-    except Exception:  # noqa: BLE001 - the trap surfaces as a CUDA error
+    except Exception:
         record = transport.state.read_error()
     with open(os.path.join(out, f"rank{rank}.json"), "w") as f:
         json.dump(record, f)

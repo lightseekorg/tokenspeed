@@ -104,7 +104,7 @@ def test_intermittent_stalls_only_block_synchronous_producers(
 
     def produce():
         for i in range(20):
-            root_logger.info(f"record {i}")
+            root_logger.info("record %d", i)
         done.set()
 
     producer = threading.Thread(target=produce)
@@ -151,7 +151,7 @@ def test_full_queue_drops_new_records_and_can_be_closed_while_full():
         stream.entered.get(timeout=5)
         with contextlib.redirect_stderr(NoFallback()):
             for i in range(100):
-                logger.info(f"queued {i}")
+                logger.info("queued %d", i)
         assert handler.queue.qsize() == 2
         assert handler.dropped_records == 98
         closer.start()
@@ -192,7 +192,7 @@ def test_reconfiguration_drains_old_records_and_preserves_exception_text(root_lo
     before, after = io.StringIO(), io.StringIO()
     configure(before, True)
     for i in range(50):
-        root_logger.info(f"before {i}")
+        root_logger.info("before %d", i)
     try:
         raise ValueError("example failure")
     except ValueError:
@@ -254,7 +254,7 @@ def test_periodic_slow_write_measurement(root_logger, enabled):
     started = time.monotonic()
     for i in range(40):
         before = time.monotonic()
-        root_logger.info(f"record {i}")
+        root_logger.info("record %d", i)
         latencies.append(time.monotonic() - before)
         time.sleep(0.001)
     producer_time = time.monotonic() - started

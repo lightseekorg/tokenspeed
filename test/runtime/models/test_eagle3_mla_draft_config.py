@@ -12,6 +12,8 @@ import sys
 import pytest
 import torch
 
+from tokenspeed.runtime.models import deepseek_v3 as dsv3
+
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -19,8 +21,6 @@ sys.path.insert(
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
-from tokenspeed.runtime.models import deepseek_v3 as dsv3
 
 
 class TestDraftRopeScalingTest:
@@ -93,7 +93,7 @@ class TestEmbedSharingTest:
     def test_mismatch_without_draft_weights_fails_loudly(self):
         draft = _Draft(embed_loaded=False)
         shard = torch.nn.Parameter(torch.ones(8, 8))
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             draft.set_embed_and_head(shard, None)
 
     def test_dummy_initialized_draft_keeps_its_embedding(self):

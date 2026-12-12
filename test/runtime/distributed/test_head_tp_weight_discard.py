@@ -102,7 +102,7 @@ def _worker():
         dist.barrier()
         saver.pause(tag="weights")
         saver.resume(tag="weights")
-        for state, (peers, control) in zip(states, before):
+        for state, (peers, control) in zip(states, before, strict=True):
             assert torch.equal(state.peers.cpu(), peers), "Discard lost peer addresses"
             assert torch.equal(
                 state.control.cpu(), control

@@ -32,7 +32,9 @@ from ci_system.ci_register import register_cuda_ci
 # CPU arithmetic, scheduled with the sampling regressions.
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
-from tokenspeed.runtime.sampling.diagnostics import gather_token_cumulative_probs
+from tokenspeed.runtime.sampling.diagnostics import (  # noqa: E402
+    gather_token_cumulative_probs,
+)
 
 
 def reference_cumulative_probs(logits, tokens):

@@ -209,11 +209,11 @@ def test_w8a16_explicit_unavailable_kernel_is_not_replaced():
     from tokenspeed_kernel.ops.gemm.w8a16 import plan_w8a16_fp8_block_mm
     from tokenspeed_kernel.selection import kernel_override
 
-    with kernel_override("gemm", "w8a16_fp8_block_mm", "missing_w8a16_test_kernel"):
-        with pytest.raises(NoKernelFoundError):
-            plan_w8a16_fp8_block_mm(
-                input_size=256, output_size=256, batch_invariant=False
-            )
+    with (
+        kernel_override("gemm", "w8a16_fp8_block_mm", "missing_w8a16_test_kernel"),
+        pytest.raises(NoKernelFoundError),
+    ):
+        plan_w8a16_fp8_block_mm(input_size=256, output_size=256, batch_invariant=False)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

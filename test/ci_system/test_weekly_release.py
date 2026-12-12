@@ -23,7 +23,7 @@ import hashlib
 import importlib.util
 import json
 import shutil
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -244,7 +244,7 @@ def test_metadata_updates_both_versions_and_keeps_kernel_boundary(
 
 def test_pypi_source_rejects_mixed_artifact_commits(release_module, monkeypatch):
     key = ec.generate_private_key(ec.SECP256R1())
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "fixture")])
     files = [
         {
@@ -357,6 +357,7 @@ def test_weekly_schedule_and_failure_resume_contract():
     for previous, stage in zip(
         ("plan", "amd", "kernel", "engine", "tokenspeed", "index", "docker"),
         ("amd", "kernel", "engine", "tokenspeed", "index", "docker", "release"),
+        strict=True,
     ):
         assert workflow["jobs"][stage]["needs"] == previous
     reusable = yaml.safe_load(
@@ -387,12 +388,11 @@ def test_weekly_schedule_and_failure_resume_contract():
 
 @pytest.fixture
 def publication_state(release_module):
-    versions = {
-        package: "0.1.4"
-        for package in (*release_module.PACKAGES.values(), "tokenspeed-mla")
-    }
+    versions = dict.fromkeys(
+        (*release_module.PACKAGES.values(), "tokenspeed-mla"), "0.1.4"
+    )
     stages = {stage: {"complete": True} for stage in release_module.STAGES[:-1]}
-    for stage, letter in zip(release_module.PACKAGES, "abdc"):
+    for stage, letter in zip(release_module.PACKAGES, "abdc", strict=True):
         stages[stage]["sha"] = letter * 40
     stages["docker"]["image"] = "lightseekorg/tokenspeed:0.1.4"
     runs = {}
@@ -670,7 +670,10 @@ def test_source_tree_check_catches_unreleased_changes(
     release_module, tmp_path, monkeypatch
 ):
     monkeypatch.chdir(tmp_path)
-    git = lambda *args: release_module.command("git", *args)
+
+    def git(*args):
+        return release_module.command("git", *args)
+
     git("init", "-q", "-b", "main")
     git("config", "user.name", "lightseek-bot")
     git("config", "user.email", release_module.IDENTITY)
@@ -741,9 +744,9 @@ def test_stable_index_retries_after_concurrent_nightly_push(
     real_command("git", "add", ".", cwd=writer)
     real_command("git", "commit", "-q", "-s", "-m", "fixture index", cwd=writer)
     real_command("git", "push", "origin", "HEAD:gh-pages", cwd=writer)
-    controller.state["versions"] = {
-        p: "0.1.4" for p in release_module.PACKAGES.values()
-    }
+    controller.state["versions"] = dict.fromkeys(
+        release_module.PACKAGES.values(), "0.1.4"
+    )
     controller.state["stages"].update(
         {s: {"sha": "a" * 40} for s in release_module.PACKAGES}
     )
@@ -1343,7 +1346,9 @@ def test_component_version_rerun_keeps_reservation(
 def test_stable_engine_requires_exact_pin_and_published_source(
     release_module, version_repository, monkeypatch
 ):
-    git = lambda *args: release_module.command("git", *args)
+    def git(*args):
+        return release_module.command("git", *args)
+
     versions = {
         p: release_module.read_version(p) for p in release_module.PACKAGES.values()
     }

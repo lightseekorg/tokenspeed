@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import os
 import subprocess
@@ -17,7 +18,7 @@ sys.path.insert(
     0,
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=1200,
@@ -126,7 +127,7 @@ class TestQwen35VlmE2E:
     def setup_class(cls):
         try:
             from tokenspeed_kernel.platform import current_platform
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             pytest.skip(f"TokenSpeed kernel deps unavailable: {exc}")
 
         if not current_platform().is_blackwell:
@@ -145,7 +146,7 @@ class TestQwen35VlmE2E:
                     else ""
                 )
                 _pytest_msg_3 = f"server did not become ready; log tail:\n{tail}"
-                assert False, _pytest_msg_3
+                raise AssertionError(_pytest_msg_3)
 
             payload = {
                 "model": SERVED_MODEL_NAME,
@@ -191,10 +192,8 @@ class TestQwen35VlmE2E:
             from tokenspeed.runtime.utils.process import kill_process_tree
 
             kill_process_tree(proc.pid)
-            try:
+            with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                pass
             proc._log_file.close()
             time.sleep(5)
 

@@ -6,16 +6,29 @@ To test a specific model:
 2. Run `ONLY_RUN=Qwen/Qwen3-0.6B python3 -m pytest test/runtime/models/test_generation_models.py::TestGenerationModels::test_others`
 """
 
+import dataclasses
+import multiprocessing as mp
 import os
-
-# CI Registration (parsed via AST, runtime no-op)
 import sys
 
 import pytest
+import torch
+from tokenspeed_kernel.platform import current_platform
 
+# CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
+# Add project root directory to path for importing test.runners
+sys.path.insert(
+    0,
+    os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    ),
+)
+from test.runners import DEFAULT_PROMPTS, RTRunner
+from test.test_utils import is_in_ci
+
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
@@ -28,25 +41,6 @@ register_cuda_ci(
     suite="runtime-2gpu",
     exclusive_gpu="starts an engine, which sizes its cache from device free memory",
 )
-
-import dataclasses
-import multiprocessing as mp
-import os
-import sys
-from typing import List
-
-import torch
-from tokenspeed_kernel.platform import current_platform
-
-# Add project root directory to path for importing test.runners
-sys.path.insert(
-    0,
-    os.path.dirname(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    ),
-)
-from test.runners import DEFAULT_PROMPTS, RTRunner
-from test.test_utils import is_in_ci
 
 
 def get_available_gpu_count() -> int:
@@ -155,7 +149,7 @@ class TestGenerationModels:
 
     def assert_close_logits_and_output_strs(
         self,
-        prompts: List[str],
+        prompts: list[str],
         model_case: ModelCase,
         torch_dtype: torch.dtype,
     ) -> None:
@@ -180,7 +174,7 @@ class TestGenerationModels:
                 print(f"\n{'='*60}", flush=True)
                 print(f"[RTRunner] model={model_path}", flush=True)
                 for i, (prompt, output) in enumerate(
-                    zip(prompts, rt_outputs.output_strs)
+                    zip(prompts, rt_outputs.output_strs, strict=True)
                 ):
                     print(
                         f"  [{i}] prompt: {prompt[:100]}{'...' if len(prompt) > 100 else ''}",
@@ -195,7 +189,7 @@ class TestGenerationModels:
             expected_by_prompt = {
                 q["messages"][0]["content"]: q["expected"] for q in QUALITY_CHECKS
             }
-            for prompt, output in zip(prompts, rt_outputs.output_strs):
+            for prompt, output in zip(prompts, rt_outputs.output_strs, strict=True):
                 expected = expected_by_prompt.get(prompt)
                 if expected is None:
                     continue

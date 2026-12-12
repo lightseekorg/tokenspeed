@@ -76,7 +76,7 @@ def _worker(rank, path):
         for failure in ("stream", "missing", "draft_missing"):
             models = [CollectiveModel(), CollectiveModel()]
 
-            def values(model_index):
+            def values(model_index, failure=failure):
                 yield "a", torch.ones(2)
                 if rank == 0 and model_index == (
                     1 if failure == "draft_missing" else 0

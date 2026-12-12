@@ -41,7 +41,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=120,
@@ -104,7 +104,7 @@ def _backend(
 
 
 def _sp(rid: str, vocab: int = VOCAB, **overrides) -> SamplingParams:
-    params = dict(temperature=1.0, top_k=-1, top_p=1.0)
+    params = {"temperature": 1.0, "top_k": -1, "top_p": 1.0}
     params.update(overrides)
     sp = SamplingParams(**params)
     sp.verify(vocab)

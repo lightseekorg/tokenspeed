@@ -28,7 +28,9 @@ pytestmark = pytest.mark.skipif(
     not torch.npu.is_available(), reason="requires Ascend NPU"
 )
 
-from tokenspeed.runtime.grammar.base_grammar_backend import get_apply_vocab_mask_func
+from tokenspeed.runtime.grammar.base_grammar_backend import (  # noqa: E402
+    get_apply_vocab_mask_func,
+)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])

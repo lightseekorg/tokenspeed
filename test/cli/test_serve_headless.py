@@ -32,7 +32,7 @@ import pytest
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(REPO_ROOT, "python"))
 
-from tokenspeed.cli._argsplit import split_headless_argv
+from tokenspeed.cli._argsplit import split_headless_argv  # noqa: E402
 
 HANDSHAKE = [
     "--data-parallel-address",

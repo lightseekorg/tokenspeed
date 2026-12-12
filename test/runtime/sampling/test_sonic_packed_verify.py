@@ -32,7 +32,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=90,
@@ -89,7 +89,7 @@ def _kernel_test_utils():
 
 
 def _sp(rid: str, vocab: int, **overrides) -> SamplingParams:
-    defaults = dict(temperature=1.0, top_k=-1, top_p=1.0)
+    defaults = {"temperature": 1.0, "top_k": -1, "top_p": 1.0}
     defaults.update(overrides)
     sp = SamplingParams(**defaults)
     sp.verify(vocab)

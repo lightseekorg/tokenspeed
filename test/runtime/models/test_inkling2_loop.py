@@ -664,7 +664,9 @@ def _checkpoint_weights(
         # Each tensor draws from its own name's stream.
         generator = torch.Generator().manual_seed(seed + sum(map(ord, name)) * 131)
         if name.endswith(".attn.qkvr.weight"):
-            for projection, size in zip(projections, (32, 16, 16, 8, 32, 4)):
+            for projection, size in zip(
+                projections, (32, 16, 16, 8, 32, 4), strict=True
+            ):
                 value = torch.randn((size, WIDTH), generator=generator) * 0.3
                 weights.append(
                     (name.replace(".qkvr.", f".{projection}."), value.bfloat16())
@@ -906,10 +908,10 @@ def _reference_forward(
                 streams, norms = streams * 3, norms * 3
             streams = tuple(
                 _ref_controller(layer.controllers[name], x, message(layer_id, name))
-                for name, x in zip(("attn", "k", "v"), streams)
+                for name, x in zip(("attn", "k", "v"), streams, strict=True)
             )
         attention = _attention_kernel(
-            tuple(_ref_norm(x, n.weight) for n, x in zip(norms, streams))
+            tuple(_ref_norm(x, n.weight) for n, x in zip(norms, streams, strict=True))
         )
         boundary = layer_id % block == 0
         if boundary:
@@ -1068,7 +1070,7 @@ def test_loop_forward_matches_the_reference(
     text = model.text_config
     passes = text.num_loop_passes
     assert len(taps) == len(expected_taps) == 8 + 4 * (passes - 1)
-    for visit, (got, want) in enumerate(zip(taps, expected_taps)):
+    for visit, (got, want) in enumerate(zip(taps, expected_taps, strict=True)):
         torch.testing.assert_close(
             got, want, atol=2e-2, rtol=2e-2, msg=f"visit {visit}"
         )
@@ -1141,7 +1143,7 @@ def test_decode_chain_mailbox_matches_the_all_reduce_path(
     ]
     assert not mailbox.slots
     assert len(taps) == len(expected_taps) == len(visit_ids)
-    for visit, (got, want) in enumerate(zip(taps, expected_taps)):
+    for visit, (got, want) in enumerate(zip(taps, expected_taps, strict=True)):
         assert torch.equal(got, want), visit
     assert torch.equal(output, expected)
 
@@ -1178,7 +1180,7 @@ def _state_case(core: range, num_layers: int, tokens: int):
 
 @pytest.mark.parametrize(
     "core,num_layers",
-    [(range(2, 6), 8), (range(0, 4), 6), (range(2, 4), 4), (range(4, 8), 8)],
+    [(range(2, 6), 8), (range(4), 6), (range(2, 4), 4), (range(4, 8), 8)],
 )
 @pytest.mark.parametrize("tokens", [3, 300])
 def test_state_rewinds_to_the_loop_entry_and_banks_each_pass(
@@ -1213,7 +1215,7 @@ def test_state_rewinds_to_the_loop_entry_and_banks_each_pass(
                 _block_attn_res([*ref.blocks, ref.partial], q) for q in query
             )
         assert len(mixtures) == len(expected)
-        for got, want in zip(mixtures, expected):
+        for got, want in zip(mixtures, expected, strict=True):
             assert got.dtype == torch.float32
             torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
         boundary = layer % 2 == 0
@@ -1399,7 +1401,9 @@ def test_gated_inputs_match_the_controllers_and_norms(device: str) -> None:
         expected = tuple(
             norm(x)
             for norm, x in zip(
-                norms[:count], messages.gate(1, first, inputs, controllers)
+                norms[:count],
+                messages.gate(1, first, inputs, controllers),
+                strict=True,
             )
         )
         actual = messages.gate_normalized(1, first, inputs, controllers, norms[:count])

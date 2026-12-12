@@ -129,7 +129,7 @@ def test_native_capture_selects_raw_entries_then_final_norm(
     assert [index for index, _ in sink.rows] == [0, 1, 2]
     assert all(
         torch.equal(recorded, expected)
-        for (_, recorded), expected in zip(sink.rows, taps)
+        for (_, recorded), expected in zip(sink.rows, taps, strict=True)
     )
 
 

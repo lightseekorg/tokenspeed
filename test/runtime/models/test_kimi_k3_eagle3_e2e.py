@@ -50,7 +50,7 @@ class TestKimiK3Eagle3E2E:
             except requests.RequestException:
                 pass
             time.sleep(5)
-        assert False, "K3 EAGLE3 server did not become ready"
+        raise AssertionError("K3 EAGLE3 server did not become ready")
 
     def test_k3_eagle3_accepts_nonzero_drafts(self):
         with tempfile.TemporaryDirectory(prefix="tokenspeed-k3-eagle3-") as temp_dir:

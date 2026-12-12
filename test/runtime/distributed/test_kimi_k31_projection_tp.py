@@ -34,7 +34,7 @@ import torch.multiprocessing as mp
 _TEST_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_TEST_DIR))
 sys.path.insert(0, str(_TEST_DIR.parent))
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=180, suite="runtime-2gpu", exclusive_group="process-groups")
 
@@ -210,9 +210,12 @@ def _worker(rank, size, rendezvous):
             )
         target = dict(attention.named_parameters())
         for name, source in whole.named_parameters():
-            if name == "fused_qkv_a_proj_with_mqa.weight" and qkv_parallel is not None:
-                target[name].weight_loader(target[name], source)
-            elif name == "o_proj.weight" and output_parallel is not None:
+            if (
+                name == "fused_qkv_a_proj_with_mqa.weight"
+                and qkv_parallel is not None
+                or name == "o_proj.weight"
+                and output_parallel is not None
+            ):
                 target[name].weight_loader(target[name], source)
             else:
                 target[name].copy_(source)

@@ -39,7 +39,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -223,13 +223,13 @@ class TestEagerPaddedRows:
     @pytest.mark.parametrize(
         "case",
         [
-            dict(row_tile=None),
+            {"row_tile": None},
             # A decode request in the batch.
-            dict(bs=2, num_extends=1),
-            dict(query_shard=object()),
-            dict(draft_narrowing=object()),
-            dict(multimodal=object()),
-            dict(kwargs={"input_embeds": torch.zeros(7500, 2)}),
+            {"bs": 2, "num_extends": 1},
+            {"query_shard": object()},
+            {"draft_narrowing": object()},
+            {"multimodal": object()},
+            {"kwargs": {"input_embeds": torch.zeros(7500, 2)}},
         ],
     )
     def test_only_plain_pure_extends_pad(self, case):

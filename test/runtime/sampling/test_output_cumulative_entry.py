@@ -31,11 +31,21 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
-from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
-from tokenspeed.runtime.grammar.base_grammar_backend import get_apply_vocab_mask_func
-from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
-from tokenspeed.runtime.sampling.diagnostics import sample_with_diagnostics
-from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
+    ForwardOutputLayout,
+)
+from tokenspeed.runtime.grammar.base_grammar_backend import (  # noqa: E402
+    get_apply_vocab_mask_func,
+)
+from tokenspeed.runtime.layers.logits_processor_output import (  # noqa: E402
+    LogitsProcessorOutput,
+)
+from tokenspeed.runtime.sampling.diagnostics import (  # noqa: E402
+    sample_with_diagnostics,
+)
+from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
+    SamplingBatchInfo,
+)
 
 
 class TorchCategoricalSampler:
