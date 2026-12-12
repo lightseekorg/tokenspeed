@@ -141,6 +141,26 @@ retained tail. The decode node lands the tail and never re-feeds. Even on one
 machine, let Mooncake pick an RDMA transport rather than forcing the intra-node
 NVLink one.
 
+### Ascend 950 decode
+
+For three proposals per request, use `--speculative-algorithm DSPARK`,
+`--speculative-num-steps 3` and `--speculative-num-draft-tokens 4`.
+Each step evaluates three draft rows and four target verification rows. The
+trained checkpoint block is the default when the widths are omitted.
+
+With the [Ascend decode wheels](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel-npu/README.md#deepseek-v41-on-ascend-950),
+`TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN=1` selects page-planar decode
+attention. It requires MXFP8 SWA, NVFP4 compressed KV, unsharded queries,
+head TP 1 and KV parallelism 1. `TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT=1`
+adds the native grouped output projection on a supported 32-core partition.
+Full and Reindex decode require DeepSelect with values and exclusive row ends.
+
+For accuracy runs, leave `TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE` unset
+to use the model's router. For balanced-routing throughput runs, set it to
+`1` and record both step time and accepted output tokens per step. Calculate
+output throughput from the accepted tokens in the timed window. Keep any
+rate extrapolated from an assumed acceptance in a separate column.
+
 ### Base logits and greedy block sampling
 
 Same-checkpoint DSpark computes its public FP32 base logits straight from the
@@ -251,12 +271,14 @@ workers.
 
 ### Ascend 950 sharing
 
-On Ascend 950 with DeepEP-Ascend, a single-node V4.1 engine can publish
-Engram row shards across its HCCL process group. For an eight-NPU engine,
-pass `--engram-group-size 8`. Each rank loads its checkpoint rows and
-publishes their FP8 data and scales in HBM. Forward fetches can read rows
-from any rank in the same scale-up domain. Restart the engine to replace
-these immutable weights.
+On Ascend 950 with DeepEP-Ascend, one engine can publish Engram row
+shards to its world HCCL group when all ranks share a scale-up domain.
+Set `--engram-group-size` to the engine world size (for example, 8 on
+one host or 64 across eight hosts in one domain). DeepEP checks the
+domain when the tables are published. Each rank loads its checkpoint
+rows and publishes their FP8 data and scales in HBM. Forward fetches
+can read rows from any rank. These weights stay mapped while peers
+serve. Restart the engine to replace them.
 
 Ascend 950 can also serve the Engram tables from host RAM. Use
 `--engram-host-table --engram-host-table-layout shared` and omit the HBM

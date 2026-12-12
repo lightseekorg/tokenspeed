@@ -28,8 +28,10 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-
-from .gumbel import _check_gumbel_pool_inputs, _gumbel_sample_stage2_kernel
+from tokenspeed_kernel.ops.sampling.triton.gumbel import (
+    _check_gumbel_pool_inputs,
+    _gumbel_sample_stage2_kernel,
+)
 
 _MIN_P_GUMBEL_BLOCK_SIZE = 1024
 _MIN_P_PARALLEL_BLOCK_SIZE = 1024

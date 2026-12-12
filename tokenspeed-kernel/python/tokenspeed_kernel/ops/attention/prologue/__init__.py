@@ -187,6 +187,7 @@ def gqa_prologue(
         "kv_format": cache.format.value,
         "kv_convert": cache.format is KVCacheFormat.NATIVE
         and cache.k_cache.dtype is not q.dtype,
+        "fp8_query": query_dtype != q.dtype,
         "mrope": rotary is not None and rotary.positions.ndim == 2,
         "partial_rotary": rotary is not None and rotary.rotary_dim != head_dim,
         "return_kv": return_kv,
@@ -497,5 +498,6 @@ __all__ = [
 
 
 # Backend registration (side-effect imports)
+import tokenspeed_kernel.ops.attention.prologue.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.composite  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.triton  # noqa: E402,F401

@@ -46,6 +46,8 @@ from tokenspeed_kernel.traits import COMBINE_ORDERS
 __all__ = [
     "try_router_gemm_nvfp4",
     "bf16_moe_routes",
+    "relu2_moe_routes",
+    "expert_norm_combine",
     "bf16_moe_routes_warmup",
     "gather_moe_routes",
     "moe_finalize_add_shared",
@@ -53,6 +55,7 @@ __all__ = [
     "ExpertDispatch",
     "EplbDispatch",
     "MegaMoEStagingBuffers",
+    "MaskedGateRouting",
     "dispatch_topk_ids",
     "record_expert_load",
     "validate_record_expert_load_inputs",
@@ -304,6 +307,20 @@ class ExpertDispatch:
     @property
     def max_replicas(self) -> int:
         return self.replicas.shape[1]
+
+
+@dataclass(frozen=True)
+class MaskedGateRouting:
+    """Live token rows for fused sqrt-softplus routing, with optional replica mapping.
+
+    A nonnegative random_rank selects native random routes for live rows.
+    With random_rank=None the router uses checkpoint scores. Both paths write
+    -1 IDs and zero weights for masked rows before dispatch.
+    """
+
+    valid_rows: torch.Tensor
+    random_rank: int | None
+    dispatch: ExpertDispatch | None
 
 
 @dataclass(frozen=True)
@@ -1472,7 +1489,8 @@ def moe_topk(
         prepared_routing: The experts' routing buffers (``moe_plan``'s
             ``prepare_routing``) for a fused router kernel to fill in the
             same launch. Only forwarded when given; kernels that cannot fill
-            them reject it.
+            them reject it. Fused sqrt-softplus accepts MaskedGateRouting to
+            mask inactive rows and optionally map selected IDs to physical slots.
         num_token_non_padded: Optional [1] INT32 device count of the leading
             rows biased sigmoid routing routes from router logits; later rows
             (a padded graph's filler) get ids -1 and weights 0.
@@ -1485,6 +1503,37 @@ def moe_topk(
         Weights and expert ids shaped [tokens, top_k], using the requested
         output dtypes, or the supplied out buffers.
     """
+    if isinstance(prepared_routing, MaskedGateRouting):
+        rows = prepared_routing.valid_rows
+        dispatch = prepared_routing.dispatch
+        if (
+            score_function != "sqrt_softplus"
+            or selection_method != "topk"
+            or router_logits is not None
+            or hidden_states is None
+            or gate_weight is None
+            or random_routing is not None
+            or rows.shape != hidden_states.shape[:1]
+            or rows.dtype != torch.bool
+            or rows.device != hidden_states.device
+            or not rows.is_contiguous()
+            or (
+                prepared_routing.random_rank is not None
+                and prepared_routing.random_rank < 0
+            )
+        ):
+            raise ValueError(
+                "Masked gate routing requires fused sqrt-softplus and one boolean per token"
+            )
+        if dispatch is not None and (
+            dispatch.replicas.shape[0] != gate_weight.shape[0]
+            or dispatch.max_replicas == 0
+            or dispatch.replicas.device != rows.device
+            or dispatch.num_replicas.device != rows.device
+        ):
+            raise ValueError(
+                "Gate dispatch requires colocated replica tables for every expert"
+            )
     if random_routing is not None:
         valid_rows, ep_rank = random_routing
         if (
@@ -1670,8 +1719,10 @@ def moe_topk(
 
     routing_kind = _routing_kind(correction_bias, hash_indices_table)
     per_token_bias = correction_bias is not None and correction_bias.ndim == 2
-    if prepared_routing is not None:
-        raise ValueError("only a fused sigmoid router top-k fills prepared routing")
+    if prepared_routing is not None and not isinstance(
+        prepared_routing, MaskedGateRouting
+    ):
+        raise ValueError("Unsupported prepared routing for sqrt-softplus")
     if fused:
         if per_token_bias:
             raise ValueError("fused router top-k does not accept per-token bias")
@@ -1689,7 +1740,7 @@ def moe_topk(
             topk_indices_dtype,
             override,
             solution,
-            None,
+            prepared_routing,
             image_bias,
             image_token_mask,
             out,
@@ -1796,6 +1847,11 @@ def _fused_router_topk(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route ``hidden_states`` with a fused router GEMM and top-k kernel."""
     routing_kind = _routing_kind(correction_bias, hash_indices_table)
+    features = frozenset()
+    if isinstance(prepared_routing, MaskedGateRouting):
+        features = frozenset({"masked_routing"})
+    elif random_routing is not None:
+        features = frozenset({"random_routing"})
     kernel, fused_traits = _router_topk_kernel(
         hidden_states,
         gate_weight,
@@ -1807,7 +1863,7 @@ def _fused_router_topk(
         has_image_bias=image_bias is not None,
         override=override,
         solution=solution,
-        random_routing=random_routing is not None,
+        features=features,
     )
     ShapeCapture.get().record(
         "moe", "router_topk", kernel.name, hidden_states.dtype, fused_traits
@@ -1863,7 +1919,7 @@ def _router_topk_kernel(
     has_image_bias: bool,
     override: str | None,
     solution: str | None,
-    random_routing: bool,
+    features: frozenset[str],
 ):
     traits = {
         "tokens": int(hidden_states.shape[0]),
@@ -1892,7 +1948,7 @@ def _router_topk_kernel(
             gate_weight=dense_tensor_format(gate_weight.dtype),
         ),
         traits=traits,
-        features=frozenset({"random_routing"}) if random_routing else frozenset(),
+        features=features,
         override=override,
         solution=solution,
     )
@@ -2124,6 +2180,142 @@ def _log_fp32_correction_bias_fallback(kernel_name: str) -> None:
         f"MoE kernel {kernel_name} cannot add the correction bias in FP32 while "
         "routing; layers that need it plan precomputed top-k"
     )
+
+
+def relu2_moe_routes(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_start: int,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    up_scale: torch.Tensor | None,
+    down_scale: torch.Tensor | None,
+    *,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return the unweighted squared-ReLU MLP result for every route.
+
+    The up projection rounds to BF16 before its positive part is squared in
+    FP32. The squared activation rounds back to BF16 for the down projection,
+    including when output_dtype is FP32.
+
+    Args:
+        x: Contiguous BF16 input [tokens, hidden].
+        topk_ids: Global expert IDs [tokens, top_k].
+        expert_start: First global expert owned on this EP rank.
+        up, down: Local BF16 weights [expert, input, output] or MXFP4
+            weights [expert, output, input / 2] with two elements per byte.
+        up_scale, down_scale: E8M0 bytes for each 32 input elements of MXFP4
+            weights. Both are absent for BF16.
+        output_dtype: BF16 for complete projections or FP32 for a TP reduction.
+
+    Returns:
+        Contiguous [tokens * top_k, hidden] projections. Nonlocal rows are zero.
+    """
+    if x.ndim != 2 or topk_ids.ndim != 2 or topk_ids.size(0) != x.size(0):
+        raise ValueError("Expected x [tokens, hidden] and topk_ids [tokens, top_k]")
+    if up.ndim != 3 or down.ndim != 3:
+        raise ValueError("Expert projection weights must be rank-three")
+    experts = up.size(0)
+    intermediate = up.size(1) if up_scale is not None else up.size(2)
+    hidden = x.size(1)
+    if experts < 1 or intermediate < 1 or hidden < 1 or topk_ids.size(1) < 1:
+        raise ValueError("Expert, model, and top-k dimensions must be positive")
+    if (up_scale is None) != (down_scale is None):
+        raise ValueError("Both MXFP4 projections require scales")
+    if up_scale is None:
+        up_shape = (experts, hidden, intermediate)
+        down_shape = (experts, intermediate, hidden)
+    else:
+        up_shape = (experts, intermediate, hidden // 2)
+        down_shape = (experts, hidden, intermediate // 2)
+    if up.shape != up_shape or down.shape != down_shape:
+        raise ValueError("Incompatible expert projection shapes")
+    if up_scale is not None and (
+        hidden % 32
+        or intermediate % 32
+        or up_scale.shape != (experts, intermediate, hidden // 32)
+        or down_scale.shape != (experts, hidden, intermediate // 32)
+    ):
+        raise ValueError("MXFP4 projections require one scale per 32 input elements")
+    dtype = torch.uint8 if up_scale is not None else torch.bfloat16
+    for weight in (up, down, up_scale, down_scale):
+        if weight is not None and (
+            weight.dtype != dtype
+            or not weight.is_contiguous()
+            or weight.device != x.device
+        ):
+            raise ValueError(
+                f"Expert weights and scales must be contiguous {dtype} tensors on {x.device}"
+            )
+    if (
+        not x.is_contiguous()
+        or topk_ids.device != x.device
+        or topk_ids.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError(
+            "Expert routes require contiguous input and same-device integer expert IDs"
+        )
+    if output_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("Expert projections must return BF16 or FP32")
+    kernel = select_kernel(
+        "moe", "relu2_routes", dense_format_signature(("x",), (x.dtype,))
+    )
+    return kernel(
+        x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
+    )
+
+
+def expert_norm_combine(
+    routes: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    scale: torch.Tensor,
+    expert_start: int,
+    eps: float,
+) -> torch.Tensor:
+    """Return the FP32 weighted sum of RMS-normalized expert rows.
+
+    Each route rounds to BF16 before RMS normalization and gain application
+    in FP32. The normalized row rounds to BF16 before its routing weight is
+    applied and the result is accumulated in FP32.
+
+    Args:
+        routes: Local down projections [tokens * top_k, hidden].
+        ids, weights: Global expert IDs and routing weights [tokens, top_k].
+        scale: Per-expert FP32 RMSNorm weights [local_experts, hidden].
+        expert_start: First global expert owned by this rank.
+        eps: Additive variance epsilon for RMS normalization.
+
+    Returns:
+        FP32 [tokens, hidden] sum for the local experts.
+    """
+    if (
+        ids.ndim != 2
+        or ids.shape != weights.shape
+        or scale.ndim != 2
+        or routes.shape != (ids.numel(), scale.size(1))
+    ):
+        raise ValueError("Incompatible expert norm or routing shapes")
+    if (
+        ids.dtype not in (torch.int32, torch.int64)
+        or scale.dtype != torch.float32
+        or weights.dtype not in (torch.bfloat16, torch.float32)
+    ):
+        raise TypeError(
+            "Expected integer IDs, float32 scales and BF16/FP32 route weights"
+        )
+    if not all(
+        t.device == routes.device and t.is_contiguous()
+        for t in (routes, ids, weights, scale)
+    ):
+        raise ValueError(
+            "Routed normalization requires contiguous tensors on the same device"
+        )
+    kernel = select_kernel(
+        "moe", "expert_norm_combine", dense_format_signature(("x",), (routes.dtype,))
+    )
+    return kernel(routes, ids, weights, scale, expert_start, eps)
 
 
 def bf16_moe_routes(
@@ -2667,6 +2859,11 @@ def moe_plan(
         "input_dtype": input_dtype,
         "features": features,
         "supports_valid_token_mask": "valid_token_mask" in apply_spec.features,
+        "decode_low_latency_rows": (
+            kernel.impl._tokenspeed_decode_low_latency_rows
+            if "decode_low_latency" in apply_spec.features
+            else None
+        ),
         "routed_fp8_input_buffers": "routed_fp8_input_buffers" in apply_spec.features,
         "weight_preprocessor": apply_spec.weight_preprocessor,
         "prepare_input_buffers": getattr(
@@ -3025,6 +3222,8 @@ def moe_apply(
         if _uses_all_to_all_ep(plan.get("a2a_backend"))
         else {}
     )
+    if plan.get("decode_low_latency_rows") is not None:
+        a2a_kwargs["low_latency"] = low_latency
     shared_tensors = (shared_input, shared_weight, shared_out)
     if any(value is not None for value in shared_tensors) and not all(
         value is not None for value in shared_tensors

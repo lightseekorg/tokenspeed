@@ -87,7 +87,10 @@ if platform.is_ascend_950 and has_optional_package("tile_kernels"):
     from tokenspeed_kernel.thirdparty.ascend.paged_history import (
         ascend_tile_load_global_histories,
     )
-    from tokenspeed_kernel.thirdparty.ascend.swa_prefill import ascend_swa_prefill
+    from tokenspeed_kernel.thirdparty.ascend.swa_prefill import (
+        ascend_swa_decode,
+        ascend_swa_prefill,
+    )
     from tokenspeed_kernel.thirdparty.ascend.tile_kernels import (
         ascend_tile_index_query_rope_quant,
     )
@@ -102,6 +105,17 @@ if platform.is_ascend_950 and has_optional_package("tile_kernels"):
         traits={"simd_input": frozenset({True})},
         priority=Priority.SPECIALIZED,
     )(ascend_swa_prefill)
+
+    register_kernel(
+        "attention",
+        "dsv41_swa_decode_rows",
+        name="ascend_tile_swa_decode_rows",
+        solution="tile_kernels",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
+        traits={"simd_input": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )(ascend_swa_decode)
 
     register_kernel(
         "attention",
@@ -125,7 +139,11 @@ if platform.is_ascend_950 and has_optional_package("tile_kernels"):
     )(ascend_tile_index_query_rope_quant)
 
 
-if platform.is_ascend_950 and has_optional_package("deep_gemm"):
+if (
+    platform.is_ascend_950
+    and has_optional_package("deep_gemm")
+    and has_optional_package("tile_kernels")
+):
     from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
         ascend_deep_gemm_dsv41_index_topk,
     )
@@ -957,7 +975,7 @@ def _warmup_hopper_indexer(heads: int, device: torch.device, enable_pdl: bool) -
     )
     # The selector compiles on first use, which cannot happen inside a capture:
     # compile every cluster variant of both selection capacities up front.
-    row_select.warmup((_ROW_CAPACITY, _BLOCK_CAPACITY), device)
+    row_select.warmup((_ROW_CAPACITY, _BLOCK_CAPACITY), device, enable_pdl=enable_pdl)
 
 
 def _hopper_api(queries):

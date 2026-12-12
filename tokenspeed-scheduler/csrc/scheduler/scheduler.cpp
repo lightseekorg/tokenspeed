@@ -1057,6 +1057,7 @@ bool Scheduler::belowPrefillWatermark() const {
 
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     ProfileSpan profile_span{"Scheduler::NextExecutionPlan"};
+    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
     std::vector<WriteBackOperation> write_back_operations = std::exchange(pending_write_back_operations_, {});
     // Dropping a finished request drops what it still holds elsewhere -- its
     // session's registration under its access epoch -- with it.

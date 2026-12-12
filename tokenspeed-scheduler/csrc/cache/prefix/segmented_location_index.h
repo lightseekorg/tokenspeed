@@ -75,6 +75,30 @@ public:
         PrefetchObject(segment->values[id % kSegmentSize]);
     }
 
+    // Visits contiguous non-null segment slices belonging to `lcm_block_id`,
+    // passing `(base_slot, slice_ptr, count)`. Stops early when `visit` returns
+    // false.
+    template <typename Visit>
+    bool ForEachParentSlice(std::int32_t lcm_block_id, const Visit& visit) const {
+        if (lcm_block_id <= 0 || lcm_block_id > parents_ || packing_ <= 0) return true;
+        const std::size_t base = static_cast<std::size_t>(lcm_block_id - 1) * static_cast<std::size_t>(packing_);
+        std::int32_t slot = 0;
+        while (slot < packing_) {
+            const std::size_t id = base + static_cast<std::size_t>(slot);
+            const std::size_t outer = id / (kSegmentSize * kDirectorySize);
+            const std::size_t seg_idx = (id / kSegmentSize) % kDirectorySize;
+            const std::size_t in_seg = id % kSegmentSize;
+            const std::int32_t chunk =
+                std::min<std::int32_t>(packing_ - slot, static_cast<std::int32_t>(kSegmentSize - in_seg));
+            if (outer < directories_.size() && directories_[outer] && directories_[outer]->segments[seg_idx]) {
+                const auto& values = directories_[outer]->segments[seg_idx]->values;
+                if (!visit(slot, values.data() + in_seg, chunk)) return false;
+            }
+            slot += chunk;
+        }
+        return true;
+    }
+
     void Set(CacheBlockLocation location, T value) {
         _assert(valid(location) && value != empty_, "a location index stores a live entry at a valid slot");
         const auto id = offset(location);

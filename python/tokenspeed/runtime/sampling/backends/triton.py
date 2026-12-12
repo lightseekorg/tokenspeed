@@ -653,19 +653,13 @@ class TritonSamplingBackend(SamplingBackend):
                 ids_shape, dtype=torch.int32, device=config.device
             )
 
-        # Block verification: the recorded draft q batch-ordered out of the
-        # pool-indexed RuntimeStates.draft_probs (the kernel reads [bs, N, V]
-        # contiguous rows), and the prefix and residual coins.
-        self._draft_probs_gather_buf: torch.Tensor | None = None
+        # Block verification: prefix and residual coins. The block verifier
+        # addresses pool-indexed RuntimeStates.draft_probs directly via
+        # req_pool_indices, avoiding a [bs, N, V] gather buffer and copy.
         self._block_coins: torch.Tensor | None = None
         self._block_final_coins: torch.Tensor | None = None
         if self._block_verify:
             max_n = config.max_draft_tokens_per_req
-            self._draft_probs_gather_buf = torch.empty(
-                (config.max_bs, max_n, vocab_size),
-                dtype=torch.float32,
-                device=config.device,
-            )
             self._block_coins = torch.empty(
                 (config.max_bs, max_n), dtype=torch.float32, device=config.device
             )
@@ -1265,21 +1259,18 @@ class TritonSamplingBackend(SamplingBackend):
         Writes the accepted prefix and the residual or bonus token in chain
         layout; ``accept_length`` counts the accepted drafts only.
         """
-        assert self._draft_probs_gather_buf is not None
         assert self._block_coins is not None and self._block_final_coins is not None
         bs, num_tokens_per_req = candidates.shape
-        gathered = self._draft_probs_gather_buf
+        expected_geometry = (num_tokens_per_req, self.config.vocab_size)
         if (
-            num_tokens_per_req != gathered.shape[1]
-            or draft_probs.shape[1:] != gathered.shape[1:]
+            draft_probs.ndim != 3
+            or num_tokens_per_req > self.config.max_draft_tokens_per_req
+            or tuple(draft_probs.shape[1:]) != expected_geometry
         ):
             raise RuntimeError(
                 f"draft_probs geometry {tuple(draft_probs.shape[1:])} / N="
-                f"{num_tokens_per_req} does not match the verify buffer "
-                f"{tuple(gathered.shape[1:])}"
+                f"{num_tokens_per_req} does not match expected {expected_geometry}"
             )
-        gathered = gathered[:bs]
-        torch.index_select(draft_probs, 0, req_pool_indices, out=gathered)
         row_pool = req_pool_indices.long().repeat_interleave(num_tokens_per_req)
         target_probs = block_target_probs(
             logits,
@@ -1305,7 +1296,8 @@ class TritonSamplingBackend(SamplingBackend):
             uniform_samples=coins,
             uniform_samples_for_final_sampling=final_coins,
             target_probs=target_probs,
-            draft_probs=gathered,
+            draft_probs=draft_probs,
+            draft_pool_indices=req_pool_indices,
             reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
         )
 

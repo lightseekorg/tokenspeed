@@ -96,6 +96,16 @@ public:
         return makeCandidate(group.Id(), groupRanking(group), entry.location, &entry.metadata);
     }
 
+    // Start each group's index traversal strictly after `epoch` (in O(log N)
+    // per group). Must be called on a fresh unaged traversal before Next().
+    void SeekAfterEpoch(std::uint64_t epoch) {
+        _assert(!next_cached_ && aging_.tree == nullptr, "SeekAfterEpoch requires a fresh unaged traversal");
+        for (GroupCursor& group : cursors_) {
+            _assert(!group.started && group.snapshots.empty(), "SeekAfterEpoch precedes candidate selection");
+            groups_[group.group_id].Index().SeekAfterEvictionEpoch(pool_, group.index_cursor, epoch);
+        }
+    }
+
     // Merge the caller's sorted request releases with the cache traversal.
     // Filters and selected-block membership are read for this call only.
     template <typename IsSelected>

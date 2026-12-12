@@ -270,6 +270,9 @@ already exist and be empty:
 - `run.json`, `engine-args.json`, `engines.json`, and `plan.json` for the declared
   experiment and engine registration.
 - `raw/` records with request IDs, input IDs, parameters, and native completions.
+  Binary fields use a tagged object such as `{"encoding":"hex","data":"00ff"}`.
+  An empty byte payload has an empty `data` string. Request timing retains
+  its nested clock and event fields.
 - `observations.jsonl` with every counted token, score, cumulative mass, client
   random number, quantile, and bin.
 - `report.json` with bin counts, inclusive tails, the familywise p-value,

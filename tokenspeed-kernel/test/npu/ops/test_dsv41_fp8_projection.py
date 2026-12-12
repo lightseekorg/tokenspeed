@@ -80,3 +80,51 @@ def test_grouped_fp8_projection_pair(tokens):
             actual.cpu(), expected[:, 1].flip(-1) * 0.5, rtol=0, atol=0
         )
         assert not storage[:, [0, -1]].cpu().any()
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+def test_fused_grouped_output_projection():
+    from tokenspeed_kernel.ops.gemm import plan_grouped_fp8_output_projection
+
+    groups, rank, width, hidden = 8, 1024, 4096, 5120
+    f8 = torch.float8_e4m3fn
+
+    def selector(rows, cols):
+        # Each weight row selects one column. Build the raw E4M3 bytes so that
+        # the check covers every group while keeping all accumulations exact.
+        data = torch.zeros(rows, cols, dtype=torch.uint8)
+        data[torch.arange(rows), (torch.arange(rows) * 17 + 31) % cols] = 0x38
+        return data.npu().view(f8)
+
+    a = selector(groups * rank, width).view(groups, rank, width)
+    b = selector(hidden, groups * rank)
+
+    def scales(shape):
+        raw = (torch.arange(shape[-1]) % 3 + 126).to(torch.uint8).expand(*shape)
+        return (
+            raw.contiguous()
+            .view(torch.int16)
+            .transpose(-1, -2)
+            .contiguous()
+            .npu()
+            .transpose(-1, -2)
+        )
+
+    sa = scales((groups, rank, width // 32))
+    sb = scales((hidden, groups * rank // 32))
+    plan = plan_grouped_fp8_output_projection(a, b)
+    assert plan is not None
+    for tokens in (1, 17, 256):
+        generator = torch.Generator().manual_seed(tokens)
+        x = (
+            torch.randint(-8, 9, (tokens, groups, width), generator=generator)
+            .bfloat16()
+            .npu()
+        )
+        codes, sx = quantize_grouped_fp8_projection_input(x)
+        sx = sx.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+        z, sz = grouped_fp8_projection_quantize_fp8(codes, sx, a, sa)
+        expected = fp8_projection(z, sz, b, sb, None)
+        actual = plan.kernel(codes, sx, a, sa, b, sb)
+        assert actual is not None
+        torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)

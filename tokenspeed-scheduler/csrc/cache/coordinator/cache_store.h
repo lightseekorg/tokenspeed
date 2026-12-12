@@ -43,6 +43,7 @@
 #include "cache/cache_group.h"
 #include "cache/coordinator/admission_types.h"
 #include "cache/coordinator/eviction_policy.h"
+#include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/group_geometry.h"
 #include "cache/core/active_parents.h"
 #include "cache/core/block_pool.h"
@@ -116,6 +117,7 @@ public:
         eviction_config_ = std::move(config);
         checkpoints_.SetGdsEnabled(UsesGds());
         checkpoints_.SetRecoveryIndex(UsesGds() ? &recovery_index_ : nullptr);
+        initGdsRanker();
     }
     GdsEvictionStats GdsStats() const {
         auto stats = gds_stats_;
@@ -151,6 +153,24 @@ public:
     bool WritesBackEvictions() const { return write_back_evictions_; }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
     const RecoveryIndex& RecoveryDependencies() const { return recovery_index_; }
+    GdsRankWorker* GdsRanker() const noexcept { return gds_ranker_.get(); }
+
+    class GdsPlanningRoundGuard {
+    public:
+        explicit GdsPlanningRoundGuard(GdsRankWorker* ranker) noexcept : ranker_{ranker} {
+            if (ranker_) ranker_->BeginRound();
+        }
+        ~GdsPlanningRoundGuard() {
+            if (ranker_) ranker_->EndRound();
+        }
+        GdsPlanningRoundGuard(const GdsPlanningRoundGuard&) = delete;
+        GdsPlanningRoundGuard& operator=(const GdsPlanningRoundGuard&) = delete;
+
+    private:
+        GdsRankWorker* ranker_{nullptr};
+    };
+
+    GdsPlanningRoundGuard BeginGdsPlanningRound() const noexcept { return GdsPlanningRoundGuard{gds_ranker_.get()}; }
 
     std::vector<CacheGroup>& Groups() { return groups_; }
     const std::vector<CacheGroup>& Groups() const { return groups_; }
@@ -288,6 +308,12 @@ public:
     // group, including State; replayable groups publish no entries.
     enum class BoundaryResidency { kNone, kPartial, kComplete };
     BoundaryResidency DeviceBoundaryResidency(const CacheKey& boundary, std::int32_t tail_tokens) const;
+    // O(1) equivalent of `DeviceBoundaryResidency(...) == kComplete` when the
+    // caller already holds `node`.
+    bool DeviceBoundaryComplete(const BoundaryTree::Node& node) const {
+        const std::int32_t cached = node.Entries(BoundaryTree::kDevice);
+        return cached > 0 && cached == NumBoundaryKeys(node.tail_tokens);
+    }
     // The pool of a tier.
     template <CacheTier Tier>
     const BlockPool& TierPool() const {
@@ -339,16 +365,50 @@ public:
     // Recorded write-back identities, maintained by PendingHostStore. They
     // protect a pending recovery route but are never readable Host hits.
     const std::unordered_set<CacheKey, CacheKeyHash>& PendingHostKeys() const { return pending_host_keys_; }
+    std::uint64_t PendingHostKeySettlements() const noexcept { return pending_host_key_settlements_; }
 
     bool HasReservedHostKey(const CacheKey& key) const { return reserved_host_keys_.contains(key); }
+
+    // Configures the boundary-token threshold used to distinguish Host inserts
+    // and reuses that may qualify for Disk cleaning from short-prompt churn.
+    void ConfigureDiskCleaningAdmission(std::int32_t min_clean_tokens) {
+        disk_cleaning_min_tokens_ = min_clean_tokens;
+        if (host_pool_ != nullptr) {
+            for (CacheGroup& group : groups_) {
+                group.Index().SetCleaningMinTokens(*host_pool_, min_clean_tokens);
+            }
+        }
+    }
+    bool CouldAdmitForDiskCleaning(const BoundaryTree::Node* node, std::int32_t logical_block_index,
+                                   std::uint32_t group_id) const {
+        if (disk_cleaning_min_tokens_ <= 0) return true;
+        std::int64_t branch_tokens = node != nullptr ? node->boundary_tokens : 0;
+        if (branch_tokens <= 0 && logical_block_index >= 0) {
+            const std::int32_t group_granularity = groups_[group_id].Spec().block_granularity;
+            const std::int64_t span = group_granularity > 0 ? group_granularity : prefix_granularity_;
+            branch_tokens = (static_cast<std::int64_t>(logical_block_index) + 1) * span;
+        }
+        return branch_tokens <= 0 || branch_tokens >= disk_cleaning_min_tokens_;
+    }
+    void NoteQualifyingHostInsert() noexcept { ++qualifying_host_inserts_; }
+    void NoteRepairHostInsert() noexcept { ++repair_host_inserts_; }
+    std::uint64_t QualifyingHostInserts() const noexcept { return qualifying_host_inserts_; }
+    std::uint64_t RepairHostInserts() const noexcept { return repair_host_inserts_; }
 
     // Drops every group, and with them the index entries holding the trees'
     // nodes, while whoever their entries point at still exists.
     void ClearGroups() {
+        // Shut down the async ranker first so tearing down checkpoints/groups
+        // never pushes into a dying worker or races with background reads.
+        checkpoints_.SetGdsRanker(nullptr);
+        if (gds_ranker_) {
+            gds_ranker_->Shutdown();
+        }
         // Stop dependency observers before destroying matchers/geometry that
         // their callbacks read. Entry RAII still releases residency afterward.
         checkpoints_.Clear();
         groups_.clear();
+        gds_ranker_.reset();
     }
 
 private:
@@ -362,6 +422,7 @@ private:
         std::int32_t num_state_groups{0};
     };
     static GroupMetadata buildGroupMetadata(std::span<const CacheGroup> groups, std::int32_t prefix_granularity);
+    void initGdsRanker();
 
     // Reuse the caller's key storage and expand only the selected groups.
     template <typename GroupRange, typename Visit>
@@ -390,6 +451,7 @@ private:
 
     friend class CacheEvictor;
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
+    std::uint64_t pending_host_key_settlements_{0};
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
     GdsEvictionStats gds_stats_;
     bool write_back_evictions_;
@@ -407,7 +469,11 @@ private:
     std::vector<CacheGroup> groups_;
     const GroupMetadata metadata_;
     ActiveParents active_parents_;
+    std::unique_ptr<GdsRankWorker> gds_ranker_;
     CacheMutationSink mutation_sink_;
+    std::int32_t disk_cleaning_min_tokens_{0};
+    std::uint64_t qualifying_host_inserts_{0};
+    std::uint64_t repair_host_inserts_{0};
 };
 
 }  // namespace tokenspeed

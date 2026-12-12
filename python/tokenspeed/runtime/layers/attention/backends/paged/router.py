@@ -965,7 +965,7 @@ class CacheGroupRouter(AttentionBackend):
         if out.dtype != GROUP_WRITE_SLOT_DTYPE:
             raise ValueError("draft write slots require an int64 destination")
         view = self.draft_history_view()
-        if view.table.is_cuda:
+        if view.table.is_cuda or view.table.device.type == "npu":
             from tokenspeed.runtime.execution.cache_loc_kernel import (
                 compute_out_cache_loc_uniform,
             )

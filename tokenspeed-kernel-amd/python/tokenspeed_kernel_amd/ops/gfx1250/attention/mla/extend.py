@@ -316,7 +316,6 @@ def gluon_mla_extend_gfx1250(
 
     offs_q_m_qk = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, cfg.QK_WMMA_LAYOUT))
     query_pos_qk = q_block_local_idx * BLOCK_Q + offs_q_m_qk // cfg.NUM_QUERIES_PER_KV
-    # query_offset_0_qk = cur_batch_in_all_start_index + query_pos_qk
     query_offset_1_qk = (
         kv_head_idx * cfg.NUM_QUERIES_PER_KV
         + head_offset

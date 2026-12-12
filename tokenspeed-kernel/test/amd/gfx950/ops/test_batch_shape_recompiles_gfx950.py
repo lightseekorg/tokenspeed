@@ -884,6 +884,7 @@ def test_dsa_decode_scorer_table_width():
             q_len_per_req=1,
             BLOCK_N=64,
             BLOCK_D=64,
+            ENABLE_PDL=False,
             num_warps=4,
             num_stages=1,
             grid=(1,),

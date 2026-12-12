@@ -212,6 +212,12 @@ class CachePoolBinding:
         """The nodes this one composes (graph support, pointer walk, binding); leaves: ()."""
         return ()
 
+    def replay_retirement_enabled(self) -> bool:
+        """Whether the host must order request-exit replay before cache reuse."""
+        return any(
+            backend.replay_retirement_enabled() for backend in self.child_backends()
+        )
+
     def prepare_pending_recurrent_state(
         self, slots: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool
     ) -> None:
@@ -234,11 +240,6 @@ class CachePoolBinding:
         """Replay unique device slots, or all rows when slots is None."""
         for backend in self.child_backends():
             backend.materialize_recurrent_state(slots)
-
-    def discard_recurrent_state(self, slots: torch.Tensor) -> None:
-        """Retire pending replay for unique device slots without writing state."""
-        for backend in self.child_backends():
-            backend.discard_recurrent_state(slots)
 
     def fixed_workspace_bytes(self) -> int:
         """Return recipe-reserved workspace bytes, excluding the shared arena.
@@ -701,6 +702,18 @@ class AttentionBackend(CachePoolBinding, ABC):
     # ------------------------------------------------------------------
     # Metadata (docs/design/unified_path.md)
     # ------------------------------------------------------------------
+
+    def decode_graph_capture_variants(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> tuple[str, ...]:
+        """Declare graph names, excluding query packing."""
+        return (variant,)
+
+    def decode_graph_replay_variant(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> str:
+        """Select a captured graph after refreshing this step's host metadata."""
+        return variant
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
         """Allocate the persistent decode buffers, sized by ``max_bs`` (the

@@ -32,7 +32,7 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 
 
 @gluon.jit
@@ -43,15 +43,15 @@ def _relaxed_refill_probe(src, out):
     cols = gl.arange(0, 64, layout=gl.SliceLayout(0, layout))
     offsets = rows[:, None] * 64 + cols[None, :]
     smem = gl.allocate_shared_memory(gl.float16, [32, 64], shared)
-    cdna4_async_copy.buffer_load_to_shared(smem, src, offsets)
-    cdna4_async_copy.commit_group()
-    cdna4_async_copy.wait_group(0)
-    first = cdna4_async_copy.load_shared_relaxed(smem, layout)
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(smem, src, offsets)
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.wait_group(0)
+    first = gl.amd.cdna4.async_copy.load_shared_relaxed(smem, layout)
     # Refill the slot every wave just read: a write-after-read across waves.
-    cdna4_async_copy.buffer_load_to_shared(smem, src, offsets + 32 * 64)
-    cdna4_async_copy.commit_group()
-    cdna4_async_copy.wait_group(0)
-    second = cdna4_async_copy.load_shared_relaxed(smem, layout)
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(smem, src, offsets + 32 * 64)
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.wait_group(0)
+    second = gl.amd.cdna4.async_copy.load_shared_relaxed(smem, layout)
     gl.store(out + offsets, first + second)
 
 
