@@ -44,10 +44,8 @@ then runs the group's routes 16 at a time against them. Nothing reuses the
 decode stages' weights, so they load them non-temporally (``.cg``).
 ``..._decode_stage1`` does the same for the gate/up GEMM where a wave's
 fragments over the whole hidden width fit its registers (a tile's
-activations staged in LDS that the waves share): always up to
-``_DECODE_RESIDENT_MAX_HIDDEN``, and up to
-``_DECODE_WIDE_RESIDENT_MAX_HIDDEN`` (one wave a SIMD) for the route sets of
-``_wide_resident_stage1``. Other route sets stream their weights through
+activations staged in LDS that the waves share), for the route sets
+``_decode_config`` picks; other route sets stream their weights through
 the 16-route block stage 1 instead. Larger sets (prefill)
 run a block-tiled gate/up GEMM whose 32- or 64-route blocks share
 activations through LDS, and a down GEMM that holds 512 W2 columns in
@@ -2515,11 +2513,10 @@ _DECODE_CONFIG = _A4W4DecodeConfig(True, 64, 4, 0, 128, 4, "")
 # 160 at H 2560. Up to this width every decode route set runs the resident
 # stage 1.
 _DECODE_RESIDENT_MAX_HIDDEN = 3072
-# 256 VGPRs at GLM-5.3-Flash's 4096 still fit one wave a SIMD without
-# spills (380 in all); 384 at GLM-5.3's 6144 spill, and there the resident
-# stage 1 ran slower than streaming 16-route blocks. Up to this width the
-# resident stage 1 serves the route sets of _wide_resident_stage1 (half-width
-# tiles measured as fast as 64-column ones); past it stage 1 streams.
+# At H 4096 (256 VGPRs) a resident wave still fits one a SIMD without
+# spills; at 6144 it spills and streaming wins. Up to this width the
+# resident stage 1 serves the route sets of _wide_resident_stage1; past it
+# stage 1 streams.
 _DECODE_WIDE_RESIDENT_MAX_HIDDEN = 4096
 _DECODE_WIDE_RESIDENT_CONFIG = _A4W4DecodeConfig(True, 32, 2, 0, 128, 4, "")
 # The SIMDs of a compute unit, each running one resident stage-1 wave.
@@ -2528,11 +2525,7 @@ _SIMDS_PER_CU = 4
 # beats the streamed one again (see _wide_resident_stage1).
 _WIDE_RESIDENT_MIN_ROUTES_PER_EXPERT = 2
 # With the resident stage 1 of the widths above, routes per expert up to
-# which the decode stages beat the block stages. GLM-5.3-Flash (288 experts)
-# on routing recorded from AgentX traffic, TP4 and TP8, with and without the
-# shared expert: 2-9% faster through 384 rows (10.7 routes an expert), 0-3%
-# at 448 (12.4), 1.5% faster to 1.2% slower at 512 (14.2); on uniform
-# routing at most 1% slower through 448 rows and up to 5% slower at 512.
+# which the decode stages beat the block stages (measured on real routing).
 _DECODE_WIDE_MAX_ROUTES_PER_EXPERT = 12
 # Streaming stage 1: route sets this small hit too few experts to fill the
 # GPU with 64-column tiles; half-width tiles double the programs and a
@@ -2571,11 +2564,6 @@ def _wide_resident_stage1(
     keeps several waves a SIMD, wins until experts average
     ``_WIDE_RESIDENT_MIN_ROUTES_PER_EXPERT`` routes and the resident stage 1
     reads each popular expert's weights once for all its tiles.
-    GLM-5.3-Flash (288 experts, 256 CUs) on routing recorded from AgentX
-    traffic: the resident stage 1 is 3-6% faster through 4 rows at TP4
-    (I 512) and 8 rows at TP8 (I 256), the streamed one 5-6% faster at 8-32
-    rows (TP4) and 1-6% at 12-64 rows (TP8), and the resident one again up
-    to 9% faster from 72 rows (within 0.5% at 96-128 rows at TP8).
     """
     num_groups = min(num_routes, num_experts)
     if num_groups * (inter // 16) <= _SIMDS_PER_CU * num_cus:

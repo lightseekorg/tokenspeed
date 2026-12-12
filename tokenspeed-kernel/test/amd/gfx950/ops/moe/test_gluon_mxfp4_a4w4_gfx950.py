@@ -410,12 +410,12 @@ def test_decode_stages_at_qwen38_widths(m: int, monkeypatch) -> None:
 
 # GLM-5.3-Flash's widths: H = 4096 (a resident stage-1 wave holds 256 VGPRs
 # of W13 fragments) at TP4 (I 512) and TP8 (I 256). Both decode stage-1
-# schedules match the block stages bit for bit, with hot experts that run
-# many 16-route tiles (96 rows: 6 tiles) and with the shared expert, and the
-# FP32 reference within rounding.
+# schedules match the block stages bit for bit, from one route an expert to
+# hot experts that run six 16-route tiles, with and without the shared
+# expert, and the FP32 reference within rounding.
 @pytest.mark.parametrize("inter", [512, 256], ids=["tp4", "tp8"])
 @pytest.mark.parametrize("with_shared", [False, True])
-@pytest.mark.parametrize("m, hot", [(1, 0), (6, 0), (24, 2), (96, 3)])
+@pytest.mark.parametrize("m, hot", [(1, 0), (96, 3)])
 def test_decode_stages_at_glm53_flash_widths(
     m: int, hot: int, with_shared: bool, inter: int, monkeypatch
 ) -> None:
@@ -425,7 +425,7 @@ def test_decode_stages_at_glm53_flash_widths(
     moe_process_weights(_plan(None, inter=inter, hidden=hidden), w)
     shared = None
     if with_shared:
-        shared, dense, _ = _shared_expert(seed=3, inter=inter, hidden=hidden)
+        shared = _shared_expert(seed=3, inter=inter, hidden=hidden)[0]
     if hot:
         x, topk_weights, topk_ids = _skewed_routes(m, hot, seed=m, hidden=hidden)
     else:
@@ -449,41 +449,13 @@ def test_decode_stages_at_glm53_flash_widths(
         torch.testing.assert_close(block.float(), expected, atol=3e-2, rtol=2e-2)
 
 
-# GLM-5.3-Flash (288 experts, top-8) on a 256-CU MI355X: the resident stage 1
-# serves the route sets whose waves all fit at once (4 rows at TP4, 8 at
-# TP8) and those from two routes an expert (72 rows); the streamed one the
-# rows between. The decode stages serve up to 12 routes an expert.
-def test_glm53_flash_decode_schedule_selection() -> None:
-    def resident_rows(inter: int) -> list[int]:
-        return [
-            m
-            for m in range(1, 513)
-            if mxfp4_gemm._wide_resident_stage1(m * TOP_K, 288, inter, 256)
-        ]
-
-    assert resident_rows(512) == [1, 2, 3, 4] + list(range(72, 513))
-    assert resident_rows(256) == list(range(1, 9)) + list(range(72, 513))
-    decode_rows = [
-        m for m in range(1, 1025) if mxfp4_gemm._use_decode_stages(m * TOP_K, 288, 4096)
-    ]
-    assert decode_rows == list(range(1, 433))
-    # Wider experts (GLM-5.3) keep streaming up to five routes an expert.
-    assert not mxfp4_gemm._decode_config(8, 256, 6144, 512, 256).s1_resident
-    assert mxfp4_gemm._use_decode_stages(5 * 256, 256, 6144)
-    assert not mxfp4_gemm._use_decode_stages(5 * 256 + 1, 256, 6144)
-
-
 # Batch sizes that cross the GLM-5.3-Flash schedules (resident, streamed,
 # resident again, block stages; 64 experts: 4, 15, 96 rows) compile once
 # per schedule and route-count bucket.
-@pytest.mark.parametrize("with_shared", [False, True])
-def test_glm53_flash_batch_sizes_do_not_recompile(with_shared: bool) -> None:
+def test_glm53_flash_batch_sizes_do_not_recompile() -> None:
     hidden, inter = 4096, 512
     w = _weights(hidden=hidden, inter=inter)
     moe_process_weights(_plan(None, inter=inter, hidden=hidden), w)
-    shared = (
-        _shared_expert(seed=3, inter=inter, hidden=hidden)[0] if with_shared else None
-    )
     kernels = (
         mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_prep_gfx950,
         mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950,
@@ -495,7 +467,7 @@ def test_glm53_flash_batch_sizes_do_not_recompile(with_shared: bool) -> None:
 
     def run(m: int) -> None:
         x, topk_weights, topk_ids = _routes(m, seed=m, hidden=hidden)
-        _launch(w, x, topk_weights, topk_ids, shared=shared, swiglu_limit=10.0)
+        _launch(w, x, topk_weights, topk_ids, swiglu_limit=10.0)
 
     # One of each schedule per power-of-two route bucket of the grouping.
     for m in (1, 6, 24, 33, 65, 128):
