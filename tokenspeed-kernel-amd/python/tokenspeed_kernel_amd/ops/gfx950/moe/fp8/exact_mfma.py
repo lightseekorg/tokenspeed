@@ -43,6 +43,20 @@ def _select_route_block_size(num_tokens: int, topk: int, num_experts: int) -> in
     return 64
 
 
+def _select_exact_fp8_block_size(num_tokens: int, topk: int, num_experts: int) -> int:
+    """Choose the routed-row tile for exact block-FP8 experts.
+
+    The 16-row tile runs stage 1 on the asynchronous compact-FP8 pipeline
+    (128-wide K tiles loaded straight to LDS), while the 32- and 64-row tiles
+    dequantize through registers. Below 28 average routes per expert the
+    compact pipeline wins; above it the 64-row tile reuses each expert tile
+    across more rows. Both tiles produce identical results.
+    """
+    if num_tokens * topk < 28 * num_experts:
+        return 16
+    return 64
+
+
 def gluon_fp8_block_exact_mfma_moe(
     hidden_states: torch.Tensor,
     w13: torch.Tensor,
@@ -97,7 +111,7 @@ def gluon_fp8_block_exact_mfma_moe(
     block_m = (
         64
         if expert_parallel
-        else _select_route_block_size(num_tokens, topk_ids.shape[1], num_experts)
+        else _select_exact_fp8_block_size(num_tokens, topk_ids.shape[1], num_experts)
     )
     sorted_ids, sorted_experts, sorted_weights, num_valid = moe_align_block_size_device(
         topk_ids,
