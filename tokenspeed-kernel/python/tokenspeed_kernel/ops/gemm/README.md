@@ -135,6 +135,11 @@ load. Activations stay 16-bit, so the only roundings past the weight's are
 the FP32 sums' and the output's. The `("gemm", "mv_fp8_weight")` operation
 takes up to `MV_FP8_WEIGHT_MAX_M` rows a launch, larger calls run in chunks of
 that many, and the Torch reference upcasts the weight a chunk at a time.
+`mv_fp8_weight_supported` holds where one launch of a dedicated kernel serves
+the rows. A caller that also keeps the 16-bit weight projects through that one
+elsewhere: past one launch every chunk re-reads the weight (on gfx950 a
+248320 x 5120 head took 342 us at 32 rows and 572 us at 33, against about
+485 us in BF16), and the portable reference upcasts the weight in chunks.
 
 `mv_weightless_rmsnorm_gated_sigmoid` normalizes, gates and projects one row
 through the `("gemm", "mv_weightless_rmsnorm_gated_sigmoid")` operation. A
