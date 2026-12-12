@@ -211,26 +211,36 @@ _VERIFY_TAG_SHIFT = 8
 
 
 @triton.jit
-def _w_table_cap_kernel(
+def _round_verify_cap_kernel(
     state_ptr,
+    cap_ptr,
+    cap_batch_size_ptr,
     w_table_ptr,
     w_table_intervals,
     BATCH_SIZE: tl.constexpr,
     INTERVAL: tl.constexpr,
     VERIFY_CAP: tl.constexpr,
 ):
-    """Narrows the round's verify cap (state ``VERIFY_CAP``, 0: none; its
-    batch size's widest table entry, which bounds the verify floor) to its
-    (batch size, context interval) entry of the verify width table
-    (``w_table_intervals`` columns per batch size), which ``select_verify``
-    then bounds ``verify_num`` (and the history it books) by."""
+    """Sets the round's verify cap (state ``VERIFY_CAP``), which
+    ``select_verify`` bounds ``verify_num`` (and the width the batch's
+    history books, which sizes its next draft budgets) by: its cap batch
+    size's ``cap`` (``cap_batch_size``, 0: the round's own batch size) and,
+    with a verify width table that varies with context
+    (``w_table_intervals`` > 0 columns per batch size), at most its (cap
+    batch size, context interval) entry. A round of no live request stores
+    nothing."""
     bs = tl.load(state_ptr + BATCH_SIZE)
     if bs > 0:
-        interval = tl.maximum(tl.load(state_ptr + INTERVAL), 0)
-        column = tl.minimum(interval, w_table_intervals - 1)
-        entry = tl.load(w_table_ptr + bs.to(tl.int64) * w_table_intervals + column)
-        cap = tl.load(state_ptr + VERIFY_CAP)
-        cap = tl.where(cap > 0, tl.minimum(cap, entry), entry)
+        cap_bs = tl.load(cap_batch_size_ptr)
+        cap_bs = tl.where(cap_bs > 0, cap_bs, bs)
+        cap = tl.load(cap_ptr + cap_bs)
+        if w_table_intervals > 0:
+            interval = tl.maximum(tl.load(state_ptr + INTERVAL), 0)
+            column = tl.minimum(interval, w_table_intervals - 1)
+            cap = tl.minimum(
+                cap,
+                tl.load(w_table_ptr + cap_bs.to(tl.int64) * w_table_intervals + column),
+            )
         tl.store(state_ptr + VERIFY_CAP, cap)
 
 
@@ -785,6 +795,12 @@ class DevicePolicy:
             if all(min(row) == max(row) for row in w_caps):
                 w_caps = None
         self.w_table_intervals = len(w_caps[0]) if w_caps else 0
+        # Whether some batch size is capped at some context: each round then
+        # sets its own verify cap (``_set_round_verify_cap``) before
+        # ``select_verify``.
+        self._caps_vary = self.w_table_intervals > 0 or any(
+            cap < verify_num for cap in verify_cap[1:]
+        )
         # Each live batch size's verify width cap (index 0..max_bs).
         self.verify_cap = verify_cap
         self._tables = _build_tables(self, cost_data, max_bs)
@@ -806,6 +822,10 @@ class DevicePolicy:
         self._state = torch.tensor(state, dtype=torch.int32, device=device)
         self._hist = hist.to(device=device, dtype=torch.int32)
         self._verify_cap = torch.tensor(verify_cap, dtype=torch.int32, device=device)
+        # The batch size whose caps the round's verify takes (0: its own;
+        # ``next_round``), and its value as last written (on the host).
+        self._cap_batch_size = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._cap_batch_size_host = 0
         self._w_table = torch.tensor(
             w_caps or [[verify_num]], dtype=torch.int32, device=device
         )
@@ -849,16 +869,25 @@ class DevicePolicy:
         self.ranked = self._ranked
         self.flat = self._state[_FLAT : _FLAT + 1]
 
-    def next_round(self, batch_size: int) -> None:
+    def next_round(self, batch_size: int, cap_batch_size: int | None = None) -> None:
         """On the host before each round (its ``begin_round``) of
         ``batch_size`` requests (0: none): counts it, and in exec mode 1 reads
         the benchmark's batch size at its first round past one request, which
-        a batch cut may read. A load is enqueued on the current stream, the
-        rounds' stream.
+        a batch cut may read. Its verify takes the caps of ``cap_batch_size``
+        requests (None: its own): a prefill-only round's requests join a
+        decode batch, whose next verify reads their trees. A load or cap
+        batch size write (on change) is enqueued on the current stream,
+        which every later round's select_verify follows.
 
         Raises:
             FileNotFoundError: Exec mode 1's benchmark config is missing then.
         """
+        cap_bs = 0
+        if cap_batch_size is not None and cap_batch_size != batch_size:
+            cap_bs = min(cap_batch_size, self.max_bs)
+        if cap_bs != self._cap_batch_size_host:
+            self._cap_batch_size.fill_(cap_bs)
+            self._cap_batch_size_host = cap_bs
         if self._benchmark_pending and batch_size > 1:
             benchmark_batch_size = first_rank_value(
                 self._benchmark_batch_size, self.file_group
@@ -989,8 +1018,8 @@ class DevicePolicy:
     def _select_verify(self, state: torch.Tensor, top_scores: torch.Tensor) -> None:
         t = self._tables
         publish = self.publishes_verify_num
-        if publish and self.w_table_intervals:
-            self._narrow_verify_cap(state)
+        if publish and self._caps_vary:
+            self._set_round_verify_cap(state)
         eagle_harness_policy_select_verify(
             state,
             self._recent,
@@ -1007,11 +1036,12 @@ class DevicePolicy:
             verify_host=self.verify_host if publish else None,
         )
 
-    def _narrow_verify_cap(self, state: torch.Tensor) -> None:
-        """Narrows the round's verify cap to its (batch size, context
-        interval) entry of a verify width table that varies with context."""
-        _w_table_cap_kernel[(1,)](
+    def _set_round_verify_cap(self, state: torch.Tensor) -> None:
+        """Sets the round's verify cap from its cap batch size's caps."""
+        _round_verify_cap_kernel[(1,)](
             state,
+            self._verify_cap,
+            self._cap_batch_size,
             self._w_table,
             self.w_table_intervals,
             BATCH_SIZE=_BATCH_SIZE,

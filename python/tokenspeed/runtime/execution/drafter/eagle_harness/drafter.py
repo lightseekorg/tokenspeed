@@ -790,7 +790,7 @@ class EagleHarness(Eagle4):
                     bs, num_extends, self.policy.ranked, self.policy.flat
                 )
                 self._accept_stats.open_round(bs, num_extends > 0)
-            self.policy.next_round(bs)
+            self.policy.next_round(bs, self._cap_batch_size(bs, num_extends))
             self._round_published = True
             if self._round_stats is not None:
                 width = chain_table_width(self.harness.chain_width_table, bs)
@@ -833,6 +833,18 @@ class EagleHarness(Eagle4):
             self._carried_verify_num = max(
                 self._carried_verify_num, self._wait_verify_num()
             )
+
+    def _cap_batch_size(self, bs: int, num_extends: int) -> int:
+        """The batch size whose verify width caps a round of ``bs`` requests
+        takes (after ``_join_round_slots``): a prefill-only round's requests
+        join the decode batch, whose next verify reads their trees with the
+        batch's, so it takes the joined batch's (the last decode round's
+        requests and the prefill-only rounds' since; else its small batch
+        drafts trees as wide as an uncapped one, which the whole batch's next
+        verify then forwards)."""
+        if num_extends < bs:
+            return bs
+        return max(bs, len(self._round_slots))
 
     def _check_round_graphs(self, bs: int, graph_bs: int) -> None:
         """Refuse a round of ``bs`` requests on padded batch ``graph_bs`` that

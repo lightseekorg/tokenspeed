@@ -1100,6 +1100,91 @@ def test_a_capped_batch_verifies_at_most_its_cap(tmp_path) -> None:
         assert max(uncapped) > 4
 
 
+def _prefill_round(rounds: _Rounds, rng: random.Random, slots: list[int]) -> None:
+    """A prefill-only round of the new requests in ``slots``."""
+    bs = len(slots)
+    rounds.draft(bs, rng, slots=slots)
+    rounds.drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * bs)
+    rounds.drafter.finish_round(
+        replace(rounds.decode_ctx(bs), num_extends=bs), rounds.graph_bs(bs)
+    )
+    rounds.drafter.complete_round()
+
+
+@needs_host_chain
+@torch.inference_mode()
+@pytest.mark.parametrize("graphs", [False, True])
+def test_a_prefill_joining_a_capped_batch_drafts_at_its_cap(tmp_path, graphs) -> None:
+    """A prefill-only round's requests join the decode batch, whose next
+    verify reads their trees with the batch's: the round takes the joined
+    batch's cap (two or more requests capped at 4 here), not its own
+    uncapped one (one request), so its trees hold at most the cap's nodes and
+    the joined batch verifies on the cap's width bucket, not a full-width
+    one. The next decode round of one request is uncapped again."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"2": [4]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    if graphs:
+        rounds.capture((1, 2, 4, MAX_BS))
+    drafter = rounds.drafter
+    rng = random.Random(5)
+    uncapped = []
+    for _ in range(4):
+        batch = rounds.draft(2, rng, slots=[0, 1])
+        rounds.finish_round(2)
+        drafter.complete_round()
+        # One request joins two: a batch of three, capped at 4.
+        _prefill_round(rounds, rng, [2])
+        assert int(drafter.policy.verify_num.item()) <= 4
+        parents = rounds.verify_tree([2])[0, NODES:]
+        assert (parents[4:] == -1).all()
+        rounds.buffers.req_pool_indices_host = (*batch, 2)
+        rows = drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(3), actual_bs=3, padded_bs=3
+        )
+        assert rows == 3 * 4
+        # A decode round of one request takes its own (uncapped) width again.
+        rounds.draft(1, rng, slots=[2])
+        rounds.finish_round(1)
+        drafter.complete_round()
+        uncapped.append(int(drafter.policy.verify_num.item()))
+    assert max(uncapped) > 4
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_consecutive_prefills_take_the_cap_of_the_batch_they_all_join(
+    tmp_path,
+) -> None:
+    """Prefill-only rounds in a row each join the batch the ones before
+    joined: the second of two one-request prefills after a decode round of
+    two takes the cap of four requests."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"4": [4]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    rng = random.Random(5)
+    for _ in range(4):
+        rounds.draft(2, rng, slots=[0, 1])
+        rounds.finish_round(2)
+        drafter.complete_round()
+        _prefill_round(rounds, rng, [2])
+        assert drafter.policy._cap_batch_size_host == 3
+        _prefill_round(rounds, rng, [3])
+        assert drafter.policy._cap_batch_size_host == 4
+        assert int(drafter.policy.verify_num.item()) <= 4
+        parents = rounds.verify_tree([3])[0, NODES:]
+        assert (parents[4:] == -1).all()
+
+
 @torch.inference_mode()
 def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) -> None:
     """With device-side graph launch one request also verifies the full

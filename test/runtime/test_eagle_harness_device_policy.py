@@ -666,7 +666,7 @@ def test_device_chained_rounds_ignore_the_w_table(tmp_path, caplog) -> None:
 def test_w_table_caps_per_context_interval(tmp_path) -> None:
     """A table that varies with context keeps each batch size's widest entry
     as its cap (its verify floor) and the per-interval entries: a round's
-    verify cap narrows to its (batch size, interval) entry, which bounds its
+    verify cap is its (cap batch size, interval) entry, which bounds its
     verify_num and the width its batch's history books."""
     s = _HIGH
     # Cost intervals of 512 tokens (3): middles 512, 1280, 1792.
@@ -691,20 +691,22 @@ def test_w_table_caps_per_context_interval(tmp_path) -> None:
     dp = device_policy
     state = torch.zeros_like(policy._state)
 
-    def narrowed(bs: int, interval: int, cap: int) -> int:
+    def capped(bs: int, interval: int) -> int:
         state[dp._BATCH_SIZE] = bs
         state[dp._INTERVAL] = interval
-        state[dp._VERIFY_CAP] = cap
-        policy._narrow_verify_cap(state)
+        state[dp._VERIFY_CAP] = 0
+        policy._set_round_verify_cap(state)
         return int(state[dp._VERIFY_CAP].item())
 
-    assert narrowed(2, 0, 8) == 4
-    assert narrowed(2, 1, 8) == 8
-    assert narrowed(2, 9, 8) == 8  # past the cost data: its last interval
-    assert narrowed(4, 0, 8) == 8
-    assert narrowed(1, 0, 0) == s.verify  # an uncapped batch size
-    assert narrowed(0, 0, 5) == 5  # no live request: untouched
-
+    assert capped(2, 0) == 4
+    assert capped(2, 1) == 8
+    assert capped(2, 9) == 8  # past the cost data: its last interval
+    assert capped(4, 0) == 8
+    assert capped(1, 0) == s.verify  # an uncapped batch size
+    state[dp._BATCH_SIZE] = 0
+    state[dp._VERIFY_CAP] = 5
+    policy._set_round_verify_cap(state)
+    assert int(state[dp._VERIFY_CAP].item()) == 5  # no live request: untouched
     device = _DeviceDrafter(policy, 8)
     rounds = iter(_rounds(8, 8, s.topk, s.depth, s.verify, s.max_count))
 
@@ -715,14 +717,50 @@ def test_w_table_caps_per_context_interval(tmp_path) -> None:
         device.step()
         outcome = device.outcome()
         _assert_round(policy, outcome)
+        # The batch's history books the capped width.
         assert int(policy._hist[bs - 1, -1]) == outcome.verify_num
         return outcome
 
     for _ in range(3):
-        short = step(2, 256)  # interval 0
-        assert short.past_verify_num <= 8 and short.verify_num <= 4
-        long = step(2, 1536)  # interval 2
-        assert long.verify_num <= 8
+        assert step(2, 256).verify_num <= 4  # interval 0
+        assert step(2, 1536).verify_num <= 8  # interval 2
+    # A prefill-only round (on the host alone, after the device rounds) of one request joining a batch: the joined
+    # batch's entry.
+    policy.next_round(1, 2)
+    assert capped(1, 0) == 4
+    policy.next_round(1, 1000)  # past the policy's batches: its largest
+    assert int(policy._cap_batch_size.item()) == policy.max_bs
+    policy.next_round(1)
+    assert capped(1, 0) == s.verify
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="only a published verify_num (the Triton policy build, AMD) is capped",
+)
+def test_w_table_caps_a_context_of_an_otherwise_uncapped_batch_size(tmp_path) -> None:
+    """A row capped at short contexts alone leaves its batch size's cap (its
+    widest entry) uncapped, yet its rounds take the per-context entry."""
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    caps = f'{{"step": 1024, "caps": {{"2": [4, {s.verify}]}}}}'
+    policy = _policy(
+        load_cost_data(str(tmp_path / "cost")),
+        topk=s.topk,
+        depth=s.depth,
+        verify=s.verify,
+        w_table=parse_w_table(caps),
+    )
+    assert policy.verify_cap[:5] == [s.verify] * 5
+    assert policy.w_table_intervals == 3
+    # select_verify's rounds set their cap first.
+    assert policy._caps_vary
+    state = torch.zeros_like(policy._state)
+    state[device_policy._BATCH_SIZE] = 2
+    policy._set_round_verify_cap(state)
+    assert int(state[device_policy._VERIFY_CAP].item()) == 4
 
 
 @pytest.mark.parametrize("sampled", [False, True])
