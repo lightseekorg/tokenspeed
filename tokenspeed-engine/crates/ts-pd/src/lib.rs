@@ -129,6 +129,14 @@ impl Copy {
 /// The most descriptors one WRITE batch carries.
 const DESCRIPTOR_BATCH: usize = 4096;
 
+/// How often each peer's scheduling loop reports the rooms it still works
+/// toward to the peers that wait on them: a Decode rank its rooms waiting
+/// for admission, a Prefill rank its rooms still queued or computing. A wait
+/// restarts at each report, so the bootstrap and waiting timeouts bound a
+/// peer's silence rather than the length of its queue; they must stay well
+/// above this interval.
+const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
 /// A peer that failed to start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
