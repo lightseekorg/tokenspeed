@@ -2546,7 +2546,7 @@ def launch_gluon_mm_mxfp8_gfx950(
     ):
         raise ValueError(
             "gfx950 MXFP8 shuffled_B_scales must be contiguous, dword-aligned "
-            "E8M0 scales shaped like B_scales"
+            "E8M0 scales shaped like and colocated with B_scales"
         )
 
     if out is None:
