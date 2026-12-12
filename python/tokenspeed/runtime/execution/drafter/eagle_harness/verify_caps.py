@@ -26,19 +26,21 @@ keeps, against how much faster its rounds run. A verify width table
 (:class:`WTable`, the Verify CAP matrix) caps each tree round's verify width
 per (live batch size, mean cached length bucket). It is built offline, before
 serving: ``measure_run`` measures the cost data, a serving run with
-``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` (and no table) logs the acceptance
-curves, and ``offline_w build`` scores each width by accepted tokens per
+``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` (which turns the table off) logs
+the acceptance curves, and ``offline_w build`` scores each width by accepted tokens per
 round millisecond and writes ``<speculative-data-path>/w_table.json``.
 
 A drafter's table, the first that applies:
 
 1. ``TOKENSPEED_EAGLE_HARNESS_W_TABLE`` when set: inline JSON or a JSON
-   file's path; empty for none (full-width verifies, as calibration runs).
-2. The run directory's table (``<speculative-data-path>/w_table.json``,
+   file's path; empty for none (full-width verifies).
+2. None while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates: the
+   acceptance curves are measured at the full width.
+3. The run directory's table (``<speculative-data-path>/w_table.json``,
    :data:`RUN_DIR_W_TABLE`).
-3. The shipped table of the (target, verify window, GPU)
+4. The shipped table of the (target, verify window, GPU)
    (:data:`MEASURED_W_TABLES`).
-4. None: every round verifies its full width (the drafter warns that the
+5. None: every round verifies its full width (the drafter warns that the
    run directory has no table).
 """
 
@@ -225,7 +227,8 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
 @dataclasses.dataclass(frozen=True)
 class VerifyCaps:
     """A drafter's verify width table ``w_table`` (None: no cap) and where it
-    came from (``env``, ``run_dir``, ``measured`` or ``none``)."""
+    came from (``env``, ``accept_stats``, ``run_dir``, ``measured`` or
+    ``none``)."""
 
     w_table: WTable | None
     source: str
@@ -258,6 +261,7 @@ def resolve_verify_caps(
 ) -> VerifyCaps:
     """The verify width table of ``target`` (:func:`target_key`) at verify
     ``window`` on ``arch`` with cost data in ``run_dir``: the environment's,
+    else none while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates,
     else the run directory's, else the shipped one, else none.
 
     Raises:
@@ -272,6 +276,8 @@ def resolve_verify_caps(
     table_env = envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE
     if table_env.is_set():
         return VerifyCaps(parse_w_table(table_env.get()), "env")
+    if envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
+        return VerifyCaps(None, "accept_stats")
     if run_dir:
         path = os.path.join(run_dir, RUN_DIR_W_TABLE)
         if os.path.isfile(path):

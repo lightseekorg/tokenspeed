@@ -192,14 +192,14 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --mamba-ssm-dtype float32
    ```
 
-2. Calibrate the acceptance: serve on `RUN` without a table
-   (`TOKENSPEED_EAGLE_HARNESS_W_TABLE=` empty: every round verifies its full
-   width) with the acceptance curves logged, and run a representative
-   benchmark at the concurrencies you serve; one log per run:
+2. Calibrate the acceptance: serve on `RUN` with the acceptance curves
+   logged (`TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1`, which needs the round
+   stats on), and run a representative benchmark at the concurrencies you
+   serve; one log per run. While it logs, the server runs no table, so
+   every round verifies its full width (it logs so at startup):
 
    ```bash
-   TOKENSPEED_EAGLE_HARNESS_W_TABLE= TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 \
-   TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \
+   TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \
        tokenspeed serve TARGET --speculative-algorithm EAGLE4 \
        --speculative-draft-model-path DRAFT --speculative-exec-mode 0 \
        --speculative-compute-intensity high_intensity \
@@ -222,6 +222,7 @@ Serving then reads, the first that applies:
 
 - `TOKENSPEED_EAGLE_HARNESS_W_TABLE`, when set: inline JSON or a JSON file's
   path (empty: no table);
+- no table while `TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS` calibrates;
 - `RUN/w_table.json`;
 - the table shipped for the (target, verify window, GPU) in
   `eagle_harness/verify_caps.py` (`MEASURED_W_TABLES`; Qwen3.8-27B +
