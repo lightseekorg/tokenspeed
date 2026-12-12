@@ -1701,82 +1701,82 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
             acc, squares, collapse_squares,
             HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
         )  # fmt: skip
-    else:
-        for pair in range(tiles_per_split // 2):
-            # Even tile: its weights are in w_even; refill w_odd and prefetch the
-            # odd tile's x and streams.
-            offset = pair * 2 * BLOCK_K
-            _mhc_shifted_copy_weights(
-                w_odd, fn, w_offsets + offset + BLOCK_K, w_mask, HIDDEN_SIZE, TERMS
-            )
-            odd_tile_offsets = r_offsets + offset + BLOCK_K
-            x_next = cdna4.buffer_load(
-                hidden_states, x_offsets + offset + BLOCK_K, mask=a_mask, cache=LOAD_CACHE
-            )
-            r0_next = cdna4.buffer_load(
-                residual, odd_tile_offsets, mask=a_mask, cache=LOAD_CACHE
-            )
-            r1_next = cdna4.buffer_load(
-                residual, odd_tile_offsets + HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
-            )
-            r2_next = cdna4.buffer_load(
-                residual, odd_tile_offsets + 2 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
-            )
-            r3_next = cdna4.buffer_load(
-                residual, odd_tile_offsets + 3 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
-            )
-            async_copy.wait_group(1)
-            acc, squares, collapse_squares = _mhc_shifted_tile(
-                x_raw, r0_raw, r1_raw, r2_raw, r3_raw, w_even, residual_out, collapse,
-                r_offsets + offset, x_offsets + offset, a_mask,
-                p0, p1, p2, p3, q0, q1, q2, q3,
-                c00, c01, c02, c03, c10, c11, c12, c13,
-                c20, c21, c22, c23, c30, c31, c32, c33,
-                acc, squares, collapse_squares,
-                HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
-            )  # fmt: skip
-            # Odd tile: refill w_even with the next pair's even tile (masked off
-            # past the end) and prefetch its x and streams.
-            more = pair + 1 < tiles_per_split // 2
-            _mhc_shifted_copy_weights(
-                w_even,
-                fn,
-                w_offsets + offset + 2 * BLOCK_K,
-                w_mask & more,
-                HIDDEN_SIZE,
-                TERMS,
-            )
-            next_pair_offsets = r_offsets + offset + 2 * BLOCK_K
-            a_more = a_mask & more
-            x_raw = cdna4.buffer_load(
-                hidden_states,
-                x_offsets + offset + 2 * BLOCK_K,
-                mask=a_more,
-                cache=LOAD_CACHE,
-            )
-            r0_raw = cdna4.buffer_load(
-                residual, next_pair_offsets, mask=a_more, cache=LOAD_CACHE
-            )
-            r1_raw = cdna4.buffer_load(
-                residual, next_pair_offsets + HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
-            )
-            r2_raw = cdna4.buffer_load(
-                residual, next_pair_offsets + 2 * HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
-            )
-            r3_raw = cdna4.buffer_load(
-                residual, next_pair_offsets + 3 * HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
-            )
-            async_copy.wait_group(1)
-            acc, squares, collapse_squares = _mhc_shifted_tile(
-                x_next, r0_next, r1_next, r2_next, r3_next, w_odd, residual_out,
-                collapse, odd_tile_offsets, x_offsets + offset + BLOCK_K, a_mask,
-                p0, p1, p2, p3, q0, q1, q2, q3,
-                c00, c01, c02, c03, c10, c11, c12, c13,
-                c20, c21, c22, c23, c30, c31, c32, c33,
-                acc, squares, collapse_squares,
-                HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
-            )  # fmt: skip
-        async_copy.wait_group(0)
+    # SINGLE_TILE compiles the pair loop out.
+    for pair in range(0 if SINGLE_TILE else tiles_per_split // 2):
+        # Even tile: its weights are in w_even; refill w_odd and prefetch the
+        # odd tile's x and streams.
+        offset = pair * 2 * BLOCK_K
+        _mhc_shifted_copy_weights(
+            w_odd, fn, w_offsets + offset + BLOCK_K, w_mask, HIDDEN_SIZE, TERMS
+        )
+        odd_tile_offsets = r_offsets + offset + BLOCK_K
+        x_next = cdna4.buffer_load(
+            hidden_states, x_offsets + offset + BLOCK_K, mask=a_mask, cache=LOAD_CACHE
+        )
+        r0_next = cdna4.buffer_load(
+            residual, odd_tile_offsets, mask=a_mask, cache=LOAD_CACHE
+        )
+        r1_next = cdna4.buffer_load(
+            residual, odd_tile_offsets + HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+        )
+        r2_next = cdna4.buffer_load(
+            residual, odd_tile_offsets + 2 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+        )
+        r3_next = cdna4.buffer_load(
+            residual, odd_tile_offsets + 3 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+        )
+        async_copy.wait_group(1)
+        acc, squares, collapse_squares = _mhc_shifted_tile(
+            x_raw, r0_raw, r1_raw, r2_raw, r3_raw, w_even, residual_out, collapse,
+            r_offsets + offset, x_offsets + offset, a_mask,
+            p0, p1, p2, p3, q0, q1, q2, q3,
+            c00, c01, c02, c03, c10, c11, c12, c13,
+            c20, c21, c22, c23, c30, c31, c32, c33,
+            acc, squares, collapse_squares,
+            HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
+        )  # fmt: skip
+        # Odd tile: refill w_even with the next pair's even tile (masked off
+        # past the end) and prefetch its x and streams.
+        more = pair + 1 < tiles_per_split // 2
+        _mhc_shifted_copy_weights(
+            w_even,
+            fn,
+            w_offsets + offset + 2 * BLOCK_K,
+            w_mask & more,
+            HIDDEN_SIZE,
+            TERMS,
+        )
+        next_pair_offsets = r_offsets + offset + 2 * BLOCK_K
+        a_more = a_mask & more
+        x_raw = cdna4.buffer_load(
+            hidden_states,
+            x_offsets + offset + 2 * BLOCK_K,
+            mask=a_more,
+            cache=LOAD_CACHE,
+        )
+        r0_raw = cdna4.buffer_load(
+            residual, next_pair_offsets, mask=a_more, cache=LOAD_CACHE
+        )
+        r1_raw = cdna4.buffer_load(
+            residual, next_pair_offsets + HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
+        )
+        r2_raw = cdna4.buffer_load(
+            residual, next_pair_offsets + 2 * HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
+        )
+        r3_raw = cdna4.buffer_load(
+            residual, next_pair_offsets + 3 * HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
+        )
+        async_copy.wait_group(1)
+        acc, squares, collapse_squares = _mhc_shifted_tile(
+            x_next, r0_next, r1_next, r2_next, r3_next, w_odd, residual_out,
+            collapse, odd_tile_offsets, x_offsets + offset + BLOCK_K, a_mask,
+            p0, p1, p2, p3, q0, q1, q2, q3,
+            c00, c01, c02, c03, c10, c11, c12, c13,
+            c20, c21, c22, c23, c30, c31, c32, c33,
+            acc, squares, collapse_squares,
+            HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
+        )  # fmt: skip
+    async_copy.wait_group(0)
 
     square_sum = gl.sum(squares, axis=1)
     collapse_square_sum = gl.sum(collapse_squares, axis=1)
