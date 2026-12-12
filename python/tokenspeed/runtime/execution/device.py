@@ -1076,26 +1076,39 @@ class DeviceHandle:
         if self._weight_memory is not None:
             self._weight_memory.before_kv_resume()
 
+    def _weight_models(self) -> list:
+        models = [self._executor.model_runner.model]
+        draft_runner = self._executor.draft_model_runner
+        if draft_runner is not None:
+            models.append(draft_runner.model)
+        return models
+
     def _peer_weight_controllers(self) -> list:
         from tokenspeed.runtime.layers.moe.peer_weights import (
             peer_weights_controller_for,
         )
 
-        models = [self._executor.model_runner.model]
-        draft_runner = self._executor.draft_model_runner
-        if draft_runner is not None:
-            models.append(draft_runner.model)
         controllers = []
-        for model in models:
+        for model in self._weight_models():
             controller = peer_weights_controller_for(model)
             if controller is not None:
                 controllers.append(controller)
         return controllers
 
+    def _external_weight_controllers(self) -> list:
+        from tokenspeed.runtime.layers.moe.expert import MoELayer
+
+        return self._peer_weight_controllers() + [
+            layer.weight_storage
+            for model in self._weight_models()
+            for layer in model.modules()
+            if isinstance(layer, MoELayer) and layer.weight_storage is not None
+        ]
+
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
         self.synchronize()
-        controllers = self._peer_weight_controllers()
+        controllers = self._external_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
         )
@@ -1112,7 +1125,7 @@ class DeviceHandle:
 
     def resume_weights(self, adapter) -> None:
         """Remap storage and restore constants; discarded parameters stay invalid."""
-        controllers = self._peer_weight_controllers()
+        controllers = self._external_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
         )

@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -264,5 +265,149 @@ def test_fused_from_logits_replay(routing, recipe):
     )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="requires SM107",
+)
+def test_dual_domain_graph_after_weight_resume(tmp_path):
+    from flashinfer import ActivationType, fp4_quantize
+    from flashinfer.locality_domain import get_localized_domains
+    from tokenspeed_kernel.ops.moe import flashinfer as backend
+    from tokenspeed_kernel.ops.moe._flashinfer.dual_domain import dual_domain_apply
+    from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
+    from tokenspeed_kernel.thirdparty.cuda.locality_weights import LocalizedWeight
+
+    generator = torch.Generator(device="cuda").manual_seed(181)
+    weights = _PackedExperts(generator)
+    domains = get_localized_domains(weights.g1_alphas.device)
+    owned = []
+    for name in (
+        "gemm1_weights_fp4_shuffled",
+        "gemm1_scales_fp4_shuffled",
+        "gemm2_weights_fp4_shuffled",
+        "gemm2_scales_fp4_shuffled",
+    ):
+        tensor = getattr(weights, name)
+        storage = LocalizedWeight(tensor)
+        placed = storage.view()
+        assert torch.equal(placed, tensor)
+        assert [domains.pointer_domain(part) for part in placed.chunk(2)] == [0, 1]
+        setattr(weights, name, placed)
+        owned.append(storage)
+    kwargs = backend._nvfp4_runner_kwargs(
+        weights, weights._spec, ActivationType.Swiglu.value, True
+    )
+    x, logits = _sample(generator, 0.25, use_4over6=False)
+
+    def finalize(result):
+        fc2, scores, row_map = result
+        return moe_finalize_fuse_shared(
+            fc2, row_map, scores, None, top_k=10, hidden_dim=2560
+        )
+
+    def candidate():
+        return finalize(dual_domain_apply(x, weights, logits, kwargs))
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        candidate()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = candidate()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            graph.replay()
+            stream.synchronize()
+        trace = tmp_path / "dual_domain.json"
+        prof.export_chrome_trace(str(trace))
+        kernels = [
+            e
+            for e in json.loads(trace.read_text())["traceEvents"]
+            if e.get("cat") == "kernel"
+        ]
+        assert (
+            sum("fused_nvfp4_routing_cluster_kernel" in e["name"] for e in kernels) == 1
+        )
+        fc1 = [
+            e["args"]["stream"] for e in kernels if e["name"].startswith("bmm_E2m1_")
+        ]
+        fc2 = [
+            e["args"]["stream"] for e in kernels if e["name"].startswith("bmm_Bf16_")
+        ]
+        assert len(fc1) == len(set(fc1)) == 2
+        assert sorted(fc1) == sorted(fc2)
+        for _ in range(2):
+            x_new, logits_new = _sample(generator, 0.5, use_4over6=False)
+            x.copy_(x_new)
+            logits.copy_(logits_new)
+            q, sf = fp4_quantize(
+                x,
+                weights.w13_input_scale_quant,
+                is_sf_swizzled_layout=False,
+                enable_pdl=True,
+            )
+            ref = finalize(
+                backend._flashinfer_trtllm_nvfp4_moe_apply(
+                    x,
+                    weights,
+                    logits,
+                    None,
+                    None,
+                    False,
+                    True,
+                    routed=False,
+                    x_quantized=(q, sf),
+                )
+            )
+            stream.synchronize()
+            for storage in owned:
+                storage.release_storage(backup=True)
+            for storage in owned:
+                storage.resume_storage(backup=True)
+            graph.replay()
+            torch.testing.assert_close(output, ref, atol=0.015625, rtol=0.015625)
+
+
+def _test_localized_storage_release():
+    from cuda.bindings import driver as cu
+    from flashinfer.locality_domain import get_localized_domains
+    from tokenspeed_kernel.thirdparty.cuda.locality_weights import LocalizedWeight
+
+    domains = get_localized_domains(torch.device("cuda", 0))
+    # An unaligned half size exercises the gap before the logical first expert.
+    cpu = torch.arange(8194, dtype=torch.int32).reshape(2, -1)
+    storage = LocalizedWeight(cpu.cuda())
+    view = storage.view()
+    addresses = [part.data_ptr() for part in view.chunk(2)]
+    for _ in range(2):
+        storage.release_storage(backup=True)
+        torch.cuda.empty_cache()
+        assert not any(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+        for ptr in addresses:
+            error, _ = cu.cuMemRetainAllocationHandle(ptr)
+            assert error != cu.CUresult.CUDA_SUCCESS
+        storage.resume_storage(backup=True)
+        assert [part.data_ptr() for part in view.chunk(2)] == addresses
+        assert [domains.pointer_domain(part) for part in view.chunk(2)] == [0, 1]
+        assert torch.equal(view.cpu(), cpu)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="requires SM107",
+)
+def test_localized_storage_releases_all_pages():
+    subprocess.run([sys.executable, __file__, "release"], check=True)
+
+
 if __name__ == "__main__":
-    _test_replay(use_4over6=os.environ["FLASHINFER_NVFP4_4OVER6"] == "1")
+    if sys.argv[1:] == ["release"]:
+        _test_localized_storage_release()
+    else:
+        _test_replay(use_4over6=os.environ["FLASHINFER_NVFP4_4OVER6"] == "1")

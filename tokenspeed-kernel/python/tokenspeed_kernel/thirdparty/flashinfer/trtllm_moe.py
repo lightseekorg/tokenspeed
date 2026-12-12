@@ -330,6 +330,39 @@ def allocate_routing_slot(ids, weights, *, num_experts, tile_n):
     The slot retains the supplied weights. Its remaining fields are int32 tensors
     on the same device, including the sentinel after the last permuted row.
     """
+    return _allocate_routing_storage(ids, weights, num_experts, tile_n, 1)
+
+
+def allocate_dual_domain_routing(ids, weights, *, num_experts, tile_n):
+    """Allocate joined routing storage and two zero-copy FlashInfer body slots.
+
+    Each body sees local expert IDs for one half of the global expert range.
+    Both borrow the same top-k weights and inverse map for the final reduction.
+    """
+    if num_experts < 2 or num_experts % 2:
+        raise ValueError("dual-domain routing requires two equal expert ranges")
+    storage = _allocate_routing_storage(ids, weights, num_experts // 2, tile_n, 2)
+
+    def half(tensor, domain):
+        return tensor.view(2, -1)[domain]
+
+    slots = tuple(
+        replace(
+            storage,
+            total_num_padded_tokens=half(storage.total_num_padded_tokens, i),
+            permuted_idx_to_token_idx=half(storage.permuted_idx_to_token_idx, i),
+            cta_idx_xy_to_batch_idx=half(storage.cta_idx_xy_to_batch_idx, i),
+            cta_idx_xy_to_mn_limit=half(storage.cta_idx_xy_to_mn_limit, i),
+            expert_count_histogram=half(storage.expert_count_histogram, i),
+            num_tokens_per_expert=half(storage.num_tokens_per_expert, i),
+            num_non_exiting_ctas=half(storage.num_non_exiting_ctas, i),
+        )
+        for i in range(2)
+    )
+    return storage, slots
+
+
+def _allocate_routing_storage(ids, weights, num_experts, tile_n, domains):
     import torch
     from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot
 
@@ -338,13 +371,13 @@ def allocate_routing_slot(ids, weights, *, num_experts, tile_n):
     reached = min(num_experts, routes)
     max_tiles = reached + (routes - reached) // tile_n
 
-    def ints(size):
-        return ids.new_empty(size, dtype=torch.int32)
+    def ints(per_domain):
+        return ids.new_empty(per_domain * domains, dtype=torch.int32)
 
     return TrtllmMoERoutingMetadataSlot(
         tile_n=tile_n,
         total_num_padded_tokens=ints(1),
-        expanded_idx_to_permuted_idx=ints(routes),
+        expanded_idx_to_permuted_idx=ids.new_empty(routes, dtype=torch.int32),
         permuted_idx_to_token_idx=ints(max_tiles * tile_n + 1),
         expert_weights=weights,
         expert_count_histogram=ints(max(2 * num_experts, 512)),

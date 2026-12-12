@@ -174,3 +174,86 @@ def test_fused_nvfp4_routing_two_mask_words(monkeypatch):
     monkeypatch.setattr(router, "_cluster_size", lambda device: 8)
     monkeypatch.setattr(router, "_compiled", cache(router._compiled.__wrapped__))
     _check_quant_and_routes_on_replay(512, 64, enable_pdl=True)
+
+
+@pytest.mark.parametrize("rows,tile", [(33, 32), (320, 32), (480, 64)])
+def test_dual_domain_routing_replay(rows, tile):
+    from tokenspeed_kernel.thirdparty.cute_dsl.fused_nvfp4_routing import (
+        fused_nvfp4_dual_domain_routing,
+    )
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
+        allocate_dual_domain_routing,
+    )
+
+    x, logits = _inputs(rows, 19, 512)
+    scale = x.new_tensor([37.0], dtype=torch.float32)
+    ids = x.new_empty((rows, 10), dtype=torch.int32)
+    weights = x.new_empty(ids.shape)
+    packed = x.new_empty((rows, 1280), dtype=torch.uint8)
+    scales = packed.new_empty((rows, 160))
+    storage, slots = allocate_dual_domain_routing(
+        ids, weights, num_experts=512, tile_n=tile
+    )
+    # The body workspace can include slack after its last padded token.
+    second_output_row = slots[0].permuted_idx_to_token_idx.numel() + 63
+
+    def run():
+        fused_nvfp4_dual_domain_routing(
+            logits,
+            x,
+            scale,
+            packed=packed,
+            scales=scales,
+            ids=ids,
+            weights=weights,
+            storage=storage,
+            second_output_row=second_output_row,
+            enable_pdl=True,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for domain in (None, 0, 1):
+        new_x, scores = _inputs(rows, 23, 512)
+        if domain is not None:
+            scores[:, (1 - domain) * 256 : (2 - domain) * 256] = -100
+        x.copy_(new_x)
+        logits.copy_(scores)
+        with assert_no_cute_compile():
+            graph.replay()
+        expected = (
+            scores.float().cpu().argsort(dim=1, descending=True, stable=True)[:, :10]
+        )
+        torch.testing.assert_close(ids.cpu(), expected.int(), atol=0, rtol=0)
+        torch.testing.assert_close(
+            weights.cpu(),
+            scores.float().cpu().gather(1, expected).softmax(1).bfloat16(),
+            atol=0,
+            rtol=0.0078125,
+        )
+        _check_quant(x, scale, packed, scales, True)
+        joined = storage.expanded_idx_to_permuted_idx.cpu().long().view(rows, 10)
+        for i, slot in enumerate(slots):
+            mask = expected // 256 == i
+            experts = expected[mask] % 256
+            counts = experts.bincount(minlength=256)
+            tiles = (counts + tile - 1) // tile
+            n = int(tiles.sum())
+            assert torch.equal(slot.num_tokens_per_expert.cpu(), counts.int())
+            assert slot.num_non_exiting_ctas.item() == n
+            assert slot.total_num_padded_tokens.item() == n * tile
+            tile_experts = slot.cta_idx_xy_to_batch_idx[:n].long().cpu()
+            assert torch.equal(tile_experts.bincount(minlength=256), tiles)
+            dest = joined[mask] - i * second_output_row
+            assert dest.unique().numel() == dest.numel()
+            assert ((dest >= 0) & (dest < n * tile)).all()
+            assert torch.equal(tile_experts[dest // tile], experts)
+            tokens = slot.permuted_idx_to_token_idx[: n * tile].cpu()
+            assert torch.equal(tokens[dest], mask.nonzero()[:, 0].int())
+            valid = torch.zeros(n * tile, dtype=torch.bool)
+            valid[dest] = True
+            limits = slot.cta_idx_xy_to_mn_limit[:n].cpu().repeat_interleave(tile)
+            assert torch.equal(valid, torch.arange(n * tile) < limits)
+            assert (tokens[~valid] == -1).all()

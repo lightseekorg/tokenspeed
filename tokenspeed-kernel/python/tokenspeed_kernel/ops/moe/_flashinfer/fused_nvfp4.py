@@ -80,6 +80,26 @@ def supports_fused_routing(
     )
 
 
+def make_nvfp4_runner(module, spec, local_experts, packed, scales, w, body_kwargs):
+    return module.MoERunner(
+        module.moe_op,
+        top_k=spec.top_k,
+        num_local_experts=local_experts,
+        dtype_act=core.deduce_trtllm_gen_tensor_dtype(packed, scales),
+        dtype_weights=core.deduce_trtllm_gen_tensor_dtype(
+            body_kwargs["gemm1_weights"], body_kwargs["gemm1_weights_scale"]
+        ),
+        fp8_quantization_type=core.Fp8QuantizationType.NoneFp8,
+        hidden_size=packed.shape[1] * 2,
+        intermediate_size=w.intermediate_size_per_partition,
+        activation_type=body_kwargs["activation_type"],
+        weight_layout=core.WeightLayout.MajorK,
+        use_shuffled_weight=True,
+        num_experts=spec.num_experts,
+        num_fused_shared_experts=0,
+    )
+
+
 def try_fused_routing(
     x: torch.Tensor,
     w: torch.nn.Module,
@@ -123,22 +143,8 @@ def try_fused_routing(
         per_token_scale=None,
     )
     module = private_fp4_moe_module()
-    runner = module.MoERunner(
-        module.moe_op,
-        top_k=spec.top_k,
-        num_local_experts=spec.num_local_experts,
-        dtype_act=core.deduce_trtllm_gen_tensor_dtype(packed, scales),
-        dtype_weights=core.deduce_trtllm_gen_tensor_dtype(
-            body_kwargs["gemm1_weights"], body_kwargs["gemm1_weights_scale"]
-        ),
-        fp8_quantization_type=core.Fp8QuantizationType.NoneFp8,
-        hidden_size=hidden,
-        intermediate_size=w.intermediate_size_per_partition,
-        activation_type=body_kwargs["activation_type"],
-        weight_layout=core.WeightLayout.MajorK,
-        use_shuffled_weight=True,
-        num_experts=spec.num_experts,
-        num_fused_shared_experts=0,
+    runner = make_nvfp4_runner(
+        module, spec, spec.num_local_experts, packed, scales, w, body_kwargs
     )
     tuning = runner._make_tuning_config(
         inputs,
