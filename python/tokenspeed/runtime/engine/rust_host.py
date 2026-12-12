@@ -820,11 +820,6 @@ class HostConfig:
     prefill_delay: tuple[int, int, bool] | None
     prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
 
-    @property
-    def finish_log(self) -> bool:
-        """Earlier native hosts read this attribute to select the request logging rank."""
-        return self.attn_tp_rank == 0
-
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
     """``HostConfig.in_flight_depth`` of a rank launched with
