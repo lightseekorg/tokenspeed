@@ -167,9 +167,13 @@ def test_down_matches_trtllm_fc2_bitwise(
         for route in routes:
             names = _launched(lambda route=route: _apply(w, *route))
             assert any("Mxfp4DownKernel" in name for name in names), names
-        down = [[t.clone() for t in _apply(w, *route)] for route in routes]
+        down = []
+        for route in routes:
+            down.append([t.clone() for t in _apply(w, *route)])
         registry.unregister("cute_dsl_mxfp4_down")
-        fused = [[t.clone() for t in _apply(w, *route)] for route in routes]
+        fused = []
+        for route in routes:
+            fused.append([t.clone() for t in _apply(w, *route)])
     torch.cuda.synchronize()
     for split, whole in zip(down, fused):
         assert torch.equal(split[2], whole[2])

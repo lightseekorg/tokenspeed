@@ -767,6 +767,26 @@ def _compiled(
     enable_pdl: bool,
     device_index: int,
 ):
+    """Compile the down kernel once per specialization and cache the compiled launch.
+
+    The key is the route tile's rows, the model's hidden and K widths, its
+    expert count, the MMA K, PDL and the device: values fixed once a server
+    starts. Row and route-tile counts, the pointers and the grid size are
+    runtime arguments of the compiled launch, so no batch compiles.
+
+    Args:
+        tile_n: Rows per route tile.
+        hidden: Output width (FC2 N).
+        k: Reduction width (FC2 K).
+        experts: Local experts of the weight tensors.
+        mma_k: K per block-scaled MMA, 32 or 64.
+        enable_pdl: Whether launches are programmatic dependents.
+        device_index: CUDA device to compile on.
+
+    Returns:
+        The compiled launch: ``(w, w_scale, x, x_scale, out, tile_expert,
+        tile_limit, num_tiles, rows, grid_size, stream)``.
+    """
     from cutlass.cute.runtime import make_ptr
 
     def ptr(dtype):
