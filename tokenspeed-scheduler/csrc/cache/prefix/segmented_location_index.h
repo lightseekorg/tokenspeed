@@ -80,8 +80,9 @@ public:
     // false.
     template <typename Visit>
     bool ForEachParentSlice(std::int32_t lcm_block_id, const Visit& visit) const {
-        if (lcm_block_id <= 0 || lcm_block_id > parents_ || packing_ <= 0) return true;
-        const std::size_t base = static_cast<std::size_t>(lcm_block_id - 1) * static_cast<std::size_t>(packing_);
+        if (lcm_block_id < first_parent_ || lcm_block_id - first_parent_ >= parents_ || packing_ <= 0) return true;
+        const std::size_t base =
+            static_cast<std::size_t>(lcm_block_id - first_parent_) * static_cast<std::size_t>(packing_);
         std::int32_t slot = 0;
         while (slot < packing_) {
             const std::size_t id = base + static_cast<std::size_t>(slot);

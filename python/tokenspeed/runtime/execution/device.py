@@ -1075,10 +1075,7 @@ class DeviceHandle:
             self._kv_transfer.release_cache_registration()
         release_host = getattr(arena, "release_host_storage", None)
         if release_host is not None:
-            try:
-                release_host(synchronized=True)
-            except TypeError:
-                release_host()
+            release_host(synchronized=True)
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
 
@@ -1105,10 +1102,7 @@ class DeviceHandle:
         arena = getattr(pool, "arena", None) if pool is not None else None
         release_host = getattr(arena, "release_host_storage", None)
         if release_host is not None:
-            try:
-                release_host(synchronized=True)
-            except TypeError:
-                release_host()
+            release_host(synchronized=True)
 
     def _peer_weight_controllers(self) -> list:
         from tokenspeed.runtime.layers.moe.peer_weights import (

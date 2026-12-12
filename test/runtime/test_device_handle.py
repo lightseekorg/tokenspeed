@@ -2093,8 +2093,10 @@ def test_kv_release_quiesces_copies_and_deregisters_the_peer():
 def test_kv_release_frees_host_storage_after_peer_deregister():
     trace = []
     executor = _SleepExecutor(trace)
-    executor.token_to_kv_pool.arena.release_host_storage = lambda: trace.append(
-        "arena.release_host_storage"
+    executor.token_to_kv_pool.arena.release_host_storage = (
+        lambda *, synchronized=False: trace.append(
+            ("arena.release_host_storage", synchronized)
+        )
     )
     handle = DeviceHandle(
         executor,
@@ -2108,7 +2110,7 @@ def test_kv_release_frees_host_storage_after_peer_deregister():
         "arena.synchronize",
         "device.synchronize",
         "peer.deregister",
-        "arena.release_host_storage",
+        ("arena.release_host_storage", True),
     ]
 
 

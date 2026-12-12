@@ -22,6 +22,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from dataclasses import fields as dataclass_fields
 
 import torch
 from tokenspeed_kernel.ops.kvcache.offload import (
@@ -105,6 +106,21 @@ class OffloadField:
     @property
     def device_nbytes(self) -> int:
         return sum(t.nbytes for t in self.device_buffers)
+
+
+_OFFLOAD_DEVICE_TENSOR_FIELDS = frozenset(
+    f.name
+    for f in dataclass_fields(OffloadField)
+    if f.type is torch.Tensor and f.name != "host"
+)
+_CLEAR_COVERED_DEVICE_FIELDS = (
+    frozenset({"device", "lru_slots"}) | _INVALID_INDEX_FIELDS | _ZERO_METADATA_FIELDS
+)
+if _CLEAR_COVERED_DEVICE_FIELDS != _OFFLOAD_DEVICE_TENSOR_FIELDS:
+    raise AssertionError(
+        "OffloadField clear() coverage mismatch: "
+        f"{sorted(_OFFLOAD_DEVICE_TENSOR_FIELDS ^ _CLEAR_COVERED_DEVICE_FIELDS)}"
+    )
 
 
 class SparseKVOffload:

@@ -1518,5 +1518,31 @@ TEST(IndependentPoolTest, LoneRequestRecoverySkipsGpuCompactionOnL1MappedHostOnl
     EXPECT_EQ(scheduler.GetHostCacheStats().lone_compactions, 0u);
 }
 
+TEST(IndependentPoolTest, SegmentedLocationIndexForEachParentSliceHonorsFirstParent) {
+    constexpr std::int32_t kFirstParent = 17;
+    constexpr std::int32_t kPacking = 64;
+    SegmentedLocationIndex<std::int32_t> index{kPacking, /*parents=*/1, /*empty=*/-1, kFirstParent};
+    index.Set(CacheBlockLocation{.lcm_block_id = kFirstParent, .slot_index = 3}, 303);
+    index.Set(CacheBlockLocation{.lcm_block_id = kFirstParent, .slot_index = 41}, 410);
+
+    std::vector<std::pair<std::int32_t, std::int32_t>> visited;
+    const auto collect = [&](std::int32_t base_slot, const std::int32_t* values, std::int32_t count) {
+        for (std::int32_t i = 0; i < count; ++i) {
+            if (values[i] != -1) {
+                visited.emplace_back(base_slot + i, values[i]);
+            }
+        }
+        return true;
+    };
+
+    EXPECT_TRUE(index.ForEachParentSlice(1, collect));
+    EXPECT_TRUE(visited.empty());
+    EXPECT_TRUE(index.ForEachParentSlice(kFirstParent + 1, collect));
+    EXPECT_TRUE(visited.empty());
+
+    EXPECT_TRUE(index.ForEachParentSlice(kFirstParent, collect));
+    EXPECT_EQ(visited, (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 303}, {41, 410}}));
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

@@ -213,17 +213,20 @@ def layout_from_lcm_plan(
     for group in ordered_groups:
         fields = []
         for field in fields_by_group[group.group_id]:
-            plane = planes_by_id[field.plane_id]
-            block_zero_offset = (
-                plan.field_page_byte_offset(field.field_id, 0)
-                if has_offset_helper
-                else (
+            if has_offset_helper:
+                block_zero_offset = plan.field_page_byte_offset(field.field_id, 0)
+            else:
+                if getattr(group, "independent", False):
+                    raise ValueError(
+                        "independent cache group requires CacheMemoryPlan.field_page_byte_offset"
+                    )
+                plane = planes_by_id[field.plane_id]
+                block_zero_offset = (
                     plane.arena_offset_bytes
                     + plane.bytes_per_lcm_block
                     - field.page_stride_bytes
                     + field.field_offset_bytes
                 )
-            )
             fields.append(
                 CacheField(
                     field_id=field.field_id,
