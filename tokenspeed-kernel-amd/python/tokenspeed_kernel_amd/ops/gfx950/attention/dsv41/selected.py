@@ -178,8 +178,10 @@ def _load_global_scales(rows, RAW_LAYOUT: gl.constexpr):
 
 @gluon.jit
 def _global_scale(low, high, CHUNK: gl.constexpr):
-    """FP32 scales [TILE_K, 4] of chunk CHUNK as an int64 pair: the low half is
-    E4M3 byte 2 CHUNK (words 0-1), the high half byte 2 CHUNK + 1 (words 2-3).
+    """Return chunk CHUNK's FP32 scales [TILE_K, 4] as an int64 pair.
+
+    The low half is E4M3 byte 2 CHUNK (words 0-1), the high half byte
+    2 CHUNK + 1 (words 2-3).
 
     One v_cvt_pk_f32_fp8 converts the two bytes (SDWA picks the high word).
     """
@@ -218,8 +220,10 @@ def _f32_pair(pair):
 
 @gluon.jit
 def _dequant_global_chunk(values, scales):
-    """E2M1 words [TILE_K, 4, 4] (even dim in the low nibble) times their
-    _global_scale pair into BF16 [TILE_K, 4, 32].
+    """Dequantize E2M1 words by their _global_scale pair into BF16.
+
+    values are E2M1 words [TILE_K, 4, 4] (even dim in the low nibble); the
+    result is BF16 [TILE_K, 4, 32].
 
     Both factors convert exactly to FP32, so their product is exact before the
     single BF16 rounding.
@@ -380,10 +384,11 @@ def _softmax_pv(
 def _chunk_rope(
     rope_row, CHUNK: gl.constexpr, ROPE_DIM: gl.constexpr, LAYOUT: gl.constexpr
 ):
-    """Inverse cos/sin [64] of the column pairs of chunk CHUNK's [BLOCK_H, 128] tile.
+    """Return the inverse cos/sin [64] of a chunk's column pairs.
 
-    In LAYOUT, column n is head dim 128 (n // 32) + 32 CHUNK + n % 32, and
-    pair p is columns 2p, 2p + 1. Pairs below the RoPE tail get (1, 0); no
+    The pairs are those of chunk CHUNK's [BLOCK_H, 128] tile. In LAYOUT,
+    column n is head dim 128 (n // 32) + 32 CHUNK + n % 32, and pair p is
+    columns 2p, 2p + 1. Pairs below the RoPE tail get (1, 0); no
     load is masked.
     """
     even, odd = (
@@ -398,7 +403,11 @@ def _chunk_rope(
 
 @gluon.jit
 def _rope_chunk(values, cosine, sine):
-    """Inverse RoPE of a chunk tile [BLOCK_H, 128] (FP32) by its _chunk_rope tables."""
+    """Apply inverse RoPE to an FP32 chunk using its cosine and sine tables.
+
+    values is a chunk tile [BLOCK_H, 128]; cosine and sine come from
+    _chunk_rope.
+    """
     rows: gl.constexpr = values.shape[0]
     even, odd = values.reshape([rows, 64, 2]).split()
     cosine = cosine[None, :]
@@ -420,10 +429,10 @@ def _store_chunk(
     ROPE_DIM: gl.constexpr,
     LAYOUT: gl.constexpr,
 ):
-    """Store a chunk tile [BLOCK_H, 128] times scale [BLOCK_H] as BF16 at base +
-    row_offsets + head dim.
+    """Store a scaled chunk tile as BF16.
 
-    base is the scalar base (output or split partials), row_offsets the
+    The tile [BLOCK_H, 128] times scale [BLOCK_H] goes to base + row_offsets
+    + head dim. base is the scalar base (output or split partials), row_offsets the
     [BLOCK_H, 1] element offsets of the heads and mask [BLOCK_H] the stored
     heads; a buffer store masks without a branch. RoPE rotates the chunk by
     its _chunk_rope tables (cosine, sine) if it holds rope dims.
@@ -952,7 +961,7 @@ def _merge_splits(
     num_splits,
     heads,
     num_heads,
-    sink,
+    sink_log2,
     dim_base,
     HEAD_DIM: gl.constexpr,
     DIM_BLOCK: gl.constexpr,
@@ -981,10 +990,10 @@ def _merge_splits(
         + split_dims[None, None, :]
     ).to(gl.float32)
     split_max = gl.where((splits < num_splits)[:, None], split_max, -float("inf"))
-    frame = gl.maximum(gl.max(split_max, axis=0), sink)
+    frame = gl.maximum(gl.max(split_max, axis=0), sink_log2)
     frame = gl.where(frame > -float("inf"), frame, 0.0)
     weight = gl.exp2(split_max - frame[None, :])
-    total = gl.exp2(sink - frame) + gl.sum(split_sum * weight, axis=0)
+    total = gl.exp2(sink_log2 - frame) + gl.sum(split_sum * weight, axis=0)
     merged = gl.sum(values * weight[:, :, None], axis=0)
     return total, merged
 
@@ -1031,7 +1040,7 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
         num_heads - 1,
     )
     log2e: gl.constexpr = 1.4426950408889634
-    sink = gl.load(attn_sink + heads).to(gl.float32) * log2e
+    sink_log2 = gl.load(attn_sink + heads).to(gl.float32) * log2e
     out_heads = group_idx * BLOCK_H + gl.arange(
         0, BLOCK_H, layout=gl.SliceLayout(1, out_layout)
     )
@@ -1053,7 +1062,7 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
             num_splits,
             heads,
             num_heads,
-            sink,
+            sink_log2,
             dim_base,
             HEAD_DIM,
             DIM_BLOCK,
@@ -1068,7 +1077,7 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
             num_splits,
             heads,
             num_heads,
-            sink,
+            sink_log2,
             dim_base,
             HEAD_DIM,
             DIM_BLOCK,
@@ -1083,7 +1092,7 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
             num_splits,
             heads,
             num_heads,
-            sink,
+            sink_log2,
             dim_base,
             HEAD_DIM,
             DIM_BLOCK,
@@ -1098,7 +1107,7 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
             num_splits,
             heads,
             num_heads,
-            sink,
+            sink_log2,
             dim_base,
             HEAD_DIM,
             DIM_BLOCK,
