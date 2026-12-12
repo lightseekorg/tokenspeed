@@ -480,6 +480,7 @@ def _rounds(
             file_group=None,
             chain_width_table=harness.chain_width_table,
             device=drafter.device,
+            w_table=drafter._verify_caps.w_table,
             late=late,
         )
     return _Rounds(drafter, buffers, states, nodes)
