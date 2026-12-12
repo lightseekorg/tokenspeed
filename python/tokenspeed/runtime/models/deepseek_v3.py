@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.gemm.trtllm import dsv3_fused_a_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from transformers import PretrainedConfig
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.configs.utils import get_rope_theta
@@ -2036,10 +2037,12 @@ class DeepseekV3Model(BaseTransformerModel):
         self.alt_stream = torch.cuda.Stream()
         super().__init__(config, mapping, quant_config, prefix)
 
+    @override
     def resolve_embed(self, config: PretrainedConfig, prefix: str) -> nn.Module:
         # Replicated on every rank.
         return VocabParallelEmbedding(config.vocab_size, config.hidden_size)
 
+    @override
     def resolve_layers(
         self,
         config: PretrainedConfig,
