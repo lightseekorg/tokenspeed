@@ -4099,7 +4099,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     usage.window = Some((begin, end));
                     usage.disposition = "unused_after_landing";
                     if usage.actual.is_some() && usage.local_reason.is_none() {
-                        usage.local_reason = Some("landing_after_admission".to_owned());
+                        usage.local_reason = Some("landing_admission_fallback".to_owned());
                     }
                     if let Some(start) = usage.lookup_at.take() {
                         metrics

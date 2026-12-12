@@ -948,23 +948,30 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             request->peer_local_reason = nullptr;
         } else {
             const char* miss_reason = nullptr;
+            const char* detail = nullptr;
             if (cold_start_fallback) {
-                miss_reason = "landing_cold_start_fallback";
+                miss_reason = "landing_admission_fallback";
+                detail = "cold_start_fallback";
             } else if (landed->cache_cleared) {
                 miss_reason = "landing_cache_cleared";
+                detail = "cache_cleared";
             } else if (landed->ready_hold_expired) {
                 miss_reason = "landing_ready_hold_expired";
+                detail = "ready_hold_expired";
             } else if (match.max_cacheable_tokens < landed->end_tokens) {
-                miss_reason = "landing_probe_clamped";
+                miss_reason = "landing_admission_fallback";
+                detail = "probe_clamped";
             } else if (landed->has_tail && landed->end_tokens % prefix_granularity != 0 &&
                        hit_tokens >= (landed->end_tokens / prefix_granularity) * prefix_granularity) {
-                miss_reason = "landing_tail_evicted";
+                miss_reason = "landing_evicted";
+                detail = "tail_evicted";
             } else {
-                miss_reason = "landing_base_evicted";
+                miss_reason = "landing_evicted";
+                detail = "base_evicted";
             }
             request->peer_local_reason = miss_reason;
-            spdlog::debug("[Peer] rid={} Host landing [{}, {}) reused {} tokens at admission (reason={})",
-                          request->Id(), landed->begin_tokens, landed->end_tokens, hit_tokens, miss_reason);
+            spdlog::debug("[Peer] rid={} Host landing [{}, {}) reused {} tokens at admission (reason={}, detail={})",
+                          request->Id(), landed->begin_tokens, landed->end_tokens, hit_tokens, miss_reason, detail);
         }
     }
     request->HoldSessionAccess(std::move(admission->session_access));

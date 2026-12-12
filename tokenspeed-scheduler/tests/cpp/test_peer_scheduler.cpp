@@ -1522,7 +1522,7 @@ TEST_F(AsyncHostReservationTest, BypassedLocalAdmissionRetainsGrantAndCommittedA
     const auto local = Plan(reader);
     EXPECT_EQ(PrefillRows(local), (std::vector<std::pair<std::string, std::int32_t>>{{"peer", 0}}));
     ASSERT_EQ(local.peer_local_choices.size(), 1u);
-    EXPECT_EQ(local.peer_local_choices.front().second, "host_wait_local");
+    EXPECT_EQ(local.peer_local_choices.front().second, "local_sufficient");
     bool retry = true;
     EXPECT_FALSE(reader.ReservePeerHost(lookup.lease, prefix.size(), retry));
     EXPECT_FALSE(retry);
@@ -2420,7 +2420,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
     }
 
     // 2. Pre-existing local Host warm base block is evicted while peer Ready hold is still live ->
-    // landing_base_evicted.
+    // landing_evicted.
     {
         Scheduler reader = make_reader();
         Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
@@ -2453,8 +2453,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         const ExecutionPlan admitted = Plan(reader);
         ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{{"r-base", 0}}));
         ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
-        EXPECT_EQ(admitted.peer_local_choices[0],
-                  (std::pair<std::string, std::string>{"r-base", "landing_base_evicted"}));
+        EXPECT_EQ(admitted.peer_local_choices[0], (std::pair<std::string, std::string>{"r-base", "landing_evicted"}));
     }
 
     // 3. CancelStorageForClear + ClearCache invalidates the landed Host prefix -> landing_cache_cleared.
@@ -2517,7 +2516,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
                   (std::pair<std::string, std::string>{"r-l1", "landing_ready_hold_expired"}));
     }
 
-    // 4. TailTable displacement under kMaxTailsPerPrior while Ready hold is live -> landing_tail_evicted.
+    // 4. TailTable displacement under kMaxTailsPerPrior while Ready hold is live -> landing_evicted.
     // Use kTailP = 4 so r-tail lands a 1-token tail that can be displaced by distinct 2-token tails
     // (leaving no offset=1 hint in TailTable even while r-tail's Ready hold pins its Host block).
     {
@@ -2580,8 +2579,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{
                                              {"r-tail", static_cast<std::int32_t>(tail_prefix.size())}}));
         ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
-        EXPECT_EQ(admitted.peer_local_choices[0],
-                  (std::pair<std::string, std::string>{"r-tail", "landing_tail_evicted"}));
+        EXPECT_EQ(admitted.peer_local_choices[0], (std::pair<std::string, std::string>{"r-tail", "landing_evicted"}));
     }
 }
 

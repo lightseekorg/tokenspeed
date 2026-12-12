@@ -801,10 +801,15 @@ impl OutputProcessor {
                     outcome,
                     "admission" | "not_attempted" | "unused_after_landing"
                 ) {
+                    let default_reason = if outcome == "unused_after_landing" {
+                        "landing_unknown"
+                    } else {
+                        "unknown"
+                    };
                     let reason = usage
                         .local_reason
                         .clone()
-                        .unwrap_or_else(|| format!("{outcome}_unknown"));
+                        .unwrap_or_else(|| default_reason.to_owned());
                     if outcome == "unused_after_landing" && landed > 0 {
                         self.peer_unreused_tokens.push((reason.clone(), landed));
                     }
@@ -813,7 +818,7 @@ impl OutputProcessor {
                     let reason = usage
                         .local_reason
                         .clone()
-                        .unwrap_or_else(|| "landing_partial_unknown".to_owned());
+                        .unwrap_or_else(|| "landing_unknown".to_owned());
                     self.peer_unreused_tokens
                         .push((reason.clone(), landed - actual));
                     self.peer_local_reasons.push(reason);
@@ -3875,17 +3880,13 @@ mod tests {
         let mut p = processor(None);
         for (outcome, reason, expected) in [
             ("admission", Some("lookup_miss"), Some("lookup_miss")),
-            ("not_attempted", None, Some("not_attempted_unknown")),
+            ("not_attempted", None, Some("unknown")),
             (
                 "unused_after_landing",
                 Some("landing_ready_hold_expired"),
                 Some("landing_ready_hold_expired"),
             ),
-            (
-                "unused_after_landing",
-                None,
-                Some("unused_after_landing_unknown"),
-            ),
+            ("unused_after_landing", None, Some("landing_unknown")),
             ("pin", Some("lookup_miss"), None),
         ] {
             register(&mut p, "r", 12, 1, &[]);
@@ -3926,15 +3927,15 @@ mod tests {
             window: Some((4, 10)),
             actual: Some(4),
             disposition: "unused_after_landing",
-            local_reason: Some("landing_tail_evicted".to_owned()),
+            local_reason: Some("landing_evicted".to_owned()),
             ..Default::default()
         });
         p.complete_request("r1", &s1, &mut []);
         let drained = p.take_request_metrics();
-        assert_eq!(drained.peer_local_reasons, vec!["landing_tail_evicted"]);
+        assert_eq!(drained.peer_local_reasons, vec!["landing_evicted"]);
         assert_eq!(
             drained.peer_unreused_tokens,
-            vec![("landing_tail_evicted".to_owned(), 2)]
+            vec![("landing_evicted".to_owned(), 2)]
         );
 
         // Full reuse reports neither reuse-miss reason nor unreused tokens.

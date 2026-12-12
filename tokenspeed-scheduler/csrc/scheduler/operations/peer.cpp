@@ -374,11 +374,11 @@ std::optional<PeerHostLandings::Started> Scheduler::reservePeerHost(Request& req
     const PrefixProbe probe = coordinator_.Prober().ProbePromptPrefix(prompt);
     const std::int32_t local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
     if (local >= hit.num_tokens) {
-        request.peer_local_reason = "local_caught_up";
+        request.peer_local_reason = "local_sufficient";
         return std::nullopt;
     }
     auto landing = peer_host_landings_->Start(prompt, request.Id(), hit.lease, request.PeerHolder(), local);
-    if (!landing) request.peer_local_reason = "host_reservation";
+    if (!landing) request.peer_local_reason = "local_blocked";
     return landing;
 }
 
@@ -430,7 +430,7 @@ void Scheduler::preparePeer(Request& request) {
         // admission can use the remaining cache capacity (cache-concepts.md).
         submitted->admission.peer_hit.reset();
         submitted->admission.peer_prepared = true;
-        request.peer_local_reason = "reader_retirement_pending";
+        request.peer_local_reason = "local_blocked";
         return;
     }
     // A prompt its holder answered lands into Host before its admission; not
@@ -448,7 +448,7 @@ void Scheduler::preparePeer(Request& request) {
     // so it never reads from a holder, whatever the request names.
     const bool self_holder = !holder.empty() && CanonicalPeerEndpoint(holder) == CanonicalPeerEndpoint(limits.name);
     if (holder.empty() || self_holder || config_.role == Role::kD) {
-        if (self_holder) request.peer_local_reason = "self_holder";
+        if (self_holder) request.peer_local_reason = "local_sufficient";
         submitted->admission.peer_prepared = true;
         return;
     }
@@ -476,11 +476,11 @@ void Scheduler::preparePeer(Request& request) {
                                                  .shared_prefix_tokens = request.SharedPrefixTokens()});
     const std::int32_t local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
     if (max_tokens - local < limits.min_fetch_tokens) {
-        request.peer_local_reason = "lookup_below_min";
+        request.peer_local_reason = "local_sufficient";
         return;
     }
     if (static_cast<std::uint32_t>(next_peer_lease_) == std::numeric_limits<std::uint32_t>::max()) {
-        request.peer_local_reason = "lease_id_exhausted";
+        request.peer_local_reason = "local_blocked";
         return;
     }
     PeerLeaseId lease{.reader = limits.name, .id = ++next_peer_lease_};

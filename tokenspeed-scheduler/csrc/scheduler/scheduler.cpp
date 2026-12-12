@@ -1036,7 +1036,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
             request->Apply(fsm::StartPeerLookupEvent{grant->lookup.lease, grant->lookup.deadline_us});
             request->GetIf<fsm::PeerLooking>()->host_grant = std::move(grant);
         } else if (request->IsAnyOf<fsm::Prefilling, fsm::PrefillDone>()) {
-            plan.peer_local_choices.emplace_back(request->Id(), "host_wait_local");
+            plan.peer_local_choices.emplace_back(request->Id(), "local_sufficient");
         }
     }
     // What the build's admissions and restores evicted under the write-back
