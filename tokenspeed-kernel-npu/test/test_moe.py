@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torch.nn.functional as F
-import torch_npu  # noqa: F401
+import torch.nn.functional as F  # noqa: N812 -- standard PyTorch alias
+import torch_npu
 from tokenspeed_kernel.ops import moe as moe_kernels
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel_npu.ops.moe import ascend_softmax_bias_topk

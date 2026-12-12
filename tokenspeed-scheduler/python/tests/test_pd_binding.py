@@ -103,7 +103,9 @@ def test_prefill_duplicate_sources_survive_until_pd_terminal(
     first = scheduler.next_execution_plan().forward[0]
     sources = {
         rid: [int(p) for p in row if p > 0]
-        for rid, row in zip(first.request_ids, dict(first.block_tables)["history"])
+        for rid, row in zip(
+            first.request_ids, dict(first.block_tables)["history"], strict=True
+        )
     }
     assert set(sources["a"]).isdisjoint(sources["b"])
     for rid in ("a", "b"):
@@ -113,7 +115,9 @@ def test_prefill_duplicate_sources_survive_until_pd_terminal(
     handoff = scheduler.next_execution_plan().remote_decode
     actual = {
         rid: [int(p) for p in row if p > 0]
-        for rid, row in zip(handoff.request_ids, dict(handoff.block_tables)["history"])
+        for rid, row in zip(
+            handoff.request_ids, dict(handoff.block_tables)["history"], strict=True
+        )
     }
     assert (
         actual == sources

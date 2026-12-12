@@ -28,7 +28,7 @@ and exposes them via a PyTorch API compatible with FlashInfer's MLA backend.
 
 import functools
 import os
-from typing import Callable, Optional, Tuple
+from collections.abc import Callable
 
 import cutlass
 import cutlass.cute as cute
@@ -397,7 +397,7 @@ def _get_split_kv_and_workspace_size(
     torch_dtype: torch.dtype,
     mma_qk_tiler_mn: tuple[int, int],
     min_split_kv: int = 1,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     """Return the uniform split count and its partial-result workspace bytes."""
     split_kv = _get_split_kv(
         B,
@@ -570,22 +570,22 @@ def _get_compiled_mla_kernel(
     cutlass_dtype = torch_to_cutlass_dtype(torch_dtype)
     cutlass_out_dtype = cutlass.BFloat16 if is_fp8 else cutlass_dtype
 
-    kernel_kwargs = dict(
-        compute_capability=compute_capability,
-        acc_dtype=cutlass.Float32,
-        lse_dtype=cutlass.Float32,
-        mma_qk_tiler_mn=mma_qk_tiler_mn,
-        mma_pv_tiler_mn=mma_pv_tiler_mn,
-        max_active_clusters=get_max_active_clusters(
+    kernel_kwargs = {
+        "compute_capability": compute_capability,
+        "acc_dtype": cutlass.Float32,
+        "lse_dtype": cutlass.Float32,
+        "mma_qk_tiler_mn": mma_qk_tiler_mn,
+        "mma_pv_tiler_mn": mma_pv_tiler_mn,
+        "max_active_clusters": get_max_active_clusters(
             cluster_shape_mnk[0] * cluster_shape_mnk[1]
         ),
-        page_size=page_size,
-        skip_correction_threshold=skip_correction_threshold,
-        is_persistent=is_persistent,
-        is_var_seq=is_var_seq,
-        is_var_split_kv=is_var_split_kv,
-        fold_sq_factor=fold_sq_factor,
-    )
+        "page_size": page_size,
+        "skip_correction_threshold": skip_correction_threshold,
+        "is_persistent": is_persistent,
+        "is_var_seq": is_var_seq,
+        "is_var_split_kv": is_var_split_kv,
+        "fold_sq_factor": fold_sq_factor,
+    }
     # Causal masking is now supported by both the FP8 and FP16/BF16 kernels.
     kernel_kwargs["is_causal"] = causal_mask
     kernel_kwargs["num_heads"] = num_heads
@@ -789,7 +789,7 @@ def _get_sm107_split_kv_and_workspace_size(
     max_active_blocks: int,
     max_seq_len: int,
     min_split_kv: int,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     """Return the split count and workspace bytes for the SM107 FP8-output
     kernel, sized for its packed [H_eff, q_len_eff] = [256, M tiles] layout."""
     tile_n = 128
@@ -957,10 +957,10 @@ def _sm107_fp8_out_decode(
     window_left: int,
     enable_pdl: bool,
     return_lse: bool,
-    causal_seqs: Optional[torch.Tensor],
+    causal_seqs: torch.Tensor | None,
     cp_world: int,
     cp_rank: int,
-    local_visible_lens: Optional[torch.Tensor],
+    local_visible_lens: torch.Tensor | None,
     min_split_kv: int,
     compute_capability: tuple[int, int],
 ):
@@ -1082,24 +1082,24 @@ def tokenspeed_mla_decode(
     max_seq_len: int,
     softmax_scale: float,
     output_scale: float = 1.0,
-    out: Optional[torch.Tensor] = None,
+    out: torch.Tensor | None = None,
     is_var_seq: bool = True,
     causal_mask: bool = True,
     window_left: int = -1,
     enable_pdl: bool = False,
     return_lse: bool = False,  # also return log-sum-exp (DCP cross-rank merge)
-    causal_seqs: Optional[
-        torch.Tensor
-    ] = None,  # per-request global causal bound; None = local (non-DCP)
+    causal_seqs: (
+        torch.Tensor | None
+    ) = None,  # per-request global causal bound; None = local (non-DCP)
     cp_world: int = 1,  # decode-context-parallel world size (1 = no DCP)
     cp_rank: int = 0,  # this rank's index in [0, cp_world)
     cp_interleave_size: int = 1,
     *,
     min_split_kv: int = 1,
-    local_visible_lens: Optional[torch.Tensor] = None,
-    block_split_kvs: Optional[torch.Tensor] = None,
-    block_split_offsets: Optional[torch.Tensor] = None,
-    block_split_tasks: Optional[torch.Tensor] = None,
+    local_visible_lens: torch.Tensor | None = None,
+    block_split_kvs: torch.Tensor | None = None,
+    block_split_offsets: torch.Tensor | None = None,
+    block_split_tasks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """CuTe DSL MLA decode kernel for SM100, SM103 and SM107.
 

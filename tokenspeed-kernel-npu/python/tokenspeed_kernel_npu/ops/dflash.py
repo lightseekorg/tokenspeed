@@ -32,7 +32,7 @@ def _resolve_custom_op(name: str):
     op = getattr(torch.ops.custom, name, None)
     if op is None:
         try:
-            import flash_ops  # noqa: F401
+            import flash_ops  # noqa: F401 -- registers torch.ops.custom
         except ImportError:
             return None
         op = getattr(torch.ops.custom, name, None)

@@ -25,7 +25,6 @@ import os
 import sys
 import time
 from functools import partial
-from typing import Optional, Tuple, Type, Union
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -107,10 +106,10 @@ def make_thread_cooperative_group(size: int):
 class BlackwellFusedMultiHeadAttentionForward:
     def __init__(
         self,
-        qk_acc_dtype: Type[cutlass.Numeric],
-        pv_acc_dtype: Type[cutlass.Numeric],
-        mma_tiler: Tuple[int, int],
-        head_dim: Union[int, Tuple[int, int]],
+        qk_acc_dtype: type[cutlass.Numeric],
+        pv_acc_dtype: type[cutlass.Numeric],
+        mma_tiler: tuple[int, int],
+        head_dim: int | tuple[int, int],
         is_persistent: bool,
         mask_type: fmha_utils.MaskEnum,
         enable_ex2_emulation: bool,
@@ -282,7 +281,7 @@ class BlackwellFusedMultiHeadAttentionForward:
 
         if self.arch >= Arch.sm_103:
             assert (
-                self.enable_ex2_emulation == False
+                not self.enable_ex2_emulation
             ), f"Don't enable exp2 emulation for {self.arch}, it doesn't help performance"
 
         num_warps_per_warpgroup = 4
@@ -358,18 +357,18 @@ class BlackwellFusedMultiHeadAttentionForward:
         k_tensor: cute.Tensor,
         v_tensor: cute.Tensor,
         o_tensor: cute.Tensor,
-        problem_size: Tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32],
-        cum_seqlen_q: Optional[cute.Tensor],
-        cum_seqlen_k: Optional[cute.Tensor],
-        lse_tensor: Optional[cute.Tensor],
+        problem_size: tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32],
+        cum_seqlen_q: cute.Tensor | None,
+        cum_seqlen_k: cute.Tensor | None,
+        lse_tensor: cute.Tensor | None,
         scale_softmax_log2: Float32,
         scale_softmax: Float32,
         scale_output: Float32,
-        skip_softmax_threshold_log2: Optional[Float32],
-        window_size_left: Optional[Int32],
-        window_size_right: Optional[Int32],
-        skip_softmax_count: Optional[cute.Tensor],
-        total_softmax_count: Optional[cute.Tensor],
+        skip_softmax_threshold_log2: Float32 | None,
+        window_size_left: Int32 | None,
+        window_size_right: Int32 | None,
+        skip_softmax_count: cute.Tensor | None,
+        total_softmax_count: cute.Tensor | None,
         stream: cuda.CUstream,
         use_pdl: cutlass.Constexpr = False,
     ):
@@ -611,11 +610,11 @@ class BlackwellFusedMultiHeadAttentionForward:
             # Tmem holding buffer
             tmem_holding_buf: Int32
             # Smem tensors
-            sQ: cute.struct.Align[
+            sQ: cute.struct.Align[  # noqa: N815 -- CuTe SharedStorage field
                 cute.struct.MemRange[self.q_dtype, cute.cosize(q_smem_layout_staged)],
                 self.buffer_align_bytes,
             ]
-            sK: cute.struct.Align[
+            sK: cute.struct.Align[  # noqa: N815 -- CuTe SharedStorage field
                 cute.struct.MemRange[self.k_dtype, cute.cosize(k_smem_layout_staged)],
                 self.buffer_align_bytes,
             ]
@@ -689,21 +688,21 @@ class BlackwellFusedMultiHeadAttentionForward:
         tma_atom_v: cute.CopyAtom,
         mV_dkl: cute.Tensor,
         mO: cute.Tensor,
-        cum_seqlen_q: Optional[cute.Tensor],
-        cum_seqlen_k: Optional[cute.Tensor],
-        mLSE: Optional[cute.Tensor],
+        cum_seqlen_q: cute.Tensor | None,
+        cum_seqlen_k: cute.Tensor | None,
+        mLSE: cute.Tensor | None,
         scale_softmax_log2: Float32,
         scale_softmax: Float32,
         scale_output: Float32,
-        skip_softmax_threshold_log2: Optional[Float32],
-        window_size_left: Optional[Int32],
-        window_size_right: Optional[Int32],
+        skip_softmax_threshold_log2: Float32 | None,
+        window_size_left: Int32 | None,
+        window_size_right: Int32 | None,
         q_smem_layout_staged: cute.ComposedLayout,
         k_smem_layout_staged: cute.ComposedLayout,
         p_tmem_layout_staged: cute.ComposedLayout,
         v_smem_layout_staged: cute.ComposedLayout,
-        skip_softmax_count: Optional[cute.Tensor],
-        total_softmax_count: Optional[cute.Tensor],
+        skip_softmax_count: cute.Tensor | None,
+        total_softmax_count: cute.Tensor | None,
         tile_sched_params: fmha_utils.FmhaStaticTileSchedulerParams,
     ):
         """The device kernel implementation of the Fused Multi-Head Attention.
@@ -1097,7 +1096,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                     )
                     kv_coord += 1
 
-                    for i in cutlass.range(1, seqlen_kv_loop_steps, 1, unroll=1):
+                    for _ in cutlass.range(1, seqlen_kv_loop_steps, 1, unroll=1):
                         # Ki
                         k_handle = load_kv_producer.acquire_and_advance()
                         cute.copy(
@@ -1247,7 +1246,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                     )
                     # O1 hasn't been accumulated yet, its first MMA calculation doesn't need to accumulate
                     pv_whether_acc = False
-                    for i in cutlass.range(1, seqlen_kv_loop_steps, 1, unroll=1):
+                    for _ in cutlass.range(1, seqlen_kv_loop_steps, 1, unroll=1):
                         # Wait for Ki
                         k_handle = load_kv_consumer.wait_and_advance()
                         tSrKi = tSrK[None, None, None, k_handle.index]
@@ -1499,7 +1498,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                             window_size_left,
                             window_size_right,
                         )
-                        for i in cutlass.range(1, seqlen_kv_loop_steps, 1, unroll=1):
+                        for _ in cutlass.range(1, seqlen_kv_loop_steps, 1, unroll=1):
                             # Rescale O0
                             s0_corr_consumer, mma_corr_consumer = (
                                 self.correction_rescale(
@@ -1600,9 +1599,9 @@ class BlackwellFusedMultiHeadAttentionForward:
     def mma_qk(
         self,
         tiled_mma: cute.TiledMma,
-        tensor_args: Tuple,
-        pipeline_args: Tuple,
-    ) -> Tuple[pipeline.PipelineProducer, pipeline.PipelineProducer]:
+        tensor_args: tuple,
+        pipeline_args: tuple,
+    ) -> tuple[pipeline.PipelineProducer, pipeline.PipelineProducer]:
         """Perform a single step of the QK GEMM computation on a block of attention scores.
 
         :param tiled_mma: Tiled MMA for QK GEMM
@@ -1643,10 +1642,10 @@ class BlackwellFusedMultiHeadAttentionForward:
         self,
         tiled_mma: cute.TiledMma,
         whether_acc: bool,
-        tensor_args: Tuple,
-        pipeline_args: Tuple,
-        skip_pv_args: Tuple,
-    ) -> Tuple[
+        tensor_args: tuple,
+        pipeline_args: tuple,
+        skip_pv_args: tuple,
+    ) -> tuple[
         pipeline.PipelineProducer,
         pipeline.PipelineConsumer,
     ]:
@@ -1725,7 +1724,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         stage,
         skip_softmax_count,
         total_softmax_count,
-    ) -> Tuple[bool, float]:
+    ) -> tuple[bool, float]:
         """Calculate the skip softmax flag and the row maximum.
 
         :param row_max: The row maximum.
@@ -1778,7 +1777,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         if not skip_softmax:
             row_max = max(row_max, tile_row_max)
 
-        if cutlass.const_expr(skip_softmax_count is not None):
+        # Compile-time const_expr guard before runtime thread_idx check.
+        if cutlass.const_expr(skip_softmax_count is not None):  # noqa: SIM102
             if thread_idx == 0:
                 if skip_softmax:
                     cute.arch.atomic_add(skip_softmax_count.iterator.llvm_ptr, Int32(1))
@@ -1847,12 +1847,14 @@ class BlackwellFusedMultiHeadAttentionForward:
                         (minus_row_max_scale, minus_row_max_scale),
                     )
                 tTMEM_LOADrS[i + 1] = cute.math.exp2(tTMEM_LOADrS[i + 1], fastmath=True)
-                if cutlass.const_expr(i == EXP2_EMULATION_OFFSET - ARV_COUNT):
-                    if cutlass.const_expr(self.enable_sequence_barrier):
-                        if cutlass.const_expr(stage == 0):
-                            self.sequence_s1_s0_barrier.arrive()
-                        else:
-                            self.sequence_s0_s1_barrier.arrive()
+                if cutlass.const_expr(
+                    i == EXP2_EMULATION_OFFSET - ARV_COUNT
+                    and self.enable_sequence_barrier
+                ):
+                    if cutlass.const_expr(stage == 0):
+                        self.sequence_s1_s0_barrier.arrive()
+                    else:
+                        self.sequence_s0_s1_barrier.arrive()
 
         for i in cutlass.range_constexpr(
             EXP2_EMULATION_OFFSET - CVT_COUNT,
@@ -1956,13 +1958,13 @@ class BlackwellFusedMultiHeadAttentionForward:
         self,
         stage: int,
         whether_apply_mask: bool,
-        iter_args: Tuple,
-        stats_args: Tuple,
-        pipeline_args: Tuple,
-        value_args: Tuple,
-        atom_args: Tuple,
-        tensor_args: Tuple,
-    ) -> Tuple[Tuple, Tuple]:
+        iter_args: tuple,
+        stats_args: tuple,
+        pipeline_args: tuple,
+        value_args: tuple,
+        atom_args: tuple,
+        tensor_args: tuple,
+    ) -> tuple[tuple, tuple]:
         """Perform a single step of the softmax computation on a block of attention scores.
 
         This method processes one block of the attention matrix, computing numerically stable
@@ -2248,7 +2250,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         row_max_safe = row_max
         if row_max == -cutlass.Float32.inf:
             row_max_safe = 0.0
-        if cutlass.const_expr(self.rescale_threshold > 0.0):
+        # Compile-time const_expr guard before runtime threshold check.
+        if cutlass.const_expr(self.rescale_threshold > 0.0):  # noqa: SIM102
             if (
                 row_max_safe - old_row_max
             ) * scale_softmax_log2 <= self.rescale_threshold:
@@ -2427,13 +2430,13 @@ class BlackwellFusedMultiHeadAttentionForward:
     def softmax(
         self,
         stage: int,
-        tensor_args: Tuple,
-        pipeline_args: Tuple,
-        inplace_args: Tuple,
+        tensor_args: tuple,
+        pipeline_args: tuple,
+        inplace_args: tuple,
         qk_thr_mma: cute.ThrMma,
-        value_args: Tuple,
-        mask_args: Tuple,
-        sched_args: Tuple,
+        value_args: tuple,
+        mask_args: tuple,
+        sched_args: tuple,
     ):
         """Compute softmax on attention scores from QK matrix multiplication.
 
@@ -2557,9 +2560,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         tiled_tmem_store = tcgen05.make_tmem_copy(tmem_store_atom, tStS_P)
         thr_tmem_store = tiled_tmem_store.get_slice(thread_idx)
         tTMEM_STOREtS_x4 = thr_tmem_store.partition_D(tStS_P)
-        if cutlass.const_expr(self.enable_sequence_barrier):
-            if cutlass.const_expr(stage == 1):
-                self.sequence_s0_s1_barrier.arrive()
+        if cutlass.const_expr(self.enable_sequence_barrier and stage == 1):
+            self.sequence_s0_s1_barrier.arrive()
         while work_tile.is_valid_tile:
             curr_block_coord = work_tile.tile_idx
             batch_coord = curr_block_coord[2][1]
@@ -2635,14 +2637,14 @@ class BlackwellFusedMultiHeadAttentionForward:
 
                 def softmax_loop(
                     whether_apply_mask: bool,
-                    loop_args: Tuple,
-                    stats_args: Tuple,
-                    pipeline_args: Tuple,
-                    value_args: Tuple,
-                    atom_args: Tuple,
-                    tensor_args: Tuple,
+                    loop_args: tuple,
+                    stats_args: tuple,
+                    pipeline_args: tuple,
+                    value_args: tuple,
+                    atom_args: tuple,
+                    tensor_args: tuple,
                     cS: cute.Tensor,
-                ) -> Tuple[Tuple, Tuple]:
+                ) -> tuple[tuple, tuple]:
                     start_index, iter_num, upper_bound = loop_args
                     for i in cutlass.range(
                         start_index, start_index + iter_num, 1, unroll=1
@@ -2729,8 +2731,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         thr_mma: cute.ThrMma,
         tiled_tmem_load_vec: cute.TiledCopy,
         scale_softmax_log2: Float32,
-        tensor_args: Tuple,
-        pipeline_args: Tuple,
+        tensor_args: tuple,
+        pipeline_args: tuple,
     ):
         """Rescale intermediate attention results based on softmax normalization factor.
 
@@ -2841,8 +2843,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         thr_mma: cute.ThrMma,
         tOtO: cute.Tensor,
         gO: cute.Tensor,
-        mLSE: Optional[cute.Tensor],
-        value_args: Tuple,
+        mLSE: cute.Tensor | None,
+        value_args: tuple,
     ):
         row_idx, cuseqlen_q, seqlen_q, blk_coord = value_args
 
@@ -2906,7 +2908,8 @@ class BlackwellFusedMultiHeadAttentionForward:
                 tGMrO_stg = thr_gmem_store.partition_S(tGMrO)
                 tTMEM_LOADgO_stg = thr_gmem_store.partition_D(tTMEM_LOADgO_i)
                 cute.copy(gmem_store_atom, tGMrO_stg, tTMEM_LOADgO_stg)
-        if cutlass.const_expr(mLSE is not None):
+        # Compile-time const_expr guard before runtime row_idx check.
+        if cutlass.const_expr(mLSE is not None):  # noqa: SIM102
             if row_idx < seqlen_q:
                 mLSE[row_idx + cuseqlen_q, blk_coord[2]] = -Float32.inf
         return
@@ -2937,9 +2940,9 @@ class BlackwellFusedMultiHeadAttentionForward:
         self,
         thr_mma: cute.ThrMma,
         tiled_tmem_load_vec: cute.TiledCopy,
-        tensor_args: Tuple,
-        pipeline_args: Tuple,
-        value_args: Tuple,
+        tensor_args: tuple,
+        pipeline_args: tuple,
+        value_args: tuple,
     ):
         """Apply final scaling and transformation to attention output, then STG to global memory.
 
@@ -3033,10 +3036,10 @@ class BlackwellFusedMultiHeadAttentionForward:
 
     def check_supported_dtypes(
         self,
-        in_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
-        qk_acc_dtype: Type[cutlass.Numeric],
-        pv_acc_dtype: Type[cutlass.Numeric],
+        in_dtype: type[cutlass.Numeric],
+        out_dtype: type[cutlass.Numeric],
+        qk_acc_dtype: type[cutlass.Numeric],
+        pv_acc_dtype: type[cutlass.Numeric],
     ):
         if in_dtype not in {cutlass.Float8E4M3FN, cutlass.Float16, cutlass.BFloat16}:
             raise testing.CantImplementError("Unsupported in_dtype")
@@ -3049,9 +3052,9 @@ class BlackwellFusedMultiHeadAttentionForward:
 
     def check_invalid_shape(
         self,
-        in_dtype: Type[cutlass.Numeric],
-        q_shape: Tuple[int, int, int, int],
-        k_shape: Tuple[int, int, int, int],
+        in_dtype: type[cutlass.Numeric],
+        q_shape: tuple[int, int, int, int],
+        k_shape: tuple[int, int, int, int],
     ):
         b, s_q, h_q, d = q_shape
         b_, s_k, h_k, d_ = k_shape
@@ -3077,12 +3080,12 @@ class BlackwellFusedMultiHeadAttentionForward:
 
     def can_implement(
         self,
-        q_shape: Tuple[int, int, int, int],
-        k_shape: Tuple[int, int, int, int],
-        in_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
-        qk_acc_dtype: Type[cutlass.Numeric],
-        pv_acc_dtype: Type[cutlass.Numeric],
+        q_shape: tuple[int, int, int, int],
+        k_shape: tuple[int, int, int, int],
+        in_dtype: type[cutlass.Numeric],
+        out_dtype: type[cutlass.Numeric],
+        qk_acc_dtype: type[cutlass.Numeric],
+        pv_acc_dtype: type[cutlass.Numeric],
     ) -> bool:
         """
         :param q_shape: Shape of the query tensor.
@@ -3120,20 +3123,20 @@ class BlackwellFusedMultiHeadAttentionForward:
 
 
 def run(
-    q_shape: Union[Tuple[int, int, int, int], Tuple[int, Tuple[int, ...], int, int]],
-    k_shape: Union[Tuple[int, int, int, int], Tuple[int, Tuple[int, ...], int, int]],
-    in_dtype: Type[cutlass.Numeric],
-    out_dtype: Type[cutlass.Numeric],
-    qk_acc_dtype: Type[cutlass.Numeric],
-    pv_acc_dtype: Type[cutlass.Numeric],
-    mma_tiler_mn: Tuple[int, int],
+    q_shape: tuple[int, int, int, int] | tuple[int, tuple[int, ...], int, int],
+    k_shape: tuple[int, int, int, int] | tuple[int, tuple[int, ...], int, int],
+    in_dtype: type[cutlass.Numeric],
+    out_dtype: type[cutlass.Numeric],
+    qk_acc_dtype: type[cutlass.Numeric],
+    pv_acc_dtype: type[cutlass.Numeric],
+    mma_tiler_mn: tuple[int, int],
     enable_ex2_emulation: bool,
     enable_skip_correction: bool,
     is_persistent: bool,
     is_causal: bool,
     bottom_right_align: bool,
     lse_calculation: bool,
-    window_size: Tuple[int, int],
+    window_size: tuple[int, int],
     scale_q: float,
     scale_k: float,
     scale_v: float,
@@ -3903,10 +3906,10 @@ if __name__ == "__main__":
     def parse_comma_separated_ints(s: str):
         try:
             return tuple(int(x.strip()) for x in s.split(","))
-        except ValueError:
+        except ValueError as exc:
             raise argparse.ArgumentTypeError(
                 "Invalid format. Expected comma-separated integers."
-            )
+            ) from exc
 
     def parse_nested_comma_separated_ints(s: str):
         try:
@@ -3938,11 +3941,13 @@ if __name__ == "__main__":
 
         except ValueError as e:
             if str(e) == "Mismatched parentheses":
-                raise argparse.ArgumentTypeError("Mismatched parentheses in input")
+                raise argparse.ArgumentTypeError(
+                    "Mismatched parentheses in input"
+                ) from e
             else:
                 raise argparse.ArgumentTypeError(
                     "Invalid format. Expected comma-separated integers with optional parentheses for nested tuple."
-                )
+                ) from e
 
     parser = argparse.ArgumentParser(description="Example of FMHA on Blackwell.")
 

@@ -95,7 +95,7 @@ def _selection(selection) -> dict | None:
 
 
 def _fragment(fragment) -> dict:
-    return {key: value for key, value in dataclasses.asdict(fragment).items()}
+    return dict(dataclasses.asdict(fragment))
 
 
 def _filters(filters) -> dict | None:
@@ -149,7 +149,7 @@ def _record(kind: str, args, run):
     _DEPTH.value = depth + 1
     try:
         answer = run()
-    except Exception as error:  # noqa: BLE001 -- recorded, then re-raised
+    except Exception as error:  # Recorded, then re-raised.
         record["result"] = _error(error)
         RECORDS.append(record)
         raise

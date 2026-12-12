@@ -20,7 +20,7 @@
 
 """Ascend fused activation operators."""
 
-from functools import lru_cache
+from functools import cache
 
 import torch
 import torch_npu
@@ -59,7 +59,7 @@ def dequant_silu_and_mul_quant(x, weight_scale, activation_scale):
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _unit_smooth_scale(device: torch.device, width: int) -> torch.Tensor:
     # CANN 9.0's SwiGluQuant reads this optional input unconditionally.
     # Keep the identity tensor alive across graph capture/replay; do not create

@@ -220,6 +220,109 @@ def read_cpu_topology(
         ) from exc
 
 
+def _plan_for_core_count(
+    count: int,
+    cores: tuple[CpuCore, ...],
+    partial_cores: tuple[CpuCore, ...],
+    choices: list[dict[int, tuple[int, ...]]],
+    eligible: list[dict[int, tuple[int, ...]]],
+    node_ids: list[int],
+    locality: list[int],
+    worker_count: int,
+) -> AffinityPlan | None:
+    candidates = [
+        tuple(node for node in node_ids if len(e[node]) >= count) for e in eligible
+    ]
+    if any(not nodes for nodes in candidates):
+        return None
+    # Only cores reachable by workers that can fit on this node count.
+    capacity = {
+        node: len({core for e in eligible if len(e[node]) >= count for core in e[node]})
+        for node in node_ids
+    }
+    if sum(size // count for size in capacity.values()) < worker_count:
+        return None
+    order = sorted(
+        range(worker_count),
+        key=lambda rank: (len(candidates[rank]), len(choices[rank]), rank),
+    )
+    residents = {node: [] for node in node_ids}
+    assignments = {}
+
+    def match_node(node, ranks):
+        # Match core slots rather than greedily consuming a scarce core
+        # required by a later worker with a narrower device-local mask.
+        owners = {}
+
+        def assign(slot, seen):
+            rank, _ = slot
+            for core in eligible[rank][node]:
+                if core in seen:
+                    continue
+                seen.add(core)
+                if core not in owners or assign(owners[core], seen):
+                    owners[core] = slot
+                    return True
+            return False
+
+        for rank in ranks:
+            for slot in range(count):
+                if not assign((rank, slot), set()):
+                    return None
+        return {
+            rank: tuple(i for i, owner in owners.items() if owner[0] == rank)
+            for rank in ranks
+        }
+
+    failed = set()
+
+    def place(index):
+        if index == len(order):
+            return True
+        state = tuple(
+            tuple(sorted(locality[r] for r in residents[n])) for n in node_ids
+        )
+        if state in failed:
+            return False
+        rank = order[index]
+        nodes = sorted(
+            candidates[rank],
+            key=lambda node: (
+                -(capacity[node] - len(residents[node]) * count),
+                node,
+            ),
+        )
+        for node in nodes:
+            ranks = residents[node] + [rank]
+            matching = match_node(node, ranks)
+            if matching is None:
+                continue
+            previous = {r: assignments[r] for r in residents[node]}
+            residents[node].append(rank)
+            assignments.update(matching)
+            if place(index + 1):
+                return True
+            residents[node].pop()
+            del assignments[rank]
+            assignments.update(previous)
+        failed.add(state)
+        return False
+
+    if not place(0):
+        return None
+    used = {i for indices in assignments.values() for i in indices}
+    masks = tuple(
+        tuple(sorted(cpu for i in assignments[r] for cpu in choices[r][i]))
+        for r in range(worker_count)
+    )
+    return AffinityPlan(
+        masks,
+        tuple(cores[assignments[r][0]].node for r in range(worker_count)),
+        count,
+        tuple(core for i, core in enumerate(cores) if i not in used) + partial_cores,
+    )
+
+
 def plan_cpu_affinity(
     cores: tuple[CpuCore, ...],
     device_affinities: tuple[tuple[int, ...], ...],
@@ -269,99 +372,18 @@ def plan_cpu_affinity(
     classes = {}
     locality = [classes.setdefault(tuple(choice), len(classes)) for choice in choices]
     for count in range(budget // worker_count, 0, -1):
-        candidates = [
-            tuple(node for node in node_ids if len(e[node]) >= count) for e in eligible
-        ]
-        if any(not nodes for nodes in candidates):
-            continue
-        # Only cores reachable by workers that can fit on this node count.
-        capacity = {
-            node: len(
-                {core for e in eligible if len(e[node]) >= count for core in e[node]}
-            )
-            for node in node_ids
-        }
-        if sum(size // count for size in capacity.values()) < worker_count:
-            continue
-        order = sorted(
-            range(worker_count),
-            key=lambda rank: (len(candidates[rank]), len(choices[rank]), rank),
+        result = _plan_for_core_count(
+            count,
+            cores,
+            partial_cores,
+            choices,
+            eligible,
+            node_ids,
+            locality,
+            worker_count,
         )
-        residents = {node: [] for node in node_ids}
-        assignments = {}
-
-        def match_node(node, ranks):
-            # Match core slots rather than greedily consuming a scarce core
-            # required by a later worker with a narrower device-local mask.
-            owners = {}
-
-            def assign(slot, seen):
-                rank, _ = slot
-                for core in eligible[rank][node]:
-                    if core in seen:
-                        continue
-                    seen.add(core)
-                    if core not in owners or assign(owners[core], seen):
-                        owners[core] = slot
-                        return True
-                return False
-
-            for rank in ranks:
-                for slot in range(count):
-                    if not assign((rank, slot), set()):
-                        return None
-            return {
-                rank: tuple(i for i, owner in owners.items() if owner[0] == rank)
-                for rank in ranks
-            }
-
-        failed = set()
-
-        def place(index):
-            if index == len(order):
-                return True
-            state = tuple(
-                tuple(sorted(locality[r] for r in residents[n])) for n in node_ids
-            )
-            if state in failed:
-                return False
-            rank = order[index]
-            nodes = sorted(
-                candidates[rank],
-                key=lambda node: (
-                    -(capacity[node] - len(residents[node]) * count),
-                    node,
-                ),
-            )
-            for node in nodes:
-                ranks = residents[node] + [rank]
-                matching = match_node(node, ranks)
-                if matching is None:
-                    continue
-                previous = {r: assignments[r] for r in residents[node]}
-                residents[node].append(rank)
-                assignments.update(matching)
-                if place(index + 1):
-                    return True
-                residents[node].pop()
-                del assignments[rank]
-                assignments.update(previous)
-            failed.add(state)
-            return False
-
-        if place(0):
-            used = {i for indices in assignments.values() for i in indices}
-            masks = tuple(
-                tuple(sorted(cpu for i in assignments[r] for cpu in choices[r][i]))
-                for r in range(worker_count)
-            )
-            return AffinityPlan(
-                masks,
-                tuple(cores[assignments[r][0]].node for r in range(worker_count)),
-                count,
-                tuple(core for i, core in enumerate(cores) if i not in used)
-                + partial_cores,
-            )
+        if result is not None:
+            return result
     partial_note = (
         f" after excluding {len(partial_cores)} partial-SMT core(s)"
         if partial_cores
@@ -455,27 +477,37 @@ def prepare_worker_cpu_affinity(
     )
     if unsupported:
         logger.info(
-            f"DCMI does not report CPU locality for NPUs {unsupported}; "
-            "using balanced placement across the allowed host NUMA nodes"
+            "DCMI does not report CPU locality for NPUs %s; "
+            "using balanced placement across the allowed host NUMA nodes",
+            unsupported,
         )
     widths = {len(core.cpus) for core in cores}
     if len(widths) > 1:
         max_width = max(widths)
         partial_count = sum(len(core.cpus) < max_width for core in cores)
         logger.info(
-            f"Container cpuset exposes mixed SMT widths {sorted(widths)}; "
-            f"reserving {partial_count} partial-SMT physical core(s) outside "
-            f"worker masks and planning over {len(cores) - partial_count} "
-            f"full-width (SMT={max_width}) core(s)"
+            "Container cpuset exposes mixed SMT widths %s; "
+            "reserving %d partial-SMT physical core(s) outside "
+            "worker masks and planning over %d full-width (SMT=%d) core(s)",
+            sorted(widths),
+            partial_count,
+            len(cores) - partial_count,
+            max_width,
         )
     plan = plan_cpu_affinity(cores, device_affinities, reserve_percent)
     for device, node, cpus in zip(
         device_ids, plan.worker_nodes, plan.worker_cpus, strict=True
     ):
         logger.info(
-            f"NPU {device}: NUMA {node}, {plan.cores_per_worker} physical cores, "
-            f"{len(cpus)} logical CPUs {cpus}; {len(plan.reserved_cores)} physical "
-            "cores remain outside this launch's worker masks"
+            "NPU %d: NUMA %d, %d physical cores, "
+            "%d logical CPUs %s; %d physical "
+            "cores remain outside this launch's worker masks",
+            device,
+            node,
+            plan.cores_per_worker,
+            len(cpus),
+            cpus,
+            len(plan.reserved_cores),
         )
     cpus_by_device = dict(zip(device_ids, plan.worker_cpus, strict=True))
 

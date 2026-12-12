@@ -151,7 +151,7 @@ def test_registered_handler_updates_only_lengths(monkeypatch):
     handlers = SimpleNamespace(
         NpuGraphOpHandler=Base,
         register_npu_graph_handler=lambda names: lambda cls: registry.update(
-            {name: cls for name in names}
+            dict.fromkeys(names, cls)
         ),
     )
     op = Mock(__name__="npu_mla_fia_packed.out")
@@ -188,7 +188,7 @@ def test_registered_handler_updates_only_lengths(monkeypatch):
 )
 @pytest.mark.parametrize("return_lse", [False, True])
 def test_packed_graph_live_updates(monkeypatch, batch, heads, page_size, return_lse):
-    import torch_npu
+    import torch_npu  # noqa: F401 -- registers torch.npu device backend
     from tokenspeed_kernel_npu.ops.mla import mla_decode_with_kvcache
 
     assert adapter._packed_op() is not None, "packed op and graph handler are required"
@@ -247,7 +247,7 @@ def test_packed_graph_live_updates(monkeypatch, batch, heads, page_size, return_
             native.setattr(adapter, "_packed_op", lambda: None)
             expected = invoke(lengths)
         expected = expected if return_lse else (expected,)
-        for a, b in zip(saved, expected):
+        for a, b in zip(saved, expected, strict=True):
             torch.testing.assert_close(a, b, rtol=0.01, atol=0.01)
         assert actual[0].data_ptr() == address
 
@@ -475,7 +475,7 @@ def test_packed_graph_service_geometry(monkeypatch):
         with monkeypatch.context() as native:
             native.setattr(adapter, "_packed_op", lambda: None)
             expected = invoke(lengths)
-        for a, b in zip(saved, expected):
+        for a, b in zip(saved, expected, strict=True):
             torch.testing.assert_close(a, b, rtol=0.01, atol=0.0015)
         assert (output.data_ptr(), lse.data_ptr()) == addresses
         assert torch.equal(backing[[0, 1, -2, -1]], guards)

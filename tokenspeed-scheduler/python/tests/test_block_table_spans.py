@@ -42,9 +42,7 @@ FULL_GROUP = "full_attention"
 MAX_ROUNDS = 2000
 
 
-def _config(
-    num_usable_pages: int, *, max_scheduled_tokens: int
-) -> "ts.SchedulerConfig":
+def _config(num_usable_pages: int, *, max_scheduled_tokens: int) -> ts.SchedulerConfig:
     """One replayable SlidingWindow group and one Full group, Fused role,
     prefix caching on, a retraction-capable snapshot pool."""
     cfg = ts.SchedulerConfig()
@@ -82,7 +80,7 @@ def _config(
     return cfg
 
 
-def _spec(request_id: str, tokens: list[int], max_new_tokens: int) -> "ts.RequestSpec":
+def _spec(request_id: str, tokens: list[int], max_new_tokens: int) -> ts.RequestSpec:
     spec = ts.RequestSpec()
     spec.request_id = request_id
     spec.tokens = list(tokens)
@@ -164,7 +162,7 @@ def test_spans_hold_through_chunking_prefix_hit_and_sliding_holes():
     saw_sliding_hole = False
     siblings_submitted = False
     idle_rounds = 0
-    STALL_ROUNDS = 100
+    stall_rounds = 100
 
     for round_index in range(MAX_ROUNDS):
         plan = scheduler.next_execution_plan()
@@ -174,7 +172,7 @@ def test_spans_hold_through_chunking_prefix_hit_and_sliding_holes():
             idle_rounds += 1
             if finished == set(generated):
                 break
-            if idle_rounds >= STALL_ROUNDS:
+            if idle_rounds >= stall_rounds:
                 pytest.fail(f"stalled at round {round_index}: generated={generated}")
             continue
         idle_rounds = 0
@@ -264,7 +262,7 @@ def test_spans_hold_through_retraction():
     finished: set[str] = set()
     retracted = 0
     idle_rounds = 0
-    STALL_ROUNDS = 100
+    stall_rounds = 100
 
     for round_index in range(MAX_ROUNDS):
         plan = scheduler.next_execution_plan()
@@ -274,7 +272,7 @@ def test_spans_hold_through_retraction():
             idle_rounds += 1
             if finished == set(generated):
                 break
-            if idle_rounds >= STALL_ROUNDS:
+            if idle_rounds >= stall_rounds:
                 pytest.fail(
                     f"stalled at round {round_index}: generated={generated}, "
                     f"retracted={retracted}"

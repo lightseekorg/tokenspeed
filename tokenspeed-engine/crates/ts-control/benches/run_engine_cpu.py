@@ -255,18 +255,19 @@ def main():
             }
             print(f"Start {name}", flush=True)
             start = time.monotonic()
-            with output.open("w") as stdout, (args.output / f"{name}.log").open(
-                "w"
-            ) as stderr:
-                with subprocess.Popen(
+            with (
+                output.open("w") as stdout,
+                (args.output / f"{name}.log").open("w") as stderr,
+                subprocess.Popen(
                     command, stdout=stdout, stderr=stderr, start_new_session=True
-                ) as process:
-                    try:
-                        returncode = process.wait(timeout=args.timeout_seconds)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.wait()
-                        returncode = 124
+                ) as process,
+            ):
+                try:
+                    returncode = process.wait(timeout=args.timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    returncode = 124
             record.update(
                 returncode=returncode,
                 elapsed_seconds=time.monotonic() - start,

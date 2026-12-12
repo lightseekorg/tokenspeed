@@ -27,7 +27,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import torch_npu  # noqa: F401
+import torch_npu  # noqa: F401 -- registers torch.npu device backend
 from tokenspeed_kernel.ops.attention.ascend_qcp_prefill_workspace import (
     AscendQCPPrefillWorkspaceLayout,
 )

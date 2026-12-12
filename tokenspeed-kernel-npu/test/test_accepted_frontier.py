@@ -25,7 +25,9 @@ import pytest
 import torch
 
 torch_npu = pytest.importorskip("torch_npu")
-from tokenspeed_kernel.ops.metadata import advance_accepted_frontier
+from tokenspeed_kernel.ops.metadata import (  # noqa: E402 -- requires torch_npu
+    advance_accepted_frontier,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch_npu.npu.is_available(), reason="Ascend NPU required"

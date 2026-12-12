@@ -140,7 +140,9 @@ class TestPrefillKvPageBudget:
         assert (
             sum(
                 (p + n + 15) // 16
-                for p, n in zip(batch.extend_prefix_lens, batch.input_lengths)
+                for p, n in zip(
+                    batch.extend_prefix_lens, batch.input_lengths, strict=False
+                )
             )
             == 3
         )
@@ -742,7 +744,7 @@ class TestUpdateReserveNumTokens:
         """UpdateReserveNumTokens on a Submitted request raises an exception."""
         s = Scheduler(make_config())
         submit(s, "r0", list(range(4)))
-        with pytest.raises(Exception):
+        with pytest.raises(RuntimeError, match="FSM transition invalid"):
             s.advance(make_update_reserve_event("r0", 8))
 
     def test_reserve_causes_extra_page_allocation_on_decode(self):

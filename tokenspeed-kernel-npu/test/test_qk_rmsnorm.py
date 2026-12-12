@@ -47,7 +47,9 @@ def test_qk_rmsnorm_eager_and_graph(dtype, q_heads):
 
     def check(outputs):
         tolerance = 0.02 if dtype == torch.bfloat16 else 0.002
-        for actual, expected in zip(outputs, (reference(q, qw), reference(k, kw))):
+        for actual, expected in zip(
+            outputs, (reference(q, qw), reference(k, kw)), strict=True
+        ):
             torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
 
     def run():

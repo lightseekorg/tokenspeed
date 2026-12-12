@@ -27,7 +27,7 @@ from dataclasses import dataclass
 import torch
 
 try:
-    import flash_ops  # noqa: F401
+    import flash_ops  # noqa: F401 -- registers torch.ops.custom
 except ImportError as exc:
     raise ImportError(
         "Ascend full sampling requires flash_ops built with the npu_sample "

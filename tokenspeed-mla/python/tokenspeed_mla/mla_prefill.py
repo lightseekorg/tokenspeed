@@ -28,7 +28,6 @@ No padding required — kernel handles ragged varlen directly.
 
 import logging
 import math
-from typing import Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
@@ -129,8 +128,11 @@ def _compile_prefill_kernel(
     window_right = Int32(0) if is_causal else None
 
     logger.info(
-        f"Compiling CuteDSL FMHA prefill kernel: "
-        f"head_dim=({head_dim_qk},{head_dim_v}), causal={is_causal}, lse={return_lse}"
+        "Compiling CuteDSL FMHA prefill kernel: " "head_dim=(%d,%d), causal=%s, lse=%s",
+        head_dim_qk,
+        head_dim_v,
+        is_causal,
+        return_lse,
     )
 
     # New API: pass cute.Tensor directly (not .iterator).
@@ -272,10 +274,16 @@ def warmup_compile_prefill(
             if config in _compiled_kernels:
                 continue
             logger.info(
-                f"Pre-compiling CuteDSL FMHA prefill kernel: "
-                f"head_dim=({d_qk},{d_v}), causal={is_causal}, lse={return_lse} "
-                f"use_pdl={enable_pdl}, ex2_emulation={enable_ex2_emulation} "
-                f"(warmup, no serving traffic yet)"
+                "Pre-compiling CuteDSL FMHA prefill kernel: "
+                "head_dim=(%d,%d), causal=%s, lse=%s "
+                "use_pdl=%s, ex2_emulation=%s "
+                "(warmup, no serving traffic yet)",
+                d_qk,
+                d_v,
+                is_causal,
+                return_lse,
+                enable_pdl,
+                enable_ex2_emulation,
             )
             _compiled_kernels[config] = _compile_prefill_kernel(
                 q_dtype,
@@ -341,11 +349,11 @@ def tokenspeed_mla_prefill(
     softmax_scale: float,
     is_causal: bool = True,
     return_lse: bool = False,
-    cum_seq_lens_q: Optional[torch.Tensor] = None,
-    max_seq_len_q: Optional[int] = None,
+    cum_seq_lens_q: torch.Tensor | None = None,
+    max_seq_len_q: int | None = None,
     enable_pdl: bool = False,
-    out: Optional[torch.Tensor] = None,
-) -> "torch.Tensor | Tuple[torch.Tensor, torch.Tensor]":
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """CuTe DSL FMHA prefill kernel for MLA on SM100, SM103 and SM107.
 
     Q/K/V are plain ragged tensors — no padding required:
@@ -394,11 +402,23 @@ def tokenspeed_mla_prefill(
 
     if _call_count <= 3:
         logger.debug(
-            f"tokenspeed_mla_prefill called (#{_call_count}): "
-            f"q_tokens={total_q_tokens}, kv_tokens={total_kv_tokens}, "
-            f"h_q={h_q}, h_k={h_k}, h_r={h_r}, d_qk={d_qk}, d_v={d_v}, "
-            f"bs={batch_size}, max_sq={max_seq_len_q}, max_sk={max_seq_len_kv}, "
-            f"lse={return_lse}"
+            "tokenspeed_mla_prefill called (#%d): "
+            "q_tokens=%d, kv_tokens=%d, "
+            "h_q=%d, h_k=%d, h_r=%d, d_qk=%d, d_v=%d, "
+            "bs=%d, max_sq=%d, max_sk=%d, "
+            "lse=%s",
+            _call_count,
+            total_q_tokens,
+            total_kv_tokens,
+            h_q,
+            h_k,
+            h_r,
+            d_qk,
+            d_v,
+            batch_size,
+            max_seq_len_q,
+            max_seq_len_kv,
+            return_lse,
         )
 
     # Reshape to 5D layout expected by fmha.py:

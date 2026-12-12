@@ -35,8 +35,6 @@ module docstring lists the kernel changes. Upstream copyright and license
 notices are reproduced above.
 """
 
-from typing import Optional, Tuple
-
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, vector
 from cutlass.cute.typing import Float16, Float32, Uint32
@@ -48,8 +46,8 @@ def pack_f16x2(
     a: Float16,
     b: Float16,
     *,
-    loc: Optional[ir.Location] = None,
-    ip: Optional[ir.InsertionPoint] = None,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
 ) -> Uint32:
     """Pack two Float16 values into one f16x2 Uint32 register."""
     vec_f16x2_type = ir.VectorType.get([2], Float16.mlir_type, loc=loc)
@@ -64,8 +62,8 @@ def add_packed_f16x2_u32(
     a: Uint32,
     b: Uint32,
     *,
-    loc: Optional[ir.Location] = None,
-    ip: Optional[ir.InsertionPoint] = None,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
 ) -> Uint32:
     """Add two packed f16x2 values stored in Uint32 registers."""
     return Uint32(
@@ -85,8 +83,8 @@ def add_packed_f16x2_u32(
 def reduce_sum_packed_f16x2_to_f32(
     packed: Uint32,
     *,
-    loc: Optional[ir.Location] = None,
-    ip: Optional[ir.InsertionPoint] = None,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
 ) -> Float32:
     """Unpack a f16x2 Uint32 register and return the f32 sum of both lanes."""
     return Float32(
@@ -118,9 +116,9 @@ def softmax_f32x4_to_f16x2x2_and_e4m3x4(
     packed_b: Uint32,
     packed_c: Uint32,
     *,
-    loc: Optional[ir.Location] = None,
-    ip: Optional[ir.InsertionPoint] = None,
-) -> Tuple[Uint32, Uint32, Uint32]:
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> tuple[Uint32, Uint32, Uint32]:
     """Fused f32x4 softmax step returning two f16x2 sums and packed e4m3x4.
 
     Intended for the non-correction softmax stage where the accumulated error

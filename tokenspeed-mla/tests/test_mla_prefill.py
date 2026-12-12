@@ -95,7 +95,7 @@ def _inputs(q_lens, kv_lens, heads, kv_heads):
 def _reference(q, k, v, q_lens, kv_lens, causal):
     outputs, lses = [], []
     q_start = kv_start = 0
-    for q_len, kv_len in zip(q_lens, kv_lens):
+    for q_len, kv_len in zip(q_lens, kv_lens, strict=True):
         qi = q[q_start : q_start + q_len].float().cpu().transpose(0, 1)
         ki = k[kv_start : kv_start + kv_len].float().cpu().transpose(0, 1)
         vi = v[kv_start : kv_start + kv_len].float().cpu().transpose(0, 1)

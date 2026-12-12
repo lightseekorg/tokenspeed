@@ -24,7 +24,7 @@ import torch
 
 def _npu_available() -> bool:
     try:
-        import torch_npu  # noqa: F401
+        import torch_npu  # noqa: F401 -- availability probe registers NPU backend
     except ImportError:
         return False
     return torch.npu.is_available()

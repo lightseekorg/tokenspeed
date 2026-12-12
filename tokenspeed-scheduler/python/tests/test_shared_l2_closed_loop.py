@@ -80,14 +80,14 @@ class _Pool:
             groups = []
             for group in self.groups:
                 state = group.attn_kind == ts.AttnKind.State
-                kwargs = dict(
-                    group_id=group.group_id,
-                    block_granularity=group.block_granularity,
-                    total_pages=cfg.num_device_pages
+                kwargs = {
+                    "group_id": group.group_id,
+                    "block_granularity": group.block_granularity,
+                    "total_pages": cfg.num_device_pages
                     * (1 if state else P // group.block_granularity),
-                    attn_kind=group.attn_kind,
-                    transfer_policy=group.transfer_policy,
-                )
+                    "attn_kind": group.attn_kind,
+                    "transfer_policy": group.transfer_policy,
+                }
                 if group.attn_kind == ts.AttnKind.SlidingWindow:
                     kwargs["sliding_window_tokens"] = group.sliding_window_tokens
                 groups.append(ts.CacheGroupConfig(**kwargs))
@@ -174,11 +174,12 @@ class _Rank(closed_loop._Loop):
         for op in plan.cache:
             if isinstance(op, ts.Cache.LoadBackOp):
                 for op_id, groups, sources in zip(
-                    op.op_ids, op.group_ids, op.src_pages
+                    op.op_ids, op.group_ids, op.src_pages, strict=True
                 ):
                     # Every source is a proxy block the runtime knows.
                     pages = [
-                        (g, self.page_of[(g, src)]) for g, src in zip(groups, sources)
+                        (g, self.page_of[(g, src)])
+                        for g, src in zip(groups, sources, strict=True)
                     ]
                     self.reads[op_id] = pages
                     for page in pages:
@@ -214,7 +215,7 @@ class _Rank(closed_loop._Loop):
         events = ts.ExecutionEvent()
         for op in writes:
             ticket, pages = self.pool.reserve(self.client, op.keys, op.buckets)
-            for key, page in zip(op.keys, pages):
+            for key, page in zip(op.keys, pages, strict=True):
                 if page >= 1:
                     assert (
                         key[1],

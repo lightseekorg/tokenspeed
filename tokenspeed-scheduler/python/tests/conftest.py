@@ -15,7 +15,7 @@ K3_STATE_GROUPS = ("linear_attention_0", "linear_attention_1", "linear_attention
 K3_GROUP_IDS = (K3_HISTORY_GROUP,) + K3_STATE_GROUPS
 
 
-def _make_k3_config() -> "ts.SchedulerConfig":
+def _make_k3_config() -> ts.SchedulerConfig:
     """Kimi-K3-shaped 4-group config: one full-attention History group plus
     three linear-attention State groups. A State group has no token span
     (block_granularity 0): its table is two slots, the input checkpoint and
@@ -47,7 +47,7 @@ def _make_k3_config() -> "ts.SchedulerConfig":
     return cfg
 
 
-def _spec(request_id: str, tokens: list[int]) -> "ts.RequestSpec":
+def _spec(request_id: str, tokens: list[int]) -> ts.RequestSpec:
     spec = ts.RequestSpec()
     spec.request_id = request_id
     spec.tokens = list(tokens)
@@ -93,12 +93,12 @@ def _positive(row) -> list[int]:
 
 def storage_ops(plan):
     """The Host-only commands in a scheduler's unified cache plan."""
-    Cache = ts.Cache
+    cache = ts.Cache
 
     types = (
-        Cache.StorageQueryOp,
-        Cache.StorageGetOp,
-        Cache.StoragePutOp,
-        Cache.StorageCancelOp,
+        cache.StorageQueryOp,
+        cache.StorageGetOp,
+        cache.StoragePutOp,
+        cache.StorageCancelOp,
     )
     return [operation for operation in plan.cache if isinstance(operation, types)]

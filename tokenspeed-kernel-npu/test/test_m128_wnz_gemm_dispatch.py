@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812 -- standard PyTorch alias
 from tokenspeed_kernel.profiling import ShapeCapture
 from torch.utils._python_dispatch import TorchDispatchMode
 

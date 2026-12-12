@@ -109,12 +109,12 @@ def test_stop_conditions_match_cpu(
         torch.full((batch,), -1, dtype=torch.int32),
     ]
     device = [tensor.to("npu") for tensor in initial]
-    kwargs = dict(
-        num_extends=extends,
-        num_prefill_outputs=outputs,
-        decode_width=width,
-        padding_index=padding_index,
-    )
+    kwargs = {
+        "num_extends": extends,
+        "num_prefill_outputs": outputs,
+        "decode_width": width,
+        "padding_index": padding_index,
+    }
     if implementation == "triton":
         # Restrict the solution while retaining capability filtering: a plugin
         # must not hide the portable Ascend fallback's numerical behavior.

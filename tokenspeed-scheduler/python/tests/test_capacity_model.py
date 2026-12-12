@@ -24,7 +24,7 @@ def _sizing_config(
     decode_input_tokens: int,
     overlap_schedule_depth: int,
     groups: list,
-) -> "ts.SchedulerConfig":
+) -> ts.SchedulerConfig:
     """A config as the recipes hand it to the model: no page counts yet."""
     cfg = ts.SchedulerConfig()
     cfg.role = role
@@ -40,7 +40,7 @@ def _sizing_config(
     return cfg
 
 
-def _full(group_id: str, block_granularity: int, packing: int) -> "ts.CacheGroupConfig":
+def _full(group_id: str, block_granularity: int, packing: int) -> ts.CacheGroupConfig:
     return ts.CacheGroupConfig(
         group_id=group_id,
         block_granularity=block_granularity,
@@ -52,7 +52,7 @@ def _full(group_id: str, block_granularity: int, packing: int) -> "ts.CacheGroup
 
 def _sliding(
     group_id: str, block_granularity: int, window: int, packing: int
-) -> "ts.CacheGroupConfig":
+) -> ts.CacheGroupConfig:
     return ts.CacheGroupConfig(
         group_id=group_id,
         block_granularity=block_granularity,
@@ -63,7 +63,7 @@ def _sliding(
     )
 
 
-def _state(group_id: str, packing: int) -> "ts.CacheGroupConfig":
+def _state(group_id: str, packing: int) -> ts.CacheGroupConfig:
     """A State group has no token span: one live block per live request."""
     return ts.CacheGroupConfig(
         group_id=group_id,
@@ -74,7 +74,7 @@ def _state(group_id: str, packing: int) -> "ts.CacheGroupConfig":
     )
 
 
-def _sized(cfg: "ts.SchedulerConfig", usable_lcm_blocks: int) -> "ts.SchedulerConfig":
+def _sized(cfg: ts.SchedulerConfig, usable_lcm_blocks: int) -> ts.SchedulerConfig:
     """The same config once the arena exists: every group addresses every parent."""
     cfg.num_device_pages = usable_lcm_blocks + 1
     for group in cfg.cache_groups:

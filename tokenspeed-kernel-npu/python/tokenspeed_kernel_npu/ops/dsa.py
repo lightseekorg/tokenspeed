@@ -347,7 +347,6 @@ def interleave_rope(tensor, positions, cos_sin_cache, *, rope_dim):
 
 class AscendDSAKernels:
     def __init__(self):
-
         library = os.environ.get("TOKENSPEED_LONGCAT_DSA_LIBRARY")
         if library:
             torch.ops.load_library(library)
@@ -965,7 +964,7 @@ class AscendDSAKernels:
         outputs = (
             {}
             if out is None
-            else dict(out=out[0], softmax_max=out[1], softmax_sum=out[2])
+            else {"out": out[0], "softmax_max": out[1], "softmax_sum": out[2]}
         )
         output, softmax_max, softmax_sum = operation(
             packed_query,
@@ -1059,7 +1058,7 @@ def dsa_cp_metadata(
         must be contiguous, must not overlap inputs or one another, and must
         remain alive throughout any graph that captures this launch.
     """
-    import flash_ops  # noqa: F401
+    import flash_ops  # noqa: F401 -- registers torch.ops.custom
 
     if page_size <= 0 or block_granularity % page_size:
         raise ValueError("DSA ownership blocks must contain whole kernel pages")

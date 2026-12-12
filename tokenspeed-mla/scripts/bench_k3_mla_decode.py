@@ -65,7 +65,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bench_sm107_mla_decode import (  # noqa: E402
+from bench_sm107_mla_decode import (
     Case,
     Settings,
     _measure,
@@ -73,7 +73,7 @@ from bench_sm107_mla_decode import (  # noqa: E402
     make_inputs,
     reference_mla,
 )
-from bench_sm107_pr6177 import prepare_tokenspeed, unsupported_reason  # noqa: E402
+from bench_sm107_pr6177 import prepare_tokenspeed, unsupported_reason
 
 BACKENDS = {"v1": "tokenspeed-m128", "v2": "tokenspeed-sm107"}
 HEADS = 96
@@ -113,7 +113,7 @@ def run_case(case, settings, backends):
         backend = BACKENDS[name]
         reason = unsupported_reason(backend, capability)
         if reason is not None:
-            results[name] = dict(status="unsupported", reason=reason)
+            results[name] = {"status": "unsupported", "reason": reason}
             continue
         workspace = torch.empty(
             settings.workspace_mib * 1024**2, dtype=torch.int8, device=query.device
@@ -200,10 +200,10 @@ def main():
             f"{case.batch:3d} {case.kv_len // 1024:4d}k {case.q_len:2d} |{cells}",
             flush=True,
         )
-        records.append(dict(case=asdict(case), results=results))
+        records.append({"case": asdict(case), "results": results})
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(
-            f"{json.dumps(dict(gpu=gpu, settings=asdict(settings), records=records), indent=2)}\n"
+            f"{json.dumps({'gpu': gpu, 'settings': asdict(settings), 'records': records}, indent=2)}\n"
         )
 
 

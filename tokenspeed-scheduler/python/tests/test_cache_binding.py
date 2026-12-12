@@ -520,7 +520,7 @@ def test_host_cache_stats_count_publication_and_finish_stores():
         acks = ExecutionEvent()
         for op in plan.cache:
             if isinstance(op, Cache.WriteBackOp):
-                for op_id, groups in zip(op.op_ids, op.group_ids):
+                for op_id, groups in zip(op.op_ids, op.group_ids, strict=True):
                     for group in groups:
                         publication_rows[group] += 1
                     done = Cache.WriteBackDoneEvent()
