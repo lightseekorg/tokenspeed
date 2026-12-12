@@ -4280,7 +4280,10 @@ def _index_k_scatter_kernel(
     NG: tl.constexpr,
     BLOCK_HD: tl.constexpr,  # next_pow2(HD); masked so HD need not be pow2
     BLOCK_NG: tl.constexpr,  # next_pow2(NG)
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     t = tl.program_id(0).to(tl.int64)
     # loc >= 0 makes // and % exact.
     loc = tl.load(loc_ptr + t).to(tl.int64)
@@ -4380,6 +4383,7 @@ def index_k_block_split_scatter(
     k_fp8 = index_k_fp8.reshape(-1, head_dim).contiguous().view(torch.uint8)
     k_scale = index_k_scale.reshape(-1, ng).contiguous()
 
+    use_pdl = _use_pdl(None)
     _index_k_scatter_kernel[(tokens,)](
         fp8_buf,
         scale_buf,
@@ -4396,6 +4400,8 @@ def index_k_block_split_scatter(
         NG=ng,
         BLOCK_HD=_next_power_of_two(head_dim),
         BLOCK_NG=_next_power_of_two(ng),
+        ENABLE_PDL=use_pdl,
+        **({"launch_pdl": True} if use_pdl else {}),
     )
 
 
@@ -4416,7 +4422,10 @@ def _index_k_layernorm_scatter_kernel(
     HAS_WRITE_MASK: tl.constexpr,
     HD: tl.constexpr,
     BLOCK_HD: tl.constexpr,  # next_pow2(HD); masked so HD need not be pow2
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     t = tl.program_id(0).to(tl.int64)
     d = tl.arange(0, BLOCK_HD)
     hd_mask = d < HD
@@ -4491,6 +4500,7 @@ def index_k_layernorm_scatter(
         raise ValueError("Index-K write mask must be bool [tokens] on the slot device")
     if tokens == 0:
         return
+    use_pdl = _use_pdl(None)
     _index_k_layernorm_scatter_kernel[(tokens,)](
         buf,
         index_k,
@@ -4504,7 +4514,9 @@ def index_k_layernorm_scatter(
         HAS_WRITE_MASK=write_mask is not None,
         HD=head_dim,
         BLOCK_HD=_next_power_of_two(head_dim),
+        ENABLE_PDL=use_pdl,
         num_warps=1,
+        **({"launch_pdl": True} if use_pdl else {}),
     )
 
 
@@ -4615,7 +4627,10 @@ def _index_k_layernorm_fp8_scatter_kernel(
     FP8_MAX: tl.constexpr,
     MXFP4: tl.constexpr,
     UE8M0: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     _index_k_layernorm_fp8_scatter_row(
         fp8_buf_ptr,
         scale_buf_ptr,
@@ -4742,7 +4757,10 @@ def _quantize_index_k_rows_kernel(
     BLOCK_NG: tl.constexpr,
     FP8_MAX: tl.constexpr,
     UE8M0: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     t = tl.program_id(0).to(tl.int64)
     g = tl.arange(0, BLOCK_NG)[:, None]
     c = tl.arange(0, GROUP)[None, :]
@@ -4790,6 +4808,7 @@ def quantize_index_k_rows(
         (tokens, ng), dtype=index_k_scale_dtype(), device=index_k.device
     )
     if tokens:
+        use_pdl = _use_pdl(None)
         _quantize_index_k_rows_kernel[(tokens,)](
             index_k,
             codes,
@@ -4801,7 +4820,9 @@ def quantize_index_k_rows(
             BLOCK_NG=_next_power_of_two(ng),
             FP8_MAX=float(torch.finfo(torch.float8_e4m3fn).max),
             UE8M0=index_k_scale_ue8m0(),
+            ENABLE_PDL=use_pdl,
             num_warps=1,
+            **({"launch_pdl": True} if use_pdl else {}),
         )
     return codes, words
 
@@ -4864,8 +4885,13 @@ def index_k_layernorm_fp8_scatter(
     )
     if index_k.shape[0] == 0:
         return
+    use_pdl = _use_pdl(None)
     _index_k_layernorm_fp8_scatter_kernel[(index_k.shape[0],)](
-        *args, **constexprs, num_warps=1
+        *args,
+        **constexprs,
+        ENABLE_PDL=use_pdl,
+        num_warps=1,
+        **({"launch_pdl": True} if use_pdl else {}),
     )
 
 
@@ -5005,6 +5031,7 @@ def _index_k_layernorm_rope_fp8_scatter_kernel(
     QUANTIZE_QUERY: tl.constexpr,
     FP8_MAX: tl.constexpr,
     UE8M0: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
     """Program ``(t, 0)``: key row ``t`` through LayerNorm, RoPE of its first
     ``ROT`` lanes, FP8 quantization and the scatter into its slot. Program
@@ -5012,6 +5039,8 @@ def _index_k_layernorm_rope_fp8_scatter_kernel(
     Q_HEAD_BLOCK, b * Q_HEAD_BLOCK)`` with their first ``ROT`` lanes rotated,
     or, with ``QUANTIZE_QUERY``, rotated and quantized to E4M3 with one FP32
     scale each (``q_scale_ptr``, ``[tokens, Q_HEADS]``)."""
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     t = tl.program_id(0).to(tl.int64)
     part = tl.program_id(1)
     pos = tl.load(positions_ptr + t).to(tl.int64)
@@ -5300,6 +5329,7 @@ def _launch_index_k_layernorm_rope_fp8_scatter(
         eps,
     ) = args
     head_block = min(heads, _ROTATING_WRITE_QUERY_HEAD_BLOCK)
+    use_pdl = _use_pdl(None)
     _index_k_layernorm_rope_fp8_scatter_kernel[(tokens, 1 + heads // head_block)](
         buf_u8,
         buf_words,
@@ -5335,8 +5365,10 @@ def _launch_index_k_layernorm_rope_fp8_scatter(
         QUANTIZE_QUERY=query_scales_out is not None,
         FP8_MAX=constexprs["FP8_MAX"],
         UE8M0=constexprs["UE8M0"],
+        ENABLE_PDL=use_pdl,
         # One warp, so the LayerNorm sums as index_k_layernorm_fp8_scatter's does.
         num_warps=1,
+        **({"launch_pdl": True} if use_pdl else {}),
     )
 
 

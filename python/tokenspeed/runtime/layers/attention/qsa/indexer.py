@@ -354,6 +354,8 @@ class QSAIndexer(nn.Module):
         complete_blocks: torch.Tensor,
         queries_per_request: int | None,
         defer_slots: bool,
+        live_page_counts: tuple[int, ...] | None,
+        backend,
     ) -> QSASelection:
         """Select logical QSA blocks and prepare their physical slots for attention."""
 
@@ -367,6 +369,21 @@ class QSAIndexer(nn.Module):
         page_size = compressed.shape[1]
         cache = compressed.view(-1, 1, self.index_head_dim)
         enable_pdl = pdl_enabled()
+        max_partial_bytes = 32 * 1024 * 1024
+        max_logits_bytes = envs.TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB.get() << 20
+        path = backend.resolve_topk_capture(
+            q,
+            cache,
+            qsa_page_table,
+            request_indices,
+            complete_blocks,
+            page_size=page_size,
+            block_topk=self.block_topk,
+            queries_per_request=queries_per_request,
+            max_partial_bytes=max_partial_bytes,
+        )
+        if path is None:
+            path = envs.TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH.get()
         selected_blocks = qwen4_exp_qsa_block_topk(
             q,
             cache,
@@ -376,9 +393,10 @@ class QSAIndexer(nn.Module):
             page_size=page_size,
             block_topk=self.block_topk,
             queries_per_request=queries_per_request,
-            max_partial_bytes=32 * 1024 * 1024,
-            path=envs.TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH.get(),
-            max_logits_bytes=envs.TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB.get() << 20,
+            max_partial_bytes=max_partial_bytes,
+            path=path,
+            max_logits_bytes=max_logits_bytes,
+            live_page_counts=live_page_counts,
             solution=None,
             override=None,
             enable_pdl=enable_pdl,
@@ -597,6 +615,9 @@ class QSAIndexer(nn.Module):
             return shared_topk[:num_rows]
         if q is None:
             raise RuntimeError("QSA fused query preparation did not return queries")
+        live_page_counts = backend.page_counts_for_topk(
+            ctx, num_rows, layout.queries_per_request
+        )
         selection = self._select(
             q,
             logical,
@@ -614,6 +635,8 @@ class QSAIndexer(nn.Module):
                 is_draft=backend.is_draft,
                 share_topk=self.share_topk_for_mtp_iteration,
             ),
+            live_page_counts=live_page_counts,
+            backend=backend,
         )
         ctx.attn_backend.sparse_topk.qsa_selection = selection
         selected_slots = selection.selected_slots

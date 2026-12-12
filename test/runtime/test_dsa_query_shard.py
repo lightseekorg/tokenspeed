@@ -876,6 +876,7 @@ def _decode_arm_backend(*, num_attention_heads: int, attn_tp_size: int):
     # configure_runtime's probe verdicts on a BF16 cache.
     backend._dcp_decode_records_core = False
     backend._owned_decode_topk = False
+    backend._dcp_padded_decode_query = False
     backend._dense_backend = SimpleNamespace(
         forward_decode_metadata=SimpleNamespace(
             num_extends=0, seq_lens_k=torch.tensor([128]), max_seq_len_k=128
@@ -1081,7 +1082,7 @@ def test_the_registry_allocates_the_workspace_once_and_the_draft_shares_it():
     config = _attn_config("fp8_scaled", qcp=True, context_len=max_model_len)
     planned = dsa_history_gather_workspace_bytes(config, max_model_len=max_model_len)
     kwargs = dict(
-        server_args=SimpleNamespace(speculative_num_draft_tokens=2),
+        verify_width=2,
         config=config,
         backend=target_router,
         draft_backend=draft_router,
@@ -1139,7 +1140,7 @@ def test_the_registry_allocates_the_history_workspace_for_the_target(monkeypatch
         or 64,
     )
     _prepare_fixed_workspaces(
-        server_args=SimpleNamespace(speculative_num_draft_tokens=2),
+        verify_width=2,
         config=config,
         backend=HybridLinearAttnBackend(_router(target, is_draft=False), linear, [0]),
         draft_backend=None,

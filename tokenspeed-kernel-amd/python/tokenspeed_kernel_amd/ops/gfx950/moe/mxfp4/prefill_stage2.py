@@ -70,7 +70,7 @@ branch is retained only as a kernel-level config.
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import _n16_weight_offset
 
 # Both stages' wide tiles run the same 64 x 256 E2M1 GEMM.
@@ -145,7 +145,7 @@ def _load_a_to_shared(
     USE_ASYNC: gl.constexpr,
 ):
     if USE_ASYNC:
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             destination,
             base,
             offsets,
@@ -854,7 +854,7 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                     token_mask[:, None],
                     USE_ASYNC=USE_ASYNC_A,
                 )
-                cdna4_async_copy.commit_group()
+                gl.amd.cdna4.async_copy.commit_group()
                 _load_a_to_shared(
                     smem_a.index(1),
                     a_base_ptr,
@@ -862,7 +862,7 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                     token_mask[:, None],
                     USE_ASYNC=USE_ASYNC_A,
                 )
-                cdna4_async_copy.commit_group()
+                gl.amd.cdna4.async_copy.commit_group()
 
                 if not COALESCE_SCALES:
                     a_k_iter0 = a_k_lanes
@@ -1014,10 +1014,12 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                     b_scale1_c2 = gl.convert_layout(b_scale1_c2, b_scale_layout_chunk)
                     b_scale1_c3 = gl.convert_layout(b_scale1_c3, b_scale_layout_chunk)
 
-                cdna4_async_copy.wait_group(1)
+                gl.amd.cdna4.async_copy.wait_group(1)
                 # The copy wait is wave-local; the compiler emits the CTA
                 # barrier that publishes the LDS writes right after the wait.
-                a0 = cdna4_async_copy.load_shared_relaxed(smem_a.index(0), dot_a_layout)
+                a0 = gl.amd.cdna4.async_copy.load_shared_relaxed(
+                    smem_a.index(0), dot_a_layout
+                )
                 acc0 = gl.amd.cdna4.mfma_scaled(
                     a=a0,
                     a_scale=a_scale0,
@@ -1167,8 +1169,10 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                 m2 = tok_ok
                 m3 = tok_ok
 
-                cdna4_async_copy.wait_group(0)
-                a1 = cdna4_async_copy.load_shared_relaxed(smem_a.index(1), dot_a_layout)
+                gl.amd.cdna4.async_copy.wait_group(0)
+                a1 = gl.amd.cdna4.async_copy.load_shared_relaxed(
+                    smem_a.index(1), dot_a_layout
+                )
 
                 if DEFER_EPILOGUE:
                     # FlyDSL-like: run the K-iter-1 MFMAs as one uninterrupted
@@ -1223,7 +1227,7 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             token_mask[:, None],
                             USE_ASYNC=USE_ASYNC_A,
                         )
-                        cdna4_async_copy.commit_group()
+                        gl.amd.cdna4.async_copy.commit_group()
                         _load_a_to_shared(
                             smem_a.index(1),
                             a_base_ptr,
@@ -1231,7 +1235,7 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             token_mask[:, None],
                             USE_ASYNC=USE_ASYNC_A,
                         )
-                        cdna4_async_copy.commit_group()
+                        gl.amd.cdna4.async_copy.commit_group()
 
                         a_k_even = pair_k * BLOCK_K_SCALE + a_k_lanes
                         a_k_part_even = (
@@ -1391,8 +1395,8 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             offsets=b_n_scale_part_c3 + bsc_k_off_odd,
                         )
 
-                        cdna4_async_copy.wait_group(1)
-                        a_even = cdna4_async_copy.load_shared_relaxed(
+                        gl.amd.cdna4.async_copy.wait_group(1)
+                        a_even = gl.amd.cdna4.async_copy.load_shared_relaxed(
                             smem_a.index(0), dot_a_layout
                         )
                         acc0 = gl.amd.cdna4.mfma_scaled(
@@ -1431,8 +1435,8 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             b_format="e2m1",
                             acc=acc3,
                         )
-                        cdna4_async_copy.wait_group(0)
-                        a_odd = cdna4_async_copy.load_shared_relaxed(
+                        gl.amd.cdna4.async_copy.wait_group(0)
+                        a_odd = gl.amd.cdna4.async_copy.load_shared_relaxed(
                             smem_a.index(1), dot_a_layout
                         )
                         acc0 = gl.amd.cdna4.mfma_scaled(
@@ -1484,7 +1488,7 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             token_mask[:, None],
                             USE_ASYNC=USE_ASYNC_A,
                         )
-                        cdna4_async_copy.commit_group()
+                        gl.amd.cdna4.async_copy.commit_group()
                         a_k_tail = tail_k * BLOCK_K_SCALE + a_k_lanes
                         a_k_part_tail = (
                             (a_k_tail // 8) * 256
@@ -1563,8 +1567,8 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             ptr=b_scale_base,
                             offsets=b_n_scale_part_c3 + bsc_k_off_tail,
                         )
-                        cdna4_async_copy.wait_group(0)
-                        a_tail = cdna4_async_copy.load_shared_relaxed(
+                        gl.amd.cdna4.async_copy.wait_group(0)
+                        a_tail = gl.amd.cdna4.async_copy.load_shared_relaxed(
                             smem_a.index(0), dot_a_layout
                         )
                         acc0 = gl.amd.cdna4.mfma_scaled(

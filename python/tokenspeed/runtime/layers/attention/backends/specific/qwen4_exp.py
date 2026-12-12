@@ -150,6 +150,24 @@ class Qwen4ExpBackend(AttentionBackend):
             if backend is not None
         )
 
+    def decode_graph_capture_variants(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> tuple[str, ...]:
+        if self.indexer_backend is None:
+            return (variant,)
+        return self.indexer_backend.decode_graph_capture_variants(
+            variant, bs, query_tokens
+        )
+
+    def decode_graph_replay_variant(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> str:
+        if self.indexer_backend is None:
+            return variant
+        return self.indexer_backend.decode_graph_replay_variant(
+            variant, bs, query_tokens
+        )
+
     @property
     def cache_consumer_attn_kinds(self) -> frozenset[str]:
         return frozenset().union(
@@ -164,16 +182,17 @@ class Qwen4ExpBackend(AttentionBackend):
         )
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
-        """Preallocate target verify consumers and return their total byte count."""
-        if self.is_draft or self.spec_num_tokens <= 1:
+        """Reserve attention history and verify staging and return the total bytes."""
+        if self.is_draft:
             return 0
-        return sum(
+        attention_bytes = self.attention_backend.preallocate_verify_workspace(
+            max_bs, draft_token_num
+        )
+        if self.spec_num_tokens <= 1:
+            return attention_bytes
+        return attention_bytes + sum(
             consumer.preallocate_verify_workspace(max_bs, draft_token_num)
-            for consumer in (
-                self.attention_backend,
-                self.ple_backend,
-                self.indexer_backend,
-            )
+            for consumer in (self.ple_backend, self.indexer_backend)
             if consumer is not None
         )
 

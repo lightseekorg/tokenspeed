@@ -538,6 +538,8 @@ class DSABackend(PagedAttentionBackend):
         self._dcp_records_core: bool = False
         # Whether that selection runs the trtllm-gen core, which takes a padded query.
         self._dcp_padded_query: bool = False
+        # Whether every KVP decode selection runs that core too.
+        self._dcp_padded_decode_query: bool = False
         # Whether every KVP decode selection runs gfx950's dense core on an
         # FP8 cache, whose DCP records form the head-sharded decode runs.
         self._dcp_decode_records_core: bool = False
@@ -647,7 +649,8 @@ class DSABackend(PagedAttentionBackend):
             return
         # Probed here: a router's solution pin lands after construction.
         self._dcp_records_core = self._probe_dcp_records_core()
-        self._dcp_padded_query = self._probe_dcp_padded_query()
+        self._dcp_padded_query = self._probe_dcp_padded_query("dsa_prefill")
+        self._dcp_padded_decode_query = self._probe_dcp_padded_query("dsa_decode")
         self._dcp_decode_records_core = self._probe_dcp_decode_records_core()
         self._owned_decode_topk = len(
             self.kvp_group
@@ -735,28 +738,36 @@ class DSABackend(PagedAttentionBackend):
             return core.name == "triton_dsa_prefill"
         return False
 
-    def _probe_dcp_padded_query(self) -> bool:
-        """Whether the head-sharded KVP prefill may gather its query heads
-        straight into the trtllm-gen core's padded query.
+    def _probe_dcp_padded_query(self, mode: str) -> bool:
+        """Whether the head-sharded KVP ``mode`` (``dsa_prefill`` or
+        ``dsa_decode``) may land its gathered query heads straight in the
+        trtllm-gen core's padded query.
 
         That core runs 65..127 heads (K3.1's 96 gathered at KVP8) as 128 and
         would pad the token-major gather with a second copy of every row;
-        ``gather_query_heads_padded`` lands the rank-major gather in the
-        padded query with one. Only where the forward's own LSE
-        ``dsa_prefill`` selection picks ``flashinfer_trtllm_dsa_prefill``
-        without a plan, on an FP8 cache, whose query takes the NCCL gather
-        either way (as :meth:`_probe_dcp_records_core`). Boot configuration
-        only, so every rank of the group agrees.
+        ``gather_query_heads_padded`` (or ``token_major_query_heads`` for a
+        decode's owned top-k rider) lands the rank-major gather in the padded
+        query with one. Only where every LSE ``mode`` selection of the
+        forward picks ``flashinfer_trtllm_<mode>`` without a plan, on an FP8
+        cache. Boot configuration only, so every rank of the group agrees.
         """
+        plans = {
+            "dsa_prefill": self.prefill_kernel_plan,
+            "dsa_decode": self.decode_kernel_plan,
+        }
+        if mode not in plans:
+            raise ValueError(f"no padded query probe for sparse mode {mode!r}")
+        plan = plans[mode]
         if (
             len(self.kvp_group) <= 1
-            or self.prefill_kernel_plan is not None
+            or plan is not None
             or self.data_type != torch.float8_e4m3fn
             or current_platform().is_npu
         ):
             return False
-        for _, mode, signature, traits, solution, _ in self._sparse_leaf_probes():
-            if mode != "dsa_prefill" or not traits["return_lse"]:
+        cores: set[str] = set()
+        for _, probe_mode, signature, traits, solution, _ in self._sparse_leaf_probes():
+            if probe_mode != mode or not traits["return_lse"]:
                 continue
             try:
                 core = select_kernel(
@@ -764,8 +775,8 @@ class DSABackend(PagedAttentionBackend):
                 )
             except NoKernelFoundError:
                 return False
-            return core.name == "flashinfer_trtllm_dsa_prefill"
-        return False
+            cores.add(core.name)
+        return cores == {f"flashinfer_trtllm_{mode}"}
 
     def _probe_dcp_decode_records_core(self) -> bool:
         """Whether the head-sharded KVP decode may run the DCP records core.
@@ -2691,6 +2702,8 @@ class DSABackend(PagedAttentionBackend):
         # under head TP over the query shards, which exchange nothing)
         # gathers heads in and reduce-scatters them back.
         keep_all_heads = use_dcp and self._query_holds_every_head(heads)
+        # Gathered heads the core's padded query holds; None for an unpadded query.
+        live_heads = None
         topk_slots = topk_indices.view(num_tokens, -1)
         if (
             value_projection is not None
@@ -2762,12 +2775,19 @@ class DSABackend(PagedAttentionBackend):
                 return _projected(
                     out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
                 )
+            gathered_heads = heads * len(self.kvp_group)
+            core_heads = gathered_heads
+            if self._dcp_padded_decode_query and not keep_all_heads:
+                core_heads = trtllm_sparse_mla_query_heads(gathered_heads)
+            if core_heads != gathered_heads:
+                live_heads = gathered_heads
             if gathered_query is not None:
                 # Every rank's heads, from the owned top-k's score gather.
                 q_view = token_major_query_heads(
-                    self._rank_major_query(gathered_query, q_view),
-                    heads * len(self.kvp_group),
+                    self._rank_major_query(gathered_query, q_view), core_heads
                 )
+            elif live_heads is not None:
+                q_view = gather_query_heads_padded(q_view, self.kvp_group, core_heads)
             elif not keep_all_heads:
                 q_view = gather_query_heads(q_view, self.kvp_group)
         out = dsa_decode(
@@ -2793,6 +2813,9 @@ class DSABackend(PagedAttentionBackend):
         )
         if use_dcp:
             local_output, local_lse = out
+            if live_heads is not None:
+                local_output = local_output[:, :live_heads]
+                local_lse = local_lse[:, :live_heads]
             if value_projection is not None and not keep_all_heads:
                 out = combine_project_attention_partials(
                     local_output,

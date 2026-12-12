@@ -26,7 +26,7 @@ uses async activation loads at both row counts; stage2 retains register loads
 and phased LDS publication. Output exchange happens after FP32 arithmetic.
 """
 
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon
+from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     _n16_weight_offset,
 )
@@ -119,17 +119,17 @@ def _copy_a(smem, x, offsets, KT: gl.constexpr, BUFFER_SAFE: gl.constexpr):
     for part in gl.static_range(len(offsets)):
         dest = physical.slice(part * 16, 16, 0)
         if BUFFER_SAFE:
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 dest,
                 x,
                 offsets[part].to(gl.int32) + KT * 256,
             )
         else:
-            cdna4_async_copy.global_load_to_shared(
+            gl.amd.cdna4.async_copy.global_load_to_shared(
                 dest,
                 x + offsets[part] + KT * 256,
             )
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
 
 
 @gluon.jit
@@ -490,7 +490,7 @@ def _mxfp8_stage1(
     for kh in gl.static_range(2):
         for ni in gl.static_range(2):
             b += (_load_b(w, K, 0, kh, ni),)
-    cdna4_async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     gl.amd.hint.sched_barrier()
     a = _full_fragments(a0, BM)
     gl.amd.hint.sched_barrier()
@@ -500,7 +500,7 @@ def _mxfp8_stage1(
         read_slot = a1 if kt % 2 == 0 else a0
         write_slot = a0 if kt % 2 == 0 else a1
         gl.amd.hint.sched_barrier()
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         gl.amd.hint.sched_barrier()
         if kt + 2 < K // 256:
             _copy_a(write_slot, x, offsets, kt + 2, BUFFER_SAFE)
@@ -528,14 +528,14 @@ def _mxfp8_stage1(
     for phase in gl.static_range(4):
         acc = _bmajor_phase(acc, a, b[phase], scales_a, scales_b, phase // 2, phase % 2)
     if TAIL == 2:
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         tail_a = _full_fragments(a1, BM)
         for phase in gl.static_range(4):
             acc = _bmajor_phase(
                 acc, tail_a, tail_b[phase], tail_as, tail_bs, phase // 2, phase % 2
             )
 
-    cdna4_async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     # Alias retired A storage: gate/up interleaving emits only N64 BF16.
     c_shared = a0.reinterpret(
         gl.bfloat16, [2 * BM, 64], gl.SwizzledSharedLayout(1, 1, 1, [1, 0])

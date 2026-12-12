@@ -62,6 +62,7 @@ from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
+from multiprocessing.reduction import ForkingPickler
 
 import msgspec
 import torch
@@ -101,6 +102,7 @@ from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
 from tokenspeed.runtime.engine import memory_protocol, zmq_wire
+from tokenspeed.runtime.engine.bootstrap_pipe import send_bootstrap
 from tokenspeed.runtime.engine.gc_hooks import (
     FULL_COLLECTION_INTERVAL,
     GcHooks,
@@ -400,6 +402,8 @@ def start_rust_host(
     start_context: AbstractContextManager,
     metrics_relay_endpoint: str | None,
     parent_death_signal: bool,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[HostProcess, Connection]:
     """Start ``binary`` for the rank ``server_args.mapping.rank`` names; the
     caller has checked ``rust_host_refusals``.
@@ -424,9 +428,17 @@ def start_rust_host(
             ``utils.process.set_parent_death_signal``). For a node that is
             the only owner of its ranks.
 
+        stop_requested: Optional launcher shutdown latch, checked while the
+            child reads bootstrap arguments. A cancellation kills the partial rank.
+
     Returns:
         The process and the launcher's end of the pipe.
     """
+    timeout_s = server_args.bootstrap_send_timeout_seconds
+    if not 0 < timeout_s < float("inf"):
+        raise ValueError("--bootstrap-send-timeout-seconds must be finite and positive")
+    # Serialization failures must not leave a child waiting for arguments.
+    payload = ForkingPickler.dumps((server_args, port_args, metrics_relay_endpoint))
     parent, child = Pipe(duplex=True)
     try:
         sentinel, held_until_exit = os.pipe()
@@ -491,7 +503,9 @@ def start_rust_host(
         # Only the host may hold the receiving end while bootstrap is sent.
         # Otherwise its early exit cannot break a send larger than the buffer.
         child.close()
-        parent.send((server_args, port_args, metrics_relay_endpoint))
+        send_bootstrap(
+            parent, payload, timeout_s=timeout_s, stop_requested=stop_requested
+        )
         return (
             HostProcess(
                 popen,
@@ -503,7 +517,12 @@ def start_rust_host(
     except BaseException:
         if popen is not None:
             popen.kill()
-            popen.wait()
+            try:
+                popen.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                logger.error(
+                    f"Bootstrap process {popen.pid} did not exit after SIGKILL"
+                )
             # This spawn failed before a HostProcess could own its cleanup.
             try:
                 if directory := host_env.get("PROMETHEUS_MULTIPROC_DIR"):
@@ -688,10 +707,8 @@ class HostConfig:
         spec_num_steps: Draft steps per verify, 0 without speculation.
         cache_state_group_ids: The state-family cache groups.
         log_spec_accept_lengths: ``TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS``.
-        finish_log: This rank logs each request's finish line: the
-            attention-TP group's first rank.
-        log_request_stats: ``--enable-log-request-stats``: the finish line is
-            the request's timing summary.
+        log_request_stats: Include detailed request statistics in the finish
+            event when ``--enable-log-request-stats`` is set.
         kv_events: This rank's scheduler records and drains KV cache events:
             the attention-TP group's first rank on the first pipeline stage
             when ``--kv-events-config`` enables a publishing backend (``None``
@@ -712,7 +729,8 @@ class HostConfig:
             from; else None.
         disk_metrics: This rank reports the Disk tier's metrics: with the
             tier and ``--enable-metrics``.
-        attn_tp_rank: This rank's attention-TP rank, an L3 metrics label.
+        attn_tp_rank: This rank's attention-TP rank. Rank zero emits request
+            lifecycle logs and sampled request traces for the group.
         engine_role: ``--disaggregation-mode``, an L3 metrics label.
         eplb: With ``--enable-eplb``, the rebalance's settings; else None.
         epd_receive_enabled: An EPD prefill node: requests whose images an encode
@@ -759,6 +777,7 @@ class HostConfig:
     pp_ranks: tuple[int, ...] | None
     dp_ranks: tuple[int, ...] | None
     collective_bind_host: str
+    cpu_collective_timeout_seconds: float | None
     multimodal: bool
     memory_saver: bool
     memory_regions: tuple[str, ...]
@@ -776,7 +795,6 @@ class HostConfig:
     spec_num_steps: int
     cache_state_group_ids: tuple[str, ...]
     log_spec_accept_lengths: bool
-    finish_log: bool
     log_request_stats: bool
     kv_events: bool
     kv_events_publisher: KVEventsConfig | None
@@ -2002,6 +2020,7 @@ class HostBootstrap:
                 collective_bind_host=(
                     "127.0.0.1" if mapping.nnodes == 1 else wildcard_host_for(get_ip())
                 ),
+                cpu_collective_timeout_seconds=server_args.cpu_collective_timeout_seconds,
                 multimodal=model_config.is_multimodal_active,
                 memory_saver=server_args.enable_memory_saver,
                 memory_regions=tuple(regions),
@@ -2027,7 +2046,6 @@ class HostBootstrap:
                 spec_num_steps=specs.spec_num_steps,
                 cache_state_group_ids=tuple(specs.cache_state_group_ids),
                 log_spec_accept_lengths=envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get(),
-                finish_log=attn_tp_rank == 0,
                 log_request_stats=server_args.enable_log_request_stats,
                 kv_events=kv_events,
                 kv_events_publisher=kv_events_publisher,
@@ -2143,7 +2161,7 @@ class HostBootstrap:
                 replica_memory_transitions=replica_memory_transitions,
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
-                defer_recurrent_state=server_args.enable_deferred_gdn_state,
+                defer_recurrent_state=device.specs.replay_retirement_enabled,
                 draft_layer_offset=(
                     specs.expert_rebalance.num_layers
                     if specs.draft_expert_rebalance is not None
