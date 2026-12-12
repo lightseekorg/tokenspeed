@@ -811,6 +811,34 @@ def test_a_request_another_round_ran_after_verifies_the_full_window(tmp_path) ->
     assert width == narrow
 
 
+@needs_host_chain
+@torch.inference_mode()
+def test_a_restored_request_verifies_the_full_window(tmp_path) -> None:
+    """A retraction restore puts a request's older tree back in a slot the
+    last round drafted for another request (which then finished): the
+    restored tree verifies at the full window, not that round's width."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    rng = random.Random(3)
+    for slot in (0, 1):
+        rounds.draft(1, rng, slots=[slot])
+        rounds.finish_round(1)
+        drafter.complete_round()
+    verify_num = int(drafter.policy.verify_num.item())
+    assert next(w for w in (8, 16, NODES) if w >= verify_num) < NODES
+    image = torch.empty(drafter.slot_state_bytes(), dtype=torch.uint8)
+    drafter.export_slot_state(1, image, None, admission_id=1)
+    drafter.import_slot_state(1, image, None, admission_id=2)
+    rounds.buffers.req_pool_indices_host = (1,)
+    width = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(1), actual_bs=1, padded_bs=1
+    )
+    assert width == NODES
+
+
 @torch.inference_mode()
 def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) -> None:
     """With device-side graph launch one request also verifies the full

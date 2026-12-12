@@ -314,6 +314,16 @@ class EagleHarness(Eagle4):
         self._target_logits_processor = target_model.logits_processor
 
     @override
+    def import_slot_state(
+        self, slot: int, src: torch.Tensor, stream, *, admission_id: int
+    ) -> None:
+        """A retraction restore puts back the request's tree an earlier round
+        drafted, whatever request the last round ran in its slot: it
+        verifies the full window."""
+        super().import_slot_state(slot, src, stream, admission_id=admission_id)
+        self._round_slots = self._round_slots - {slot}
+
+    @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
         self._sampling_backend = sampling_backend
         if self.harness.sampled_trees:
