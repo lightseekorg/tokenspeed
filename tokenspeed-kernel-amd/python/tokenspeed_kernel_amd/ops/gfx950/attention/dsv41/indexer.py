@@ -1533,18 +1533,21 @@ def gluon_dsv41_index_grouped_gfx950(
     if PACKED:
         # Row starts ascend: a window past the last row's start has no rows.
         blocks = gl.where(gl.load(row_starts + rows - 1) < src.window_lo, 0, blocks)
-    total = 0
-    for block in range(blocks):
+    # The first block's tiles serve both walks (one block up to 384 rows).
+    first = gl.where(blocks > 0, _group_block_tiles(src, 0, PACKED), 0)
+    total = gl.sum(first, axis=0)
+    for block in range(1, blocks):
         total += gl.sum(_group_block_tiles(src, block, PACKED), axis=0)
     share = gl.maximum((total + gl.num_programs(0) - 1) // gl.num_programs(0), min_walk)
     lo = gl.program_id(0) * share
     hi = gl.minimum(lo + share, total)
     # The share's first group g: the groups before it end at or before lo, and
     # cursor counts their tiles.
-    g = 0
-    cursor = 0
-    before_block = 0
-    for block in range(blocks):
+    before = gl.cumsum(first, axis=0) <= lo
+    g = gl.sum(before.to(gl.int32), axis=0)
+    cursor = gl.sum(gl.where(before, first, 0), axis=0)
+    before_block = gl.sum(first, axis=0)
+    for block in range(1, blocks):
         tiles = _group_block_tiles(src, block, PACKED)
         before = before_block + gl.cumsum(tiles, axis=0) <= lo
         g += gl.sum(before.to(gl.int32), axis=0)
