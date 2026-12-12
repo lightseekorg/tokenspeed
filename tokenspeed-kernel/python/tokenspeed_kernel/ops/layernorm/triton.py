@@ -177,6 +177,77 @@ def reference_rmsnorm(
 
 
 @triton.jit
+def _reference_rmsnorm_fp8_group32_kernel(
+    X,
+    W,
+    Q,
+    S,
+    X0,
+    N: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    d = tl.arange(0, BLOCK)
+    mask = d < N
+    x = tl.load(X + row * X0 + d, mask, 0.0).to(tl.float32)
+    weight = tl.load(W + d, mask, 0.0).to(tl.float32)
+    normalized = reference_rmsnorm_row(x, weight, EPS, N).to(X.dtype.element_ty)
+    # Group-32 E4M3 codes with UE8M0 scales of the rounded rows, as
+    # quantize_fp8(granularity="token_group", group_size=32) writes them.
+    values = tl.reshape(normalized.to(tl.float32), (BLOCK // 32, 32))
+    raw = tl.maximum(tl.max(tl.abs(values), 1), 1e-4) * (1.0 / 448.0)
+    bits = raw.to(tl.int32, bitcast=True)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    codes = tl.reshape(
+        values * (1.0 / (exponent << 23).to(tl.float32, bitcast=True))[:, None],
+        (BLOCK,),
+    ).to(tl.float8e4nv)
+    tl.store(Q + row * N + d, codes, mask)
+    groups = tl.arange(0, BLOCK // 32)
+    tl.store(S + row * (N // 32) + groups, exponent.to(tl.uint8), groups < N // 32)
+
+
+def reference_rmsnorm_fp8_group32(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``reference_rmsnorm`` rows quantized to group-32 E4M3 in one launch.
+
+    Args:
+        x: Floating ``[M, N]`` rows with a unit last stride, N divisible by 32.
+        weight: ``[N]`` contiguous weight in any floating dtype.
+        eps: Variance epsilon added to the FP32 mean of squares.
+
+    Returns:
+        E4M3 codes ``[M, N]`` and canonical uint8 UE8M0 scales ``[M, N/32]``
+        of ``reference_rmsnorm(x, weight, eps, None)``, bit for bit what
+        ``quantize_fp8`` writes for those rows.
+    """
+    if x.ndim != 2 or x.stride(-1) != 1 or x.shape[-1] % 32:
+        raise ValueError("reference RMSNorm FP8 rows need [M, N] with N % 32 == 0")
+    m, n = x.shape
+    if weight.shape != (n,) or not weight.is_contiguous():
+        raise ValueError(f"reference RMSNorm weight must be contiguous [{n}]")
+    codes = torch.empty((m, n), dtype=torch.float8_e4m3fn, device=x.device)
+    scales = torch.empty((m, n // 32), dtype=torch.uint8, device=x.device)
+    if m:
+        # The reduction's layout matches _reference_rmsnorm_kernel's.
+        _reference_rmsnorm_fp8_group32_kernel[(m,)](
+            x,
+            weight,
+            codes,
+            scales,
+            x.stride(0),
+            N=n,
+            EPS=eps,
+            BLOCK=triton.next_power_of_2(n),
+            num_warps=8 if n >= 4096 else 4,
+            enable_fp_fusion=False,
+        )
+    return codes, scales
+
+
+@triton.jit
 def _rmsnorm_fused_parallel_kernel(
     input1_ptr,
     weight1_ptr,

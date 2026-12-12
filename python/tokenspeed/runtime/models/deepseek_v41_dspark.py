@@ -40,6 +40,7 @@ import torch
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
+from tokenspeed_kernel.ops.layernorm import reference_rmsnorm_fp8_group32
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from typing_extensions import override
@@ -59,6 +60,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     _all_reduce_output,
     _merged,
     _norm,
+    _ReferenceFp8LinearMethod,
     _replicated,
     _use_ascend_fp32_vocab_projection,
     _v41_hc_input,
@@ -468,6 +470,33 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         )
         return _norm(projected, self.main_norm)
 
+    def _context_kv(self, captured):
+        """context_wkv's rows. When it reads FP8 codes, one launch normalizes
+        and quantizes its input, bit for bit what the separate norm and the
+        projection's own quantization write."""
+        if not (
+            captured.is_cuda
+            and isinstance(self.context_wkv.quant_method, _ReferenceFp8LinearMethod)
+        ):
+            kv, _ = self.context_wkv(
+                self._main_input(captured), block_scale=None, output_dtype=None
+            )
+            return kv
+        if captured.shape[-1] != len(self.target_layer_ids) * self.hidden_size:
+            raise ValueError("V4.1 DSpark capture width does not match target taps")
+        projected, _ = self.main_proj(
+            captured.reshape(-1, captured.shape[-1]),
+            block_scale=None,
+            output_dtype=None,
+        )
+        codes, scales = reference_rmsnorm_fp8_group32(
+            projected, self.main_norm.weight, self.main_norm.variance_epsilon
+        )
+        kv, _ = self.context_wkv(
+            codes, block_scale=scales, output_dtype=projected.dtype
+        )
+        return kv
+
     def _main_kv(self, attention, kv, positions):
         """Reference chain for one stage's context rows: kv_norm, RoPE, FP8 round trip."""
         return _quantized_kv(
@@ -483,8 +512,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         """
         if captured_hidden_states.numel() == 0:
             return
-        main_x = self._main_input(captured_hidden_states)
-        kv, _ = self.context_wkv(main_x, block_scale=None, output_dtype=None)
+        kv = self._context_kv(captured_hidden_states)
         positions = positions.reshape(-1)
         slots = slots.reshape(-1)
         head_dim = self.attention_params["head_dim"]

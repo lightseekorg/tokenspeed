@@ -53,6 +53,7 @@ from tokenspeed_kernel.ops.layernorm.triton import (
 from tokenspeed_kernel.ops.layernorm.triton import (
     nvfp4_copy_supported,
     reference_rmsnorm,
+    reference_rmsnorm_fp8_group32,
 )
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import select_kernel
@@ -381,6 +382,7 @@ __all__ = [
     "nvfp4_copy_supported",
     "qk_rmsnorm",
     "reference_rmsnorm",
+    "reference_rmsnorm_fp8_group32",
     "rmsnorm",
     "weightless_qk_rmsnorm",
     "weightless_rmsnorm",
