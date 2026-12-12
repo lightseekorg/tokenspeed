@@ -4719,8 +4719,8 @@ applies the collapse RMSNorm in place, four tokens a CTA, with the optional
 group-32 codes.
 
 Decode-sized batches are latency bound. Up to 768 rows with H = 5120 on a
-256-CU device, `gluon_mhc_boundary_gfx950` runs the whole boundary in one
-launch, after ATOM's mega_mhc distributed tiles. The 16-token blocks are split
+256-CU device, `gluon_mega_mhc_gfx950` (mega_mhc) runs the whole boundary in
+one launch of distributed split tiles. The 16-token blocks are split
 over H, and CTA b runs on XCD b % 8, so a block's splits exchange partials
 through one L2. Each split publishes its partials, counts itself in on a
 per-block arrival counter, and waits (device-scope polls) until all are in;

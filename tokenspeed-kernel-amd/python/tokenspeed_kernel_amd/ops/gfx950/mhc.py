@@ -2266,8 +2266,8 @@ def gluon_mhc_shifted_finish_decode_gfx950(
 
 
 # ===-----------------------------------------------------------------------===#
-# A decode-sized shifted boundary in one launch, after ATOM's mega_mhc
-# distributed tiles. The 16-token blocks are split over H; a block's splits run
+# mega_mhc: a decode-sized shifted boundary in one launch, as distributed
+# split tiles. The 16-token blocks are split over H; a block's splits run
 # on one XCD (CTA b goes to XCD b % 8), so they exchange partials through its
 # L2. Wave (g, s) owns residual stream s of group g's columns. A split
 # publishes its partials, counts itself in, and waits until all the block's
@@ -2275,31 +2275,31 @@ def gluon_mhc_shifted_finish_decode_gfx950(
 # s + SPLIT, ..., and every split normalizes its own columns.
 # ===-----------------------------------------------------------------------===#
 
-_BOUNDARY_STREAM = gl.constexpr(cdna4.CachePolicy(nontemporal=True))
+_MEGA_MHC_STREAM = gl.constexpr(cdna4.CachePolicy(nontemporal=True))
 # (most rows, SPLIT, G, NC, residual store, PAIR) for H = 5120, without and
 # with FP8 codes: a block's splits fill one XCD's 32 CUs at most once. PAIR
 # takes the normalization off the gate splits; it pays where the gates and
 # the normalization (with codes) are both long.
-_BOUNDARY_CONFIGS = (
+_MEGA_MHC_CONFIGS = (
     (128, 32, 1, 5, "nt", True),
     (256, 16, 1, 5, ".wt", True),
     (384, 10, 1, 8, ".wt", False),
     (512, 8, 1, 4, ".wt", False),
     (768, 5, 2, 4, ".wt", False),
 )
-_BOUNDARY_FP8_CONFIGS = (
+_MEGA_MHC_FP8_CONFIGS = (
     (128, 32, 1, 5, "nt", True),
     (256, 16, 1, 5, ".wt", True),
     (384, 10, 1, 4, ".wt", True),
     (512, 8, 1, 4, ".wt", False),
     (768, 5, 2, 4, ".wt", False),
 )
-_BOUNDARY_MAX_TOKENS = 768
-_BOUNDARY_COUNTERS: dict[torch.device, torch.Tensor] = {}
+_MEGA_MHC_MAX_TOKENS = 768
+_MEGA_MHC_COUNTERS: dict[torch.device, torch.Tensor] = {}
 
 
 @gluon.jit
-def _mhc_boundary_poll(counter):
+def _mega_mhc_poll(counter):
     # A device-scope load (sc1) of the arrival counter. A volatile load would
     # bypass the L2 where the arrivals land; a workgroup-scope one can keep
     # reading a stale L1 line.
@@ -2345,22 +2345,20 @@ def _stride4_sum(x):
 
 
 @gluon.jit
-def _mhc_boundary_store_residual(
-    value, residual_out, offsets, mask, CACHE: gl.constexpr
-):
+def _mega_mhc_store_residual(value, residual_out, offsets, mask, CACHE: gl.constexpr):
     if CACHE == "nt":
         cdna4.buffer.store(
             value,
             cdna4.buffer.make_buffer_descriptor(residual_out, 0x7FFFFFFE),
             offsets,
             mask=mask,
-            cache_policy=_BOUNDARY_STREAM,
+            cache_policy=_MEGA_MHC_STREAM,
         )
     else:
         cdna4.buffer_store(value, residual_out, offsets, mask=mask, cache=CACHE)
 
 
-def _mhc_boundary_metadata(grid, kernel, args):
+def _mega_mhc_metadata(grid, kernel, args):
     tokens = args["num_tokens"]
     hidden = args["HIDDEN_SIZE"]
     return {
@@ -2371,8 +2369,8 @@ def _mhc_boundary_metadata(grid, kernel, args):
     }
 
 
-@gluon.jit(launch_metadata=_mhc_boundary_metadata)
-def gluon_mhc_boundary_gfx950(
+@gluon.jit(launch_metadata=_mega_mhc_metadata)
+def gluon_mega_mhc_gfx950(
     num_tokens,
     residual,
     hidden_states,
@@ -2599,7 +2597,7 @@ def gluon_mhc_boundary_gfx950(
             if ITERS == 1:
                 news = news + (new,)
             else:
-                _mhc_boundary_store_residual(
+                _mega_mhc_store_residual(
                     new,
                     residual_out,
                     stream_offsets + (it * NC + c) * 32,
@@ -2662,7 +2660,7 @@ def gluon_mhc_boundary_gfx950(
         # The new residual has no consumer here: stored after the arrival, so
         # the publishing wait covers only the partials.
         for c in gl.static_range(NC):
-            _mhc_boundary_store_residual(
+            _mega_mhc_store_residual(
                 news[c], residual_out, stream_offsets + c * 32, live, RESIDUAL_CACHE
             )
     norm = ()
@@ -2691,10 +2689,10 @@ def gluon_mhc_boundary_gfx950(
     if (arrived & 255) == SPLIT - 1:
         gl.atomic_add(counter, 256 - SPLIT, sem="relaxed", scope="gpu")
     else:
-        seen = _mhc_boundary_poll(counter)
+        seen = _mega_mhc_poll(counter)
         while ((seen & 255) != SPLIT) & ((seen >> 8) == (arrived >> 8)):
             _extern.sleep_one()
-            seen = _mhc_boundary_poll(counter)
+            seen = _mega_mhc_poll(counter)
 
     # Split s runs the gates of tokens s, s + SPLIT, ... from every split's 32
     # slots of them (the waves repeat the sum over splits).
@@ -2786,7 +2784,7 @@ def gluon_mhc_boundary_gfx950(
             rstd = gl.rsqrt(gl.sum(squares, axis=1) / H + NORM_EPS)
             rstd = gl.convert_layout(rstd, gl.SliceLayout(0, gl.SliceLayout(1, S3)))
             rstd = rstd[None, None, :, None]
-            _mhc_boundary_normalize(
+            _mega_mhc_normalize(
                 xcs,
                 norm,
                 rstd,
@@ -2810,7 +2808,7 @@ def gluon_mhc_boundary_gfx950(
                 QUANT,
             )
             if partner:
-                _mhc_boundary_normalize(
+                _mega_mhc_normalize(
                     staged,
                     p_norm,
                     rstd,
@@ -2837,7 +2835,7 @@ def gluon_mhc_boundary_gfx950(
         rstd = gl.rsqrt(gl.sum(squares, axis=1) / H + NORM_EPS)
         rstd = gl.convert_layout(rstd, gl.SliceLayout(0, gl.SliceLayout(1, S3)))
         rstd = rstd[None, None, :, None]
-        _mhc_boundary_normalize(
+        _mega_mhc_normalize(
             xcs,
             norm,
             rstd,
@@ -2863,7 +2861,7 @@ def gluon_mhc_boundary_gfx950(
 
 
 @gluon.jit
-def _mhc_boundary_normalize(
+def _mega_mhc_normalize(
     values,
     weights,
     rstd,
@@ -2919,17 +2917,17 @@ def _mhc_boundary_normalize(
             )
 
 
-def _mhc_boundary_config(
+def _mega_mhc_config(
     tokens: int, hidden_size: int, quantize: bool, device: torch.device
 ) -> tuple | None:
-    """Return (SPLIT, G, NC, ITERS, residual store, PAIR) of a one-launch
-    boundary, or None where the device or the shape has none."""
-    if hidden_size != 5120 or tokens > _BOUNDARY_MAX_TOKENS:
+    """Return (SPLIT, G, NC, ITERS, residual store, PAIR) of a mega_mhc
+    launch, or None where the device or the shape has none."""
+    if hidden_size != 5120 or tokens > _MEGA_MHC_MAX_TOKENS:
         return None
     # Eight XCDs of 32 CUs: a block's splits all resident on one XCD.
     if torch.cuda.get_device_properties(device).multi_processor_count != 256:
         return None
-    configs = _BOUNDARY_FP8_CONFIGS if quantize else _BOUNDARY_CONFIGS
+    configs = _MEGA_MHC_FP8_CONFIGS if quantize else _MEGA_MHC_CONFIGS
     for most, split, groups, chunks, cache, pair in configs:
         if tokens <= most:
             iters = hidden_size // (split * groups * chunks * 32)
@@ -2937,21 +2935,21 @@ def _mhc_boundary_config(
     return None
 
 
-def _mhc_boundary_counters(device: torch.device) -> torch.Tensor | None:
-    counters = _BOUNDARY_COUNTERS.get(device)
+def _mega_mhc_counters(device: torch.device) -> torch.Tensor | None:
+    counters = _MEGA_MHC_COUNTERS.get(device)
     if counters is None and not torch.cuda.is_current_stream_capturing():
         # A block's counter, 32 ints apart; every launch leaves them as found.
         counters = torch.zeros(
-            (triton.cdiv(_BOUNDARY_MAX_TOKENS, 16) * 32,),
+            (triton.cdiv(_MEGA_MHC_MAX_TOKENS, 16) * 32,),
             dtype=torch.int32,
             device=device,
         )
-        _BOUNDARY_COUNTERS[device] = counters
+        _MEGA_MHC_COUNTERS[device] = counters
     return counters
 
 
-def _pack_mhc_boundary_weight(weight: torch.Tensor) -> torch.Tensor:
-    # ATOM's mega_mhc_shuffle_fn with the combination rows first: BF16
+def _pack_mega_mhc_weight(weight: torch.Tensor) -> torch.Tensor:
+    # The two terms packed as MFMA operands, combination rows first: BF16
     # [H / 32, stream, operand, lane, 8], operand 2 holding the pre and post
     # rows' high and low halves; a lane's eight values are an MFMA A operand.
     hidden = weight.shape[1] // 4
@@ -2973,15 +2971,15 @@ def prepare_gluon_mhc_shifted_weight_gfx950(weight: torch.Tensor) -> torch.Tenso
     Returns:
         BF16 ``[4, 24, 4 * H]``: the rounded weight and the rounded remainder
         (their sum keeps 16 significant bits of each FP32 weight), then the
-        same two terms packed for the one-launch decode boundary.
+        same two terms packed for mega_mhc.
     """
     if weight.dim() != 2 or weight.shape[0] != 24 or weight.dtype != torch.float32:
         raise ValueError("GFX950 shifted mHC boundary needs an FP32 [24, 4 * H] mixer")
     hi = weight.to(torch.bfloat16)
     lo = (weight - hi.float()).to(torch.bfloat16)
-    packed = _pack_mhc_boundary_weight(weight).reshape(2, 24, weight.shape[1])
-    # The one-launch boundary's counters exist before any graph capture.
-    _mhc_boundary_counters(weight.device)
+    packed = _pack_mega_mhc_weight(weight).reshape(2, 24, weight.shape[1])
+    # mega_mhc's counters exist before any graph capture.
+    _mega_mhc_counters(weight.device)
     return torch.cat((torch.stack((hi, lo)), packed)).contiguous()
 
 
@@ -3092,11 +3090,11 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
         outputs += (codes, scales)
     if tokens == 0:
         return outputs
-    config = _mhc_boundary_config(tokens, hidden_size, quantize, device)
-    counters = _mhc_boundary_counters(device) if config is not None else None
+    config = _mega_mhc_config(tokens, hidden_size, quantize, device)
+    counters = _mega_mhc_counters(device) if config is not None else None
     if counters is not None:
         split, groups, chunks, iters, cache, pair = config
-        gluon_mhc_boundary_gfx950[(8 * split * triton.cdiv(tokens, 128),)](
+        gluon_mega_mhc_gfx950[(8 * split * triton.cdiv(tokens, 128),)](
             tokens,
             residual,
             hidden_states,
