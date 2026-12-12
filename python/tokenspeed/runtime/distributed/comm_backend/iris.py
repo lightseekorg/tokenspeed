@@ -518,12 +518,9 @@ class IrisBackend(CommBackend):
         total_numel = sum(numels)
         if total_numel * like.dtype.itemsize > max_bytes:
             return False
-        # Across trays the prepared Lamport mailbox avoids the slower peer pull.
-        if spans_nodes and (
-            state is None
-            or state.lamport is None
-            or not state.lamport.can_run(total_numel)
-        ):
+        # Across trays a prepared Lamport mailbox (one-shot, or the opt-in
+        # two-shot) avoids the slower peer pull.
+        if spans_nodes and (state is None or not state.lamport_serves(total_numel)):
             return False
         from tokenspeed_kernel.ops.communication.iris import (
             producer_direct_all_reduce_can_run,

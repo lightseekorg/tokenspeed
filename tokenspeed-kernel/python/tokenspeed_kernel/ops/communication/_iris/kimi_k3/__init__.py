@@ -100,8 +100,23 @@ def _k3_lamport_numel(producer_direct_max_numel: int) -> int:
     )
 
 
+def _k3_two_shot_min_numel() -> int:
+    """Smallest payload the K3 Lamport two-shot serves past its row minimum:
+    ProducerLamportTwoShot's threshold on gfx1250 (whose TP8 spans two trays),
+    0 (no extra floor) elsewhere."""
+    if not current_platform().is_cdna5:
+        return 0
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        ProducerLamportTwoShot,
+    )
+
+    return ProducerLamportTwoShot.min_numel(8, torch.bfloat16)
+
+
 def _k3_two_shot_numel(producer_direct_max_numel: int) -> int:
     """Elements of the MoE all-reduce's Lamport two-shot capacity, or 0."""
+    if current_platform().is_cdna5 and not _k3_two_shot_min_numel():
+        return 0
     numel = min(
         _K3_TWO_SHOT_MAX_ROWS * (3584 + 7168),
         producer_direct_max_numel // _K3_TWO_SHOT_ALIGN * _K3_TWO_SHOT_ALIGN,
@@ -406,6 +421,7 @@ class K3IrisState:
             else 0
         )
         self.two_shot_max_numel = two_shot
+        self.two_shot_min_numel = _k3_two_shot_min_numel()
         self.two_shot_region = None
         self.two_shot_epochs = None
         self.two_shot_peer_addresses = None
@@ -483,7 +499,7 @@ class K3IrisState:
         numel = rows * (3584 + 7168)
         return (
             _K3_TWO_SHOT_MIN_ROWS <= rows
-            and numel <= self.two_shot_max_numel
+            and self.two_shot_min_numel <= numel <= self.two_shot_max_numel
             and numel % _K3_TWO_SHOT_ALIGN == 0
         )
 
@@ -777,13 +793,21 @@ class K3IrisState:
 
         rows = routed.shape[0] if routed.ndim == 2 else 0
         width = self.all_reduce.world_size * _K3_GATHER_LOCAL_WIDTH
+        # CDNA5 projects 16-row tiles at every row count and has no mix yet.
+        wmma = current_platform().is_cdna5
+        import os
+
+        # gfx1250's WMMA gather tail measured no gain end to end (a31, Dec 11:
+        # c1 -3.9%, c48 +0.6%), so it stays off unless TOKENSPEED_K3_GATHER_TAIL=1.
+        if wmma and os.environ.get("TOKENSPEED_K3_GATHER_TAIL", "0") != "1":
+            return False
         return (
             self.lamport is not None
             and self.all_reduce.world_size == 8
             and 1 <= rows <= _K3_GATHER_MAX_ROWS
             and (
                 (1 << (rows - 1).bit_length()) * K3_GATHER_ROW_STRIDE
-                if rows <= _K3_GATHER_GEMV_MAX_ROWS
+                if rows <= _K3_GATHER_GEMV_MAX_ROWS and not wmma
                 else -(-rows // 16) * 16 * _K3_GATHER_LOCAL_WIDTH
             )
             <= self.lamport.max_numel
@@ -810,7 +834,8 @@ class K3IrisState:
             and (
                 attention_mix is None
                 or (
-                    _K3_GATHER_GEMV_MAX_ROWS < rows <= _K3_GATHER_MIX_MAX_ROWS
+                    not wmma
+                    and _K3_GATHER_GEMV_MAX_ROWS < rows <= _K3_GATHER_MIX_MAX_ROWS
                     and rows * K3_GATHER_ROW_STRIDE <= self.lamport.max_numel
                     and attention_mix.supports(rows, width, self.all_reduce.device)
                 )
@@ -819,6 +844,7 @@ class K3IrisState:
                 attention_bank is None
                 or (
                     attention_mix is None
+                    and not wmma
                     and _K3_GATHER_GEMV_MAX_ROWS < rows
                     and rows * K3_GATHER_ROW_STRIDE <= self.lamport.max_numel
                     and attention_bank.supports(rows, width, self.all_reduce.device)
@@ -860,6 +886,7 @@ class K3IrisState:
             K3_GATHER_ROW_STRIDE,
             iris_k3moe_gemv_lamport_gather,
             iris_k3moe_mfma_lamport_gather,
+            iris_k3moe_wmma_lamport_gather,
         )
 
         assert self.can_moe_gather_tail(
@@ -908,7 +935,15 @@ class K3IrisState:
             PEER_SIGNAL_STORE_CACHE=iris_arch_policy().peer_signal_store,
             num_warps=_K3_GATHER_NUM_WARPS,
         )
-        if rows <= _K3_GATHER_GEMV_MAX_ROWS:
+        if current_platform().is_cdna5:
+            # Per 16-row tile: a sender per 16 columns, a reducer per 1024 slot
+            # items (can_moe_gather_tail admits no mix or bank on CDNA5).
+            row_tiles = -(-rows // 16)
+            kernel_launcher(
+                iris_k3moe_wmma_lamport_gather,
+                (row_tiles * (local_width // 16 + 16 * local_width // 1024),),
+            )(*args, CHUNK=_K3_GATHER_MFMA_CHUNK, **constants)
+        elif rows <= _K3_GATHER_GEMV_MAX_ROWS:
             outputs = _K3_GATHER_NUM_WARPS // _K3_GATHER_WAVES_PER_OUTPUT
             kernel_launcher(
                 iris_k3moe_gemv_lamport_gather, (local_width // outputs + rows,)
@@ -1581,7 +1616,7 @@ class K3IrisState:
         reduced = (
             _K3_TWO_SHOT_MIN_ROWS <= rows <= ATTNRES_EPILOGUE_MAX_ROWS
             and self.two_shot_region is not None
-            and partial.numel() <= self.two_shot_max_numel
+            and self.two_shot_min_numel <= partial.numel() <= self.two_shot_max_numel
             and partial.is_contiguous()
         )
         return (lamported or pushed or reduced) and attnres_supported(
@@ -1697,7 +1732,7 @@ class K3IrisState:
         if (
             rows >= _K3_TWO_SHOT_MIN_ROWS
             and self.two_shot_region is not None
-            and numel <= self.two_shot_max_numel
+            and self.two_shot_min_numel <= numel <= self.two_shot_max_numel
         ):
             return self._run_two_shot(numel, partial).view(rows, _K3_HIDDEN)
         lamport = self.lamport
