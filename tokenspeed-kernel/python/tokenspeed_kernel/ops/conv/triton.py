@@ -528,6 +528,7 @@ def triton_causal_conv1d_update(
     validate_data=False,
     *,
     parent_indices: torch.Tensor | None,
+    ready_history_row_step: int | None = None,
     out: torch.Tensor | None = None,
     replay_payload: (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor] | BankedConvReplayPayload | None
@@ -566,6 +567,20 @@ def triton_causal_conv1d_update(
     returns: the output, (batch, dim) or (batch, dim, seqlen)
     """
     enable_pdl = pdl_enabled()
+    if ready_history_row_step is not None and (
+        ready_history_row_step < 1
+        or (x.shape[0] - 1) * ready_history_row_step >= conv_state.shape[0]
+        or conv_state_indices is not None
+        or output_state_indices is None
+        or parent_indices is not None
+        or cache_seqlens is not None
+        or num_accepted_tokens is not None
+        or intermediate_conv_window is not None
+        or pad_slot_id not in (None, PAD_SLOT_ID)
+    ):
+        raise ValueError(
+            "ready history requires valid strided input rows and indexed chain outputs"
+        )
     if parent_indices is not None:
         tree_tables_ok = (
             conv_state_indices is not None
@@ -797,6 +812,7 @@ def triton_causal_conv1d_update(
         SILU_ACTIVATION=activation in ["silu", "swish"],
         IS_CONTINUOUS_BATCHING=conv_state_indices is not None,
         IS_SPEC_DECODING=num_accepted_tokens is not None,
+        ready_history_row_step=ready_history_row_step,
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
         BLOCK_N=block_n,

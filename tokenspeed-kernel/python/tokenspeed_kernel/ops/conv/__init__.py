@@ -863,12 +863,20 @@ def causal_conv1d_update(
     validate_data=False,
     *,
     parent_indices: torch.Tensor | None,
+    ready_history_row_step: int | None = None,
     out: torch.Tensor | None = None,
     replay_payload: (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor] | BankedConvReplayPayload | None
     ) = None,
 ):
-    """Select a decode/tree convolution leaf for the supplied state indices."""
+    """Update causal convolution and return its output.
+
+    For a seeded chain, ``ready_history_row_step`` replaces the input index
+    tensor: request i reads state row i * step. All such rows must already
+    be visible before the projection launches. The kernel may load them
+    before waiting for the projection. Output indices still select the rows
+    in which to save each candidate window.
+    """
     kernel = select_kernel(
         "conv",
         "causal_conv1d_update",
@@ -893,6 +901,7 @@ def causal_conv1d_update(
         pad_slot_id=pad_slot_id,
         validate_data=validate_data,
         parent_indices=parent_indices,
+        ready_history_row_step=ready_history_row_step,
         out=out,
         replay_payload=replay_payload,
     )

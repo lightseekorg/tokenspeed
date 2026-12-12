@@ -1345,3 +1345,65 @@ def test_banked_conv_replay_addresses_past_int32(device):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(bank_one, expected_payload, rtol=0, atol=0)
     assert torch.isnan(bank_zero).all().item()
+
+
+@pytest.mark.parametrize("width,steps", [(2, 2), (3, 4), (4, 4)])
+def test_ready_conv_history_replays_new_inputs(device, width, steps):
+    from tokenspeed_kernel.ops.conv import causal_conv1d_update
+
+    torch.manual_seed(19)
+    batch, channels, heads = 3, 130, 2
+    row_step = steps + 1
+    source = torch.arange(batch, device=device, dtype=torch.int32) * row_step
+    dest = source[:, None] + torch.arange(1, row_step, device=device, dtype=torch.int32)
+    dest[-1, -1] = -1  # An unused destination must keep its previous window.
+    seed = torch.randn(
+        batch * row_step, channels, width - 1, device=device, dtype=DTYPE
+    )
+    weight = torch.randn(channels, width, device=device, dtype=DTYPE)
+    bias = torch.randn(channels, device=device, dtype=DTYPE)
+    projection = torch.randn(batch, steps, channels, device=device, dtype=DTYPE)
+    gates = torch.randn(batch * steps, 2 * heads, device=device, dtype=DTYPE)
+    a, b = gates.chunk(2, dim=-1)
+    states = [seed.clone(), seed.clone()]
+    outputs = [torch.empty_like(projection).transpose(1, 2) for _ in states]
+    payloads = [
+        torch.empty(batch * steps, channels + 2 * heads, device=device, dtype=DTYPE)
+        for _ in states
+    ]
+
+    def run():
+        # The projection changes on each replay; both convolutions consume it.
+        x = (projection + 1).transpose(1, 2)
+        for i in range(2):
+            causal_conv1d_update(
+                x,
+                states[i],
+                weight,
+                bias,
+                "silu",
+                conv_state_indices=source if i == 0 else None,
+                ready_history_row_step=None if i == 0 else row_step,
+                output_state_indices=dest,
+                parent_indices=None,
+                out=outputs[i],
+                replay_payload=(payloads[i], a, b),
+            )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for _ in range(2):
+        projection.normal_()
+        gates.normal_()
+        seed.normal_()
+        for state in states:
+            state.copy_(seed)
+        graph.replay()
+        for left, right in (states, outputs, payloads):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
+        torch.testing.assert_close(
+            states[1][source.long()], seed[source.long()], rtol=0, atol=0
+        )
+        torch.testing.assert_close(states[1][-1], seed[-1], rtol=0, atol=0)
