@@ -567,7 +567,18 @@ def torch_grouped_bf16_projection(
         out = x.new_empty((x.shape[0], weight.shape[0], weight.shape[1]))
     # Token-major rows flatten as a view; out= rejects inputs that need grad.
     with torch.no_grad():
-        torch.bmm(x.transpose(0, 1), weight.transpose(1, 2), out=out.transpose(0, 1))
+        if torch.version.hip is None:
+            torch.bmm(
+                x.transpose(0, 1), weight.transpose(1, 2), out=out.transpose(0, 1)
+            )
+        else:
+            # hipBLASLt (ROCm 7.2, gfx950) writes wrong values at many row
+            # counts when the batches of a strided-batched GEMM interleave in
+            # each output row, as in out.transpose(0, 1): with 1024 x 4096
+            # groups, 2-22 and 193-320 rows of 8 groups, 481-528 of 4.
+            out.copy_(
+                torch.bmm(x.transpose(0, 1), weight.transpose(1, 2)).transpose(0, 1)
+            )
     return out
 
 
