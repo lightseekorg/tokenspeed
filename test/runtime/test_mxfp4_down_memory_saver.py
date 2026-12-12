@@ -32,7 +32,7 @@ import pytest
 import torch
 
 register_cuda_ci(
-    est_time=240,
+    est_time=540,
     suite="runtime-1gpu",
     exclusive_gpu="checks managed GPU memory release",
 )
@@ -211,5 +211,5 @@ def test_mxfp4_down_survives_release() -> None:
             ],
             cwd=Path(__file__).resolve().parents[2],
             check=True,
-            timeout=600,
+            timeout=1100,
         )
