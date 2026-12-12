@@ -63,7 +63,7 @@ def _require_attn_collective():
 
 
 def _attn_collective(dev, max_m):
-    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (  # noqa: E501
+    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (
         CollectiveKernel,
     )
 
@@ -305,7 +305,7 @@ def test_residual_from_shared_precompiles_the_variant_it_dispatches():
     Narrowing the variant list to the callable one is only safe if that one
     is still compiled up front; ``launch`` would otherwise JIT on first use.
     """
-    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (  # noqa: E501
+    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (
         _COMPILED,
         _compile_key,
     )
@@ -351,7 +351,7 @@ def test_residual_from_shared_rejects_a_build_it_could_never_dispatch():
     Without the constructor check this builds, rendezvouses symmetric memory,
     and only then raises -- on every call, forever.
     """
-    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (  # noqa: E501
+    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (
         CollectiveKernel,
     )
 
@@ -376,7 +376,7 @@ def test_residual_from_shared_rejects_a_build_it_could_never_dispatch():
 
 def test_residual_from_shared_rejects_a_mismatched_latent_width():
     """The residual read walks shared_source with the latent pitch."""
-    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (  # noqa: E501
+    from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (
         CollectiveKernel,
     )
 

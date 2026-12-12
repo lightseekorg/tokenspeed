@@ -40,12 +40,12 @@ from utils import assert_no_cute_compile, is_nvidia
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 pytest.importorskip("cutlass")
-from tokenspeed_kernel.ops.attention.dsa import cute_dsl  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
     _causal_row_lengths,
 )
-from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
-from tokenspeed_kernel.platform import pdl_enabled  # noqa: E402
+from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel.platform import pdl_enabled
 
 if not cute_dsl.has_gvr_topk():
     pytest.skip("GVR top-k runs on SM 10.0, 10.3 and 10.7", allow_module_level=True)
@@ -202,7 +202,7 @@ def _prefill_case(starts, lengths, dtype: torch.dtype, seed: int):
     """Logits rows of ``WIDTH`` columns with scores in ``[start, start + length)``."""
     generator = torch.Generator(device="cuda").manual_seed(seed)
     logits = torch.full((len(starts), WIDTH), float("inf"), device="cuda")
-    for row, (start, length) in enumerate(zip(starts, lengths)):
+    for row, (start, length) in enumerate(zip(starts, lengths, strict=True)):
         scores = torch.randn(length, generator=generator, device="cuda")
         logits[row, start : start + length] = scores
     row_starts = torch.tensor(starts, dtype=torch.int32, device="cuda")
@@ -226,7 +226,7 @@ def _prefill_select(logits, row_starts, row_ends, topk: int) -> torch.Tensor:
 def _prefill_check(logits, row_starts, row_ends, out) -> None:
     starts = row_starts.tolist()
     lengths = (row_ends - row_starts).tolist()
-    for row, (start, length) in enumerate(zip(starts, lengths)):
+    for row, (start, length) in enumerate(zip(starts, lengths, strict=True)):
         _check(
             logits[row : row + 1, start:], torch.tensor([length]), out[row : row + 1]
         )
@@ -296,13 +296,13 @@ def test_kpool_prefill_warms_gvr_for_first_serving_decode(monkeypatch):
     q, cache, pooled_k, weights, lengths, index_table, kv_table = _setup(
         [4101], seed=55
     )
-    geometry = dict(
-        pool_size=_POOL,
-        page_size=_PAGE,
-        kv_page_size=_KV_PAGE,
-        topk_pools=k,
-        softmax_scale=_DIM**-0.5,
-    )
+    geometry = {
+        "pool_size": _POOL,
+        "page_size": _PAGE,
+        "kv_page_size": _KV_PAGE,
+        "topk_pools": k,
+        "softmax_scale": _DIM**-0.5,
+    }
     with kernel_warmup(enabled=True):
         kpool_prefill_topk(
             q,

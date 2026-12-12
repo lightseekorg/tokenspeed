@@ -33,8 +33,8 @@ from utils import is_nvidia
 if not is_nvidia():
     pytest.skip("NVIDIA GPU required", allow_module_level=True)
 
-import tokenspeed_kernel.ops.attention.prologue as prologue  # noqa: E402
-from attention_prologue_helpers import (  # noqa: E402
+import tokenspeed_kernel.ops.attention.prologue as prologue
+from attention_prologue_helpers import (
     BF16,
     FP8,
     assert_bytes_equal,
@@ -50,7 +50,7 @@ from attention_prologue_helpers import (  # noqa: E402
     slots,
     split,
 )
-from tokenspeed_kernel.ops.attention.prologue import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.prologue import (
     HeadKVCache,
     KVCacheFormat,
     MRope,
@@ -59,17 +59,17 @@ from tokenspeed_kernel.ops.attention.prologue import (  # noqa: E402
     gqa_prologue,
     mla_prologue,
 )
-from tokenspeed_kernel.ops.embedding import (  # noqa: E402
+from tokenspeed_kernel.ops.embedding import (
     FusedSetKVBufferArg,
     apply_rope,
 )
-from tokenspeed_kernel.platform import (  # noqa: E402
+from tokenspeed_kernel.platform import (
     ArchVersion,
     PlatformInfo,
     current_platform,
 )
-from tokenspeed_kernel.selection import select_kernel  # noqa: E402
-from tokenspeed_kernel.signature import (  # noqa: E402
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
 )
@@ -123,7 +123,9 @@ def test_unnormed_solutions_agree_byte_for_byte(head_dim, rope, return_kv, dtype
         for solution in ("triton", "composite")
     ]
     for name, (a, b) in zip(
-        ("Q", "K-cache", "V-cache", "returnedK", "returnedV"), zip(*runs)
+        ("Q", "K-cache", "V-cache", "returnedK", "returnedV"),
+        zip(*runs, strict=True),
+        strict=True,
     ):
         assert_bytes_equal(a, b, name=name)
 
@@ -175,7 +177,7 @@ def test_triton_is_the_decode_write_models_ran(tokens, style, fmt, dtype):
         slots=loc,
         total=total,
     )
-    for a, b in zip(got, [ref_q, ref_k, ref_v]):
+    for a, b in zip(got, [ref_q, ref_k, ref_v], strict=True):
         assert bytes_equal(a, b)
 
 
@@ -211,7 +213,14 @@ def test_mla_triton_matches_the_composite(
         )
         loc = slots(tokens, total, seed=seed)
 
-        def run(solution):
+        def run(
+            solution,
+            q_nope=q_nope,
+            q_pe=q_pe,
+            latent=latent,
+            rotary=rotary,
+            loc=loc,
+        ):
             cache = poisoned_latent(total, rank + rope, cache_dtype)
             out = mla_prologue(
                 mla_query(q_nope, rope),
@@ -225,7 +234,7 @@ def test_mla_triton_matches_the_composite(
             )
             return out.query, cache
 
-        for a, b in zip(run("triton"), run("composite")):
+        for a, b in zip(run("triton"), run("composite"), strict=True):
             assert bytes_equal(a, b)
 
 
@@ -305,18 +314,20 @@ def test_cuda_rope_flushes_the_subnormals_the_triton_kernel_keeps():
     table[1, dim // 2 :] = (1 - table[1, 0] ** 2).sqrt()
     pairs = inputs[1, : (hq + hkv) * dim].view(hq + hkv, 2, dim // 2)
     pairs[:, 0], pairs[:, 1] = 173 * 2.0**-7, 2.0**-126
-    args = dict(
-        norm=None,
-        rotary=Rotary(table, torch.arange(tokens, device="cuda"), RopeStyle.NEOX, None),
-        fmt=KVCacheFormat.NATIVE,
-        return_kv=True,
-        slots=torch.arange(tokens, device="cuda"),
-        total=tokens,
-    )
+    args = {
+        "norm": None,
+        "rotary": Rotary(
+            table, torch.arange(tokens, device="cuda"), RopeStyle.NEOX, None
+        ),
+        "fmt": KVCacheFormat.NATIVE,
+        "return_kv": True,
+        "slots": torch.arange(tokens, device="cuda"),
+        "total": tokens,
+    }
     triton = run_gqa("triton", inputs, hq, hkv, dim, **args)
     cuda = run_gqa("composite", inputs, hq, hkv, dim, **args)
     flushed = ties = 0
-    for a, b in zip(triton, cuda):
+    for a, b in zip(triton, cuda, strict=True):
         differ = a.view(torch.int16) != b.view(torch.int16)
         a, b = a[differ].float(), b[differ].float()
         exponent = torch.frexp(torch.maximum(a.abs(), b.abs()))[1]

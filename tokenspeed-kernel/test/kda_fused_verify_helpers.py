@@ -27,7 +27,7 @@ comparison, which hold numerical contracts the two do not share.
 """
 
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from kda_retained_reference import prepare_history, replay_length, snapshot
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,

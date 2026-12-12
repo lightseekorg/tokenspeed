@@ -33,7 +33,7 @@ import torch
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-from utils import (  # noqa: E402
+from utils import (
     assert_no_triton_compile,
     is_nvidia,
     kernel_supported,
@@ -43,17 +43,17 @@ from utils import (  # noqa: E402
 if not is_nvidia():
     pytest.skip("NVIDIA trtllm-gen routing", allow_module_level=True)
 
-import tokenspeed_kernel.ops.moe._triton.mxfp8_routing as mxfp8_routing  # noqa: E402
-import tokenspeed_kernel.ops.moe.flashinfer as flashinfer_moe  # noqa: E402
+import tokenspeed_kernel.ops.moe._triton.mxfp8_routing as mxfp8_routing
+import tokenspeed_kernel.ops.moe.flashinfer as flashinfer_moe
 
 if not kernel_supported("flashinfer_trtllm_mxfp4_situ_moe_apply"):
     pytest.skip(
         "requires the FlashInfer TRTLLM-Gen MXFP4 SiTU MoE kernel",
         allow_module_level=True,
     )
-from flashinfer import mxfp8_quantize  # noqa: E402
-from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot  # noqa: E402
-from tokenspeed_kernel.ops.moe._triton.mxfp8_routing import (  # noqa: E402
+from flashinfer import mxfp8_quantize
+from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot
+from tokenspeed_kernel.ops.moe._triton.mxfp8_routing import (
     triton_mxfp8_quantize_routing,
 )
 

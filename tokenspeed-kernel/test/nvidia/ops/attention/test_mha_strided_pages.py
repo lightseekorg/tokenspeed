@@ -70,22 +70,28 @@ def test_paged_kv_writes_preserve_sibling_field_and_padding(graph, writer):
     k = torch.randn(4, 2, 64, dtype=torch.bfloat16, device="cuda")
     v = torch.randn_like(k)
     if writer == "scatter":
-        call = lambda: store_kv_cache(k, v, key, value, slots, enable_pdl=False)
+
+        def call():
+            return store_kv_cache(k, v, key, value, slots, enable_pdl=False)
+
     else:
         q = torch.randn(4, 4, 64, dtype=torch.bfloat16, device="cuda")
         target = HeadKVCache(key, value, None, slots)
-        call = lambda: gqa_prologue(
-            q,
-            k.flatten(1),
-            v.flatten(1),
-            norm=None,
-            rotary=None,
-            cache=target,
-            query_dtype=q.dtype,
-            return_kv=False,
-            solution="triton",
-            override=None,
-        )
+
+        def call():
+            return gqa_prologue(
+                q,
+                k.flatten(1),
+                v.flatten(1),
+                norm=None,
+                rotary=None,
+                cache=target,
+                query_dtype=q.dtype,
+                return_kv=False,
+                solution="triton",
+                override=None,
+            )
+
     old_slots = slots.clone()
 
     def change_write_rows():
@@ -127,21 +133,23 @@ def test_decode_reads_strided_pages_and_sink_window_union(
     q = torch.randn(rows, heads, 64, dtype=torch.bfloat16, device="cuda")
     table = torch.tensor([[1, 0, 2]], dtype=torch.int32, device="cuda")
     lengths = torch.tensor([length], dtype=torch.int32, device="cuda")
-    call = lambda: mha_decode_with_kvcache(
-        q=q,
-        k_cache=key,
-        v_cache=value,
-        page_table=table,
-        cache_seqlens=lengths,
-        max_seqlen_k=length,
-        max_seqlen_q=rows,
-        window_left=window_left,
-        window_sink=sink_tokens,
-        return_lse=return_lse,
-        solution="triton",
-        block_draft=False,
-        batch_invariant=False,
-    )
+
+    def call():
+        return mha_decode_with_kvcache(
+            q=q,
+            k_cache=key,
+            v_cache=value,
+            page_table=table,
+            cache_seqlens=lengths,
+            max_seqlen_k=length,
+            max_seqlen_q=rows,
+            window_left=window_left,
+            window_sink=sink_tokens,
+            return_lse=return_lse,
+            solution="triton",
+            block_draft=False,
+            batch_invariant=False,
+        )
 
     def change_decode_rows():
         table.copy_(torch.tensor([[2, 0, 1]], dtype=torch.int32, device="cuda"))
@@ -326,21 +334,23 @@ def test_decode_reads_k_and_v_on_separate_padded_planes(graph, solution):
     length = 2900
     lengths = torch.tensor([length], dtype=torch.int32, device="cuda")
     q = torch.randn(rows, heads, dim, dtype=torch.bfloat16, device="cuda")
-    call = lambda: mha_decode_with_kvcache(
-        q=q,
-        k_cache=key,
-        v_cache=value,
-        page_table=table,
-        cache_seqlens=lengths,
-        max_seqlen_k=4096,
-        max_seqlen_q=rows,
-        window_left=window_left,
-        window_sink=0,
-        return_lse=False,
-        solution=solution,
-        block_draft=False,
-        batch_invariant=False,
-    )
+
+    def call():
+        return mha_decode_with_kvcache(
+            q=q,
+            k_cache=key,
+            v_cache=value,
+            page_table=table,
+            cache_seqlens=lengths,
+            max_seqlen_k=4096,
+            max_seqlen_q=rows,
+            window_left=window_left,
+            window_sink=0,
+            return_lse=False,
+            solution=solution,
+            block_draft=False,
+            batch_invariant=False,
+        )
 
     def change_decode_rows():
         lengths.sub_(5)

@@ -26,7 +26,7 @@ import dataclasses
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from utils import assert_no_cute_compile, is_nvidia, kernel_supported
 
 if not is_nvidia():
@@ -37,7 +37,7 @@ import tokenspeed_kernel.ops.attention.kda  # noqa: F401
 
 if not kernel_supported("cute_dsl_kda_fused_paged_verify_window"):
     pytest.skip("requires the CuTe DSL KDA verify window", allow_module_level=True)
-from kda_fused_verify_helpers import (  # noqa: E402
+from kda_fused_verify_helpers import (
     CORRECTION_FILL,
     DIM,
     HEADS,
@@ -52,31 +52,31 @@ from kda_fused_verify_helpers import (  # noqa: E402
     run_fused,
     run_verify,
 )
-from kda_retained_reference import (  # noqa: E402
+from kda_retained_reference import (
     prepare_history,
     snapshot,
 )
-from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.activation.triton import (
     rmsnorm_gated_sigmoid,
 )
-from tokenspeed_kernel.ops.attention.kda import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.kda import (
     KdaQkvRing,
     KdaRetainedHistory,
     KdaRetainedRecords,
     kda_fused_paged_verify_fuses_producers,
     kda_verify_conv_update,
 )
-from tokenspeed_kernel.ops.attention.kda._cute_dsl import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.kda._cute_dsl import (
     fused_verify_window as window_kernel,
 )
-from tokenspeed_kernel.ops.attention.kda._cute_dsl import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.kda._cute_dsl import (
     recoverssm_verify as recoverssm_kernel,
 )
-from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (
     fused_kda_verify_conv_update,
 )
-from tokenspeed_kernel.platform import ArchVersion, current_platform  # noqa: E402
-from tokenspeed_kernel.registry import KernelRegistry  # noqa: E402
+from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.registry import KernelRegistry
 
 
 def _inputs(batch, window, *, seed, lower_bound=-5.0, f_a_pitch=0):
@@ -94,26 +94,26 @@ def _inputs(batch, window, *, seed, lower_bound=-5.0, f_a_pitch=0):
         state_indices[1] = 0
         state_indices[2] = -1
     slots = batch + 2
-    return dict(
-        mixed_qkv=projection[:, : 3 * WIDTH],
-        out_gate=projection[:, 3 * WIDTH : 4 * WIDTH],
-        f_a_out=projection[:, 4 * WIDTH + f_a_pitch : 4 * WIDTH + f_a_pitch + RANK],
-        beta_logits=projection[:, 4 * WIDTH + f_a_pitch + RANK :][:, :HEADS],
-        conv_weights=randn(3 * WIDTH, 4, scale=0.5).bfloat16(),
+    return {
+        "mixed_qkv": projection[:, : 3 * WIDTH],
+        "out_gate": projection[:, 3 * WIDTH : 4 * WIDTH],
+        "f_a_out": projection[:, 4 * WIDTH + f_a_pitch : 4 * WIDTH + f_a_pitch + RANK],
+        "beta_logits": projection[:, 4 * WIDTH + f_a_pitch + RANK :][:, :HEADS],
+        "conv_weights": randn(3 * WIDTH, 4, scale=0.5).bfloat16(),
         # Pages carry more channels than q|k|v, as serving pools may.
-        conv_states=randn(pages, 3 * WIDTH + 64, 3).bfloat16(),
-        f_b_weight=randn(WIDTH, RANK, scale=0.1).bfloat16(),
-        A_log=randn(HEADS, scale=0.5),
-        dt_bias=randn(HEADS * DIM, scale=0.5),
-        state_pool=randn(pages, HEADS, DIM, DIM, scale=0.02),
-        state_indices=state_indices,
-        query_start_loc=torch.arange(
+        "conv_states": randn(pages, 3 * WIDTH + 64, 3).bfloat16(),
+        "f_b_weight": randn(WIDTH, RANK, scale=0.1).bfloat16(),
+        "A_log": randn(HEADS, scale=0.5),
+        "dt_bias": randn(HEADS * DIM, scale=0.5),
+        "state_pool": randn(pages, HEADS, DIM, DIM, scale=0.02),
+        "state_indices": state_indices,
+        "query_start_loc": torch.arange(
             0, rows + 1, window, device="cuda", dtype=torch.int32
         ),
-        slots=slots,
-        window=window,
-        lower_bound=lower_bound,
-    )
+        "slots": slots,
+        "window": window,
+        "lower_bound": lower_bound,
+    }
 
 
 def _split(x, capacity, *, correction_stride=1, history_length=0):
@@ -345,7 +345,7 @@ def test_far_pages_of_a_pool_past_int32_verify_like_near_ones(tile_rows, monkeyp
         8,
     )
     assert torch.equal(far[0], near[0])
-    for got, want in zip(far[1], near[1]):
+    for got, want in zip(far[1], near[1], strict=True):
         assert torch.equal(got, want)
 
 
@@ -362,7 +362,7 @@ def test_strided_or_unaligned_inputs_match_split_producers(layout):
     actual = run_verify(x, records, None), buffers
     # The fallback runs the reference producers, so every result is exact.
     assert torch.equal(expected[0], actual[0])
-    for ref, got in zip(expected[1], actual[1]):
+    for ref, got in zip(expected[1], actual[1], strict=True):
         assert torch.equal(ref, got)
 
 
@@ -641,7 +641,7 @@ def test_fused_output_norm_matches_the_norm_kernel(batch, state_dtype, weight_dt
     norm = make_output_norm(x, weight_dtype)
     plain, plain_records = run_fused(x, 8)
     normed, normed_records = run_fused(x, 8, output_norm=norm)
-    for got, want in zip(normed_records, plain_records):
+    for got, want in zip(normed_records, plain_records, strict=True):
         assert torch.equal(got, want)
     rows = x["mixed_qkv"].shape[0]
     expected = rmsnorm_gated_sigmoid(
@@ -682,7 +682,7 @@ def test_every_value_tile_gives_the_same_bits(batch, window, monkeypatch):
     out, records = results[0]
     for other_out, other_records in results[1:]:
         assert torch.equal(other_out, out)
-        for got, want in zip(other_records, records):
+        for got, want in zip(other_records, records, strict=True):
             assert torch.equal(got, want)
 
 
@@ -712,7 +712,7 @@ def test_accepted_history_gives_the_same_bits_in_every_value_tile(
         out, records = results[0]
         for other_out, other_records in results[1:]:
             assert torch.equal(other_out, out)
-            for got, want in zip(other_records, records):
+            for got, want in zip(other_records, records, strict=True):
                 assert torch.equal(got, want)
     _assert_matches(x, split[0], fused[0], 16, tensor_cores[0])
     _assert_matches(x, split[0], fused[2], 16, tensor_cores[2])

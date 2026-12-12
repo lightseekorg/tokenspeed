@@ -288,9 +288,11 @@ def test_prepared_routing_refuses_what_it_was_not_prepared_for() -> None:
     x_quantized = _quantized(generator, 1)
     weights, ids = _routing(_logits(generator, 1))
     graph = torch.cuda.CUDAGraph()
-    with pytest.raises(RuntimeError, match="outside graph capture"):
-        with torch.cuda.graph(graph):
-            module.prepare_nvfp4_routing(w, x_quantized, ids, weights, None, False)
+    with (
+        pytest.raises(RuntimeError, match="outside graph capture"),
+        torch.cuda.graph(graph),
+    ):
+        module.prepare_nvfp4_routing(w, x_quantized, ids, weights, None, False)
     prepared = module.prepare_nvfp4_routing(w, x_quantized, ids, weights, None, False)
     two_weights, two_ids = _routing(_logits(generator, 2))
     with pytest.raises(ValueError, match="serves 1 tokens"):

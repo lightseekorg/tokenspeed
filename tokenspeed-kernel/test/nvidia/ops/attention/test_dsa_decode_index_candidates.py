@@ -39,7 +39,7 @@ from utils import assert_no_cute_compile, is_nvidia
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 pytest.importorskip("cutlass")
-from tokenspeed_kernel import platform  # noqa: E402
+from tokenspeed_kernel import platform
 
 if (
     not platform.ArchVersion(10, 0)
@@ -48,14 +48,14 @@ if (
 ):
     pytest.skip("requires SM100 or SM103", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl
+from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_index_candidates,
     dsa_decode_index_candidates_supported,
     dsa_index_candidates,
     plan_dsa_index_candidates,
 )
-from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 
 if dsa_cute_dsl._fused_indexer is None:
     pytest.skip("the fused CuTe DSL decode top-k is not built", allow_module_level=True)
@@ -249,16 +249,16 @@ def test_deep_gemm_candidates_compile_nothing_after_warmup(logits_dtype):
 
 
 def test_kvp_decode_candidates_refuse_other_sizes():
-    sizes = dict(
-        requests=dsa_cute_dsl.FUSED_DECODE_TOPK_MAX_REQUESTS,
-        index_heads=HEADS,
-        head_dim=DIM,
-        page_size=PAGE,
-        topk=TOPK,
-        query_group_size=8,
-        index_k_format="fp8_scaled",
-        solution=None,
-    )
+    sizes = {
+        "requests": dsa_cute_dsl.FUSED_DECODE_TOPK_MAX_REQUESTS,
+        "index_heads": HEADS,
+        "head_dim": DIM,
+        "page_size": PAGE,
+        "topk": TOPK,
+        "query_group_size": 8,
+        "index_k_format": "fp8_scaled",
+        "solution": None,
+    }
     assert dsa_decode_index_candidates_supported(**sizes)
     for name, value in (
         ("requests", dsa_cute_dsl.FUSED_DECODE_TOPK_MAX_REQUESTS + 1),

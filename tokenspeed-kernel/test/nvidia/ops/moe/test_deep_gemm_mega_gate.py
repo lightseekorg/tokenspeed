@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from tokenspeed_kernel.ops.moe import deep_gemm as deep_gemm_moe
 from tokenspeed_kernel.ops.moe import moe_topk
 from tokenspeed_kernel.platform import current_platform
@@ -375,9 +375,11 @@ def test_bf16_mega_gate_cuda_graph_replay_and_workspace_region() -> None:
         # Capture on a stream without an uncaptured launch fails, so DeepGEMM
         # never allocates its per-stream barrier from the graph's pool.
         cold_key = (torch.cuda.current_device(), int(cold_stream.cuda_stream))
-        with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=cold_stream):
-            with pytest.raises(RuntimeError, match="before graph capture"):
-                route(16)
+        with (
+            torch.cuda.graph(torch.cuda.CUDAGraph(), stream=cold_stream),
+            pytest.raises(RuntimeError, match="before graph capture"),
+        ):
+            route(16)
         assert cold_key not in mega_gate_mod._initialized_streams
         assert not entered
 

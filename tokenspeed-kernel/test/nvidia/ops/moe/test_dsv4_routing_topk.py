@@ -51,18 +51,18 @@ def test_weight_dtype_scales_in_fp32_before_store(
         input_ids = (torch.arange(tokens, device="cuda") % 19).to(
             torch.int32 if kind == "hash32" else torch.int64
         )
-    args = dict(
-        top_k=6,
-        score_function="sqrt_softplus",
-        selection_method="topk" if kind == "bias" else "hash",
-        renormalize=True,
-        correction_bias=bias,
-        hash_indices_table=table,
-        input_ids=input_ids,
-        topk_indices_dtype=torch.int32,
-        override="cuda_sqrt_softplus_topk",
-        solution=None,
-    )
+    args = {
+        "top_k": 6,
+        "score_function": "sqrt_softplus",
+        "selection_method": "topk" if kind == "bias" else "hash",
+        "renormalize": True,
+        "correction_bias": bias,
+        "hash_indices_table": table,
+        "input_ids": input_ids,
+        "topk_indices_dtype": torch.int32,
+        "override": "cuda_sqrt_softplus_topk",
+        "solution": None,
+    }
     unscaled, ids = moe_topk(
         logits, routed_scaling_factor=1.0, topk_weights_dtype=torch.float32, **args
     )

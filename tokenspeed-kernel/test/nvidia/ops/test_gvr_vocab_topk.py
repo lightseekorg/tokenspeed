@@ -254,9 +254,13 @@ def test_common_entry_selects_by_requested_features(dtype, feature):
     )
     out = torch.empty((rows, 2 * k), device="cuda")
     expected = torch.empty_like(out)
-    options = dict(
-        softcap=None, softcap_form=None, vocab_mask=None, values_out=None, halo_out=None
-    )
+    options = {
+        "softcap": None,
+        "softcap_form": None,
+        "vocab_mask": None,
+        "values_out": None,
+        "halo_out": None,
+    }
     if feature == "mask":
         mask = torch.full(
             (rows, (columns + 31) // 32), -1, dtype=torch.int32, device="cuda"

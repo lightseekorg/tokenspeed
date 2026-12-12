@@ -82,15 +82,15 @@ def test_rel_mha_prefill_fused_matches_reference_and_scoremod(
     cu = cu_seqlens(seq_lens, device)
     scale = 1.0 / HEAD_DIM
 
-    kwargs = dict(
-        rel_logits=rel,
-        cu_seqlens=cu,
-        cu_seqlens_cpu=[0] + list(torch.tensor(seq_lens).cumsum(0)),
-        max_seqlen=max(seq_lens),
-        window_left=window_left,
-        softmax_scale=scale,
-        output_dtype=None,
-    )
+    kwargs = {
+        "rel_logits": rel,
+        "cu_seqlens": cu,
+        "cu_seqlens_cpu": [0] + list(torch.tensor(seq_lens).cumsum(0)),
+        "max_seqlen": max(seq_lens),
+        "window_left": window_left,
+        "softmax_scale": scale,
+        "output_dtype": None,
+    }
     out_fused = rel_mha_prefill(q=q, k=k, v=v, **kwargs)
 
     # same inputs through the score_mod gather route
@@ -139,20 +139,20 @@ def test_rel_mha_decode_fused_matches_reference_and_scoremod(
     cu_q = torch.arange(batch + 1, device=device, dtype=torch.int32)
     scale = 1.0 / HEAD_DIM
 
-    kwargs = dict(
-        page_table=page_table,
-        cache_seqlens=cache_seqlens,
-        max_seqlen_k=max(kv_lens),
-        rel_logits=rel,
-        cu_seqlens_q=cu_q,
-        max_seqlen_q=1,
-        window_left=window_left,
-        softmax_scale=scale,
-        output_dtype=None,
-        return_lse=False,
-        gate=None,
-        sink=None,
-    )
+    kwargs = {
+        "page_table": page_table,
+        "cache_seqlens": cache_seqlens,
+        "max_seqlen_k": max(kv_lens),
+        "rel_logits": rel,
+        "cu_seqlens_q": cu_q,
+        "max_seqlen_q": 1,
+        "window_left": window_left,
+        "softmax_scale": scale,
+        "output_dtype": None,
+        "return_lse": False,
+        "gate": None,
+        "sink": None,
+    }
     out_fused = rel_mha_decode_with_kvcache(
         q=q, k_cache=k_cache, v_cache=v_cache, **kwargs
     )

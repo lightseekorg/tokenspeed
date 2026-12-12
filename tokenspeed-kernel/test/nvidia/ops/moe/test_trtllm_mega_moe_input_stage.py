@@ -30,8 +30,8 @@ from utils import assert_no_cute_compile, is_nvidia
 if not is_nvidia():
     pytest.skip("NVIDIA GPU required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.quantization.flashinfer import fp4_quantize  # noqa: E402
-from tokenspeed_kernel.thirdparty.cute_dsl.mega_moe.input_stage import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization.flashinfer import fp4_quantize
+from tokenspeed_kernel.thirdparty.cute_dsl.mega_moe.input_stage import (
     Nvfp4InputStage,
 )
 
@@ -114,7 +114,7 @@ def test_fused_nvfp4_input_stage(hidden, ids_dtype, routes_dtype, scores_dtype):
     # Update both activations and the layer scale after capture. Replays must
     # read the current values, including when a smaller graph follows a larger one.
     scale.fill_(0.5)
-    for graph, x, ids, scores in captured:
+    for _graph, x, ids, scores in captured:
         new_x, new_ids, new_scores = inputs(len(x))
         x.copy_(new_x)
         ids.copy_(new_ids)

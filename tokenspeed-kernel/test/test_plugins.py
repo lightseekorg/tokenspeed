@@ -25,8 +25,9 @@ import importlib.metadata
 import io
 import sys
 import warnings
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
-from typing import Callable
+from dataclasses import FrozenInstanceError
 
 import pytest
 import tokenspeed_kernel
@@ -165,7 +166,7 @@ def _make_register(
 class TestPluginInfo:
     def test_frozen(self):
         info = PluginInfo(name="x", package="pkg", version="1.0", num_kernels=0)
-        with pytest.raises(Exception):
+        with pytest.raises(FrozenInstanceError):
             info.name = "y"
 
     def test_default_kernel_names(self):

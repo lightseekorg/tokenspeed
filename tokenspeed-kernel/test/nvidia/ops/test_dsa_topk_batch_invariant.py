@@ -68,7 +68,7 @@ def _prefill(
 ) -> tuple[list[set[int]], list[int]]:
     if starts is None:
         starts = [0] * len(lengths)
-    total = max(start + length for start, length in zip(starts, lengths))
+    total = max(start + length for start, length in zip(starts, lengths, strict=True))
     pages = -(-total // _PAGE)
     cache = torch.zeros(pages * _PAGE, _ROW_BYTES, dtype=torch.uint8, device="cuda")
     tokens = len(lengths)
@@ -106,7 +106,7 @@ def test_prefill_selection_ignores_the_rest_of_the_batch() -> None:
     # More rows and a small logits cap: the batch tiles differently.
     batched, _ = _prefill([900, 2500, *probe, 4000, 64], max_logits_bytes=64 * 4000)
     assert batched[2:4] == solo
-    for selection, length, n in zip(solo, probe, solo_lens):
+    for selection, length, n in zip(solo, probe, solo_lens, strict=True):
         assert n == min(length, _TOPK)
         assert selection == _expected(length)
 
@@ -116,7 +116,9 @@ def test_prefill_selection_uses_each_requests_history(max_logits_bytes: int) -> 
     lengths = [3000, 1700, 2500, 4000]
     starts = [0, 0, 4096, 8192]
     selected, counts = _prefill(lengths, max_logits_bytes, starts)
-    for selection, count, start, length in zip(selected, counts, starts, lengths):
+    for selection, count, start, length in zip(
+        selected, counts, starts, lengths, strict=True
+    ):
         assert count == min(length, _TOPK)
         assert selection == {start + offset for offset in _expected(length)}
 

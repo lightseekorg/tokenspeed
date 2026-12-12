@@ -20,8 +20,6 @@
 
 """GPU selection preserves the original Torch/AOK row arithmetic."""
 
-from test.utils import assert_no_triton_compile
-
 import pytest
 import torch
 from tokenspeed_kernel.ops.sampling.full_vocab import (
@@ -32,6 +30,7 @@ from tokenspeed_kernel.ops.sampling.full_vocab import (
 from tokenspeed_kernel.ops.sampling.torch import torch_full_vocab_active_rows
 from tokenspeed_kernel.ops.sampling.triton.full_vocab import _full_vocab_active_rows
 from tokenspeed_kernel.thirdparty.cuda import full_vocab_scoring
+from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -243,13 +242,13 @@ def test_graph_replay_refreshes_acceptance_without_host_sync():
     targets = torch.arange(rows, device="cuda")
     lengths = torch.tensor([2, 3, 1, 8], dtype=torch.int32, device="cuda")
     pools = torch.tensor([1, 2, 3, 99], dtype=torch.int64, device="cuda")
-    kwargs = dict(
-        num_prefill_outputs=0,
-        num_extends=0,
-        decode_width=width,
-        padding_index=99,
-        prediction_rows=None,
-    )
+    kwargs = {
+        "num_prefill_outputs": 0,
+        "num_extends": 0,
+        "decode_width": width,
+        "padding_index": 99,
+        "prediction_rows": None,
+    }
 
     def run():
         pending = scorer.begin(logits, defer_head=True)

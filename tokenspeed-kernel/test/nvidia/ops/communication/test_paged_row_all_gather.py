@@ -143,7 +143,7 @@ def _check_windows(state, device, size, plane, generators, epochs):
                 copies.append(state.receive_view(epoch)[: size * send_rows].clone())
     torch.cuda.current_stream().wait_stream(consumer)
     failure = None
-    for (fetch, owned, send_rows, epoch, _), got in zip(windows, copies):
+    for (fetch, owned, send_rows, epoch, _), got in zip(windows, copies, strict=True):
         mismatch = _compare(got, _expected(plane, fetch, size), owned, send_rows)
         if failure is None and mismatch is not None:
             failure = f"epoch {epoch}: {mismatch}"

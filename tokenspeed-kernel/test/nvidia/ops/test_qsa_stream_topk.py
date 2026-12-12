@@ -1497,7 +1497,7 @@ def test_stream_topk_startup_warms_algorithm_and_capacity_buckets(
                 path="stream",
                 solution="cute_dsl",
             )
-        assert stream_topk._COMPILED == compiled
+        assert compiled == stream_topk._COMPILED
         graph.replay()
         query, table, requests, complete = values
         row_ids = [0, rows // 2, rows - 1]
@@ -1513,7 +1513,7 @@ def test_stream_topk_startup_warms_algorithm_and_capacity_buckets(
             64,
             512,
         )
-    assert stream_topk._COMPILED == compiled
+    assert compiled == stream_topk._COMPILED
 
 
 # Override sources share a resolver; exercise every entry without crossing them.
@@ -1541,15 +1541,15 @@ def test_stream_topk_startup_respects_kernel_override(
     table = torch.arange(16, device=device, dtype=torch.int32)[None]
     requests = torch.zeros(rows, device=device, dtype=torch.int32)
     complete = torch.full((rows,), 1024, device=device, dtype=torch.int32)
-    kwargs = dict(
-        page_size=64,
-        block_topk=512,
-        queries_per_request=rows,
-        max_partial_bytes=32 << 20,
-        enable_pdl=False,
-        override="cute_dsl",
-        solution=None,
-    )
+    kwargs = {
+        "page_size": 64,
+        "block_topk": 512,
+        "queries_per_request": rows,
+        "max_partial_bytes": 32 << 20,
+        "enable_pdl": False,
+        "override": "cute_dsl",
+        "solution": None,
+    }
     if override_source == "environment":
         monkeypatch.setenv(
             "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_BLOCK_TOPK_STREAM",
@@ -1630,15 +1630,15 @@ def test_stream_topk_startup_warms_override_with_conflicting_solution(
         return query, requests, complete
 
     def forward(query, requests, complete, *, startup):
-        kwargs = dict(
-            page_size=64,
-            block_topk=512,
-            queries_per_request=query.shape[0],
-            max_partial_bytes=32 << 20,
-            enable_pdl=False,
-            override=None,
-            solution="triton",
-        )
+        kwargs = {
+            "page_size": 64,
+            "block_topk": 512,
+            "queries_per_request": query.shape[0],
+            "max_partial_bytes": 32 << 20,
+            "enable_pdl": False,
+            "override": None,
+            "solution": "triton",
+        }
         if startup and entry == "auto-logits":
             return qwen4_exp_qsa_block_topk(
                 query,
@@ -1671,7 +1671,7 @@ def test_stream_topk_startup_warms_override_with_conflicting_solution(
         for rows in (8, 136):
             query, requests, complete = inputs(rows)
             forward(query, requests, complete, startup=False)
-            assert stream_topk._COMPILED == compiled
+            assert compiled == stream_topk._COMPILED
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 selected = forward(query, requests, complete, startup=False)
@@ -1688,7 +1688,7 @@ def test_stream_topk_startup_warms_override_with_conflicting_solution(
                 64,
                 512,
             )
-            assert stream_topk._COMPILED == compiled
+            assert compiled == stream_topk._COMPILED
 
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
@@ -2793,7 +2793,13 @@ def test_stream_topk_deep_k_startup_and_graph_refresh(
             table = table_storage[:, :pages]
             capacity = pages * 64
 
-            def invoke() -> torch.Tensor:
+            def invoke(
+                query=query,
+                table=table,
+                requests=requests,
+                complete=complete,
+                width=width,
+            ) -> torch.Tensor:
                 return cute_dsl_qsa_stream_topk(
                     query,
                     keys,

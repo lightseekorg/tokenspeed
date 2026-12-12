@@ -154,10 +154,8 @@ def test_kernel_sources_use_tokenspeed_triton_adapter():
             else:
                 continue
             if any(
-                name == "triton"
-                or name.startswith("triton.")
-                or name == "tokenspeed_triton"
-                or name.startswith("tokenspeed_triton.")
+                name in ("triton", "tokenspeed_triton")
+                or name.startswith(("triton.", "tokenspeed_triton."))
                 for name in names
             ):
                 lines.append(node.lineno)

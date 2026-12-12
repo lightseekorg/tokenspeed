@@ -28,8 +28,8 @@ if not is_nvidia() or torch.cuda.get_device_capability() != (9, 0):
     pytest.skip("requires NVIDIA SM90", allow_module_level=True)
 pytest.importorskip("cutlass")
 
-from tokenspeed_kernel.ops.attention.dsa import dsa_paged_score  # noqa: E402
-from tokenspeed_kernel.selection import NoKernelFoundError  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import dsa_paged_score
+from tokenspeed_kernel.selection import NoKernelFoundError
 
 
 def _reference(q, keys, weights, table, lengths, rows, width, page_size):
@@ -135,7 +135,12 @@ def test_paged_bf16_graph_replay_and_dynamic_shapes():
     table = table.repeat(rows // q_len, 1)
     lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
     output = torch.empty((rows, width), device="cuda")
-    kwargs = dict(max_seq_len=width, page_size=64, q_len_per_req=q_len, out=output)
+    kwargs = {
+        "max_seq_len": width,
+        "page_size": 64,
+        "q_len_per_req": q_len,
+        "out": output,
+    }
     dsa_paged_score(q, k, w, table, lengths, **kwargs)
     with assert_no_cute_compile():
         dsa_paged_score(
@@ -266,7 +271,7 @@ def test_paged_bf16_empty_and_unsupported():
     w = torch.ones((2, 16), device=device)
     table = torch.zeros((2, 1), device=device, dtype=torch.int32)
     lengths = torch.zeros((2,), device=device, dtype=torch.int32)
-    kwargs = dict(max_seq_len=64, page_size=64, q_len_per_req=1)
+    kwargs = {"max_seq_len": 64, "page_size": 64, "q_len_per_req": 1}
     assert torch.isneginf(dsa_paged_score(q, keys, w, table, lengths, **kwargs)).all()
     assert dsa_paged_score(q[:0], keys, w[:0], table, lengths[:0], **kwargs).shape == (
         0,

@@ -49,14 +49,14 @@ from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
     ],
 )
 def test_retained_history_rejects_invalid_storage_on_construction(field, shape, dtype):
-    fields = dict(
-        correction=torch.empty(3, 2, 8, 32),
-        key=torch.empty(3, 2, 8, 64),
-        decay=torch.empty(3, 2, 8, 64),
-        length=torch.empty(3, 1, dtype=torch.int32),
-        live_state_indices=torch.zeros(2, dtype=torch.int32),
-        record_slots=torch.zeros(2, dtype=torch.int64),
-    )
+    fields = {
+        "correction": torch.empty(3, 2, 8, 32),
+        "key": torch.empty(3, 2, 8, 64),
+        "decay": torch.empty(3, 2, 8, 64),
+        "length": torch.empty(3, 1, dtype=torch.int32),
+        "live_state_indices": torch.zeros(2, dtype=torch.int32),
+        "record_slots": torch.zeros(2, dtype=torch.int64),
+    }
     fields[field] = torch.empty(shape, dtype=dtype)
     with pytest.raises(ValueError, match="retained"):
         kda_ops.KdaRetainedHistory(**fields)
@@ -279,7 +279,7 @@ def test_retained_history_keeps_accepted_prefix_and_publishes_only_length(
         )
         assert int(length[0, 0]) == start + accepted
         torch.testing.assert_close(state, base_before, atol=0, rtol=0)
-        for actual, before in zip((u, key, decay), records_before):
+        for actual, before in zip((u, key, decay), records_before, strict=True):
             torch.testing.assert_close(actual, before, atol=0, rtol=0)
         current = expected_states[accepted - 1] if accepted else current
         torch.testing.assert_close(
@@ -357,7 +357,7 @@ def test_shared_source_ragged_live_pages_and_gpu_metadata_refresh(captured):
         )
 
     def restore():
-        for value, before in zip((state, u, key, decay, length), original):
+        for value, before in zip((state, u, key, decay, length), original, strict=True):
             value.copy_(before)
 
     for round_index, (boundaries, counts) in enumerate(
@@ -441,7 +441,7 @@ def test_shared_source_ragged_live_pages_and_gpu_metadata_refresh(captured):
             state[[0, 1, 4, 5]], original[0][[0, 1, 4, 5]], atol=0, rtol=0
         )
         torch.testing.assert_close(length[2:], original[4][2:], atol=0, rtol=0)
-        for value, before in zip((u, key, decay), original[1:4]):
+        for value, before in zip((u, key, decay), original[1:4], strict=True):
             torch.testing.assert_close(value[2:], before[2:], atol=0, rtol=0)
 
 
@@ -456,7 +456,7 @@ def test_retained_history_large_value_tile_and_acceptance_clamping():
     requested = [-2, width + 3, 2, 2] * 4
     accepted = [
         min(max(count, 1), tokens, width) if tokens > 0 else 0
-        for count, tokens in zip(requested, query_lengths)
+        for count, tokens in zip(requested, query_lengths, strict=True)
     ]
     q, k, v, gate = [
         torch.randn(1, offsets[-1], heads, dim, device="cuda").bfloat16()

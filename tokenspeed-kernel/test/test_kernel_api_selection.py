@@ -748,15 +748,15 @@ def test_block_fp8_unaligned_tensor_selection(
                 tensors[name] = storage[start:].view(shape)
             assert tensors[operand].is_contiguous()
             assert (tensors[operand].data_ptr() % 16 == 0) == (offset == 16)
-            kwargs = dict(
-                A_scales=tensors["a_scales"],
-                B_scales=tensors["b_scales"],
-                out=tensors["out"],
-                out_dtype=torch.bfloat16,
-                quant="mxfp8",
-                block_size=[128, 128],
-                solution=solution,
-            )
+            kwargs = {
+                "A_scales": tensors["a_scales"],
+                "B_scales": tensors["b_scales"],
+                "out": tensors["out"],
+                "out_dtype": torch.bfloat16,
+                "quant": "mxfp8",
+                "block_size": [128, 128],
+                "solution": solution,
+            }
             if offset == 1 and solution is not None:
                 with pytest.raises(kernel_NoKernelFoundError):
                     kernel_mm(tensors["a"], tensors["b"], **kwargs)
@@ -4091,20 +4091,20 @@ def test_gfx950_dynamic_mxfp4_moe_selects_gluon_a4w4(
 
     def plan(**overrides):
         # Qwen3.8-Flash-Next TP2 experts.
-        kwargs = dict(
-            input_dtype=torch.bfloat16,
-            activation="silu",
-            routing_mode="precomputed_topk",
-            ispp=320,
-            hidden=2560,
-            internal_activation_dtype="mxfp4",
-            swiglu_form=None,
-            activation_clamped=False,
-            expert_id_repeats=False,
-            fast_math=False,
-            combine_order="rank",
-            features=frozenset(),
-        )
+        kwargs = {
+            "input_dtype": torch.bfloat16,
+            "activation": "silu",
+            "routing_mode": "precomputed_topk",
+            "ispp": 320,
+            "hidden": 2560,
+            "internal_activation_dtype": "mxfp4",
+            "swiglu_form": None,
+            "activation_clamped": False,
+            "expert_id_repeats": False,
+            "fast_math": False,
+            "combine_order": "rank",
+            "features": frozenset(),
+        }
         return kernel_moe_plan("mxfp4", **{**kwargs, **overrides})
 
     registry = KernelRegistry.get()
@@ -4218,21 +4218,21 @@ def test_fp8_kernels_select_supported_hardware(
 
 
 def _moe_fp8_channel_plan(platform: PlatformInfo, **overrides) -> dict:
-    kwargs = dict(
-        weight_dtype="fp8_channel",
-        input_dtype=torch.bfloat16,
-        activation="silu",
-        routing_mode="precomputed_topk",
-        ep_size=1,
-        ispp=640,
-        hidden=5120,
-        swiglu_form="standard",
-        activation_clamped=False,
-        expert_id_repeats=False,
-        fast_math=False,
-        combine_order="rank",
-        features=frozenset(),
-    )
+    kwargs = {
+        "weight_dtype": "fp8_channel",
+        "input_dtype": torch.bfloat16,
+        "activation": "silu",
+        "routing_mode": "precomputed_topk",
+        "ep_size": 1,
+        "ispp": 640,
+        "hidden": 5120,
+        "swiglu_form": "standard",
+        "activation_clamped": False,
+        "expert_id_repeats": False,
+        "fast_math": False,
+        "combine_order": "rank",
+        "features": frozenset(),
+    }
     kwargs.update(overrides)
     registry = KernelRegistry.get()
     real_platform = Platform.get()

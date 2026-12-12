@@ -25,7 +25,9 @@ import pytest
 cute = pytest.importorskip("cutlass.cute")
 gdn_prefill = pytest.importorskip("flashinfer.gdn_prefill")
 
-from tokenspeed_kernel.thirdparty.msa.cute.src.common import utils as msa_utils
+from tokenspeed_kernel.thirdparty.msa.cute.src.common import (  # noqa: E402
+    utils as msa_utils,
+)
 
 
 def test_cutlass_4_7_dependency_contract() -> None:

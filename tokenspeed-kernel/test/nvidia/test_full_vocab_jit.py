@@ -56,9 +56,11 @@ def _exercise_copied_module(source):
 
     # A cold graph must fail before entering the compiler or touching its cache.
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        with pytest.raises(RuntimeError, match="before CUDA graph capture"):
-            module.topk(logits, active, 128)
+    with (
+        torch.cuda.graph(graph),
+        pytest.raises(RuntimeError, match="before CUDA graph capture"),
+    ):
+        module.topk(logits, active, 128)
 
     # First call, with no explicit prebuild, must load the compiled implementation.
     values, ids = module.topk(logits, active, 128)

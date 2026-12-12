@@ -57,14 +57,14 @@ THRESHOLD = 2.0
 
 # One request per sampling setting; the last slot is the padding sentinel.
 PARAMS = (
-    dict(top_k=1),
-    dict(temperature=0.7),
-    dict(temperature=0.9, top_k=20),
-    dict(top_p=0.8),
-    dict(min_p=0.1),
-    dict(multiplicative=1.3, frequency=0.4, presence=0.2),
-    dict(logit_bias=True, temperature=0.8),
-    dict(grammar=True, top_p=0.9),
+    {"top_k": 1},
+    {"temperature": 0.7},
+    {"temperature": 0.9, "top_k": 20},
+    {"top_p": 0.8},
+    {"min_p": 0.1},
+    {"multiplicative": 1.3, "frequency": 0.4, "presence": 0.2},
+    {"logit_bias": True, "temperature": 0.8},
+    {"grammar": True, "top_p": 0.9},
 )
 REQUESTS = len(PARAMS)
 SLOTS = REQUESTS + 1

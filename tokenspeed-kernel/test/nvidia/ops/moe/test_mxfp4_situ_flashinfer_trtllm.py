@@ -301,7 +301,7 @@ def test_situ_owner_shards_rebuild_resident_weights(precomputed) -> None:
 
     hidden_states, router_logits = hidden_states.cuda(), router_logits.cuda()
     routes = (
-        dict(topk_weights=topk_weights.cuda(), topk_ids=topk_ids.cuda())
+        {"topk_weights": topk_weights.cuda(), "topk_ids": topk_ids.cuda()}
         if precomputed
         else {}
     )
@@ -383,7 +383,7 @@ def test_swiglu_deferred_finalize(num_tokens, precomputed, monkeypatch) -> None:
     kernel_moe_process_weights(plan, w)
     x, logits = x.cuda(), logits.cuda()
     routes = (
-        dict(topk_weights=weights.cuda(), topk_ids=ids.cuda()) if precomputed else {}
+        {"topk_weights": weights.cuda(), "topk_ids": ids.cuda()} if precomputed else {}
     )
     from tokenspeed_kernel.ops.moe import flashinfer as flashinfer_moe
 
@@ -409,9 +409,10 @@ def test_swiglu_deferred_finalize(num_tokens, precomputed, monkeypatch) -> None:
     assert seen == ([expected_backend] if num_tokens else [])
     torch.testing.assert_close(actual_finalized, expected, rtol=0, atol=0)
     if precomputed:
-        bf16_routes = dict(
-            topk_weights=routes["topk_weights"].bfloat16(), topk_ids=routes["topk_ids"]
-        )
+        bf16_routes = {
+            "topk_weights": routes["topk_weights"].bfloat16(),
+            "topk_ids": routes["topk_ids"],
+        }
         bf16_result = kernel_moe_apply(
             plan, x, w, logits, do_finalize=True, **bf16_routes, routing_staged=False
         )

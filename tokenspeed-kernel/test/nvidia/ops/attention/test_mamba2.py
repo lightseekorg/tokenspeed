@@ -409,13 +409,13 @@ def test_verify_scan_rejects_strided_heads_and_malformed_parameters():
     A_log, D, dt_bias = _params(12)
     x, dt, B, C = _verify_window(batch, steps, 13)
     pool = torch.zeros(4, HEADS, HEAD_DIM, D_STATE, device="cuda")
-    args = dict(
-        state_indices=torch.tensor([1, 2], dtype=torch.int32, device="cuda"),
-        dst_state_indices=None,
-        parent_indices=None,
-        null_slot=-1,
-        out=torch.empty_like(x),
-    )
+    args = {
+        "state_indices": torch.tensor([1, 2], dtype=torch.int32, device="cuda"),
+        "dst_state_indices": None,
+        "parent_indices": None,
+        "null_slot": -1,
+        "out": torch.empty_like(x),
+    }
     strided_dt = dt.transpose(1, 2).contiguous().transpose(1, 2)
     with pytest.raises(ValueError, match="contiguous in their last dim"):
         mamba2_verify_scan(pool, x, strided_dt, A_log, B, C, D, dt_bias, **args)
@@ -754,7 +754,9 @@ def test_replay_commit_rebuilds_the_accepted_state_of_every_layer(state_dtype):
         geometry=(GROUPS, HEADS, D_STATE, HEAD_DIM),
         state_dtype=state_dtype,
     )
-    for layer, ((_, pool), (scratch, rows)) in enumerate(zip(pools, per_token)):
+    for layer, ((_, pool), (scratch, rows)) in enumerate(
+        zip(pools, per_token, strict=True)
+    ):
         for req in range(batch):
             dst = int(writes[layer, req])
             if dst < 0:
@@ -1026,7 +1028,7 @@ def test_verify_and_decode_reject_more_requests_than_their_grid_holds():
     B = torch.zeros(batch, 1, 1, 16, device="cuda").bfloat16()
     reads = torch.full((batch,), -1, dtype=torch.int32, device="cuda")
     pool = torch.zeros(1, 1, 16, 16, device="cuda")
-    args = dict(state_indices=reads, dst_state_indices=None, null_slot=-1)
+    args = {"state_indices": reads, "dst_state_indices": None, "null_slot": -1}
     with pytest.raises(ValueError, match="verify grid holds"):
         mamba2_verify_scan(
             pool,

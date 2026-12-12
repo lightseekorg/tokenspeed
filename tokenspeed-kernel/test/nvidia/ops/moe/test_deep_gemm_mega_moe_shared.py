@@ -37,7 +37,7 @@ if not (
 ):
     pytest.skip("DeepGEMM MegaMoE needs an SM100-family GPU", allow_module_level=True)
 
-from tokenspeed_kernel.numerics.torch.quantization import (  # noqa: E402
+from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_fp8_groups,
     fake_quantize_fp8_groups,
 )
@@ -213,7 +213,7 @@ def test_mismatched_shared_expert_stays_unfused():
     assert not mega_moe.fuse_deep_gemm_mxfp4_mega_moe_shared_expert(
         plan, w, *wide, down, down_scale
     )
-    for tensor, original in zip((*wide, down, down_scale), before):
+    for tensor, original in zip((*wide, down, down_scale), before, strict=True):
         assert torch.equal(tensor.view(torch.uint8), original.view(torch.uint8))
     assert w._moe_backend_state.num_shared_experts == 0
 
@@ -311,26 +311,28 @@ def test_direct_staging_skips_the_staging_kernel(monkeypatch):
 
     g = torch.Generator(device="cuda").manual_seed(9)
     tokens = 48
-    mhc = dict(
-        x=torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g),
-        residual=torch.randn(
+    mhc = {
+        "x": torch.randn(
+            tokens, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g
+        ),
+        "residual": torch.randn(
             tokens, 4, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g
         ),
-        pre=torch.rand(tokens, 4, device="cuda", generator=g),
-        post=torch.rand(tokens, 4, device="cuda", generator=g) * 2,
-        comb=torch.rand(tokens, 4, 4, device="cuda", generator=g).softmax(-2),
-        weight=torch.randn(24, 4 * HIDDEN, device="cuda", generator=g) * 0.03,
-        scale=torch.tensor([0.7, 1.1, 0.5], device="cuda"),
-        base=torch.randn(24, device="cuda", generator=g) * 0.1,
-        rms_eps=1e-20,
-        hc_eps=1e-6,
-        sinkhorn_iters=20,
-        norm_weight=(
+        "pre": torch.rand(tokens, 4, device="cuda", generator=g),
+        "post": torch.rand(tokens, 4, device="cuda", generator=g) * 2,
+        "comb": torch.rand(tokens, 4, 4, device="cuda", generator=g).softmax(-2),
+        "weight": torch.randn(24, 4 * HIDDEN, device="cuda", generator=g) * 0.03,
+        "scale": torch.tensor([0.7, 1.1, 0.5], device="cuda"),
+        "base": torch.randn(24, device="cuda", generator=g) * 0.1,
+        "rms_eps": 1e-20,
+        "hc_eps": 1e-6,
+        "sinkhorn_iters": 20,
+        "norm_weight": (
             torch.randn(HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g) * 0.1
             + 1
         ),
-        norm_eps=1e-5,
-    )
+        "norm_eps": 1e-5,
+    }
     gate_weight = (
         torch.randn(EXPERTS, HIDDEN, device="cuda", generator=g) * 0.05
     ).bfloat16()

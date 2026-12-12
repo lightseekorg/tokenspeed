@@ -65,13 +65,13 @@ def test_minimax_adapter_matches_torch(tokens, experts, topk, normalize):
     torch.manual_seed(tokens * experts)
     logits = torch.randn(tokens, experts, dtype=torch.float32, device="cuda")
     bias = torch.randn(experts, dtype=torch.float32, device="cuda")
-    kwargs = dict(
-        router_logits=logits,
-        correction_bias=bias,
-        topk=topk,
-        routed_scaling_factor=2.5,
-        normalize_topk_weights=normalize,
-    )
+    kwargs = {
+        "router_logits": logits,
+        "correction_bias": bias,
+        "topk": topk,
+        "routed_scaling_factor": 2.5,
+        "normalize_topk_weights": normalize,
+    }
     ref_w, ref_i = torch_sigmoid_bias_topk(**kwargs)
     got_w, got_i = triton_minimax_sigmoid_bias_topk(**kwargs)
     assert got_w.dtype == torch.float32 and got_i.dtype == torch.int32
@@ -197,7 +197,7 @@ def test_rows_past_the_non_padded_count_take_no_expert(tokens, live, map_dtype):
     if map_dtype is not None:
         dispatch = torch.randperm(896, dtype=map_dtype, device="cuda")
     count = torch.tensor([live], dtype=torch.int32, device="cuda")
-    kwargs = dict(routed_scaling_factor=2.5, logical_to_physical_map=dispatch)
+    kwargs = {"routed_scaling_factor": 2.5, "logical_to_physical_map": dispatch}
     if map_dtype is not None and tokens > 256:
         with pytest.raises(ValueError, match="maps expert ids itself"):
             _sigmoid_topk(logits, bias, 16, **kwargs, num_token_non_padded=count)

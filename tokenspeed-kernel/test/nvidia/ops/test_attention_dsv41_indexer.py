@@ -1129,7 +1129,7 @@ def test_clean_block_max_replay_changes_lengths_pages_and_scores(dtype):
             expected_clean, lengths, 8, 512, True
         )
         for actual, expected in zip(
-            outputs, (expected_clean, expected_blocks, expected_ends)
+            outputs, (expected_clean, expected_blocks, expected_ends), strict=True
         ):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 

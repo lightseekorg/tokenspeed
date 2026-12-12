@@ -42,11 +42,11 @@ from tokenspeed_kernel.platform import current_platform
 if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
     pytest.skip("NVIDIA Hopper or newer required", allow_module_level=True)
 
-import deep_gemm  # noqa: E402
-from deep_gemm.utils import (  # noqa: E402
+import deep_gemm
+from deep_gemm.utils import (
     get_mn_major_tma_aligned_packed_ue8m0_tensor,
 )
-from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.activation.triton import (
     fused_swiglu_fp8_ue8m0_masked_packed,
 )
 

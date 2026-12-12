@@ -57,7 +57,7 @@ def test_rmsnorm_writes_the_per_token_fp8_of_its_output(rows, scaled):
     x = _rows(rows, hidden, seed=12)
     residual = _rows(rows, hidden, seed=13)
     weight = (1 + 0.1 * torch.randn(hidden, device="cuda")).to(torch.bfloat16)
-    kwargs = dict(residual=residual, round_residual_sum_bf16=True)
+    kwargs = {"residual": residual, "round_residual_sum_bf16": True}
     if scaled:
         kwargs.update(x_scale=0.75, residual_scale=1.25)
     out, residual_out = rmsnorm(x, weight, 1e-6, enable_pdl=None, **kwargs)
@@ -80,7 +80,7 @@ def test_token_fp8_out_keeps_every_output_bit(hidden, residual):
     rows = 2048
     x = _rows(rows, hidden, seed=16)
     weight = (1 + 0.1 * torch.randn(hidden, device="cuda")).to(torch.bfloat16)
-    kwargs = dict(round_residual_sum_bf16=residual in ("bf16_sum", "scaled"))
+    kwargs = {"round_residual_sum_bf16": residual in ("bf16_sum", "scaled")}
     if residual != "none":
         kwargs["residual"] = _rows(rows, hidden, seed=17)
     if residual == "scaled":

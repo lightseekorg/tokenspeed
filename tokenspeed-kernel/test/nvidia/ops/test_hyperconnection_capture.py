@@ -80,14 +80,16 @@ def test_fused_mix_rejects_cold_capture(fused_inputs, missing_cache):
     for cache in caches:
         cache.clear()
     graph = torch.cuda.CUDAGraph()
-    with mock.patch.object(
-        cute_fused.cute_ext,
-        "compile",
-        side_effect=AssertionError("must not compile during capture"),
-    ) as compile_kernel:
-        with torch.cuda.graph(graph, stream=stream):
-            with pytest.raises(RuntimeError, match=f"{missing_cache}.*warm up"):
-                _mix(fused_inputs)
+    with (
+        mock.patch.object(
+            cute_fused.cute_ext,
+            "compile",
+            side_effect=AssertionError("must not compile during capture"),
+        ) as compile_kernel,
+        torch.cuda.graph(graph, stream=stream),
+        pytest.raises(RuntimeError, match=f"{missing_cache}.*warm up"),
+    ):
+        _mix(fused_inputs)
     compile_kernel.assert_not_called()
     assert all(not cache for cache in caches)
 
@@ -103,10 +105,12 @@ def test_fused_occupancy_warmup_must_use_capture_stream(fused_inputs):
     capacities = dict(cute_fused._CAPACITIES)
     capture_stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=capture_stream):
-        with pytest.raises(RuntimeError, match="occupancy.*capture stream"):
-            _mix(fused_inputs)
-    assert cute_fused._CAPACITIES == capacities
+    with (
+        torch.cuda.graph(graph, stream=capture_stream),
+        pytest.raises(RuntimeError, match="occupancy.*capture stream"),
+    ):
+        _mix(fused_inputs)
+    assert capacities == cute_fused._CAPACITIES
     assert cute_fused._WORKSPACES.keys() == workspaces.keys()
     assert all(
         cute_fused._WORKSPACES[key] is value for key, value in workspaces.items()

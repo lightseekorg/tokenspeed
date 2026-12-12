@@ -34,8 +34,8 @@ from utils import assert_no_cute_compile
 cutlass = pytest.importorskip("cutlass")
 cute = pytest.importorskip("cutlass.cute")
 
-from cutlass.base_dsl.dsl import BaseDSL
-from cutlass.cute.runtime import from_dlpack
+from cutlass.base_dsl.dsl import BaseDSL  # noqa: E402
+from cutlass.cute.runtime import from_dlpack  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires an NVIDIA GPU"
@@ -204,9 +204,7 @@ def test_assert_no_cute_compile():
     compiled = cute.compile(_add, from_dlpack(x), 1.0, 32)
     with assert_no_cute_compile():
         compiled(from_dlpack(x), 1.0)
-    with pytest.raises(AssertionError, match="_add"):
-        with assert_no_cute_compile():
-            cute.compile(_add, from_dlpack(x), 1.0, 32)
-    with pytest.raises(AssertionError, match="_add"):
-        with assert_no_cute_compile():
-            _add(from_dlpack(x), 1.0, 32)
+    with pytest.raises(AssertionError, match="_add"), assert_no_cute_compile():
+        cute.compile(_add, from_dlpack(x), 1.0, 32)
+    with pytest.raises(AssertionError, match="_add"), assert_no_cute_compile():
+        _add(from_dlpack(x), 1.0, 32)

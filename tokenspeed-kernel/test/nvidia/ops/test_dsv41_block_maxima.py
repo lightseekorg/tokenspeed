@@ -153,7 +153,7 @@ def test_candidate_sets_and_downstream(visible_values):
         lengths = torch.empty((4,), device="cuda", dtype=torch.int32)
         impl._select(scores, 512, 512, ids, lengths, candidates)
         results.append((canonical(ids), lengths))
-    for x, y in zip(*results):
+    for x, y in zip(*results, strict=True):
         torch.testing.assert_close(x, y, atol=0, rtol=0)
 
 
@@ -351,7 +351,7 @@ def test_clean_block_selection_graph_refresh():
         graph.replay()
         expected = assert_cleaned_prefixes(scores, visible, table, pages, actual[:3])
         selected = native_selection(expected, visible, None)
-        for i, (old, new) in enumerate(zip(selected, actual[3])):
+        for i, (old, new) in enumerate(zip(selected, actual[3], strict=True)):
             if i % 2 == 0:
                 old, new = canonical(old), canonical(new)
             torch.testing.assert_close(old, new, atol=0, rtol=0)

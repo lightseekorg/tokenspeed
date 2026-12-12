@@ -63,7 +63,12 @@ def test_cutedsl_reads_padded_scales_like_dense_ones(m: int) -> None:
     # Fused all-reduce quantization pads the token stride to four.
     storage = torch.full((K // 128, (m + 3) // 4 * 4), float("nan"), device="cuda")
     padded = storage[:, :m].copy_(dense.t()).t()
-    kwargs = dict(B_scales=sb, quant="mxfp8", block_size=[128, 128], out_dtype=BF16)
+    kwargs = {
+        "B_scales": sb,
+        "quant": "mxfp8",
+        "block_size": [128, 128],
+        "out_dtype": BF16,
+    }
     expected = mm(a, b, A_scales=dense, solution="trtllm_cutedsl", **kwargs)
     actual = mm(a, b, A_scales=padded, solution="trtllm_cutedsl", **kwargs)
     assert torch.equal(actual, expected)
@@ -94,7 +99,12 @@ def test_scales_in_the_reported_layout_give_canonical_results(m: int) -> None:
     a_native, native = _quantize_like(x, layout)
     # Canonical scales as an MN-major kernel used to receive them: transposed.
     before = canonical.t().contiguous().t() if layout == "mn_major" else canonical
-    kwargs = dict(B_scales=sb, quant="mxfp8", block_size=[128, 128], out_dtype=BF16)
+    kwargs = {
+        "B_scales": sb,
+        "quant": "mxfp8",
+        "block_size": [128, 128],
+        "out_dtype": BF16,
+    }
     assert torch.equal(a_native.view(torch.uint8), a.view(torch.uint8))
     assert torch.equal(
         mm(a_native, b, A_scales=native, **kwargs),
@@ -108,7 +118,12 @@ def test_online_quantization_feeds_the_cutedsl_kernel_mn_major_scales() -> None:
     a, scales = quantize_fp8(
         x, granularity="token_group", group_size=128, solution="triton"
     )
-    kwargs = dict(B_scales=sb, quant="mxfp8", block_size=[128, 128], out_dtype=BF16)
+    kwargs = {
+        "B_scales": sb,
+        "quant": "mxfp8",
+        "block_size": [128, 128],
+        "out_dtype": BF16,
+    }
     expected = mm(
         a, b, A_scales=scales.t().contiguous().t(), solution="trtllm_cutedsl", **kwargs
     )

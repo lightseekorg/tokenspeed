@@ -75,7 +75,11 @@ def _assert_matches_portable(
 ):
     from tokenspeed_kernel.ops.attention.kda._triton.fla import kda_chunk_prefill
 
-    kwargs = dict(cu_seqlens=cu_seqlens, lower_bound=LOWER_BOUND, beta_is_logit=True)
+    kwargs = {
+        "cu_seqlens": cu_seqlens,
+        "lower_bound": LOWER_BOUND,
+        "beta_is_logit": True,
+    }
     expected_out, expected_state = kda_chunk_prefill(
         *inputs,
         initial_state=None if initial_state is None else initial_state.clone(),

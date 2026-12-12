@@ -222,16 +222,16 @@ def admitted_mhc(monkeypatch, request):
     tokens, use_oneshot = request.param
     x = torch.empty(tokens, 5120, dtype=torch.bfloat16, device="cuda")
     lane_tokens = tokens * 2 if use_oneshot else 4 * -(-tokens // 2)
-    args = dict(
-        x=x,
-        residual=torch.empty(tokens, 4, 5120, dtype=x.dtype, device=x.device),
-        post=torch.empty(tokens, 4, device=x.device),
-        comb=torch.empty(tokens, 4, 4, device=x.device),
-        pre=torch.empty(tokens, 4, device=x.device),
-        weight=torch.empty(5120, dtype=x.dtype, device=x.device),
-        eps=1e-6,
-        group=None,
-    )
+    args = {
+        "x": x,
+        "residual": torch.empty(tokens, 4, 5120, dtype=x.dtype, device=x.device),
+        "post": torch.empty(tokens, 4, device=x.device),
+        "comb": torch.empty(tokens, 4, 4, device=x.device),
+        "pre": torch.empty(tokens, 4, device=x.device),
+        "weight": torch.empty(5120, dtype=x.dtype, device=x.device),
+        "eps": 1e-6,
+        "group": None,
+    }
     workspace = native.MnnvlAllReduceFusionWorkspace(
         tp_rank=0,
         tp_size=2,

@@ -55,7 +55,7 @@ def test_shared_router_accuracy_and_graph(tokens, hidden, experts, pdl):
         torch.manual_seed(31)
         x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
         w = (torch.randn(experts, hidden, device="cuda") / hidden**0.5).bfloat16()
-        kwargs = dict(override="cute_dsl_dsv4_linear_fp32", solution=None)
+        kwargs = {"override": "cute_dsl_dsv4_linear_fp32", "solution": None}
         actual = dsv4_linear_fp32(x, w, **kwargs)
         expected = (x.double() @ w.double().T).float()
         torch.testing.assert_close(actual, expected, rtol=3e-5, atol=3e-5)

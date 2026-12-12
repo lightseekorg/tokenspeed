@@ -211,7 +211,7 @@ def _assert_tuples_close(actual, expected) -> None:
     if not isinstance(expected, tuple):
         expected = (expected,)
     assert len(actual) == len(expected)
-    for a, e in zip(actual, expected):
+    for a, e in zip(actual, expected, strict=True):
         torch.testing.assert_close(
             a.view(torch.uint8), e.view(torch.uint8), rtol=0, atol=0
         )

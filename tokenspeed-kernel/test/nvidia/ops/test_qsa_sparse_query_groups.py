@@ -131,7 +131,9 @@ def test_qsa_dynamic_rows_reuse_compilation(
         torch.empty_strided(
             (rows, 2051), strides, device=device, dtype=torch.int32
         ).fill_(-1)
-        for rows, strides in zip(row_counts, ((2051, 1), (2056, 1), (4102, 2)))
+        for rows, strides in zip(
+            row_counts, ((2051, 1), (2056, 1), (4102, 2)), strict=True
+        )
     ]
     for selected in selections:
         selected[:, :8] = torch.arange(1, 9, device=device)
@@ -162,7 +164,7 @@ def test_qsa_dynamic_rows_reuse_compilation(
         for query in queries:
             query.mul_(factor)
         graph.replay()
-        for index, output in zip((1, 2), captured):
+        for index, output in zip((1, 2), captured, strict=True):
             row_ids = sorted({0, 1, tokens, tokens + 1, row_counts[index] - 1})
             expected = _reference_rows(
                 queries[index], keys, values, selections[index], row_ids
@@ -172,7 +174,7 @@ def test_qsa_dynamic_rows_reuse_compilation(
             )
             torch.testing.assert_close(forward(index), output, rtol=0, atol=0)
     # Compiling during capture or a later eager forward is serving behavior.
-    assert qsa_sparse._COMPILED_KERNELS == compiled
+    assert compiled == qsa_sparse._COMPILED_KERNELS
 
 
 @pytest.mark.parametrize(
@@ -252,7 +254,7 @@ def test_qsa_startup_warms_launch_configurations(
         torch.testing.assert_close(
             output[row_ids].double(), expected, rtol=0.01, atol=0.003
         )
-    assert qsa_sparse._COMPILED_KERNELS == compiled
+    assert compiled == qsa_sparse._COMPILED_KERNELS
 
 
 @pytest.mark.parametrize(
@@ -415,7 +417,7 @@ def test_qsa_startup_warms_override_with_conflicting_solution(
         for rows, width in ((80, 2), (256, 4), (520, 8), (594, 6)):
             query, selected = inputs(rows)
             eager = forward(query, selected, width)
-            assert qsa_sparse._COMPILED_KERNELS == compiled
+            assert compiled == qsa_sparse._COMPILED_KERNELS
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 output = forward(query, selected, width)
@@ -428,7 +430,7 @@ def test_qsa_startup_warms_override_with_conflicting_solution(
             torch.testing.assert_close(
                 output[row_ids].double(), expected, rtol=0.01, atol=0.003
             )
-            assert qsa_sparse._COMPILED_KERNELS == compiled
+            assert compiled == qsa_sparse._COMPILED_KERNELS
 
 
 @pytest.mark.parametrize(
@@ -547,7 +549,7 @@ def test_qsa_prefix_flags_refresh_across_slot_layouts(
             shared = torch.empty(groups, device=device, dtype=torch.int32)
             expected = torch.ones_like(shared)
 
-            def forward():
+            def forward(selected=selected, shared=shared):
                 _prepare_query_groups(
                     selected, shared, kv_heads, query_group, enable_pdl
                 )

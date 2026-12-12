@@ -18,13 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from __future__ import annotations
-
 """Run with torchrun --nproc-per-node=2 -m pytest <this file>.
 
 Each test runs once per shareable handle type. Fabric handles need an IMEX
 channel; without one the fabric cases skip and POSIX descriptors still run.
 """
+
+from __future__ import annotations
+
 import os
 import socket
 from datetime import timedelta
@@ -215,7 +216,7 @@ def test_composite_weights_and_queued_forward_lifetime(peers, make_store, layers
             store.release(layer)
         checks = []
         expected_checks = []
-        for iteration in range(128):
+        for _iteration in range(128):
             for layer in range(layers):
                 store.acquire(layer)
                 torch.cuda._sleep(100000)
@@ -471,8 +472,8 @@ def test_online_weight_update_with_unaligned_edges_and_replicas(peers, make_stor
                 layout="online-update-test",
             )
         store.finalize()
-        weight_ptrs = [store.weights(l)["weight"].data_ptr() for l in range(2)]
-        scale_ptrs = [store.weights(l)["scale"].data_ptr() for l in range(2)]
+        weight_ptrs = [store.weights(layer)["weight"].data_ptr() for layer in range(2)]
+        scale_ptrs = [store.weights(layer)["scale"].data_ptr() for layer in range(2)]
 
         store.prepare_weight_update()
         for layer in range(2):
@@ -499,8 +500,12 @@ def test_online_weight_update_with_unaligned_edges_and_replicas(peers, make_stor
             )
         store.refresh_weights()
 
-        assert [store.weights(l)["weight"].data_ptr() for l in range(2)] == weight_ptrs
-        assert [store.weights(l)["scale"].data_ptr() for l in range(2)] == scale_ptrs
+        assert [
+            store.weights(layer)["weight"].data_ptr() for layer in range(2)
+        ] == weight_ptrs
+        assert [
+            store.weights(layer)["scale"].data_ptr() for layer in range(2)
+        ] == scale_ptrs
 
         for layer in range(2):
             store.acquire(layer)
@@ -558,7 +563,7 @@ def test_release_and_resume_storage_preserves_addresses(peers, make_store, backu
         # baseline taken after finalize() would hide that allocation.
         allocated_before_finalize = torch.cuda.memory_allocated(device)
         store.finalize()
-        ptrs = [store.weights(l)["weight"].data_ptr() for l in range(2)]
+        ptrs = [store.weights(layer)["weight"].data_ptr() for layer in range(2)]
         assert not store.released
 
         for layer in range(2):
@@ -600,7 +605,7 @@ def test_release_and_resume_storage_preserves_addresses(peers, make_store, backu
         assert not store.released
         assert store.physical_bytes > 0
         assert store.staging_bytes > 0
-        assert [store.weights(l)["weight"].data_ptr() for l in range(2)] == ptrs
+        assert [store.weights(layer)["weight"].data_ptr() for layer in range(2)] == ptrs
 
         bias = 0
         if not backup:

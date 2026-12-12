@@ -360,7 +360,7 @@ def _step(layers, x, residual, live=None):
 
 
 def _check_step(weights, x, residual, outputs):
-    for w, before, out in zip(weights, (residual, *outputs[:-1]), outputs):
+    for w, before, out in zip(weights, (residual, *outputs[:-1]), outputs, strict=True):
         _assert_close(w, x, before, out)
 
 
@@ -377,8 +377,8 @@ def test_chain_matches_the_reference_eagerly(chain, batch):
 # B>8 modes in both directions.
 SEQUENCE = random.Random(15).choices(BATCHES, k=40)
 assert set(SEQUENCE) == set(BATCHES)
-assert any(a <= 8 < b for a, b in zip(SEQUENCE, SEQUENCE[1:]))
-assert any(a > 8 >= b for a, b in zip(SEQUENCE, SEQUENCE[1:]))
+assert any(a <= 8 < b for a, b in zip(SEQUENCE, SEQUENCE[1:], strict=False))
+assert any(a > 8 >= b for a, b in zip(SEQUENCE, SEQUENCE[1:], strict=False))
 
 
 def test_chain_follows_changing_row_counts_eagerly(chain):
@@ -662,7 +662,9 @@ def _layer_step(layer_chain, embedding, step):
     entry, feed = torch.empty_like(embedding), torch.empty_like(embedding)
     rows = torch.ones(batch, dtype=torch.bool, device=device)
     delta, ring_expected, projections = embedding, None, []
-    for i, (decoder, layer, moe) in enumerate(zip(decoders, layers, moe_layers)):
+    for i, (decoder, layer, moe) in enumerate(
+        zip(decoders, layers, moe_layers, strict=True)
+    ):
         nb, write = decoder.prev_valid_blocks, decoder.block_write_idx
         prefix_before, blocks_before = prefix.clone(), blocks.clone()
         if i == 0:
@@ -704,7 +706,8 @@ def _layer_step(layer_chain, embedding, step):
         shards = _locals(batch, device, 1000 * step + i)
         local = shards[dist.get_rank()]
         reduced = sum(
-            x.float() @ w.float().T for x, w in zip(shards, decoder.o_proj_shards)
+            x.float() @ w.float().T
+            for x, w in zip(shards, decoder.o_proj_shards, strict=True)
         )
         prefix_before, blocks_before = prefix.clone(), blocks.clone()
         x = layer.leave(local, prefix, blocks, feed)
@@ -759,7 +762,7 @@ def _run(layer_chain, embedding, shards, live):
     blocks = embedding.new_empty(embedding.shape[0], NUM_BLOCKS, HIDDEN)
     entry, feed = torch.empty_like(embedding), torch.empty_like(embedding)
     projections = []
-    for i, (layer, moe) in enumerate(zip(layers, moe_layers)):
+    for i, (layer, moe) in enumerate(zip(layers, moe_layers, strict=True)):
         h = layer.enter(embedding, prefix, blocks, entry, ring=i > 0)
         projections.append(layer.project(h))
         moe.publish(layer.leave(shards[i], prefix, blocks, feed), live)
@@ -779,7 +782,7 @@ def _shards(batch, device, step):
 LAYER_SEQUENCE = (64, 1, 32, 63, 8, 16, 2, 3, 40, 4, 5, 6, 7, 24, 10, 56, 20, 48, 64, 1)
 assert set(LAYER_SEQUENCE) == set(BATCHES)
 for limit in (8, 32):
-    pairs = list(zip(LAYER_SEQUENCE, LAYER_SEQUENCE[1:]))
+    pairs = list(zip(LAYER_SEQUENCE, LAYER_SEQUENCE[1:], strict=False))
     assert any(a <= limit < b for a, b in pairs)
     assert any(a > limit >= b for a, b in pairs)
 
@@ -811,7 +814,7 @@ def _replay(graphs, step, batch, device):
     """Replay the graph of ``batch`` rows on step ``step``'s inputs."""
     graph, embedding, shards, _, outputs = graphs[batch]
     embedding.copy_(_inputs(batch, device, 4000 + step)[0])
-    for shard, fresh in zip(shards, _shards(batch, device, step)):
+    for shard, fresh in zip(shards, _shards(batch, device, step), strict=True):
         shard.copy_(fresh)
     graph.replay()
     return embedding, shards, outputs

@@ -106,14 +106,14 @@ def test_reuse_accepts_a_matching_request(allocated_buffer) -> None:
 def test_reuse_rejects_a_request_the_buffer_cannot_serve(
     allocated_buffer, overrides, match
 ) -> None:
-    kwargs = dict(
-        group=None,
-        hidden_size=2048,
-        param_bytes=2,
-        deepep_mode=DeepEPMode.auto,
-        num_max_dispatch_tokens_per_rank=256,
-        num_experts=64,
-    )
+    kwargs = {
+        "group": None,
+        "hidden_size": 2048,
+        "param_bytes": 2,
+        "deepep_mode": DeepEPMode.auto,
+        "num_max_dispatch_tokens_per_rank": 256,
+        "num_experts": 64,
+    }
     kwargs.update(overrides)
     with pytest.raises(ValueError, match=match):
         DeepEPBuffer.get_deepep_buffer(**kwargs)

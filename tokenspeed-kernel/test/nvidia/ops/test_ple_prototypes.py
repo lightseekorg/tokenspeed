@@ -116,10 +116,10 @@ def _gate_reference(inputs, d):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_gate(tokens, d, dtype, pdl):
     inputs = _gate_inputs(tokens, d, dtype)
-    opts = dict(hc_count=4, hidden_size=d, eps=1e-6)
+    opts = {"hc_count": 4, "hidden_size": d, "eps": 1e-6}
     expected = _gate_reference(inputs, d)
     actual = ple_gate_norm(*inputs, **opts)
-    for ref, result in zip(expected, actual):
+    for ref, result in zip(expected, actual, strict=True):
         # The fused GPU kernel differs from eager BF16 at rounding boundaries.
         ref_tol = 2e-5 if dtype == torch.float32 else 1e-2
         torch.testing.assert_close(result, ref, rtol=ref_tol, atol=ref_tol)
@@ -127,7 +127,7 @@ def test_gate(tokens, d, dtype, pdl):
     with torch.cuda.graph(graph):
         captured = ple_gate_norm(*inputs, **opts)
     graph.replay()
-    for a, b in zip(captured, actual):
+    for a, b in zip(captured, actual, strict=True):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
@@ -190,7 +190,12 @@ def _ngram_case(lengths, hpn):
     offsets = torch.zeros(len(sizes), device="cuda", dtype=torch.int64)
     reciprocal = prepare_ngram_reciprocals(sizes, device=ids.device)
     args = (ids, init, req, col, lens, starts, mult, sizes_gpu, offsets)
-    opts = dict(ngram_size=n, heads_per_ngram=hpn, eos_token_id=7, uniform_length=0)
+    opts = {
+        "ngram_size": n,
+        "heads_per_ngram": hpn,
+        "eos_token_id": 7,
+        "uniform_length": 0,
+    }
     return args, opts, reciprocal
 
 
@@ -200,7 +205,7 @@ def test_ngram(lengths, hpn, pdl):
     args, opts, reciprocal = _ngram_case(lengths, hpn)
     baseline = ple_ngram_ids(*args, **opts, mod_reciprocals=None, need_tail=True)
     actual = ple_ngram_ids(*args, **opts, mod_reciprocals=reciprocal, need_tail=True)
-    for a, b in zip(actual, baseline):
+    for a, b in zip(actual, baseline, strict=True):
         assert torch.equal(a, b)
     stride = max(lengths) + 1
     scratch = torch.full(
@@ -253,18 +258,18 @@ def _conv_case(lengths, *, windows):
         else None
     )
     args = (values, initial, weight, req, col, lens, starts)
-    opts = dict(
-        total_tokens=total,
-        batch_size=batch,
-        dilation=3,
-        kernel_size=4,
-        state_len=state,
-        weights_independent=True,
-        compact_windows=False,
-        windows=scratch,
-        windows_block_rows=stride if windows else 0,
-        scatter_windows=windows,
-    )
+    opts = {
+        "total_tokens": total,
+        "batch_size": batch,
+        "dilation": 3,
+        "kernel_size": 4,
+        "state_len": state,
+        "weights_independent": True,
+        "compact_windows": False,
+        "windows": scratch,
+        "windows_block_rows": stride if windows else 0,
+        "scatter_windows": windows,
+    }
     return args, opts
 
 
@@ -365,7 +370,7 @@ def test_conv_token_tiles_across_request_boundaries():
         )
     ]
     result = run(lengths, values, initial, gated, residual)
-    for actual, expected in zip(result, zip(*reference), strict=True):
+    for actual, expected in zip(result, zip(*reference, strict=True), strict=True):
         torch.testing.assert_close(actual, torch.cat(expected), rtol=0, atol=0)
 
 
@@ -446,15 +451,15 @@ def test_host_cache_reports_initialization_failures(host_cache_device):
     from tokenspeed_kernel.ops.ple.host_cache import PLEHostCache
 
     table = torch.ones(32, 160, dtype=torch.bfloat16).pin_memory()
-    args = dict(
-        slot_count=512,
-        table=table,
-        ngram_heads=16,
-        output_dtype=torch.bfloat16,
-        vocab_start=100,
-        vocab_end=132,
-        device=host_cache_device,
-    )
+    args = {
+        "slot_count": 512,
+        "table": table,
+        "ngram_heads": 16,
+        "output_dtype": torch.bfloat16,
+        "vocab_start": 100,
+        "vocab_end": 132,
+        "device": host_cache_device,
+    }
     for override, message in (
         ({"slot_count": 0}, "must be a power of two"),
         ({"device": torch.device("cpu")}, "NVIDIA CUDA"),

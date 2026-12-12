@@ -117,14 +117,14 @@ def test_selection_values_out_and_graph(m, n, k):
 @pytest.mark.parametrize("bad", ["shape", "dtype", "scale", "alpha", "block", "layout"])
 def test_forced_override_rejects_unsupported(bad):
     a, b, sa, sb = operands(1, 256, 256)
-    kwargs = dict(
-        A_scales=sa,
-        B_scales=sb,
-        out_dtype=torch.bfloat16,
-        quant="mxfp8",
-        block_size=[128, 128],
-        override="deepgemm_mm_fp8_blockscale",
-    )
+    kwargs = {
+        "A_scales": sa,
+        "B_scales": sb,
+        "out_dtype": torch.bfloat16,
+        "quant": "mxfp8",
+        "block_size": [128, 128],
+        "override": "deepgemm_mm_fp8_blockscale",
+    }
     if bad == "shape":
         b = b[:255]
         assert choose(a, b, sa, sb, None) == "triton_mm_fp8_blockscale"

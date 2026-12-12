@@ -492,13 +492,13 @@ class TestPreparedMxfp8:
         _, swizzled_codes, swizzled = triton_rmsnorm_fp8_group32_ue8m0(
             x, norm, 1e-6, scale_layout="swizzled", return_normalized=False
         )
-        arguments = dict(
-            B_scales=prepared,
-            out_dtype=x.dtype,
-            quant="mxfp8",
-            block_size=[1, 32],
-            prepacked_scales=True,
-        )
+        arguments = {
+            "B_scales": prepared,
+            "out_dtype": x.dtype,
+            "quant": "mxfp8",
+            "block_size": [1, 32],
+            "prepacked_scales": True,
+        }
         expected = mm(codes, weight, A_scales=scales, **arguments)
         actual = mm(swizzled_codes, weight, A_scales=swizzled, **arguments)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -556,7 +556,7 @@ def test_rmsnorm_group32_quantization_replay(rows, hidden):
         reference = triton_quantize_fp8_group32_ue8m0(
             normalized, "token_group", 32, "ue8m0", False
         )
-        for actual, expected in zip((codes, scales), reference):
+        for actual, expected in zip((codes, scales), reference, strict=True):
             torch.testing.assert_close(
                 actual.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0
             )
@@ -589,7 +589,7 @@ def test_rmsnorm_group32_swizzled_scales(rows, hidden):
     actual = triton_rmsnorm_fp8_group32_ue8m0(
         x, weight, 1e-6, scale_layout="swizzled", return_normalized=True
     )
-    for got, expected in zip(actual[:2], (normalized, codes)):
+    for got, expected in zip(actual[:2], (normalized, codes), strict=True):
         assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(actual[2], swizzle_mxfp8_scale(scales, rows, hidden))
     # The same codes and scales the prepacked GEMM's BF16 path quantizes into.
@@ -618,7 +618,7 @@ def test_rmsnorm_group32_packed_scales(rows, hidden):
     actual = triton_rmsnorm_fp8_group32_ue8m0(
         x, weight, 1e-6, scale_layout="packed", return_normalized=True
     )
-    for got, expected in zip(actual[:2], (normalized, codes)):
+    for got, expected in zip(actual[:2], (normalized, codes), strict=True):
         assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
     words = actual[2]
     assert words.dtype == torch.int32

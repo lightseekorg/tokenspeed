@@ -323,7 +323,7 @@ def main() -> None:
         with torch.cuda.graph(graph):
             triton.runtime.driver.active.clear_cache(cache_clear_buffer)
             start.record()
-            output = invoke()
+            _output = invoke()
             end.record()
         resources = _kernel_resources(graph)
         samples_us = []
@@ -335,7 +335,7 @@ def main() -> None:
         for start, end in event_pairs:
             triton.runtime.driver.active.clear_cache(cache_clear_buffer)
             start.record()
-            output = invoke()
+            invoke()
             end.record()
         torch.cuda.synchronize()
         samples_us = [start.elapsed_time(end) * 1000.0 for start, end in event_pairs]

@@ -518,14 +518,14 @@ def test_prefill_registry_ragged_and_live_graph_metadata(position_dtype, enable_
         2048,
         enable_pdl=False,
     )
-    kwargs = dict(
-        max_seqlen_q=None,
-        k_scale=None,
-        v_scale=None,
-        sparse_metadata=metadata,
-        override=None,
-        solution=None,
-    )
+    kwargs = {
+        "max_seqlen_q": None,
+        "k_scale": None,
+        "v_scale": None,
+        "sparse_metadata": metadata,
+        "override": None,
+        "solution": None,
+    }
     selected = select_qsa_sparse_attention_kernel(flat, k, v, slots, **kwargs)
     assert selected.name == "cute_dsl_tma_gather_qsa_prefill"
 
@@ -623,14 +623,14 @@ def test_prefill_registry_preserves_fallbacks(unsupported):
         key_scale = value_scale = 1.0
     else:
         width = 1
-    kwargs = dict(
-        max_seqlen_q=width,
-        k_scale=key_scale,
-        v_scale=value_scale,
-        sparse_metadata=metadata,
-        override=None,
-        solution=None,
-    )
+    kwargs = {
+        "max_seqlen_q": width,
+        "k_scale": key_scale,
+        "v_scale": value_scale,
+        "sparse_metadata": metadata,
+        "override": None,
+        "solution": None,
+    }
     selected = select_qsa_sparse_attention_kernel(q, k, v, slots, **kwargs)
     expected_kernel = (
         "cute_dsl_blackwell_qsa_sparse_attention"

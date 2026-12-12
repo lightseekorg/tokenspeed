@@ -40,9 +40,9 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 if not ArchVersion(10, 0) <= current_platform().arch_version <= ArchVersion(10, 3):
     pytest.skip("requires SM100 or SM103", allow_module_level=True)
-from tokenspeed_kernel.ops.activation.triton import sigmoid_mul  # noqa: E402
-from tokenspeed_kernel.ops.attention.mla import mla_project_value  # noqa: E402
-from tokenspeed_kernel.ops.attention.mla.cute_dsl import (  # noqa: E402
+from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+from tokenspeed_kernel.ops.attention.mla import mla_project_value
+from tokenspeed_kernel.ops.attention.mla.cute_dsl import (
     cute_dsl_mla_project_value,
 )
 

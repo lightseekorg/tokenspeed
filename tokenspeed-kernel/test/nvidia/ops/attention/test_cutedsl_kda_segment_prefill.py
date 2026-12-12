@@ -124,7 +124,9 @@ def test_segment_scan_matches_recurrence(native_cuda, lengths):
         inputs, state, bounds, cpu, capacity=None, plan=plan, override=SERIAL_CHAIN
     )
     outputs, states = [], []
-    for row, (start, end) in enumerate(zip(cpu[:-1].tolist(), cpu[1:].tolist())):
+    for row, (start, end) in enumerate(
+        zip(cpu[:-1].tolist(), cpu[1:].tolist(), strict=True)
+    ):
         out, final = torch_kda_recurrent(
             *(tensor[0, start:end] for tensor in inputs[:5]),
             state[row],

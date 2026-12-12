@@ -136,17 +136,19 @@ def test_plan_checks_geometry_and_does_not_follow_new_override(h100_platform):
             solution=None,
             override=None,
         )
-    with kernel_override("test_plan", "reduce", "another"):
-        with pytest.raises(ValueError, match="change override"):
-            plan.validate(
-                "test_plan",
-                "reduce",
-                SIGNATURE,
-                traits={"m": 1, "k": 4},
-                features=None,
-                solution=None,
-                override=None,
-            )
+    with (
+        kernel_override("test_plan", "reduce", "another"),
+        pytest.raises(ValueError, match="change override"),
+    ):
+        plan.validate(
+            "test_plan",
+            "reduce",
+            SIGNATURE,
+            traits={"m": 1, "k": 4},
+            features=None,
+            solution=None,
+            override=None,
+        )
 
 
 @pytest.mark.parametrize("names", [("z", "a"), ("a", "z")])
@@ -159,9 +161,11 @@ def test_ties_do_not_depend_on_registration_order(h100_platform, names):
 def test_initial_override_cannot_bypass_capability(h100_platform):
     _register("ordinary", priority=19, invariant=False, traits={})
     _register("fixed", priority=1, invariant=True, traits={})
-    with kernel_override("test_plan", "reduce", "ordinary"):
-        with pytest.raises(NoKernelFoundError):
-            _plan(h100_platform)
+    with (
+        kernel_override("test_plan", "reduce", "ordinary"),
+        pytest.raises(NoKernelFoundError),
+    ):
+        _plan(h100_platform)
 
 
 def test_plan_rejects_changed_format(h100_platform):
@@ -334,21 +338,21 @@ def _register_decode_topk(name, *, priority, traits):
 
 
 def _plan_decode_topk(**overrides):
-    kwargs = dict(
-        logits_dtype=torch.float32,
-        mode="dsa_decode_topk",
-        index_heads=2,
-        head_dim=8,
-        topk=3,
-        page_size=4,
-        q_dtype=torch.bfloat16,
-        weights_dtype=torch.float32,
-        index_k_format="bf16",
-        slot_order="sorted",
-        forced_initial_local=False,
-        q_lens=frozenset({1, 2}),
-        workspace_rows=False,
-    )
+    kwargs = {
+        "logits_dtype": torch.float32,
+        "mode": "dsa_decode_topk",
+        "index_heads": 2,
+        "head_dim": 8,
+        "topk": 3,
+        "page_size": 4,
+        "q_dtype": torch.bfloat16,
+        "weights_dtype": torch.float32,
+        "index_k_format": "bf16",
+        "slot_order": "sorted",
+        "forced_initial_local": False,
+        "q_lens": frozenset({1, 2}),
+        "workspace_rows": False,
+    }
     return plan_dsa_topk(**{**kwargs, **overrides})
 
 

@@ -374,20 +374,20 @@ def test_zero_tokens_keep_the_route_weight_dtype(kernel, monkeypatch):
 
 
 def _plan_on(platform, **overrides) -> dict:
-    kwargs = dict(
-        input_dtype=torch.bfloat16,
-        activation="silu",
-        routing_mode="precomputed_topk",
-        ep_size=1,
-        ispp=192,
-        hidden=4096,
-        swiglu_form=None,
-        activation_clamped=False,
-        expert_id_repeats=False,
-        fast_math=True,
-        combine_order="rank",
-        features=frozenset(),
-    )
+    kwargs = {
+        "input_dtype": torch.bfloat16,
+        "activation": "silu",
+        "routing_mode": "precomputed_topk",
+        "ep_size": 1,
+        "ispp": 192,
+        "hidden": 4096,
+        "swiglu_form": None,
+        "activation_clamped": False,
+        "expert_id_repeats": False,
+        "fast_math": True,
+        "combine_order": "rank",
+        "features": frozenset(),
+    }
     kwargs.update(overrides)
     registry = KernelRegistry.get()
     real_platform = Platform.get()
@@ -442,6 +442,7 @@ def _vendor_experts(w13, w13_scale, w2, w2_scale, num_experts, top_k, ep_rank):
     for name, value in zip(
         ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
         (w13, w13_scale, w2, w2_scale),
+        strict=True,
     ):
         w.register_parameter(
             name, torch.nn.Parameter(value.cuda(), requires_grad=False)

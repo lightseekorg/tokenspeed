@@ -234,7 +234,7 @@ def test_the_qk_norms_dequantize_first(m, kernel):
     q, k, dequant, (sq, sk, sv, sg) = _qkvg(m, seed=30)
     q_weight, k_weight = _norm_weights()
     positions = torch.arange(100, 100 + m, device="cuda", dtype=torch.int64)
-    call = dict(solution=None, override=kernel)
+    call = {"solution": None, "override": kernel}
     if kernel == "fused_qk_rmsnorm_rope":
         inv = 1.0 / (
             10000.0 ** (torch.arange(0, HEAD_DIM, 2, device="cuda") / HEAD_DIM)

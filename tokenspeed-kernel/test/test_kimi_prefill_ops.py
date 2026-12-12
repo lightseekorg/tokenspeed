@@ -2,6 +2,7 @@
 
 """Portable contract tests for the Kimi prefill kernel entry points."""
 
+import contextlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -87,10 +88,9 @@ def test_kimi3_router_projection_auto_splits_on_token_count() -> None:
             mock.patch.object(torch, "mm", return_value=torch.empty(0)) as mm,
         ):
             is_cuda.return_value = True
-            try:
+            with contextlib.suppress(Exception):
+                # The mocked/CPU terminal paths need not succeed.
                 kimi3_router_projection(x, weight)
-            except Exception:
-                pass  # the mocked/CPU terminal paths need not succeed
             return "cublas" if mm.called else "cuda-or-torch"
 
     assert solution_for(kimi3_module._ROUTER_CUDA_MAX_TOKENS) == "cuda-or-torch"
@@ -117,10 +117,9 @@ def test_kimi3_router_projection_sends_expert_blocks_to_cublas(width: int) -> No
             mock.patch.object(torch, "mm", return_value=torch.empty(0)) as mm,
         ):
             is_cuda.return_value = True
-            try:
+            with contextlib.suppress(Exception):
+                # The mocked/CPU terminal paths need not succeed.
                 kimi3_router_projection(x, weight)
-            except Exception:
-                pass  # the mocked/CPU terminal paths need not succeed
             return mm.called
 
     divides = kimi3_module.KIMI3_ROUTER_SIZE % width == 0

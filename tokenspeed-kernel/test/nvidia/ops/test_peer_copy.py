@@ -51,7 +51,7 @@ def test_schedule_covers_every_range_in_chunked_peer_rounds():
     ranks = 16
     chunk = SPREAD_BYTES // ranks
     dst, src, size = build_copy_schedule(_copies(), ranks=ranks, rank=2)
-    entries = list(zip(dst.tolist(), src.tolist(), size.tolist()))
+    entries = list(zip(dst.tolist(), src.tolist(), size.tolist(), strict=True))
     assert all(0 < n <= chunk for _, _, n in entries)
     owner = {}
     for peer, items in _copies().items():

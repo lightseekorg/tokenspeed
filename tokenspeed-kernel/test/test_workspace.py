@@ -72,9 +72,8 @@ def test_capture_zeroes_state_once_or_per_replay(
     mode = torch.inference_mode() if inference else contextlib.nullcontext()
     with torch.cuda.stream(stream):
         scope = capture_session(graph) if session else contextlib.nullcontext()
-        with scope, torch.cuda.graph(graph, stream=stream):
-            with mode:
-                state = _bump_and_restore(out)
+        with scope, torch.cuda.graph(graph, stream=stream), mode:
+            state = _bump_and_restore(out)
     stream.synchronize()
 
     graph.replay()
@@ -142,11 +141,14 @@ def test_session_state_never_reuses_memory_freed_earlier_in_the_capture() -> Non
     out = torch.empty(64, dtype=torch.int32, device=_DEVICE)
     stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(stream):
-        with capture_session(graph), torch.cuda.graph(graph, stream=stream):
-            scratch = torch.full((64,), 3, dtype=torch.int32, device=_DEVICE)
-            del scratch
-            _bump_and_restore(out)
+    with (
+        torch.cuda.stream(stream),
+        capture_session(graph),
+        torch.cuda.graph(graph, stream=stream),
+    ):
+        scratch = torch.full((64,), 3, dtype=torch.int32, device=_DEVICE)
+        del scratch
+        _bump_and_restore(out)
     stream.synchronize()
 
     for _ in range(3):
@@ -164,11 +166,14 @@ def test_session_overflow_zeroes_inside_the_graph(monkeypatch) -> None:
     overflows = torch.empty(2048, dtype=torch.int32, device=_DEVICE)
     stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(stream):
-        with pytest.warns(UserWarning, match="ran out"):
-            with capture_session(graph), torch.cuda.graph(graph, stream=stream):
-                arena_state = _bump_and_restore(fits)
-                fallback_state = _bump_and_restore(overflows)
+    with (
+        torch.cuda.stream(stream),
+        pytest.warns(UserWarning, match="ran out"),
+        capture_session(graph),
+        torch.cuda.graph(graph, stream=stream),
+    ):
+        arena_state = _bump_and_restore(fits)
+        fallback_state = _bump_and_restore(overflows)
     stream.synchronize()
 
     graph.replay()
@@ -209,9 +214,12 @@ def test_eager_buffers_and_arenas_are_allocated_in_the_state_region(
 
     out = torch.empty(4, dtype=torch.int32, device=_DEVICE)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(stream):
-        with capture_session(graph), torch.cuda.graph(graph, stream=stream):
-            captured = _bump_and_restore(out)
+    with (
+        torch.cuda.stream(stream),
+        capture_session(graph),
+        torch.cuda.graph(graph, stream=stream),
+    ):
+        captured = _bump_and_restore(out)
     stream.synchronize()
     # The captured launch's state is a slice of the session's arena.
     assert _segment_pools(captured) == {pool.id}

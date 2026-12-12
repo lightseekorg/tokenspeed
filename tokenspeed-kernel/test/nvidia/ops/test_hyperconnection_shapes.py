@@ -82,7 +82,7 @@ def _check(actual, values, g, h, r, inject):
     expected = torch_hyperconnection_mix(
         *values, g, h, r, r + (g if inject else 0), 1.0 / g, True
     )
-    for value, reference in zip(actual, expected):
+    for value, reference in zip(actual, expected, strict=True):
         if reference is None:
             assert value is None
         else:

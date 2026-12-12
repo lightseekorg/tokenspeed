@@ -178,9 +178,8 @@ def _restores_exec(template: str) -> bool:
                 return False
             else:
                 dirty = True
-        elif saved is not None and operands[0] == saved:
-            if dirty:
-                return False
+        elif saved is not None and operands[0] == saved and dirty:
+            return False
     return not dirty
 
 
@@ -270,9 +269,9 @@ def inline_asm_input_hazards(assembly: str) -> list[tuple[str, str]]:
     raw = assembly.splitlines()
     # Every function of the code object (Triton keeps noinline helpers as
     # functions of their own); the metadata after the last one is not code.
-    ends = [i for i, l in enumerate(raw) if l.startswith(".Lfunc_end")]
+    ends = [i for i, line in enumerate(raw) if line.startswith(".Lfunc_end")]
     end = ends[-1] if ends else len(raw)
-    lines = [l.split(";")[0].rstrip() for l in raw[:end]]
+    lines = [line.split(";")[0].rstrip() for line in raw[:end]]
     successors = _successors(lines)
     predecessors = collections.defaultdict(list)
     for index in range(len(lines)):
