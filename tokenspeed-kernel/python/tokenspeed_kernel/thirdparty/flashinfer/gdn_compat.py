@@ -30,6 +30,7 @@ import hashlib
 import importlib
 import inspect
 from pathlib import Path
+from types import ModuleType
 from typing import Literal
 
 _VERSION = "0.7.7"
@@ -46,36 +47,51 @@ _SOURCES = {
     "decode": {
         "gdn_kernels.gdn_decode_bf16_state_rubin": "4c9a841b1ed82afca447b649f9b3120de57c70ebd50479e54aeb87d56e0b481c",
     },
-    # The modules whose device bodies gdn_pdl inlines into its PDL kernels.
-    "pdl": {
-        "gdn_decode": "bc479cb63214c574d6b22fe8897f0da19a8fc0117db1587f2b6f50f7b3f36d6d",
-        "gdn_prefill": "6cc45de6c8e645965d183041703991b88fab7f659dda59e49291259b0d7414f9",
-        "gdn_kernels.gdn_decode_mtp": "a4961632a76eb36917f81b352becef8b5fd441c8f61ee9bf54b3acb1b7699139",
-        "gdn_kernels.gdn_decode_bf16_state": "81b2ce5e19433ccb697a648ab216a488ed70b541e2d4851600417e8e7d08c3df",
-        "gdn_kernels.gdn_decode_pretranspose": "3c6fd4497b649302172414eb8eb36db32b76b2a851f5c76438f8bdd6208933b6",
-        "gdn_kernels.blackwell.gdn_prefill": "0068d71f55cc5028f91fe1537e9d7b42143f4ab1cb089ded2d1307ee73438ae6",
-    },
+}
+# The other modules whose code gdn_pdl copies.
+_PDL_SOURCES = {
+    "gdn_decode": "bc479cb63214c574d6b22fe8897f0da19a8fc0117db1587f2b6f50f7b3f36d6d",
+    "gdn_kernels.gdn_decode_mtp": "a4961632a76eb36917f81b352becef8b5fd441c8f61ee9bf54b3acb1b7699139",
+    "gdn_kernels.gdn_decode_bf16_state": "81b2ce5e19433ccb697a648ab216a488ed70b541e2d4851600417e8e7d08c3df",
+    "gdn_kernels.gdn_decode_pretranspose": "3c6fd4497b649302172414eb8eb36db32b76b2a851f5c76438f8bdd6208933b6",
+}
+_AUDITED = {
+    f"flashinfer.{name}": digest
+    for sources in (*_SOURCES.values(), _PDL_SOURCES)
+    for name, digest in sources.items()
 }
 
 
+def source_error(module: ModuleType) -> str | None:
+    """Return why ``module`` is not an audited upstream source, or None.
+
+    Args:
+        module: An imported module whose code an adapter reuses.
+
+    Returns:
+        A diagnostic for a module without an audited source or with another one.
+    """
+    expected = _AUDITED.get(module.__name__)
+    if expected is None:
+        return f"{module.__name__} has no audited source"
+    if hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest() != expected:
+        return f"unsupported upstream source {module.__name__}"
+    return None
+
+
 @functools.cache
-def compatibility_error(operation: Literal["prefill", "decode", "pdl"]) -> str | None:
+def compatibility_error(operation: Literal["prefill", "decode"]) -> str | None:
     """Return why Rubin GDN cannot run, or None for the audited upstream ABI.
 
     Args:
-        operation: The prefill or T=1 decode adapter being selected, or
-            ``"pdl"`` for the modules whose device bodies ``gdn_pdl`` inlines.
+        operation: The prefill or T=1 decode adapter being selected.
 
     Returns:
         A diagnostic for missing/changed upstream code. An unavailable adapter
         must not be registered, allowing automatic portable-kernel selection.
     """
     sources = _SOURCES[operation]
-    prefix = (
-        "FlashInfer GDN PDL"
-        if operation == "pdl"
-        else f"FlashInfer Rubin GDN {operation}"
-    )
+    prefix = f"FlashInfer Rubin GDN {operation}"
     try:
         import flashinfer
 
@@ -84,17 +100,13 @@ def compatibility_error(operation: Literal["prefill", "decode", "pdl"]) -> str |
                 f"{prefix} requires FlashInfer {_VERSION}; got {flashinfer.__version__}"
             )
         modules = {}
-        for name, expected in sources.items():
+        for name in sources:
             module = importlib.import_module(f"flashinfer.{name}")
-            if (
-                hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
-                != expected
-            ):
-                return f"{prefix}: unsupported upstream source flashinfer.{name}"
+            # The same check gdn_pdl makes before adapting a module.
+            reason = source_error(module)
+            if reason is not None:
+                return f"{prefix}: {reason}"
             modules[name] = module
-        if operation == "pdl":
-            # The PDL adapters bind their symbols by name and fail on a missing one.
-            return None
         if operation == "decode":
             module = modules["gdn_kernels.gdn_decode_bf16_state_rubin"]
             for name in (

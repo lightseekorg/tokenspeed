@@ -27,6 +27,7 @@ release, so a FlashInfer change that breaks one fails here and not in serving.
 
 from __future__ import annotations
 
+import importlib
 import re
 from pathlib import Path
 
@@ -47,9 +48,10 @@ def test_audited_gdn_release_is_the_pinned_one():
 
 
 def test_gdn_pdl_sources_are_the_audited_ones():
-    from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
+    from tokenspeed_kernel.thirdparty.flashinfer import gdn_compat
 
-    assert compatibility_error("pdl") is None
+    for name in gdn_compat._AUDITED:
+        assert gdn_compat.source_error(importlib.import_module(name)) is None
 
 
 def test_fp4_moe_entry_points_reach_the_private_runner():
