@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 from unittest import mock
 
@@ -51,6 +52,7 @@ from tokenspeed.runtime.models.dspark import _get_markov_params
 from tokenspeed.runtime.utils.hf_transformers_utils import (
     _convert_speculators_dspark_config,
     get_config,
+    normalize_ergo_dspark_mask,
 )
 from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.spec_block_geometry import (
@@ -61,6 +63,9 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
     resolve_draft_query_width,
     validate_block_widths,
 )
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
 
 # --------------------------------------------------------------------------
 # Draft query width and cache dtype
@@ -526,6 +531,157 @@ def test_qwen3_dspark_arch_is_rewritten_to_the_entry_class(tmp_path) -> None:
     path = _write_config(tmp_path, architectures=["Qwen3DSparkModel"])
     config = get_config(path, trust_remote_code=False, is_draft_worker=True)
     assert config.architectures[0] == "DSparkDraftModel"
+
+
+def _ergo_target():
+    from tokenspeed.runtime.configs.ergo_config import ErgoConfig
+
+    return ErgoConfig(
+        num_hidden_layers=64,
+        global_attention_every_n_layers=4,
+        local_attention_window=512,
+        rope_theta=1e6,
+    )
+
+
+def _native_dspark_export(**changes):
+    return {
+        "architectures": ["DSparkDraftModel"],
+        "auto_map": {"AutoModel": "dspark.DSparkDraftModel"},
+        "num_target_layers": 64,
+        "dflash_config": {"projector_type": "dspark", "attention_mode": "gqa"},
+        "layer_types": ["sliding_attention", "sliding_attention"],
+        "sliding_window": 32768,
+        "use_sliding_window": True,
+        **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    ("top_level", "nested", "expected"),
+    [
+        (None, None, True),
+        (None, False, False),
+        (None, True, True),
+        (False, True, False),
+        (True, False, True),
+    ],
+)
+def test_published_dspark_export_declares_block_mask(
+    tmp_path, top_level, nested, expected
+):
+    fields = _native_dspark_export()
+    if top_level is not None:
+        fields["is_causal"] = top_level
+    if nested is not None:
+        fields["dflash_config"]["causal"] = nested
+    path = _write_config(tmp_path, **fields)
+    config = get_config(
+        path,
+        trust_remote_code=False,
+        is_draft_worker=True,
+    )
+    normalize_ergo_dspark_mask(_ergo_target(), config)
+    assert block_draft_is_causal(config) is expected
+    if top_level is None and nested is None:
+        assert config.dflash_config["causal"] is True
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"auto_map": None},
+        {"auto_map": {"AutoModel": "custom.OtherDraft"}},
+        {"layer_types": ["full_attention", "sliding_attention"]},
+        {"layer_types": None},
+        {"num_target_layers": 63},
+        {"dflash_config": {"projector_type": "dspark"}},
+    ],
+)
+def test_unrecognized_dspark_export_requires_mask(tmp_path, changes):
+    path = _write_config(tmp_path, **_native_dspark_export(**changes))
+    config = get_config(path, trust_remote_code=False, is_draft_worker=True)
+    normalize_ergo_dspark_mask(_ergo_target(), config)
+    with pytest.raises(ValueError, match="is_causal or dflash_config.causal"):
+        block_draft_is_causal(config)
+    config = get_config(
+        path,
+        trust_remote_code=False,
+        is_draft_worker=True,
+        model_override_args={"is_causal": False},
+    )
+    assert block_draft_is_causal(config) is False
+
+
+@pytest.mark.parametrize("arch", ["Qwen3DSparkModel", "DSparkDraftModel"])
+def test_legacy_dspark_keeps_bidirectional_block_mask(tmp_path, arch):
+    path = _write_config(
+        tmp_path,
+        architectures=[arch],
+        layer_types=["full_attention", "sliding_attention"],
+        use_sliding_window=True,
+        sliding_window=1024,
+        dflash_config=(
+            {"projector_type": "dspark", "use_swa": True}
+            if arch == "Qwen3DSparkModel"
+            else {}
+        ),
+    )
+    config = get_config(path, trust_remote_code=False, is_draft_worker=True)
+    assert block_draft_is_causal(config) is False
+
+
+def test_dspark_export_leaves_mask_unresolved_without_matching_target(tmp_path):
+    path = _write_config(tmp_path, **_native_dspark_export())
+    config = get_config(path, trust_remote_code=False, is_draft_worker=True)
+    # An AutoModel filename is local to a repository. Standalone metadata
+    # remains readable, but another target cannot select this export's mask.
+    with pytest.raises(ValueError, match="is_causal or dflash_config.causal"):
+        block_draft_is_causal(config)
+    normalize_ergo_dspark_mask(Qwen3Config(num_hidden_layers=64), config)
+    with pytest.raises(ValueError, match="is_causal or dflash_config.causal"):
+        block_draft_is_causal(config)
+
+
+def test_ergo_pair_uses_causal_draft_attention(tmp_path):
+    from tokenspeed.runtime.engine.rank_setup import load_model_config
+    from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+
+    target_dir, draft_dir = tmp_path / "target", tmp_path / "draft"
+    target_dir.mkdir()
+    draft_dir.mkdir()
+    _write_config(
+        target_dir,
+        model_type="ergo",
+        architectures=["ErgoForCausalLM"],
+        num_hidden_layers=64,
+        global_attention_every_n_layers=4,
+        local_attention_window=512,
+        max_position_embeddings=2048,
+        rope_theta=1e6,
+    )
+    _write_config(draft_dir, **_native_dspark_export(), block_size=8)
+    args = ServerArgs(
+        model=str(target_dir),
+        speculative_algorithm="DSPARK",
+        speculative_draft_model_path=str(draft_dir),
+        attention_backend="triton",
+        kv_cache_dtype="bfloat16",
+        device="cpu",
+    )
+    args.mapping.rank = 0
+    target = load_model_config(args, str(target_dir), draft_of=None)
+    draft = load_model_config(args, str(draft_dir), draft_of=target)
+    attention = MHAConfig.generate(args, draft, is_draft=True)
+    assert attention.draft_block_causal
+    assert attention.speculative_num_draft_tokens == 8
+
+
+def test_dspark_explicit_mask_must_be_boolean(tmp_path):
+    path = _write_config(tmp_path, **_native_dspark_export(is_causal="false"))
+    config = get_config(path, trust_remote_code=False, is_draft_worker=True)
+    with pytest.raises(ValueError, match="boolean block mask"):
+        block_draft_is_causal(config)
 
 
 def test_dspark_archs_are_never_suffixed_with_nextn(tmp_path) -> None:
