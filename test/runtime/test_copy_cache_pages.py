@@ -273,6 +273,7 @@ class TestFinishTailHitCopyCudaTest:
         scheduler = ts.Scheduler(
             make_config(
                 prefix_cache_evict_policy="lru",
+                block_placement_policy="hole-first",
                 prefix_cache_gds_prefill_cost=None,
                 prefix_cache_gds_disk_block_costs=(),
                 evict_host_tail_checkpoints_first=False,
@@ -506,6 +507,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         try:
             scheduler_config = make_config(
                 prefix_cache_evict_policy="lru",
+                block_placement_policy="hole-first",
                 prefix_cache_gds_prefill_cost=None,
                 prefix_cache_gds_disk_block_costs=(),
                 evict_host_tail_checkpoints_first=False,

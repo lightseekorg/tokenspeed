@@ -6928,10 +6928,12 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
                                                      /*newly_cached=*/nullptr, /*session=*/nullptr);
             holes.push_back(std::move(pair[1]));
         }
-        holes.clear();
+        while (!holes.empty()) {
+            holes.pop_back();  // release in a fixed order; clear()'s destruction order is unspecified
+        }
         std::vector<BlockTable> later(2);
         ASSERT_TRUE(AdmitForTest(coordinator, later, /*num_tokens=*/12));
-        EXPECT_EQ(paged.BlockTablePageIds(later[0]), (std::vector<std::int32_t>{2, 4, 6, 8, 22, 24}));
+        EXPECT_EQ(paged.BlockTablePageIds(later[0]), (std::vector<std::int32_t>{24, 8, 22, 2, 4, 6}));
         EXPECT_EQ(single.BlockTablePageIds(later[1]), (std::vector<std::int32_t>{5, 6, 7, 8, 9, 10}));
         CacheFullBlocksForTest(coordinator, later, hashes);
         coordinator.Free(later);
@@ -6956,8 +6958,8 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
             continue;
         }
         ASSERT_TRUE(restore) << "a dense layout of the image needs eleven";
-        EXPECT_EQ(paged.BlockTablePageIds(restored[0]), (std::vector<std::int32_t>{1, 23, 24, 19, 20, 21, 22}));
-        EXPECT_EQ(single.BlockTablePageIds(restored[1]), (std::vector<std::int32_t>{9, 4, 8, 3, 7, 2, 6}));
+        EXPECT_EQ(paged.BlockTablePageIds(restored[0]), (std::vector<std::int32_t>{23, 5, 6, 19, 20, 3, 4}));
+        EXPECT_EQ(single.BlockTablePageIds(restored[1]), (std::vector<std::int32_t>{9, 1, 8, 11, 7, 4, 6}));
         EXPECT_TRUE(restore->new_page_ids[0].empty() && restore->new_page_ids[1].empty())
             << "the reserve fits the tails";
         EXPECT_EQ(coordinator.DeviceEvictions().restore.blocks, 16u) << "all the cache but page 0's old entries";
@@ -6975,7 +6977,7 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
             EXPECT_TRUE(restore->snapshot_pairs[g].key.content_hash.empty());
             EXPECT_EQ(restore->snapshot_pairs[g].destination, restored[g].Blocks()[6]);
         }
-        EXPECT_EQ(paged.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(0).Find(pool, Key(hashes[0], 0))), 2);
+        EXPECT_EQ(paged.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(0).Find(pool, Key(hashes[0], 0))), 24);
         EXPECT_EQ(single.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(1).Find(pool, Key(hashes[0], 1))), 5);
 
         // The ACK republishes every keyed row, as CompleteSnapshotRestore does.
@@ -6983,7 +6985,7 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
             coordinator.CacheDeviceBlock(row.destination, row.key, row.logical_block_index, row.boundary_kind,
                                          /*access_epoch=*/1);
         }
-        EXPECT_EQ(paged.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(0).Find(pool, Key(hashes[0], 0))), 2)
+        EXPECT_EQ(paged.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(0).Find(pool, Key(hashes[0], 0))), 24)
             << "the old entry stays the key's";
         EXPECT_EQ(single.ResolveCacheBlockId(*coordinator.GroupPrefixIndex(1).Find(pool, Key(hashes[0], 1))), 5);
         for (std::uint32_t g = 0; g < 2; ++g) {
@@ -17130,7 +17132,7 @@ TEST_F(ImageWriteBackTransactionTest, RestoreOnlyPlansPublishEachSegmentOnceAtIt
 // what either tier holds, with a checkpoint at a chunk end now and then --
 // published and evicted under pressure on a Device of 64 Full blocks, written
 // back to a Host of 48 (16 and 12 parents at four Full blocks per parent) by
-// each round's drain, the ACKs landing zero to three rounds late, out of order
+// each round's drain, the ACKs landing zero to five rounds late, out of order
 // and now and then twice, the dead entries collected every round, and now and
 // then eight tails without a checkpoint capping a session's own. A next turn
 // that resumed at a tail checkpoint on the Device marks it superseded once it
@@ -17346,7 +17348,7 @@ TEST_P(WriteBackRandomTest, TreeNodesLiveExactlyAsLongAsAnEntryOrAStore) {
                     << "round " << round;
             }
             acks.push_back(
-                Ack{.due = round + std::uniform_int_distribution<std::int32_t>(0, 3)(rng), .op_id = op->op_id});
+                Ack{.due = round + std::uniform_int_distribution<std::int32_t>(0, 5)(rng), .op_id = op->op_id});
         }
         coordinator.CollectDeadEntries();
         land(round, /*all=*/false);

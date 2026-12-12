@@ -614,6 +614,11 @@ class ServerArgs:
     # is the scheduler's default, 16 times the per-rank batch size.
     checkpoint_retention_requests: int | None = None
     prefix_cache_evict_policy: str = "lru"
+    # Device physical placement policy for eligible packed non-State cache
+    # groups (docs/design/cache-concepts.md): "hole-first" (default) fills the
+    # densest partial parent first; "request-aware" isolates concurrent
+    # requests on private parents for whole-parent reclamation.
+    block_placement_policy: str = "hole-first"
     prefix_cache_gds_prefill_cost: list[float] | None = None
     prefix_cache_gds_disk_read_cost: list[float] | None = None
     # Checkpoints within this many later requests of the newest on their
@@ -4050,6 +4055,11 @@ class ServerArgs:
                     "--prefill-scheduling-policy cannot be combined with "
                     "--enable-short-prefill-first; choose one prefill policy"
                 )
+        _require_choice(
+            "--block-placement-policy",
+            self.block_placement_policy,
+            ("hole-first", "request-aware"),
+        )
         if self.short_prefill_aging not in _SHORT_PREFILL_AGING_MODES:
             raise ValueError(
                 f"Unknown --short-prefill-aging: {self.short_prefill_aging!r}"
@@ -4647,6 +4657,17 @@ class ServerArgs:
             help="Prefix-cache retention policy. GDS jointly manages Device and "
             "Host retention and requires State cache groups, prefix caching and "
             "explicit prefill cost D E. Disk keeps its existing replacement policy.",
+        )
+        parser.add_argument(
+            "--block-placement-policy",
+            choices=("hole-first", "request-aware"),
+            default=ServerArgs.block_placement_policy,
+            help="Device physical block placement policy for eligible packed "
+            "non-State cache groups: hole-first (default) fills the densest "
+            "compatible partial parent first; request-aware prefers the "
+            "request's private parent and opens an empty parent before "
+            "filling holes while empty parents remain above the admission "
+            "reserve. See docs/design/cache-concepts.md.",
         )
         parser.add_argument(
             "--prefix-cache-gds-prefill-cost",

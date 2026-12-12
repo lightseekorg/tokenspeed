@@ -108,6 +108,8 @@ public:
     bool UsesGds() const { return store_.UsesGds(); }
     std::size_t NumStateGroups() const { return store_.NumStateGroups(); }
     void ConfigureEviction(PrefixCacheEvictionConfig config) { store_.ConfigureEviction(std::move(config)); }
+    void ConfigureBlockPlacement(BlockPlacementPolicy policy) { store_.ConfigureBlockPlacement(policy); }
+    BlockPlacementPolicy PlacementPolicy() const noexcept { return store_.PlacementPolicy(); }
     struct RecoveryMetadata {
         BoundaryTree::Hold boundary;
         CheckpointTree::MetadataHold checkpoint;

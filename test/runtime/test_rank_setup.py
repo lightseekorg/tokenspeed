@@ -340,6 +340,7 @@ def test_config_builder_refuses_conflicting_prefill_selectors(policy):
 def test_make_config_requires_and_maps_the_host_write_policy():
     fields = dict(
         prefix_cache_evict_policy="lru",
+        block_placement_policy="hole-first",
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
         evict_host_tail_checkpoints_first=False,
@@ -372,6 +373,110 @@ def test_make_config_requires_and_maps_the_host_write_policy():
     # Mapped as given: the scheduler, not make_config, decides what it runs.
     cfg = make_config(**fields, host_write_policy="write_back")
     assert cfg.host_write_policy == policy.WriteBack
+
+
+def test_make_config_requires_and_maps_block_placement_policy():
+    fields = dict(
+        prefix_cache_evict_policy="lru",
+        prefix_cache_gds_prefill_cost=None,
+        prefix_cache_gds_disk_block_costs=(),
+        evict_host_tail_checkpoints_first=False,
+        num_device_pages=32,
+        max_scheduled_tokens=64,
+        max_batch_size=8,
+        max_resident_requests=8,
+        prefix_granularity=2,
+        num_host_pages=0,
+        disable_l2_cache=True,
+        enable_l3_storage=False,
+        role="fused",
+        num_snapshot_pages=1,
+        host_group_packing=(),
+        max_retracted_requests=0,
+        storage_config=None,
+        num_disk_pages=0,
+        disk_config=None,
+        host_write_policy="write_through",
+        prefill_decode_interval=0,
+        prefill_decode_min_interval=0,
+        max_consecutive_prefill_rounds=0,
+        prefill_interval_min_decoding=0,
+    )
+    with pytest.raises(TypeError, match="block_placement_policy"):
+        make_config(**fields)
+    with pytest.raises(ValueError, match="block_placement_policy"):
+        make_config(**fields, block_placement_policy="invalid")
+    policy = ts.SchedulerConfig.BlockPlacementPolicy
+    cfg_hole = make_config(**fields, block_placement_policy="hole-first")
+    assert cfg_hole.block_placement_policy == policy.HoleFirst
+    cfg_ra = make_config(**fields, block_placement_policy="request-aware")
+    assert cfg_ra.block_placement_policy == policy.RequestAware
+
+
+@pytest.mark.parametrize("policy", [None, "hole-first", "request-aware"])
+def test_block_placement_policy_controls_real_scheduler_placement(policy):
+    flags = [
+        "--model",
+        "x",
+        "--max-num-seqs",
+        "8",
+        "--chunked-prefill-size",
+        "64",
+        "--disable-kvstore",
+    ]
+    if policy is not None:
+        flags += ["--block-placement-policy", policy]
+    args = prepare_server_args(flags)
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    expected_enum = (
+        ts.SchedulerConfig.BlockPlacementPolicy.RequestAware
+        if policy == "request-aware"
+        else ts.SchedulerConfig.BlockPlacementPolicy.HoleFirst
+    )
+    assert cfg.block_placement_policy == expected_enum
+    packing = 6
+    cfg.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="full",
+            block_granularity=16,
+            total_pages=64 * packing,
+            cache_blocks_per_lcm_block=packing,
+            attn_kind=ts.AttnKind.Full,
+            transfer_policy=ts.CacheTransferPolicy.FullSuffix,
+        ),
+        ts.CacheGroupConfig(
+            group_id="state",
+            block_granularity=0,
+            total_pages=64,
+            cache_blocks_per_lcm_block=1,
+            attn_kind=ts.AttnKind.State,
+            transfer_policy=ts.CacheTransferPolicy.LatestSnapshot,
+        ),
+    ]
+    scheduler = ts.Scheduler(cfg)
+    requests = []
+    for request_id, tokens in [
+        ("r1", list(range(1, 17))),
+        ("r2", list(range(101, 117))),
+    ]:
+        request = ts.RequestSpec()
+        request.request_id = request_id
+        request.tokens = tokens
+        request.max_new_tokens = 1
+        requests.append(request)
+    scheduler.submit_requests(requests)
+    plan = scheduler.next_execution_plan()
+    forward = plan.forward[0]
+    assert list(forward.request_ids) == ["r1", "r2"]
+    full_tables = dict(forward.block_tables)["full"]
+    r1_parents = {(page - 1) // packing + 1 for page in full_tables[0] if page > 0}
+    r2_parents = {(page - 1) // packing + 1 for page in full_tables[1] if page > 0}
+    assert len(r1_parents) == 1
+    assert len(r2_parents) == 1
+    if policy == "request-aware":
+        assert r1_parents.isdisjoint(r2_parents)
+    else:
+        assert r1_parents == r2_parents
 
 
 def test_the_prefill_decode_interval_reaches_the_scheduler():
@@ -1331,6 +1436,7 @@ def test_the_prefill_chunk_yield_is_refused_where_it_cannot_run(flags, match):
 def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
     fields = dict(
         prefix_cache_evict_policy="lru",
+        block_placement_policy="hole-first",
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
         evict_host_tail_checkpoints_first=False,

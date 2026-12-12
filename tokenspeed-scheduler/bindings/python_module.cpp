@@ -210,6 +210,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .value("Early", tokenspeed::SchedulerConfig::DecodeAllocationPolicy::kEarly)
         .value("Deferred", tokenspeed::SchedulerConfig::DecodeAllocationPolicy::kDeferred);
 
+    nb::enum_<tokenspeed::BlockPlacementPolicy>(scheduler_config, "BlockPlacementPolicy")
+        .value("HoleFirst", tokenspeed::BlockPlacementPolicy::kHoleFirst)
+        .value("RequestAware", tokenspeed::BlockPlacementPolicy::kRequestAware);
+
     nb::enum_<tokenspeed::AttnKind>(m, "AttnKind")
         .value("Full", tokenspeed::AttnKind::kFull)
         .value("SlidingWindow", tokenspeed::AttnKind::kSlidingWindow)
@@ -327,7 +331,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         // (unbounded by default; positive while the yield is on).
         .def_rw("prefill_chunk_yield_tokens", &tokenspeed::SchedulerConfig::prefill_chunk_yield_tokens)
         .def_rw("prefill_chunk_yield_max_rounds", &tokenspeed::SchedulerConfig::prefill_chunk_yield_max_rounds)
-        .def_rw("max_remote_admissions_per_round", &tokenspeed::SchedulerConfig::max_remote_admissions_per_round);
+        .def_rw("max_remote_admissions_per_round", &tokenspeed::SchedulerConfig::max_remote_admissions_per_round)
+        .def_rw("block_placement_policy", &tokenspeed::SchedulerConfig::block_placement_policy);
 
     // The config-only sizing model. Python builds it from a SchedulerConfig
     // whose page counts are still zero, sizes the pool from its answers, and
