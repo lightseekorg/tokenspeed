@@ -8,7 +8,7 @@ triggers:
   - manual
 runner:
   labels:
-    - amd-mi355-8gpu
+    - amd-mi35x-8gpu-test
 env:
   CI: "true"
   KIMI_K31_GATEWAY_TOKENIZER: /cache/huggingface/kimi-k3.1-gateway-tokenizer
