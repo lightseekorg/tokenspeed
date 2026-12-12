@@ -354,7 +354,7 @@ def votes_with_subgroup_mask(cycle: list[str]) -> bool:
     """
     text = "\n".join(cycle)
     return (
-        len(re.findall(r"v_cmp_ne_u32_e64 s\[\d+:\d+\], 0, v\d+", text)) == 1
+        len(re.findall(r"v_cmp_ne_u32_e64 (?:s\[\d+:\d+\]|vcc), 0, v\d+", text)) == 1
         and re.search(r"_dpp|v_readlane|v_readfirstlane|s_barrier|\bds_", text) is None
     )
 

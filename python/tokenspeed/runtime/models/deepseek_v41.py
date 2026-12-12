@@ -1319,7 +1319,8 @@ def prepare_v41_all_reduce_buffers(
         state = backend.iris.state(group, dtype)
         # The decode all-reduces and their fused mHC post take the Lamport
         # two-shot (TP4 CDNA4): it beat the producer pull at every decode
-        # size, with the same sums.
+        # size. It sums in the two-shot pull's FP32 order, (r0 + r1) +
+        # (r2 + r3); the one-shot pull below 160 KiB summed in rank order.
         if state is not None and state.lamport_two_shot_supported(len(group), dtype):
             state.enable_lamport_two_shot(producer_direct_numel)
     if prepared:

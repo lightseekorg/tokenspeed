@@ -474,8 +474,10 @@ def supports_all_reduce_mhc_post(x: torch.Tensor, group: Group) -> bool:
     """Select all_reduce_mhc_post before scheduling the producer's all-reduce.
 
     ``x`` describes the producer's anticipated [T, H] output. When this
-    returns True, the producer writes into ``acquire_all_reduce_outputs``
-    memory and leaves the reduction to its consumer's ``all_reduce_mhc_post``.
+    returns True, the producer leaves the reduction to its consumer's
+    ``all_reduce_mhc_post``. Its output may be in ``acquire_all_reduce_outputs``
+    memory (the prepared reduction) or in ordinary memory, optionally with an
+    ``addend`` (a reduction that reads the partial locally).
     """
     return get_global_backend().supports_all_reduce_mhc_post(x, group)
 

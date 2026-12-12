@@ -382,8 +382,9 @@ class CommBackend(ABC):
         """Whether ``all_reduce_mhc_post`` fuses a producer output shaped like ``x``.
 
         Selects fusion before the producer runs: ``x`` describes the
-        anticipated [T, H] BF16 output in producer-direct memory. Depends on
-        the spec, the group and prepared state only, so every rank agrees.
+        anticipated [T, H] BF16 output, in producer-direct or ordinary memory.
+        Depends on the spec, the group and prepared state only, so every rank
+        agrees.
         """
         return False
 

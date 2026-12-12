@@ -480,6 +480,8 @@ class IrisAllReduce:
         if use_lamport:
             self.lamport.run(self.producer.data, output)
         elif self.lamport_two_shot is not None and self.lamport_two_shot.can_run(numel):
+            # FP32 (r0 + r1) + (r2 + r3) at TP4, as the two-shot pull sums;
+            # the one-shot pull it replaces at small sizes sums in rank order.
             self.lamport_two_shot.run(self.producer.data, output, numel, None, None)
         else:
             self.producer_pull.run(output)

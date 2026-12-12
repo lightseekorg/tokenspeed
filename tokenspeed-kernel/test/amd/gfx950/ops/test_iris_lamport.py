@@ -180,13 +180,23 @@ def test_lamport_buffer_polling_codegen(rank, fused_moe, tmp_path):
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
 
 
+@pytest.mark.parametrize(
+    "fused",
+    (None, (False, True), (True, False), (True, True)),
+    ids=("plain", "mhc", "addend", "addend-mhc"),
+)
 @pytest.mark.parametrize("world_size", (4, 8))
-def test_lamport_two_shot_polling_codegen(world_size, tmp_path):
-    """Both two-shot exchanges must reread every peer mailbox per retry."""
+def test_lamport_two_shot_polling_codegen(world_size, fused, tmp_path):
+    """Both two-shot exchanges must reread every peer mailbox per retry.
+
+    The fused variants keep their prefetched mHC operands live across the
+    waits, so each compiled variant is checked.
+    """
     from tokenspeed_kernel._triton import gluon, triton
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         iris_arch_policy,
         iris_lamport_twoshot_bf16_allreduce,
+        iris_lamport_twoshot_bf16_allreduce_fused,
     )
 
     fn = iris_lamport_twoshot_bf16_allreduce
@@ -198,6 +208,18 @@ def test_lamport_two_shot_polling_codegen(world_size, tmp_path):
         "regions": ("i64",) * world_size,
         "total_elements": "i32",
     }
+    constexprs = {}
+    if fused is not None:
+        fn = iris_lamport_twoshot_bf16_allreduce_fused
+        signature.update(
+            addend_ptr="*bf16", residual_ptr="*bf16", post_ptr="*fp32", comb_ptr="*fp32"
+        )
+        has_addend, mhc_post = fused
+        constexprs = {
+            "HAS_ADDEND": has_addend,
+            "MHC_POST": mhc_post,
+            "HIDDEN": 5120 if mhc_post else 128,
+        }
     attrs = {}
     for index, name in enumerate(fn.arg_names):
         if name == "regions":
@@ -217,6 +239,7 @@ def test_lamport_two_shot_polling_codegen(world_size, tmp_path):
             "PEER_SIGNAL_STORE_CACHE": iris_arch_policy(
                 ArchVersion(9, 5)
             ).peer_signal_store,
+            **constexprs,
         },
         attrs=attrs,
     )
@@ -577,7 +600,7 @@ def test_lamport_two_shot_capacity_and_admission():
 
 
 def _check_lamport_two_shot(rank, device):
-    """The two-shot sums equal the ascending-rank FP32 order; fused = unfused."""
+    """The two-shot sums in FP32 as (r0 + r1) + (r2 + r3); fused = unfused."""
     from tokenspeed_kernel.ops.communication._iris import (
         HEAP_HEADROOM_BYTES,
         MIN_HEAP_BYTES,
@@ -608,9 +631,15 @@ def _check_lamport_two_shot(rank, device):
     state.enable_lamport_two_shot(capacity)
     two_shot = state.lamport_two_shot
     assert two_shot.max_numel == capacity
-    # A second call keeps the prepared state.
+    # A second call keeps the prepared state, but cannot grow it.
     state.enable_lamport_two_shot(capacity)
     assert state.lamport_two_shot is two_shot
+    with pytest.raises(RuntimeError, match="below this capacity"):
+        state.enable_lamport_two_shot(capacity + 4 * two_shot.TILE)
+    assert two_shot.can_run(4 * two_shot.TILE) and two_shot.can_run(capacity)
+    assert not two_shot.can_run(0)
+    assert not two_shot.can_run(capacity - 4 * two_shot.TILE + 1)
+    assert not two_shot.can_run(capacity + 4 * two_shot.TILE)
 
     def check(rows):
         generator = torch.Generator().manual_seed(100 + rows)
@@ -620,11 +649,10 @@ def _check_lamport_two_shot(rank, device):
         comb = torch.rand(rows, 4, 4, generator=generator)
         residual, post, comb = residual.to(device), post.to(device), comb.to(device)
         routed, shared = partials[rank].to(device).unbind()
-        expected = partials[0, 0].float()
-        expected_add = (partials[0, 0] + partials[0, 1]).float()
-        for peer in range(1, 4):
-            expected += partials[peer, 0].float()
-            expected_add += (partials[peer, 0] + partials[peer, 1]).float()
+        terms = partials[:, 0].float()
+        expected = (terms[0] + terms[1]) + (terms[2] + terms[3])
+        terms = (partials[:, 0] + partials[:, 1]).float()
+        expected_add = (terms[0] + terms[1]) + (terms[2] + terms[3])
         (tensor,) = state.acquire_outputs(((rows, width),))
         assert state.lamport_mhc_post_serves((rows, width))
 
@@ -665,6 +693,22 @@ def _check_lamport_two_shot(rank, device):
             check(rows)
     assert not state.lamport_mhc_post_serves((41, width))
     assert not state.lamport_mhc_post_serves((40, width + 64))
+    # Operands outside the fused layout are refused before any launch.
+    rows = 3
+    partial = torch.zeros(rows, width, dtype=torch.bfloat16, device=device)
+    residual = torch.zeros(rows, 4, width, dtype=torch.bfloat16, device=device)
+    post = torch.zeros(rows, 4, device=device)
+    comb = torch.zeros(rows, 4, 4, device=device)
+    for operands in (
+        (partial, None, residual, post.double(), comb),
+        (partial, partial[:, :128], residual, post, comb),
+        (partial, partial.float(), residual, post, comb),
+        (partial, None, residual[:, :2], post, comb),
+        (partial.float(), None, residual, post, comb),
+    ):
+        assert not state.can_reduce_mhc_post_local(*operands)
+        with pytest.raises(RuntimeError, match="cannot fuse"):
+            state.all_reduce_mhc_post_local(*operands)
 
 
 def _lamport_two_shot_worker(rank, port):
