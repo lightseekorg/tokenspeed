@@ -906,12 +906,10 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         moe_source_rows=(),
         runtime_states=None,
         _mega_moe_live_requests=live_requests,
-        moe_source_rows=(),
         device="cuda",
         config=SimpleNamespace(
             spec_algo="DFLASH", max_req_pool_size=21, spec_draft_tree=False
         ),
-        runtime_states=None,
         attn_backend=SimpleNamespace(
             commit_state_after_acceptance=lambda lengths, **kwargs: accepted_lengths.append(
                 lengths.clone()
