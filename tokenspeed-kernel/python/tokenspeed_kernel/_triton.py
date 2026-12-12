@@ -188,10 +188,8 @@ def redirect_triton_to_tokenspeed_triton():
     try:
         yield
     finally:
-        try:
+        with contextlib.suppress(ValueError):
             sys.meta_path.remove(finder)
-        except ValueError:
-            pass
         for name in list(sys.modules):
             if (
                 name == _TRITON_SRC or name.startswith(_TRITON_SRC + ".")

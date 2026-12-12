@@ -14,6 +14,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
 from __future__ import annotations
 
 from typing import Literal
@@ -25,22 +26,22 @@ from tokenspeed_kernel.signature import dense_format_signature
 
 __all__ = [
     "dequantize_fp8_block",
-    "quantize_fp8",
     "output_fp8_quant_pack",
-    "try_output_fp8_quant_pack",
+    "plan_rmsnorm_quantize_fp8_group32",
+    "quantize_fp8",
     "quantize_fp8_with_gate",
     "quantize_fp8_with_scale",
-    "rmsnorm_quantize_fp8",
-    "silu_and_mul_quantize_fp8",
+    "quantize_mxfp4",
     "quantize_mxfp8",
     "quantize_nvfp4",
-    "quantize_mxfp4",
     "rmsnorm_mxfp4_quant",
     "rmsnorm_nvfp4_quant",
-    "plan_rmsnorm_quantize_fp8_group32",
+    "rmsnorm_quantize_fp8",
     "rmsnorm_quantize_fp8_group32",
-    "silu_and_mul_quantize_fp8_group128",
+    "silu_and_mul_quantize_fp8",
     "silu_and_mul_quantize_fp8_group32",
+    "silu_and_mul_quantize_fp8_group128",
+    "try_output_fp8_quant_pack",
 ]
 
 
@@ -981,11 +982,11 @@ def rmsnorm_nvfp4_quant(
 
 
 # Backend registration (side-effect imports).
-import tokenspeed_kernel.ops.quantization.ascend  # noqa: E402,F401
-import tokenspeed_kernel.ops.quantization.cute_dsl  # noqa: E402,F401
-import tokenspeed_kernel.ops.quantization.flashinfer  # noqa: E402,F401
-import tokenspeed_kernel.ops.quantization.gluon  # noqa: E402,F401
-import tokenspeed_kernel.ops.quantization.triton  # noqa: E402,F401
+import tokenspeed_kernel.ops.quantization.ascend  # noqa: E402
+import tokenspeed_kernel.ops.quantization.cute_dsl  # noqa: E402
+import tokenspeed_kernel.ops.quantization.flashinfer  # noqa: E402
+import tokenspeed_kernel.ops.quantization.gluon  # noqa: E402
+import tokenspeed_kernel.ops.quantization.triton  # noqa: E402
 import tokenspeed_kernel.ops.quantization.trtllm  # noqa: E402,F401
 from tokenspeed_kernel.ops.quantization.triton import (  # noqa: E402
     triton_rmsnorm_quantize_fp8,

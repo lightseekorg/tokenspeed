@@ -51,26 +51,26 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signature
 
 __all__ = [
+    "triton_eagle_harness_draft_depth_update",
+    "triton_eagle_harness_policy_begin_round",
+    "triton_eagle_harness_policy_decide_chain",
+    "triton_eagle_harness_policy_decide_tree",
+    "triton_eagle_harness_policy_load",
+    "triton_eagle_harness_policy_select_verify",
+    "triton_eagle_harness_publish_draft_q",
+    "triton_eagle_harness_residual_sample",
+    "triton_eagle_harness_sample_children",
+    "triton_eagle_harness_stable_topk_desc",
+    "triton_eagle_harness_tree_reject_sample",
     "triton_eagle_harness_update_node_data",
     "triton_eagle_harness_work_deltas",
-    "triton_eagle_harness_draft_depth_update",
-    "triton_eagle_harness_stable_topk_desc",
     "triton_eagle_harness_write_verify_tree",
-    "triton_eagle_harness_policy_load",
-    "triton_eagle_harness_policy_begin_round",
-    "triton_eagle_harness_policy_decide_tree",
-    "triton_eagle_harness_policy_decide_chain",
-    "triton_eagle_harness_policy_select_verify",
-    "triton_eagle_harness_sample_children",
-    "triton_eagle_harness_tree_reject_sample",
-    "triton_eagle_harness_residual_sample",
-    "triton_eagle_harness_publish_draft_q",
 ]
 
 _PORTABLE = CapabilityRequirement(vendors=frozenset({"nvidia", "amd"}))
 _AMD = CapabilityRequirement(vendors=frozenset({"amd"}))
 # One IEEE rounding per operation (no FMA contraction): reproducible bits.
-_EXACT = dict(enable_fp_fusion=False)
+_EXACT = {"enable_fp_fusion": False}
 # Rows the work deltas sum over (a graph's padded batch).
 _MAX_BATCH_SIZE = 512
 

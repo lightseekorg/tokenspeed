@@ -887,7 +887,7 @@ def nextn_input_rmsnorm(
     if enorm_weight.shape != (hidden_size,) or hnorm_weight.shape != (hidden_size,):
         raise ValueError(f"the norm weights must be [{hidden_size}]")
     if not (
-        0 <= column_start and 0 < width and column_start + width <= 2 * hidden_size
+        column_start >= 0 and width > 0 and column_start + width <= 2 * hidden_size
     ):
         raise ValueError(
             f"window [{column_start}, {column_start + width}) is outside "
@@ -2082,8 +2082,8 @@ __all__ = [
     "fused_qk_rmsnorm_rope",
     "grouped_gemma_rmsnorm",
     "nvfp4_copy_supported",
-    "rmsnorm",
     "qk_rmsnorm",
+    "rmsnorm",
     "rmsnorm_fused_parallel",
     "triton_gated_rmsnorm",
 ]

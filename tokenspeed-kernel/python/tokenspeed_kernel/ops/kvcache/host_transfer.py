@@ -184,7 +184,7 @@ class BlockTransferBatch:
         norm_host: list[np.ndarray] = []
         counts: list[int] = []
         total = 0
-        for device_ids, host_ids in zip(device_groups, host_groups):
+        for device_ids, host_ids in zip(device_groups, host_groups, strict=True):
             d_arr = np.asarray(device_ids, dtype=np.int64)
             h_arr = np.asarray(host_ids, dtype=np.int64)
             if d_arr.ndim != 1 or h_arr.ndim != 1 or d_arr.shape != h_arr.shape:
@@ -217,11 +217,11 @@ class BlockTransferBatch:
     def __iter__(self) -> Iterator[tuple[int, int, int]]:
         """Yields ``(group, device_block, host_block)`` rows in group order."""
         for group_index, (device_ids, host_ids) in enumerate(
-            zip(self.device_groups, self.host_groups)
+            zip(self.device_groups, self.host_groups, strict=True)
         ):
             if device_ids.size == 0:
                 continue
-            for d_id, h_id in zip(device_ids.tolist(), host_ids.tolist()):
+            for d_id, h_id in zip(device_ids.tolist(), host_ids.tolist(), strict=True):
                 yield (group_index, d_id, h_id)
 
     def __eq__(self, other: object) -> bool:
@@ -234,6 +234,7 @@ class BlockTransferBatch:
                     self.host_groups,
                     other.device_groups,
                     other.host_groups,
+                    strict=True,
                 )
             )
         if isinstance(other, (list, tuple)):
@@ -243,7 +244,7 @@ class BlockTransferBatch:
         return NotImplemented
 
 
-class _MappedHostUnavailable(RuntimeError):
+class _MappedHostUnavailable(RuntimeError):  # noqa: N818
     pass
 
 
@@ -912,7 +913,7 @@ class HostTransferWorkspace:
         offset = 0
         group_offsets: list[int] = [0]
         for group_index, (device_ids, host_ids) in enumerate(
-            zip(transfers.device_groups, transfers.host_groups)
+            zip(transfers.device_groups, transfers.host_groups, strict=True)
         ):
             count = int(device_ids.size)
             if count:

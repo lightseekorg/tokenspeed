@@ -53,8 +53,9 @@ Every rank must construct in lockstep: the mailbox rendezvous is collective.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import ClassVar, Protocol
 
 import torch
 import torch.distributed as dist
@@ -166,8 +167,8 @@ def _decline(reason: str) -> None:
     if reason not in _DECLINED:
         _DECLINED.add(reason)
         logger.info(
-            f"Kimi-K3 down mailbox unavailable ({reason!s}); the projection stays "
-            "replicated",
+            "Kimi-K3 down mailbox unavailable (%s); the projection stays replicated",
+            reason,
         )
     return None
 
@@ -361,10 +362,10 @@ def _wide_producer(
 class KimiK3LatentDownOp:
     """Project hidden states to the latent through a multicast column shard."""
 
-    _pools: dict[tuple, _MailboxSlot] = {}
-    _verdicts: dict[tuple, bool] = {}
-    _ceilings: dict[tuple, bool] = {}
-    _reasons: dict[tuple, str] = {}
+    _pools: ClassVar[dict[tuple, _MailboxSlot]] = {}
+    _verdicts: ClassVar[dict[tuple, bool]] = {}
+    _ceilings: ClassVar[dict[tuple, bool]] = {}
+    _reasons: ClassVar[dict[tuple, str]] = {}
 
     def __init__(
         self, slot: _MailboxSlot, shard_dim: int, rank: int, max_m: int
@@ -478,7 +479,7 @@ class KimiK3LatentDownOp:
         max_m: int,
         publish_gemm: Callable[..., torch.Tensor] | None,
         rank_major: bool,
-    ) -> "KimiK3LatentDownOp | None":
+    ) -> KimiK3LatentDownOp | None:
         """Bind this layer to a pooled mailbox, or return None if unsupported.
 
         Args:
@@ -706,7 +707,7 @@ class KimiK3LatentDownOp:
         publish_gemm: Callable[..., torch.Tensor] | None,
         rank_major: bool,
     ) -> _MailboxSlot | None:
-        from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (  # noqa: E501
+        from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_multicast_latent_down_gemm import (
             FusedMulticastLatentDownGemmKernel,
         )
         from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.lamport_copy import (
@@ -751,7 +752,7 @@ class KimiK3LatentDownOp:
                 publish_gemm=publish_gemm,
                 rank_major=rank_major,
             )
-            gemm_by_m.update({m: wide for m in range(fused_rows + 1, max_m + 1)})
+            gemm_by_m.update(dict.fromkeys(range(fused_rows + 1, max_m + 1), wide))
         gathers: dict[tuple[int, int], _Gather] = {}
         gather_by_m: dict[int, _Gather] = {}
         # The Lamport gathers read interleaved rows; a rank-major slot's consumers read it themselves.

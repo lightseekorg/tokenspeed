@@ -17,6 +17,8 @@
 
 """FlashInfer sampling kernels."""
 
+import contextlib
+
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import error_fn
 
@@ -30,7 +32,7 @@ top_p_renorm_prob = error_fn
 top_p_renorm_probs = error_fn
 
 if current_platform().is_nvidia:
-    try:
+    with contextlib.suppress(ImportError):
         from flashinfer.sampling import (
             min_p_sampling_from_probs,
             top_k_renorm_prob,
@@ -39,16 +41,12 @@ if current_platform().is_nvidia:
             top_p_renorm_prob,
             top_p_renorm_probs,
         )
-    except ImportError:
-        pass
 
-    try:
+    with contextlib.suppress(ImportError):
         from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import (
             softmax,
             softmax_batch_invariant,
         )
-    except ImportError:
-        pass
 
 __all__ = [
     "min_p_sampling_from_probs",

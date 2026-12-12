@@ -150,8 +150,9 @@ def install_cute_dsl_hooks(monitor: CompileMonitor) -> CuteDslHooks | None:
     unsupported = _unsupported_change()
     if unsupported is not None:
         logger.warning(
-            f"CuTe DSL compilations are not monitored: {unsupported} in this "
-            "cutlass-dsl; update tokenspeed_kernel.compile_monitor.cute_dsl"
+            "CuTe DSL compilations are not monitored: %s in this "
+            "cutlass-dsl; update tokenspeed_kernel.compile_monitor.cute_dsl",
+            unsupported,
         )
         return None
     hooks = CuteDslHooks(monitor)
@@ -203,7 +204,7 @@ def _specialization(
     rendered: dict[str, str] = {}
     constexprs: dict[str, Any] = {}
     for index, (name, value) in enumerate(
-        (*zip(positional, args), *kwonlyargs.items())
+        (*zip(positional, args, strict=False), *kwonlyargs.items())
     ):
         if index == 0 and name == "self":
             rendered[name] = type(value).__qualname__
@@ -213,7 +214,9 @@ def _specialization(
         rendered[name] = _render(value, compile_time)
         _collect(name, value, compile_time, constexprs)
     cells = {}
-    for name, cell in zip(func.__code__.co_freevars, func.__closure__ or ()):
+    for name, cell in zip(
+        func.__code__.co_freevars, func.__closure__ or (), strict=False
+    ):
         try:
             cells[name] = cell.cell_contents
         except ValueError:  # A closure variable not assigned yet.
@@ -268,11 +271,13 @@ def _render(value: Any, compile_time: bool) -> str:
     if isinstance(value, Tensor):
         shape = ",".join(
             "?" if dynamic else str(dim)
-            for dim, dynamic in zip(value.shape, value.dynamic_shapes_mask)
+            for dim, dynamic in zip(value.shape, value.dynamic_shapes_mask, strict=True)
         )
         stride = ",".join(
             "?" if dynamic else str(step)
-            for step, dynamic in zip(value.stride, value.dynamic_strides_mask)
+            for step, dynamic in zip(
+                value.stride, value.dynamic_strides_mask, strict=True
+            )
         )
         return (
             f"{value.element_type.__name__}({shape}):({stride})@{value.memspace.name}"
@@ -302,12 +307,12 @@ def _collect(
     """Add the compile-time numbers in ``value`` to ``constexprs``."""
     if isinstance(value, Tensor):
         for axis, (dim, dynamic) in enumerate(
-            zip(value.shape, value.dynamic_shapes_mask)
+            zip(value.shape, value.dynamic_shapes_mask, strict=True)
         ):
             if not dynamic:
                 constexprs[f"{name}.shape[{axis}]"] = dim
         for axis, (step, dynamic) in enumerate(
-            zip(value.stride, value.dynamic_strides_mask)
+            zip(value.stride, value.dynamic_strides_mask, strict=True)
         ):
             if not dynamic:
                 constexprs[f"{name}.stride[{axis}]"] = step

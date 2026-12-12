@@ -17,6 +17,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
 from __future__ import annotations
 
 import torch
@@ -158,6 +159,6 @@ if _IS_NVIDIA:
         )
 
     __all__ = [
-        "trtllm_fp8_token_group_128",
         "trtllm_fp8_token",
+        "trtllm_fp8_token_group_128",
     ]

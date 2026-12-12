@@ -89,7 +89,7 @@ class Reg(enum.IntEnum):
     PTR8 = 24
 
 
-def _ref(v: "int | Reg") -> int:
+def _ref(v: int | Reg) -> int:
     """Encode an immediate or a register reference into a descriptor field.
 
     Register refs carry the ``2^62`` flag bit with the slot in the low bits;
@@ -156,7 +156,7 @@ class PrepTape:
             raise RuntimeError("tape already finalized")
         self._stages.append([])
 
-    def fill(self, dst: torch.Tensor, n: "int | Reg", value: "int | Reg") -> None:
+    def fill(self, dst: torch.Tensor, n: int | Reg, value: int | Reg) -> None:
         """``dst[0:n] = value``."""
         self._row(_OP_FILL, _check(dst, "dst"), None, None, n, 0, 0, value)
 
@@ -164,8 +164,8 @@ class PrepTape:
         self,
         dst: torch.Tensor,
         src: torch.Tensor,
-        n: "int | Reg",
-        src_offset: "int | Reg" = 0,
+        n: int | Reg,
+        src_offset: int | Reg = 0,
     ) -> None:
         """``dst[0:n] = src[src_offset : src_offset + n]``."""
         self._row(
@@ -184,7 +184,7 @@ class PrepTape:
         dst: torch.Tensor,
         src: torch.Tensor,
         idx: torch.Tensor,
-        n: "int | Reg",
+        n: int | Reg,
         oob_value: int = -1,
     ) -> None:
         """``dst[i] = src[idx[i]]`` for ``i < n``; ``idx[i] < 0`` writes
@@ -204,8 +204,8 @@ class PrepTape:
         self,
         dst: torch.Tensor,
         src: torch.Tensor,
-        rows: "int | Reg",
-        src_cols: "int | Reg",
+        rows: int | Reg,
+        src_cols: int | Reg,
         pad_value: int = -1,
     ) -> None:
         """Row-wise copy with column padding: ``dst[r, :src_cols] = src[r]``,
@@ -228,9 +228,9 @@ class PrepTape:
     def filltail(
         self,
         dst: torch.Tensor,
-        live: "int | Reg",
-        total: "int | Reg",
-        value: "int | Reg",
+        live: int | Reg,
+        total: int | Reg,
+        value: int | Reg,
     ) -> None:
         """``dst[live:total] = value`` (padding rows). Accepts int64 ``dst``:
         graph input buffers that index a pool are 64-bit."""
@@ -243,8 +243,8 @@ class PrepTape:
         state_in: torch.Tensor,
         state_out: torch.Tensor,
         rows_ptr: Reg,
-        bs: "int | Reg",
-        row_stride: "int | Reg",
+        bs: int | Reg,
+        row_stride: int | Reg,
     ) -> None:
         """Decode state paging over one group's two-slot block table:
         ``state_in[i] = rows[i, 0] if rows[i, 0] > 0 else rows[i, 1]`` and

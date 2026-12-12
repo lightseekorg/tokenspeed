@@ -191,8 +191,10 @@ class _Cache:
             self.keyed += 1
             self.hits += int(hit)
         logger.debug(
-            f"CuTe DSL compile cache {'hit' if hit else 'miss'}: "
-            f"{bound.arguments['function_name']} {key}"
+            "CuTe DSL compile cache %s: %s %s",
+            "hit" if hit else "miss",
+            bound.arguments["function_name"],
+            key,
         )
         return result
 
@@ -217,8 +219,9 @@ class _Cache:
         if tvm_ffi_spec is None:
             # Left uncached, as cute.compile asked: its key could never repeat.
             logger.debug(
-                f"CuTe DSL compile cache skips {call['function_name']}: its "
-                "TVM-FFI spec names process addresses"
+                "CuTe DSL compile cache skips %s: its "
+                "TVM-FFI spec names process addresses",
+                call["function_name"],
             )
             return None
         key = cute_compile_cache_key(
@@ -288,8 +291,9 @@ def install_cute_compile_cache() -> bool:
         reason = _prepare_cache_dir()
     if reason is not None:
         logger.warning(
-            f"CuTe DSL compile cache off: {reason}; cute.compile compiles "
-            "every kernel afresh"
+            "CuTe DSL compile cache off: %s; cute.compile compiles "
+            "every kernel afresh",
+            reason,
         )
         return False
     cache = _Cache(previous, version)
@@ -474,7 +478,7 @@ def _cutlass_dsl_version() -> str:
         return ""
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _file_digest(path: str) -> str:
     with open(path, "rb") as source:
         return hashlib.sha256(source.read()).hexdigest()

@@ -256,8 +256,12 @@ class CompileMonitor:
         if not serving:
             return
         logger.info(
-            f"{jit} JIT compiled {kernel} while serving in "
-            f"{seconds * 1e3:.0f} ms ({change}) from {site}"
+            "%s JIT compiled %s while serving in %.0f ms (%s) from %s",
+            jit,
+            kernel,
+            seconds * 1e3,
+            change,
+            site,
         )
         for name, values in unbounded:
             shown = ", ".join(str(value) for value in values[:12])
@@ -491,7 +495,7 @@ def install_compile_monitor(on_violation: OnViolation) -> None:
         # NVIDIA platforms install.
         from tokenspeed_kernel.compile_monitor.cute_dsl import install_cute_dsl_hooks
     except ImportError as error:
-        logger.warning(f"CuTe DSL compilations are not monitored: {error}")
+        logger.warning("CuTe DSL compilations are not monitored: %s", error)
         return
     _cute_dsl_hooks = install_cute_dsl_hooks(_hooks.monitor)
 

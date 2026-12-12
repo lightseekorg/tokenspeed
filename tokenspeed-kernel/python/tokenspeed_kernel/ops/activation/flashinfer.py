@@ -17,6 +17,8 @@
 
 """FlashInfer activation kernels."""
 
+import contextlib
+
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import error_fn
 
@@ -25,13 +27,11 @@ gelu_tanh_and_mul = error_fn
 silu_and_mul = error_fn
 
 if current_platform().is_nvidia:
-    try:
+    with contextlib.suppress(ImportError):
         from flashinfer import (
             gelu_and_mul,
             gelu_tanh_and_mul,
             silu_and_mul,
         )
-    except ImportError:
-        pass
 
 __all__ = ["gelu_and_mul", "gelu_tanh_and_mul", "silu_and_mul"]

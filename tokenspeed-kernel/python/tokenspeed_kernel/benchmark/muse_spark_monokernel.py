@@ -70,22 +70,22 @@ def layer_shared(seed: int, length: int, rows: int) -> dict[str, torch.Tensor]:
     bias[TEST_EXPERTS:] = -1e4
     pages = (length + rows - 1 + 63) // 64
     table = (torch.randperm(pages + 3, generator=g)[:pages] + 1).to(torch.int32)
-    return dict(
-        a_in=a_in,
-        h=h,
-        alpha1=gates[0],
-        beta1=gates[1],
-        alpha2=gates[2],
-        beta2=gates[3],
-        pre_gain=gain(HIDDEN),
-        pre_exp_gain=gain(POOLED),
-        pen_gain=gain(POOLED),
-        post_gain=gain(HIDDEN),
-        in_gain=gain(HIDDEN),
-        router=router,
-        bias=bias,
-        table=table,
-    )
+    return {
+        "a_in": a_in,
+        "h": h,
+        "alpha1": gates[0],
+        "beta1": gates[1],
+        "alpha2": gates[2],
+        "beta2": gates[3],
+        "pre_gain": gain(HIDDEN),
+        "pre_exp_gain": gain(POOLED),
+        "pen_gain": gain(POOLED),
+        "post_gain": gain(HIDDEN),
+        "in_gain": gain(HIDDEN),
+        "router": router,
+        "bias": bias,
+        "table": table,
+    }
 
 
 def layer_rank_weights(rank: int, length: int) -> dict[str, torch.Tensor]:
@@ -97,14 +97,14 @@ def layer_rank_weights(rank: int, length: int) -> dict[str, torch.Tensor]:
         return (torch.randn(*shape, generator=g) / k**0.5).to(torch.bfloat16)
 
     slots = ((length + 63) // 64 + 5) * 64
-    return dict(
-        w_qkvg=bf(QKVG, HIDDEN, k=HIDDEN),
-        w_o=bf(HIDDEN, Q, k=Q),
-        w_pool=bf(512, HIDDEN, k=HIDDEN),
-        w_post=bf(OWNED, POOLED, k=POOLED),
-        k_cache=torch.randn(slots, 2, 64, generator=g).to(torch.bfloat16),
-        v_cache=torch.randn(slots, 2, 64, generator=g).to(torch.bfloat16),
-    )
+    return {
+        "w_qkvg": bf(QKVG, HIDDEN, k=HIDDEN),
+        "w_o": bf(HIDDEN, Q, k=Q),
+        "w_pool": bf(512, HIDDEN, k=HIDDEN),
+        "w_post": bf(OWNED, POOLED, k=POOLED),
+        "k_cache": torch.randn(slots, 2, 64, generator=g).to(torch.bfloat16),
+        "v_cache": torch.randn(slots, 2, 64, generator=g).to(torch.bfloat16),
+    }
 
 
 def raw_experts(rank: int, experts: int):

@@ -48,23 +48,23 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
     "BLOCK_TABLE_ROW_FIELDS",
-    "reset_request_rows",
-    "bind_stop_rows",
-    "prefill_input_rows",
-    "uses_packed_prefill_metadata",
+    "REQUEST_ENDED",
     "PrefillAdmission",
     "PrefillTokenIds",
     "PrepTape",
-    "REQUEST_ENDED",
     "Reg",
     "advance_accepted_frontier",
     "apply_stop_conditions",
+    "bind_stop_rows",
     "broadcast_block_lengths",
     "expand_block_table_rows",
-    "uses_compact_block_table_upload",
     "expand_k_row_lengths",
     "expand_k_row_requests",
     "gather_last_accepted_rows",
+    "prefill_input_rows",
+    "reset_request_rows",
+    "uses_compact_block_table_upload",
+    "uses_packed_prefill_metadata",
 ]
 
 

@@ -213,7 +213,9 @@ def deep_gemm_mxfp4_mega_moe_process_weights(
     expected_shapes = _expected_shapes(
         num_local_experts, hidden_size, intermediate_size
     )
-    for name, tensor, expected_shape in zip(names, tensors, expected_shapes):
+    for name, tensor, expected_shape in zip(
+        names, tensors, expected_shapes, strict=True
+    ):
         if tuple(tensor.shape) != expected_shape:
             raise ValueError(
                 f"MegaMoE {name} shape mismatch: expected {expected_shape}, "
@@ -557,8 +559,9 @@ def _warmup_mega_moe_jit(
     """Pre-compile MegaMoE kernel tiles using the initialized model state."""
     token_counts = _warmup_m_values(max_num_tokens)
     logger.info(
-        f"Warming up mega_moe JIT: {len(token_counts):d} token counts up to "
-        f"{max_num_tokens:d}",
+        "Warming up mega_moe JIT: %d token counts up to %d",
+        len(token_counts),
+        max_num_tokens,
     )
 
     for num_tokens in token_counts:

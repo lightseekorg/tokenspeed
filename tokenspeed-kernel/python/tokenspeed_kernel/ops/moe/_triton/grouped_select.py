@@ -72,12 +72,12 @@ _GROUP_CHUNK = 8
 _EXPERT_CHUNK = 32
 # Launch options: fp fusion and FTZ off so the single
 # add is one IEEE add.rn on subnormals as in Torch.
-_LAUNCH_OPTIONS = dict(
-    num_warps=4,
-    enable_fp_fusion=False,
-    enable_reflect_ftz=False,
-    launch_pdl=False,
-)
+_LAUNCH_OPTIONS = {
+    "num_warps": 4,
+    "enable_fp_fusion": False,
+    "enable_reflect_ftz": False,
+    "launch_pdl": False,
+}
 
 
 def _network() -> tuple[tuple[int, int], ...]:

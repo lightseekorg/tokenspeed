@@ -39,7 +39,9 @@ from tokenspeed_kernel.signature import (
     tensor_format,
 )
 from tokenspeed_kernel.thirdparty.cuda.cublaslt_fp4_gemm import cublaslt_fp4_gemm
-from tokenspeed_kernel.thirdparty.cuda.dsv3_fused_a_gemm import dsv3_fused_a_gemm
+from tokenspeed_kernel.thirdparty.cuda.dsv3_fused_a_gemm import (
+    dsv3_fused_a_gemm as dsv3_fused_a_gemm,
+)
 
 _IS_NVIDIA = current_platform().is_nvidia
 

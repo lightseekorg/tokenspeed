@@ -529,7 +529,7 @@ def _load_reduced_mix(
     n_splits,
 ):
     value = tl.full((), 0.0, tl.float32)
-    for split_id in range(0, n_splits):
+    for split_id in range(n_splits):
         offset = split_id * num_tokens * hc_mult3 + token_id * hc_mult3 + mix_id
         value += tl.load(gemm_out_mul + offset)
     return value
@@ -560,7 +560,7 @@ def _mhc_pre_mix_triton_kernel(
     token_id = tl.program_id(0)
 
     rms_sum = tl.full((), 0.0, tl.float32)
-    for split_id in range(0, n_splits):
+    for split_id in range(n_splits):
         rms_sum += tl.load(gemm_out_sqrsum + split_id * num_tokens + token_id)
     rms = tl.rsqrt(rms_sum / (hc_mult * hidden_size) + rms_eps)
 
@@ -597,7 +597,7 @@ def _mhc_pre_mix_triton_kernel(
     comb_mask = comb_offsets < hc_mult2
     comb_scale = tl.load(hc_scale + 2)
     comb_mix_values = tl.zeros((block_comb,), tl.float32)
-    for split_id in range(0, n_splits):
+    for split_id in range(n_splits):
         split_base = split_id * num_tokens * hc_mult3 + token_id * hc_mult3
         comb_mix_values += tl.load(
             gemm_out_mul + split_base + hc_mult * 2 + comb_offsets,
@@ -1400,7 +1400,7 @@ def _mhc_pre_mix_hc4_kernel(
     comb_values = tl.zeros((16,), tl.float32)
     rms_sum = tl.full((), 0.0, tl.float32)
 
-    for split_id in range(0, n_splits):
+    for split_id in range(n_splits):
         split_base = split_id * num_tokens * 24 + token_id * 24
         pre_post_values += tl.load(gemm_out_mul + split_base + pre_post_offsets)
         comb_values += tl.load(gemm_out_mul + split_base + 8 + comb_offsets)
@@ -1526,7 +1526,7 @@ def _mhc_pre_only_hc4_kernel(
     pre_values = tl.zeros((4,), tl.float32)
     rms_sum = tl.full((), 0.0, tl.float32)
 
-    for split_id in range(0, n_splits):
+    for split_id in range(n_splits):
         split_base = split_id * num_tokens * 24 + token_id * 24
         pre_values += tl.load(gemm_out_mul + split_base + pre_offsets)
         rms_sum += tl.load(gemm_out_sqrsum + split_id * num_tokens + token_id)
@@ -1610,7 +1610,7 @@ def _mhc_post_comb_hc4_kernel(
     comb_values = tl.zeros((16,), tl.float32)
     rms_sum = tl.full((), 0.0, tl.float32)
 
-    for split_id in range(0, n_splits):
+    for split_id in range(n_splits):
         split_base = split_id * num_tokens * 24 + token_id * 24
         post_values += tl.load(gemm_out_mul + split_base + 4 + post_offsets)
         comb_values += tl.load(gemm_out_mul + split_base + 8 + comb_offsets)

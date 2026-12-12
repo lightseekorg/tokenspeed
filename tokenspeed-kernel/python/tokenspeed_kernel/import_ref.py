@@ -22,10 +22,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
-from typing import Any, Callable, Generic, TypeVar, cast
+from typing import Any, Generic, TypeVar, cast
 
 _T = TypeVar("_T")
 _InstanceT = TypeVar("_InstanceT")
@@ -123,7 +124,7 @@ def _resolve_argument(value: Any) -> Any:
         return resolve_callable(value)
     if isinstance(value, (tuple, list)):
         items = [_resolve_argument(item) for item in value]
-        if all(left is right for left, right in zip(items, value)):
+        if all(left is right for left, right in zip(items, value, strict=True)):
             return value
         return tuple(items) if isinstance(value, tuple) else items
     if isinstance(value, dict):
@@ -150,7 +151,7 @@ def resolve_callable(
         kwargs = {key: _resolve_argument(arg) for key, arg in value.keywords.items()}
         if (
             func is not value.func
-            or any(a is not b for a, b in zip(args, value.args))
+            or any(a is not b for a, b in zip(args, value.args, strict=True))
             or any(kwargs[key] is not arg for key, arg in value.keywords.items())
         ):
             value = partial(func, *args, **kwargs)

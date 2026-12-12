@@ -60,13 +60,13 @@ from tokenspeed_kernel.signature import (
 import tokenspeed_kernel.numerics.gemm  # noqa: F401
 
 __all__ = [
-    "prepare_mv",
     "prepare_dense_bmm",
     "prepare_dense_mm",
     "prepare_fp8_mm",
     "prepare_grouped_bf16_projection",
     "prepare_linear_attnres_partials",
     "prepare_mm",
+    "prepare_mv",
     "prepare_mxfp4_linear",
     "prepare_mxfp8_mm",
     "prepare_prepared_fp32_router_gemv",

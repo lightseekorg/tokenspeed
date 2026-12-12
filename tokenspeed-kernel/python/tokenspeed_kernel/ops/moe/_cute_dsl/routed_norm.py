@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import TYPE_CHECKING, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.platform import (
@@ -82,7 +83,7 @@ if _cluster_arch():
         )
 
         _CUTE_AVAILABLE = True
-    except Exception as error:  # noqa: BLE001 - a DSL skew must not take Triton down
+    except Exception as error:
         logger.warning(
             "Routed normalization cluster kernel unavailable; using Triton: %s",
             error,
@@ -337,6 +338,6 @@ def cute_dsl_routed_input_scale_rmsnorm_sum_gathered(
 __all__ = [
     "CLUSTER_ROUTED_SUM_MAX_TOKENS",
     "cluster_routed_sum_supported",
-    "is_available",
     "cute_dsl_routed_input_scale_rmsnorm_sum_gathered",
+    "is_available",
 ]

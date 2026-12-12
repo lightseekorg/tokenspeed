@@ -37,7 +37,7 @@ import contextlib
 import functools
 import logging
 import os
-from typing import ContextManager
+from contextlib import AbstractContextManager
 
 import torch
 from tokenspeed_kernel.ops.gemm._hipblaslt import tuning
@@ -74,7 +74,7 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
     if path is None:
         return _load_default()
     if torch.version.hip is None:
-        logger.warning(f"Ignoring tuned BLAS solutions {path}: not a ROCm build")
+        logger.warning("Ignoring tuned BLAS solutions %s: not a ROCm build", path)
         return False
     return tuning.load_hipblaslt_tuned_solutions(path)
 
@@ -121,7 +121,7 @@ def hipblaslt_autotune_enabled() -> bool:
     return torch.version.hip is not None and os.environ.get(AUTOTUNE_ENV, "0") == "1"
 
 
-def hipblaslt_online_tuning() -> ContextManager[None]:
+def hipblaslt_online_tuning() -> AbstractContextManager[None]:
     """Tune, inside the block, the GEMMs no loaded file lists (ROCm only).
 
     See ``tokenspeed_kernel.ops.gemm._hipblaslt.tuning.hipblaslt_online_tuning``.

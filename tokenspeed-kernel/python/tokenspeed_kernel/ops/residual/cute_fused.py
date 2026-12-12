@@ -1375,7 +1375,7 @@ if _AVAILABLE:
                     from_dlpack(value.detach(), assumed_align=16).mark_layout_dynamic(
                         leading_dim=leading
                     )
-                    for value, leading in zip(values, leading_dims)
+                    for value, leading in zip(values, leading_dims, strict=True)
                 )
 
             def compile_plan(workers, rounds, up_clusters, down_token_parts):

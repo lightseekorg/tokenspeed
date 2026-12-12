@@ -41,56 +41,57 @@ from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
 )
+from tokenspeed_kernel.thirdparty.cuda.mega_gate import MEGA_GATE_MIN_TOKENS
 from tokenspeed_kernel.traits import COMBINE_ORDERS
 
 __all__ = [
-    "try_router_gemm_nvfp4",
+    "COMBINE_ORDERS",
+    "FUSED_ROUTING_MAX_TOKENS",
+    "MEGA_GATE_MIN_TOKENS",
+    "EplbDispatch",
+    "ExpertDispatch",
+    "MaskedGateRouting",
+    "MegaMoEStagingBuffers",
+    "PreparedNvfp4Routing",
     "bf16_moe_routes",
     "bf16_moe_routes_warmup",
-    "gather_moe_routes",
-    "moe_finalize_add_shared",
-    "COMBINE_ORDERS",
-    "ExpertDispatch",
-    "EplbDispatch",
-    "MegaMoEStagingBuffers",
-    "MaskedGateRouting",
     "dispatch_topk_ids",
-    "record_expert_load",
-    "validate_record_expert_load_inputs",
-    "native_latent_moe_available",
-    "latent_moe_decode_pipeline_available",
-    "latent_moe_expert_shared",
-    "latent_moe_input_projections",
-    "try_latent_moe_input_projections",
-    "MEGA_GATE_MIN_TOKENS",
-    "mega_gate_warmup_token_counts",
-    "moe_apply",
-    "moe_plan",
-    "moe_prepare_input_buffers",
-    "moe_prepare_mega_moe_staging_buffers",
-    "moe_process_weights",
-    "moe_warmup",
-    "moe_topk",
-    "softmax_bias_topk",
-    "plan_softmax_bias_topk",
-    "torch_softmax_bias_topk",
-    "packed_projection_weight_view",
-    "moe_sigmoid_bias_topk_routing",
+    "gather_moe_routes",
     "kimi3_sigmoid_bias_topk_sorted",
     "kimi3_sorted_routing_accepts",
     "kimi3_sorted_routing_fuses_shared_down",
     "kimi3_sorted_routing_scratch",
     "kimi3_sorted_routing_supported",
-    "FUSED_ROUTING_MAX_TOKENS",
-    "PreparedNvfp4Routing",
+    "latent_moe_decode_pipeline_available",
+    "latent_moe_expert_shared",
+    "latent_moe_input_projections",
+    "mega_gate_warmup_token_counts",
+    "moe_apply",
+    "moe_finalize_add_shared",
+    "moe_plan",
+    "moe_prepare_input_buffers",
+    "moe_prepare_mega_moe_staging_buffers",
+    "moe_process_weights",
+    "moe_sigmoid_bias_topk_routing",
+    "moe_sorted_down",
+    "moe_sorted_gate_up",
+    "moe_topk",
+    "moe_warmup",
+    "native_latent_moe_available",
+    "packed_projection_weight_view",
+    "plan_softmax_bias_topk",
+    "prepare_moe_sorted_down_weight",
     "prepare_nvfp4_routing",
+    "prepare_sm90_fp8_moe",
+    "record_expert_load",
     "routed_input_scale_rmsnorm_sum",
     "routed_input_scale_rmsnorm_sum_gathered",
     "routed_sum_reduces_mailbox",
-    "prepare_sm90_fp8_moe",
-    "moe_sorted_down",
-    "moe_sorted_gate_up",
-    "prepare_moe_sorted_down_weight",
+    "softmax_bias_topk",
+    "torch_softmax_bias_topk",
+    "try_latent_moe_input_projections",
+    "try_router_gemm_nvfp4",
+    "validate_record_expert_load_inputs",
     "warmup_moe_sorted_prefill",
 ]
 
@@ -1392,7 +1393,7 @@ def moe_sigmoid_bias_topk_routing(
 logger = logging.getLogger(__name__)
 
 if current_platform().is_npu:
-    import tokenspeed_kernel.ops.moe.ascend  # noqa: F401
+    import tokenspeed_kernel.ops.moe.ascend
 
 
 def _assert_indices_in_range(
@@ -1928,7 +1929,7 @@ def _router_topk_kernel(
         "routing_kind": routing_kind,
         "mega_gate_geometry": (
             hidden_states.shape[0] <= (1 << 20)
-            and 0 < hidden_states.shape[1]
+            and hidden_states.shape[1] > 0
             and hidden_states.shape[1] % 128 == 0
             and 0 < gate_weight.shape[0] <= 512
             and gate_weight.shape[0] % 4 == 0
@@ -2175,8 +2176,9 @@ def _select_moe_apply(
 @functools.cache
 def _log_fp32_correction_bias_fallback(kernel_name: str) -> None:
     logger.info(
-        f"MoE kernel {kernel_name} cannot add the correction bias in FP32 while "
-        "routing; layers that need it plan precomputed top-k"
+        "MoE kernel %s cannot add the correction bias in FP32 while "
+        "routing; layers that need it plan precomputed top-k",
+        kernel_name,
     )
 
 
@@ -2573,12 +2575,16 @@ def moe_plan(
             f"combine_order must be one of {list(COMBINE_ORDERS)}, got "
             f"{combine_order!r}"
         )
-    if combine_order == "slot" and ep_size is not None and ep_size > 1:
-        if process_group is None:
-            raise ValueError(
-                "combine_order='slot' with ep_size > 1 exchanges per-route "
-                "outputs inside the apply kernel and needs the EP process group"
-            )
+    if (
+        combine_order == "slot"
+        and ep_size is not None
+        and ep_size > 1
+        and process_group is None
+    ):
+        raise ValueError(
+            "combine_order='slot' with ep_size > 1 exchanges per-route "
+            "outputs inside the apply kernel and needs the EP process group"
+        )
     # DeepEP does not pin a solution: the ``supports_all_to_all_ep`` trait plus
     # ``weight_dtype`` already narrow the candidates to the apply kernels that
     # own the dispatch/combine legs (nvfp4 cutedsl, block-scale fp8 DeepGEMM).
@@ -2912,9 +2918,6 @@ def moe_prepare_mega_moe_staging_buffers(
     return hook(plan, w, num_tokens)
 
 
-from tokenspeed_kernel.thirdparty.cuda.mega_gate import MEGA_GATE_MIN_TOKENS
-
-
 def mega_gate_warmup_token_counts(
     max_tokens: int,
     *,
@@ -3137,21 +3140,21 @@ def moe_apply(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.moe.cuda  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.cute_dsl  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.deep_ep  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.deep_gemm  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.flashinfer  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.flashinfer_cake  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.flashinfer_cute_fc1  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.flashinfer_cutedsl  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401
-import tokenspeed_kernel.ops.moe.native  # noqa: E402,F401
+import tokenspeed_kernel.ops.moe.cuda  # noqa: E402
+import tokenspeed_kernel.ops.moe.cute_dsl  # noqa: E402
+import tokenspeed_kernel.ops.moe.deep_ep  # noqa: E402
+import tokenspeed_kernel.ops.moe.deep_gemm  # noqa: E402
+import tokenspeed_kernel.ops.moe.flashinfer  # noqa: E402
+import tokenspeed_kernel.ops.moe.flashinfer_cake  # noqa: E402
+import tokenspeed_kernel.ops.moe.flashinfer_cute_fc1  # noqa: E402
+import tokenspeed_kernel.ops.moe.flashinfer_cutedsl  # noqa: E402
+import tokenspeed_kernel.ops.moe.gluon  # noqa: E402
+import tokenspeed_kernel.ops.moe.marlin  # noqa: E402
+import tokenspeed_kernel.ops.moe.native  # noqa: E402
 import tokenspeed_kernel.ops.moe.triton  # noqa: E402,F401
-from tokenspeed_kernel.ops.moe.native import (
-    torch_softmax_topk,
+from tokenspeed_kernel.ops.moe.native import (  # noqa: E402
     torch_softmax_bias_topk,
-)  # noqa: E402
+    torch_softmax_topk,
+)
 
 # isort: on

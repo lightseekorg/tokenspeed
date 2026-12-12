@@ -95,17 +95,17 @@ __all__ = [
     "quantize_store_kv_fp4",
     "quantize_store_kv_mxfp8",
     "set_mla_kv_buffer_triton",
+    "stage_cache_blocks",
     "state_verify_commit_rows",
     "store_kv_cache",
     "store_sf_interleaved",
     "store_state_rows",
-    "stage_cache_blocks",
     "transfer_cache_blocks",
-    "wait_layer_ready",
     "transfer_kv_all_layer",
     "transfer_kv_all_layer_mla",
     "transfer_kv_per_layer",
     "transfer_kv_per_layer_mla",
+    "wait_layer_ready",
     "zero_byte_ranges",
     "zero_page_fields",
 ]
@@ -2555,9 +2555,9 @@ def _log_unaligned_store() -> None:
     """Say once that store_kv_cache writes a cache whose rows are off
     _CACHE_ROW_ALIGN_BYTES, which takes slower, unvectorized stores."""
     logger.warning(
-        f"store_kv_cache: a K / V cache's rows are not "
-        f"{_CACHE_ROW_ALIGN_BYTES.value}-byte aligned, so its writes are not "
-        f"vectorized"
+        "store_kv_cache: a K / V cache's rows are not %d-byte aligned, "
+        "so its writes are not vectorized",
+        _CACHE_ROW_ALIGN_BYTES.value,
     )
 
 

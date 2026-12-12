@@ -855,7 +855,7 @@ def _policy_select_verify_kernel(
         acc2 = tl.zeros([64], dtype=tl.float32)
         acc3 = tl.zeros([64], dtype=tl.float32)
         if ~flat:
-            for k in range(0, rows):
+            for k in range(rows):
                 x = tl.load(top_ptr + k * top_stride + c, mask=col_ok, other=0.0)
                 acc0 = tl.where(k % 4 == 0, acc0 + x, acc0)
                 acc1 = tl.where(k % 4 == 1, acc1 + x, acc1)
@@ -953,7 +953,7 @@ def _policy_select_verify_kernel(
         # width i is below the stability threshold its current mask selects.
         reset = _take_i32(widths, r, 1)
         mask = widths
-        for i in range(0, n):
+        for i in range(n):
             score_i = tl.sum(tl.where(r == i, scores, 0.0))
             delta = tl.load(deltas_row + i * max_widths + r, mask=r < n, other=0.0)
             threshold = tl.where(

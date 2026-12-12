@@ -578,13 +578,15 @@ def _install_autotune_cache_bytes(path: str, payload: bytes) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     # Multiple local ranks share the path; readers must see a complete file.
-    tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+    tmp_name: str | None = None
     try:
-        with tmp:
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+            tmp_name = tmp.name
             tmp.write(payload)
-        os.replace(tmp.name, target)
+        os.replace(tmp_name, target)
     finally:
-        Path(tmp.name).unlink(missing_ok=True)
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
 
 
 def _mirror_autotune_cache(
@@ -602,7 +604,7 @@ def _mirror_autotune_cache(
     try:
         _install_autotune_cache_bytes(path, payload)
     except OSError:
-        logger.warning(f"Could not mirror FlashInfer cache to {path}", exc_info=True)
+        logger.warning("Could not mirror FlashInfer cache to %s", path, exc_info=True)
         return False
     return True
 
@@ -652,7 +654,9 @@ def load_autotune_cache(
             except FileNotFoundError:
                 pass
             except OSError:
-                logger.warning(f"Could not read FlashInfer cache {path}", exc_info=True)
+                logger.warning(
+                    "Could not read FlashInfer cache %s", path, exc_info=True
+                )
         if process_group is not None:
             payload_box = [payload]
             dist.broadcast_object_list(payload_box, src=owner_rank, group=process_group)
@@ -668,13 +672,15 @@ def load_autotune_cache(
                     tmp.flush()
                     loaded = bool(tuner.load_configs(tmp.name))
             except Exception:
-                logger.warning(f"Could not load FlashInfer cache {path}", exc_info=True)
+                logger.warning(
+                    "Could not load FlashInfer cache %s", path, exc_info=True
+                )
     if process_group is not None:
         rank_states = [False] * dist.get_world_size(process_group)
         dist.all_gather_object(rank_states, loaded, group=process_group)
         loaded = all(rank_states)
     if loaded:
-        logger.info(f"loaded FlashInfer autotune cache from {path}")
+        logger.info("loaded FlashInfer autotune cache from %s", path)
     else:
         # Partial loads must not let ranks enter different timing collectives.
         tuner.clear_cache()
@@ -710,7 +716,7 @@ def save_autotune_cache(
             tuner.save_configs(tmp.name)
             payload = Path(tmp.name).read_bytes()
     except Exception:
-        logger.warning(f"Could not save FlashInfer cache {path}", exc_info=True)
+        logger.warning("Could not save FlashInfer cache %s", path, exc_info=True)
     if process_group is not None:
         payloads = [None] * dist.get_world_size(process_group)
         dist.all_gather_object(payloads, payload, group=process_group)
@@ -724,7 +730,7 @@ def save_autotune_cache(
                 payload = json.dumps(merged).encode()
             except (ValueError, TypeError):
                 logger.warning(
-                    f"Could not merge FlashInfer cache {path}", exc_info=True
+                    "Could not merge FlashInfer cache %s", path, exc_info=True
                 )
     return _mirror_autotune_cache(path, payload, process_group, owner_rank)
 

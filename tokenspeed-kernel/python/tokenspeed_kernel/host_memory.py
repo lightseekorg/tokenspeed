@@ -314,7 +314,7 @@ def _driver() -> _CudaDriver | None:
         return _CudaDriver()
     except Exception as exc:
         # cuda.bindings is missing, or the driver cannot initialize.
-        logger.info(f"CUDA driver unavailable for host memory: {exc!s}")
+        logger.info("CUDA driver unavailable for host memory: %s", exc)
         return None
 
 

@@ -30,7 +30,7 @@ in one persistent launch. All working tensors belong to one invocation.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache
 from math import lcm
 
 import torch
@@ -585,7 +585,7 @@ def _finalize(
     tl.store(Out + row * H + cols, result, cols < H)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _gemm_compiled(
     device_index: int,
     enable_pdl: bool,

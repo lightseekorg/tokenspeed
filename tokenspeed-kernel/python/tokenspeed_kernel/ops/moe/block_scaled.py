@@ -583,7 +583,7 @@ def block_scaled_router_mm(
 
 # These GPU kernels require Triton features unavailable in Ascend Triton.
 if not current_platform().is_npu:
-    import tokenspeed_kernel.ops.moe._triton.block_scaled  # noqa: E402,F401
+    import tokenspeed_kernel.ops.moe._triton.block_scaled
 
 if current_platform().is_nvidia:
-    import tokenspeed_kernel.ops.moe._flashinfer.block_scaled  # noqa: E402,F401
+    import tokenspeed_kernel.ops.moe._flashinfer.block_scaled  # noqa: F401

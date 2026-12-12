@@ -339,7 +339,7 @@ def _median_us(graph, replays: int) -> float:
         if i % 16 == 15:
             torch.cuda.synchronize()
     torch.cuda.synchronize()
-    times = sorted(s.elapsed_time(e) for s, e in zip(start, end))
+    times = sorted(s.elapsed_time(e) for s, e in zip(start, end, strict=True))
     return times[replays // 2] * 1e3 / LAUNCHES
 
 

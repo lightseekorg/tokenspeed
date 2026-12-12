@@ -22,9 +22,10 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from datetime import datetime, timezone
-from typing import Any, Callable, Iterable
+from datetime import UTC, datetime
+from typing import Any
 
 import torch
 from tokenspeed_kernel.benchmark.config import BenchmarkConfig
@@ -216,7 +217,7 @@ class BenchmarkRunner:
             numerics_passed=numerics_passed,
             max_abs_diff=max_abs_diff,
             max_rel_diff=max_rel_diff,
-            timestamp=datetime.now(timezone.utc).isoformat(),
+            timestamp=datetime.now(UTC).isoformat(),
             num_iters=self.config.bench_iters,
         )
 

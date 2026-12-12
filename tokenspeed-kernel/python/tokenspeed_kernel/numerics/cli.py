@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import Iterable
+from collections.abc import Iterable
 
 import torch
 from tokenspeed_kernel.numerics.comparison import format_comparison

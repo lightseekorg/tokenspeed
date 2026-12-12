@@ -343,8 +343,8 @@ def _launch_config(
         fc2 = (64, n2, k2, 4, 5, 2)
     keys = ("block_m", "block_n", "block_k", "warps", "stages", "ctas_per_sm")
     return {
-        **{f"fc1_{key}": value for key, value in zip(keys, fc1)},
-        **{f"fc2_{key}": value for key, value in zip(keys, fc2)},
+        **{f"fc1_{key}": value for key, value in zip(keys, fc1, strict=True)},
+        **{f"fc2_{key}": value for key, value in zip(keys, fc2, strict=True)},
     }
 
 

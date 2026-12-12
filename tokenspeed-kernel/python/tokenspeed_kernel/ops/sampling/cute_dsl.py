@@ -71,13 +71,13 @@ __all__ = [
     "argmax_pair",
     "create_dist_argmax_state",
     "create_markov_argmax_workspace",
-    "supports_dist_argmax_shape",
-    "supports_markov_argmax_shape",
-    "try_create_dist_argmax_state",
     "cute_dsl_argmax",
     "distributed_argmax",
     "is_available",
     "markov_argmax_step",
+    "supports_dist_argmax_shape",
+    "supports_markov_argmax_shape",
+    "try_create_dist_argmax_state",
 ]
 
 _argmax_kernel_impl = error_fn
@@ -227,9 +227,7 @@ def _supports_cute(N: int, dtype: torch.dtype) -> bool:
         return False
     if N < _MIN_VOCAB_SIZE:
         return False
-    if N % _VOCAB_SIZE_ALIGNMENT != 0:
-        return False
-    return True
+    return N % _VOCAB_SIZE_ALIGNMENT == 0
 
 
 def _convert_to_cute(t: torch.Tensor):
@@ -1480,7 +1478,7 @@ if _CUTE_AVAILABLE:
             cute.arch.barrier()
 
             acc = []
-            for j in cutlass.range_constexpr(self.row_tiles):
+            for _j in cutlass.range_constexpr(self.row_tiles):
                 acc.append(
                     (
                         cutlass.Float32(0.0),
@@ -1980,7 +1978,7 @@ def distributed_argmax(
             idx_vals = out_idx
         return max_vals, idx_vals
 
-    assert M <= state.max_M, f"batch size {M} exceeds state.max_M={state.max_M}"
+    assert state.max_M >= M, f"batch size {M} exceeds state.max_M={state.max_M}"
     assert (
         state.world_size * N < 0x7FFFFFFF
     ), f"world_size*N = {state.world_size * N} overflows the 31-bit slot idx"

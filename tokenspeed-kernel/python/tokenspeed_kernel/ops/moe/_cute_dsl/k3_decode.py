@@ -375,7 +375,7 @@ class KimiK3DecodeMoE:
         norm_eps: float,
         up_shard: torch.Tensor,
         next_attention: tuple[torch.Tensor, ...],
-    ) -> "KimiK3DecodeMoELayer":
+    ) -> KimiK3DecodeMoELayer:
         """One MoE layer's chain.
 
         Args:
@@ -616,7 +616,7 @@ class KimiK3DecodeAttention:
         first: bool,
         projection_weight: torch.Tensor,
         moe: KimiK3DecodeMoELayer | None,
-    ) -> "KimiK3DecodeAttentionLayer":
+    ) -> KimiK3DecodeAttentionLayer:
         """One decoder layer's AttnRes entry, input projection and o-projection exit.
 
         Args:
@@ -681,7 +681,7 @@ class KimiK3DecodeAttentionLayer:
         )
         self.prefetch, self.layer_idx = owner.moe.prefetch, layer_idx
         if moe is not None:  # both on the critical path: urgent launches
-            urgent = dict(byte_cap=0, carveout=100, priority=True)
+            urgent = {"byte_cap": 0, "carveout": 100, "priority": True}
             rows = oproj_down_batches(owner.batches)
             down = (moe.packed,)
             self.prefetch.add("oproj_down", layer_idx, rows, down, grid=8, **urgent)

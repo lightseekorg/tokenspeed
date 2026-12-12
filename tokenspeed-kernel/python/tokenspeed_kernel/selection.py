@@ -23,10 +23,11 @@ from __future__ import annotations
 import functools
 import logging
 import os
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Generator
+from typing import Any
 
 from tokenspeed_kernel.platform import PlatformInfo, current_platform
 from tokenspeed_kernel.plugins import list_plugins
@@ -36,23 +37,23 @@ from tokenspeed_kernel.signature import FormatSignature
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "NoKernelFoundError",
-    "SelectedKernel",
-    "KernelPlan",
-    "SelectionStrategy",
-    "ScoreBreakdown",
-    "SelectionOracle",
     "AutotuneParams",
+    "KernelPlan",
+    "NoKernelFoundError",
+    "ScoreBreakdown",
+    "SelectedKernel",
+    "SelectionOracle",
     "SelectionPolicy",
-    "select_kernel",
-    "resolve_kernel_override",
-    "set_selection_policy",
-    "register_oracle",
-    "kernel_override",
+    "SelectionStrategy",
     "explain_selection",
-    "spec_matches_traits",
+    "kernel_override",
     "ref_compatible_with_spec",
+    "register_oracle",
+    "resolve_kernel_override",
+    "select_kernel",
+    "set_selection_policy",
     "spec_matches_shape_traits",
+    "spec_matches_traits",
     "traits_problem_filter",
     "warmup_selection",
 ]
@@ -60,8 +61,6 @@ __all__ = [
 
 class NoKernelFoundError(RuntimeError):
     """Raised when no kernel matches the requested operation."""
-
-    pass
 
 
 class SelectedKernel:
@@ -578,12 +577,9 @@ def spec_matches_shape_traits(spec: KernelSpec, traits: dict[str, Any]) -> bool:
             return False
 
     problem_filters = spec.traits.get("problem_filter")
-    if problem_filters is not None and not any(
+    return problem_filters is None or any(
         problem_filter(traits) for problem_filter in problem_filters
-    ):
-        return False
-
-    return True
+    )
 
 
 def traits_problem_filter(
@@ -677,13 +673,22 @@ def _log_selection(
     breakdown = next((s for spec, s in scored if spec.name == winner.name), None)
     if breakdown:
         logger.info(
-            f"[tokenspeed_kernel] {family!s}.{mode!s}({format_signature!s}) -> "
-            f"{winner.name!s} ({breakdown!s}, {platform.arch!s})",
+            "[tokenspeed_kernel] %s.%s(%s) -> %s (%s, %s)",
+            family,
+            mode,
+            format_signature,
+            winner.name,
+            breakdown,
+            platform.arch,
         )
     else:
         logger.info(
-            f"[tokenspeed_kernel] {family!s}.{mode!s}({format_signature!s}) -> "
-            f"{winner.name!s} ({platform.arch!s})",
+            "[tokenspeed_kernel] %s.%s(%s) -> %s (%s)",
+            family,
+            mode,
+            format_signature,
+            winner.name,
+            platform.arch,
         )
 
 
@@ -704,8 +709,13 @@ def _log_override_selection(
         return
     _logged_overrides.add(key)
     logger.info(
-        f"[tokenspeed_kernel] {family!s}.{mode!s}({format_signature!s}) -> "
-        f"{selected.name!s} (override {override!s}, {platform.arch!s})",
+        "[tokenspeed_kernel] %s.%s(%s) -> %s (override %s, %s)",
+        family,
+        mode,
+        format_signature,
+        selected.name,
+        override,
+        platform.arch,
     )
 
 
@@ -762,10 +772,18 @@ def _log_plugin_selection_tie(
         for spec in tied
     )
     logger.warning(
-        f"Kernel selection tie for {winner.family}.{winner.mode} ({signature}) "
-        f"on {platform.device_name} ({platform.vendor} {platform.arch}) "
-        f"with traits {traits}: {candidates} have equal "
-        f"score ({score}). Selected '{winner.name}' by registration order."
+        "Kernel selection tie for %s.%s (%s) on %s (%s %s) "
+        "with traits %s: %s have equal score (%s). Selected '%s' by registration order.",
+        winner.family,
+        winner.mode,
+        signature,
+        platform.device_name,
+        platform.vendor,
+        platform.arch,
+        traits,
+        candidates,
+        score,
+        winner.name,
     )
 
 
@@ -939,8 +957,10 @@ def _autotune_select(
     scored = _rank(candidates, platform, traits)
     winner = scored[0][0]
     logger.debug(
-        f"[tokenspeed_kernel:autotune] falling back to heuristic for {family!s}."
-        f"{mode!s}({format_signature!s})",
+        "[tokenspeed_kernel:autotune] falling back to heuristic for %s.%s(%s)",
+        family,
+        mode,
+        format_signature,
     )
     return winner, scored
 
@@ -1091,9 +1111,8 @@ def explain_selection(
             if missing:
                 reasons.append(f"missing features: {', '.join(missing)}")
             min_arch_version = spec.capability.min_arch_version_for(platform.vendor)
-            if min_arch_version:
-                if not (platform.arch_version >= min_arch_version):
-                    reasons.append(f"arch mismatch (requires {min_arch_version})")
+            if min_arch_version and not (platform.arch_version >= min_arch_version):
+                reasons.append(f"arch mismatch (requires {min_arch_version})")
             if format_signature and not spec.supports_format_signature(
                 format_signature
             ):
@@ -1143,6 +1162,8 @@ def warmup_selection(
             select_kernel(family, mode, format_signature, traits=traits)
         except NoKernelFoundError:
             logger.debug(
-                f"[tokenspeed_kernel] warmup: no kernel for {family!s}.{mode!s}("
-                f"{format_signature!s})",
+                "[tokenspeed_kernel] warmup: no kernel for %s.%s(%s)",
+                family,
+                mode,
+                format_signature,
             )

@@ -23,7 +23,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal, Protocol, Self
 
-__all__ = ["BenchmarkProfiler", "ProfilePhase", "NullProfiler"]
+__all__ = ["BenchmarkProfiler", "NullProfiler", "ProfilePhase"]
 
 ProfilePhase = Literal[
     "eager_metadata",

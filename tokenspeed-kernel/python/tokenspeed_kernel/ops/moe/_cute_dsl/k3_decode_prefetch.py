@@ -115,7 +115,9 @@ def weight_ranges(weights, byte_cap: int) -> list[tuple[int, int]]:
             continue
         if weight.data_ptr() % 16:
             raise ValueError("L2 prefetch ranges must start 16-byte aligned")
-        span = 1 + sum((n - 1) * s for n, s in zip(weight.shape, weight.stride()))
+        span = 1 + sum(
+            (n - 1) * s for n, s in zip(weight.shape, weight.stride(), strict=True)
+        )
         size = span * weight.element_size()
         if byte_cap:
             size = min(size, remaining) // 16 * 16

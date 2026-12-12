@@ -121,7 +121,7 @@ def gumbel_sample_min_p_from_pools(
 ) -> torch.Tensor:
     """Gumbel-Max sampler for no top-k/top-p rows with a min-p cutoff."""
     if logits.ndim != 2:
-        raise ValueError(f"gumbel_sample_min_p_from_pools expects 2D logits")
+        raise ValueError("gumbel_sample_min_p_from_pools expects 2D logits")
     if logits.device.type != "cuda":
         raise ValueError("gumbel_sample_min_p_from_pools requires CUDA logits")
     if logits.stride(-1) != 1:

@@ -56,9 +56,9 @@ __all__ = [
     "ple_gate_norm",
     "ple_host_gather",
     "ple_ngram_ids",
-    "prepare_ngram_reciprocals",
     "ple_page_gather_pair",
     "ple_page_scatter",
+    "prepare_ngram_reciprocals",
 ]
 
 

@@ -230,44 +230,44 @@ def draft_layer_inputs(prefix: int, rank: int, rows: int, device):
     v_cache[cslot, 0] = ctx_v[:prefix]
     btok = prefix + torch.arange(rows)
     slots = table[btok // _PAGE].long() * _PAGE + btok % _PAGE
-    host = dict(
-        parts=parts,
-        residual=residual,
-        in_gain=in_gain,
-        post_gain=post_gain,
-        a_coef=a_coef,
-        a_base=a_base,
-        m_coef=m_coef,
-        m_base=m_base,
-        q_norm=q_norm,
-        k_norm=k_norm,
-        qkv_w=qkv_w,
-        o_w=o_w,
-        gu_w=gu_w,
-        down_w=down_w,
-        ctx_k=ctx_k,
-        ctx_v=ctx_v,
-        positions=btok.to(torch.int32),
-        slots=slots,
-        cos_sin=draft_rope_table(end + 8),
-        end=end,
-    )
+    host = {
+        "parts": parts,
+        "residual": residual,
+        "in_gain": in_gain,
+        "post_gain": post_gain,
+        "a_coef": a_coef,
+        "a_base": a_base,
+        "m_coef": m_coef,
+        "m_base": m_base,
+        "q_norm": q_norm,
+        "k_norm": k_norm,
+        "qkv_w": qkv_w,
+        "o_w": o_w,
+        "gu_w": gu_w,
+        "down_w": down_w,
+        "ctx_k": ctx_k,
+        "ctx_v": ctx_v,
+        "positions": btok.to(torch.int32),
+        "slots": slots,
+        "cos_sin": draft_rope_table(end + 8),
+        "end": end,
+    }
     weights = draft_layer_weights(host, rank, device)
-    runtime = dict(
-        x=parts[rank].to(device),
-        residual=residual.to(device),
-        residual_out=torch.zeros(rows, HIDDEN, dtype=torch.bfloat16, device=device),
-        out=torch.zeros(rows, HIDDEN, dtype=torch.bfloat16, device=device),
-        final_gain=None,
-        normed=None,
-        seq_len=torch.full((1,), end, dtype=torch.int32, device=device),
-        positions=host["positions"].to(device),
-        slots=slots.to(device),
-        page_table=table.to(device)[None],  # one request's row
-        k_cache=k_cache.to(device),
-        v_cache=v_cache.to(device),
-        cos_sin=host["cos_sin"].to(device),
-    )
+    runtime = {
+        "x": parts[rank].to(device),
+        "residual": residual.to(device),
+        "residual_out": torch.zeros(rows, HIDDEN, dtype=torch.bfloat16, device=device),
+        "out": torch.zeros(rows, HIDDEN, dtype=torch.bfloat16, device=device),
+        "final_gain": None,
+        "normed": None,
+        "seq_len": torch.full((1,), end, dtype=torch.int32, device=device),
+        "positions": host["positions"].to(device),
+        "slots": slots.to(device),
+        "page_table": table.to(device)[None],  # one request's row
+        "k_cache": k_cache.to(device),
+        "v_cache": v_cache.to(device),
+        "cos_sin": host["cos_sin"].to(device),
+    }
     return host, weights, runtime
 
 

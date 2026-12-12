@@ -18,9 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from __future__ import annotations
-
 """Shared Triton codecs for E2M1 values and MXFP4 index rows."""
+
+from __future__ import annotations
 
 from tokenspeed_kernel._triton import tl, triton
 

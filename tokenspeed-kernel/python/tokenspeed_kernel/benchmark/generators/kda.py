@@ -636,16 +636,16 @@ def _retained_benchmark_layer(
         history,
         torch.arange(reads.numel() + 1, device="cuda", dtype=torch.int32) * window,
     )
-    return dict(
-        projection=projection,
-        weights=weights,
-        conv=conv,
-        state=state,
-        records=records,
-        replay=replay,
-        reads=reads,
-        window=window,
-    )
+    return {
+        "projection": projection,
+        "weights": weights,
+        "conv": conv,
+        "state": state,
+        "records": records,
+        "replay": replay,
+        "reads": reads,
+        "window": window,
+    }
 
 
 def _invoke_retained_layer(layer, common, *, override, solution):
@@ -836,7 +836,7 @@ def prepare_kda_retained_commit(
     snapshot = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)
     snapshot[:, 1] = 3
     layer_inputs, descriptors = [], []
-    for layer_idx in range(layers):
+    for _ in range(layers):
         layer = _retained_benchmark_layer(
             common,
             window,

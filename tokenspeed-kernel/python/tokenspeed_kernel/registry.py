@@ -23,13 +23,14 @@ from __future__ import annotations
 import logging
 import sys
 from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from threading import Condition, get_ident
 from types import FrameType
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import torch
@@ -43,23 +44,20 @@ from tokenspeed_kernel.signature import FormatSignature
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "KernelSpec",
     "KernelMethod",
     "KernelRegistry",
+    "KernelSpec",
     "Priority",
     "RegistrySnapshot",
-    "load_builtin_kernels",
-    "register_kernel",
     "describe_kernel",
+    "load_builtin_kernels",
     "priority_band_name",
+    "register_kernel",
 ]
 
 
 def _normalize_roles(roles: str | Iterable[str]) -> tuple[str, ...]:
-    if isinstance(roles, str):
-        role_names = (roles,)
-    else:
-        role_names = tuple(roles)
+    role_names = (roles,) if isinstance(roles, str) else tuple(roles)
     if not role_names:
         raise ValueError("at least one dtype filter role is required")
     return role_names
@@ -357,10 +355,10 @@ class KernelRegistry:
 
     def register(self, spec: KernelSpec, impl: Callable | ImportRef[Callable]) -> None:
         """Register a kernel specification and its implementation."""
-        if not spec.registration_module:
-            # Direct registrations can also be made by a module body.
-            if owner := _module_body_owner(sys._getframe(1)):
-                spec = replace(spec, registration_module=owner, reload_module=owner)
+        if not spec.registration_module and (
+            owner := _module_body_owner(sys._getframe(1))
+        ):
+            spec = replace(spec, registration_module=owner, reload_module=owner)
         with self._resolution:
             if records := self._import_records.get():
                 module = sys.modules.get(spec.registration_module)
@@ -379,8 +377,10 @@ class KernelRegistry:
                 # A built-in module may import after a plugin declared its override.
                 # Loading the base implementation must not change that declaration.
                 logger.debug(
-                    f"Keeping kernel {spec.name!r} from {previous.registration_module}; "
-                    f"ignoring built-in declaration from {spec.registration_module}"
+                    "Keeping kernel %r from %s; ignoring built-in declaration from %s",
+                    spec.name,
+                    previous.registration_module,
+                    spec.registration_module,
                 )
                 return
             if spec.name in self._by_name:
@@ -846,27 +846,27 @@ def load_builtin_kernels() -> None:
             ):
                 del sys.modules[key]
     # PyTorch references, the ground truth for numerics and benchmark checks.
-    import tokenspeed_kernel.numerics.torch  # noqa: F401
-    import tokenspeed_kernel.ops.attention  # noqa: F401
-    import tokenspeed_kernel.ops.attention.dsa  # noqa: F401
-    import tokenspeed_kernel.ops.attention.dsv41  # noqa: F401
-    import tokenspeed_kernel.ops.attention.gdn  # noqa: F401
-    import tokenspeed_kernel.ops.attention.kda  # noqa: F401
-    import tokenspeed_kernel.ops.attention.kpool  # noqa: F401
-    import tokenspeed_kernel.ops.attention.mamba2  # noqa: F401
-    import tokenspeed_kernel.ops.attention.mha  # noqa: F401
-    import tokenspeed_kernel.ops.attention.mla  # noqa: F401
-    import tokenspeed_kernel.ops.attention.msa  # noqa: F401
-    import tokenspeed_kernel.ops.attention.prologue  # noqa: F401
-    import tokenspeed_kernel.ops.attention.qsa  # noqa: F401
-    import tokenspeed_kernel.ops.attention.rmha  # noqa: F401
-    import tokenspeed_kernel.ops.embedding  # noqa: F401
-    import tokenspeed_kernel.ops.gemm  # noqa: F401
-    import tokenspeed_kernel.ops.layernorm  # noqa: F401
-    import tokenspeed_kernel.ops.moe  # noqa: F401
-    import tokenspeed_kernel.ops.quantization  # noqa: F401
-    import tokenspeed_kernel.ops.residual  # noqa: F401
-    import tokenspeed_kernel.ops.sampling  # noqa: F401
+    import tokenspeed_kernel.numerics.torch
+    import tokenspeed_kernel.ops.attention
+    import tokenspeed_kernel.ops.attention.dsa
+    import tokenspeed_kernel.ops.attention.dsv41
+    import tokenspeed_kernel.ops.attention.gdn
+    import tokenspeed_kernel.ops.attention.kda
+    import tokenspeed_kernel.ops.attention.kpool
+    import tokenspeed_kernel.ops.attention.mamba2
+    import tokenspeed_kernel.ops.attention.mha
+    import tokenspeed_kernel.ops.attention.mla
+    import tokenspeed_kernel.ops.attention.msa
+    import tokenspeed_kernel.ops.attention.prologue
+    import tokenspeed_kernel.ops.attention.qsa
+    import tokenspeed_kernel.ops.attention.rmha
+    import tokenspeed_kernel.ops.embedding
+    import tokenspeed_kernel.ops.gemm
+    import tokenspeed_kernel.ops.layernorm
+    import tokenspeed_kernel.ops.moe
+    import tokenspeed_kernel.ops.quantization
+    import tokenspeed_kernel.ops.residual
+    import tokenspeed_kernel.ops.sampling
     import tokenspeed_kernel.ops.transform  # noqa: F401
 
 

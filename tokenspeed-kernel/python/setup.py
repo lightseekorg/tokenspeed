@@ -54,6 +54,7 @@ identity, so CUDA 12/13 and architecture changes invalidate them in either
 direction. The cu129 source recipe always rebuilds its in-tree CUDA kernels.
 """
 
+import contextlib
 import ctypes
 import importlib
 import json
@@ -65,8 +66,9 @@ import site
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, ClassVar
 
 from setuptools import Command, find_packages, setup
 from setuptools.command.build_ext import build_ext
@@ -100,11 +102,9 @@ def _version_date() -> str:
 
     source_date_epoch = os.environ.get("SOURCE_DATE_EPOCH")
     if source_date_epoch:
-        return datetime.fromtimestamp(int(source_date_epoch), tz=timezone.utc).strftime(
-            "%Y%m%d"
-        )
+        return datetime.fromtimestamp(int(source_date_epoch), tz=UTC).strftime("%Y%m%d")
 
-    return datetime.now(timezone.utc).strftime("%Y%m%d")
+    return datetime.now(UTC).strftime("%Y%m%d")
 
 
 def _git_sha() -> str:
@@ -276,7 +276,7 @@ def _read_requirements(path: Path, seen=None) -> list[str]:
         if not line or line.startswith("#"):
             continue
         include = None
-        if line.startswith("-r ") or line.startswith("--requirement "):
+        if line.startswith(("-r ", "--requirement ")):
             include = line.split(maxsplit=1)[1]
         elif line.startswith("-r") and len(line) > 2:
             include = line[2:].strip()
@@ -663,10 +663,8 @@ class CudaKernelBuilder:
 
     def _site_paths(self):
         paths = []
-        try:
+        with contextlib.suppress(Exception):
             paths.extend(site.getsitepackages())
-        except Exception:
-            pass
         paths.extend(sys.path)
 
         seen = set()
@@ -1105,7 +1103,7 @@ class BuildKernels(build_ext):
 
 class BuildNative(Command):
     description = "Build CUDA kernels"
-    user_options = []
+    user_options: ClassVar[list[Any]] = []
 
     def initialize_options(self):
         pass

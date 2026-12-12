@@ -39,10 +39,10 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "ArchVersion",
-    "InterconnectInfo",
-    "PlatformInfo",
     "CapabilityRequirement",
+    "InterconnectInfo",
     "Platform",
+    "PlatformInfo",
     "current_platform",
     "max_active_ctas",
     "prepare_cuda_toolkit_env",
@@ -53,10 +53,8 @@ __all__ = [
 def prepare_cuda_toolkit_env() -> None:
     """Expose a wheel-provided CUDA toolkit to extensions that require nvcc."""
     site_paths = []
-    try:
+    with contextlib.suppress(Exception):
         site_paths.extend(site.getsitepackages())
-    except Exception:
-        pass
     site_paths.extend(sys.path)
 
     candidates = []
@@ -362,19 +360,14 @@ class CapabilityRequirement:
             return False
 
         min_arch_version = self.min_arch_version_for(platform.vendor)
-        if min_arch_version:
-            if not platform.arch_version >= min_arch_version:
-                return False
-
-        if self.max_arch_version:
-            if platform.arch_version > self.max_arch_version:
-                return False
-
-        all_features = platform.sm_features | platform.runtime_features
-        if not self.required_features.issubset(all_features):
+        if min_arch_version and not platform.arch_version >= min_arch_version:
             return False
 
-        return True
+        if self.max_arch_version and platform.arch_version > self.max_arch_version:
+            return False
+
+        all_features = platform.sm_features | platform.runtime_features
+        return self.required_features.issubset(all_features)
 
     def missing_features(self, platform: PlatformInfo) -> set[str]:
         """Return features required but not available."""
@@ -853,7 +846,7 @@ def _detect_cuda_numa_cpu_affinity() -> tuple[tuple[int, ...], ...]:
                 )
             )
     except Exception as e:
-        logger.warning(f"NVML failed to query NUMA affinity: {e!s}")
+        logger.warning("NVML failed to query NUMA affinity: %s", e)
         return ()
     finally:
         if nvml_initialized:
@@ -902,7 +895,7 @@ def _detect_cuda_nvlink_topology() -> str | None:
                 except pynvml.NVMLError:
                     full_nvlink = False
     except Exception as e:
-        logger.warning(f"NVML failed to query NVLink topology: {e!s}")
+        logger.warning("NVML failed to query NVLink topology: %s", e)
         return None
     finally:
         if nvml_initialized:

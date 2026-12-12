@@ -706,7 +706,7 @@ def triton_causal_conv1d_update(
             + replay_bank_stride
             + sum(
                 (size - 1) * stride
-                for size, stride in zip(payload.shape, payload.stride())
+                for size, stride in zip(payload.shape, payload.stride(), strict=True)
             )
             + 1
         )

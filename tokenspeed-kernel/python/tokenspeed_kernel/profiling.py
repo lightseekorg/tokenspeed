@@ -47,10 +47,10 @@ __all__ = [
     "profiling",
     "proton_available",
     "shape_capture",
-    "start_shape_capture",
     "start_profiling",
-    "stop_shape_capture",
+    "start_shape_capture",
     "stop_profiling",
+    "stop_shape_capture",
 ]
 
 # Enable profiling bootstrap at import time.
@@ -93,7 +93,7 @@ class ProfilingConfig:
 
 
 class ProfilingState:
-    _instance: "ProfilingState | None" = None
+    _instance: ProfilingState | None = None
 
     def __init__(self) -> None:
         self.enabled: bool = False
@@ -101,7 +101,7 @@ class ProfilingState:
         self._config: ProfilingConfig | None = None
 
     @classmethod
-    def get(cls) -> "ProfilingState":
+    def get(cls) -> ProfilingState:
         if cls._instance is None:
             cls._instance = ProfilingState()
         return cls._instance
@@ -126,7 +126,7 @@ class CapturedShape:
 
 
 class ShapeCapture:
-    _instance: "ShapeCapture | None" = None
+    _instance: ShapeCapture | None = None
 
     def __init__(self) -> None:
         self.enabled: bool = False
@@ -134,7 +134,7 @@ class ShapeCapture:
         self._lock = threading.Lock()
 
     @classmethod
-    def get(cls) -> "ShapeCapture":
+    def get(cls) -> ShapeCapture:
         if cls._instance is None:
             cls._instance = ShapeCapture()
         return cls._instance
@@ -179,7 +179,7 @@ class ShapeCapture:
 
 
 class _NoopScope:
-    def __enter__(self) -> "_NoopScope":
+    def __enter__(self) -> _NoopScope:
         return self
 
     def __exit__(self, *args: object) -> None:

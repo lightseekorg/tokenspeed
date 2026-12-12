@@ -527,20 +527,20 @@ def verify_rows_no_filter_from_pools(
     if rows == 0:
         return
 
-    common = dict(
-        logits_row_stride=logits.stride(0),
-        slot_pool_stride=slot.stride(0),
-        q_pool_stride=q.stride(0),
-        q_slot_stride=q.stride(1),
-        candidates_row_stride=candidates.stride(0),
-        candidates_col_stride=candidates.stride(1),
-        stats_row_stride=scratch_scores.stride(0),
-        stats_field_stride=scratch_scores.stride(1),
-        ids_row_stride=scratch_ids.stride(0),
-        vocab_size=vocab_size,
-        NUM_TOKENS_PER_REQ=num_tokens_per_req,
-        NUM_CANDIDATES=num_candidates,
-    )
+    common = {
+        "logits_row_stride": logits.stride(0),
+        "slot_pool_stride": slot.stride(0),
+        "q_pool_stride": q.stride(0),
+        "q_slot_stride": q.stride(1),
+        "candidates_row_stride": candidates.stride(0),
+        "candidates_col_stride": candidates.stride(1),
+        "stats_row_stride": scratch_scores.stride(0),
+        "stats_field_stride": scratch_scores.stride(1),
+        "ids_row_stride": scratch_ids.stride(0),
+        "vocab_size": vocab_size,
+        "NUM_TOKENS_PER_REQ": num_tokens_per_req,
+        "NUM_CANDIDATES": num_candidates,
+    }
     _rejection_no_filter_stage1_kernel[(rows, num_blocks)](
         logits,
         req_pool_indices,

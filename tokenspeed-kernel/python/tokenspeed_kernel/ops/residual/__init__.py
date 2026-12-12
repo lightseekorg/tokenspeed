@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
+
 from __future__ import annotations
 
 import math
@@ -1564,15 +1565,15 @@ def mhc_fused_hc(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.residual.cuda  # noqa: E402,F401
-import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402,F401
-import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402,F401
-import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402,F401
-import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402,F401
-import tokenspeed_kernel.ops.residual.ascend  # noqa: E402,F401
-import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
-import tokenspeed_kernel.ops.residual.gluon  # noqa: E402,F401
-import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual.cuda  # noqa: E402
+import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402
+import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402
+import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402
+import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402
+import tokenspeed_kernel.ops.residual.ascend  # noqa: E402
+import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402
+import tokenspeed_kernel.ops.residual.gluon  # noqa: E402
+import tokenspeed_kernel.ops.residual.torch  # noqa: E402
 import tokenspeed_kernel.ops.residual.triton  # noqa: E402,F401
 from tokenspeed_kernel.ops.residual.cute_fused import (  # noqa: E402
     set_gated_residual_workspace_region,

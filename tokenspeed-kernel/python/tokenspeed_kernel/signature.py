@@ -21,8 +21,9 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Iterable
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import torch
@@ -34,8 +35,8 @@ __all__ = [
     "dense_format_signature",
     "dense_tensor_format",
     "format_signature",
-    "tensor_format",
     "format_signatures",
+    "tensor_format",
 ]
 
 

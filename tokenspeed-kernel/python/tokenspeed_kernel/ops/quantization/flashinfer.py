@@ -17,6 +17,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
 from __future__ import annotations
 
 from functools import cache
@@ -231,7 +232,7 @@ if platform.is_nvidia and platform.is_blackwell:
 
 __all__ = [
     "fp4_quantize",
+    "fp8_blockscale_quantize_runner_sm90",
     "mxfp8_quantize",
     "nvfp4_block_scale_interleave",
-    "fp8_blockscale_quantize_runner_sm90",
 ]

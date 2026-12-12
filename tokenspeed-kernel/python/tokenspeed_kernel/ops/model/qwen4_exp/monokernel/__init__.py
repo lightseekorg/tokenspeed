@@ -45,12 +45,12 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
     "FusedDecodeLayer",
-    "qwen4_exp_mtp_fuse_inputs",
-    "select_qwen4_exp_mtp_fuse_inputs_kernel",
     "prepare_qwen4_exp_delta_layer",
     "prepare_qwen4_exp_qsa_layer",
     "qwen4_exp_delta_layer_decode",
+    "qwen4_exp_mtp_fuse_inputs",
     "qwen4_exp_qsa_layer_decode",
+    "select_qwen4_exp_mtp_fuse_inputs_kernel",
 ]
 
 
@@ -393,5 +393,5 @@ def qwen4_exp_mtp_fuse_inputs(
 
 
 # Register the backends (side-effect imports).
-import tokenspeed_kernel.ops.model.qwen4_exp.monokernel.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.model.qwen4_exp.monokernel.gluon  # noqa: E402
 import tokenspeed_kernel.ops.model.qwen4_exp.monokernel.triton  # noqa: E402,F401

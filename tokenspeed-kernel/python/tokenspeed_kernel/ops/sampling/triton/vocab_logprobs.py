@@ -189,7 +189,7 @@ def _vocab_shard_logprobs_kernel(
     # The reference's running sum, block by block: a block's sum taken out
     # of the vector alone is exact (x + 0.0 == x).
     denom = tl.full((), 0.0, tl.float32)
-    for block in range(0, n_blocks):
+    for block in range(n_blocks):
         denom += tl.sum(tl.where(b == block, sums, 0.0), axis=0)
     token = tl.load(tokens_ptr + i).to(tl.int64)
     selected = tl.load(row + (token // shard_columns) * stride_rank)

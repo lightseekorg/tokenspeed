@@ -20,7 +20,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 import torch
 from tokenspeed_kernel.numerics.comparison import (
@@ -47,8 +48,8 @@ from tokenspeed_kernel.selection import (
 from tokenspeed_kernel.signature import FormatSignature
 
 # isort: split
-import tokenspeed_kernel.numerics.gemm  # noqa: F401
-import tokenspeed_kernel.numerics.moe  # noqa: F401
+import tokenspeed_kernel.numerics.gemm
+import tokenspeed_kernel.numerics.moe
 import tokenspeed_kernel.numerics.quantize  # noqa: F401
 
 __all__ = ["verify_kernel"]

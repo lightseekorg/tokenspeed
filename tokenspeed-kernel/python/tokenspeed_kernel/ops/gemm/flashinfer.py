@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import logging
@@ -395,10 +396,7 @@ if mm_mxfp8 is not error_fn:
         # like the Triton kernel assumes); mm_mxfp8 wants the [K, N]
         # column-major view. Shape alone cannot disambiguate square weights,
         # so decide by memory layout.
-        if B.shape[0] == k and B.stride(0) == 1:
-            b = B
-        else:
-            b = B.t()
+        b = B if B.shape[0] == k and B.stride(0) == 1 else B.t()
         n = b.shape[1]
         if k < 128 or k % 32 != 0 or n < 128:
             raise ValueError(
@@ -1048,11 +1046,9 @@ def _prefer_small_n_splitk(m: int, n: int, k: int) -> bool:
 
 _bf16_splitk = None
 if platform.is_nvidia and platform.arch_version == ArchVersion(10, 7):
-    try:
+    # Older optional FlashInfer builds keep the existing registered GEMM.
+    with contextlib.suppress(ImportError):
         from flashinfer.gemm.kernels import dense_bf16_gemm_sm100_splitk as _bf16_splitk
-    except ImportError:
-        # Older optional FlashInfer builds keep the existing registered GEMM.
-        pass
 
 
 def prefer_bf16_small_n_splitk(m: int, n: int, k: int, *, enable_pdl: bool) -> bool:
@@ -1289,12 +1285,12 @@ def select_tgv_decode_tile(
         for tile in candidates
     ]
     staged = min(sm_count, TGV_DECODE_STAGED_BYTES // smem_bytes)
-    for tile, grid in zip(candidates, grids):
+    for tile, grid in zip(candidates, grids, strict=True):
         if grid <= staged:
             return tile
     if not streaming or n < 2 * TGV_DECODE_MIN_ROWS_PER_SM * sm_count:
         return None
-    grid, tile = min(zip(grids, candidates))
+    grid, tile = min(zip(grids, candidates, strict=True))
     return tile if grid <= sm_count else None
 
 
@@ -1358,8 +1354,9 @@ def _flashinfer_tgv() -> _FlashInferTgv | None:
         )
     except ImportError as error:
         logger.warning(
-            f"FlashInfer TGV is unavailable ({error}); decode-sized BF16 GEMMs "
-            "on small weights keep cuBLASLt"
+            "FlashInfer TGV is unavailable (%s); decode-sized BF16 GEMMs "
+            "on small weights keep cuBLASLt",
+            error,
         )
         return None
     try:
@@ -1369,8 +1366,9 @@ def _flashinfer_tgv() -> _FlashInferTgv | None:
         )
     except TypeError as error:
         logger.warning(
-            f"FlashInfer's TGV launcher changed ({error}); decode-sized BF16 "
-            "GEMMs on small weights keep cuBLASLt"
+            "FlashInfer's TGV launcher changed (%s); decode-sized BF16 "
+            "GEMMs on small weights keep cuBLASLt",
+            error,
         )
         return None
     arch = platform.arch_version
@@ -1379,8 +1377,9 @@ def _flashinfer_tgv() -> _FlashInferTgv | None:
     tactics = resolve_tgv_tactics(_TGV_CUTE_EXT_TACTIC_CONFIGS, tiles)
     if tactics is None:
         logger.warning(
-            f"FlashInfer's TGV tactic table lacks one of {tiles}; "
-            "decode-sized BF16 GEMMs on small weights keep cuBLASLt"
+            "FlashInfer's TGV tactic table lacks one of %s; "
+            "decode-sized BF16 GEMMs on small weights keep cuBLASLt",
+            tiles,
         )
         return None
     return _FlashInferTgv(

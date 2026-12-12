@@ -94,15 +94,15 @@ if platform.is_nvidia:
 
     def _geometry(w: torch.nn.Module, device: torch.device, top_k: int) -> dict:
         local_experts, w13_rows, half_hidden = w.cake_w1.shape
-        return dict(
-            device_index=device.index,
-            num_experts=w.num_experts,
-            top_k=top_k,
-            hidden=2 * half_hidden,
-            intermediate=w13_rows // 2,
-            num_local_experts=local_experts,
-            local_expert_offset=getattr(w, "ep_rank", 0) * local_experts,
-        )
+        return {
+            "device_index": device.index,
+            "num_experts": w.num_experts,
+            "top_k": top_k,
+            "hidden": 2 * half_hidden,
+            "intermediate": w13_rows // 2,
+            "num_local_experts": local_experts,
+            "local_expert_offset": getattr(w, "ep_rank", 0) * local_experts,
+        }
 
     def _routed(
         w: torch.nn.Module,

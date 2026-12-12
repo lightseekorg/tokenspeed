@@ -43,8 +43,8 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
-    "FusedDecodeLayer",
     "MUSE_SPARK_PROJ_WORDS",
+    "FusedDecodeLayer",
     "muse_spark_draft_context_decode",
     "muse_spark_draft_head_decode",
     "muse_spark_draft_head_scratch_pairs",
