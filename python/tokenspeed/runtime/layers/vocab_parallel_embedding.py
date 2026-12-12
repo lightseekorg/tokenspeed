@@ -526,12 +526,16 @@ class VocabParallelEmbedding(torch.nn.Module):
         reduce_results: bool = True,
         *,
         query_shard: QueryShardPlan | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass for the vocabulary parallel embedding.
 
         Args:
             input_: The input tensor.
             reduce_results: Whether to reduce the results across all the model parallel GPUs.
+            out: Optional contiguous destination of this rank's lookup, such as
+                memory the all-reduce reads without staging. Not with
+                ``query_shard``.
             query_shard: The forward's query shard when ``input_`` holds this
                 rank's rows of a sharded extend (query context parallelism;
                 ``ctx.query_shard``). ``None`` -- the default, every other
@@ -549,6 +553,8 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         """
         sharded = query_shard is not None and query_shard.size > 1
+        if out is not None and sharded:
+            raise ValueError("a query-sharded embedding lookup takes no out")
         if sharded and self.tp_size > 1:
             if not reduce_results:
                 raise ValueError("a query-sharded embedding lookup reduces its rows")
@@ -569,12 +575,14 @@ class VocabParallelEmbedding(torch.nn.Module):
             return token_reduce_scatter(
                 self._partial_lookup(ids), self.tp_group, counts
             )
-        output_parallel = self._partial_lookup(input_)
+        output_parallel = self._partial_lookup(input_, out)
         if self.tp_size > 1 and reduce_results:
             return all_reduce(output_parallel, self.tp_group)
         return output_parallel
 
-    def _partial_lookup(self, input_: torch.Tensor) -> torch.Tensor:
+    def _partial_lookup(
+        self, input_: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """This rank's vocab shard's contribution to every row of ``input_``:
         the embedding of ids inside the shard, zero rows for the others. The
         sum over the TP group is the full embedding; a single rank's shard is
@@ -596,7 +604,10 @@ class VocabParallelEmbedding(torch.nn.Module):
                     self.shard_indices.added_vocab_start_index,
                     self.shard_indices.added_vocab_end_index,
                 ),
+                out,
             )
+        if out is not None:
+            return out.copy_(self._partial_lookup(input_))
         if self.tp_size == 1:
             # No shard mask here: clamp the out-of-range ids CUDA-graph capture warmup can feed.
             masked_input = input_.clamp(min=0, max=self.num_embeddings_padded - 1)

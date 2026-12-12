@@ -141,6 +141,7 @@ __all__ = [
     "select_verify_budget",
     "DecodeAddressOutputs",
     "dspark_rows",
+    "dspark_rows_stages",
     "dspark_anchors",
     "dspark_block",
     "dspark_workspace",
@@ -1873,6 +1874,27 @@ def dspark_rows(
         values, norm_weight, norm_eps, positions, cos_sin_cache, window, slots, out
     )
     return out
+
+
+def dspark_rows_stages(
+    values: torch.Tensor,
+    norm_weights: tuple[torch.Tensor, ...],
+    norm_eps: float,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    windows: tuple[torch.Tensor, ...],
+    slots: torch.Tensor,
+) -> None:
+    """``dspark_rows`` for every draft stage in one launch.
+
+    Stage ``s`` normalizes ``values[:, 512 s : 512 s + 512]`` with
+    ``norm_weights[s]``, rotates it with the shared ``cos_sin_cache`` and writes
+    its rows to ``windows[s]`` at ``slots``, bit for bit what one ``dspark_rows``
+    call a stage writes. Up to 4 stages; the windows share one geometry.
+    """
+    _kernel("dspark_rows_stages", values)(
+        values, norm_weights, norm_eps, positions, cos_sin_cache, windows, slots
+    )
 
 
 def dspark_workspace(

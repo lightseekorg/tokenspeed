@@ -3316,8 +3316,13 @@ class DeepseekV41Attention(nn.Module):
             # hands it the query unrotated: the kernel rotates both.
             defer_query_rope = decode_query_rope or (
                 not fused_output
-                and mode.is_extend()
-                and not mode.is_mixed()
+                and (
+                    (mode.is_extend() and not mode.is_mixed())
+                    or (
+                        mode.is_decode()
+                        and getattr(backend, "rotates_decode_query", False)
+                    )
+                )
                 and query_gather is None
                 and self._out_rope_cache(q) is not None
             )
@@ -3342,8 +3347,8 @@ class DeepseekV41Attention(nn.Module):
                 swa = self.rotary_emb.apply_owned(swa, positions, False)
             swa_written = decode_query_rope
             if (
-                not decode_query_rope
-                and not fused_decode
+                not fused_decode
+                and not defer_query_rope
                 and q.is_cuda
                 and mode.is_decode()
                 and self.head_dim == 512

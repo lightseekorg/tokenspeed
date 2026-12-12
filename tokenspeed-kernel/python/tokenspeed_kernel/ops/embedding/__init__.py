@@ -480,6 +480,7 @@ def vocab_shard_embedding(
     org_range: tuple[int, int],
     num_org_padding: int,
     added_range: tuple[int, int],
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Gather one vocabulary shard's embeddings, zeroing IDs of other shards.
 
@@ -495,9 +496,12 @@ def vocab_shard_embedding(
         org_range: Global ``(start, end)`` of the shard's original rows.
         num_org_padding: Padding rows between the original and added rows.
         added_range: Global ``(start, end)`` of the shard's added rows.
+        out: Optional contiguous ``[*indices.shape, D]`` destination in the
+            weight's dtype, such as memory the following all-reduce reads.
 
     Returns:
-        ``[*indices.shape, D]`` embeddings in the weight's dtype.
+        ``[*indices.shape, D]`` embeddings in the weight's dtype (``out`` when
+        given).
     """
     org_start, org_end = org_range
     added_start, added_end = added_range
@@ -520,6 +524,16 @@ def vocab_shard_embedding(
         raise ValueError(
             "vocabulary shard gather requires colocated GPU tensors and contiguous IDs"
         )
+    if out is not None and (
+        out.shape != (*indices.shape, weight.shape[1])
+        or out.dtype != weight.dtype
+        or out.device != indices.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "vocabulary shard gather out must be a contiguous [*ids, D] tensor "
+            "in the weight's dtype"
+        )
     kernel = select_kernel(
         "embedding",
         "vocab_shard_embedding",
@@ -528,7 +542,7 @@ def vocab_shard_embedding(
         override=None,
         solution=None,
     )
-    return kernel(weight, indices, org_range, num_org_padding, added_range)
+    return kernel(weight, indices, org_range, num_org_padding, added_range, out)
 
 
 class PublishedEngramShard(Protocol):

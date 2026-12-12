@@ -50,11 +50,11 @@ def fuses_rope(q: torch.Tensor, indices: torch.Tensor) -> bool:
         indices: Int32 [tokens, selected_width] rows of the workspace.
 
     Returns:
-        True when the generic kernel serves the shape (not the compact
-        H=64/128 kernel with a selected width above 128) and the selected
-        width is a multiple of 32.
+        True when the generic kernel serves the shape: not the compact
+        H=64/128 kernel with a selected width above 128. The generic kernel
+        also takes a ragged last tile.
     """
-    return not _use_sparse_prefill(q, indices) and indices.shape[1] % _TILE_K == 0
+    return not _use_sparse_prefill(q, indices)
 
 
 _LOG2E = 1.4426950408889634
@@ -189,6 +189,7 @@ def gluon_dsv41_dense_prefill_gfx950(
     OUT_ROPE: gl.constexpr,
     ROPE_DIM: gl.constexpr,
     SELECTED_WIDTH: gl.constexpr,
+    FULL_WIDTH: gl.constexpr,
     BLOCK_H: gl.constexpr,
     TILE_K: gl.constexpr,
     HEAD_DIM: gl.constexpr,
@@ -288,7 +289,11 @@ def gluon_dsv41_dense_prefill_gfx950(
         + pid // NUM_XCDS
     )
     head_offset = gl.program_id(axis=1) * BLOCK_H
-    valid_len = gl.load(lens + token_idx).to(tl.int32)
+    # FULL_WIDTH: every token attends over its whole selection (lens unused).
+    if FULL_WIDTH:
+        valid_len = SELECTED_WIDTH
+    else:
+        valid_len = gl.load(lens + token_idx).to(tl.int32)
     if QUERY_ROPE or OUT_ROPE:
         # Negative (padding) positions use the identity row 0, as rope_inplace.
         position = gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
@@ -488,7 +493,7 @@ def _validate_inputs(
     q: torch.Tensor,
     kv: torch.Tensor,
     indices: torch.Tensor,
-    lens: torch.Tensor,
+    lens: torch.Tensor | None,
     attn_sink: torch.Tensor,
     out: torch.Tensor | None,
 ) -> None:
@@ -520,11 +525,11 @@ def _validate_inputs(
     if indices.device != q.device or not indices.is_contiguous():
         raise ValueError("indices must be contiguous and on the same device as q")
 
-    if lens.dtype != torch.int32:
+    if lens is not None and lens.dtype != torch.int32:
         raise TypeError(f"lens must be int32, got {lens.dtype}")
-    if lens.shape != (q.shape[0],):
+    if lens is not None and lens.shape != (q.shape[0],):
         raise ValueError(f"lens must have shape [tokens], got {tuple(lens.shape)}")
-    if lens.device != q.device or not lens.is_contiguous():
+    if lens is not None and (lens.device != q.device or not lens.is_contiguous()):
         raise ValueError("lens must be contiguous and on the same device as q")
 
     if attn_sink.dtype not in (torch.float32, torch.bfloat16):
@@ -548,7 +553,7 @@ def _validate_inputs(
         ("q", q),
         ("kv", kv),
         ("indices", indices),
-        ("lens", lens),
+        ("lens", indices if lens is None else lens),
         ("attn_sink", attn_sink),
     ):
         if _shares_storage(out, tensor):
@@ -559,7 +564,7 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
     q: torch.Tensor,
     kv: torch.Tensor,
     indices: torch.Tensor,
-    lens: torch.Tensor,
+    lens: torch.Tensor | None,
     attn_sink: torch.Tensor,
     softmax_scale: float,
     out: torch.Tensor | None = None,
@@ -574,7 +579,8 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
         kv: Contiguous BF16 storage reshapeable to rows of 512 channels.
         indices: Contiguous int32 selected-row indices shaped
             `[tokens, selected_width]`. Negative entries are ignored.
-        lens: Contiguous int32 valid selected widths shaped `[tokens]`.
+        lens: Contiguous int32 valid selected widths shaped `[tokens]`, or
+            None when every token uses its full selected width.
         attn_sink: Contiguous FP32 or BF16 sink logits with at least one value
             per query head.
         softmax_scale: Scale applied to query-key dot products.
@@ -596,7 +602,8 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
     q = _check_tensor("q", q)
     kv = _check_tensor("kv", kv)
     indices = _check_tensor("indices", indices)
-    lens = _check_tensor("lens", lens)
+    if lens is not None:
+        lens = _check_tensor("lens", lens)
     attn_sink = _check_tensor("attn_sink", attn_sink)
     if out is not None:
         out = _check_tensor("out", out)
@@ -642,6 +649,10 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
                     "inner stride of 1, on the same device as q"
                 )
     if _use_sparse_prefill(q, indices):
+        if lens is None:
+            lens = torch.full(
+                (q.shape[0],), indices.shape[1], dtype=torch.int32, device=q.device
+            )
         return gluon_dsv41_dense_prefill_sparse_gfx950(
             q=q,
             kv=kv,
@@ -662,10 +673,10 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
         q,
         kv_rows,
         indices,
-        lens,
+        indices if lens is None else lens,
         attn_sink.reshape(-1),
         output,
-        rope_positions if rope else lens,
+        rope_positions if rope else indices,
         query_rope_cos_sin if query_rope_cos_sin is not None else attn_sink,
         out_rope_cos_sin if out_rope_cos_sin is not None else attn_sink,
         0 if query_rope_cos_sin is None else query_rope_cos_sin.stride(0),
@@ -677,6 +688,7 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
         OUT_ROPE=out_rope_cos_sin is not None,
         ROPE_DIM=_ROPE_DIM,
         SELECTED_WIDTH=width,
+        FULL_WIDTH=lens is None,
         BLOCK_H=_BLOCK_H,
         TILE_K=_TILE_K,
         HEAD_DIM=512,

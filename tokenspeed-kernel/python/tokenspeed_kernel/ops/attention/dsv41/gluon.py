@@ -272,7 +272,8 @@ if current_platform().is_amd:
             or prefill_kv.dtype != torch.bfloat16
             or not prefill_kv.is_contiguous()
             or prefill_indices.dtype != torch.int32
-            or prefill_indices.shape[-1] not in _GFX950_PREFILL_WIDTHS
+            # 133: DSpark draft attention, a 128-row window plus the 5-row block.
+            or prefill_indices.shape[-1] not in _GFX950_PREFILL_WIDTHS | {133}
             or not gfx950_dense_prefill.fuses_rope(q, prefill_indices)
             or (out is not None and not out.is_contiguous())
             or positions.dtype not in (torch.int32, torch.int64)
@@ -292,12 +293,8 @@ if current_platform().is_amd:
             q.contiguous(),
             prefill_kv,
             prefill_indices.contiguous(),
-            torch.full(
-                (q.shape[0],),
-                prefill_indices.shape[-1],
-                dtype=torch.int32,
-                device=q.device,
-            ),
+            # Every row attends over its whole selection.
+            None,
             attn_sink[: q.shape[1]].contiguous(),
             softmax_scale,
             out,

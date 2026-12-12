@@ -56,6 +56,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 from tokenspeed.runtime.models.deepseek_v41 import (
     DeepseekV41ForCausalLM,
     DeepseekV41Model,
+    _all_reduce_output,
     _merged,
     _norm,
     _replicated,
@@ -94,6 +95,8 @@ class _WindowSelection:
     page: torch.Tensor
     row: torch.Tensor
     indices: torch.Tensor
+    # On gfx950 the workspace attention rotates the query and the output.
+    rotates_query: bool = False
 
 
 def _write_window_rows(
@@ -147,6 +150,12 @@ class _WindowAttention:
         # local heads (16 at TP4) skip padding to 64 heads of which 3/4 are
         # zeros. Elsewhere padding stays the default, as before.
         return not current_platform().is_amd
+
+    @property
+    def rotates_decode_query(self) -> bool:
+        """Whether forward_v41 takes the decode query unrotated and unpadded
+        (``query_rope_cache``) and rotates it inside the attention."""
+        return self.selection.rotates_query
 
     @property
     def supports_fused_prefill(self) -> bool:
@@ -217,9 +226,6 @@ class _WindowAttention:
     ):
         if prefill_query_rope_cache is not None:
             raise ValueError("DSpark window attention only serves decode")
-        if query_rope_cache is not None:
-            # An unrotated query (deferred by the layer) is rotated in place.
-            rope_inplace(q, positions, query_rope_cache, None)
         if key_rows is not None:
             raise ValueError("DSpark window attention does not accept query sharding")
         if index_q is not None or index_weights is not None:
@@ -234,6 +240,29 @@ class _WindowAttention:
             raise ValueError(
                 "Fused DSpark attention requires decode with its RoPE table"
             )
+        if query_rope_cache is not None and fused_decode_groups is None:
+            # The layer deferred the query's RoPE (rotates_decode_query): one
+            # kernel rotates q, attends and rotates the output back.
+            kv = self._workspace(
+                swa, positions, swa_rope_cache, swa_norm_weight, swa_norm_eps
+            )
+            return dsv41.selected_prefill_attention_rope(
+                q,
+                None,
+                None,
+                attn_sink,
+                softmax_scale,
+                None,
+                V41_PREFILL_QUERY_TILE,
+                kv.view(-1, 1, kv.shape[-1]),
+                self.selection.indices,
+                positions,
+                query_rope_cache,
+                out_rope_cache,
+            )
+        if query_rope_cache is not None:
+            # An unrotated query (deferred by the layer) is rotated in place.
+            rope_inplace(q, positions, query_rope_cache, None)
         kv = self._workspace(
             swa, positions, swa_rope_cache, swa_norm_weight, swa_norm_eps
         )
@@ -459,6 +488,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         positions = positions.reshape(-1)
         slots = slots.reshape(-1)
         head_dim = self.attention_params["head_dim"]
+        if self._write_context_kv_stages(kv, positions, slots, cache_pool):
+            return
         for stage, layer in enumerate(self.layers):
             window = cache_pool.dspark_kv(stage)
             stage_kv = kv[:, stage * head_dim : (stage + 1) * head_dim]
@@ -483,6 +514,44 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 _write_window_rows(
                     window, slots, self._main_kv(layer.attn, stage_kv, positions)
                 )
+
+    def _write_context_kv_stages(self, kv, positions, slots, cache_pool) -> bool:
+        """Write every stage's window rows in one launch where they share the
+        RoPE table, the norm epsilon and the window geometry (CUDA/HIP, head
+        dim 512). Returns whether it wrote them."""
+        if not kv.is_cuda or self.attention_params["head_dim"] != 512:
+            return False
+        attentions = [layer.attn for layer in self.layers]
+        for attention in attentions:
+            attention.rotary_emb._prepare_cache(kv.device)
+        table = attentions[0].rotary_emb.cos_sin_cache
+        eps = attentions[0].kv_norm.variance_epsilon
+        windows = tuple(cache_pool.dspark_kv(stage) for stage in range(len(attentions)))
+        if (
+            len(attentions) > 4
+            # Layers with one frequency schedule share the table's storage.
+            or any(
+                a.rotary_emb.cos_sin_cache.data_ptr() != table.data_ptr()
+                or a.rotary_emb.cos_sin_cache.shape != table.shape
+                for a in attentions
+            )
+            or any(a.kv_norm.variance_epsilon != eps for a in attentions)
+            or any(
+                w.shape != windows[0].shape or w.stride() != windows[0].stride()
+                for w in windows
+            )
+        ):
+            return False
+        dsv41.dspark_rows_stages(
+            kv,
+            tuple(a.kv_norm.weight for a in attentions),
+            eps,
+            positions,
+            table,
+            windows,
+            slots,
+        )
+        return True
 
     def forward_backbone(
         self,
@@ -519,14 +588,27 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 block_size,
             )
         )
-        selection = _WindowSelection(page, row, indices)
+        # gfx950's workspace attention rotates q and the output itself.
+        selection = _WindowSelection(
+            page, row, indices, bonus_token_ids.is_cuda and current_platform().is_cdna4
+        )
         gate_rows = None
         if self.random_decode_gate:
             # Short windows have trailing padding. A live window contains its
             # anchor, whereas a filler request has no valid slot at all.
             valid = (history_slots >= 0).any(dim=1).repeat_interleave(block_size)
             gate_rows = self._make_gate_rows(valid, random=True)
-        h = self.embed_tokens(ids)
+        embed = self.embed_tokens
+        # The lookup lands in the memory the vocabulary all-reduce reads, which
+        # then needs no staging copy.
+        target = (
+            _all_reduce_output(
+                (ids.numel(), embed.embedding_dim), embed.weight, embed.tp_group
+            )
+            if embed.tp_size > 1
+            else None
+        )
+        h = embed(ids, out=target) if target is not None else embed(ids)
         h = h[:, None, :].repeat(1, self.config.hc_mult, 1)
         pending_post = None
         for stage, layer in enumerate(self.layers):

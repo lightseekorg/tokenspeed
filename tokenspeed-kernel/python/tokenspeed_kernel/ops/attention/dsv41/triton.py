@@ -3187,6 +3187,158 @@ def triton_dsv41_dspark_rows(
     )
 
 
+@triton.jit(do_not_specialize=["X0", "POS0", "CS0", "S0", "W0", "W1", "PAGES"])
+def _dspark_rows_stages_kernel(
+    X,
+    N0,
+    N1,
+    N2,
+    N3,
+    POS,
+    CS,
+    SLOTS,
+    WIN0,
+    WIN1,
+    WIN2,
+    WIN3,
+    X0,
+    POS0,
+    CS0,
+    S0,
+    W0,
+    W1,
+    PAGES,
+    P: tl.constexpr,
+    MAX_POS: tl.constexpr,
+    R: tl.constexpr,
+    EPS: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    # Program (token, stage) writes stage's row of the token: values columns
+    # [512 stage, 512 stage + 512), the stage's norm weight and window.
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    token = tl.program_id(0).to(tl.int64)
+    stage = tl.program_id(1)
+    norm = N0
+    window = WIN0
+    if stage == 1:
+        norm = N1
+        window = WIN1
+    elif stage == 2:
+        norm = N2
+        window = WIN2
+    elif stage == 3:
+        norm = N3
+        window = WIN3
+    d = tl.arange(0, 512)
+    restored = _dspark_row_value(
+        X + stage * 512,
+        norm,
+        POS,
+        CS,
+        token,
+        X0,
+        POS0,
+        CS0,
+        MAX_POS,
+        R,
+        EPS,
+        True,
+        True,
+    )
+    slot = tl.load(SLOTS + token * S0).to(tl.int64)
+    live = (slot >= 0) & (slot // P < PAGES)
+    page = tl.maximum(slot, 0) // P
+    row = tl.maximum(slot, 0) % P
+    tl.store(window + page * W0 + row * W1 + d, restored, live)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@register_kernel(
+    "attention",
+    "dsv41_dspark_rows_stages",
+    name="triton_dsv41_dspark_rows_stages",
+    solution="triton",
+    capability=_CACHE_CAPABILITY,
+    signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+    traits={},
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_dspark_rows_stages(
+    values, norm_weights, norm_eps, positions, cos_sin_cache, windows, slots
+):
+    stages = len(windows)
+    tokens = values.shape[0]
+    if (
+        not 1 <= stages <= 4
+        or len(norm_weights) != stages
+        or values.ndim != 2
+        or values.shape[1] != 512 * stages
+        or values.stride(1) != 1
+    ):
+        raise ValueError(
+            "DSpark stage rows need BF16 [tokens, 512 * stages] values with unit "
+            "column stride and 1-4 stages"
+        )
+    if any(w.shape != (512,) or not w.is_contiguous() for w in norm_weights):
+        raise ValueError("DSpark kv_norm weights must be contiguous [512] vectors")
+    _integers(positions, (tokens,), "positions")
+    _integers(slots, (tokens,), "slots")
+    if (
+        cos_sin_cache.ndim != 2
+        or cos_sin_cache.dtype != torch.float32
+        or cos_sin_cache.shape[1] % 2
+        or not 2 <= cos_sin_cache.shape[1] <= 512
+        or cos_sin_cache.stride(1) != 1
+    ):
+        raise ValueError("DSpark RoPE table must be FP32 [positions,even rotary_dim]")
+    first = windows[0]
+    if any(
+        w.ndim != 3
+        or w.dtype != torch.bfloat16
+        or w.shape != first.shape
+        or w.stride() != first.stride()
+        or w.shape[2] != 512
+        or w.stride(2) != 1
+        for w in windows
+    ):
+        raise ValueError(
+            "DSpark stage windows must be BF16 [pages,rows,512] fields of one geometry"
+        )
+    _same_device(values, (*norm_weights, positions, cos_sin_cache, *windows, slots))
+    if tokens == 0:
+        return
+    padded_norms = tuple(norm_weights) + (norm_weights[0],) * (4 - stages)
+    padded_windows = tuple(windows) + (first,) * (4 - stages)
+    enable_pdl = pdl_enabled()
+    _dspark_rows_stages_kernel[(tokens, stages)](
+        values,
+        *padded_norms,
+        positions,
+        cos_sin_cache,
+        slots,
+        *padded_windows,
+        values.stride(0),
+        positions.stride(0),
+        cos_sin_cache.stride(0),
+        slots.stride(0),
+        first.stride(0),
+        first.stride(1),
+        first.shape[0],
+        first.shape[1],
+        cos_sin_cache.shape[0],
+        cos_sin_cache.shape[1],
+        float(norm_eps),
+        enable_pdl=enable_pdl,
+        num_warps=4,
+        enable_fp_fusion=False,
+        debug=True,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
 @triton.jit(
     do_not_specialize=[
         "X0",
