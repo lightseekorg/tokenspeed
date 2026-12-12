@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING
 
@@ -214,6 +214,9 @@ class EagleHarness(Eagle4):
         self._live_sampled = False
         # The request pool rows of the last round opened, whose verify_num
         # the policy publishes (the rows' trees of earlier rounds keep theirs).
+        # A slot leaves when anything but a round rewrites its tree (an
+        # admission, a restore); all leave when the mirror is reset
+        # (``_forget_round_slots``).
         self._round_slots: frozenset[int] = frozenset()
         # Recorded behind each depth the host launches (index 0: before depth 1).
         self._depth_done: list[torch.cuda.Event] = []
@@ -321,14 +324,22 @@ class EagleHarness(Eagle4):
         drafted, whatever request the last round ran in its slot: it
         verifies the full window."""
         super().import_slot_state(slot, src, stream, admission_id=admission_id)
-        self._round_slots = self._round_slots - {slot}
+        self._forget_round_slots((slot,))
 
     @override
-    def on_remote_spec_candidates_landed(self, slot: int) -> None:
-        """A remote prefill's candidates fill the slot's whole window,
-        whatever request the last round ran in it: they verify the full
-        window."""
-        self._round_slots = self._round_slots - {slot}
+    def on_slots_reset(self, slots: Sequence[int] | None) -> None:
+        """A new request's slot holds no tree the last round drafted (a PD
+        landing's comes from the remote prefill, or none): it verifies the
+        full window until a round of its own (a local prefill's) drafts it."""
+        self._forget_round_slots(slots)
+
+    def _forget_round_slots(self, slots: Sequence[int] | None) -> None:
+        """Drop ``slots`` (None: every slot) from the last round's: their
+        next verify reads the full window, not the mirror."""
+        if slots is None:
+            self._round_slots = frozenset()
+        elif self._round_slots:
+            self._round_slots = self._round_slots.difference(int(s) for s in slots)
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
@@ -827,13 +838,16 @@ class EagleHarness(Eagle4):
         """The verify graph's rows: the narrowest capacity holding the
         round's ``verify_num``, which its finalize (run by ``complete_round``,
         before this) mirrors to the host. The mirror holds the last round's
-        alone: a request that round did not draft for (another request's
-        prefill ran it, or a retraction restore or remote prefill put its
-        tree back since) verifies that tree at the full window."""
+        alone: a request whose tree that round did not draft (another
+        request's round ran since, or an admission, a retraction restore or
+        a recapture reset its slot: ``_forget_round_slots``) verifies the
+        full window."""
         capacities = self.decode_graph_query_capacities(padded_bs)
         if len(capacities) == 1:
             return capacities[0]
-        if not self._round_slots.issuperset(
+        # An idle replay (no request) reads no tree, and no round may have
+        # published since a recapture.
+        if actual_bs == 0 or not self._round_slots.issuperset(
             self.input_buffers.req_pool_indices_host[:actual_bs]
         ):
             return capacities[-1]
@@ -1029,6 +1043,8 @@ class EagleHarness(Eagle4):
             if isinstance(self.policy, DevicePolicy):
                 # The finalize below is captured without a warm-up round.
                 self.policy.warm_up_verify_publish()
+            # The warm-ups left no round's verify_num in the mirror.
+            self._forget_round_slots(None)
             for sampled in samples:
                 graph = torch.cuda.CUDAGraph(keep_graph=chain is not None)
                 with torch.cuda.graph(graph, pool=pool, stream=stream):
@@ -1047,6 +1063,8 @@ class EagleHarness(Eagle4):
 
     @override
     def release_round_graphs(self) -> None:
+        # A recapture follows, which resets the mirror.
+        self._forget_round_slots(None)
         if self._chain is not None:
             self._chain.release()
         self._depth_graphs.clear()

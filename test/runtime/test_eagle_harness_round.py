@@ -31,13 +31,13 @@ the GPU, behind the decode graph (``replay_decode_graph``) or from
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import random
 import sys
 from collections.abc import Callable
-from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -843,42 +843,133 @@ def test_a_restored_request_verifies_the_full_window(tmp_path) -> None:
     assert width == NODES
 
 
-@needs_host_chain
-@torch.inference_mode()
-def test_landed_remote_candidates_verify_the_full_window(tmp_path) -> None:
-    """A PD decode node lands a remote prefill's candidates
-    (``ModelExecutor.write_remote_spec_candidate_ids``) in a slot the last
-    round drafted for another request (which then finished): they verify at
-    the full window, not that round's width."""
+def _drafted_two_slots(tmp_path) -> _Rounds:
+    """Rounds whose last drafted slot 1 after slot 0 (both requests then
+    finished), at a ``verify_num`` narrower than the full window."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
     rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
-    drafter = rounds.drafter
     rng = random.Random(3)
     for slot in (0, 1):
         rounds.draft(1, rng, slots=[slot])
         rounds.finish_round(1)
-        drafter.complete_round()
-    verify_num = int(drafter.policy.verify_num.item())
+        rounds.drafter.complete_round()
+    verify_num = int(rounds.drafter.policy.verify_num.item())
     assert next(w for w in (8, 16, NODES) if w >= verify_num) < NODES
-    landed = []
-    executor = SimpleNamespace(
-        device_module=SimpleNamespace(stream=lambda stream: nullcontext()),
-        execution_stream=None,
-        runtime_states=SimpleNamespace(
-            write_remote_spec_candidate_ids=lambda slot, ids: landed.append(slot)
-        ),
-        drafter=drafter,
-    )
-    ModelExecutor.write_remote_spec_candidate_ids(executor, 1, [0] * NODES)
-    assert landed == [1]
+    return rounds
+
+
+def _verify_width(rounds: _Rounds, slot: int) -> int:
+    """The verify graph's rows for a decode of the request in ``slot``."""
     # The host indices ``stage_input_buffers`` copies from the decode batch.
-    rounds.buffers.req_pool_indices_host = (1,)
-    width = drafter.prepare_decode_graph_token_layout(
+    rounds.buffers.req_pool_indices_host = (slot,)
+    return rounds.drafter.prepare_decode_graph_token_layout(
         rounds.decode_ctx(1), actual_bs=1, padded_bs=1
     )
-    assert width == NODES
+
+
+def _executor(rounds: _Rounds) -> SimpleNamespace:
+    """The ``ModelExecutor`` state its slot resets touch, around ``rounds``."""
+    executor = SimpleNamespace(
+        device=rounds.drafter.device,
+        device_module=torch.cuda,
+        default_stream=torch.cuda.current_stream(),
+        execution_stream=torch.cuda.Stream(),
+        runtime_states=rounds.states,
+        drafter=rounds.drafter,
+        attn_backend=SimpleNamespace(
+            invalidate_cache_residency=lambda rows, stream: None,
+            reset_request_workspace=lambda rows, stream: None,
+        ),
+        config=SimpleNamespace(max_req_pool_size=POOL - 1),
+        input_buffers=SimpleNamespace(
+            all_extends_mid_chunk=False, reset_row_slots=lambda: None
+        ),
+        tree_spec=None,
+        _active_multimodal_context=None,
+        _active_positions_override=None,
+    )
+    executor._write_valid_cache_lengths = functools.partial(
+        ModelExecutor._write_valid_cache_lengths, executor
+    )
+    return executor
+
+
+@needs_host_chain
+@torch.inference_mode()
+@pytest.mark.parametrize("candidates", [False, True])
+def test_a_landed_remote_prefill_verifies_the_full_window(tmp_path, candidates) -> None:
+    """A PD decode node lands a remote prefill
+    (``ModelExecutor.reset_remote_prefill_cache_lengths``, then its
+    candidates if it sent any) in a slot the last round drafted for another
+    request (which then finished): it verifies at the full window, not that
+    round's width."""
+    rounds = _drafted_two_slots(tmp_path)
+    executor = _executor(rounds)
+    ModelExecutor.reset_remote_prefill_cache_lengths(
+        executor,
+        SimpleNamespace(
+            num_extends=lambda: 1, request_pool_indices=[1], prefill_lengths=[100]
+        ),
+    )
+    if candidates:
+        ModelExecutor.write_remote_spec_candidate_ids(executor, 1, [0] * NODES)
+    torch.cuda.current_stream().wait_stream(executor.execution_stream)
+    assert _verify_width(rounds, 1) == NODES
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_request_drafted_before_a_recapture_verifies_the_full_window(
+    tmp_path,
+) -> None:
+    """Recapturing the round graphs (a memory resume, a ``reload_forward``)
+    resets the host mirror: a tree the last round drafted before it verifies
+    at the full window rather than waiting on a ``verify_num`` the mirror no
+    longer holds."""
+    rounds = _drafted_two_slots(tmp_path)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    rounds.drafter.capture_round_graphs(
+        MAX_BS, stream=stream, pool=torch.cuda.graph_pool_handle()
+    )
+    torch.cuda.current_stream().wait_stream(stream)
+    assert _verify_width(rounds, 1) == NODES
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_request_drafted_before_a_graph_release_verifies_the_full_window(
+    tmp_path,
+) -> None:
+    """Releasing the round graphs (before a memory release or a recapture)
+    forgets the last round's slots, as the recapture that follows resets the
+    host mirror."""
+    rounds = _drafted_two_slots(tmp_path)
+    rounds.drafter.release_round_graphs()
+    assert _verify_width(rounds, 1) == NODES
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_slots_forgotten_before_a_recapture_verify_the_full_window(
+    tmp_path,
+) -> None:
+    """``ModelExecutor.forget_served_inputs`` resets every slot before a
+    recapture: the last round's slot no longer narrows its verify."""
+    rounds = _drafted_two_slots(tmp_path)
+    ModelExecutor.forget_served_inputs(_executor(rounds))
+    assert _verify_width(rounds, 1) == NODES
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_the_last_round_slot_still_narrows(tmp_path) -> None:
+    """A slot reset elsewhere leaves the last round's request narrowing."""
+    rounds = _drafted_two_slots(tmp_path)
+    rounds.drafter.on_slots_reset([0])
+    assert _verify_width(rounds, 1) < NODES
 
 
 @torch.inference_mode()

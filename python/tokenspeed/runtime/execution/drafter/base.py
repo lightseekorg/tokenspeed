@@ -541,12 +541,14 @@ class BaseDrafter:
         del admission_id
         unpack_slot_rows(self.slot_state_rows(slot), src, stream)
 
-    def on_remote_spec_candidates_landed(self, slot: int) -> None:
-        """Called on the forward thread after
-        ``ModelExecutor.write_remote_spec_candidate_ids`` writes a remote
-        prefill's (PD decode) candidates into ``slot``: no local round drafted
-        them. Most drafters need no action."""
-        del slot
+    def on_slots_reset(self, slots: Sequence[int] | None) -> None:
+        """Called on the forward thread when ``ModelExecutor`` (re)starts
+        request slots' histories: a forward's extends (``execute_forward_op``,
+        before its own round), a PD decode landing with or without remote
+        candidates (``reset_remote_prefill_cache_lengths``), or every slot
+        (None, ``forget_served_inputs``) before a recapture. Most drafters
+        need no action."""
+        del slots
 
     @abstractmethod
     def run(

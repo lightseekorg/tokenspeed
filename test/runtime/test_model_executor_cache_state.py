@@ -91,6 +91,7 @@ def test_remote_prefill_seeds_the_complete_prompt_length(monkeypatch):
     executor.default_stream = object()
     executor.execution_stream = _ExecutionStream()
     executor.runtime_states = _RuntimeStates()
+    executor.drafter = None
 
     forward_op = SimpleNamespace(
         request_pool_indices=[7, 11, 13],
@@ -140,6 +141,7 @@ def test_a_landing_clears_the_working_state_its_slot_kept(monkeypatch):
     executor.default_stream = object()
     executor.execution_stream = _ExecutionStream()
     executor.runtime_states = _RuntimeStates()
+    executor.drafter = None
 
     forward_op = SimpleNamespace(
         request_pool_indices=[7, 11, 13],
