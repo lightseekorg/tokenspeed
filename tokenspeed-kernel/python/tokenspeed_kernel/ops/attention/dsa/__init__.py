@@ -21,8 +21,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import torch
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
@@ -196,7 +196,7 @@ def _blockscaled_signature_and_scales(
         )
     else:
         signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return signature, {"q_scale": q_scale, "k_scale": k_scale, "v_scale": v_scale}
 
 
 LSE_LN = math.log2(math.e)
@@ -2112,16 +2112,16 @@ def plan_dsa_topk(
         if mode != "dsa_prefill_topk":
             raise ValueError("Workspace rows are a prefill top-k input")
         features.add(INDEX_K_WORKSPACE_ROWS_FEATURE)
-    traits = dict(
-        logits_dtype=logits_dtype,
-        index_heads=index_heads,
-        head_dim=head_dim,
-        topk=topk,
-        page_size=page_size,
-        index_k_format=index_k_format,
-        index_k_layout="packed",
-        slot_order=slot_order,
-    )
+    traits = {
+        "logits_dtype": logits_dtype,
+        "index_heads": index_heads,
+        "head_dim": head_dim,
+        "topk": topk,
+        "page_size": page_size,
+        "index_k_format": index_k_format,
+        "index_k_layout": "packed",
+        "slot_order": slot_order,
+    }
     if q_lens:
         traits["q_len"] = q_lens
     return KernelPlan.select(
@@ -2803,16 +2803,16 @@ def dsa_plan(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.attention.dsa.cuda  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsa.cute_dsl  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsa.deep_gemm  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsa.flashinfer  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsa.flashinfer_prims  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsa.triton  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsa.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.dsa.cuda  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsa.cute_dsl  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsa.deep_gemm  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsa.flashinfer  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsa.flashinfer_prims  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsa.triton  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsa.gluon  # noqa: E402
 
 if current_platform().is_npu:
-    import tokenspeed_kernel.ops.attention.dsa.ascend  # noqa: E402,F401
+    import tokenspeed_kernel.ops.attention.dsa.ascend  # noqa: F401
 
 # isort: on
 
@@ -2826,26 +2826,26 @@ __all__ = [
     "SLOT_ORDERS",
     "DSAIndexCandidatePages",
     "DSAResources",
-    "prepare_dsa_resources",
     "dsa_decode",
     "dsa_decode_dcp_records",
     "dsa_decode_dcp_records_supported",
     "dsa_decode_dcp_records_workspace_bytes",
-    "dsa_decode_projected_value",
-    "dsa_decode_projected_value_supported",
     "dsa_decode_index_candidates",
     "dsa_decode_index_candidates_supported",
+    "dsa_decode_projected_value",
+    "dsa_decode_projected_value_supported",
+    "dsa_decode_topk",
     "dsa_index_candidates_accepts_pages",
     "dsa_interleave_rope",
     "dsa_paged_score",
+    "dsa_plan",
     "dsa_prefill",
     "dsa_prefill_dcp_records",
     "dsa_prefill_dcp_records_supported",
     "dsa_prefill_topk",
-    "dsa_decode_topk",
-    "dsa_plan",
     "dsa_quantize_index_query_mxfp4",
     "plan_dsa_index_candidates",
     "plan_dsa_topk",
+    "prepare_dsa_resources",
     "select_dsa_prefill_topk_for_rows",
 ]

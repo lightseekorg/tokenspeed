@@ -463,7 +463,7 @@ class K3IrisState:
         rows = shapes[0][0]
         numel = rows * (3584 + 7168)
         return (
-            _K3_TWO_SHOT_MIN_ROWS <= rows
+            rows >= _K3_TWO_SHOT_MIN_ROWS
             and numel <= self.two_shot_max_numel
             and numel % _K3_TWO_SHOT_ALIGN == 0
         )
@@ -736,7 +736,7 @@ class K3IrisState:
                 attention_bank is None
                 or (
                     attention_mix is None
-                    and _K3_GATHER_GEMV_MAX_ROWS < rows
+                    and rows > _K3_GATHER_GEMV_MAX_ROWS
                     and rows * K3_GATHER_ROW_STRIDE <= self.lamport.max_numel
                     and attention_bank.supports(rows, width, self.all_reduce.device)
                 )
@@ -814,17 +814,17 @@ class K3IrisState:
             shared.stride(0),
             float(eps) if norm_weight is not None else 0.0,
         )
-        constants = dict(
-            RANK=rank,
-            WORLD_SIZE=world_size,
-            K=_K3_GATHER_LATENT,
-            LOCAL_WIDTH=local_width,
-            MAX_ELEMENTS=lamport.max_numel,
-            HAS_NORM=norm_weight is not None,
-            NUM_WARPS=_K3_GATHER_NUM_WARPS,
-            PEER_SIGNAL_STORE_CACHE=iris_arch_policy().peer_signal_store,
-            num_warps=_K3_GATHER_NUM_WARPS,
-        )
+        constants = {
+            "RANK": rank,
+            "WORLD_SIZE": world_size,
+            "K": _K3_GATHER_LATENT,
+            "LOCAL_WIDTH": local_width,
+            "MAX_ELEMENTS": lamport.max_numel,
+            "HAS_NORM": norm_weight is not None,
+            "NUM_WARPS": _K3_GATHER_NUM_WARPS,
+            "PEER_SIGNAL_STORE_CACHE": iris_arch_policy().peer_signal_store,
+            "num_warps": _K3_GATHER_NUM_WARPS,
+        }
         if rows <= _K3_GATHER_GEMV_MAX_ROWS:
             outputs = _K3_GATHER_NUM_WARPS // _K3_GATHER_WAVES_PER_OUTPUT
             kernel_launcher(

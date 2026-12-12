@@ -32,6 +32,7 @@ output order become deterministic).
 
 from __future__ import annotations
 
+import contextlib
 import math
 
 import torch
@@ -52,10 +53,8 @@ top_k = None
 TopKTieBreak = None
 
 if platform.is_nvidia:
-    try:
+    with contextlib.suppress(ImportError):
         from flashinfer import TopKTieBreak, top_k
-    except ImportError:
-        pass
 
 if platform.is_nvidia and platform.is_hopper_plus:
     from flashinfer.decode import (

@@ -74,7 +74,7 @@ def _resolve_allow_mnnvl(device_index: int) -> bool:
         else:
             _allow_mnnvl_resolved = fabric_allocation_supported(device_index)
             source = "fabric allocation probe"
-        logger.info(f"DeepEP allow_mnnvl={_allow_mnnvl_resolved!s} ({source!s})")
+        logger.info("DeepEP allow_mnnvl=%s (%s)", _allow_mnnvl_resolved, source)
     return _allow_mnnvl_resolved
 
 
@@ -106,8 +106,10 @@ else:
 def _get_available_gpu_memory(gpu_id: int, empty_cache: bool = True) -> float:
     if torch.cuda.current_device() != gpu_id:
         logger.warning(
-            f"current device is not {gpu_id!s}, but {torch.cuda.current_device()!s}, "
+            "current device is not %s, but %s, "
             "which may cause useless memory allocation for torch CUDA context.",
+            gpu_id,
+            torch.cuda.current_device(),
         )
     if empty_cache:
         torch.cuda.empty_cache()
@@ -168,8 +170,8 @@ class DeepEPBuffer:
         hidden_size: int,
         param_bytes: int,
         deepep_mode: DeepEPMode,
-        num_max_dispatch_tokens_per_rank: int = None,
-        num_experts: int = None,
+        num_max_dispatch_tokens_per_rank: int | None = None,
+        num_experts: int | None = None,
     ):
         if cls._buffer is not None:
             cls._check_reuse(
@@ -237,8 +239,8 @@ class DeepEPBuffer:
         )
         free_gpu_memory_end = _get_available_gpu_memory(torch.cuda.current_device())
         logger.info(
-            f"DeepEPBuffer use memory {free_gpu_memory_begin - free_gpu_memory_end!s} "
-            "GB",
+            "DeepEPBuffer use memory %s GB",
+            free_gpu_memory_begin - free_gpu_memory_end,
         )
         return cls._buffer
 
@@ -816,17 +818,19 @@ class DeepEPDispatcher:
         """
         self.deepep_mode = deepep_mode
 
-        common_kwargs = dict(
-            group=config.group,
-            router_topk=config.top_k,
-            permute_fusion=True,
-            num_experts=config.num_experts,
-            num_local_experts=config.num_experts // config.world_size,
-            hidden_size=config.hidden_size,
-            params_dtype=config.params_dtype,
-            deepep_mode=deepep_mode,
-            low_latency_max_num_tokens_per_gpu=config.low_latency_max_num_tokens_per_gpu,
-        )
+        common_kwargs = {
+            "group": config.group,
+            "router_topk": config.top_k,
+            "permute_fusion": True,
+            "num_experts": config.num_experts,
+            "num_local_experts": config.num_experts // config.world_size,
+            "hidden_size": config.hidden_size,
+            "params_dtype": config.params_dtype,
+            "deepep_mode": deepep_mode,
+            "low_latency_max_num_tokens_per_gpu": (
+                config.low_latency_max_num_tokens_per_gpu
+            ),
+        }
 
         if self.deepep_mode.enable_low_latency():
             self._low_latency_dispatcher = _DeepEPDispatcherImplLowLatency(

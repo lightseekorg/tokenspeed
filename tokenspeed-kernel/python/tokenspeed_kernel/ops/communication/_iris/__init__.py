@@ -127,7 +127,9 @@ def discover_world() -> bool:
             _spans_hosts = len({identity for identity, _ in hosts}) > 1
         verdict = "yes" if _unmapped_reason is None else f"no, {_unmapped_reason}"
         logger.info(
-            f"Iris heap maps the world: {verdict} (spans hosts: {_spans_hosts!s})"
+            "Iris heap maps the world: %s (spans hosts: %s)",
+            verdict,
+            _spans_hosts,
         )
     return _unmapped_reason is None
 
@@ -178,7 +180,9 @@ def get_or_create_context(*, heap_size: int):
             else heap_size + sum(_reserved.values())
         )
         if _reserved:
-            logger.info(f"Iris heap: {size} bytes, of which reserved {dict(_reserved)}")
+            logger.info(
+                "Iris heap: %d bytes, of which reserved %s", size, dict(_reserved)
+            )
         allocator_type = _allocator_type
         if allocator_type is None and _spans_hosts:
             # Only vmem_chunked maps peers on other hosts.

@@ -102,14 +102,14 @@ if current_platform().is_amd:
     # mha_decode_schedule computes from the lengths once per step. It reads
     # one (the split_schedule feature); the split grid ranks above it, so
     # calls without a schedule keep that.
-    _BALANCED_GFX950 = dict(
-        solution="gluon",
-        capability=CapabilityRequirement(
+    _BALANCED_GFX950 = {
+        "solution": "gluon",
+        "capability": CapabilityRequirement(
             min_arch_version=ArchVersion(9, 5),
             max_arch_version=ArchVersion(9, 5),
             vendors=frozenset({"amd"}),
         ),
-        signatures=format_signatures(
+        "signatures": format_signatures(
             ("q", "k_cache", "v_cache"),
             "dense",
             {
@@ -119,7 +119,7 @@ if current_platform().is_amd:
                 torch.float8_e5m2,
             },
         ),
-        traits={
+        "traits": {
             "head_dim": frozenset({64, 128, 256}),
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
@@ -127,7 +127,7 @@ if current_platform().is_amd:
             "sinks": frozenset({False, True}),
             "sliding_window": frozenset({False}),
         },
-    )
+    }
 
     @register_kernel(
         "attention",

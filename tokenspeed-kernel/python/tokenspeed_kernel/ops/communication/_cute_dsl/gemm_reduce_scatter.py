@@ -145,19 +145,19 @@ class GemmReduceScatterState:
         self, x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
     ) -> dict:
         rows = x.shape[0]
-        return dict(
-            a=_cute_tensor(x),
-            b=_cute_tensor(weight),
-            c=_cute_tensor(self.storage[:rows]),
-            comm_in_multicast_tensor=_cute_tensor(self.multicast[:rows]),
-            comm_out_unicast_tensor=_cute_tensor(out),
-            barrier_flag_unicast=_cute_tensor(self.flags),
-            barrier_flag_multicast=_cute_tensor(self.flag_multicast),
-            barrier_flag_unicast_per_peer=tuple(
+        return {
+            "a": _cute_tensor(x),
+            "b": _cute_tensor(weight),
+            "c": _cute_tensor(self.storage[:rows]),
+            "comm_in_multicast_tensor": _cute_tensor(self.multicast[:rows]),
+            "comm_out_unicast_tensor": _cute_tensor(out),
+            "barrier_flag_unicast": _cute_tensor(self.flags),
+            "barrier_flag_multicast": _cute_tensor(self.flag_multicast),
+            "barrier_flag_unicast_per_peer": tuple(
                 _cute_tensor(flags) for flags in self.peer_flags
             ),
-            stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
-        )
+            "stream": cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        }
 
     def run(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """This rank's block of ``reduce_scatter(x @ weight.T)``.

@@ -48,14 +48,18 @@ from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 
 def _strides(x: torch.Tensor) -> list[int]:
     """The strides that place elements: those of dimensions longer than one."""
-    return [s for n, s in zip(x.shape, x.stride()) if n > 1]
+    return [s for n, s in zip(x.shape, x.stride(), strict=True) if n > 1]
 
 
 @lru_cache(maxsize=4096)
 def _misaligned_strides(
     shape: torch.Size, stride: tuple[int, ...], element_size: int
 ) -> bool:
-    return any(s * element_size % 16 for n, s in zip(shape[:-1], stride[:-1]) if n > 1)
+    return any(
+        s * element_size % 16
+        for n, s in zip(shape[:-1], stride[:-1], strict=True)
+        if n > 1
+    )
 
 
 def _misaligned(x: torch.Tensor) -> bool:
@@ -70,7 +74,8 @@ def _misaligned(x: torch.Tensor) -> bool:
 def _overlapping_layout(shape: torch.Size, stride: tuple[int, ...]) -> bool:
     span = 1
     for size, step in sorted(
-        ((n, s) for n, s in zip(shape, stride) if n > 1), key=lambda d: d[1]
+        ((n, s) for n, s in zip(shape, stride, strict=True) if n > 1),
+        key=lambda d: d[1],
     ):
         if step < span:
             return True

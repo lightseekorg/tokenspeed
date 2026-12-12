@@ -178,15 +178,14 @@ if _AVAILABLE:
             or not tree_ancestors.is_contiguous()
         ):
             raise ValueError("tree_ancestors must be contiguous int64 [B,T]")
-        if replay_payload is not None:
-            if (
-                replay_payload.shape != (B * T, H * K + HV * V + 2 * HV)
-                or not replay_payload.is_contiguous()
-                or {replay_payload.dtype, a.dtype, b.dtype} != {q.dtype}
-            ):
-                raise ValueError(
-                    "replay_payload must be contiguous [B*T,H*K+HV*V+2*HV], with the dtype of q/k/v/a/b"
-                )
+        if replay_payload is not None and (
+            replay_payload.shape != (B * T, H * K + HV * V + 2 * HV)
+            or not replay_payload.is_contiguous()
+            or {replay_payload.dtype, a.dtype, b.dtype} != {q.dtype}
+        ):
+            raise ValueError(
+                "replay_payload must be contiguous [B*T,H*K+HV*V+2*HV], with the dtype of q/k/v/a/b"
+            )
         inputs = (q, k, v, a, b, A_log, dt_bias, initial_state, initial_state_indices)
         if tree_ancestors is not None:
             inputs = inputs + (tree_ancestors,)

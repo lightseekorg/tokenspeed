@@ -21,7 +21,7 @@
 import logging
 import math
 from dataclasses import dataclass
-from typing import Any, List, Tuple
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -100,18 +100,18 @@ def triton_pack_channel_shards_for_a2a(
 
 
 __all__ = [
-    "triton_pack_channel_shards_for_a2a",
-    "create_state",
     "TritonRSAGState",
-    "symm_allreduce_residual_rmsnorm",
-    "reduce_scatter",
     "all_gather",
     "all_gather_inner",
     "create_dp_sampling_state",
+    "create_state",
     "dp_sampling_gather",
     "dp_sampling_swap",
     "gather_mailbox_blocks",
     "rank_ordered_fold",
+    "reduce_scatter",
+    "symm_allreduce_residual_rmsnorm",
+    "triton_pack_channel_shards_for_a2a",
 ]
 
 
@@ -665,7 +665,6 @@ def create_dp_sampling_state(
     max_reqs_per_rank = max_pad_bs // tp_size
     v_local = vocab_size // tp_size
     swap_block_size = min(1024, _next_power_of_2(v_local))
-    gather_block_n = min(1024, _next_power_of_2(num_tokens_per_req))
     swap_max_blocks = (
         tp_size
         * max_reqs_per_rank
@@ -865,7 +864,10 @@ def dp_sampling_gather(
 def _get_available_gpu_memory(gpu_id: int, empty_cache: bool = True) -> float:
     if torch.cuda.current_device() != gpu_id:
         logger.warning(
-            f"current device is not {gpu_id}, but {torch.cuda.current_device()}, which may cause useless memory allocation for torch CUDA context."
+            "current device is not %s, but %s, which may cause useless memory "
+            "allocation for torch CUDA context.",
+            gpu_id,
+            torch.cuda.current_device(),
         )
     if empty_cache:
         torch.cuda.empty_cache()
@@ -890,7 +892,7 @@ def rsag_get_token_dist(state: TritonRSAGState, total_tokens_in_group: int) -> l
 
 def rsag_get_context(
     state: TritonRSAGState, token_list_in_group: list
-) -> Tuple[int, int, int]:
+) -> tuple[int, int, int]:
     total_num_tokens = sum(token_list_in_group)
     assert (
         total_num_tokens <= state.max_token_num
@@ -941,7 +943,7 @@ _RSAG_MAX_BLOCKS = 32
 
 def nvidia_rsag_get_launch_config(
     local_numel: int, num_blocks: int | None = None
-) -> Tuple[int, int, int, int]:
+) -> tuple[int, int, int, int]:
     warp_size = 32
     max_block_size = _RSAG_BLOCK_THREADS
     bytes_per_thread = 16
@@ -1070,10 +1072,10 @@ def nvidia_create_rsag_state(
     rank_in_group: int,
     max_tokens: int,
     hidden_size: int,
-    device: torch.device = None,
+    device: torch.device | None = None,
 ) -> TritonRSAGState:
     assert (
-        type(group) == dist.ProcessGroup
+        type(group) is dist.ProcessGroup
     ), f"Expected dist.ProcessGroup, got {type(group)}"
     device = device or torch.device(f"cuda:{torch.cuda.current_device()}")
     # Reserve the symmetric-memory signal pad for the largest grid the
@@ -1098,7 +1100,8 @@ def nvidia_create_rsag_state(
         )
     free_gpu_memory_after = _get_available_gpu_memory(torch.cuda.current_device())
     logger.info(
-        f"Custom Triton RSAG symmetric-memory buffer allocated: {free_gpu_memory_begin - free_gpu_memory_after} GB"
+        "Custom Triton RSAG symmetric-memory buffer allocated: %s GB",
+        free_gpu_memory_begin - free_gpu_memory_after,
     )
     handle = symm_mem.rendezvous(comm_buff, group=group)
     # Torch 2.9 has a fixed signal pad. Verify its actual capacity before
@@ -1276,8 +1279,8 @@ def nvidia_multimem_all_reduce(
 def nvidia_rsag_reduce_scatter(
     state: TritonRSAGState,
     hidden_states: torch.Tensor,
-    tp_num_tokens: int = None,
-    token_list_in_group: List[int] = None,
+    tp_num_tokens: int | None = None,
+    token_list_in_group: list[int] | None = None,
     safe=True,
 ) -> torch.Tensor:
     assert (
@@ -1313,8 +1316,8 @@ def nvidia_rsag_reduce_scatter(
 def nvidia_rsag_all_gather(
     state: TritonRSAGState,
     hidden_states: torch.Tensor,
-    tp_num_tokens: int = None,
-    token_list_in_group: List[int] = None,
+    tp_num_tokens: int | None = None,
+    token_list_in_group: list[int] | None = None,
     safe=True,
 ) -> torch.Tensor:
     assert (
@@ -1796,10 +1799,10 @@ def amd_create_rsag_state(
     rank_in_group: int,
     max_tokens: int,
     hidden_size: int,
-    device: torch.device = None,
+    device: torch.device | None = None,
 ) -> TritonRSAGState:
     assert (
-        type(group) == dist.ProcessGroup
+        type(group) is dist.ProcessGroup
     ), f"Expected dist.ProcessGroup, got {type(group)}"
     device = device or torch.device(f"cuda:{torch.cuda.current_device()}")
     world_size = group.size()
@@ -1815,7 +1818,8 @@ def amd_create_rsag_state(
     )
     free_gpu_memory_after = _get_available_gpu_memory(torch.cuda.current_device())
     logger.info(
-        f"Custom Triton RSAG AMD symmetric-memory buffer allocated: {free_gpu_memory_begin - free_gpu_memory_after} GB"
+        "Custom Triton RSAG AMD symmetric-memory buffer allocated: %s GB",
+        free_gpu_memory_begin - free_gpu_memory_after,
     )
     assert rank_in_group == symm_mem_hdl.rank, "Mismatched rank id"
     return TritonRSAGState(
@@ -1833,8 +1837,8 @@ def amd_create_rsag_state(
 def amd_rsag_reduce_scatter(
     state: TritonRSAGState,
     hidden_states: torch.Tensor,
-    tp_num_tokens: int = None,
-    token_list_in_group: List[int] = None,
+    tp_num_tokens: int | None = None,
+    token_list_in_group: list[int] | None = None,
     safe=True,
 ) -> torch.Tensor:
     assert (
@@ -1877,8 +1881,8 @@ def amd_rsag_reduce_scatter(
 def amd_rsag_all_gather(
     state: TritonRSAGState,
     hidden_states: torch.Tensor,
-    tp_num_tokens: int = None,
-    token_list_in_group: List[int] = None,
+    tp_num_tokens: int | None = None,
+    token_list_in_group: list[int] | None = None,
     safe=True,
 ) -> torch.Tensor:
     assert (
@@ -1977,10 +1981,10 @@ def create_allreduce_residual_rmsnorm_state(
     rank_in_group: int,
     max_token_num: int,
     hidden_dim: int,
-    device: torch.device = None,
+    device: torch.device | None = None,
 ) -> TritonRSAGState:
     assert (
-        type(group) == dist.ProcessGroup
+        type(group) is dist.ProcessGroup
     ), f"Expected dist.ProcessGroup, got {type(group)}"
     device = device or torch.device(f"cuda:{torch.cuda.current_device()}")
     world_size = group.size()
@@ -1998,7 +2002,8 @@ def create_allreduce_residual_rmsnorm_state(
         symm_mem_hdl = symm_mem.rendezvous(comm_buff, group=group)
         free_gpu_memory_after = _get_available_gpu_memory(torch.cuda.current_device())
         logger.info(
-            f"Triton AR+RMSNorm AMD symmetric-memory buffer allocated: {free_gpu_memory_begin - free_gpu_memory_after} GB"
+            "Triton AR+RMSNorm AMD symmetric-memory buffer allocated: %s GB",
+            free_gpu_memory_begin - free_gpu_memory_after,
         )
         assert rank_in_group == symm_mem_hdl.rank, "Mismatched rank id"
     else:
@@ -2154,7 +2159,7 @@ def create_state(
         Persistent symmetric storage shared by sequential RS/AG calls.
     """
     assert (
-        type(group) == dist.ProcessGroup
+        type(group) is dist.ProcessGroup
     ), f"Expected dist.ProcessGroup, got {type(group)}"
     assert max_tokens > 0, "max_tokens must be specified for RS/AG state"
     assert hidden_size > 0, "hidden_size must be specified for RS/AG state"
@@ -2180,8 +2185,8 @@ def create_state(
 def reduce_scatter(
     state: TritonRSAGState,
     hidden_states: torch.Tensor,
-    tp_num_tokens: int = None,
-    token_list_in_group: List[int] = None,
+    tp_num_tokens: int | None = None,
+    token_list_in_group: list[int] | None = None,
     safe=True,
 ) -> torch.Tensor:
     platform = current_platform()
@@ -2207,8 +2212,8 @@ def reduce_scatter(
 def all_gather(
     state: TritonRSAGState,
     hidden_states: torch.Tensor,
-    tp_num_tokens: int = None,
-    token_list_in_group: List[int] = None,
+    tp_num_tokens: int | None = None,
+    token_list_in_group: list[int] | None = None,
     safe=True,
 ) -> torch.Tensor:
     platform = current_platform()
@@ -2316,8 +2321,8 @@ def nvidia_rsag_multimem_all_gather_inner(
 def nvidia_rsag_all_gather_inner(
     state: TritonRSAGState,
     hidden_states: torch.Tensor,
-    tp_hidden_dim: int = None,
-    hidden_list_in_group: List[int] = None,
+    tp_hidden_dim: int | None = None,
+    hidden_list_in_group: list[int] | None = None,
     skip_entry_sync: bool = False,
     safe: bool = True,
 ) -> torch.Tensor:
@@ -2396,8 +2401,8 @@ def nvidia_rsag_all_gather_inner(
 def all_gather_inner(
     state: TritonRSAGState,
     hidden_states: torch.Tensor,
-    tp_hidden_dim: int = None,
-    hidden_list_in_group: List[int] = None,
+    tp_hidden_dim: int | None = None,
+    hidden_list_in_group: list[int] | None = None,
     skip_entry_sync: bool = False,
     safe: bool = True,
 ) -> torch.Tensor:

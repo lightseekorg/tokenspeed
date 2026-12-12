@@ -3958,21 +3958,21 @@ def index_k_layernorm_scatter_and_pack_query(
                 f"and {mla_rope.num_q_heads} heads"
             )
         weight = w_kc.transpose(1, 2)
-        absorb = dict(
-            A=q_nope,
-            W=weight,
-            O=out,
-            A0=q_nope.stride(0),
-            A1=q_nope.stride(1),
-            W0=weight.stride(0),
-            W1=weight.stride(1),
-            O0=out.stride(0),
-            O1=out.stride(1),
-            ABSORB=True,
-            ABSORB_K=k,
-            ABSORB_N=n,
-            matrix_instr_nonkdim=16,
-        )
+        absorb = {
+            "A": q_nope,
+            "W": weight,
+            "O": out,
+            "A0": q_nope.stride(0),
+            "A1": q_nope.stride(1),
+            "W0": weight.stride(0),
+            "W1": weight.stride(1),
+            "O0": out.stride(0),
+            "O1": out.stride(1),
+            "ABSORB": True,
+            "ABSORB_K": k,
+            "ABSORB_N": n,
+            "matrix_instr_nonkdim": 16,
+        }
         absorb_tiles = (
             triton.cdiv(tokens, _ABSORB_BLOCK_M) * q_heads * (n // _ABSORB_BLOCK_N)
         )
@@ -5343,30 +5343,30 @@ def decode_rows(
             active, pair_pos, pair_req, previous, tail_read, tail_write = (
                 plan.compressor
             )
-            address_args = dict(
-                Swa=swa,
-                SwaWrite=plan.swa_write,
-                SwaRead=plan.swa_read,
-                WindowLen=plan.swa_lens,
-                Rope=plan.rope_positions,
-                Tail=tail,
-                Active=active,
-                PairPositions=pair_pos,
-                PairRequests=pair_req,
-                Previous=previous,
-                TailRead=tail_read,
-                TailWrite=tail_write,
-                SW_ROWS=swa.shape[0],
-                SW_COLS=swa.shape[1],
-                SW_RS=swa.stride(0),
-                SW_CS=swa.stride(1),
-                SW_PAGES=plan.swa_pages,
-                TAIL_ROWS=tail.shape[0],
-                TAIL_COLS=tail.shape[1],
-                TAIL_RS=tail.stride(0),
-                TAIL_CS=tail.stride(1),
-                TAIL_PAGES=plan.tail_pages,
-            )
+            address_args = {
+                "Swa": swa,
+                "SwaWrite": plan.swa_write,
+                "SwaRead": plan.swa_read,
+                "WindowLen": plan.swa_lens,
+                "Rope": plan.rope_positions,
+                "Tail": tail,
+                "Active": active,
+                "PairPositions": pair_pos,
+                "PairRequests": pair_req,
+                "Previous": previous,
+                "TailRead": tail_read,
+                "TailWrite": tail_write,
+                "SW_ROWS": swa.shape[0],
+                "SW_COLS": swa.shape[1],
+                "SW_RS": swa.stride(0),
+                "SW_CS": swa.stride(1),
+                "SW_PAGES": plan.swa_pages,
+                "TAIL_ROWS": tail.shape[0],
+                "TAIL_COLS": tail.shape[1],
+                "TAIL_RS": tail.stride(0),
+                "TAIL_CS": tail.stride(1),
+                "TAIL_PAGES": plan.tail_pages,
+            }
             block = 16
         _decode_rows_kernel[(triton.cdiv(extent, block),)](
             seq_lens,

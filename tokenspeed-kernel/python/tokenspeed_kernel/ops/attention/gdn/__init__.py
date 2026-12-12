@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 import torch
@@ -86,7 +86,7 @@ def _blockscaled_signature_and_scales(
         )
     else:
         signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return signature, {"q_scale": q_scale, "k_scale": k_scale, "v_scale": v_scale}
 
 
 LSE_LN = math.log2(math.e)
@@ -97,7 +97,7 @@ LSE_LN = math.log2(math.e)
 # ===-----------------------------------------------------------------------===#
 
 
-class GdnCheckpointLayout(str, Enum):
+class GdnCheckpointLayout(StrEnum):
     """Backend-native checkpoint layout returned by GDN chunk prefill."""
 
     NONE = "none"
@@ -625,7 +625,7 @@ def gdn_tree_verify_needs_node_states(num_nodes: int) -> bool:
     )
 
 
-class GdnChainVerifyForm(str, Enum):
+class GdnChainVerifyForm(StrEnum):
     """How a ReplaySSM chain verify runs (``gdn_chain_verify_form``)."""
 
     # Step by step through ``gdn_decode_mtp``.
@@ -2058,26 +2058,26 @@ def gdn_replay_commit_supported(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402
+import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402
+import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402
 import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 
 # isort: on
 
 __all__ = [
     "GDN_CHAIN_VERIFY_MAX_TOKENS",
-    "GDN_TREE_VERIFY_CHUNKED_MIN_NODES",
+    "GDN_STATE_CHECKPOINT_GRANULARITY",
     "GDN_TREE_VERIFY_CHUNKED_MAX_NODES",
+    "GDN_TREE_VERIFY_CHUNKED_MIN_NODES",
+    "GdnChainVerifyForm",
     "GdnCheckpointLayout",
     "GdnChunkPrefillResult",
-    "GdnPrefillStatePages",
-    "GDN_STATE_CHECKPOINT_GRANULARITY",
-    "GdnChainVerifyForm",
-    "GdnStateCheckpoints",
     "GdnConvolutionPendingReplay",
     "GdnPendingReplay",
+    "GdnPrefillStatePages",
     "GdnRetainedReplay",
+    "GdnStateCheckpoints",
     "gdn_chain_verify",
     "gdn_chain_verify_form",
     "gdn_chain_verify_supported",
@@ -2085,19 +2085,19 @@ __all__ = [
     "gdn_chunk_prefill_capturable",
     "gdn_chunk_prefill_stores_state_checkpoints",
     "gdn_chunk_prefill_supports_state_pages",
-    "gdn_decode_step",
     "gdn_decode_mtp",
+    "gdn_decode_step",
     "gdn_decode_supports",
     "gdn_pending_metadata",
     "gdn_pending_replay_supported",
+    "gdn_replay_commit",
+    "gdn_replay_commit_supported",
     "gdn_retained_commit",
     "gdn_retained_conv_update",
     "gdn_retained_conv_writeback",
     "gdn_retained_prefill",
-    "gdn_retained_round",
     "gdn_retained_replay_supported",
-    "gdn_replay_commit",
-    "gdn_replay_commit_supported",
+    "gdn_retained_round",
     "gdn_tree_verify_needs_node_states",
     "gdn_verify_fuses_output_norm",
     "validate_replay_commit_args",

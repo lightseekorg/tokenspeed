@@ -533,12 +533,22 @@ def _row_bucket(width: int) -> int:
 def gdn_chain_verify_launch(num_requests: int, num_v_heads: int, width: int) -> dict:
     """The launch tier that ``num_requests * num_v_heads`` reach for ``width`` rows."""
     request_heads = num_requests * num_v_heads
-    for min_heads, block_v, nk, num_warps, num_stages in reversed(
-        _CHAIN_VERIFY_LAUNCH_TIERS[_row_bucket(width)]
-    ):
+    tiers = _CHAIN_VERIFY_LAUNCH_TIERS[_row_bucket(width)]
+    for min_heads, block_v, nk, num_warps, num_stages in reversed(tiers):
         if request_heads >= min_heads:
-            break
-    return dict(block_v=block_v, nk=nk, num_warps=num_warps, num_stages=num_stages)
+            return {
+                "block_v": block_v,
+                "nk": nk,
+                "num_warps": num_warps,
+                "num_stages": num_stages,
+            }
+    _, block_v, nk, num_warps, num_stages = tiers[0]
+    return {
+        "block_v": block_v,
+        "nk": nk,
+        "num_warps": num_warps,
+        "num_stages": num_stages,
+    }
 
 
 def gdn_chain_verify_warm_batch_sizes(

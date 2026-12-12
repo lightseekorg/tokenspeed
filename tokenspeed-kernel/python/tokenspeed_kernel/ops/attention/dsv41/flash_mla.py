@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from types import ModuleType
 
 import torch
@@ -72,10 +73,8 @@ if (
     _FUSED_DECODE_CAPABILITY.satisfied_by(current_platform())
     or current_platform().is_ascend_950
 ):
-    try:
+    with contextlib.suppress(ImportError):
         from flash_mla import fused_norm_rope_attn_rope_cast as _FUSED_FLASH_MLA_API
-    except ImportError:
-        pass
 
 
 if current_platform().is_ascend_950 and _FUSED_FLASH_MLA_API is not None:
@@ -481,27 +480,27 @@ def flashmla_selected_attention_fp8(
 
         return allocate_fp8_output(q.device, num_groups, 0, zeroed=False)
 
-    common = dict(
-        enable_q_norm=False,
-        rms_norm_eps=0.0,
-        token_positions=(
+    common = {
+        "enable_q_norm": False,
+        "rms_norm_eps": 0.0,
+        "token_positions": (
             positions
             if positions_nonnegative or prepared_positions
             else positions.clamp_min(0).to(torch.int32).contiguous()
         ),
-        is_rope_neox_style=False,
-        rope_dim=64,
-        cos_sin_cache=cos_sin_cache.contiguous(),
-        n_wv_group=num_groups,
-        num_per_channels=32,
-        use_tma_aligned_col_major_sf=True,
-        round_sf=True,
-        use_packed_ue8m0=True,
-        q=q,
-        sm_scale=softmax_scale,
-        d_v=512,
-        attn_sink=attn_sink,
-    )
+        "is_rope_neox_style": False,
+        "rope_dim": 64,
+        "cos_sin_cache": cos_sin_cache.contiguous(),
+        "n_wv_group": num_groups,
+        "num_per_channels": 32,
+        "use_tma_aligned_col_major_sf": True,
+        "round_sf": True,
+        "use_packed_ue8m0": True,
+        "q": q,
+        "sm_scale": softmax_scale,
+        "d_v": 512,
+        "attn_sink": attn_sink,
+    }
     if prefill_kv is not None:
         indices = prefill_indices.to(torch.int32)
         width = max(64, (indices.shape[1] + 63) // 64 * 64)

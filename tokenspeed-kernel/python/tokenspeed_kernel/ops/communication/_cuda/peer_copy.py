@@ -77,7 +77,7 @@ def build_copy_schedule(
         for peer in order
         if r < len(queues[peer])
     ]
-    columns = list(zip(*schedule)) if schedule else [(), (), ()]
+    columns = list(zip(*schedule, strict=True)) if schedule else [(), (), ()]
     return tuple(torch.tensor(column, dtype=torch.int64) for column in columns)
 
 

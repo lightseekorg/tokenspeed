@@ -80,6 +80,13 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental.cuda import tensor_map as tmap
 from quack.compile_utils import make_fake_tensor
+from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
+    applied_length,
+    fake_retained_arguments,
+    retained_arguments,
+    retained_count,
+    retained_row,
+)
 from tokenspeed_kernel.platform import current_platform
 
 __all__ = ["FACTORED_DECAY", "recoverssm_verify", "recoverssm_verify_supported"]
@@ -102,15 +109,6 @@ _DTYPES = {
     torch.int32: Int32,
     torch.int64: Int64,
 }
-
-
-from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
-    applied_length,
-    fake_retained_arguments,
-    retained_arguments,
-    retained_count,
-    retained_row,
-)
 
 
 def _asm(ret, args, text, constraints, side_effects, loc, ip):
@@ -1586,7 +1584,7 @@ class RecoverSsmVerify:
         channel_loaded: cutlass.Constexpr[bool],
         tmem_warp: Int32,
         s0_tmap=None,
-        live_page: Int64 = Int64(0),
+        live_page: Int64 = Int64(0),  # noqa: B008
         early_gates=None,
         us_loaded: cutlass.Constexpr[bool] = False,
     ):

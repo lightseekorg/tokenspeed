@@ -558,7 +558,7 @@ def iris_k3attn_pull_scatter_published(
     pid = gl.program_id(0)
     layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
     lanes = gl.arange(0, BLOCK_ELEMENTS, layout=layout)
-    for owned_tile in range(0, gl.cdiv(LOCAL_ROWS, TILE_ROWS)):
+    for owned_tile in range(gl.cdiv(LOCAL_ROWS, TILE_ROWS)):
         target = TARGET_0
         if owned_tile == 1:
             target = TARGET_1
@@ -2271,15 +2271,14 @@ class IrisAllReduceShardedState:
         # Reject unsafe overlaps before launching either collective.
         for tensor in tensors[2:]:
             for buffer in (self.pull.producer.data, self.pull.scratch, result_buffer):
-                if _overlaps(tensor, buffer):
-                    # Only exact prefix aliasing preserves row ownership.
-                    if not (
-                        buffer is result_buffer
-                        and tensor is prefix
-                        and tensor.data_ptr() == buffer.data_ptr()
-                        and not prefix_is_sharded
-                    ):
-                        return False
+                # Only exact prefix aliasing preserves row ownership.
+                if _overlaps(tensor, buffer) and not (
+                    buffer is result_buffer
+                    and tensor is prefix
+                    and tensor.data_ptr() == buffer.data_ptr()
+                    and not prefix_is_sharded
+                ):
+                    return False
         return True
 
     def _moe_tail_reduce_project(

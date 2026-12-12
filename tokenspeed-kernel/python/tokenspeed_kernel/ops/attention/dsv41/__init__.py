@@ -74,75 +74,75 @@ VERIFY_LAYOUT_MAX_TOKENS = 4096
 
 __all__ = [
     "VERIFY_LAYOUT_MAX_TOKENS",
+    "DecodeAddressOutputs",
     "IndexKeyInput",
     "IndexQueryInput",
     "PreparedIndexQuery",
-    "prepare_index_query",
     "SelectionSlots",
+    "allocate_fp8_output",
+    "cache_gather",
+    "cache_pack",
+    "cache_scatter",
+    "cache_unpack",
+    "compact_slots",
+    "compressor_metadata",
+    "compressor_pool",
+    "compressor_tail_scatter",
     "decode_rows",
     "decode_window",
+    "dense_prefill",
+    "dspark_anchors",
+    "dspark_block",
+    "dspark_rows",
+    "dspark_workspace",
+    "global_rope_scatter",
     "global_slots",
     "global_write_slots",
-    "load_global_history",
-    "load_global_histories",
-    "prefill_indices",
-    "prefill_swa_indices",
-    "prefill_workspace_rows",
-    "prefill_indices_with_positions",
-    "compact_slots",
-    "selection_table",
-    "cache_pack",
-    "cache_unpack",
-    "cache_scatter",
-    "cache_gather",
-    "index_q_quantize",
+    "has_canonical_fused_prefill",
+    "has_compressor_kernel",
+    "history_pack",
+    "index_candidates",
     "index_key_norm_rope",
     "index_key_norm_rope_scatter",
-    "index_query_rope_weights",
-    "index_query_rope_quant",
-    "dense_prefill",
-    "selected_attention",
-    "selected_attention_fp8",
-    "has_canonical_fused_prefill",
-    "allocate_fp8_output",
-    "scatter_attention_output_fp8",
-    "prepare_fused_decode_weights",
-    "selected_attention_rope",
-    "selected_prefill_attention_rope",
-    "new_attention_schedule",
-    "index_score",
-    "index_topk",
-    "prefill_topk_writes_slots",
-    "prepare_index_topk",
-    "new_index_metadata",
     "index_logit_rows",
-    "paged_decode_index_workspace_bytes",
-    "tiled_index_logit_bytes",
-    "tiled_index_logits_supported",
+    "index_q_quantize",
+    "index_query_rope_quant",
+    "index_query_rope_weights",
     "index_query_split_min_rows",
+    "index_score",
     "index_select_all",
+    "index_topk",
+    "load_global_histories",
+    "load_global_history",
     "local_index_supported",
-    "index_candidates",
     "merge_index_candidates",
-    "compressor_tail_scatter",
-    "compressor_pool",
-    "has_compressor_kernel",
-    "compressor_metadata",
-    "swa_rope_scatter",
-    "global_rope_scatter",
+    "new_attention_schedule",
+    "new_index_metadata",
+    "paged_decode_index_workspace_bytes",
+    "prefill_indices",
+    "prefill_indices_with_positions",
+    "prefill_swa_indices",
+    "prefill_topk_writes_slots",
+    "prefill_workspace_rows",
+    "prepare_fused_decode_weights",
+    "prepare_index_query",
+    "prepare_index_topk",
     "rope_inplace",
-    "rope_weights_inplace",
     "rope_pad_query",
     "rope_pad_query_swa_scatter",
     "rope_quantize_fp8_grouped",
-    "verify_layout",
+    "rope_weights_inplace",
+    "scatter_attention_output_fp8",
     "select_verify_budget",
-    "DecodeAddressOutputs",
-    "dspark_rows",
-    "dspark_anchors",
-    "dspark_block",
-    "dspark_workspace",
-    "history_pack",
+    "selected_attention",
+    "selected_attention_fp8",
+    "selected_attention_rope",
+    "selected_prefill_attention_rope",
+    "selection_table",
+    "swa_rope_scatter",
+    "tiled_index_logit_bytes",
+    "tiled_index_logits_supported",
+    "verify_layout",
 ]
 
 
@@ -1531,7 +1531,7 @@ def _validate_rope(values, positions, cos_sin_cache):
 def _validate_writable_rope(values):
     if any(
         size > 1 and stride == 0
-        for size, stride in zip(values.shape[:-1], values.stride()[:-1])
+        for size, stride in zip(values.shape[:-1], values.stride()[:-1], strict=True)
     ):
         raise ValueError(
             "In-place V4.1 RoPE requires non-overlapping writable rows/heads"
@@ -2720,13 +2720,13 @@ def history_pack(cache, table, visible_rows, *, virtual_block_count, degree, ran
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.attention.dsv41.triton  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsv41._triton.rope  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsv41._triton.kvp  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsv41._triton.dense_prefill  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsv41.gluon  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsv41.deep_select  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.dsv41.deep_gemm  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.dsv41.triton  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsv41._triton.rope  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsv41._triton.kvp  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsv41._triton.dense_prefill  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsv41.gluon  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsv41.deep_select  # noqa: E402
+import tokenspeed_kernel.ops.attention.dsv41.deep_gemm  # noqa: E402
 import tokenspeed_kernel.ops.attention.dsv41.flash_mla  # noqa: E402,F401
 
 # isort: on

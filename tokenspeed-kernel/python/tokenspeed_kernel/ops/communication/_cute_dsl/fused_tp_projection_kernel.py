@@ -64,7 +64,6 @@ padding tiles and their reduction jobs.
 """
 
 import math
-from typing import Tuple, Type, Union
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -113,9 +112,9 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
 
     def __init__(
         self,
-        acc_dtype: Type[cutlass.Numeric],
-        mma_tiler_mn: Tuple[int, int],
-        cluster_shape_mn: Tuple[int, int],
+        acc_dtype: type[cutlass.Numeric],
+        mma_tiler_mn: tuple[int, int],
+        cluster_shape_mn: tuple[int, int],
         *,
         row_parallel: bool,
         accumulator_groups: int,
@@ -160,7 +159,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         self.split_accumulator = accumulator_groups == 2
         self.smem_epilogue = row_parallel or self.split_accumulator
         self.ready_flag_scope = "gpu" if row_parallel else "sys"
-        self.acc_dtype: Type[cutlass.Numeric] = acc_dtype
+        self.acc_dtype: type[cutlass.Numeric] = acc_dtype
         self.cluster_shape_mn = cluster_shape_mn
         self.num_ctas = 0
         self.gemm_ctas = 0
@@ -466,7 +465,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         peer_ack: tuple,
         rank: cutlass.Int32,
         input_source: cute.Tensor,
-        input_scales: Union[cute.Tensor, None],
+        input_scales: cute.Tensor | None,
         input_peers: tuple,
         scale_peers: tuple,
         input_flags: cute.Tensor,
@@ -503,11 +502,11 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         :raises TypeError: If input data types are incompatible with the MMA instruction.
         """
         # Setup static attributes before smem/grid/tma computation
-        self.a_dtype: Type[cutlass.Numeric] = a.element_type
-        self.b_dtype: Type[cutlass.Numeric] = b.element_type
-        self.c_dtype: Type[cutlass.Numeric] = c.element_type
-        self.sfa_dtype: Type[cutlass.Numeric] = cutlass.Float32
-        self.sfb_dtype: Type[cutlass.Numeric] = cutlass.Float32
+        self.a_dtype: type[cutlass.Numeric] = a.element_type
+        self.b_dtype: type[cutlass.Numeric] = b.element_type
+        self.c_dtype: type[cutlass.Numeric] = c.element_type
+        self.sfa_dtype: type[cutlass.Numeric] = cutlass.Float32
+        self.sfb_dtype: type[cutlass.Numeric] = cutlass.Float32
         self.sfa_dtype = sfa.element_type
         self.sfb_dtype = sfb.element_type
         self.a_major_mode = cutlass.tensor_utils.LayoutEnum.from_tensor(
@@ -976,14 +975,14 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         mB_nkl: cute.Tensor,
         tma_atom_c: cute.CopyAtom,
         mC_mnl: cute.Tensor,
-        mSFA_mkl: Union[cute.Tensor, None],
-        mSFB_nkl: Union[cute.Tensor, None],
+        mSFA_mkl: cute.Tensor | None,
+        mSFB_nkl: cute.Tensor | None,
         cluster_layout_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
         b_smem_layout_staged: cute.ComposedLayout,
-        c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
-        sfa_smem_layout_staged: Union[cute.Layout, None],
-        sfb_smem_layout_staged: Union[cute.Layout, None],
+        c_smem_layout_staged: cute.Layout | cute.ComposedLayout | None,
+        sfa_smem_layout_staged: cute.Layout | None,
+        sfb_smem_layout_staged: cute.Layout | None,
         epi_tile: cute.Tile,
         tile_sched_params: utils.PersistentTileSchedulerParams,
         epilogue_op: cutlass.Constexpr,
@@ -996,7 +995,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         rank: cutlass.Int32,
         input_source: cute.Tensor,
         weight_input: cute.Tensor,
-        input_scales: Union[cute.Tensor, None],
+        input_scales: cute.Tensor | None,
         input_peers: tuple,
         scale_peers: tuple,
         input_flags: cute.Tensor,
@@ -1844,7 +1843,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                     #
                     # Tma load loop
                     #
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                    for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         k_index = ab_producer_state.count
                         tAgA_k = tAgA_slice[(None, k_index)]
                         tBgB_k = tBgB_slice[(None, ab_producer_state.count)]
@@ -2200,7 +2199,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                         #
                         # load loop
                         #
-                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                        for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                             #
                             # Slice to per mma tile index
                             #
@@ -2435,7 +2434,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
                         )
 
                     # FP8 hands each block to the scale/accumulator consumers.
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                    for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         # Set tensor memory buffer for current tile
                         # (MMA, MMA_M, MMA_N)
                         tCtAcc = tCtAcc_base[
@@ -3545,10 +3544,10 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         tAcc: cute.Tensor,
         tAcc_final: cute.Tensor,
         gC_mnl: cute.Tensor,
-        sSFA: Union[cute.Tensor, None],
-        sSFB: Union[cute.Tensor, None],
+        sSFA: cute.Tensor | None,
+        sSFB: cute.Tensor | None,
         epi_tile: cute.Tile,
-    ) -> Tuple[
+    ) -> tuple[
         cute.TiledCopy,
         cute.TiledCopy,
         cute.Tensor,
@@ -3691,7 +3690,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         tAcc: cute.Tensor,
         gC_mnl: cute.Tensor,
         epi_tile: cute.Tile,
-    ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
+    ) -> tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
         """
         Make tiledCopy for tensor memory load, then use it to partition tensor memory (source) and register array (destination).
 
@@ -3752,7 +3751,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
         tTR_rC: cute.Tensor,
         tidx: cutlass.Int32,
         sC: cute.Tensor,
-    ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
+    ) -> tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
         """
         Make tiledCopy for shared memory store, then use it to partition register array (source) and shared memory (destination).
 
@@ -3785,11 +3784,11 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
 
     def epilog_gmem_copy_and_partition(
         self,
-        atom: Union[cute.CopyAtom, cute.TiledCopy],
+        atom: cute.CopyAtom | cute.TiledCopy,
         gC_mnl: cute.Tensor,
         epi_tile: cute.Tile,
         sC: cute.Tensor,
-    ) -> Tuple[cute.CopyAtom, cute.Tensor, cute.Tensor]:
+    ) -> tuple[cute.CopyAtom, cute.Tensor, cute.Tensor]:
         """Make tiledCopy for global memory store, then use it to:
         - partition register array (source) and global memory (destination) for none TMA store version;
         - partition shared memory (source) and global memory (destination) for TMA store version.
@@ -3831,20 +3830,20 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
     @staticmethod
     def _compute_stages(
         tiled_mma: cute.TiledMma,
-        mma_tiler_mnk: Tuple[int, int, int],
-        a_dtype: Type[cutlass.Numeric],
-        b_dtype: Type[cutlass.Numeric],
+        mma_tiler_mnk: tuple[int, int, int],
+        a_dtype: type[cutlass.Numeric],
+        b_dtype: type[cutlass.Numeric],
         epi_tile: cute.Tile,
-        c_dtype: Type[cutlass.Numeric],
+        c_dtype: type[cutlass.Numeric],
         c_layout: cutlass.tensor_utils.LayoutEnum,
-        sfa_dtype: Type[cutlass.Numeric],
-        sfb_dtype: Type[cutlass.Numeric],
+        sfa_dtype: type[cutlass.Numeric],
+        sfb_dtype: type[cutlass.Numeric],
         sfa_count: int,
         sfb_count: int,
         num_smem_capacity: int,
         occupancy: int,
         large_row_bucket: bool,
-    ) -> Tuple[int, int, int]:
+    ) -> tuple[int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
 
         :param tiled_mma: The tiled MMA object defining the core computation.
@@ -3945,10 +3944,10 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
     @staticmethod
     def _compute_grid(
         c: cute.Tensor,
-        cta_tile_shape_mnk: Tuple[int, int, int],
-        cluster_shape_mn: Tuple[int, int],
+        cta_tile_shape_mnk: tuple[int, int, int],
+        cluster_shape_mn: tuple[int, int],
         resident_ctas: cutlass.Constexpr,
-    ) -> Tuple[utils.PersistentTileSchedulerParams, Tuple[int, int, int]]:
+    ) -> tuple[utils.PersistentTileSchedulerParams, tuple[int, int, int]]:
         """Use persistent tile scheduler to compute the grid size for the output tensor C.
 
         :param c: The output tensor C
@@ -3994,9 +3993,7 @@ class FusedTPProjectionKernel(TPProjectionCommunication):
     @staticmethod
     def _get_tma_atom_kind(
         atom_sm_cnt: cutlass.Int32, mcast: cutlass.Boolean
-    ) -> Union[
-        cpasync.CopyBulkTensorTileG2SMulticastOp, cpasync.CopyBulkTensorTileG2SOp
-    ]:
+    ) -> cpasync.CopyBulkTensorTileG2SMulticastOp | cpasync.CopyBulkTensorTileG2SOp:
         """
         Select the appropriate TMA copy atom based on the number of SMs and the multicast flag.
 

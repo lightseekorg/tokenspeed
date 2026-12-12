@@ -97,9 +97,12 @@ def _blockscaled_signature_and_scales(
             k_cache=tensor_format("scaled-fp8", k_cache.dtype, scale=scale),
             v_cache=tensor_format("scaled-fp8", v_cache.dtype, scale=scale),
         )
-        return signature, dict(
-            q_scale=None, k_scale=None, v_scale=None, fp8_kv_scales=fp8_kv_scales
-        )
+        return signature, {
+            "q_scale": None,
+            "k_scale": None,
+            "v_scale": None,
+            "fp8_kv_scales": fp8_kv_scales,
+        }
     if q_scale is not None:
         assert (
             k_scale is not None and v_scale is not None
@@ -109,7 +112,7 @@ def _blockscaled_signature_and_scales(
         )
     else:
         signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return signature, {"q_scale": q_scale, "k_scale": k_scale, "v_scale": v_scale}
 
 
 LSE_LN = math.log2(math.e)
@@ -691,10 +694,13 @@ def mha_decode_with_kvcache(
             )
         except NoKernelFoundError:
             continue
-        if _RMSNORM_OUTPUT_GATE <= extra:
-            gate_kwargs = dict(output_gate=output_gate, output_gate_eps=output_gate_eps)
-        if _UNIFORM_ROW_GROUPS <= extra:
-            group_kwargs = dict(uniform_row_groups=uniform_row_groups)
+        if extra >= _RMSNORM_OUTPUT_GATE:
+            gate_kwargs = {
+                "output_gate": output_gate,
+                "output_gate_eps": output_gate_eps,
+            }
+        if extra >= _UNIFORM_ROW_GROUPS:
+            group_kwargs = {"uniform_row_groups": uniform_row_groups}
         break
     if kernel is None:
         kernel = select_kernel(
@@ -1048,18 +1054,18 @@ def _select_schedule_kernel(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.attention.mha.triton  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.mha.cuda  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.mha.flashinfer  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.mha.triton  # noqa: E402
+import tokenspeed_kernel.ops.attention.mha.cuda  # noqa: E402
+import tokenspeed_kernel.ops.attention.mha.flashinfer  # noqa: E402
 import tokenspeed_kernel.ops.attention.mha.gluon  # noqa: E402,F401
 
 # isort: on
 
 __all__ = [
-    "mha_plan",
-    "mha_prefill",
-    "mha_extend_with_kvcache",
-    "mha_decode_with_kvcache",
     "mha_decode_schedule",
     "mha_decode_takes_schedule",
+    "mha_decode_with_kvcache",
+    "mha_extend_with_kvcache",
+    "mha_plan",
+    "mha_prefill",
 ]

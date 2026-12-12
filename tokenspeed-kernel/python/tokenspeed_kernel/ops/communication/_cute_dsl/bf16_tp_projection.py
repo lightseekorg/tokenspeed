@@ -389,7 +389,7 @@ class Bf16TPRowProjectionState:
                 )
                 for peer in range(self.world_size)
             )
-            for handle, tensor in zip(self.handles, tensors)
+            for handle, tensor in zip(self.handles, tensors, strict=True)
         )
         self.input_peers = tuple(
             from_dlpack(t.unsqueeze(-1), assumed_align=16) for t in self.peer_tensors[0]

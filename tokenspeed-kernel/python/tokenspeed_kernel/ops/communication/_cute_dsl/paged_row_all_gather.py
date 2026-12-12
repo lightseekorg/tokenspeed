@@ -846,8 +846,8 @@ def build_paged_row_all_gather_state(
         workspace.zero_()
         torch.cuda.current_stream(device).synchronize()
         allocated = 1
-    except Exception as exc:  # noqa: BLE001 - local failure is voted on
-        logger.warning(f"paged_row_all_gather: workspace allocation failed: {exc!r}")
+    except Exception as exc:
+        logger.warning("paged_row_all_gather: workspace allocation failed: %r", exc)
         allocated = 0
     (all_allocated,) = agree(allocated)
     if not all_allocated:
@@ -917,8 +917,8 @@ def build_paged_row_all_gather_state(
         fetch = torch.zeros(1, dtype=torch.int32, device=device)
         torch.cuda.synchronize(device)
         prepared = 1
-    except Exception as exc:  # noqa: BLE001 - local failure is voted on
-        logger.warning(f"paged_row_all_gather: state setup failed: {exc!r}")
+    except Exception as exc:
+        logger.warning("paged_row_all_gather: state setup failed: %r", exc)
         prepared = 0
     has_mc, all_prepared = agree(int(multicast_ptr != 0), prepared)
     mode = next(
@@ -931,8 +931,8 @@ def build_paged_row_all_gather_state(
         try:
             with torch.cuda.device(device):
                 compiled = compile_paged_row_all_gather(row_bytes, degree, mode)
-        except Exception as exc:  # noqa: BLE001 - local failure is voted on
-            logger.warning(f"paged_row_all_gather: compile failed: {exc!r}")
+        except Exception as exc:
+            logger.warning("paged_row_all_gather: compile failed: %r", exc)
         compile_s = time.perf_counter() - start
         (all_compiled,) = agree(int(compiled is not None))
         if not all_compiled:
@@ -948,7 +948,7 @@ def build_paged_row_all_gather_state(
                 if mode is None
                 else "state setup or compile failed on some rank"
             )
-            logger.info(f"paged_row_all_gather: {reason}")
+            logger.info("paged_row_all_gather: %s", reason)
         return None
 
     state = PagedRowAllGatherState(
@@ -969,7 +969,7 @@ def build_paged_row_all_gather_state(
     state.launch(state.slot_views[0], fetch, 0, 1, 0)
     try:
         torch.cuda.synchronize(device)
-    except Exception as exc:  # noqa: BLE001 - a trap surfaces as a CUDA error
+    except Exception as exc:
         raise RuntimeError(
             f"paged_row_all_gather: the first window failed: {state.read_error()}"
         ) from exc
@@ -978,8 +978,12 @@ def build_paged_row_all_gather_state(
     state.device_bytes = free_before - torch.cuda.mem_get_info(device)[0]
     if group.rank() == 0:
         logger.info(
-            f"paged_row_all_gather: {mode} mode on {degree} ranks, "
-            f"{state.num_ctas} CTAs, {total / 2**20:.1f} MiB workspace, compiled "
-            f"in {compile_s:.1f} s"
+            "paged_row_all_gather: %s mode on %d ranks, %d CTAs, %.1f MiB "
+            "workspace, compiled in %.1f s",
+            mode,
+            degree,
+            state.num_ctas,
+            total / 2**20,
+            compile_s,
         )
     return state

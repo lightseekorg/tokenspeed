@@ -149,7 +149,10 @@ def _check_ssd_operands(
 
 def _span(t: torch.Tensor, first_dim: int) -> int:
     """Elements from ``t``'s first to its last address over dims from ``first_dim``."""
-    return sum((n - 1) * s for n, s in zip(t.shape[first_dim:], t.stride()[first_dim:]))
+    return sum(
+        (n - 1) * s
+        for n, s in zip(t.shape[first_dim:], t.stride()[first_dim:], strict=True)
+    )
 
 
 def _check_memory(

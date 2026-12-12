@@ -23,6 +23,7 @@
 import dataclasses
 import math
 from collections.abc import Callable
+from typing import ClassVar
 
 import torch
 from tokenspeed_kernel._triton import gl, gluon, tl, triton
@@ -507,7 +508,7 @@ class ProducerLamport:
         )
 
     def __init__(self, peers: IrisGroup, *, max_numel: int):
-        assert 0 < max_numel and max_numel % self.BLOCK_ELEMENTS == 0
+        assert max_numel > 0 and max_numel % self.BLOCK_ELEMENTS == 0
         self._arch = iris_arch_policy()
         self.peers = peers
         self.max_numel = max_numel
@@ -2038,12 +2039,12 @@ class ProducerAllReduce:
     # to RCCL. Measured on [rows, 8192] BF16 in MI355X graph replay and
     # applied to any width: the producer pull beat RCCL up to these sizes
     # (1024 rows at TP8, 256 at TP4); past them RCCL was as fast or faster.
-    ORDINARY_MAX_BYTES = {4: 4 << 20, 8: 16 << 20}
+    ORDINARY_MAX_BYTES: ClassVar[dict[int, int]] = {4: 4 << 20, 8: 16 << 20}
     # Smallest payload of reduce_ordinary's push window at TP4: the push beat
     # the producer pull from 64 to 128 rows of 8192 and lost from 22 to 48
     # rows. Payloads in the window that the Lamport two-shot serves take it
     # (the push's sum order); the push keeps the others. TP8 has no window.
-    ORDINARY_PUSH_MIN_BYTES = {4: 1 << 20}
+    ORDINARY_PUSH_MIN_BYTES: ClassVar[dict[int, int]] = {4: 1 << 20}
     # BF16 elements in 16 packed 8-byte words.
     _ORDINARY_GRANULE = 64
 
@@ -2393,13 +2394,13 @@ class ProducerAllReduce:
             self.pull.producer.peers.addresses[: self.world_size],
             numel,
         )
-        options = dict(
-            RANK=self.pull.producer.peers.rank,
-            BLOCK=2048,
-            NUM_SUBGROUPS=4,
-            num_warps=4,
-            WAIT_VMEM=self._arch.wait_vmem,
-        )
+        options = {
+            "RANK": self.pull.producer.peers.rank,
+            "BLOCK": 2048,
+            "NUM_SUBGROUPS": 4,
+            "num_warps": 4,
+            "WAIT_VMEM": self._arch.wait_vmem,
+        }
         if compile_only:
             iris_pull_twoshot_allreduce.warmup(
                 *args, grid=(_PULL_MAX_PROGRAMS,), **options

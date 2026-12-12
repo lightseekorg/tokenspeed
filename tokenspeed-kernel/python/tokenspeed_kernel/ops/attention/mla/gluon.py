@@ -1190,8 +1190,8 @@ def create_gluon_dcp_value_tail(
         and current_platform().is_cdna4
         and device.type == "cuda"
         and group.size() == 8
-        and 0 < heads
-        and 0 < rows
+        and heads > 0
+        and rows > 0
     )
     if local_ok:
         # Imported before the vote: a rank failing after it would strand its peers.
@@ -1200,9 +1200,10 @@ def create_gluon_dcp_value_tail(
                 GluonDcpValueTail,
                 dcp_value_tail_supported,
             )
-        except Exception as exc:  # noqa: BLE001 - local failure is voted on
+        except Exception as exc:
             logger.warning(
-                f"gluon dcp value tail: kernel module import failed: {exc!r}"
+                "gluon dcp value tail: kernel module import failed: %r",
+                exc,
             )
             local_ok = False
         else:

@@ -72,26 +72,26 @@ def _create_per_token_group_quant_fp8_output_scale(
 
 
 __all__ = [
-    "TrtllmAllGatherState",
-    "TrtllmAllGatherQuantState",
-    "TrtllmReduceScatterState",
-    "trtllm_allgather",
-    "trtllm_allgather_fp8_quantize",
-    "trtllm_reduce_scatter",
+    "MNNVL_TWOSHOT_MAX_TOKEN",
     "AllReduceFusionPattern",
+    "TrtllmAllGatherQuantState",
+    "TrtllmAllGatherState",
+    "TrtllmReduceScatterState",
     "allgather_dual_rmsnorm",
     "allreduce_residual_rmsnorm",
     "allreduce_sandwich_rmsnorm",
+    "armed_workspace_hidden_dim",
+    "ensure_workspace_initialized",
+    "group_spans_nodes",
     "reducescatter_residual_rmsnorm",
+    "trtllm_allgather",
+    "trtllm_allgather_fp8_quantize",
     "trtllm_allreduce_fusion",
     "trtllm_create_ipc_workspace_for_all_reduce_fusion",
+    "trtllm_reduce_scatter",
     "trtllm_workspace_all_gather",
     "trtllm_workspace_all_gather_serves",
     "trtllm_workspace_allreduce",
-    "group_spans_nodes",
-    "armed_workspace_hidden_dim",
-    "ensure_workspace_initialized",
-    "MNNVL_TWOSHOT_MAX_TOKEN",
 ]
 
 platform = current_platform()
@@ -182,8 +182,8 @@ if current_platform().is_nvidia:
             ):
                 return False
             return hasattr(_load_trtllm_comm_module(), "trtllm_mnnvl_allreduce_fusion")
-        except Exception as exc:  # noqa: BLE001 - capability probe must not raise
-            logger.debug(f"mnnvl capability probe failed: {exc!s}")
+        except Exception as exc:
+            logger.debug("mnnvl capability probe failed: %s", exc)
             return False
 
     def _try_create_mnnvl_workspace(
@@ -215,8 +215,8 @@ if current_platform().is_nvidia:
             workspace = trtllm_create_mnnvl_workspace_for_all_reduce_fusion(
                 rank, world_size, max_token_num, hidden_dim, group=group
             )
-        except Exception as exc:  # noqa: BLE001 - fall back to the IPC path
-            logger.warning(f"mnnvl workspace creation failed, using IPC: {exc!s}")
+        except Exception as exc:
+            logger.warning("mnnvl workspace creation failed, using IPC: %s", exc)
 
         ok = torch.tensor(
             [1 if workspace is not None else 0], dtype=torch.int32, device=device
@@ -225,10 +225,13 @@ if current_platform().is_nvidia:
         if ok.item() == 0:
             return None
         logger.info(
-            f"MNNVL one-shot AR workspace armed: rank={rank!s} world_size="
-            f"{world_size!s} "
-            f"max_token_num={workspace.max_token_num!s} hidden_dim={hidden_dim!s} "
-            f"buffer={workspace.buffer_size_bytes!s} bytes",
+            "MNNVL one-shot AR workspace armed: rank=%s world_size=%s "
+            "max_token_num=%s hidden_dim=%s buffer=%s bytes",
+            rank,
+            world_size,
+            workspace.max_token_num,
+            hidden_dim,
+            workspace.buffer_size_bytes,
         )
         return workspace
 
@@ -266,8 +269,8 @@ if current_platform().is_nvidia:
             workspace = create_all_reduce_workspace(
                 group=group, hidden_size=hidden_dim, max_num_tokens=max_token_num
             )
-        except Exception as exc:  # noqa: BLE001 - voted on below
-            logger.warning(f"plain BT all-reduce creation failed: {exc!s}")
+        except Exception as exc:
+            logger.warning("plain BT all-reduce creation failed: %s", exc)
         ok = torch.tensor(
             [int(workspace is not None)], dtype=torch.int32, device=device
         )
@@ -275,8 +278,10 @@ if current_platform().is_nvidia:
         if ok.item() == 0:
             return None
         logger.info(
-            f"Plain BT all-reduce armed: world_size={group.size()!s} "
-            f"max_token_num={max_token_num!s} hidden_dim={hidden_dim!s}"
+            "Plain BT all-reduce armed: world_size=%s max_token_num=%s hidden_dim=%s",
+            group.size(),
+            max_token_num,
+            hidden_dim,
         )
         return workspace
 
@@ -299,7 +304,7 @@ if current_platform().is_nvidia:
             names = [None] * world
             dist.all_gather_object(names, socket.gethostname(), group=group)
             return len(set(names)) > 1
-        except Exception:  # noqa: BLE001 -- no distributed context: single node
+        except Exception:
             return False
 
     def group_spans_nodes(group: dist.ProcessGroup) -> bool:
@@ -435,10 +440,12 @@ if current_platform().is_nvidia:
             self.initialized = True
 
             logger.info(
-                f"TRT-LLM fusion workspace initialized for rank {rank}, "
-                f"world_size {world_size}, "
-                f"max_token_num {max_token_num}, "
-                f"hidden_dim {hidden_dim} "
+                "TRT-LLM fusion workspace initialized for rank %s, "
+                "world_size %s, max_token_num %s, hidden_dim %s ",
+                rank,
+                world_size,
+                max_token_num,
+                hidden_dim,
             )
 
         def cleanup(self):
@@ -458,7 +465,7 @@ if current_platform().is_nvidia:
                             self.ipc_handles, group=self.group
                         )
                 except Exception as e:
-                    logger.warning(f"Failed to cleanup TRT-LLM fusion workspace: {e}")
+                    logger.warning("Failed to cleanup TRT-LLM fusion workspace: %s", e)
                 finally:
                     self.workspace_tensor = None
                     self.ipc_handles = None
@@ -551,12 +558,15 @@ if current_platform().is_nvidia:
                 # Recreating would leave captured graphs on freed peer pointers.
                 logger.warning(
                     "trtllm AR: refusing to grow the fusion workspace "
-                    f"(tokens {manager.max_token_num!s}->{target_max_token_num!s} "
-                    f"hidden {manager.hidden_dim!s}->{target_hidden_dim!s} fp32 "
-                    f"{manager.use_fp32_lamport!s}->{target_use_fp32_lamport!s}): a "
-                    "captured "
+                    "(tokens %s->%s hidden %s->%s fp32 %s->%s): a captured "
                     "CUDA graph references it. Arm the full geometry before "
                     "graph capture.",
+                    manager.max_token_num,
+                    target_max_token_num,
+                    manager.hidden_dim,
+                    target_hidden_dim,
+                    manager.use_fp32_lamport,
+                    target_use_fp32_lamport,
                 )
                 return False
             if (
@@ -571,11 +581,17 @@ if current_platform().is_nvidia:
                 )
             logger.info(
                 "Re/initializing TRT-LLM fusion IPC workspace: "
-                f"world_size={world_size!s} rank={rank!s} max_token_num="
-                f"{target_max_token_num!s} hidden_dim={target_hidden_dim!s} "
-                f"use_fp32_lamport={target_use_fp32_lamport!s} "
-                f"(prev max_token_num={manager.max_token_num!s} hidden_dim="
-                f"{manager.hidden_dim!s} use_fp32_lamport={manager.use_fp32_lamport!s})",
+                "world_size=%s rank=%s max_token_num=%s hidden_dim=%s "
+                "use_fp32_lamport=%s (prev max_token_num=%s hidden_dim=%s "
+                "use_fp32_lamport=%s)",
+                world_size,
+                rank,
+                target_max_token_num,
+                target_hidden_dim,
+                target_use_fp32_lamport,
+                manager.max_token_num,
+                manager.hidden_dim,
+                manager.use_fp32_lamport,
             )
             manager.initialize(
                 world_size=world_size,
@@ -660,19 +676,22 @@ if current_platform().is_nvidia:
         # hand the kernel a null workspace.
         if not ipc_ok:
             logger.debug(
-                f"trtllm AR fusion: shape (tokens={token_num!s}, hidden={hidden_dim!s},"
-                f" dtype={dtype!s}, "
-                f"pattern={pattern_code!s}, oneshot={use_oneshot!s}) not supported by "
-                "mnnvl and no "
+                "trtllm AR fusion: shape (tokens=%s, hidden=%s, dtype=%s, "
+                "pattern=%s, oneshot=%s) not supported by mnnvl and no "
                 "compatible IPC workspace (missing or sentinel-width "
                 "mismatch); caller falls back unfused",
+                token_num,
+                hidden_dim,
+                dtype,
+                pattern_code,
+                use_oneshot,
             )
             return None
         return _mark_captured(manager, manager.workspace_tensor)
 
     def get_num_tokens_per_rank(world_size: int, total_tokens_in_group: int) -> list:
         token_list_in_group = []
-        for rank in range(0, world_size):
+        for rank in range(world_size):
             num_tokens_per_rank = total_tokens_in_group // world_size + (
                 1 if (rank < total_tokens_in_group % world_size) else 0
             )
@@ -765,7 +784,7 @@ if current_platform().is_nvidia:
             return False
         manager = _manager_for_group(group)
         ws = manager.mnnvl_workspace
-        if (
+        return not (
             not manager.initialized
             or manager.world_size not in _MNNVL_SUPPORTED_WORLD_SIZES
             or manager.use_fp32_lamport
@@ -778,9 +797,7 @@ if current_platform().is_nvidia:
                 AllReduceFusionPattern.kAllReduce,
                 use_oneshot=ws.resolve_use_oneshot(x.shape[0], None, x.shape[1]),
             )
-        ):
-            return False
-        return True
+        )
 
     def allreduce_mhc_post_norm(
         x: torch.Tensor,
@@ -1506,14 +1523,14 @@ if current_platform().is_nvidia:
                 AllReduceFusionPattern.kARSandwichResidualRMSNorm,
                 use_oneshot=use_oneshot,
             )
-            for (start, stop), use_oneshot in zip(slices, strategies)
+            for (start, stop), use_oneshot in zip(slices, strategies, strict=True)
         ):
             return None
         _mark_captured(manager, mnnvl)
         norm_out = torch.empty_like(input_tensor) if norm_out_bf16 else None
         residual_out = torch.empty_like(residual)
         # Rows are independent: a call above the workspace launches per row slice.
-        for (start, stop), use_oneshot in zip(slices, strategies):
+        for (start, stop), use_oneshot in zip(slices, strategies, strict=True):
             fp8_kwargs = (
                 {}
                 if token_fp8_out is None

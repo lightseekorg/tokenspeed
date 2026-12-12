@@ -3,7 +3,7 @@
 # Ported verbatim from the sheared-bias FA4 fork
 # (flash_attn/cute/cu_blocks_kernels.py); only the import block is adapted.
 
-from typing import Callable
+from collections.abc import Callable
 
 import cuda.bindings.driver as cuda
 import cutlass

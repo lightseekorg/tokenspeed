@@ -36,7 +36,9 @@ from tokenspeed_kernel.ops.attention.kpool._triton.expand import (
     expand_kpool_to_flat_kv,
 )
 from tokenspeed_kernel.ops.attention.kpool._triton.score import (
-    _kpool_sort_topk_kernel,
+    _kpool_sort_topk_kernel as _kpool_sort_topk_kernel,
+)
+from tokenspeed_kernel.ops.attention.kpool._triton.score import (
     score_kpool_dense,
     select_kpool_chunked,
 )
@@ -1158,9 +1160,9 @@ def triton_kpool_decode_expand_pools(
 
 __all__ = [
     "triton_dense_kpool_decode_select_candidates",
-    "triton_kpool_decode_expand_pools",
     "triton_dense_kpool_decode_topk",
-    "triton_kpool_prefill_topk",
-    "triton_kpool_prefill_select_pools",
+    "triton_kpool_decode_expand_pools",
     "triton_kpool_expand_pools",
+    "triton_kpool_prefill_select_pools",
+    "triton_kpool_prefill_topk",
 ]

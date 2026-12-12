@@ -160,7 +160,7 @@ def _store_kv_row(
     cols = tl.arange(0, WIDTH)
     if RETURN_KV:
         tl.store(Out + (token * HEADS + head) * WIDTH + cols, value)
-    if STORE:
+    if STORE:  # noqa: SIM102
         if token < slot_count:
             slot = tl.load(Slots + token).to(tl.int64)
             if MXFP8:
@@ -306,7 +306,7 @@ def _conv_row(
                 + (cols // CONV_HEAD_DIM) * dyn_stride_h
                 + iw * dyn_stride_w
             ).to(X.dtype.element_ty).to(tl.float32)
-            if iw == 0:
+            if iw == 0:  # noqa: SIM108
                 acc = tap * coefficient
             else:
                 acc = tl.fma(tap, coefficient, acc)

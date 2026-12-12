@@ -12,7 +12,6 @@ import dataclasses
 import enum
 import inspect as _inspect
 from dataclasses import dataclass
-from typing import Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
@@ -30,30 +29,30 @@ if not hasattr(cute, "make_fragment"):
 if not has_optional_package("flash_attn", "flash_attn.cute"):
     raise ImportError("tokenspeed-fa4 is required for the rel_mha kernels")
 
-from flash_attn.cute import blackwell_helpers as sm100_utils
-from flash_attn.cute import mma_sm100_desc as sm100_desc
-from flash_attn.cute import pipeline as pipeline_custom
-from flash_attn.cute import utils
-from flash_attn.cute.block_sparse_utils import (
+from flash_attn.cute import blackwell_helpers as sm100_utils  # noqa: E402
+from flash_attn.cute import mma_sm100_desc as sm100_desc  # noqa: E402
+from flash_attn.cute import pipeline as pipeline_custom  # noqa: E402
+from flash_attn.cute import utils  # noqa: E402
+from flash_attn.cute.block_sparse_utils import (  # noqa: E402
     get_total_block_count,
     handle_block_sparse_empty_tile_correction_sm100,
     produce_block_sparse_loads_sm100,
     softmax_block_sparse_sm100,
 )
-from flash_attn.cute.block_sparsity import BlockSparseTensors
-from flash_attn.cute.copy_utils import tiled_copy_2d
-from flash_attn.cute.fa_logging import fa_log, fa_printf
-from flash_attn.cute.mask import AttentionMask
-from flash_attn.cute.pack_gqa import (
+from flash_attn.cute.block_sparsity import BlockSparseTensors  # noqa: E402
+from flash_attn.cute.copy_utils import tiled_copy_2d  # noqa: E402
+from flash_attn.cute.fa_logging import fa_log, fa_printf  # noqa: E402
+from flash_attn.cute.mask import AttentionMask  # noqa: E402
+from flash_attn.cute.pack_gqa import (  # noqa: E402
     PackGQA,
     make_packgqa_tiled_tma_atom,
     pack_gqa_layout,
 )
-from flash_attn.cute.paged_kv import PagedKVManager
-from flash_attn.cute.seqlen_info import SeqlenInfoQK, SeqlenInfoQKNewK
-from flash_attn.cute.softmax import SoftmaxSm100 as _Fa4SoftmaxSm100
-from flash_attn.cute.softmax import apply_score_mod_inner
-from flash_attn.cute.tile_scheduler import (
+from flash_attn.cute.paged_kv import PagedKVManager  # noqa: E402
+from flash_attn.cute.seqlen_info import SeqlenInfoQK, SeqlenInfoQKNewK  # noqa: E402
+from flash_attn.cute.softmax import SoftmaxSm100 as _Fa4SoftmaxSm100  # noqa: E402
+from flash_attn.cute.softmax import apply_score_mod_inner  # noqa: E402
+from flash_attn.cute.tile_scheduler import (  # noqa: E402
     DynamicPersistentVarlenScheduler,
     SchedulerState,
     SchedulingMode,
@@ -62,13 +61,56 @@ from flash_attn.cute.tile_scheduler import (
     SingleTileVarlenScheduler,
     StaticPersistentTileScheduler,
 )
-from flash_attn.cute.tile_scheduler import (
+from flash_attn.cute.tile_scheduler import (  # noqa: E402
     TileSchedulerArguments as _Fa4TileSchedulerArguments,
 )
-from flash_attn.cute.tile_scheduler import (
+from flash_attn.cute.tile_scheduler import (  # noqa: E402
     TileSchedulerProtocol,
 )
-from flash_attn.cute.utils import get_batch_from_cu_tensor
+from flash_attn.cute.utils import get_batch_from_cu_tensor  # noqa: E402
+
+__all__ = [
+    "MASK_TAKES_AUX_TENSORS",
+    "AttentionMask",
+    "BlockInfo",
+    "BlockSparseTensors",
+    "DynamicPersistentVarlenScheduler",
+    "NamedBarrierFwdSm100",
+    "PackGQA",
+    "PagedKVManager",
+    "SchedulerState",
+    "SchedulingMode",
+    "SeqlenInfoQK",
+    "SeqlenInfoQKNewK",
+    "SingleTileLPTScheduler",
+    "SingleTileScheduler",
+    "SingleTileVarlenScheduler",
+    "SoftmaxSm100",
+    "StaticPersistentTileScheduler",
+    "TileSchedulerArguments",
+    "TileSchedulerProtocol",
+    "apply_score_mod_inner",
+    "assume_strides_aligned",
+    "assume_tensor_aligned",
+    "cvt_bf16x2_ue8m0x2",
+    "cvt_tensor_ue8m0_to_bf16",
+    "fa_log",
+    "fa_printf",
+    "gemm_blockscaled",
+    "get_batch_from_cu_tensor",
+    "get_total_block_count",
+    "handle_block_sparse_empty_tile_correction_sm100",
+    "make_packgqa_tiled_tma_atom",
+    "pack_gqa_layout",
+    "pipeline_custom",
+    "produce_block_sparse_loads_sm100",
+    "sm100_desc",
+    "sm100_utils",
+    "smid",
+    "softmax_block_sparse_sm100",
+    "tiled_copy_2d",
+    "utils",
+]
 
 
 def assume_strides_aligned(tensor, align: int = 16):
@@ -123,17 +165,17 @@ class BlockInfo:
     is_causal: cutlass.Constexpr[bool]
     is_local: cutlass.Constexpr[bool] = False
     is_split_kv: cutlass.Constexpr[bool] = False
-    window_size_left: Optional[Int32] = None
-    window_size_right: Optional[Int32] = None
+    window_size_left: Int32 | None = None
+    window_size_right: Int32 | None = None
     qhead_per_kvhead_packgqa: cutlass.Constexpr[int] = 1
     num_splits: Int32 = 1
-    num_splits_dynamic_ptr: Optional[cute.Tensor] = None
-    num_n_blocks_per_split: Optional[cutlass.Constexpr[Int32]] = None
+    num_splits_dynamic_ptr: cute.Tensor | None = None
+    num_n_blocks_per_split: cutlass.Constexpr[Int32] | None = None
 
     @cute.jit
     def get_n_idx_left_right(
         self, seqlen_info: SeqlenInfoQK, m_idx: Int32
-    ) -> Tuple[Int32, Int32]:
+    ) -> tuple[Int32, Int32]:
         m_idx_actual = m_idx // self.qhead_per_kvhead_packgqa
         if const_expr(
             self.is_causal or (self.is_local and self.window_size_right is not None)
@@ -164,7 +206,7 @@ class BlockInfo:
         half_tile_m: bool = False,
         absolute: bool = False,
         half_tile_n: bool = False,
-    ) -> Tuple[Int32, Int32]:
+    ) -> tuple[Int32, Int32]:
         tile_m = self.tile_m // 2 if const_expr(half_tile_m) else self.tile_m
         tile_n = self.tile_n // 2 if const_expr(half_tile_n) else self.tile_n
         n_block_max = cute.ceil_div(seqlen_info.seqlen_k, tile_n)
@@ -208,7 +250,7 @@ class BlockInfo:
     @cute.jit
     def get_m_block_min_max(
         self, seqlen_info: SeqlenInfoQK, n_block: Int32
-    ) -> Tuple[Int32, Int32]:
+    ) -> tuple[Int32, Int32]:
         seqlen_q = seqlen_info.seqlen_q * self.qhead_per_kvhead_packgqa
         m_block_max = cute.ceil_div(seqlen_q, self.tile_m)
         m_block_min = 0
@@ -241,7 +283,7 @@ class BlockInfo:
         m_block: Int32,
         split_idx: Int32 = 0,
         num_splits: Int32 = 1,
-    ) -> Tuple[Int32, Int32]:
+    ) -> tuple[Int32, Int32]:
         n_block_min, n_block_max = self.get_n_block_min_max(
             seqlen_info, m_block, split_idx, num_splits
         )
@@ -314,7 +356,7 @@ class BlockInfo:
 class SoftmaxSm100(_Fa4SoftmaxSm100):
     """FA4 softmax extended with optional unscaled row-max tracking."""
 
-    row_max_true: Optional[cute.Tensor] = None
+    row_max_true: cute.Tensor | None = None
 
     @staticmethod
     def create(
@@ -322,7 +364,7 @@ class SoftmaxSm100(_Fa4SoftmaxSm100):
         rescale_threshold: cutlass.Constexpr[float] = 0.0,
         softmax_scale: Float32 | None = None,
         store_row_max: cutlass.Constexpr[bool] = False,
-    ) -> "SoftmaxSm100":
+    ) -> SoftmaxSm100:
         num_rows = 1
         row_max = cute.make_rmem_tensor(num_rows, Float32)
         row_sum = cute.make_rmem_tensor(num_rows, Float32)
@@ -331,7 +373,10 @@ class SoftmaxSm100(_Fa4SoftmaxSm100):
             if const_expr(store_row_max)
             else None
         )
-        kwargs = dict(rescale_threshold=rescale_threshold, row_max_true=row_max_true)
+        kwargs = {
+            "rescale_threshold": rescale_threshold,
+            "row_max_true": row_max_true,
+        }
         if any(f.name == "max_offset" for f in dataclasses.fields(SoftmaxSm100)):
             # Wheel-lineage base has max_offset, fork-lineage doesn't; pass the default 0 only when accepted.
             kwargs["max_offset"] = 0
@@ -354,7 +399,7 @@ class SoftmaxSm100(_Fa4SoftmaxSm100):
     @cute.jit
     def update_row_max(
         self, acc_S_row: cute.TensorSSA, is_first: int
-    ) -> Tuple[Float32, Float32]:
+    ) -> tuple[Float32, Float32]:
         if const_expr(is_first):
             row_max_new = self._compute_row_max(acc_S_row)
             row_max_safe = row_max_new if row_max_new != -Float32.inf else 0.0
@@ -369,7 +414,7 @@ class SoftmaxSm100(_Fa4SoftmaxSm100):
             row_max_safe = row_max_new if row_max_new != -Float32.inf else 0.0
             acc_scale_log2 = (row_max_old - row_max_safe) * self.scale_log2
             acc_scale = cute.math.exp2(acc_scale_log2, fastmath=True)
-            if const_expr(self.rescale_threshold > 0.0):
+            if const_expr(self.rescale_threshold > 0.0):  # noqa: SIM102
                 if acc_scale_log2 >= -self.rescale_threshold:
                     row_max_new = row_max_old
                     row_max_safe = row_max_old
@@ -391,7 +436,7 @@ class SoftmaxSm100(_Fa4SoftmaxSm100):
 
 if any(f.name == "row_max_true" for f in dataclasses.fields(_Fa4SoftmaxSm100)):
     # Fork FA4 already carries row_max_true/reset; a second override loops DSL super() resolution.
-    SoftmaxSm100 = _Fa4SoftmaxSm100  # noqa: F811
+    SoftmaxSm100 = _Fa4SoftmaxSm100
 
 
 @dataclass
@@ -399,11 +444,11 @@ class TileSchedulerArguments(_Fa4TileSchedulerArguments):
     """Newer scheduler arguments accepted by the standalone kernel."""
 
     qhead_per_kvhead: cutlass.Constexpr[int] = 1
-    num_splits_dynamic_ptr: Optional[cute.Tensor] = None
-    num_m_blocks_ptr: Optional[cute.Tensor] = None
-    varlen_batch_idx_ptr: Optional[cute.Tensor] = None
-    num_nheads_in_l2_ptr: Optional[cute.Tensor] = None
-    tile_count_semaphore: Optional[cute.Pointer] = None
+    num_splits_dynamic_ptr: cute.Tensor | None = None
+    num_m_blocks_ptr: cute.Tensor | None = None
+    varlen_batch_idx_ptr: cute.Tensor | None = None
+    num_nheads_in_l2_ptr: cute.Tensor | None = None
+    tile_count_semaphore: cute.Pointer | None = None
     persistent_cta_multiplier: cutlass.Constexpr[int] = 1
     causal: cutlass.Constexpr[bool] = False
     local: cutlass.Constexpr[bool] = False
@@ -419,7 +464,7 @@ def gemm_blockscaled(
     tCtSFA: cute.Tensor,
     tCtSFB: cute.Tensor,
     zero_init: bool | Boolean = True,
-    sB: Optional[cute.Tensor] = None,
+    sB: cute.Tensor | None = None,
     **kwargs,
 ) -> None:
     """Issue block-scaled MMA with per-K-block TMEM scale addresses."""

@@ -46,7 +46,7 @@ import logging
 import os
 import platform
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar
 
 import torch
 from tokenspeed_kernel.platform import current_platform
@@ -69,7 +69,8 @@ def find_nccl_library() -> str:
     # manually load the nccl library
     if so_file:
         logger.info(
-            f"Found nccl from environment variable TOKENSPEED_NCCL_SO_PATH={so_file!s}",
+            "Found nccl from environment variable TOKENSPEED_NCCL_SO_PATH=%s",
+            so_file,
         )
     else:
         platform = current_platform()
@@ -79,7 +80,7 @@ def find_nccl_library() -> str:
             so_file = "librccl.so.1"
         else:
             raise ValueError("NCCL only supports CUDA and ROCm backends.")
-        logger.debug(f"Found nccl from library {so_file!s}")
+        logger.debug("Found nccl from library %s", so_file)
     return so_file
 
 
@@ -170,11 +171,11 @@ class ncclRedOpTypeEnum:
 class Function:
     name: str
     restype: Any
-    argtypes: List[Any]
+    argtypes: list[Any]
 
 
 class NCCLLibrary:
-    exported_functions = [
+    exported_functions: ClassVar[list[Function]] = [
         # const char* ncclGetErrorString(ncclResult_t result)
         Function("ncclGetErrorString", ctypes.c_char_p, [ncclResult_t]),
         # ncclResult_t  ncclGetVersion(int *version);
@@ -303,14 +304,13 @@ class NCCLLibrary:
 
     # class attribute to store the mapping from the path to the library
     # to avoid loading the same library multiple times
-    path_to_library_cache: Dict[str, Any] = {}
+    path_to_library_cache: ClassVar[dict[str, Any]] = {}
 
     # class attribute to store the mapping from library path
     #  to the corresponding dictionary
-    path_to_dict_mapping: Dict[str, Dict[str, Any]] = {}
+    path_to_dict_mapping: ClassVar[dict[str, dict[str, Any]]] = {}
 
-    def __init__(self, so_file: Optional[str] = None):
-
+    def __init__(self, so_file: str | None = None):
         so_file = so_file or find_nccl_library()
 
         try:
@@ -320,18 +320,20 @@ class NCCLLibrary:
             self.lib = NCCLLibrary.path_to_library_cache[so_file]
         except Exception as e:
             logger.error(
-                f"Failed to load NCCL library from {so_file!s} ."
+                "Failed to load NCCL library from %s ."
                 "It is expected if you are not running on NVIDIA/AMD GPUs."
                 "Otherwise, the nccl library might not exist, be corrupted "
-                f"or it does not support the current platform {platform.platform()!s}."
+                "or it does not support the current platform %s."
                 "If you already have the library, please set the "
                 "environment variable TOKENSPEED_NCCL_SO_PATH"
                 " to point to the correct nccl library path.",
+                so_file,
+                platform.platform(),
             )
             raise e
 
         if so_file not in NCCLLibrary.path_to_dict_mapping:
-            _funcs: Dict[str, Any] = {}
+            _funcs: dict[str, Any] = {}
             for func in NCCLLibrary.exported_functions:
                 f = getattr(self.lib, func.name)
                 f.restype = func.restype
@@ -483,10 +485,10 @@ class NCCLLibrary:
 
 __all__ = [
     "NCCLLibrary",
+    "buffer_type",
+    "cudaStream_t",
+    "ncclComm_t",
     "ncclDataTypeEnum",
     "ncclRedOpTypeEnum",
     "ncclUniqueId",
-    "ncclComm_t",
-    "cudaStream_t",
-    "buffer_type",
 ]

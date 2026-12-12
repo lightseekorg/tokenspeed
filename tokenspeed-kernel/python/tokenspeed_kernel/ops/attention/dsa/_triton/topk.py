@@ -2133,9 +2133,9 @@ __all__ = [
     "dsa_prefill_topk_fp8",
     "gather_index_k_workspace",
     "index_k_layernorm_fp8_scatter_and_quantize_query",
-    "triton_topk_from_logits",
     "local_topk_to_global_slots",
     "mark_forced_initial_local_logits",
     "quantize_index_query_weights",
+    "triton_topk_from_logits",
     "workspace_topk_to_global_slots",
 ]

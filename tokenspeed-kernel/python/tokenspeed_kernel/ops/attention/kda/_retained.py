@@ -104,7 +104,8 @@ def _byte_span(tensor):
     """The [first, last) addresses a non-empty tensor's elements lie within."""
     first = tensor.data_ptr()
     reach = sum(
-        (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+        (size - 1) * stride
+        for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
     )
     return first, first + (reach + 1) * tensor.element_size()
 

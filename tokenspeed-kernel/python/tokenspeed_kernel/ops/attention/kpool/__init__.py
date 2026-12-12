@@ -79,7 +79,7 @@ def _blockscaled_signature_and_scales(
         )
     else:
         signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return signature, {"q_scale": q_scale, "k_scale": k_scale, "v_scale": v_scale}
 
 
 LSE_LN = math.log2(math.e)
@@ -981,21 +981,21 @@ def kpool_decode_expand_pools(
 
 # Backend registration (side-effect imports)
 # isort: off
-import tokenspeed_kernel.ops.attention.kpool.triton  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.kpool.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.kpool.triton  # noqa: E402
+import tokenspeed_kernel.ops.attention.kpool.gluon  # noqa: E402
 import tokenspeed_kernel.ops.attention.kpool.deep_gemm  # noqa: E402,F401
 
 # isort: on
 
 
 __all__ = [
-    "kpool_prefill_write",
-    "kpool_prefill_tail_write",
     "kpool_decode_append",
-    "kpool_decode_topk",
-    "kpool_prefill_topk",
-    "kpool_prefill_select_pools",
-    "kpool_expand_pools",
-    "kpool_decode_select_candidates",
     "kpool_decode_expand_pools",
+    "kpool_decode_select_candidates",
+    "kpool_decode_topk",
+    "kpool_expand_pools",
+    "kpool_prefill_select_pools",
+    "kpool_prefill_tail_write",
+    "kpool_prefill_topk",
+    "kpool_prefill_write",
 ]

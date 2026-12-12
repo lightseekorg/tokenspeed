@@ -378,10 +378,10 @@ def create_dcp_value_tail(
         and device.index is not None
         and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
         and degree in (2, 4, 8)
-        and 0 < heads
+        and heads > 0
         # A merge past the mailbox splits the SMs between merging and pushing CTAs.
         and 2 * heads <= torch.cuda.get_device_properties(device).multi_processor_count
-        and 0 < rows
+        and rows > 0
         # The merge reads the local mailbox through int32 element offsets.
         and 2 * degree * rows * heads * _LATENT < 2**31
         and timeout_ns > 0
@@ -395,8 +395,8 @@ def create_dcp_value_tail(
             from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import (
                 DcpValueMailbox,
             )
-        except Exception as exc:  # noqa: BLE001 - local failure is voted on
-            logger.warning(f"dcp_value: kernel module import failed: {exc!r}")
+        except Exception as exc:
+            logger.warning("dcp_value: kernel module import failed: %r", exc)
             local_ok = False
     votes = torch.tensor([int(local_ok), heads, -heads, rows, -rows], dtype=torch.int64)
     dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=group)

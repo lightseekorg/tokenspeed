@@ -44,7 +44,8 @@ def _rowtile_geometry(extend_lens, host_seq_lens, topk, page_size, shared_limit)
         and 0 < page_size <= _MAX_I32
         and page_size % 4 == 0
         and all(
-            0 <= fresh <= length for fresh, length in zip(extend_lens, host_seq_lens)
+            0 <= fresh <= length
+            for fresh, length in zip(extend_lens, host_seq_lens, strict=True)
         )
     ):
         return None

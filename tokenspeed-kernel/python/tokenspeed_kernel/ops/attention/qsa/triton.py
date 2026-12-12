@@ -94,7 +94,7 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
     else:
         length = tl.load(query_lengths + request * stride_len_b).to(tl.int64)
         start = tl.zeros((), dtype=tl.int64)
-        for other in range(0, request):
+        for other in range(request):
             start += tl.load(query_lengths + other * stride_len_b).to(tl.int64)
 
     if RESET_DRAFT_TAGS:
@@ -2806,7 +2806,7 @@ def _qsa_bf16_kv_scratch_copy_kernel(
     request = tl.full((), -1, tl.int64)
     column = tl.full((), 0, tl.int64)
     first = tl.full((), 1, tl.int64)
-    for r in range(0, num_requests):
+    for r in range(num_requests):
         length = tl.load(seq_lens + r).to(tl.int64)
         count = (tl.maximum(length, 0) + PAGE_SIZE - 1) // PAGE_SIZE
         inside = (scratch_page >= first) & (scratch_page < first + count)

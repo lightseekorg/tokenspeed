@@ -43,7 +43,7 @@ uses page-sized TMA loads to reconstruct each MMA tile in shared memory.
 import argparse
 import math
 from functools import partial
-from typing import NamedTuple, Tuple, Type
+from typing import Literal, NamedTuple
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -63,8 +63,8 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.pipeline import (
     Agent,
     CooperativeGroup,
+    NamedBarrier,
 )
-from cutlass.pipeline import NamedBarrier as nbar
 
 for _compat_name in ("ThrMma", "ThrCopy"):
     if not hasattr(cute.core, _compat_name):
@@ -72,7 +72,7 @@ for _compat_name in ("ThrMma", "ThrCopy"):
 if not hasattr(cute, "make_fragment"):
     cute.make_fragment = cute.make_rmem_tensor
 
-from cutlass.cute.typing import (
+from cutlass.cute.typing import (  # noqa: E402
     BFloat16,
     Float8E4M3FN,
     Float8E5M2,
@@ -81,10 +81,9 @@ from cutlass.cute.typing import (
     Float32,
     Int32,
     Int64,
-    Literal,
     Optional,
 )
-from quack import copy_utils
+from quack import copy_utils  # noqa: E402
 
 # Kernel invariants
 mma_modes = (0, 1, 2)
@@ -120,9 +119,9 @@ class SwaDecodePlan(NamedTuple):
     kv_splits: int
     reduction: str
     base_ctas: int
-    active_tiles_per_query_tile: Tuple[int, ...]
+    active_tiles_per_query_tile: tuple[int, ...]
     direct_tile_limit: int
-    candidates: Tuple[int, ...]
+    candidates: tuple[int, ...]
 
 
 def choose_swa_prediction_tile(
@@ -338,7 +337,7 @@ def cvt_bf16x2_ue8m0x2(
 @dsl_user_op
 def cvt_bf16x8_e4m3x8_ue8m0(
     lo: Int32, hi: Int32, scales: Int32, *, loc=None, ip=None
-) -> Tuple[Int32, Int32, Int32, Int32]:
+) -> tuple[Int32, Int32, Int32, Int32]:
     """Eight E4M3 values (two words, element 0 in the low byte) times one
     UE8M0 scale, duplicated in bytes 0 and 1 of ``scales``, as four packed
     BF16 pairs: one fused scaled converter instruction per pair, rounding
@@ -422,7 +421,7 @@ def cvt_tensor_ue8m0_to_bf16(scales: cute.Tensor, output: cute.Tensor):
 
 
 def create_mxfp8_scale_factor_tensor(
-    mn, k, l, sf_vec_size=32, device="cuda", pattern="random", phase=0
+    mn, k, l, sf_vec_size=32, device="cuda", pattern="random", phase=0  # noqa: E741
 ):
     """Create UE8M0 blocked storage plus an elementwise FP32 reference view."""
     atom_m, atom_k = 128, 4
@@ -896,10 +895,7 @@ class FlashAttentionDecodeSm100Bias:
 
     @staticmethod
     def packed_kv_view(t_thd: cute.Tensor, s_first: bool):
-        if s_first:
-            modes = (0, 2, 1)
-        else:
-            modes = (2, 0, 1)
+        modes = (0, 2, 1) if s_first else (2, 0, 1)
         layout = cute.select(t_thd.layout, modes)
         return cute.make_tensor(t_thd.iterator, layout)
 
@@ -2173,7 +2169,7 @@ class FlashAttentionDecodeSm100Bias:
         v_mma_pipeline: pipeline.PipelineAsyncUmma,
         raw_v_consumer_state: pipeline.PipelineState,
         v_mma_producer_state: pipeline.PipelineState,
-        v_dequant_nbar: nbar,
+        v_dequant_nbar: NamedBarrier,
         tiles_sk: int,
         tiles_dm: int,
         pv_mma_tile_mnk: cute.Tile,
@@ -2640,12 +2636,12 @@ class FlashAttentionDecodeSm100Bias:
         tiled_mma_vp: cute.TiledMma,
         tiled_mma_vq: cute.TiledMma,
         tiled_mma_vsf: cute.TiledMma,
-        qk_dtype: Type[cutlass.Numeric],
-        v_dtype: Type[cutlass.Numeric],
-        v_mma_dtype: Type[cutlass.Numeric],
-        sf_dtype: Type[cutlass.Numeric],
-        vsf_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
+        qk_dtype: type[cutlass.Numeric],
+        v_dtype: type[cutlass.Numeric],
+        v_mma_dtype: type[cutlass.Numeric],
+        sf_dtype: type[cutlass.Numeric],
+        vsf_dtype: type[cutlass.Numeric],
+        out_dtype: type[cutlass.Numeric],
         # Q
         smem_layout_q: cute.ComposedLayout,
         tma_atom_q: cute.CopyAtom,
@@ -2737,7 +2733,6 @@ class FlashAttentionDecodeSm100Bias:
 
         # Static control flow
         do_kernel_red = self.do_kernel_red
-        do_atomic_red = self.do_atomic_red
         do_cluster_red = self.do_cluster_red
         window_size_left = self.window_size_left
         is_local = window_size_left is not None
@@ -2922,24 +2917,26 @@ class FlashAttentionDecodeSm100Bias:
         reduction_threads = warp_threads
         tma_threads = warp_threads
         # Preserve KQ/VP dispatch cadence for shared and split KV pipelines.
-        mma_order_kq_nbar = nbar(1, tma_threads + tma_threads)
-        mma_order_vp_nbar = nbar(2, tma_threads + tma_threads)
-        sM_producer_nbar = nbar(3, softmax_threads + correction_threads)
-        sM_consumer_nbar = nbar(4, softmax_threads + correction_threads)
-        tL_producer_nbar = nbar(5, softmax_threads + correction_threads)
-        tL_consumer_nbar = nbar(7, softmax_threads + correction_threads)
-        sM_final_nbar = nbar(9, correction_threads + reduction_threads)
-        sL_final_nbar = nbar(10, correction_threads + reduction_threads)
-        sO_final_nbar = nbar(11, correction_threads + tma_threads)
-        sM_mutex_nbar = nbar(12, softmax_threads * softmax_warpgroups)
-        v_dequant_nbar = nbar(14, correction_threads)
+        mma_order_kq_nbar = NamedBarrier(1, tma_threads + tma_threads)
+        mma_order_vp_nbar = NamedBarrier(2, tma_threads + tma_threads)
+        sM_producer_nbar = NamedBarrier(3, softmax_threads + correction_threads)
+        sM_consumer_nbar = NamedBarrier(4, softmax_threads + correction_threads)
+        tL_producer_nbar = NamedBarrier(5, softmax_threads + correction_threads)
+        tL_consumer_nbar = NamedBarrier(7, softmax_threads + correction_threads)
+        sM_final_nbar = NamedBarrier(9, correction_threads + reduction_threads)
+        sL_final_nbar = NamedBarrier(10, correction_threads + reduction_threads)
+        sO_final_nbar = NamedBarrier(11, correction_threads + tma_threads)
+        sM_mutex_nbar = NamedBarrier(12, softmax_threads * softmax_warpgroups)
+        v_dequant_nbar = NamedBarrier(14, correction_threads)
 
         # named barrier stage helper
         def with_phase(nbar_, phase):
-            return nbar(nbar_.barrier_id + phase, nbar_.num_threads)
+            return NamedBarrier(nbar_.barrier_id + phase, nbar_.num_threads)
 
         # Alias thread cooperatives
-        thr_cg = lambda t: CooperativeGroup(Agent.Thread, t)
+        def thr_cg(t):
+            return CooperativeGroup(Agent.Thread, t)
+
         elect_one_cooperative = thr_cg(1)
         warpgroup_cooperative = thr_cg(warpgroup_threads)
         correction_warps_cooperative = thr_cg(warpgroup_warps)
@@ -2953,7 +2950,7 @@ class FlashAttentionDecodeSm100Bias:
         # Initialize cluster colmax + colsum mbar (even if this split exits early)
         if cutlass.const_expr(do_cluster_red):
             reduction_mbars_ptr = smem.allocate_array(Int64, max_reduction_iters * 2)
-            if warp_idx == init_warp:
+            if warp_idx == init_warp:  # noqa: SIM102
                 if lane_idx < max_reduction_iters * 2:
                     mbar_ptr = reduction_mbars_ptr + lane_idx
                     arrive_count = 1
@@ -3217,7 +3214,7 @@ class FlashAttentionDecodeSm100Bias:
         # M - colmax
         sM_layout = cute.make_layout(blk_tile_n)
         sM = smem.allocate_tensor(acc_dtype, sM_layout, svector_align)
-        if warp_idx == init_warp:
+        if warp_idx == init_warp:  # noqa: SIM102
             if lane_store_max:
                 sM[lane_idx] = -Float32.inf
         init_warp += 1
@@ -3614,7 +3611,7 @@ class FlashAttentionDecodeSm100Bias:
                 # Load K
                 if s < active_tiles_s:
                     tile_s = tile_begin_s + s
-                    if cutlass.const_expr(self.use_pdl and is_paged_kv):
+                    if cutlass.const_expr(self.use_pdl and is_paged_kv):  # noqa: SIM102
                         if (tile_s + 1) * blk_tile_s > new_rows_begin:
                             cute.arch.griddepcontrol_wait()
                     if cutlass.const_expr(kv_mxfp8):
@@ -3698,7 +3695,7 @@ class FlashAttentionDecodeSm100Bias:
                 # Load V
                 if s >= prefetch_tiles:
                     tile_v = tile_begin_s + s - prefetch_tiles
-                    if cutlass.const_expr(self.use_pdl and is_paged_kv):
+                    if cutlass.const_expr(self.use_pdl and is_paged_kv):  # noqa: SIM102
                         if (tile_v + 1) * blk_tile_s > new_rows_begin:
                             cute.arch.griddepcontrol_wait()
                     if cutlass.const_expr(kv_mxfp8):
@@ -3933,7 +3930,7 @@ class FlashAttentionDecodeSm100Bias:
 
                 # Advance for MMA VP
                 # Could relax the wait under certain tile + stage counts {$nv-internal-release}
-                if cutlass.const_expr(not split_kv_pipelines):
+                if cutlass.const_expr(not split_kv_pipelines):  # noqa: SIM102
                     if s >= prefetch_iters + 1:
                         for _ in cutlass.range_constexpr(tiles_dm * tiles_sk):
                             kv_consumer.advance()
@@ -4000,7 +3997,7 @@ class FlashAttentionDecodeSm100Bias:
                 s_handle.commit()
 
             # Tail loop
-            for s in cutlass.range_constexpr(prefetch_iters):
+            for _ in cutlass.range_constexpr(prefetch_iters):
                 mma_order_vp_nbar.arrive_and_wait()
                 mma_order_kq_nbar.arrive()
 
@@ -4020,7 +4017,7 @@ class FlashAttentionDecodeSm100Bias:
             # Prefetch loop
             mma_order_vp_nbar.arrive()
             for s in cutlass.range_constexpr(prefetch_iters):
-                if cutlass.const_expr(not split_kv_pipelines):
+                if cutlass.const_expr(not split_kv_pipelines):  # noqa: SIM102
                     if s < iters_s:
                         for _ in cutlass.range_constexpr(tiles_sm * tiles_dk):
                             kv_consumer.advance()
@@ -4033,7 +4030,7 @@ class FlashAttentionDecodeSm100Bias:
                 o_token = o_producer.try_acquire()
 
                 # Advance for MMA KQ
-                if cutlass.const_expr(not split_kv_pipelines):
+                if cutlass.const_expr(not split_kv_pipelines):  # noqa: SIM102
                     if s < iters_s - prefetch_iters:
                         for _ in cutlass.range_constexpr(tiles_sm * tiles_dk):
                             kv_consumer.advance()
@@ -4668,7 +4665,7 @@ class FlashAttentionDecodeSm100Bias:
         ##############################
         # MXFP8 K/V Dequant Dispatch
         ##############################
-        elif warpgroup_idx == dequant_warpgroup_id:
+        elif warpgroup_idx == dequant_warpgroup_id:  # noqa: SIM102
             if cutlass.const_expr(kv_mxfp8):
                 if cutlass.const_expr(use_reg_reconfig):
                     cute.arch.setmaxregister_decrease(dequant_regs)
@@ -4784,13 +4781,13 @@ class FlashAttentionDecodeSm100Bias:
     @staticmethod
     @cute.jit
     def reduction_epilogue(
-        blk_tile_hp: Tuple[int, int],
-        coord_hp: Tuple[Int32, Int32],
-        coord_hb: Tuple[Int32, Int32],
+        blk_tile_hp: tuple[int, int],
+        coord_hp: tuple[Int32, Int32],
+        coord_hb: tuple[Int32, Int32],
         kv_split_idx: Int32,
         lane_idx: Int32,
-        sM_final_nbar: nbar,
-        sL_final_nbar: nbar,
+        sM_final_nbar: NamedBarrier,
+        sL_final_nbar: NamedBarrier,
         sM: cute.Tensor,
         sL: cute.Tensor,
         mM_partial: cute.Tensor,
@@ -4838,8 +4835,8 @@ class FlashAttentionDecodeSm100Bias:
         kv_splits: Int32,
         kv_split_idx: Int32,
         lane_idx: Int32,
-        sM_final_nbar: nbar,
-        sL_final_nbar: nbar,
+        sM_final_nbar: NamedBarrier,
+        sL_final_nbar: NamedBarrier,
         reduction_mbars_ptr: cute.Pointer,
         sM: cute.Tensor,
         sL: cute.Tensor,
@@ -5143,7 +5140,7 @@ class FlashAttentionDecodeSm100Bias:
                 tCgO.store(rO.load().to(o_dhsb.dtype))
             else:
                 tCgO.store(tCrO_final.to(o_dhsb.dtype))
-        if cutlass.const_expr(lse_hsb is not None):
+        if cutlass.const_expr(lse_hsb is not None):  # noqa: SIM102
             if d_blk_idx == 0 and tidx == 0:
                 lse_hsb[coord_h, coord_s, coord_b] = lse
 
@@ -5160,11 +5157,11 @@ def run(
     rel_bias_extent: int,
     kv_splits: int,
     reduction: str,
-    qkv_dtype: Type[cutlass.Numeric],
+    qkv_dtype: type[cutlass.Numeric],
     qk_mode: str,
-    pv_dtype: Optional[Type[cutlass.Numeric]],
-    o_dtype: Type[cutlass.Numeric],
-    acc_dtype: Type[cutlass.Numeric],
+    pv_dtype: Optional[type[cutlass.Numeric]],
+    o_dtype: type[cutlass.Numeric],
+    acc_dtype: type[cutlass.Numeric],
     tolerance: float,
     scale_s: float,
     v_mode: str = "dense",
@@ -5239,7 +5236,8 @@ def run(
         and qkv_dtype == pv_dtype == o_dtype == BFloat16
     )
 
-    npo2 = lambda x: 2 ** math.ceil(math.log2(x))
+    def npo2(x):
+        return 2 ** math.ceil(math.log2(x))
 
     grouped_heads = heads_q // heads_k
     grouped_head_tile = npo2(grouped_heads)
@@ -5471,10 +5469,10 @@ def run(
     def create_tensor(shape, dtype, init=None):
         init_type = cutlass.torch.TensorInitType.SKIP
         init_config = None
-        if isinstance(init, int) or isinstance(init, float):
+        if isinstance(init, (int, float)):
             init_type = cutlass.torch.TensorInitType.SCALAR
             init_config = cutlass.torch.ScalarInitConfig(value=init)
-        elif isinstance(init, tuple) or isinstance(init, list):
+        elif isinstance(init, (tuple, list)):
             if len(init) == 2:
                 init_type = cutlass.torch.TensorInitType.RANDOM
                 init_config = cutlass.torch.RandomInitConfig(

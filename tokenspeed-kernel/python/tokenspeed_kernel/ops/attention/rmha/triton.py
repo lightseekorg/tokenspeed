@@ -24,7 +24,9 @@ import math
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.rmha._triton.log_scaling import log_scaling_tau
+from tokenspeed_kernel.ops.attention.rmha._triton.log_scaling import (
+    log_scaling_tau as log_scaling_tau,
+)
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -39,7 +41,7 @@ _FAR_POSITION: tl.constexpr = tl.constexpr(1 << 29)
 @triton.jit
 def _load_kv_tile(ptrs, col_mask, MASK_COLS: tl.constexpr):
     # Rows are always in bounds; only a non-power-of-two head dim needs masking.
-    if MASK_COLS:
+    if MASK_COLS:  # noqa: SIM108
         tile = tl.load(ptrs, mask=col_mask, other=0.0)
     else:
         tile = tl.load(ptrs)
@@ -118,7 +120,7 @@ def _rel_mha_prefill_kernel(
     # Padded query rows sit far before every key so their distance is negative.
     query_positions = tl.where(mask_m, cur_q_start + q_local, -_FAR_POSITION)
     # One unsigned compare per score covers causal, window and padding masks.
-    if WINDOW_LEFT >= 0:
+    if WINDOW_LEFT >= 0:  # noqa: SIM108
         attend_limit = WINDOW_LEFT
     else:
         attend_limit = 0x7FFFFFFF
@@ -705,7 +707,7 @@ def _rel_mha_decode_stage2_kernel(
     offs_v = cur_q * stride_mid_ob + cur_head * stride_mid_oh + offs_d
     offs_lse = (cur_q * stride_mid_ob + cur_head * stride_mid_oh) // Lv
 
-    for split_kv_id in range(0, MAX_KV_SPLITS):
+    for split_kv_id in range(MAX_KV_SPLITS):
         split_kv_start = kv_len_per_split * split_kv_id
         split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
         if split_kv_end > split_kv_start:

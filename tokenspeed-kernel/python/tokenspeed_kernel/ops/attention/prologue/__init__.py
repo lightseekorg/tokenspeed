@@ -484,7 +484,6 @@ __all__ = [
     "MRope",
     "MXFP8Scales",
     "PackedMXFP8Rows",
-    "packed_mxfp8_row_bytes",
     "PerTokenHeadPlanes",
     "RelativeHeadNorm",
     "RopeStyle",
@@ -493,11 +492,12 @@ __all__ = [
     "latent_store",
     "mla_prologue",
     "mla_prologue_kernel",
+    "packed_mxfp8_row_bytes",
     "qk_norm_rope",
 ]
 
 
 # Backend registration (side-effect imports)
-import tokenspeed_kernel.ops.attention.prologue.ascend  # noqa: E402,F401
-import tokenspeed_kernel.ops.attention.prologue.composite  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.prologue.ascend  # noqa: E402
+import tokenspeed_kernel.ops.attention.prologue.composite  # noqa: E402
 import tokenspeed_kernel.ops.attention.prologue.triton  # noqa: E402,F401

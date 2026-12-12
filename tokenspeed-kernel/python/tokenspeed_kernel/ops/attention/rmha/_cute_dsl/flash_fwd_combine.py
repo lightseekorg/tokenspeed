@@ -5,7 +5,6 @@
 # `use_pdl` launch option; kernel body unchanged.
 import math
 from functools import partial
-from typing import Optional, Type
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -24,8 +23,8 @@ from tokenspeed_kernel.ops.attention.rmha._cute_dsl import (  # noqa: F401
 class FlashAttentionForwardCombine:
     def __init__(
         self,
-        dtype: Type[cutlass.Numeric],
-        dtype_partial: Type[cutlass.Numeric],
+        dtype: type[cutlass.Numeric],
+        dtype_partial: type[cutlass.Numeric],
         head_dim: int,
         tile_m: int = 8,
         k_block_size: int = 64,
@@ -83,9 +82,7 @@ class FlashAttentionForwardCombine:
         max_splits = 1 << log_max_splits
         if max_splits > 256:
             return False
-        if (tile_m * max_splits) % num_threads != 0:
-            return False
-        return True
+        return (tile_m * max_splits) % num_threads == 0
 
     def _setup_attributes(self):
         # GMEM copy setup for O partial
@@ -210,12 +207,12 @@ class FlashAttentionForwardCombine:
         mO_partial: cute.Tensor,
         mLSE_partial: cute.Tensor,
         mO: cute.Tensor,
-        mLSE: Optional[cute.Tensor] = None,
-        cu_seqlens: Optional[cute.Tensor] = None,
-        seqused: Optional[cute.Tensor] = None,
-        num_splits_dynamic_ptr: Optional[cute.Tensor] = None,
-        varlen_batch_idx: Optional[cute.Tensor] = None,
-        semaphore_to_reset: Optional[cute.Tensor] = None,
+        mLSE: cute.Tensor | None = None,
+        cu_seqlens: cute.Tensor | None = None,
+        seqused: cute.Tensor | None = None,
+        num_splits_dynamic_ptr: cute.Tensor | None = None,
+        varlen_batch_idx: cute.Tensor | None = None,
+        semaphore_to_reset: cute.Tensor | None = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -358,12 +355,12 @@ class FlashAttentionForwardCombine:
         mO_partial: cute.Tensor,
         mLSE_partial: cute.Tensor,
         mO: cute.Tensor,
-        mLSE: Optional[cute.Tensor],
-        cu_seqlens: Optional[cute.Tensor],
-        seqused: Optional[cute.Tensor],
-        num_splits_dynamic_ptr: Optional[cute.Tensor],
-        varlen_batch_idx: Optional[cute.Tensor],
-        semaphore_to_reset: Optional[cute.Tensor],
+        mLSE: cute.Tensor | None,
+        cu_seqlens: cute.Tensor | None,
+        seqused: cute.Tensor | None,
+        num_splits_dynamic_ptr: cute.Tensor | None,
+        varlen_batch_idx: cute.Tensor | None,
+        semaphore_to_reset: cute.Tensor | None,
         SharedStorage: cutlass.Constexpr,
         smem_layout_lse: cute.Layout | cute.ComposedLayout,
         smem_layout_o: cute.Layout,
@@ -396,7 +393,7 @@ class FlashAttentionForwardCombine:
         sO = storage.sO.get_tensor(smem_layout_o)
 
         # Handle semaphore reset — wait for dependent grids first
-        if const_expr(semaphore_to_reset is not None):
+        if const_expr(semaphore_to_reset is not None):  # noqa: SIM102
             if (
                 tidx == 0
                 and m_block == cute.arch.grid_dim()[0] - 1
@@ -727,7 +724,7 @@ class FlashAttentionForwardCombine:
         tOrOptr: cute.Tensor,
         tOsO_partial: cute.Tensor,
         tOhidx: cute.Tensor,
-        tOpO: Optional[cute.Tensor],
+        tOpO: cute.Tensor | None,
         tOcO: cute.Tensor,
         mO_cur_partial_layout: cute.Layout,
         split: Int32,

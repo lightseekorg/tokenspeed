@@ -267,11 +267,11 @@ if current_platform().is_amd:
                     f"state checkpoints need a positive multiple of {chunk_size} "
                     "tokens and a contiguous FP32 K-last [rows, H, V, K] buffer"
                 )
-            checkpoint_kwargs = dict(
-                checkpoint_every_n_tokens=state_checkpoints.every_n_tokens,
-                checkpoint_states=states,
-                checkpoint_cu_starts=state_checkpoints.cu_starts,
-            )
+            checkpoint_kwargs = {
+                "checkpoint_every_n_tokens": state_checkpoints.every_n_tokens,
+                "checkpoint_states": states,
+                "checkpoint_cu_starts": state_checkpoints.cu_starts,
+            }
         out, final_state = launch_gluon_gdn_chunk_prefill_gfx950(
             q,
             k,

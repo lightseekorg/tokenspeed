@@ -21,9 +21,10 @@
 import argparse
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import Callable, Literal, Optional, Tuple
+from typing import Literal
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -40,20 +41,20 @@ for _compat_name in ("ThrMma", "ThrCopy"):
 if not hasattr(cute, "make_fragment"):
     cute.make_fragment = cute.make_rmem_tensor
 
-import cutlass.cute.nvgpu.tcgen05 as tcgen05
-import cutlass.pipeline as cutlass_pipeline
-import cutlass.utils.blackwell_helpers as sm100_utils_basic
-import cutlass.utils.blockscaled_layout as blockscaled_utils
-from cutlass import Boolean, Float32, Int32, Int64, const_expr, pipeline
-from cutlass.base_dsl.arch import Arch
-from cutlass.cute import FastDivmodDivisor
-from cutlass.cute.nvgpu import cpasync
-from cutlass.cutlass_dsl import BaseDSL
-from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-from cutlass.utils import ClcDynamicPersistentTileScheduler
-from quack import copy_utils, layout_utils
-from quack.cute_dsl_utils import ParamsBase
-from tokenspeed_kernel.ops.attention.rmha._cute_dsl.fmha_bias_helper import (
+import cutlass.cute.nvgpu.tcgen05 as tcgen05  # noqa: E402
+import cutlass.pipeline as cutlass_pipeline  # noqa: E402
+import cutlass.utils.blackwell_helpers as sm100_utils_basic  # noqa: E402
+import cutlass.utils.blockscaled_layout as blockscaled_utils  # noqa: E402
+from cutlass import Boolean, Float32, Int32, Int64, const_expr, pipeline  # noqa: E402
+from cutlass.base_dsl.arch import Arch  # noqa: E402
+from cutlass.cute import FastDivmodDivisor  # noqa: E402
+from cutlass.cute.nvgpu import cpasync  # noqa: E402
+from cutlass.cutlass_dsl import BaseDSL  # noqa: E402
+from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait  # noqa: E402
+from cutlass.utils import ClcDynamicPersistentTileScheduler  # noqa: E402
+from quack import copy_utils, layout_utils  # noqa: E402
+from quack.cute_dsl_utils import ParamsBase  # noqa: E402
+from tokenspeed_kernel.ops.attention.rmha._cute_dsl.fmha_bias_helper import (  # noqa: E402
     MASK_TAKES_AUX_TENSORS,
     AttentionMask,
     BlockInfo,
@@ -187,7 +188,7 @@ class FlashAttentionForwardSm100:
         self,
         # dtype: Type[cutlass.Numeric],
         head_dim: int,
-        head_dim_v: Optional[int] = None,
+        head_dim_v: int | None = None,
         qhead_per_kvhead: cutlass.Constexpr[int] = 1,
         is_causal: bool = False,
         is_local: bool = False,
@@ -210,7 +211,7 @@ class FlashAttentionForwardSm100:
         has_bias: bool = False,
         rel_extent_padded: int = 128,
         has_scheduler_metadata: bool = False,
-        seqlen_k_per_split: Optional[int] = None,
+        seqlen_k_per_split: int | None = None,
         qk_blockscaled: bool = False,
         v_dequant: bool = False,
         q_sf_interleaved: bool = False,
@@ -453,16 +454,14 @@ class FlashAttentionForwardSm100:
 
         self.dynamic_scheduler_warp_id = self.load_warp_ids[0]
 
-        non_empty_warps_ids = set(
-            (
-                *self.softmax0_warp_ids,
-                *self.softmax1_warp_ids,
-                *self.correction_warp_ids,
-                self.mma_warp_id,
-                *self.load_warp_ids,
-                *self.epilogue_warp_ids,
-            )
-        )
+        non_empty_warps_ids = {
+            *self.softmax0_warp_ids,
+            *self.softmax1_warp_ids,
+            *self.correction_warp_ids,
+            self.mma_warp_id,
+            *self.load_warp_ids,
+            *self.epilogue_warp_ids,
+        }
         self.num_non_empty_warps = len(non_empty_warps_ids)
 
         self.clc_scheduler_warp_id = (
@@ -589,11 +588,6 @@ class FlashAttentionForwardSm100:
             * self.o_dtype.width
             // 8
         )
-        smem_size_q_o = (
-            smem_size_q + smem_size_o
-            if not self.overlap_sO_sQ
-            else max(smem_size_q, smem_size_o)
-        )
         smem_size_q_o_bias = (
             smem_size_q + smem_size_o + smem_size_bias
             if not self.overlap_sO_sQ
@@ -691,32 +685,32 @@ class FlashAttentionForwardSm100:
         mK: cute.Tensor,  # (b_k, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k or (num_pages, page_size, h_k, d) if there is page_table
         mV: cute.Tensor,  # (b_k, s_k, h_k, dv) or (total_k, h_k, dv) if there is cu_seqlens_k or (num_pages, page_size, h_k, dv) if there is page_table
         mO: cute.Tensor,  # (b, s_q, h, dv) or (total_q, h, dv) if there is cu_seqlens_q
-        mLSE: Optional[cute.Tensor],
-        mRowMax: Optional[cute.Tensor],
+        mLSE: cute.Tensor | None,
+        mRowMax: cute.Tensor | None,
         softmax_scale: Float32,
         # (total_q,) varlen / (b, s_q) batch fp32 per-query-row multiplier on
         # the total pre-softmax logits, tau * (scale * q@k^T + bias); > 0.
-        mTau: Optional[cute.Tensor] = None,
-        mSFQ: Optional[cute.Tensor] = None,
-        mSFK: Optional[cute.Tensor] = None,
-        mSFV: Optional[cute.Tensor] = None,
-        qk_sf_vec_size: cutlass.Constexpr[Optional[int]] = None,
-        v_sf_vec_size: cutlass.Constexpr[Optional[int]] = None,
-        mCuSeqlensQ: Optional[cute.Tensor] = None,
-        mCuSeqlensK: Optional[cute.Tensor] = None,
-        mSeqUsedQ: Optional[cute.Tensor] = None,
-        mSeqUsedK: Optional[cute.Tensor] = None,
-        mPageTable: Optional[cute.Tensor] = None,  # (b_k, max_num_pages_per_seq)
+        mTau: cute.Tensor | None = None,
+        mSFQ: cute.Tensor | None = None,
+        mSFK: cute.Tensor | None = None,
+        mSFV: cute.Tensor | None = None,
+        qk_sf_vec_size: cutlass.Constexpr[int | None] = None,
+        v_sf_vec_size: cutlass.Constexpr[int | None] = None,
+        mCuSeqlensQ: cute.Tensor | None = None,
+        mCuSeqlensK: cute.Tensor | None = None,
+        mSeqUsedQ: cute.Tensor | None = None,
+        mSeqUsedK: cute.Tensor | None = None,
+        mPageTable: cute.Tensor | None = None,  # (b_k, max_num_pages_per_seq)
         window_size_left: Int32 | int | None = None,
         window_size_right: Int32 | int | None = None,
-        learnable_sink: Optional[cute.Tensor] = None,
-        blocksparse_tensors: Optional[BlockSparseTensors] = None,
-        aux_tensors: Optional[list] = None,
-        mBias: Optional[
-            cute.Tensor
-        ] = None,  # (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
-        num_splits_dynamic_ptr: Optional[cute.Tensor] = None,
-        tile_count_semaphore: Optional[cute.Tensor] = None,
+        learnable_sink: cute.Tensor | None = None,
+        blocksparse_tensors: BlockSparseTensors | None = None,
+        aux_tensors: list | None = None,
+        mBias: (
+            cute.Tensor | None
+        ) = None,  # (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
+        num_splits_dynamic_ptr: cute.Tensor | None = None,
+        tile_count_semaphore: cute.Tensor | None = None,
         max_seqlen_q: Int32 | int | None = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
@@ -1726,58 +1720,58 @@ class FlashAttentionForwardSm100:
         mK: cute.Tensor,  # (s_k, d, h_k, b_k) or (total_k, d, h_k) if there is cu_seqlens_k or (page_size, d, h_k, num_pages) if there is page_table
         mV: cute.Tensor,  # (d, s_k, h_k, b_k) or (d, total_k, h_k) if there is cu_seqlens_k or (d, page_size, h_k, num_pages) if there is page_table
         mO: cute.Tensor,
-        mSFQ: Optional[cute.Tensor],  # scale factor tensor TODO: write layout
-        mSFK: Optional[cute.Tensor],  # scale factor tensor TODO: write layout
-        mSFV: Optional[cute.Tensor],  # scale factor tensor for V
-        mLSE: Optional[cute.Tensor],
-        mRowMax: Optional[cute.Tensor],
-        mCuSeqlensQ: Optional[cute.Tensor],
-        mCuSeqlensK: Optional[cute.Tensor],
-        mSeqUsedQ: Optional[cute.Tensor],
-        mSeqUsedK: Optional[cute.Tensor],
-        mPageTable: Optional[cute.Tensor],
-        mBias: Optional[cute.Tensor],
-        tma_atom_Q: Optional[cute.CopyAtom],
-        tma_atom_K: Optional[cute.CopyAtom],
-        tma_atom_V: Optional[cute.CopyAtom],
-        tma_atom_O: Optional[cute.CopyAtom],
-        tma_atom_SFQ: Optional[cute.CopyAtom],
-        tma_atom_SFK: Optional[cute.CopyAtom],
-        tma_atom_SFV: Optional[cute.CopyAtom],
-        tma_atom_bias: Optional[cute.CopyAtom],
+        mSFQ: cute.Tensor | None,  # scale factor tensor TODO: write layout
+        mSFK: cute.Tensor | None,  # scale factor tensor TODO: write layout
+        mSFV: cute.Tensor | None,  # scale factor tensor for V
+        mLSE: cute.Tensor | None,
+        mRowMax: cute.Tensor | None,
+        mCuSeqlensQ: cute.Tensor | None,
+        mCuSeqlensK: cute.Tensor | None,
+        mSeqUsedQ: cute.Tensor | None,
+        mSeqUsedK: cute.Tensor | None,
+        mPageTable: cute.Tensor | None,
+        mBias: cute.Tensor | None,
+        tma_atom_Q: cute.CopyAtom | None,
+        tma_atom_K: cute.CopyAtom | None,
+        tma_atom_V: cute.CopyAtom | None,
+        tma_atom_O: cute.CopyAtom | None,
+        tma_atom_SFQ: cute.CopyAtom | None,
+        tma_atom_SFK: cute.CopyAtom | None,
+        tma_atom_SFV: cute.CopyAtom | None,
+        tma_atom_bias: cute.CopyAtom | None,
         softmax_scale_log2: Float32,
         softmax_scale: Float32 | None,
         softmax_scale_true: Float32,
         inv_softmax_scale: Float32,
-        mTau: Optional[cute.Tensor],
-        window_size_left: Optional[Int32],
-        window_size_right: Optional[Int32],
-        learnable_sink: Optional[cute.Tensor],
-        blocksparse_tensors: Optional[BlockSparseTensors],
+        mTau: cute.Tensor | None,
+        window_size_left: Int32 | None,
+        window_size_right: Int32 | None,
+        learnable_sink: cute.Tensor | None,
+        blocksparse_tensors: BlockSparseTensors | None,
         sQ_layout: cute.ComposedLayout,
         sK_layout: cute.ComposedLayout,
         tP_layout: cute.ComposedLayout,
         sV_layout: cute.ComposedLayout,
-        sVq_layout: Optional[cute.ComposedLayout],
+        sVq_layout: cute.ComposedLayout | None,
         sO_layout: cute.ComposedLayout,
-        sSFQ_layout: Optional[cute.Layout],
-        sSFK_layout: Optional[cute.Layout],
-        sSFV_layout: Optional[cute.Layout],
-        sBias_layout: Optional[cute.ComposedLayout],
-        gmem_tiled_copy_Q: Optional[cute.TiledCopy],
-        gmem_tiled_copy_SFQ: Optional[cute.TiledCopy],
-        gmem_tiled_copy_O: Optional[cute.TiledCopy],
-        bias_s2r_tiled_copy: Optional[cute.TiledCopy],
+        sSFQ_layout: cute.Layout | None,
+        sSFK_layout: cute.Layout | None,
+        sSFV_layout: cute.Layout | None,
+        sBias_layout: cute.ComposedLayout | None,
+        gmem_tiled_copy_Q: cute.TiledCopy | None,
+        gmem_tiled_copy_SFQ: cute.TiledCopy | None,
+        gmem_tiled_copy_O: cute.TiledCopy | None,
+        bias_s2r_tiled_copy: cute.TiledCopy | None,
         tiled_mma_qk: cute.TiledMma,
         tiled_mma_pv: cute.TiledMma,
-        tiled_mma_pv_vq: Optional[cute.TiledMma],
-        tiled_mma_qk_sfk: Optional[cute.TiledMma],
-        tiled_mma_pv_sfv: Optional[cute.TiledMma],
+        tiled_mma_pv_vq: cute.TiledMma | None,
+        tiled_mma_qk_sfk: cute.TiledMma | None,
+        tiled_mma_pv_sfv: cute.TiledMma | None,
         tile_sched_params: ParamsBase,
         num_splits: Int32,
-        num_splits_dynamic_ptr: Optional[cute.Tensor] = None,
-        tile_count_semaphore: Optional[cute.Tensor] = None,
-        aux_tensors: Optional[list] = None,
+        num_splits_dynamic_ptr: cute.Tensor | None = None,
+        tile_count_semaphore: cute.Tensor | None = None,
+        aux_tensors: list | None = None,
         fastdiv_mods=(None, None),
         head_divmod=None,
     ):
@@ -1864,9 +1858,6 @@ class FlashAttentionForwardSm100:
         correction_warps = ThreadCooperativeGroup(len(self.correction_warp_ids))
         correction_threads = ThreadCooperativeGroup(
             cute.arch.WARP_SIZE * len(self.correction_warp_ids)
-        )
-        softmax_correction_threads = ThreadCooperativeGroup(
-            cute.arch.WARP_SIZE * len(self.softmax0_warp_ids + self.correction_warp_ids)
         )
         epilogue_warps = ThreadCooperativeGroup(len(self.epilogue_warp_ids))
         epilogue_threads = ThreadCooperativeGroup(
@@ -2389,7 +2380,7 @@ class FlashAttentionForwardSm100:
         # ///////////////////////////////////////////////////////////////////////////////
         #  Epilogue
         # ///////////////////////////////////////////////////////////////////////////////
-        if const_expr(not self.use_correction_warps_for_epi):
+        if const_expr(not self.use_correction_warps_for_epi):  # noqa: SIM102
             if (
                 warp_idx >= self.epilogue_warp_ids[0]
                 and warp_idx <= self.epilogue_warp_ids[-1]
@@ -2532,37 +2523,37 @@ class FlashAttentionForwardSm100:
         sQ: cute.Tensor,
         sK: cute.Tensor,
         sV: cute.Tensor,
-        mPageTable: Optional[cute.Tensor],
-        tma_atom_Q: Optional[cute.CopyAtom],
-        tma_atom_K: Optional[cute.CopyAtom],
-        tma_atom_V: Optional[cute.CopyAtom],
-        gmem_tiled_copy_Q: Optional[cute.TiledCopy],
+        mPageTable: cute.Tensor | None,
+        tma_atom_Q: cute.CopyAtom | None,
+        tma_atom_K: cute.CopyAtom | None,
+        tma_atom_V: cute.CopyAtom | None,
+        gmem_tiled_copy_Q: cute.TiledCopy | None,
         pipeline_q: pipeline.PipelineAsync,
         pipeline_kv: pipeline.PipelineAsync,
         block_info: BlockInfo,
         num_splits: Int32,
         SeqlenInfoCls: Callable,
-        blocksparse_tensors: Optional[BlockSparseTensors],
+        blocksparse_tensors: BlockSparseTensors | None,
         tile_scheduler: TileSchedulerProtocol,
-        mSFQ: Optional[cute.Tensor] = None,
-        mSFK: Optional[cute.Tensor] = None,
-        mSFV: Optional[cute.Tensor] = None,
-        sSFQ: Optional[cute.Tensor] = None,
-        sSFK: Optional[cute.Tensor] = None,
-        sSFV: Optional[cute.Tensor] = None,
-        mBias: Optional[cute.Tensor] = None,
-        sBias: Optional[cute.Tensor] = None,
-        tma_atom_SFQ: Optional[cute.CopyAtom] = None,
-        tma_atom_SFK: Optional[cute.CopyAtom] = None,
-        tma_atom_SFV: Optional[cute.CopyAtom] = None,
-        thr_mma_qk_sfk: Optional[cute.ThrMma] = None,
-        thr_mma_pv_sfv: Optional[cute.ThrMma] = None,
-        tma_atom_bias: Optional[cute.CopyAtom] = None,
-        pipeline_bias: Optional[pipeline.PipelineAsync] = None,
-        pipeline_load_epi: Optional[pipeline.PipelineAsync] = None,
-        pipeline_sfq: Optional[pipeline.PipelineAsync] = None,
-        pipeline_vq: Optional[pipeline.PipelineAsync] = None,
-        gmem_tiled_copy_SFQ: Optional[cute.TiledCopy] = None,
+        mSFQ: cute.Tensor | None = None,
+        mSFK: cute.Tensor | None = None,
+        mSFV: cute.Tensor | None = None,
+        sSFQ: cute.Tensor | None = None,
+        sSFK: cute.Tensor | None = None,
+        sSFV: cute.Tensor | None = None,
+        mBias: cute.Tensor | None = None,
+        sBias: cute.Tensor | None = None,
+        tma_atom_SFQ: cute.CopyAtom | None = None,
+        tma_atom_SFK: cute.CopyAtom | None = None,
+        tma_atom_SFV: cute.CopyAtom | None = None,
+        thr_mma_qk_sfk: cute.ThrMma | None = None,
+        thr_mma_pv_sfv: cute.ThrMma | None = None,
+        tma_atom_bias: cute.CopyAtom | None = None,
+        pipeline_bias: pipeline.PipelineAsync | None = None,
+        pipeline_load_epi: pipeline.PipelineAsync | None = None,
+        pipeline_sfq: pipeline.PipelineAsync | None = None,
+        pipeline_vq: pipeline.PipelineAsync | None = None,
+        gmem_tiled_copy_SFQ: cute.TiledCopy | None = None,
     ):
         num_load_threads = len(self.load_warp_ids) * cute.arch.WARP_SIZE
         tidx = cute.arch.thread_idx()[0] % num_load_threads
@@ -2592,9 +2583,6 @@ class FlashAttentionForwardSm100:
         )
         load_epi_consumer_state = pipeline_custom.make_pipeline_state(
             cutlass.pipeline.PipelineUserType.Consumer, 1
-        )
-        producer_scheduler_state = pipeline_custom.make_pipeline_state(
-            cutlass.pipeline.PipelineUserType.Producer, 1
         )
 
         work_tile = tile_scheduler.initial_work_tile_info()
@@ -2920,7 +2908,7 @@ class FlashAttentionForwardSm100:
                     if const_expr(not self.use_tma_KV):
                         paged_kv_manager.load_page_table(n_block_first)
                     # load V0 first if dequant V
-                    if const_expr(self.v_dequant):
+                    if const_expr(self.v_dequant):  # noqa: SIM102
                         if issue_kv_for_this_warp:
                             load_V(
                                 block=n_block_max - 1,
@@ -2939,7 +2927,7 @@ class FlashAttentionForwardSm100:
                         load_Q(block=0, stage=0)
                     if const_expr(self.use_cpasync_to_load_sfq):
                         cpasync_load_SFQ(block=0, stage=0)
-                    if const_expr(tma_atom_bias is not None):
+                    if const_expr(tma_atom_bias is not None):  # noqa: SIM102
                         if issue_q_for_this_warp and (
                             const_expr(not self.is_split_kv) or bias_max_idx0 >= 0
                         ):
@@ -2954,7 +2942,7 @@ class FlashAttentionForwardSm100:
                             cpasync_load_SFQ(block=1, stage=1)
                         if issue_q_for_this_warp:
                             load_Q(block=1, stage=1)
-                            if const_expr(tma_atom_bias is not None):
+                            if const_expr(tma_atom_bias is not None):  # noqa: SIM102
                                 if (
                                     const_expr(not self.is_split_kv)
                                     or bias_max_idx1 >= 0
@@ -2966,7 +2954,7 @@ class FlashAttentionForwardSm100:
                                         q_stage=1,
                                     )  # Bias1
                     q_producer_phase ^= 1
-                    if const_expr(not self.v_dequant):
+                    if const_expr(not self.v_dequant):  # noqa: SIM102
                         if issue_kv_for_this_warp:
                             load_V(
                                 block=n_block_max - 1,
@@ -3006,7 +2994,7 @@ class FlashAttentionForwardSm100:
                                     page_idx=page_idx,
                                 )  # Ki
                                 kv_producer_state.advance()
-                            if const_expr(tma_atom_bias is not None):
+                            if const_expr(tma_atom_bias is not None):  # noqa: SIM102
                                 if issue_q_for_this_warp:
                                     bias0_producer_state = load_bias(
                                         m_block=self.q_stage * m_block + 0,
@@ -3106,7 +3094,7 @@ class FlashAttentionForwardSm100:
                     self.q_subtile_factor if self.q_subtile_factor is not None else 1,
                 )
 
-            if const_expr(self.dynamic_persistent):
+            if const_expr(self.dynamic_persistent):  # noqa: SIM102
                 if warp_idx == self.dynamic_scheduler_warp_id:
                     tile_scheduler.prefetch_next_work()
             work_tile = tile_scheduler.advance_to_next_work()
@@ -3132,7 +3120,7 @@ class FlashAttentionForwardSm100:
                 self.q_stage - 1, q_producer_phase
             )
 
-        if const_expr(self.dynamic_persistent):
+        if const_expr(self.dynamic_persistent):  # noqa: SIM102
             if warp_idx == self.dynamic_scheduler_warp_id:
                 tile_scheduler.producer_tail()
 
@@ -3183,17 +3171,17 @@ class FlashAttentionForwardSm100:
         block_info: BlockInfo,
         num_splits: Int32,
         SeqlenInfoCls: Callable,
-        blocksparse_tensors: Optional[BlockSparseTensors],
+        blocksparse_tensors: BlockSparseTensors | None,
         tile_scheduler=None,
         tmem_ptr=None,
         # Blockscaled SF args
-        sSFQ: Optional[cute.Tensor] = None,
-        sSFK: Optional[cute.Tensor] = None,
+        sSFQ: cute.Tensor | None = None,
+        sSFK: cute.Tensor | None = None,
         sSFQ_layout=None,
         sSFK_layout=None,
-        pipeline_sfq: Optional[pipeline.PipelineAsync] = None,
-        pipeline_sf_overlap: Optional[pipeline.PipelineAsync] = None,
-        pipeline_v_mma: Optional[pipeline.PipelineAsync] = None,
+        pipeline_sfq: pipeline.PipelineAsync | None = None,
+        pipeline_sf_overlap: pipeline.PipelineAsync | None = None,
+        pipeline_v_mma: pipeline.PipelineAsync | None = None,
     ):
         tSrQ = tiled_mma_qk.make_fragment_A(sQ)
         tSrK = tiled_mma_qk.make_fragment_B(sK)
@@ -3204,12 +3192,8 @@ class FlashAttentionForwardSm100:
             tSrQs = (tSrQ[None, None, None, 0],)
 
         qk_mma_op, pv_mma_op = tiled_mma_qk.op, tiled_mma_pv.op
-        qk_mma_idesc, pv_mma_idesc = sm100_desc.mma_op_to_idesc(
-            qk_mma_op
-        ), sm100_desc.mma_op_to_idesc(pv_mma_op)
         q_smem_base = sm100_desc.smem_desc_base_from_tensor(sQ, sm100_desc.Major.K)
         k_smem_base = sm100_desc.smem_desc_base_from_tensor(sK, sm100_desc.Major.K)
-        v_smem_base = sm100_desc.smem_desc_base_from_tensor(sV, sm100_desc.Major.MN)
         q_smem_start = [
             sm100_desc.make_smem_desc_start_addr(sQ[None, None, None, stage].iterator)
             for stage in range(self.q_stage)
@@ -3249,8 +3233,8 @@ class FlashAttentionForwardSm100:
                     self.tmem_s_offset[stage],
                     smem_desc_base_b=k_smem_base,
                     tCrB_layout=tSrK[None, None, None, 0].layout,
-                    smem_var_name_prefix=f"fa_fwd_q_smem_desc",
-                    idesc_var_name=f"fa_fwd_qk_mma_idesc",
+                    smem_var_name_prefix="fa_fwd_q_smem_desc",
+                    idesc_var_name="fa_fwd_qk_mma_idesc",
                     smem_offset=-sQ_stage_stride if stage == 0 else sQ_stage_stride,
                     zero_init=True,
                     cta_group=self.cta_group_size,
@@ -3416,7 +3400,7 @@ class FlashAttentionForwardSm100:
                 # O hasn't been accumulated yet, its first MMA calculation doesn't need to accumulate
                 block_loop_count = block_iter_count - 1
                 O_should_accumulate = False
-                for i in cutlass.range(block_loop_count, unroll=1):
+                for _ in cutlass.range(block_loop_count, unroll=1):
                     # GEMM_PV00 (P0 * V0 -> O0_partial), O0 needs to be accumulated in the seqlen_kv loop
                     # 1. wait for V0
                     if const_expr(self.v_dequant):
@@ -3621,31 +3605,31 @@ class FlashAttentionForwardSm100:
         softmax_scale: Float32,
         softmax_scale_true: Float32,
         inv_softmax_scale: Float32,
-        mTau: Optional[cute.Tensor],
+        mTau: cute.Tensor | None,
         thr_mma_qk: cute.core.ThrMma,
         tStS: cute.Tensor,  # ((TILE_M, TILE_N), 1, 1, q_stage)
         sScale: cute.Tensor,
-        mLSE: Optional[cute.Tensor],
+        mLSE: cute.Tensor | None,
         pipeline_s_p_o: pipeline.PipelineAsync,
         pipeline_p_lastsplit: pipeline.PipelineAsync,
         pipeline_sm_stats: pipeline.PipelineAsync,
         sm_stats_barrier: pipeline.NamedBarrier,
-        pipeline_s0_s1_sequence: Optional[pipeline.PipelineAsync],
-        learnable_sink: Optional[cute.Tensor],
+        pipeline_s0_s1_sequence: pipeline.PipelineAsync | None,
+        learnable_sink: cute.Tensor | None,
         block_info: BlockInfo,
         num_splits: Int32,
         SeqlenInfoCls: Callable,
         AttentionMaskCls: Callable,
-        aux_tensors: Optional[list] = None,
+        aux_tensors: list | None = None,
         fastdiv_mods=(None, None),
         head_divmod=None,
-        blocksparse_tensors: Optional[BlockSparseTensors] = None,
+        blocksparse_tensors: BlockSparseTensors | None = None,
         tile_scheduler=None,
-        sBias: Optional[cute.Tensor] = None,
-        bias_s2r_tiled_copy: Optional[cute.TiledCopy] = None,
-        pipeline_bias: Optional[pipeline.PipelineAsync] = None,
-        mRowMax: Optional[cute.Tensor] = None,
-        pipeline_sf_overlap: Optional[pipeline.PipelineAsync] = None,
+        sBias: cute.Tensor | None = None,
+        bias_s2r_tiled_copy: cute.TiledCopy | None = None,
+        pipeline_bias: pipeline.PipelineAsync | None = None,
+        mRowMax: cute.Tensor | None = None,
+        pipeline_sf_overlap: pipeline.PipelineAsync | None = None,
     ):
         """Compute softmax on attention scores from QK matrix multiplication.
 
@@ -3665,15 +3649,10 @@ class FlashAttentionForwardSm100:
         )
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
 
-        cta_qk_tiler = (
-            self.mma_tiler_qk[0] // thr_mma_qk.thr_id.shape,
-            self.mma_tiler_qk[1],
-        )
         tSAcc = tStS[(None, None), 0, 0, stage]  # (128, 128)
         tStScale = cute.composition(tSAcc, cute.make_layout((self.m_block_size, 1)))
         tScS = thr_mma_qk.partition_C(cute.make_identity_tensor(self.mma_tiler_qk[:2]))
         tScS = tScS[(None, None), 0, 0]  # (128, 128)
-        tScScale = cute.composition(tScS, cute.make_layout((self.m_block_size, 1)))
 
         tilePlikeFP32 = self.mma_tiler_qk[1] * self.v_mma_dtype.width // Float32.width
         tStP_layout = cute.composition(
@@ -3707,8 +3686,6 @@ class FlashAttentionForwardSm100:
             cutlass.pipeline.PipelineUserType.Consumer, self.bias_stage // self.q_stage
         )
 
-        warp_idx_in_wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
-
         if const_expr(bias_s2r_tiled_copy is not None):
             bias_s2r_thr_copy = bias_s2r_tiled_copy.get_slice(tidx)
             tS2RsBias = bias_s2r_thr_copy.partition_S(sBias)
@@ -3740,15 +3717,15 @@ class FlashAttentionForwardSm100:
             )
 
             mask = AttentionMaskCls(seqlen)
-            shared_mask_kwargs = dict(
-                m_block=(self.q_stage * m_block + stage) * self.cta_group_size,
-                thr_mma=thr_mma_qk,
-                thr_tmem_load=thr_tmem_load,
-                mask_causal=self.is_causal,
-                mask_local=self.is_local,
-                batch_idx=batch_idx,
-                head_idx=head_idx,
-            )
+            shared_mask_kwargs = {
+                "m_block": (self.q_stage * m_block + stage) * self.cta_group_size,
+                "thr_mma": thr_mma_qk,
+                "thr_tmem_load": thr_tmem_load,
+                "mask_causal": self.is_causal,
+                "mask_local": self.is_local,
+                "batch_idx": batch_idx,
+                "head_idx": head_idx,
+            }
             if const_expr(MASK_TAKES_AUX_TENSORS):
                 shared_mask_kwargs["aux_tensors"] = aux_tensors
 
@@ -4122,7 +4099,7 @@ class FlashAttentionForwardSm100:
         # This is equivalent to pipeline_sm_stats.producer_tail
         pipeline_sm_stats.producer_acquire_w_index_phase(stage, sm_stats_producer_phase)
         # This is equivalent to pipeline_s0_s1.producer_tail
-        if const_expr(self.s0_s1_barrier):
+        if const_expr(self.s0_s1_barrier):  # noqa: SIM102
             if stage == 0:
                 pipeline_s0_s1_sequence.sync_object_full.wait(
                     stage, s0_s1_sequence_phase
@@ -4141,7 +4118,7 @@ class FlashAttentionForwardSm100:
         pipeline_p_lastsplit: pipeline.PipelineAsync,
         pipeline_sm_stats: pipeline.PipelineAsync,
         sm_stats_barrier: pipeline.NamedBarrier,
-        pipeline_s0_s1_sequence: Optional[pipeline.PipelineAsync],
+        pipeline_s0_s1_sequence: pipeline.PipelineAsync | None,
         thr_tmem_load: cute.CopyAtom,
         thr_tmem_store: cute.CopyAtom,
         thr_tmem_store_scale: cute.CopyAtom,
@@ -4154,20 +4131,20 @@ class FlashAttentionForwardSm100:
         head_idx: Int32,
         m_block: Int32,
         inv_softmax_scale: Float32,
-        mTau: Optional[cute.Tensor],
+        mTau: cute.Tensor | None,
         seqlen,
-        aux_tensors: Optional[list] = None,
+        aux_tensors: list | None = None,
         fastdiv_mods=(None, None),
         head_divmod=None,
-        mask_fn: Optional[Callable] = None,
+        mask_fn: Callable | None = None,
         is_first: bool = False,
-        tS2RsBias: Optional[cute.Tensor] = None,
-        bias_s2r_thr_copy: Optional[cute.CopyAtom] = None,
+        tS2RsBias: cute.Tensor | None = None,
+        bias_s2r_thr_copy: cute.CopyAtom | None = None,
         apply_bias: bool = False,
-        pipeline_bias: Optional[pipeline.PipelineAsync] = None,
-        bias_si_consumer_state: Optional[pipeline.PipelineState] = None,
-        pipeline_sf_overlap: Optional[pipeline.PipelineAsync] = None,
-    ) -> Tuple[cute.Int32, cute.Int32, cute.Int32]:
+        pipeline_bias: pipeline.PipelineAsync | None = None,
+        bias_si_consumer_state: pipeline.PipelineState | None = None,
+        pipeline_sf_overlap: pipeline.PipelineAsync | None = None,
+    ) -> tuple[cute.Int32, cute.Int32, cute.Int32]:
         """Perform a single step of the softmax computation on a block of attention scores.
 
         This method processes one block of the attention matrix, computing numerically stable
@@ -4365,21 +4342,21 @@ class FlashAttentionForwardSm100:
         pipeline_sm_stats: pipeline.PipelineAsync,
         sm_stats_barrier: pipeline.NamedBarrier,
         pipeline_o_epi: pipeline.PipelineAsync,
-        learnable_sink: Optional[cute.Tensor],
+        learnable_sink: cute.Tensor | None,
         gmem_tiled_copy_O: cute.TiledCopy,
         tma_atom_O: cute.CopyAtom,
         softmax_scale_log2: Float32,
         block_info: BlockInfo,
         num_splits: Int32,
         SeqlenInfoCls: Callable,
-        blocksparse_tensors: Optional[BlockSparseTensors] = None,
+        blocksparse_tensors: BlockSparseTensors | None = None,
         tile_scheduler=None,
-        pipeline_load_epi: Optional[pipeline.PipelineAsync] = None,
-        pipeline_vq: Optional[pipeline.PipelineTmaAsync] = None,
-        pipeline_v_mma: Optional[pipeline.PipelineAsyncUmma] = None,
-        sVq: Optional[cute.Tensor] = None,
-        sSFV: Optional[cute.Tensor] = None,
-        sV: Optional[cute.Tensor] = None,
+        pipeline_load_epi: pipeline.PipelineAsync | None = None,
+        pipeline_vq: pipeline.PipelineTmaAsync | None = None,
+        pipeline_v_mma: pipeline.PipelineAsyncUmma | None = None,
+        sVq: cute.Tensor | None = None,
+        sSFV: cute.Tensor | None = None,
+        sV: cute.Tensor | None = None,
     ):
         tidx = cute.arch.thread_idx()[0] % (
             cute.arch.WARP_SIZE * len(self.correction_warp_ids)
@@ -4875,7 +4852,6 @@ class FlashAttentionForwardSm100:
 
         for i in cutlass.range_constexpr(num_rows):
             row_idx = tVcV[0, i, 0][0]
-            tVsV_f8_frg = tVsV_f8[None, i, None]
             tVrV_f8_frg = tVrV_f8[None, i, None]
             tVsV_f16_frg = tVsV_f16[None, i, None]
             tVrV_f16_frg = cute.make_fragment_like(tVsV_f16_frg)
@@ -4906,7 +4882,7 @@ class FlashAttentionForwardSm100:
 
             # step 4: rows past seqused carry unwritten pool bytes; overwrite
             # with exact zeros (a select — multiplication cannot kill NaN).
-            if n_block >= 0:
+            if n_block >= 0:  # noqa: SIM102
                 if n_block * self.n_block_size + row_idx >= seqlen_k:
                     tVrV_f16_frg.fill(0.0)
 
@@ -5002,9 +4978,9 @@ class FlashAttentionForwardSm100:
         seqlen_q: Int32,
         scale: Float32,
         sO: cute.Tensor,
-        mO_cur: Optional[cute.Tensor] = None,
-        gO: Optional[cute.Tensor] = None,
-        gmem_tiled_copy_O: Optional[cute.TiledCopy] = None,
+        mO_cur: cute.Tensor | None = None,
+        gO: cute.Tensor | None = None,
+        gmem_tiled_copy_O: cute.TiledCopy | None = None,
     ):
         """Apply final scaling and transformation to attention output before writing to global memory.
 
@@ -5103,7 +5079,7 @@ class FlashAttentionForwardSm100:
     def _store_O_to_gmem(
         self,
         sO_stage: cute.Tensor,
-        gO: Optional[cute.Tensor],
+        gO: cute.Tensor | None,
         mO_cur: cute.Tensor,
         gmem_tiled_copy_O: cute.TiledCopy,
         tidx: Int32,
@@ -5157,14 +5133,14 @@ class FlashAttentionForwardSm100:
         mO: cute.Tensor,
         sO: cute.Tensor,
         gmem_tiled_copy_O: cute.TiledCopy,
-        tma_atom_O: Optional[cute.CopyAtom],
+        tma_atom_O: cute.CopyAtom | None,
         pipeline_o_epi: pipeline.PipelineAsync,
         block_info: BlockInfo,
         num_splits: int,
         SeqlenInfoCls: Callable,
         mma_tile_coord_v: Int32 = 0,
         tile_scheduler=None,
-        pipeline_load_epi: Optional[pipeline.PipelineAsync] = None,
+        pipeline_load_epi: pipeline.PipelineAsync | None = None,
     ):
         epi_consumer_phase = Int32(0)
         load_epi_producer_state = pipeline_custom.make_pipeline_state(
@@ -5314,7 +5290,7 @@ class FlashAttentionForwardSm100:
         block: Int32,
         stage: int,
         phase: Int32,
-        load_SFQ_fn: Optional[Callable] = None,
+        load_SFQ_fn: Callable | None = None,
     ):
         pipeline_q.producer_acquire_w_index_phase(stage, phase)
         load_Q_fn(
@@ -5440,25 +5416,25 @@ class FlashAttentionForwardSm100:
     @cute.jit
     def load_KV(
         self,
-        tma_atom: Optional[cute.CopyAtom],
-        tXgX: Optional[cute.Tensor],
-        tXsX: Optional[cute.Tensor],
-        paged_kv_manager: Optional[PagedKVManager],
+        tma_atom: cute.CopyAtom | None,
+        tXgX: cute.Tensor | None,
+        tXsX: cute.Tensor | None,
+        paged_kv_manager: PagedKVManager | None,
         sX: cute.Tensor,
         block: Int32,
         pipeline_kv: pipeline.PipelineAsync,
         producer_state: pipeline.PipelineState,
         K_or_V: Literal["K", "V"],
-        page_idx: Optional[Int32] = None,
-        tma_atom_sf: Optional[cute.CopyAtom] = None,
-        tXgSFX: Optional[cute.Tensor] = None,
-        tXsSFX: Optional[cute.Tensor] = None,
-        sSFX: Optional[cute.Tensor] = None,
+        page_idx: Int32 | None = None,
+        tma_atom_sf: cute.CopyAtom | None = None,
+        tXgSFX: cute.Tensor | None = None,
+        tXsSFX: cute.Tensor | None = None,
+        sSFX: cute.Tensor | None = None,
         stage_dilation: cutlass.Constexpr[int] = 1,
     ):
         assert K_or_V in ("K", "V")
-        blockscaled: cutlass.Constexpr[bool] = all(
-            [t is not None for t in [tXgSFX, tXsSFX, sSFX]]
+        blockscaled: cutlass.Constexpr[bool] = (
+            tXgSFX is not None and tXsSFX is not None and sSFX is not None
         )
         stage, phase = producer_state.index, producer_state.phase
         sf_stage = stage
@@ -5474,7 +5450,7 @@ class FlashAttentionForwardSm100:
             {"extra_tx_count": extra_tx_count} if const_expr(self.use_tma_KV) else {}
         )
         pipeline_kv.producer_acquire(producer_state, **extra_kwargs)
-        if const_expr(K_or_V == "K" and self.uneven_kv_smem):
+        if const_expr(K_or_V == "K" and self.uneven_kv_smem):  # noqa: SIM102
             # Before this round, the smem location was occupied by V, which is smaller than
             # K. So we need to wait for the stage after that (stage 1) to be empty as well.
             if stage == 0:
@@ -5803,7 +5779,7 @@ def _prepare_relative_bias(
             device=raw_bias.device,
         )
     for batch_idx, (seqlen_q, seqlen_k) in enumerate(
-        zip(shape.q_lengths, shape.k_lengths)
+        zip(shape.q_lengths, shape.k_lengths, strict=True)
     ):
         q_offset = q_offsets[batch_idx] if cu_seqlens_q is not None else 0
         raw_one = (
@@ -5835,7 +5811,7 @@ def _validate_cu_seqlens(
     assert values is not None
     if len(values) != batch + 1 or values[0] != 0 or values[-1] != total:
         raise ValueError(f"{name} must be a complete prefix sum of the packed axis")
-    if any(right < left for left, right in zip(values, values[1:])):
+    if any(right < left for left, right in zip(values, values[1:], strict=False)):
         raise ValueError(f"{name} must be nondecreasing")
     return values
 
@@ -5854,7 +5830,8 @@ def _validate_seqused(
     if len(values) != batch:
         raise ValueError(f"{name} must have shape ({batch},)")
     if any(
-        length < 0 or length > capacity for length, capacity in zip(values, capacities)
+        length < 0 or length > capacity
+        for length, capacity in zip(values, capacities, strict=True)
     ):
         raise ValueError(f"{name} contains a length outside its storage capacity")
     return values
@@ -5935,12 +5912,12 @@ def _normalize_forward_shapes(
     q_capacities = (
         [seqlen_q] * batch
         if q_prefix is None
-        else [b - a for a, b in zip(q_prefix, q_prefix[1:])]
+        else [b - a for a, b in zip(q_prefix, q_prefix[1:], strict=False)]
     )
     k_capacities = (
         [seqlen_k] * batch
         if k_prefix is None
-        else [b - a for a, b in zip(k_prefix, k_prefix[1:])]
+        else [b - a for a, b in zip(k_prefix, k_prefix[1:], strict=False)]
     )
     q_used = _validate_seqused(seqused_q, "seqused_q", batch, q_capacities)
     k_used = _validate_seqused(seqused_k, "seqused_k", batch, k_capacities)
@@ -6056,7 +6033,9 @@ def _runner_reference_rows(
     packed_k = inputs["packed_k"]
     actual_rows, reference_rows = [], []
     q_offset = k_offset = 0
-    for batch_idx, (seqlen_q, seqlen_k) in enumerate(zip(q_lengths, k_lengths)):
+    for batch_idx, (seqlen_q, seqlen_k) in enumerate(
+        zip(q_lengths, k_lengths, strict=True)
+    ):
         q_one = (
             q[q_offset : q_offset + seqlen_q][None]
             if packed_q

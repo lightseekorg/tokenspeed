@@ -18,7 +18,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-
 import torch
 from tokenspeed_kernel.ops.attention.mla._triton.absorb_prologue import (
     ABSORB_PROLOGUE_BLOCK_N,
@@ -28,7 +27,15 @@ from tokenspeed_kernel.ops.attention.mla._triton.absorb_prologue import (
 from tokenspeed_kernel.ops.attention.mla._triton.decode import (
     _triton_mla_decode_with_kvcache_impl,
 )
-from tokenspeed_kernel.ops.attention.mla._triton.page_table import *  # noqa: F403
+from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+    bounded_group_slots as bounded_group_slots,
+)
+from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+    copy_page_table as copy_page_table,
+)
+from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+    resolve_group_slot as resolve_group_slot,
+)
 from tokenspeed_kernel.ops.attention.mla._triton.prefill import (
     _triton_mla_prefill_impl,
 )

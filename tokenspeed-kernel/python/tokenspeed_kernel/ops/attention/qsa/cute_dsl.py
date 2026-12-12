@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import cache
 
 import torch
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata
@@ -98,7 +98,7 @@ def can_use_cute_dsl_tma_gather_qsa(
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def _tma_gather_plan(device: torch.device, page_size: int, enable_pdl: bool):
     from tokenspeed_kernel.thirdparty.cute_dsl.qsa_tma_gather import (
         TmaGatherSparseAttention,
@@ -158,7 +158,7 @@ def cute_dsl_tma_gather_qsa_prefill(
     # Each launch has uniform S. Ragged batches retain their CPU request spans;
     # lengths and selected lists stay on device, including in graphs.
     for request, (start, end) in enumerate(
-        zip(metadata.query_start_loc, metadata.query_start_loc[1:])
+        zip(metadata.query_start_loc, metadata.query_start_loc[1:], strict=False)
     ):
         if start == end:
             continue
@@ -1019,15 +1019,15 @@ if _IS_NVIDIA_BLACKWELL:
     )(cute_dsl_blackwell_qsa_sparse_attention)
     __all__ = [
         "can_use_cute_dsl_fp8_prefill_layout",
+        "can_use_cute_dsl_qwen4_exp_qsa_block_topk",
+        "can_use_cute_dsl_tma_gather_qsa",
+        "cute_dsl_blackwell_qsa_sparse_attention",
+        "cute_dsl_blackwell_qsa_sparse_attention_prefill",
         "cute_dsl_fp8_qsa_sparse_prefill",
         "cute_dsl_qsa_byte_union_prefill",
         "cute_dsl_qsa_rowtile_prefill",
-        "can_use_cute_dsl_tma_gather_qsa",
-        "cute_dsl_tma_gather_qsa_prefill",
-        "can_use_cute_dsl_qwen4_exp_qsa_block_topk",
         "cute_dsl_qwen4_exp_qsa_block_topk",
-        "cute_dsl_blackwell_qsa_sparse_attention",
-        "cute_dsl_blackwell_qsa_sparse_attention_prefill",
+        "cute_dsl_tma_gather_qsa_prefill",
     ]
 else:
     __all__ = []

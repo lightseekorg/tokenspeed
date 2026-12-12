@@ -25,6 +25,44 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     merge_packed_index_candidates,
 )
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    _topk_with_padding as _topk_with_padding,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    _triton_dsa_decode_topk_fp8_impl,
+    _triton_dsa_plan_impl,
+    _triton_dsa_prefill_topk_fp8_impl,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    combine_topk_weights as combine_topk_weights,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    dsa_decode_topk_fp8 as dsa_decode_topk_fp8,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    dsa_prefill_topk_fp8 as dsa_prefill_topk_fp8,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    gather_index_k_workspace as gather_index_k_workspace,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    index_k_layernorm_fp8_scatter_and_quantize_query as index_k_layernorm_fp8_scatter_and_quantize_query,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    local_topk_to_global_slots as local_topk_to_global_slots,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    mark_forced_initial_local_logits as mark_forced_initial_local_logits,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    quantize_index_query_weights as quantize_index_query_weights,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    triton_topk_from_logits as triton_topk_from_logits,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    workspace_topk_to_global_slots as workspace_topk_to_global_slots,
+)
 from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_ue8m0
 from tokenspeed_kernel.platform import (
     CapabilityRequirement,
@@ -1052,15 +1090,6 @@ def triton_dsa_prefill_dcp_records(
         qk_rope_head_dim=qk_rope_head_dim,
         config=_PREFILL_RECORDS_CONFIG,
     )
-
-
-from tokenspeed_kernel.ops.attention.dsa._triton.topk import *  # noqa: E402,F403
-from tokenspeed_kernel.ops.attention.dsa._triton.topk import (  # noqa: E402
-    _topk_with_padding,
-    _triton_dsa_decode_topk_fp8_impl,
-    _triton_dsa_plan_impl,
-    _triton_dsa_prefill_topk_fp8_impl,
-)
 
 
 @register_kernel(

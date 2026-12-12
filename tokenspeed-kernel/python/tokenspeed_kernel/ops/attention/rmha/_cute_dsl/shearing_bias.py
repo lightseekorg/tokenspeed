@@ -6,8 +6,8 @@
 # fmha_bias_helper.
 
 import math
+from collections.abc import Callable
 from functools import partial
-from typing import Callable, Optional
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -74,12 +74,12 @@ class ShearingBias:
         mBias: cute.Tensor,  # (b, s_q, h, rel_extent_padded) or (total_q, h, rel_extent_padded)
         max_seqlen_q: Int32 | int,
         max_seqlen_k: Int32 | int,
-        mCuSeqlensQ: Optional[cute.Tensor] = None,
-        mCuSeqlensK: Optional[cute.Tensor] = None,
-        mSeqUsedQ: Optional[cute.Tensor] = None,
-        mSeqUsedK: Optional[cute.Tensor] = None,
-        mCuTotalMBlocks: Optional[cute.Tensor] = None,
-        mBlocksToBatchIdx: Optional[cute.Tensor] = None,
+        mCuSeqlensQ: cute.Tensor | None = None,
+        mCuSeqlensK: cute.Tensor | None = None,
+        mSeqUsedQ: cute.Tensor | None = None,
+        mSeqUsedK: cute.Tensor | None = None,
+        mCuTotalMBlocks: cute.Tensor | None = None,
+        mBlocksToBatchIdx: cute.Tensor | None = None,
         window_size_left: Int32 | int | None = None,
         window_size_right: Int32 | int | None = None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
@@ -259,16 +259,16 @@ class ShearingBias:
         left_pad_value: cutlass.Float32,
         right_pad_value: cutlass.Float32,
         max_seqlen_k: Int32,
-        mCuSeqlensQ: Optional[cute.Tensor],
-        mCuSeqlensK: Optional[cute.Tensor],
-        mSeqUsedQ: Optional[cute.Tensor],
-        mSeqUsedK: Optional[cute.Tensor],
-        mCuTotalMBlocks: Optional[cute.Tensor],
-        mBlocksToBatchIdx: Optional[cute.Tensor],
+        mCuSeqlensQ: cute.Tensor | None,
+        mCuSeqlensK: cute.Tensor | None,
+        mSeqUsedQ: cute.Tensor | None,
+        mSeqUsedK: cute.Tensor | None,
+        mCuTotalMBlocks: cute.Tensor | None,
+        mBlocksToBatchIdx: cute.Tensor | None,
         sPreBias_layout: cute.ComposedLayout | cute.Layout,
         sBias_layout: cute.ComposedLayout | cute.Layout,
-        window_size_left: Optional[Int32],
-        window_size_right: Optional[Int32],
+        window_size_left: Int32 | None,
+        window_size_right: Int32 | None,
         g2s_tiled_copy: cute.TiledCopy,
         s2g_tiled_copy: cute.TiledCopy,
         SharedStorage: cutlass.Constexpr[Callable],

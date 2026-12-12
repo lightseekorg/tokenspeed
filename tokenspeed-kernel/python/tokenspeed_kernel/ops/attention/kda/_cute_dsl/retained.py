@@ -80,7 +80,7 @@ def applied_length(count: Int32, limit: int, *, loc=None, ip=None) -> Int32:
         llvm.inline_asm(
             T.i32(),
             [Int32(count).ir_value(loc=loc, ip=ip)],
-            "{ .reg .pred p; setp.le.u32 p, $1, %d; selp.b32 $0, $1, 0, p; }" % limit,
+            f"{{ .reg .pred p; setp.le.u32 p, $1, {limit:d}; selp.b32 $0, $1, 0, p; }}",
             "=r,r",
             has_side_effects=False,
             is_align_stack=False,
