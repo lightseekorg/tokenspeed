@@ -63,6 +63,7 @@ __all__ = [
     "eagle_harness_policy_decide_tree",
     "eagle_harness_policy_decide_chain",
     "eagle_harness_policy_select_verify",
+    "eagle_harness_policy_max_rows",
     "eagle_harness_chain_load",
     "eagle_harness_chain_instantiate",
     "eagle_harness_chain_destroy",
@@ -472,6 +473,14 @@ def eagle_harness_policy_select_verify(
         tree_depth,
         exec_mode,
     )
+
+
+def eagle_harness_policy_max_rows() -> int:
+    """The most live rows (requests) ``eagle_harness_policy_select_verify``
+    ranks on this device, as its implementation declares (``max_rows``): 256
+    for the Triton build on 64-wide wavefronts (CDNA), 32 on 32-wide ones
+    and for the CUDA build."""
+    return _kernel("eagle_harness_policy_select_verify").impl.max_rows()
 
 
 def eagle_harness_chain_load() -> None:

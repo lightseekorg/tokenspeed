@@ -25,6 +25,7 @@ policy ranks."""
 import pytest
 import torch
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_policy_max_rows,
     eagle_harness_policy_select_verify,
 )
 from tokenspeed_kernel.platform import current_platform
@@ -37,7 +38,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 _DEVICE = "cuda"
-_MAX_ROWS, _MAX_COLS = 32, 64
+_MAX_COLS = 64
 # Indices of the policy state scalars a ranking uses; all others zero make a first unsampled round.
 _RANKED_COUNT, _BATCH_SIZE, _VERIFY_COUNT, _FLAT, _NUM_STATE = 6, 7, 17, 18, 21
 
@@ -54,11 +55,15 @@ def _ranked_rows(
 
 @pytest.mark.parametrize("flat", [False, True])
 def test_ranked_scores_match_torch(flat: bool) -> None:
+    # 256 rows on 64-wide wavefronts (the Triton build, CDNA), 32 on 32-wide
+    # ones and on NVIDIA. A flat round (a batch of one) scans rows * cols <=
+    # 2048 scores: up to 32 rows.
+    max_rows = eagle_harness_policy_max_rows()
     generator = torch.Generator().manual_seed(int(flat))
     # The kernel reads the live corner of a row-padded buffer.
-    buffer = torch.full((_MAX_ROWS + 3, _MAX_COLS + 5), float("nan"), device=_DEVICE)
+    buffer = torch.full((max_rows + 3, _MAX_COLS + 5), float("nan"), device=_DEVICE)
     top_scores = buffer[:, :_MAX_COLS]
-    out = torch.empty(_MAX_ROWS * _MAX_COLS, device=_DEVICE)  # published scores
+    out = torch.empty(max_rows * _MAX_COLS, device=_DEVICE)  # published scores
     state = torch.zeros(_NUM_STATE, dtype=torch.int32, device=_DEVICE)
     # Cost tables of one context without measured widths: the verify is width 1.
     i32 = dict(dtype=torch.int32, device=_DEVICE)
@@ -66,13 +71,13 @@ def test_ranked_scores_match_torch(flat: bool) -> None:
     tables = (
         torch.zeros((1, 1, 2), **i32),
         torch.zeros((1, 1, 8), **f64),
-        torch.zeros((_MAX_ROWS, 1), **i32),
-        torch.zeros((_MAX_ROWS, 1, 2), **f64),
+        torch.zeros((max_rows, 1), **i32),
+        torch.zeros((max_rows, 1, 2), **f64),
     )
-    recent, hist = torch.zeros(1, **i32), torch.zeros((_MAX_ROWS, 1), **i32)
+    recent, hist = torch.zeros(1, **i32), torch.zeros((max_rows, 1), **i32)
     shapes, mismatches = [], []
     for binades in (1, 24):
-        for rows in range(1, _MAX_ROWS + 1):
+        for rows in range(1, (min(max_rows, 32) if flat else max_rows) + 1):
             for cols in range(1, _MAX_COLS + 1):
                 shapes.append((binades, rows, cols))
                 top = _ranked_rows(rows, cols, binades, generator).to(_DEVICE)
