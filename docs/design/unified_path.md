@@ -3312,3 +3312,9 @@ The DSA wrapper refreshes mixed-forward indexer metadata through the same
 per-batch-size buffers as decode. Context rows, causal KV lengths and the
 retained plan allocate on first use; later forwards overwrite them in place.
 Only decode rows enter a mixed-forward indexer plan.
+
+On a Rubin GDN target, the optional FlashInfer retained verifier keeps private
+FP16 state per execution slot. A fresh slot imports its public BF16 checkpoint.
+The backend publishes accepted state and convolution taps on stop, retraction,
+or transition to prefill. It budgets one verify output shared by sequential
+layers and clears padded output rows when refreshing the decode metadata.

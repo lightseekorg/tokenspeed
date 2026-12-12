@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention.gdn import (
+    GdnFlashInferReplay,
     GdnPendingReplay,
     GdnRetainedReplay,
     gdn_chunk_prefill_capturable,
@@ -44,6 +45,9 @@ from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.slot_state import stream_scope
+from tokenspeed.runtime.layers.attention.backends.state.gdn_fi_history import (
+    GdnFlashInferHistory,
+)
 from tokenspeed.runtime.layers.attention.backends.state.gdn_retained import (
     GdnRetainedHistory,
 )
@@ -120,7 +124,12 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._defer_recurrent_state = defer_recurrent_state
         self._history_capacity = linear_attn.history_capacity
         self._pending_state: GdnPendingState | None = None
-        self._retained_history: GdnRetainedHistory | None = None
+        self._history_type = (
+            GdnFlashInferHistory
+            if linear_attn.gdn_verify_backend == "flashinfer"
+            else GdnRetainedHistory
+        )
+        self._retained_history: GdnRetainedHistory | GdnFlashInferHistory | None = None
         self._request_stopped: torch.Tensor | None = None
         self._request_slot_count = RequestSlotLayout(
             config.max_resident_requests
@@ -295,7 +304,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
             )
         group_index = {group: index for index, group in enumerate(self._state_groups())}
         with self._verify_workspace_region():
-            history = GdnRetainedHistory(
+            history = self._history_type(
                 states,
                 [group_index[self._state_group_for(layer)] for layer in layers],
                 len(group_index),
@@ -638,7 +647,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
 
     def _pending_replay_descriptor(
         self, layer_id: int, batch: int
-    ) -> GdnPendingReplay | GdnRetainedReplay | None:
+    ) -> GdnPendingReplay | GdnRetainedReplay | GdnFlashInferReplay | None:
         if self._retained_history is not None:
             index = self._state_layer_ids().index(layer_id)
             return self._retained_history.descriptor(index, batch)

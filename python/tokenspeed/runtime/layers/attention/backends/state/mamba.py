@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.attention.gdn import (
+    GdnFlashInferReplay,
     GdnPrefillStatePages,
     GdnRetainedReplay,
     GdnStateCheckpoints,
@@ -2523,7 +2524,7 @@ class MambaAttnBackend(AttentionBackend):
 
     def _pending_replay_descriptor(
         self, layer_id: int, batch: int
-    ) -> GdnPendingReplay | GdnRetainedReplay | None:
+    ) -> GdnPendingReplay | GdnRetainedReplay | GdnFlashInferReplay | None:
         return None
 
     def _verify_scan(
@@ -2630,7 +2631,7 @@ class MambaAttnBackend(AttentionBackend):
         pending_replay = self._pending_replay_descriptor(layer_id, batch_size)
         fused_norm = None
         if self._verify_fuses_output_norm and not isinstance(
-            pending_replay, GdnRetainedReplay
+            pending_replay, (GdnRetainedReplay, GdnFlashInferReplay)
         ):
             fused_norm = output_norm
         out = gdn_decode_mtp(

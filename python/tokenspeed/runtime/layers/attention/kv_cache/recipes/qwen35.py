@@ -508,7 +508,7 @@ class QwenGDNRecipe(CacheRecipe):
             self._state_shapes
         )
         heads = (conv_shape[0] - value_heads * value_dim) // (2 * key_dim)
-        return gdn_retained_workspace_bytes(
+        size = gdn_retained_workspace_bytes(
             layers=self._num_state_layers,
             batch_capacity=self.attn_config.max_bs,
             execution_slot_count=RequestSlotLayout(self.attn_config.max_bs).capacity,
@@ -518,6 +518,27 @@ class QwenGDNRecipe(CacheRecipe):
             conv_dtype_bytes=cache_dtype_bytes(conv_dtype),
             verify_width=self._verify_width,
         )
+
+        if (
+            self.attn_config.component(LinearAttnConfig).gdn_verify_backend
+            == "flashinfer"
+        ):
+            from tokenspeed.runtime.layers.attention.backends.state.gdn_fi_history import (
+                fi_history_extra_bytes,
+            )
+
+            size += fi_history_extra_bytes(
+                self._num_state_layers,
+                self.attn_config.max_bs,
+                RequestSlotLayout(self.attn_config.max_bs).capacity,
+                capacity,
+                heads,
+                value_heads,
+                key_dim,
+                value_dim,
+                self._verify_width,
+            )
+        return size
 
     def _replay_payload_bytes(self) -> int:
         """Captured verify projections, stacked per GDN layer.

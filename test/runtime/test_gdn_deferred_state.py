@@ -50,6 +50,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 def case(
     defer,
     history_capacity=None,
+    gdn_verify_backend="triton",
     *,
     enable_memory_saver=False,
     preallocate_workspace=True,
@@ -65,6 +66,7 @@ def case(
         tree=False,
         defer_recurrent_state=defer,
         history_capacity=history_capacity,
+        gdn_verify_backend=gdn_verify_backend,
         enable_memory_saver=enable_memory_saver,
         preallocate_workspace=preallocate_workspace,
     )
@@ -192,8 +194,13 @@ def test_retained_history_folds_only_when_the_next_window_no_longer_fits():
     )
 
 
-def test_retained_history_folds_before_another_request_reuses_the_execution_slot():
-    reference, retained = case(False), case(True, 16)
+@pytest.mark.parametrize("backend", ["triton", "flashinfer"])
+def test_retained_history_folds_before_another_request_reuses_the_execution_slot(
+    backend,
+):
+    if backend == "flashinfer" and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("FlashInfer retained verify requires Rubin")
+    reference, retained = case(False), case(True, 16, gdn_verify_backend=backend)
     frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
     stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
     accepted = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
@@ -362,8 +369,11 @@ def test_ordinary_decode_retains_history_until_the_slot_is_folded():
     torch.testing.assert_close(conv(retained)[5:7], conv(regular)[5:7], atol=0, rtol=0)
 
 
-def test_prefill_restores_recurrent_history_into_the_gathered_input():
-    regular, retained = case(False), case(False, 16)
+@pytest.mark.parametrize("backend", ["triton", "flashinfer"])
+def test_prefill_restores_recurrent_history_into_the_gathered_input(backend):
+    if backend == "flashinfer" and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("FlashInfer retained verify requires Rubin")
+    regular, retained = case(False), case(False, 16, gdn_verify_backend=backend)
     reqs = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
     stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
@@ -450,9 +460,17 @@ def test_mixed_prefill_restores_only_the_continuation():
 
 
 @pytest.mark.parametrize("graph", [False, True])
-@pytest.mark.parametrize("history_capacity", [None, 9])
-def test_repeated_steps_reorder_dropout_and_stop(graph, history_capacity):
-    regular, deferred = case(False), case(True, history_capacity)
+@pytest.mark.parametrize(
+    ("history_capacity", "backend"),
+    [(None, "triton"), (9, "triton"), (9, "flashinfer")],
+)
+def test_repeated_steps_reorder_dropout_and_stop(graph, history_capacity, backend):
+    if backend == "flashinfer" and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("FlashInfer retained verify requires Rubin")
+    regular, deferred = (
+        case(False),
+        case(True, history_capacity, gdn_verify_backend=backend),
+    )
     slots = torch.tensor([1, 8], device="cuda", dtype=torch.int32)
     frontiers = [torch.zeros(10, device="cuda", dtype=torch.int32) for _ in range(2)]
     stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
@@ -649,18 +667,19 @@ def test_retracted_replay_metadata_round_trips_to_a_new_slot():
 
 
 @pytest.mark.parametrize(
-    "single_round, configured_capacity, width, enable_replay",
+    "single_round, configured_capacity, width, enable_replay, backend",
     [
-        (True, None, 4, True),
-        (False, 9, 4, True),
-        (True, 9, 4, True),
-        (False, None, 1, True),
-        (False, 9, 1, True),
-        (False, None, 1, False),
+        (True, None, 4, True, "triton"),
+        (False, 9, 4, True, "triton"),
+        (False, 9, 4, True, "flashinfer"),
+        (True, 9, 4, True, "triton"),
+        (False, None, 1, True, "triton"),
+        (False, 9, 1, True, "triton"),
+        (False, None, 1, False, "triton"),
     ],
 )
 def test_deferred_workspace_budget_matches_owned_storage(
-    single_round, configured_capacity, width, enable_replay
+    single_round, configured_capacity, width, enable_replay, backend
 ):
     from dataclasses import replace
     from test.runtime.test_gdn_state_paging import _mamba_config_pair
@@ -681,7 +700,11 @@ def test_deferred_workspace_budget_matches_owned_storage(
         if configured_capacity is None and not single_round and enable_replay
         else configured_capacity
     )
-    deferred = case(single_round, history_capacity, tokens=width)
+    if backend == "flashinfer" and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("FlashInfer retained verify requires Rubin")
+    deferred = case(
+        single_round, history_capacity, tokens=width, gdn_verify_backend=backend
+    )
     if history_capacity is None and width == 1:
         replay_bytes = 0
     elif history_capacity is None:
@@ -693,7 +716,7 @@ def test_deferred_workspace_budget_matches_owned_storage(
         replay_bytes = pending.nbytes + pending.parameters.nbytes
     else:
         history = deferred.backend._retained_history
-        assert history.records.shape[1] == history.ring.shape[1] == 4
+        assert history.ring.shape[1] == 4
         replay_bytes = history.nbytes
     config, spec = _mamba_config_pair(
         torch,
@@ -709,6 +732,7 @@ def test_deferred_workspace_budget_matches_owned_storage(
         config.component(LinearAttnConfig),
         num_v_heads=4,
         history_capacity=configured_capacity,
+        gdn_verify_backend=backend,
     )
     spec = replace(spec, cache_layer_types=("linear_attention", "full_attention"))
     config = replace(config, components=(spec, linear), max_resident_requests=8)
@@ -1057,3 +1081,38 @@ def test_discarded_replay_cannot_write_to_the_next_owner_of_the_same_slot_and_pa
     actual = run(value, slots, frontier, stopped, accepted)
     expected = run(reference, slots, frontier, stopped, accepted)
     torch.testing.assert_close(actual[:, :4], expected[:, :4], rtol=2e-2, atol=8e-4)
+
+
+def test_flashinfer_retirement_then_padded_replay():
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("FlashInfer retained verify requires Rubin")
+    ref, fi = case(False), case(False, 16, gdn_verify_backend="flashinfer")
+    requests = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+    frontier = torch.zeros_like(stopped, dtype=torch.int32)
+    for rows, accepts, exits in [
+        ([1, 2], [3, 2], []),
+        ([1, 2], [2, 1], [2]),
+        ([1], [3], []),
+        ([1], [1], [1]),
+    ]:
+        count = len(rows)
+        stopped.fill_(False)
+        stopped[exits] = True
+        keep = requests.new_tensor(accepts)
+        for value in [ref, fi]:
+            refresh(value, rows)
+        expected = run(ref, requests, frontier, stopped, keep)
+        actual = run(fi, requests, frontier, stopped, keep)
+        torch.testing.assert_close(
+            actual[:, : count * 4], expected[:, : count * 4], atol=8e-4, rtol=2e-2
+        )
+        if count == 1:
+            assert actual[:, 4:].count_nonzero() == 0
+        for slot in exits:
+            page = 4 + slot
+            torch.testing.assert_close(
+                fi.state[page], ref.state[page], atol=1e-3, rtol=2e-2
+            )
+            torch.testing.assert_close(conv(fi)[page], conv(ref)[page], atol=0, rtol=0)
+        frontier.index_add_(0, requests[:count].long(), keep)

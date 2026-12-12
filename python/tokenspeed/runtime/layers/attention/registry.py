@@ -812,7 +812,9 @@ def _create_attn_config(
         if history_capacity is not None:
             assert linear_attn is not None
             linear_attn = dataclasses.replace(
-                linear_attn, history_capacity=history_capacity
+                linear_attn,
+                history_capacity=history_capacity,
+                gdn_verify_backend=server_args.gdn_verify_backend,
             )
     if linear_attn is not None:
         config = dataclasses.replace(
