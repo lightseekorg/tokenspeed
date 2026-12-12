@@ -2453,10 +2453,10 @@ def shuffle_mxfp8_weight_scales(scales: torch.Tensor) -> torch.Tensor:
 
 
 def supports_shuffled_mxfp8_weight_scales(weight_scales: torch.Tensor) -> bool:
-    """Return whether shuffle_mxfp8_weight_scales takes these scales.
+    """Return whether the native GEMM can read a shuffled copy of the scales.
 
-    The scales must be contiguous uint8 E8M0 [N, K / 32] on a GPU with K
-    divisible by 256 (the dword scale walk).
+    The dword scale walk needs contiguous uint8 E8M0 [N, K / 32] scales on a
+    GPU with K divisible by 256.
     """
     return (
         weight_scales.is_cuda
@@ -2532,9 +2532,13 @@ def launch_gluon_mm_mxfp8_gfx950(
     else:
         _validate_scale("A_scales", A_scales, m, k)
         _validate_scale("B_scales", B_scales, n, k)
+    if shuffled_B_scales is not None and fp32_scales:
+        raise ValueError(
+            "gfx950 MXFP8 shuffled_B_scales is supported only with "
+            "block_size=[1, 32]"
+        )
     if shuffled_B_scales is not None and (
-        fp32_scales
-        or shuffled_B_scales.shape != B_scales.shape
+        shuffled_B_scales.shape != B_scales.shape
         or shuffled_B_scales.dtype != B_scales.dtype
         or shuffled_B_scales.device != B_scales.device
         or not shuffled_B_scales.is_contiguous()

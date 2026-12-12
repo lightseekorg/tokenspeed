@@ -169,6 +169,13 @@ def test_shuffled_weight_scales_skip_unshuffleable_k() -> None:
     assert prepare_shuffled_mxfp8_weight_scales(weight, scales) is None
 
 
+def test_shuffled_weight_scales_reject_partial_scale_groups() -> None:
+    weight = torch.zeros((64, 257), device="cuda", dtype=torch.float8_e4m3fn)
+    scales = torch.zeros((64, 8), device="cuda", dtype=torch.uint8)
+    with pytest.raises(ValueError):
+        prepare_shuffled_mxfp8_weight_scales(weight, scales)
+
+
 @pytest.mark.parametrize("k", [5120, 576])
 def test_mxfp8_gemm_row_counts_reuse_compiled_kernels(k: int) -> None:
     n = 1152
