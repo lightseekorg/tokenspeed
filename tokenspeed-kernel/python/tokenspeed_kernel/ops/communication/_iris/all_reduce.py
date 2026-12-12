@@ -3182,6 +3182,22 @@ class ProducerLamportTwoShot:
         )
 
     def __init__(self, peers: IrisGroup, max_numel: int):
+        """Allocate the mailboxes and stage counters for payloads up to ``max_numel``.
+
+        Allocates the BF16 mailboxes [NUM_STAGES, 2, world_size, capacity /
+        world_size] in the symmetric heap (heap_bytes) and one local int32
+        stage counter per program. Both persist for the state's lifetime.
+
+        Args:
+            peers: The prepared Iris group, CDNA4 with 4 or 8 ranks.
+            max_numel: Largest payload in elements, rounded down to whole
+                TILE-element tiles per rank (capacity). The capacity must hold
+                one tile per rank and stay below 2**31 elements.
+
+        Raises:
+            RuntimeError: Off CDNA4 or outside 4 and 8 ranks.
+            ValueError: For a capacity outside that range.
+        """
         if not current_platform().is_cdna4 or peers.world_size not in (4, 8):
             raise RuntimeError(
                 "The Lamport two-shot requires CDNA4 and a group of 4 or 8 ranks"

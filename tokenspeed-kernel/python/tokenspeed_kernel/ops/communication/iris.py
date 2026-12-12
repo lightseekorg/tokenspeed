@@ -390,6 +390,8 @@ class IrisAllReduce:
         Raises:
             RuntimeError: Off CDNA4 TP4 BF16, or when a second call asks for
                 more than the prepared capacity.
+            ValueError: When ``max_numel`` holds no complete per-rank tile or
+                its capacity reaches 2**31 elements.
         """
         from tokenspeed_kernel.ops.communication._iris.all_reduce import (
             ProducerLamportTwoShot,
