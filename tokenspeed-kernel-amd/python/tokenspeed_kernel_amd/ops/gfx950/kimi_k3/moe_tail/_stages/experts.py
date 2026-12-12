@@ -36,6 +36,7 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.common import (
     descriptor,
     put_pair,
     thread_ids,
+    tok_stride,
 )
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.expert_weights import (
     expert_addresses,
@@ -244,7 +245,7 @@ def stage_ug(
     gl.barrier()
     store_f32(av, S * 560 + tid, value)
     gl.barrier()
-    kof = load_i32(expert_kof, task // 12 * 8 + token)
+    kof = load_i32(expert_kof, task // 12 * tok_stride(S) + token)
     # Four lanes a row each quantize eight consecutive columns.
     PACK: gl.constexpr = gl.BlockedLayout([1, 8], [64, 1], [8, 1], [1, 0])
     ids = gl.arange(0, 512, layout=gl.SliceLayout(1, PACK))

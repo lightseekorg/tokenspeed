@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.model.kimi_k3 import (
     KimiK3NextMix,
     kimi_k3_moe_tail,
     kimi_k3_moe_tail_expert_layout,
+    kimi_k3_moe_tail_rows,
     pack_kimi_k3_moe_tail_layer,
     prepare_kimi_k3_moe_tail,
 )
@@ -88,10 +89,12 @@ BANK_BLOCKS = 8
 # columns are the attention output's gate logits.
 KDA_PROJECTION = 6288
 
-# The router logits of the two paths differ only by FP32 summation order, so
-# a row whose 16th and 17th biased scores lie closer than this may still route
-# differently; such rows are left out of the comparison.
-ROUTE_MARGIN = 2**-20
+# The tail's router takes the mixed rows times the norm weight, rounded to
+# BF16 before the norm, and scales its logits by the norm's 1 / rms; the
+# regular path rounds the normalized rows. The two paths' biased scores differ
+# by those roundings, so a row whose 16th and 17th scores lie closer than this
+# may route differently; such rows are left out of the comparison.
+ROUTE_MARGIN = 2**-9
 # Per compared row: the error's norm against the norm of the row's change, and
 # its largest element against the change's root mean square. Each bound is twice
 # the largest value measured over every case, both steps and all ranks, rounded
@@ -200,16 +203,18 @@ def _inputs(
     return attn_output, stream, blocks, attn_norm
 
 
-def _tail_mlp_input(layer: KimiK3MoeTailLayer) -> torch.Tensor:
-    """The rows the tail's last launch fed its experts (the MLP-side mix after
-    the post-attention norm), which it keeps in its scratch."""
+def _tail_mlp_input(layer: KimiK3MoeTailLayer, rows: int) -> torch.Tensor:
+    """The rows the tail's last launch, of ``rows`` rows, fed its experts (the
+    MLP-side mix after the post-attention norm), which it keeps in its
+    scratch."""
     from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.contract import (
         scratch_layout,
     )
 
-    offset, size = scratch_layout(layer.options.build)["xrow"]
-    rows = layer.tail.workspace.scratch[offset : offset + size].view(torch.bfloat16)
-    return rows.view(layer.tail.shape.rows, SHAPE.hidden_size).clone()
+    build = dataclasses.replace(layer.options.build, tokens=rows)
+    offset, size = scratch_layout(build)["xrow"]
+    values = layer.tail.workspace.scratch[offset : offset + size].view(torch.bfloat16)
+    return values.view(rows, SHAPE.hidden_size).clone()
 
 
 def _fake_quantize_mxfp4(values: torch.Tensor) -> torch.Tensor:
@@ -515,7 +520,7 @@ def _check(
                 actual.view(torch.int16), regular.view(torch.int16), atol=0, rtol=0
             )
             continue
-        tail_hidden = _tail_mlp_input(layer)
+        tail_hidden = _tail_mlp_input(layer, rows)
         prefix, hidden_rows = _regular_seam(
             weights, attn_output, incoming, blocks, num_blocks, group
         )
@@ -548,16 +553,138 @@ def _check(
     dist.barrier()
 
 
-def _worker(
+def _check_split(
     rank: int,
-    port: int,
+    device: torch.device,
+    group: dist.ProcessGroup,
+    width: int,
     layer_index: int,
     num_blocks: int,
     restarts_prefix: bool,
     writes_next_mix: bool,
-    rows: int,
     gated_norm: bool,
 ) -> None:
+    """One launch of two requests' rows (``2 * width``) gives each request's rows the bits of that request's own launch: no
+    arithmetic of the tail mixes rows, and the 16-row stages keep each row's
+    order of operations."""
+    del group
+    shape = dataclasses.replace(SHAPE, rows=width)
+    weights, experts = _weights(rank, device)
+    moe = torch.nn.Module()
+    moe.w13_weight = torch.nn.Parameter(experts["w13_weight"], requires_grad=False)
+    moe.w13_weight_scale = torch.nn.Parameter(experts["w13_scale"], requires_grad=False)
+    moe.w2_weight = torch.nn.Parameter(experts["w2_weight"], requires_grad=False)
+    moe.w2_weight_scale = torch.nn.Parameter(experts["w2_scale"], requires_grad=False)
+    plan = moe_plan(
+        "mxfp4",
+        input_dtype=torch.bfloat16,
+        activation="situ",
+        routing_mode="precomputed_topk",
+        ep_size=1,
+        ispp=SHAPE.intermediate_size // SHAPE.tp_size,
+        internal_activation_dtype="input",
+        expert_layout=kimi_k3_moe_tail_expert_layout(shape),
+        hidden=None,
+        swiglu_form=None,
+        activation_clamped=False,
+        expert_id_repeats=False,
+        fast_math=True,
+        combine_order="rank",
+        features=frozenset(),
+    )
+    moe_process_weights(plan, moe)
+    tail = prepare_kimi_k3_moe_tail(
+        shape, rank=rank, cpu_group=dist.group.WORLD, device=device
+    )
+    eps = {"mlp_res": EPS, "post_attention": EPS, "latent": EPS}
+    if writes_next_mix:
+        eps["next_mix"] = EPS
+    layer = pack_kimi_k3_moe_tail_layer(
+        tail,
+        layer_index=layer_index,
+        starts_step=True,
+        num_blocks=num_blocks,
+        restarts_prefix=restarts_prefix,
+        eps=eps,
+        tensors={
+            **weights,
+            "w13": moe.w13_weight,
+            "w13_scale": moe.w13_weight_scale,
+            "w2": moe.w2_weight,
+            "w2_scale": moe.w2_weight_scale,
+        },
+        writes_next_mix=writes_next_mix,
+    )
+    assert kimi_k3_moe_tail_rows(layer) >= {width, 2 * width}
+    generator = torch.Generator(device=device).manual_seed(5000)
+    hidden = SHAPE.hidden_size
+    score_weight = (
+        (torch.rand(hidden, device=device, generator=generator) + 0.5)
+        * torch.randn(hidden, device=device, generator=generator)
+        / 64
+    ).bfloat16()
+    input_norm = (
+        torch.rand(hidden, device=device, generator=generator) + 0.5
+    ).bfloat16()
+
+    def launch(attn_output, stream, blocks, attn_norm):
+        rows = attn_output.shape[0]
+        next_mix = None
+        if writes_next_mix:
+            partial = (
+                torch.empty(rows, device=device),
+                torch.empty(rows, device=device),
+                torch.empty((rows, hidden), device=device),
+            )
+            attnres_partial(blocks[:num_blocks], score_weight, EPS, partial)
+            next_mix = KimiK3NextMix(
+                score_weight, input_norm, partial, torch.empty_like(stream)
+            )
+        out = kimi_k3_moe_tail(
+            layer,
+            attn_output,
+            None if restarts_prefix else stream,
+            blocks,
+            torch.empty_like(stream),
+            next_mix=next_mix,
+            attn_norm=attn_norm,
+        )
+        return out, (None if next_mix is None else next_mix.out)
+
+    # Two steps, so the second runs on buffers the first left re-armed, and
+    # the requests' launches in between run on buffers a two-request launch
+    # left.
+    for step in range(2):
+        attn_output, stream, blocks, attn_norm = _inputs(
+            rank, device, step, 2 * width, num_blocks, restarts_prefix, gated_norm
+        )
+        joint = launch(attn_output, stream, blocks, attn_norm)
+        for request in range(2):
+            rows = slice(request * width, (request + 1) * width)
+            norm = None
+            if attn_norm is not None:
+                norm = KdaOutputNorm(
+                    attn_norm.gate[rows], attn_norm.weight, attn_norm.eps
+                )
+            alone = launch(
+                attn_output[rows].contiguous(),
+                stream[rows].contiguous(),
+                blocks[:, rows].contiguous(),
+                norm,
+            )
+            for both, single in zip(joint, alone):
+                if single is not None:
+                    torch.testing.assert_close(
+                        both[rows].view(torch.int16),
+                        single.view(torch.int16),
+                        atol=0,
+                        rtol=0,
+                    )
+    torch.cuda.synchronize()
+    dist.barrier()
+
+
+def _worker(rank: int, port: int, check, args: tuple) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     # Gloo exchanges the tail's buffer addresses; RCCL runs the reference's
@@ -572,19 +699,16 @@ def _worker(
     try:
         group = dist.new_group(backend="nccl", timeout=timedelta(seconds=180))
         dist.barrier(group=group, device_ids=[rank])
-        _check(
-            rank,
-            device,
-            group,
-            layer_index,
-            num_blocks,
-            restarts_prefix,
-            writes_next_mix,
-            rows,
-            gated_norm,
-        )
+        check(rank, device, group, *args)
     finally:
         dist.destroy_process_group()
+
+
+def _spawn(check, args: tuple) -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_worker, args=(port, check, args), nprocs=SHAPE.tp_size, join=True)
 
 
 @pytest.mark.parametrize(
@@ -609,6 +733,15 @@ def _worker(
         # Also applies the KDA layer's gated output norm, which the tail takes
         # at 8 rows only.
         (8, 37, 4, False, True, True),
+        # Two requests' verify rows (8 and 6 rows each) in one launch.
+        (16, 37, 4, False, True, False),
+        (16, 37, 8, False, True, False),
+        (16, 48, 5, True, False, False),
+        (16, 37, 4, False, True, True),
+        (12, 37, 4, False, True, False),
+        # An odd row count above 8: its expert pick table ends in half a
+        # cleared block.
+        (9, 37, 4, False, True, False),
     ],
     ids=[
         "plain-rows1",
@@ -616,6 +749,12 @@ def _worker(
         "plain-rows8",
         "block_write-rows8",
         "gated_norm-rows8",
+        "plain-rows16",
+        "eight_blocks-rows16",
+        "block_write-rows16",
+        "gated_norm-rows16",
+        "plain-rows12",
+        "plain-rows9",
     ],
 )
 def test_kimi_k3_moe_tail_matches_regular_ops(
@@ -626,13 +765,9 @@ def test_kimi_k3_moe_tail_matches_regular_ops(
     writes_next_mix: bool,
     gated_norm: bool,
 ) -> None:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(
-        _worker,
-        args=(
-            port,
+    _spawn(
+        _check,
+        (
             layer_index,
             num_blocks,
             restarts_prefix,
@@ -640,6 +775,74 @@ def test_kimi_k3_moe_tail_matches_regular_ops(
             rows,
             gated_norm,
         ),
-        nprocs=SHAPE.tp_size,
-        join=True,
     )
+
+
+@pytest.mark.parametrize(
+    (
+        "width",
+        "layer_index",
+        "num_blocks",
+        "restarts_prefix",
+        "writes_next_mix",
+        "gated_norm",
+    ),
+    [
+        (8, 37, 4, False, True, False),
+        (8, 37, 8, False, True, False),
+        (8, 48, 5, True, False, False),
+        (8, 37, 4, False, True, True),
+        (6, 37, 4, False, True, False),
+    ],
+    ids=["plain-8", "eight_blocks-8", "block_write-8", "gated_norm-8", "plain-6"],
+)
+def test_kimi_k3_moe_tail_two_requests_match_their_own_launches(
+    width: int,
+    layer_index: int,
+    num_blocks: int,
+    restarts_prefix: bool,
+    writes_next_mix: bool,
+    gated_norm: bool,
+) -> None:
+    _spawn(
+        _check_split,
+        (width, layer_index, num_blocks, restarts_prefix, writes_next_mix, gated_norm),
+    )
+
+
+def test_kimi_k3_moe_tail_wide_launches_keep_to_their_own_regions() -> None:
+    """Launches of up to eight rows keep the one-request layouts; wider
+    launches' tagged halves and exchange words lie past them, apart from the
+    stop flags every launch shares, and every build's scratch regions end
+    before its tagged rows."""
+    from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail import contract
+
+    narrow, wide = contract.NARROW_ROWS, contract.MAX_ROWS
+    flags = contract.flags_offset()
+    assert contract.peer_offset(narrow) == 0
+    assert contract.peer_bytes(narrow) <= flags
+    assert flags + 256 <= contract.sent_offset(narrow)
+    narrow_end = contract.sent_offset(narrow) + 2 * contract.sent_half_bytes(narrow)
+    assert narrow_end <= contract.peer_offset(wide)
+    assert contract.peer_offset(wide) + contract.peer_bytes(
+        wide
+    ) <= contract.sent_offset(wide)
+    assert (
+        contract.sent_offset(wide) + 2 * contract.sent_half_bytes(wide)
+        == contract.peer_alloc_bytes()
+    )
+    for rows in range(1, wide + 1):
+        for num_blocks in (1, 8):
+            build = contract.KimiK3MoeTailBuild(
+                tokens=rows,
+                nblocks=num_blocks,
+                reset=False,
+                eps=EPS,
+                out_eps=EPS,
+                ln_eps=EPS,
+                next_mix=True,
+                mix_eps=EPS,
+            )
+            layout = contract.scratch_layout(build)
+            assert sum(layout["xrow"]) <= contract.tag_offset(rows)
+            assert sum(layout["mixrdy"]) <= contract.scratch_alloc_bytes()

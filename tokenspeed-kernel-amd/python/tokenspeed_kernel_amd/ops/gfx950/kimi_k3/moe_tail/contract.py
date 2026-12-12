@@ -26,7 +26,7 @@
 """Byte layouts and build settings of the Kimi-K3 MoE layer tail.
 
 The tail runs at Kimi-K3.1's TP8 sizes: hidden size 7168, latent size 3584,
-at most eight rows. Its stages hand off through two byte-addressed buffers:
+at most sixteen rows. Its stages hand off through two byte-addressed buffers:
 
 - a per-rank uncached scratch (:func:`scratch_layout`), for handoffs between
   the workgroups of one rank;
@@ -35,6 +35,11 @@ at most eight rows. Its stages hand off through two byte-addressed buffers:
   (:func:`peer_layout`), the stop flags (:func:`flags_offset`) and the
   four-byte exchange words of the reductions across ranks
   (:func:`sent_layout`).
+
+A launch of at most eight rows (one request's verify rows) uses the
+one-request layouts; a launch of more rows (several requests') uses tagged
+halves, exchange words and tagged rows of its own, past them, sized for
+sixteen rows. Every launch shares the stop flags.
 
 This module imports no GPU libraries at import time.
 
@@ -55,7 +60,11 @@ if TYPE_CHECKING:
 HIDDEN = 7168
 LATENT = 3584
 TP = 8
-MAX_ROWS = 8
+# Up to 16 rows: one request's verify rows (6-8) or two requests' in one
+# launch.
+MAX_ROWS = 16
+# A launch of at most this many rows keeps the one-request layouts.
+NARROW_ROWS = 8
 EXPERTS = 896
 # This rank's widths at TP8: the attention output (96 heads of 128), the
 # routed experts' intermediate (3072) and the shared expert's (6144).
@@ -65,11 +74,13 @@ SHARED = 6144 // TP
 # The routed experts' MXFP4 weight arrangement the tail reads (the N16
 # layout of the regular MoE kernels).
 EXPERT_LAYOUT = "n16"
-# The tagged post-attention-norm rows start at this scratch offset; the next
-# layer's mix rows and their ready words follow them. It lies past every other
-# scratch region of every build (checked in scratch_layout), so every build
-# shares one scratch layout and one allocation size.
+# The tagged post-attention-norm rows of a launch of at most NARROW_ROWS rows
+# start at this scratch offset, those of a wider launch at WIDE_TAG_OFFSET;
+# the next layer's mix rows and their ready words follow them. Each lies past
+# every other scratch region of the builds it serves (checked in
+# scratch_layout).
 TAG_OFFSET = 0xC1000
+WIDE_TAG_OFFSET = 0x180000
 
 
 @dataclass(frozen=True)
@@ -109,7 +120,9 @@ class KimiK3MoeTailBuild:
 
     def __post_init__(self):
         if not 1 <= self.tokens <= MAX_ROWS or not 1 <= self.nblocks <= 8:
-            raise ValueError("The MoE tail takes 1-8 rows and 1-8 residual blocks")
+            raise ValueError(
+                f"The MoE tail takes 1-{MAX_ROWS} rows and 1-8 residual blocks"
+            )
         if (self.mix_eps is not None) != self.next_mix:
             raise ValueError("mix_eps is the next layer's mix's, given exactly with it")
         if self.gated_norm and not gated_norm_rows(self.tokens):
@@ -181,6 +194,16 @@ def _expert_scratch(s: int) -> dict[str, tuple[int, int]]:
     return result
 
 
+def layout_rows(tokens: int) -> int:
+    """Return the rows the shared layouts of a ``tokens``-row launch hold."""
+    return NARROW_ROWS if tokens <= NARROW_ROWS else MAX_ROWS
+
+
+def tag_offset(tokens: int) -> int:
+    """Return the scratch offset of a ``tokens``-row launch's tagged rows."""
+    return TAG_OFFSET if tokens <= NARROW_ROWS else WIDE_TAG_OFFSET
+
+
 def scratch_layout(key: KimiK3MoeTailBuild) -> dict[str, tuple[int, int]]:
     """Return the scratch regions as name -> (byte offset, byte size)."""
     result = _oproj_scratch(key.tokens, key.nblocks)
@@ -190,9 +213,11 @@ def scratch_layout(key: KimiK3MoeTailBuild) -> dict[str, tuple[int, int]]:
     end = max(offset + size for offset, size in result.values())
     # The post-attention-norm rows (BF16).
     result["xrow"] = (_align(end, 16), key.tokens * HIDDEN * 2)
-    assert sum(result["xrow"]) <= TAG_OFFSET, "scratch regions overlap the tagged rows"
+    assert sum(result["xrow"]) <= tag_offset(
+        key.tokens
+    ), "scratch regions overlap the tagged rows"
     if key.next_mix:
-        result.update(mix_scratch_layout())
+        result.update(mix_scratch_layout(key.tokens))
     return result
 
 
@@ -225,11 +250,20 @@ def peer_bytes(s: int) -> int:
 
 
 def flags_offset() -> int:
-    """Return the offset of the eight per-rank stop flags in the peer buffer."""
-    return peer_bytes(MAX_ROWS)
+    """Return the offset of the eight per-rank stop flags in the peer buffer,
+    which every launch shares."""
+    return peer_bytes(NARROW_ROWS)
 
 
-def sent_layout() -> dict[str, tuple[int, int]]:
+def peer_offset(tokens: int = 1) -> int:
+    """Return the offset of a ``tokens``-row launch's tagged halves in the peer
+    buffer: 0 within NARROW_ROWS rows, else past the one-request regions."""
+    if tokens <= NARROW_ROWS:
+        return 0
+    return _align(sent_offset() + 2 * sent_half_bytes(), 4096)
+
+
+def sent_layout(tokens: int = 1) -> dict[str, tuple[int, int]]:
     """Return one parity half of the four-byte exchange words.
 
     Each is two BF16 values a rank sends to every peer: ``ars`` the attention
@@ -239,41 +273,49 @@ def sent_layout() -> dict[str, tuple[int, int]]:
     """
     result, offset = {}, 0
     for name, width in (("ars", HIDDEN), ("latrs", LATENT), ("finals", HIDDEN)):
-        size = TP * MAX_ROWS * width // 2 * 4
+        size = TP * layout_rows(tokens) * width // 2 * 4
         result[name] = (offset, size)
         offset += _align(size, 256)
     return result
 
 
-def sent_half_bytes() -> int:
-    return max(offset + size for offset, size in sent_layout().values())
+def sent_half_bytes(tokens: int = 1) -> int:
+    return max(offset + size for offset, size in sent_layout(tokens).values())
 
 
-def sent_offset() -> int:
-    """Return the offset of the exchange words in the peer buffer."""
-    return _align(flags_offset() + 256, 4096)
+def sent_offset(tokens: int = 1) -> int:
+    """Return the offset of a ``tokens``-row launch's exchange words in the
+    peer buffer."""
+    if tokens <= NARROW_ROWS:
+        return _align(flags_offset() + 256, 4096)
+    return _align(peer_offset(tokens) + peer_bytes(MAX_ROWS), 4096)
 
 
 def peer_alloc_bytes() -> int:
     """Return the bytes of each rank's peer buffer."""
-    return sent_offset() + 2 * sent_half_bytes()
+    return sent_offset(MAX_ROWS) + 2 * sent_half_bytes(MAX_ROWS)
 
 
-def mix_scratch_layout() -> dict[str, tuple[int, int]]:
+def mix_scratch_layout(tokens: int = 1) -> dict[str, tuple[int, int]]:
     """Return the next-layer mix's scratch regions, after the tagged rows.
 
     ``mixrow`` holds the layer's output rows and ``mixrdy`` their ready
     words. Only this rank reads them, after the layer's own launch wrote
     them, so launches in stream order reuse them.
     """
-    base = TAG_OFFSET + MAX_ROWS * HIDDEN // 2 * 8
-    row_bytes = MAX_ROWS * HIDDEN * 2
+    rows = layout_rows(tokens)
+    base = tag_offset(tokens) + rows * HIDDEN // 2 * 8
+    row_bytes = rows * HIDDEN * 2
     return {"mixrow": (base, row_bytes), "mixrdy": (base + row_bytes, 512)}
 
 
 def scratch_alloc_bytes() -> int:
     """Return the bytes of each rank's scratch, for every build."""
-    return max(offset + size for offset, size in mix_scratch_layout().values())
+    return max(
+        offset + size
+        for tokens in (NARROW_ROWS, MAX_ROWS)
+        for offset, size in mix_scratch_layout(tokens).values()
+    )
 
 
 def init_peer_bytes(peer_bytes: torch.Tensor) -> None:
@@ -297,4 +339,6 @@ def init_peer_bytes(peer_bytes: torch.Tensor) -> None:
             f"{peer_alloc_bytes()}"
         )
     peer_bytes.zero_()
-    peer_bytes[sent_offset() : peer_alloc_bytes()].fill_(0xFF)
+    for tokens in (NARROW_ROWS, MAX_ROWS):
+        start = sent_offset(tokens)
+        peer_bytes[start : start + 2 * sent_half_bytes(tokens)].fill_(0xFF)

@@ -60,6 +60,7 @@ import re
 from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -100,6 +101,7 @@ from tokenspeed_kernel.ops.model.kimi_k3 import (
     kimi_k3_moe_tail,
     kimi_k3_moe_tail_applies_attn_norm,
     kimi_k3_moe_tail_expert_layout,
+    kimi_k3_moe_tail_rows,
     pack_kimi_k3_moe_tail_layer,
     prepare_kimi_k3_moe_tail,
 )
@@ -4345,17 +4347,24 @@ class _MoeTailBinding:
             projection serves.
         next_layer: The next layer when the tail also writes its attention
             input, which it then reads instead of mixing; else None.
+        rows: The decode row counts the tail runs: one request's
+            (``_decode_verify_width``), and several requests' where the
+            kernel takes them (up to 16 rows) and the next layer mixes its
+            input alike.
     """
 
     layer: KimiK3MoeTailLayer
     projection_weight: torch.Tensor | None
     next_layer: "KimiLinearDecoderLayer | None"
+    rows: frozenset[int] = frozenset()
 
     def serves(self, rows: int, ctx: "ForwardContext") -> bool:
         """Whether this forward runs the tail: a decode step of the tail's
         rows. Every rank of the group decides alike, so every rank launches
         the same layers' tails."""
-        return ctx.forward_mode.is_decode() and rows == self.layer.tail.shape.rows
+        return ctx.forward_mode.is_decode() and (
+            rows == self.layer.tail.shape.rows or rows in self.rows
+        )
 
 
 class KimiLinearDecoderLayer(nn.Module):
@@ -6269,6 +6278,19 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 next_layer=next_layer,
             )
             starts_step = False
+        # Several requests' rows run the tail only where every layer's
+        # next-layer mix is the one its tail was packed for: at those rows
+        # the next layer must mix its input alike.
+        rows = {shape.rows} | {
+            extra
+            for extra in kimi_k3_moe_tail_rows(moe_layers[0][1].moe_tail.layer)
+            if all(
+                self._moe_tail_next_layer(layer, extra) is layer.moe_tail.next_layer
+                for _, layer in moe_layers
+            )
+        }
+        for _, layer in moe_layers:
+            layer.moe_tail = dataclass_replace(layer.moe_tail, rows=frozenset(rows))
         return True
 
     def _moe_tail_next_layer(

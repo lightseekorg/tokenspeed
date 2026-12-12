@@ -127,6 +127,29 @@ def test_only_decode_steps_of_the_tail_rows_run_it(mode, rows, serves):
     assert binding.serves(rows, ctx) is serves
 
 
+@pytest.mark.parametrize(
+    "mode,rows,serves",
+    [
+        (ForwardMode.DECODE, 8, True),
+        (ForwardMode.DECODE, 16, True),
+        (ForwardMode.DECODE, 24, False),
+        (ForwardMode.EXTEND, 16, False),
+    ],
+    ids=["verify", "two-requests", "three-requests", "prefill"],
+)
+def test_a_tail_bound_for_two_requests_runs_their_decode_steps(mode, rows, serves):
+    # The tail binds its rows and their multiples up to 16.
+    tail = SimpleNamespace(shape=SimpleNamespace(rows=8))
+    binding = kimi_k3._MoeTailBinding(
+        layer=SimpleNamespace(tail=tail),
+        projection_weight=None,
+        next_layer=None,
+        rows=frozenset({8, 16}),
+    )
+    ctx = SimpleNamespace(forward_mode=mode)
+    assert binding.serves(rows, ctx) is serves
+
+
 def _layer(*, attention=torch.bfloat16, gated=True, dense=torch.bfloat16):
     # Only the dtypes and the split/gate state matter here; the weights' sizes
     # do not, and real layers need checkpoint weights and process groups.
