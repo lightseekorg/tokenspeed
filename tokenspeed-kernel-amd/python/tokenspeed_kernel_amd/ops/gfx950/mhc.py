@@ -2762,7 +2762,9 @@ def gluon_mhc_boundary_gfx950(
             amax = gl.maximum(gl.max(gl.abs(outf), axis=3), 1.0e-4)
             bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
             exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
-            inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+            # 1 / 2 ** (exponent - 127) is exact: its exponent field is
+            # 254 - exponent.
+            inverse = ((254 - exponent) << 23).to(gl.float32, bitcast=True)
             quantized = (outf * inverse[:, :, :, None]).to(gl.float8e4nv)
             cdna4.buffer_store(quantized, codes, offsets, mask=x_live)
             s_c = gl.arange(0, NCP, layout=gl.SliceLayout(1, gl.SliceLayout(2, S3)))
