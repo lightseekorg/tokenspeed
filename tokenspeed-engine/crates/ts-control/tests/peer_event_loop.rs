@@ -44,7 +44,7 @@ use ts_control::{
         LoopError, Ranks, Subsystems,
     },
     ingress::{Admission, IngressLimits, LogprobServability},
-    output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput},
+    output::{ForwardResult, OutputProcessor, RequestLogConfig, Role, StreamedOutput},
     peer::{
         geometry::{DeviceField, HostGroup, HostPool, RankGeometry},
         landing::Timeouts,
@@ -590,9 +590,9 @@ fn spawn_rank(
                 Role::Plain
             },
             false,
-            FinishLog {
-                enabled: false,
-                request_stats: false,
+            RequestLogConfig {
+                is_reporting_rank: false,
+                include_finish_stats: false,
             },
             false,
             None,
