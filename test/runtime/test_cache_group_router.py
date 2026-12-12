@@ -44,6 +44,9 @@ from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableStacks,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
+    TreeVerifyInputs,
+)
 from tokenspeed.runtime.layers.attention.backends.paged.write_locations import (
     decode_write_locations,
     extend_write_locations,
@@ -1168,6 +1171,35 @@ class TestCacheGroupRouterTest:
             save_kv_cache=False,
         )
         assert (leaves[FULL].calls[-1][2].tolist()) == ([39])
+
+    def test_a_narrower_tree_verify_writes_its_windows_first_slots(self):
+        """One request verifying the first rows of its tree window (the
+        EAGLE-Harness verify width buckets) writes those rows' window slots;
+        without a bound tree the rows must cover the window."""
+        router, _ = self._router(spec=4)
+        refresh = dict(forward_mode=ForwardMode.DECODE, block_tables=self._tables(bs=1))
+        router.refresh_decode_metadata(
+            1,
+            1,
+            torch.arange(1, dtype=torch.int32),
+            torch.tensor([9], dtype=torch.int32),
+            **refresh,
+        )
+        with pytest.raises(ValueError, match="4 decode write slots for 2 rows"):
+            router.padded_write_locations(_layer(FULL), ForwardMode.DECODE, 2)
+        router.bind_tree_verify(
+            TreeVerifyInputs(
+                torch.zeros(16, dtype=torch.int64),
+                4,
+                torch.zeros((4, 4), dtype=torch.int32),
+            )
+        )
+        window = router.write_locations(_layer(FULL), ForwardMode.DECODE)
+        # Positions 5..8: page 6 slots 1..3, then the unmapped page (dummy 0).
+        assert window.tolist() == [25, 26, 27, 0]
+        narrow = router.padded_write_locations(_layer(FULL), ForwardMode.DECODE, 2)
+        assert narrow.tolist() == [25, 26]
+        assert narrow.data_ptr() == window.data_ptr()
 
     def test_a_graph_padded_mixed_round_records_the_persistent_buffer(self):
         router, _ = self._router(spec=1)

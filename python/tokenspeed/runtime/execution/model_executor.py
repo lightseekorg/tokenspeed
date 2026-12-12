@@ -2384,6 +2384,7 @@ class ModelExecutor:
         else:
             with self.drafter.target_forward_context(ctx):
                 logits_output = self._run_target_forward(ctx)
+            logits_output = self.drafter.target_forward_outputs(ctx, logits_output)
 
         if self.config.pp_size > 1 and not self._pp_is_last_stage:
             # Mid-pipeline stage: the model returned the boundary bundle, not
@@ -3708,6 +3709,8 @@ class ModelExecutor:
             self.runtime_states.write_remote_spec_candidate_ids(
                 req_pool_idx, candidate_ids
             )
+        if self.drafter is not None:
+            self.drafter.on_remote_spec_candidates_landed(req_pool_idx)
 
     @property
     def draft_field_writer(self):

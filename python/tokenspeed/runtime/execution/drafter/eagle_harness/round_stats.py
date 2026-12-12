@@ -35,8 +35,10 @@ class RoundStats:
     1, 2, 4, ..., 512), by verify width where the width table decides the
     round (``w<W>``), else ``rule`` (the confidence rule; its width stays on
     the device); rounds drafted after a prefill forward also count under
-    ``prefill``. Every ``interval`` rounds ``record`` returns a log line, so
-    a window's counts are the difference of the lines at its ends.
+    ``prefill``; and one request's verify forwards by the round's
+    ``verify_num`` and the verify width it ran at (``record_verify``). Every
+    ``interval`` rounds ``record`` returns a log line, so a window's counts
+    are the difference of the lines at its ends.
 
     Args:
         interval: Rounds between log lines.
@@ -49,6 +51,8 @@ class RoundStats:
         self.rounds = 0
         # Bucket -> kind -> [rounds, requests].
         self.counts: dict[int, dict[str, list[int]]] = {}
+        # (verify_num, verify width) -> verify forwards.
+        self.verify_counts: dict[tuple[int, int], int] = {}
 
     @staticmethod
     def bucket(bs: int) -> int:
@@ -69,13 +73,27 @@ class RoundStats:
         self.rounds += 1
         return self.line() if self.rounds % self.interval == 0 else None
 
+    def record_verify(self, verify_num: int, width: int) -> None:
+        """Book a verify forward of a ``verify_num``-node tree at ``width`` rows."""
+        key = (verify_num, width)
+        self.verify_counts[key] = self.verify_counts.get(key, 0) + 1
+
     def line(self) -> str:
-        """``EAGLE-Harness rounds <total>: bs<=<bucket> <kind> <rounds>r/<requests>q ...``"""
+        """``EAGLE-Harness rounds <total>: bs<=<bucket> <kind> <rounds>r/<requests>q
+        ...[; verify <verify_num>@w<width> <forwards> ...]``"""
         buckets = []
         for bucket in sorted(self.counts):
             kinds = self.counts[bucket]
             buckets.append(
                 f"bs<={bucket} "
                 + " ".join(f"{k} {r}r/{q}q" for k, (r, q) in sorted(kinds.items()))
+            )
+        if self.verify_counts:
+            buckets.append(
+                "verify "
+                + " ".join(
+                    f"{num}@w{width} {count}"
+                    for (num, width), count in sorted(self.verify_counts.items())
+                )
             )
         return f"EAGLE-Harness rounds {self.rounds}: " + "; ".join(buckets)
