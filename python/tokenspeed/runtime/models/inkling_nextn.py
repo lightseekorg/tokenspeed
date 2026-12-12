@@ -376,7 +376,9 @@ class InklingForConditionalGenerationNextN(nn.Module):
             )
         if dropped:
             logger.warning(
-                f"Inkling NextN load_weights dropped {len(dropped)} tensors (first: {dropped[:8]})"
+                "Inkling NextN load_weights dropped %d tensors (first: %s)",
+                len(dropped),
+                dropped[:8],
             )
         return loaded
 

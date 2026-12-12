@@ -274,7 +274,7 @@ def main(argv: list[str] | None = None) -> None:
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stop.set())
     server = serve_engram_group_store(hostname, port)
-    logger.info(f"Serving the Engram group store at {args.serve} until stopped")
+    logger.info("Serving the Engram group store at %s until stopped", args.serve)
     # Members use the store until every one of them has loaded its shards.
     stop.wait()
     del server

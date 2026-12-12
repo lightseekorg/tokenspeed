@@ -242,7 +242,7 @@ class CacheMemoryPlan:
         )
         return (self.num_lcm_blocks + 1) * per_parent
 
-    def narrow_to_layers(self, first_layer: int, last_layer: int) -> "CacheMemoryPlan":
+    def narrow_to_layers(self, first_layer: int, last_layer: int) -> CacheMemoryPlan:
         """Physically drop layers outside ``[first_layer, last_layer)``.
 
         For pipeline parallelism: a stage only writes/reads its own layers'
@@ -691,7 +691,7 @@ def _solve_packing(fields):
 
     # ratio[g] = (num, den) expressing K_g as a multiple of its component root.
     root = {group_id: group_id for group_id in groups}
-    ratio = {group_id: (1, 1) for group_id in groups}
+    ratio = dict.fromkeys(groups, (1, 1))
 
     def resolve(group_id):
         num, den = 1, 1

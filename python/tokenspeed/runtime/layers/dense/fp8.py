@@ -22,7 +22,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -97,13 +96,15 @@ class Fp8LinearMethod(LinearMethodBase):
                 self.quant_config.weight_block_size[1],
             )
             # Required by row parallel
-            if input_size > input_size_per_partition:
-                if input_size_per_partition % block_k != 0:
-                    raise ValueError(
-                        f"Weight input_size_per_partition = "
-                        f"{input_size_per_partition} is not divisible by "
-                        f"weight quantization block_k = {block_k}."
-                    )
+            if (
+                input_size > input_size_per_partition
+                and input_size_per_partition % block_k != 0
+            ):
+                raise ValueError(
+                    f"Weight input_size_per_partition = "
+                    f"{input_size_per_partition} is not divisible by "
+                    f"weight quantization block_k = {block_k}."
+                )
             # Required by column parallel or enabling merged weights
             if (
                 output_size > output_size_per_partition
@@ -149,11 +150,13 @@ class Fp8LinearMethod(LinearMethodBase):
                         raise ValueError(
                             "Block FP8 requires dynamic activation quantization."
                         )
-                elif hasattr(self.quant_config, "linear_activation_scheme"):
-                    if self.quant_config.linear_activation_scheme != "dynamic":
-                        raise ValueError(
-                            "Block FP8 requires dynamic linear activation quantization."
-                        )
+                elif (
+                    hasattr(self.quant_config, "linear_activation_scheme")
+                    and self.quant_config.linear_activation_scheme != "dynamic"
+                ):
+                    raise ValueError(
+                        "Block FP8 requires dynamic linear activation quantization."
+                    )
                 scale_dtype = self.quant_config.weight_scale_dtype
                 scale = BlockQuantScaleParameter(
                     data=torch.empty(

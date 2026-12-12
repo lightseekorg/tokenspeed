@@ -233,6 +233,7 @@ class RowWindows:
             for activation_batch, output_batch in zip(
                 _share_windows(activation, rows, begin, end),
                 _share_windows(out, rows, begin, end),
+                strict=True,
             ):
                 batched_weight = weight.t().expand(activation_batch.shape[0], -1, -1)
                 # Bypasses the registry for one batched GEMM per view; its bits are the registry mm's where neither splits K.
@@ -364,7 +365,7 @@ class K3AttnComm:
             if self.cute_ar is not None
             else "not armed; the existing backends serve every M"
         )
-        logger.info(f"Kimi K3 attention reduce: {attention_reduce_backend}")
+        logger.info("Kimi K3 attention reduce: %s", attention_reduce_backend)
 
     def prepare_staged_projection(self, max_num_tokens: int) -> bool:
         """Reserve the multimem buffer a wide o-projection writes its partial into.
@@ -389,7 +390,8 @@ class K3AttnComm:
             return False
         K3AttnComm.staged_projection = (group.group_name, max_num_tokens)
         logger.info(
-            f"K3 o-projection multimem staging prepared through M={max_num_tokens}"
+            "K3 o-projection multimem staging prepared through M=%d",
+            max_num_tokens,
         )
         return True
 
@@ -425,7 +427,7 @@ class K3AttnComm:
                     global_server_args_dict["distributed_timeout_seconds"]
                 ),
             )
-        logger.info(f"K3 AttnRes row junctions prepared through M={staged[1]}")
+        logger.info("K3 AttnRes row junctions prepared through M=%d", staged[1])
         return True
 
     @classmethod
@@ -453,7 +455,7 @@ class K3AttnComm:
         rows = partial.shape[0]
         if (
             junction is None
-            or not _MULTIMEM_AR_MIN_TOKENS < rows
+            or not rows > _MULTIMEM_AR_MIN_TOKENS
             or eps != out_norm_eps
             or not junction.serves(partial, num_sources)
         ):
@@ -614,10 +616,10 @@ class K3AttnComm:
         )
         dist.all_reduce(supported, op=dist.ReduceOp.MIN, group=group)
         if supported.item() == 0:
-            logger.info(f"K3 AttnRes junctions not armed: {error}")
+            logger.info("K3 AttnRes junctions not armed: %s", error)
             return False
         K3AttnComm.attnres_junction = AttnResJunction(group, max_rows, self.hidden_size)
-        logger.info(f"K3 AttnRes junctions prepared through M={max_rows}")
+        logger.info("K3 AttnRes junctions prepared through M=%d", max_rows)
         return True
 
     def _attnres_junction_eligible(self) -> bool:
@@ -1006,7 +1008,7 @@ class K3AttnComm:
         if (
             prefix_sum is not None
             and self.attn_ar_fusion_ok
-            and 0 < num_tokens
+            and num_tokens > 0
             and num_tokens <= global_server_args_dict["comm_fusion_max_num_tokens"]
         ):
             if combine is not None:
@@ -1251,7 +1253,7 @@ class K3MoeTailComm:
                 raise RuntimeError("K3 MoE tail requires Multimem all-reduce")
             K3MoeTailComm._multimem_group_name = group.group_name
         K3MoeTailComm._stage2_capacity = max_num_tokens
-        logger.info(f"K3 MoE tail workspaces prepared through M={max_num_tokens}")
+        logger.info("K3 MoE tail workspaces prepared through M=%d", max_num_tokens)
         return True
 
     def shared_rs(self, shared_partial: torch.Tensor) -> torch.Tensor:

@@ -287,14 +287,14 @@ class ScalarType:
     def int_(cls, size_bits: int, bias: int | None) -> "ScalarType":
         "Create a signed integer scalar type (size_bits includes sign-bit)."
         ret = cls(0, size_bits - 1, True, bias if bias else 0)
-        ret.id  # noqa B018: make sure the id is cached
+        _ = ret.id  # Ensure the id is cached.
         return ret
 
     @classmethod
     def uint(cls, size_bits: int, bias: int | None) -> "ScalarType":
         """Create a unsigned integer scalar type."""
         ret = cls(0, size_bits, False, bias if bias else 0)
-        ret.id  # noqa B018: make sure the id is cached
+        _ = ret.id  # Ensure the id is cached.
         return ret
 
     @classmethod
@@ -305,7 +305,7 @@ class ScalarType:
         """
         assert mantissa > 0 and exponent > 0
         ret = cls(exponent, mantissa, True, 0)
-        ret.id  # noqa B018: make sure the id is cached
+        _ = ret.id  # Ensure the id is cached.
         return ret
 
     @classmethod
@@ -322,7 +322,7 @@ class ScalarType:
             "follow IEEE 754 conventions"
         )
         ret = cls(exponent, mantissa, True, 0, finite_values_only, nan_repr)
-        ret.id  # noqa B018: make sure the id is cached
+        _ = ret.id  # Ensure the id is cached.
         return ret
 
     @classmethod

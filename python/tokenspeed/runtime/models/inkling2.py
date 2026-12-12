@@ -926,14 +926,17 @@ class Inkling2ForConditionalGeneration(BaseCausalLM):
                     "grid token counts"
                 )
             previous_end = end
-        if item.encoded is not None:
-            if item.encoded.dtype != torch.bfloat16 or item.encoded.shape != (
+        if item.encoded is not None and (
+            item.encoded.dtype != torch.bfloat16
+            or item.encoded.shape
+            != (
                 sum(counts),
                 self.text_config.hidden_size,
-            ):
-                raise ValueError(
-                    "Encoded image rows must be BF16 and match grid token count and text width"
-                )
+            )
+        ):
+            raise ValueError(
+                "Encoded image rows must be BF16 and match grid token count and text width"
+            )
 
     def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
         """Encode native patches in item/grid order with one output row per patch."""
@@ -996,7 +999,8 @@ class Inkling2ForConditionalGeneration(BaseCausalLM):
                     ranges.extend(item.offsets)
                 ordered = sorted(ranges)
                 if any(
-                    right[0] <= left[1] for left, right in zip(ordered, ordered[1:])
+                    right[0] <= left[1]
+                    for left, right in zip(ordered, ordered[1:], strict=False)
                 ):
                     raise ValueError(
                         "Image offset ranges must not overlap across items"

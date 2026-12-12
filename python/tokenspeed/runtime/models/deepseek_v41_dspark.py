@@ -668,9 +668,9 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
                     # The context write's merged projection loads the same
                     # shard as this stage's own wq_a_wkv.
                     yield f"context_wkv.{stage}.{wkv[1]}", tensor
-                if stage == 0 and suffix.startswith(("main_proj.", "main_norm.")):
-                    name = suffix
-                elif stage == self.model.num_stages - 1 and suffix == "norm.weight":
+                if (stage == 0 and suffix.startswith(("main_proj.", "main_norm."))) or (
+                    stage == self.model.num_stages - 1 and suffix == "norm.weight"
+                ):
                     name = suffix
                 elif stage == self.model.num_stages - 1 and suffix in (
                     "markov_head.embed.weight",

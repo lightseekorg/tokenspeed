@@ -146,7 +146,7 @@ class MuseSparkAudioTower(nn.Module):
             raise ValueError("audio patch sizes must multiply to the samples per token")
         input_size = AUDIO_INPUT_CHANNELS
         layers = []
-        for patch, width, depth in zip(patch_sizes, hidden_sizes, depths):
+        for patch, width, depth in zip(patch_sizes, hidden_sizes, depths, strict=True):
             layers.append(
                 MuseSparkAudioLayer(
                     patch=patch,

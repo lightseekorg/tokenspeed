@@ -22,7 +22,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-
 from typing import TYPE_CHECKING
 
 import torch
@@ -221,9 +220,7 @@ class LinearBase(torch.nn.Module):
             # honors the checkpoint's ignored layers, and refuses unsupported
             # combinations such as a quantized MLA kv_b_proj.
             self.quant_method = quant_config.get_quant_method(self, prefix)
-        elif isinstance(quant_config, ModelOptMixedConfig):
-            self.quant_method = quant_config.get_quant_method(self, prefix)
-        elif isinstance(quant_config, Fp8WeightOnlyConfig):
+        elif isinstance(quant_config, (ModelOptMixedConfig, Fp8WeightOnlyConfig)):
             self.quant_method = quant_config.get_quant_method(self, prefix)
         else:
             if isinstance(quant_config, Fp8Config):
@@ -1285,7 +1282,6 @@ class RowParallelLinear(LinearBase):
         param_data.copy_(loaded_weight)
 
     def weight_loader_v2(self, param: BaseWeightParameter, loaded_weight: torch.Tensor):
-
         # Special case for loading scales off disk, which often do not
         # have a shape (such as in the case of AutoFP8).
         if len(loaded_weight.shape) == 0:
@@ -1727,7 +1723,7 @@ def prepare_dp_linear_communication(
         for module in linears
     ]
     pools = {}
-    for module, spec in zip(linears, specs):
+    for module, spec in zip(linears, specs, strict=True):
         if module.projection_workspace is not None and (
             module.projection_workspace.spec != spec
             or module.projection_workspace.backend is not backend
@@ -1745,7 +1741,7 @@ def prepare_dp_linear_communication(
     for pool in pools.values():
         if not pool.frozen:
             pool.freeze()
-    for module, spec in zip(linears, specs):
+    for module, spec in zip(linears, specs, strict=True):
         if spec not in prepared:
             prepared[spec] = prepare_projection_collectives(
                 spec, backend, scratch_pool=pools[spec.device]

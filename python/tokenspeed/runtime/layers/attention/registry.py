@@ -497,14 +497,16 @@ def _apply_backend_overrides(
             )
     elif server_args.attention_backend == HYBRID_LINEAR_ATTN_BACKEND:
         logger.warning(
-            "Ignoring hybrid_linear_attn backend for non-hybrid model architectures="
-            f"{target.architectures!s}",
+            "Ignoring hybrid_linear_attn backend for non-hybrid model "
+            "architectures=%s",
+            target.architectures,
         )
         server_args.attention_backend = None
         if server_args.drafter_attention_backend == HYBRID_LINEAR_ATTN_BACKEND:
             logger.warning(
                 "Ignoring hybrid_linear_attn backend for non-hybrid model "
-                f"architectures={(draft.architectures if draft is not None else ())!s}",
+                "architectures=%s",
+                draft.architectures if draft is not None else (),
             )
             server_args.drafter_attention_backend = None
 
@@ -755,17 +757,17 @@ _CONFIG_CLS: dict[AttentionArch, type[SoftmaxAttnConfig]] = {
 # Architectures declaring a linear-attention component, registered like
 # _CONFIG_CLS. Whether a given checkpoint actually has linear layers is
 # decided by generate() (NextN drafts may carry none).
-_LINEAR_ATTN_CLS: dict[str, type[LinearAttnConfig]] = {
-    arch: LinearAttnConfig
-    for arch in (
+_LINEAR_ATTN_CLS: dict[str, type[LinearAttnConfig]] = dict.fromkeys(
+    (
         *_HYBRID_GDN_ARCHITECTURES,
         *_HYBRID_MLA_KDA_ARCHITECTURES,
         *_HYBRID_KIMI_DSA_KDA_ARCHITECTURES,
         # GLM NextN is one DSA layer. It reuses the target's mixed-layer
         # metadata but must not acquire a linear-attention component.
         *_HYBRID_DSA_KDA_TARGET_ARCHITECTURES,
-    )
-} | {arch: Mamba2Config for arch in _HYBRID_MAMBA2_ARCHITECTURES}
+    ),
+    LinearAttnConfig,
+) | dict.fromkeys(_HYBRID_MAMBA2_ARCHITECTURES, Mamba2Config)
 
 
 def _create_attn_config(
@@ -903,7 +905,8 @@ def _resolve_hybrid_full_backend_name(
         if name is not None:
             logger.warning(
                 "Qwen4-Exp QSA pins its sparse dispatch to the qsa backend; "
-                f"ignoring explicit attention backend {requested_name!r}",
+                "ignoring explicit attention backend %r",
+                requested_name,
             )
         return "qsa"
     if is_dsa and name is None:
@@ -1034,9 +1037,9 @@ def _create_hybrid_linear_attn_backend(
 
     if linear_attn is None or not pool.state_group_by_layer:
         logger.info(
-            f"Created hybrid_linear_attn backend: {len(full_attn_layers):d} full attn "
-            "layers, 0 linear "
+            "Created hybrid_linear_attn backend: %d full attn layers, 0 linear "
             "attn layers in this cache view (skipping linear backend)",
+            len(full_attn_layers),
         )
         backend = full_attn_backend
     else:
@@ -1045,9 +1048,10 @@ def _create_hybrid_linear_attn_backend(
             full_attn_backend, linear_attn_backend, full_attn_layers
         )
         logger.info(
-            f"Created hybrid_linear_attn backend: {len(full_attn_layers):d} full attn "
-            f"layers, {len(linear_attn.layer_ids):d} linear attn layers, "
-            f"{'LCM state fields'!s}",
+            "Created hybrid_linear_attn backend: %d full attn layers, "
+            "%d linear attn layers, LCM state fields",
+            len(full_attn_layers),
+            len(linear_attn.layer_ids),
         )
     if is_qwen4_exp(hf_config):
         from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
@@ -1615,12 +1619,18 @@ def create_attn_components(
     # A probe arena is not the served geometry; it must not read as one.
     logger.log(
         logging.DEBUG if probe_batch_rows is not None else logging.INFO,
-        f"Cache profile: parent_bytes={spec.memory_plan.lcm_block_bytes:d}, P="
-        f"{spec.memory_plan.prefix_granularity:d}, parents="
-        f"{spec.memory_plan.num_lcm_blocks:d}, token_capacity={spec.token_capacity:d}, "
-        f"layers={len(spec.layer_types):d} (draft {num_draft_cache_layers:d}), "
-        "groups="
-        f"{ {group.group_id: group.cache_blocks_per_lcm_block for group in spec.memory_plan.groups}!s}",
+        "Cache profile: parent_bytes=%d, P=%d, parents=%d, token_capacity=%d, "
+        "layers=%d (draft %d), groups=%s",
+        spec.memory_plan.lcm_block_bytes,
+        spec.memory_plan.prefix_granularity,
+        spec.memory_plan.num_lcm_blocks,
+        spec.token_capacity,
+        len(spec.layer_types),
+        num_draft_cache_layers,
+        {
+            group.group_id: group.cache_blocks_per_lcm_block
+            for group in spec.memory_plan.groups
+        },
     )
 
     # One model, one arena: the merged plan's single allocation, which every
@@ -1636,24 +1646,30 @@ def create_attn_components(
             )
     logger.log(
         logging.DEBUG if probe_batch_rows is not None else logging.INFO,
-        f"Cache resident: pp_rank={server_args.mapping.pp_rank}, "
-        f"window={layer_ownership.resident_cache_window}, "
-        f"parent_bytes={spec.memory_plan.arena_bytes // (spec.memory_plan.num_lcm_blocks + 1)}, "
-        f"parents={spec.memory_plan.num_lcm_blocks}, "
-        f"local_limit={cache_setup.local_parent_limit}, "
-        f"agreed_limit={cache_setup.agreed_parent_limit}, "
-        f"arena_bytes={spec.memory_plan.arena_bytes}, "
-        f"fixed_workspace_bytes={fixed_workspace_bytes}, "
-        f"budget_bytes={cache_budget_bytes}",
+        "Cache resident: pp_rank=%s, window=%s, parent_bytes=%d, parents=%d, "
+        "local_limit=%s, agreed_limit=%s, arena_bytes=%d, "
+        "fixed_workspace_bytes=%d, budget_bytes=%d",
+        server_args.mapping.pp_rank,
+        layer_ownership.resident_cache_window,
+        spec.memory_plan.arena_bytes // (spec.memory_plan.num_lcm_blocks + 1),
+        spec.memory_plan.num_lcm_blocks,
+        cache_setup.local_parent_limit,
+        cache_setup.agreed_parent_limit,
+        spec.memory_plan.arena_bytes,
+        fixed_workspace_bytes,
+        cache_budget_bytes,
     )
     layout_log_level = logging.DEBUG if probe_batch_rows is not None else logging.INFO
     if logger.isEnabledFor(layout_log_level):
         build = "probe" if probe_batch_rows is not None else "serving"
         logger.log(
             layout_log_level,
-            f"CacheRecipe {type(recipe).__name__} ({spec.family}): "
-            f"build={build}, pp_rank={server_args.mapping.pp_rank}\n"
-            f"{format_cache_layout(spec.memory_plan)}",
+            "CacheRecipe %s (%s): build=%s, pp_rank=%s\n%s",
+            type(recipe).__name__,
+            spec.family,
+            build,
+            server_args.mapping.pp_rank,
+            format_cache_layout(spec.memory_plan),
         )
     arena = create_cache_arena(
         spec,

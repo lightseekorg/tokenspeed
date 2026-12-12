@@ -96,7 +96,10 @@ def varlen_encoder_attention(
                 .squeeze(0)
                 .transpose(0, 1)
                 for qi, ki, vi in zip(
-                    q.split(lengths), k.split(lengths), v.split(lengths)
+                    q.split(lengths),
+                    k.split(lengths),
+                    v.split(lengths),
+                    strict=True,
                 )
             ]
         )
@@ -413,7 +416,7 @@ class Inkling2VisionEncoder(nn.Module):
         m, p = self.merge_size, self.patch_size
         pixels, positions, heights, widths = [], [], [], []
         for image, (_, height, width) in zip(
-            patches.split([h * w for _, h, w in grid]), grid
+            patches.split([h * w for _, h, w in grid]), grid, strict=True
         ):
             native = image.reshape(height, width, 3, m, p, m, p)
             native = native.permute(0, 3, 1, 5, 4, 6, 2).reshape(-1, p * p * 3)
@@ -456,7 +459,7 @@ class Inkling2VisionEncoder(nn.Module):
                 .reshape(h, m, w, m, width)
                 .permute(0, 2, 1, 3, 4)
                 .reshape(h * w, m * m * width)
-                for image, (_, h, w) in zip(hidden.split(lengths), grid)
+                for image, (_, h, w) in zip(hidden.split(lengths), grid, strict=True)
             ]
         )
 

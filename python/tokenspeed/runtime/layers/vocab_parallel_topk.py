@@ -116,16 +116,18 @@ class VocabParallelTopK:
         num_org = int(shard.num_org_elements)
         if not vocab_topk_merge_supports(self.tp_size, self.top_k):
             logger.info(
-                f"Vocab-parallel top-k disabled: no one-launch merge of "
-                f"{self.tp_size:d} ranks x top-{self.top_k:d}.",
+                "Vocab-parallel top-k disabled: no one-launch merge of "
+                "%d ranks x top-%d.",
+                self.tp_size,
+                self.top_k,
             )
             return
         if self.vocab_size > _MAX_EXACT_ID:
             logger.info(
-                f"Vocab-parallel top-k disabled: a token id in a {self.vocab_size:d}"
-                "-token "
+                "Vocab-parallel top-k disabled: a token id in a %d-token "
                 "vocabulary is not exact in the fp32 the packed all-gather "
                 "carries it in.",
+                self.vocab_size,
             )
             return
         if (
@@ -135,10 +137,10 @@ class VocabParallelTopK:
             or int(shard.org_vocab_start_index) != num_org * tp_rank
         ):
             logger.info(
-                f"Vocab-parallel top-k disabled: this {self.tp_size:d}-way vocabulary "
-                "shard "
+                "Vocab-parallel top-k disabled: this %d-way vocabulary shard "
                 "is padded or carries added tokens, so a shard-local index is "
                 "not a global token id.",
+                self.tp_size,
             )
             return
         self._enabled = True

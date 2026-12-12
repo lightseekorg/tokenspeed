@@ -390,7 +390,7 @@ class DeepseekV41Recipe(CacheRecipe):
         # two int32 [rows, blocks] candidate maps.
         has_reindex = any(
             source >= 0 and source != owner
-            for owner, source in zip(spec.kv_owners, spec.index_sources)
+            for owner, source in zip(spec.kv_owners, spec.index_sources, strict=True)
         )
         sparse_scores = (
             (local_queries if prefills else decode_rows)

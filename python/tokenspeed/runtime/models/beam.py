@@ -275,7 +275,7 @@ class BeamRMSNorm(RMSNorm):
 
     def _forward_token_fp8(
         self,
-        consumer: "BeamAttention | BeamMLP",
+        consumer: BeamAttention | BeamMLP,
         x: torch.Tensor,
         residual: torch.Tensor | None,
         x_scale: float | None,
@@ -1045,11 +1045,17 @@ class BeamVendorMoE(BeamMoE):
             self.topk.topk_config.routed_scaling_factor = None
         if layer_id == config.mlp_layer_types.index("sparse"):
             logger.info(
-                f"Beam finalized MoE rank {mapping.rank}/{mapping.world_size}: "
-                f"routing={'kernel' if self.kernel_routing else 'beam'} "
-                f"apply={experts.plan['apply_kernel_name']} "
-                f"ep_size={experts.ep_size} ep_rank={experts.ep_rank} "
-                f"local_experts={experts.num_local_experts}/{experts.num_experts}"
+                "Beam finalized MoE rank %d/%d: "
+                "routing=%s apply=%s ep_size=%d ep_rank=%d "
+                "local_experts=%d/%d",
+                mapping.rank,
+                mapping.world_size,
+                "kernel" if self.kernel_routing else "beam",
+                experts.plan["apply_kernel_name"],
+                experts.ep_size,
+                experts.ep_rank,
+                experts.num_local_experts,
+                experts.num_experts,
             )
 
     def forward(

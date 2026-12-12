@@ -185,7 +185,7 @@ class AttentionResidual(nn.Module):
             *((row, 1) for row in self.mlp_rows),
         ]
         with torch.no_grad():
-            for query, (row, count) in zip(queries, rows):
+            for query, (row, count) in zip(queries, rows, strict=True):
                 self.score_weights[row : row + count].copy_(
                     query.float().view(count, -1) * scale
                 )
@@ -329,14 +329,14 @@ class AttentionResidualState:
         Without ``norms`` the FP32 mixtures are returned unnormalized."""
         row, count = rows
         weights = self.attn_res.score_weights[row : row + count]
-        mix_args = dict(
-            candidate_out=candidate_out,
-            normalize_values=self.attn_res.normalize_values,
-            eps=self.eps,
-            norm_weights=norm_gains,
-            norm_eps=self.eps if norms is None else norms[0].eps,
-            output_dtype=torch.float32 if norm_gains is None else torch.bfloat16,
-        )
+        mix_args = {
+            "candidate_out": candidate_out,
+            "normalize_values": self.attn_res.normalize_values,
+            "eps": self.eps,
+            "norm_weights": norm_gains,
+            "norm_eps": self.eps if norms is None else norms[0].eps,
+            "output_dtype": torch.float32 if norm_gains is None else torch.bfloat16,
+        }
         if self.sweep_sets:
             first, last = self.attn_res.set_rows[num_blocks - 1]
             if self.set_blocks != num_blocks:
@@ -374,7 +374,9 @@ class AttentionResidualState:
             shared.barrier()
             mixed = shared.local(shape)
         if norm_gains is None and norms is not None:
-            return tuple(norm(x) for norm, x in zip(norms, mixed.unbind(0)))
+            return tuple(
+                norm(x) for norm, x in zip(norms, mixed.unbind(0), strict=True)
+            )
         return tuple(mixed.unbind(0))
 
     def attention_input(

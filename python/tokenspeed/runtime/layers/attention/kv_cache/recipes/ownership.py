@@ -104,7 +104,7 @@ def pipeline_cache_ownership(
         or owners[-1].target_cache_window[1] != num_target_cache_layers
         or any(
             left.target_cache_window[1] != right.target_cache_window[0]
-            for left, right in zip(owners, owners[1:])
+            for left, right in zip(owners, owners[1:], strict=False)
         )
     ):
         raise ValueError("stage cache windows must cover the target cache layers once")

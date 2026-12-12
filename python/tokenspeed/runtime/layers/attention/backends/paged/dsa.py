@@ -953,7 +953,7 @@ class DSABackend(PagedAttentionBackend):
                 ),
             )
         except Exception as e:
-            logger.warning(f"DSA sparse leaves unresolved: {type(e).__name__}: {e!s}")
+            logger.warning("DSA sparse leaves unresolved: %s: %s", type(e).__name__, e)
             return
         if key in _LOGGED_SPARSE_LEAVES:
             return
@@ -969,14 +969,19 @@ class DSABackend(PagedAttentionBackend):
                 missing = isinstance(e, NoKernelFoundError)
                 entries.append(f"{label}={'none' if missing else 'unresolved'}")
                 logger.warning(
-                    f"DSA sparse leaf {label} unresolved: {type(e).__name__}: {e!s}"
+                    "DSA sparse leaf %s unresolved: %s: %s",
+                    label,
+                    type(e).__name__,
+                    e,
                 )
                 continue
             entries.append(f"{label}={name} [{band}{', planned' if planned else ''}]")
         logger.info(
-            f"DSA sparse leaves (kv_cache={self.data_type!s}, "
-            f"kvp={len(self.kvp_group):d}, solution={self.kernel_solution!s}): "
-            + "; ".join(entries)
+            "DSA sparse leaves (kv_cache=%s, kvp=%d, solution=%s): %s",
+            self.data_type,
+            len(self.kvp_group),
+            self.kernel_solution,
+            "; ".join(entries),
         )
 
     def preallocate_history_gather_workspace(self, max_model_len: int) -> int:
@@ -1586,7 +1591,11 @@ class DSABackend(PagedAttentionBackend):
         extend_lens = [int(x) for x in extend_seq_lens_cpu[:num_extends].tolist()]
         history_lens = [
             int(p) + e
-            for p, e in zip(extend_prefix_lens_cpu[:num_extends].tolist(), extend_lens)
+            for p, e in zip(
+                extend_prefix_lens_cpu[:num_extends].tolist(),
+                extend_lens,
+                strict=True,
+            )
         ]
         pages = [
             page_table_cpu[r, : -(-rows // page)].to(torch.int64)
@@ -1762,7 +1771,7 @@ class DSABackend(PagedAttentionBackend):
                 f"query shard plans {plan.total_rows} rows but the extend requests "
                 f"carry {sum(extend_lens)}"
             )
-        history_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
+        history_lens = [p + e for p, e in zip(prefix_lens, extend_lens, strict=True)]
         bound = balanced_group_rows(history_lens, self._history_workspace.rows)
         placement = self.cache_placement(None)
         owned = owned_history_rows(
@@ -2621,10 +2630,7 @@ class DSABackend(PagedAttentionBackend):
         # width from the actual batch shape (bs is the decode request count)
         # rather than spec_num_tokens, which the draft backend inherits from the
         # shared config.
-        if bs > 0 and num_tokens % bs == 0:
-            q_len_per_req = num_tokens // bs
-        else:
-            q_len_per_req = 1
+        q_len_per_req = num_tokens // bs if bs > 0 and num_tokens % bs == 0 else 1
         num_reqs = num_tokens // q_len_per_req
         metadata = self.forward_decode_metadata
         if metadata is None or metadata.seq_lens_k is None:

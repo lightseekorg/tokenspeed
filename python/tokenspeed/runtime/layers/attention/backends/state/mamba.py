@@ -45,11 +45,7 @@ from tokenspeed_kernel.ops.attention.gdn.triton import (
     CausalConv1dPrefillMetadata,
     build_causal_conv1d_prefill_metadata,
     fused_qkv_split_gdn_prefill,
-)
-from tokenspeed_kernel.ops.attention.gdn.triton import (
-    prepare_prefill_state_inputs as _prepare_cache_prefill_state_inputs,
-)
-from tokenspeed_kernel.ops.attention.gdn.triton import (
+    prepare_prefill_state_inputs,
     set_total_chunks_hint,
     set_total_chunks_hint_uniform,
 )
@@ -107,6 +103,7 @@ from tokenspeed.runtime.utils.host_sync import host_to_device
 from tokenspeed.runtime.utils.tensor import upload_packed
 
 logger = logging.getLogger(__name__)
+_prepare_cache_prefill_state_inputs = prepare_prefill_state_inputs
 
 # The replay tape holds one row pointer (PTR0..PTR7) and width (USER0..USER7) per group.
 _TAPE_MAX_STATE_GROUPS = 8
@@ -2320,7 +2317,7 @@ class MambaAttnBackend(AttentionBackend):
             query, key, value = (
                 rows.view(1, seq_len, -1, head_dim)
                 for rows, head_dim in zip(
-                    conv_qkv, (head_k_dim, head_k_dim, head_v_dim)
+                    conv_qkv, (head_k_dim, head_k_dim, head_v_dim), strict=True
                 )
             )
         elif reads_packed_qkv:

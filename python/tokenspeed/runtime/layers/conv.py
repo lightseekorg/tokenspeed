@@ -77,7 +77,7 @@ def _compute_same_padding_for_pad(kernel_size: tuple, dilation: tuple) -> tuple:
     amounts so that F.pad can be called before F.conv*d(padding=0).
     """
     pad = []
-    for k, d in zip(reversed(kernel_size), reversed(dilation)):
+    for k, d in zip(reversed(kernel_size), reversed(dilation), strict=True):
         total = d * (k - 1)
         pad.append(total // 2)
         pad.append(total - total // 2)

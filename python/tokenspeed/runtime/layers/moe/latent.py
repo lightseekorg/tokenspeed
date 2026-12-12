@@ -132,8 +132,9 @@ def latent_moe_expert_shared_all_reduce(
 @cache
 def _log_decode_chain_needs_ep1(ep_size: int) -> None:
     logger.info(
-        f"K3 decode MoE chain not bound: it requires MoE EP size 1, got {ep_size}; "
-        "small decode batches take the regular MoE path"
+        "K3 decode MoE chain not bound: it requires MoE EP size 1, got %d; "
+        "small decode batches take the regular MoE path",
+        ep_size,
     )
 
 
@@ -165,7 +166,7 @@ class Kimi3MoEExecutionPlan:
         mapping,
         moe_backend,
         alt_stream: torch.cuda.Stream | None,
-    ) -> "Kimi3MoEExecutionPlan":
+    ) -> Kimi3MoEExecutionPlan:
         """Select orchestration from the backend, streams, and parallel layout."""
 
         use_mega_moe = moe_backend == MoeBackend.MEGA_MOE

@@ -446,7 +446,7 @@ class CacheRecipe(ABC):
             pd_disaggregation_enabled=self.pd_disaggregation_enabled,
         )
 
-    def check_layout(self, layout: CacheLayout) -> None:
+    def check_layout(self, layout: CacheLayout) -> None:  # noqa: B027
         """Assert whatever this family requires of the packed parent.
 
         Runs once, between pack and bind: the layout is final but nothing has

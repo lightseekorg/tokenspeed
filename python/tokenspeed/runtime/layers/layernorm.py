@@ -434,23 +434,21 @@ class RMSNorm(torch.nn.Module):
                 "A selected RMSNorm kernel cannot use reduce-scatter fusion"
             )
 
-        if residual is not None:
-
-            if len(group) > 1:
-                fused_result = reducescatter_residual_rmsnorm(
-                    input_tensor=x,
-                    residual=residual,
-                    weight=self.weight,
-                    rank=rank,
-                    group=_get_process_group(group),
-                    eps=self.variance_epsilon,
-                    max_token_num=global_server_args_dict["comm_fusion_max_num_tokens"],
-                    use_oneshot=True,
-                    block_quant_fp8=fuse_block_quant_fp8,
-                    add_in=add_in,
-                )
-                if fused_result[0] is not None:
-                    return fused_result
+        if residual is not None and len(group) > 1:
+            fused_result = reducescatter_residual_rmsnorm(
+                input_tensor=x,
+                residual=residual,
+                weight=self.weight,
+                rank=rank,
+                group=_get_process_group(group),
+                eps=self.variance_epsilon,
+                max_token_num=global_server_args_dict["comm_fusion_max_num_tokens"],
+                use_oneshot=True,
+                block_quant_fp8=fuse_block_quant_fp8,
+                add_in=add_in,
+            )
+            if fused_result[0] is not None:
+                return fused_result
 
         result = self.forward(x, residual)
         if isinstance(result, tuple):
@@ -598,25 +596,23 @@ class GemmaRMSNorm(torch.nn.Module):
         fused kernel computes x * (1 + weight) matching GemmaRMSNorm semantics.
         """
 
-        if residual is not None:
-
-            if len(group) > 1:
-                fused_result = _allreduce_residual_rmsnorm(
-                    input_tensor=x,
-                    residual=residual,
-                    weight=self.gemma_weight,
-                    rank=rank,
-                    group=_get_process_group(group),
-                    eps=self.variance_epsilon,
-                    max_token_num=global_server_args_dict["comm_fusion_max_num_tokens"],
-                    block_quant_fp8=fuse_block_quant_fp8,
-                    residual_reduce_scattered=residual_reduce_scattered,
-                    max_sm_to_use=max_sm_to_use,
-                    trigger_completion_at_end=trigger_completion_at_end,
-                    has_partial_norm_out=has_partial_norm_out,
-                )
-                if fused_result[0] is not None:
-                    return fused_result
+        if residual is not None and len(group) > 1:
+            fused_result = _allreduce_residual_rmsnorm(
+                input_tensor=x,
+                residual=residual,
+                weight=self.gemma_weight,
+                rank=rank,
+                group=_get_process_group(group),
+                eps=self.variance_epsilon,
+                max_token_num=global_server_args_dict["comm_fusion_max_num_tokens"],
+                block_quant_fp8=fuse_block_quant_fp8,
+                residual_reduce_scattered=residual_reduce_scattered,
+                max_sm_to_use=max_sm_to_use,
+                trigger_completion_at_end=trigger_completion_at_end,
+                has_partial_norm_out=has_partial_norm_out,
+            )
+            if fused_result[0] is not None:
+                return fused_result
 
         result = self.forward(x, residual)
         if isinstance(result, tuple):
@@ -638,23 +634,21 @@ class GemmaRMSNorm(torch.nn.Module):
         fused kernel computes x * (1 + weight) matching GemmaRMSNorm semantics.
         """
 
-        if residual is not None:
-
-            if len(group) > 1:
-                fused_result = reducescatter_residual_rmsnorm(
-                    input_tensor=x,
-                    residual=residual,
-                    weight=self.gemma_weight,
-                    rank=rank,
-                    group=_get_process_group(group),
-                    eps=self.variance_epsilon,
-                    max_token_num=global_server_args_dict["comm_fusion_max_num_tokens"],
-                    use_oneshot=True,
-                    block_quant_fp8=fuse_block_quant_fp8,
-                    add_in=add_in,
-                )
-                if fused_result[0] is not None:
-                    return fused_result
+        if residual is not None and len(group) > 1:
+            fused_result = reducescatter_residual_rmsnorm(
+                input_tensor=x,
+                residual=residual,
+                weight=self.gemma_weight,
+                rank=rank,
+                group=_get_process_group(group),
+                eps=self.variance_epsilon,
+                max_token_num=global_server_args_dict["comm_fusion_max_num_tokens"],
+                use_oneshot=True,
+                block_quant_fp8=fuse_block_quant_fp8,
+                add_in=add_in,
+            )
+            if fused_result[0] is not None:
+                return fused_result
 
         result = self.forward(x, residual)
         if isinstance(result, tuple):

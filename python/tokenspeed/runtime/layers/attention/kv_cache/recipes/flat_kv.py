@@ -104,12 +104,12 @@ def pack_flat_kv(
     alignment = math.lcm(alignment, 16)
     if packing is None:
         packing = _packing(payload_groups, prefix_granularity, alignment)
-    options = dict(
-        prefix_granularity=prefix_granularity,
-        cache_blocks_per_lcm_block=packing,
-        alignment=alignment,
-        max_padding_fraction=float("inf"),
-    )
+    options = {
+        "prefix_granularity": prefix_granularity,
+        "cache_blocks_per_lcm_block": packing,
+        "alignment": alignment,
+        "max_padding_fraction": float("inf"),
+    }
     layout = pack(payload_groups, **options)
     if not scale_fields_by_group:
         return layout

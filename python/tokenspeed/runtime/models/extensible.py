@@ -127,8 +127,10 @@ class ExtensibleLM(nn.Module):
             sys.path.insert(0, ext_def_dir)
             ext_def_module = f"{Path(ext_def_file).stem}"
             logger.info(
-                f"\x1b[32m[[ExtensibleLM] Loading ext_def_dir={ext_def_dir!r}, "
-                f"ext_def_module={ext_def_module!r}]\x1b[0m",
+                "\x1b[32m[[ExtensibleLM] Loading ext_def_dir=%r, "
+                "ext_def_module=%r]\x1b[0m",
+                ext_def_dir,
+                ext_def_module,
             )
             importlib.import_module(ext_def_module)
 

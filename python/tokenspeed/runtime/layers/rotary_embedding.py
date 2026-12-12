@@ -746,7 +746,6 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
 
 
 class Llama3RotaryEmbedding(RotaryEmbedding):
-
     def __init__(
         self,
         head_size: int,
@@ -854,8 +853,11 @@ class MRotaryEmbedding(RotaryEmbedding):
             actual_sum = sum(self.mrope_section)
             if actual_sum != expected_sum:
                 logger.warning(
-                    f"MRoPE section sum mismatch: expected {expected_sum}, got {actual_sum}. "
-                    f"Adjusting mrope_section to match rotary_dim // 2 = {expected_sum}"
+                    "MRoPE section sum mismatch: expected %s, got %s. "
+                    "Adjusting mrope_section to match rotary_dim // 2 = %s",
+                    expected_sum,
+                    actual_sum,
+                    expected_sum,
                 )
                 # Auto-correct by scaling the mrope_section proportionally
                 if actual_sum > 0:
@@ -879,7 +881,9 @@ class MRotaryEmbedding(RotaryEmbedding):
                         self.mrope_section[i] += 1
 
                 logger.warning(
-                    f"Corrected mrope_section: {self.mrope_section} (sum={sum(self.mrope_section)})"
+                    "Corrected mrope_section: %s (sum=%s)",
+                    self.mrope_section,
+                    sum(self.mrope_section),
                 )
 
     def as_rotary(self, positions: torch.Tensor) -> Rotary:

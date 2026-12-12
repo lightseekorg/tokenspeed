@@ -40,6 +40,11 @@ from typing import Any
 import torch
 import torch.nn as nn
 from einops import rearrange
+from tokenspeed_kernel.ops.attention.mha.triton import (
+    context_attention_fwd,
+    packed_qkv_complex_rotary,
+    packed_qkv_neox_rotary,
+)
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed import utils as dist_utils
@@ -63,12 +68,6 @@ if _is_nvidia:
     from tokenspeed_kernel.ops.attention.mha.flashinfer import (
         cudnn_batch_prefill_with_kv_cache,
     )
-
-from tokenspeed_kernel.ops.attention.mha.triton import (
-    context_attention_fwd,
-    packed_qkv_complex_rotary,
-    packed_qkv_neox_rotary,
-)
 
 # CUDA-graph bucketing for the cuDNN vision prefill backend: batch and max
 # seqlen are quantized so a small set of captured graphs covers the request
@@ -315,7 +314,7 @@ def _default_multimodal_encoder_attn_backend() -> str:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _resolve_backend(name: str | None) -> Callable[..., torch.Tensor]:
     """Resolve a backend name to its dispatch function.
 
@@ -340,8 +339,9 @@ def _resolve_backend(name: str | None) -> Callable[..., torch.Tensor]:
     if name == "fa3" and _platform.is_blackwell:
         raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
     logger.info(
-        f"multimodal encoder attention backend: {name} "
-        f"({'override' if explicit else 'auto'})"
+        "multimodal encoder attention backend: %s (%s)",
+        name,
+        "override" if explicit else "auto",
     )
     return fn
 
@@ -359,9 +359,13 @@ class MultimodalEncoderAttention(nn.Module):
         prefix: str = "",
         proj_bias: bool = True,
         qkv_bias: bool = True,
-        customized_position_embedding_applier: Callable[
-            [torch.Tensor, torch.Tensor, Any, Any], tuple[torch.Tensor, torch.Tensor]
-        ] = None,
+        customized_position_embedding_applier: (
+            Callable[
+                [torch.Tensor, torch.Tensor, Any, Any],
+                tuple[torch.Tensor, torch.Tensor],
+            ]
+            | None
+        ) = None,
         position_embedding_mode: str | None = None,
         workspace_buffer: torch.Tensor | None = None,
         mm_attention_backend: str | None = None,
@@ -456,10 +460,8 @@ class MultimodalEncoderAttention(nn.Module):
         head = self.num_attention_heads_per_partition
         kv_head = self.num_attention_kv_heads_per_partition
 
-        max_seqlen = kwargs["max_seqlen"] if "max_seqlen" in kwargs else None
-        sequence_lengths = (
-            kwargs["sequence_lengths"] if "sequence_lengths" in kwargs else None
-        )
+        max_seqlen = kwargs.get("max_seqlen")
+        sequence_lengths = kwargs.get("sequence_lengths")
 
         qkv, _ = self.qkv_proj(x)
 

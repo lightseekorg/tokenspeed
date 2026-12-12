@@ -68,6 +68,7 @@ Integration contract:
 from __future__ import annotations
 
 import atexit
+import contextlib
 import ctypes
 import ctypes.util
 import json
@@ -445,10 +446,8 @@ def resolve_engram_host_alloc(tp_size: int) -> EngramHostAlloc:
 def _cleanup_host_files() -> None:
     while _CREATED_HOST_FILES:
         path = _CREATED_HOST_FILES.pop()
-        try:
+        with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
-        except FileNotFoundError:
-            pass
 
 
 atexit.register(_cleanup_host_files)
@@ -481,14 +480,10 @@ def _create_host_file(path: str, nbytes: int) -> None:
 
 
 def _unlink_host_file(path: str) -> None:
-    try:
+    with contextlib.suppress(FileNotFoundError):
         os.unlink(path)
-    except FileNotFoundError:
-        pass
-    try:
+    with contextlib.suppress(ValueError):
         _CREATED_HOST_FILES.remove(path)
-    except ValueError:
-        pass
 
 
 def _host_table_nbytes(shape: tuple[int, int], dtype: torch.dtype) -> int:
@@ -585,9 +580,13 @@ def _log_cumem_table(
     layer_id: int, memory: host_memory.HostMemory, origin: str, ranks: int
 ) -> None:
     logger.info(
-        f"Engram layer {layer_id}: host table in host-NUMA cuMem (2 MiB GPU "
-        f"pages), {memory.tensor.numel() / 2**30:.2f} GiB on NUMA nodes "
-        f"{list(memory.numa_nodes)!s}, {origin}, shared by {ranks} rank(s)"
+        "Engram layer %s: host table in host-NUMA cuMem (2 MiB GPU "
+        "pages), %.2f GiB on NUMA nodes %s, %s, shared by %s rank(s)",
+        layer_id,
+        memory.tensor.numel() / 2**30,
+        list(memory.numa_nodes),
+        origin,
+        ranks,
     )
 
 
@@ -820,7 +819,12 @@ class EngramGroup:
             self._loading_tables.append(table)
             placement = "host NUMA" if self.host else "HBM"
             logger.info(
-                f"Engram layer {layer}: {local_bytes / 2**30:.2f} GiB of {placement} on group rank {self.rank}/{self.size}"
+                "Engram layer %s: %.2f GiB of %s on group rank %s/%s",
+                layer,
+                local_bytes / 2**30,
+                placement,
+                self.rank,
+                self.size,
             )
             return table, bounds[self.rank], bounds[self.rank + 1], local_bytes
         except Exception as exc:
@@ -1249,9 +1253,13 @@ class RowShardedEngramEmbedding(nn.Module):
             nbytes = local_rows * self.packed.shape[1]
             bw_gbs = (2.0 * nbytes / elapsed / 1e9) if elapsed > 0 else 0.0
             logger.info(
-                f"Engram layer {self.layer_id}: canonicalized "
-                f"{nbytes / 2**30:.2f} GiB host table in place on "
-                f"{exec_device} in {elapsed:.2f}s ({bw_gbs:.1f} GB/s R+W)"
+                "Engram layer %s: canonicalized %.2f GiB host table in place on "
+                "%s in %.2fs (%.1f GB/s R+W)",
+                self.layer_id,
+                nbytes / 2**30,
+                exec_device,
+                elapsed,
+                bw_gbs,
             )
         if (
             sync
@@ -1429,16 +1437,13 @@ class DeepseekV41Engram(nn.Module):
         self.eps = config.rms_norm_eps
         self.prefix = prefix
         self.n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
-        if quant_config is not None:
-            if (
-                not isinstance(quant_config, Mxfp8Config)
-                or not quant_config.is_checkpoint_fp8_serialized
-                or quant_config.weight_block_size != [1, 32]
-                or quant_config.scale_fmt != "ue8m0"
-            ):
-                raise ValueError(
-                    "Engram wkv requires the V4.1 runtime 1x32 MXFP8 config"
-                )
+        if quant_config is not None and (
+            not isinstance(quant_config, Mxfp8Config)
+            or not quant_config.is_checkpoint_fp8_serialized
+            or quant_config.weight_block_size != [1, 32]
+            or quant_config.scale_fmt != "ue8m0"
+        ):
+            raise ValueError("Engram wkv requires the V4.1 runtime 1x32 MXFP8 config")
         with torch.device(device):
             self.wkv = ReplicatedLinear(
                 input_size=self.n_hash_cols * layout.head_dim,
@@ -1493,8 +1498,10 @@ class DeepseekV41Engram(nn.Module):
             )
             if not self.reduce_lane_armed:
                 logger.warning(
-                    f"{prefix!s}: one-shot all-reduce lane of width {width:d} not "
-                    "armed; the Engram embedding reduce falls back to NCCL"
+                    "%s: one-shot all-reduce lane of width %d not "
+                    "armed; the Engram embedding reduce falls back to NCCL",
+                    prefix,
+                    width,
                 )
 
     def prepare_mxfp8_rows(self, *, sync: bool) -> bool:

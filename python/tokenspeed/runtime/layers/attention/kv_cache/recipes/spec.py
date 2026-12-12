@@ -398,7 +398,8 @@ def _windows_per_layer(
     if isinstance(sliding_window_tokens, str) or not isinstance(
         sliding_window_tokens, Sequence
     ):
-        raise ValueError(  # noqa: TRY004 - preserve the existing API contract
+        # Preserve the existing ValueError API contract.
+        raise ValueError(
             "sliding_window_tokens must be None, an int, or a sequence of "
             f"int/None, got {sliding_window_tokens!r}"
         )
@@ -455,7 +456,7 @@ def hybrid_slab_group_size(
         return None
     distinct = {
         window
-        for label, window in zip(layer_types, windows)
+        for label, window in zip(layer_types, windows, strict=True)
         if _attn_kind_for_label(label) == "sliding_window"
         and _is_window_int(window)
         and window > 0
@@ -472,7 +473,7 @@ def layer_attn_kind_windows(
     1:1 (non-sliding positions must be None)."""
     windows, broadcast = _windows_per_layer(sliding_window_tokens, len(layer_types))
     rows: list[tuple[AttnKind, int | None]] = []
-    for i, (label, raw) in enumerate(zip(layer_types, windows)):
+    for i, (label, raw) in enumerate(zip(layer_types, windows, strict=True)):
         attn_kind = _attn_kind_for_label(label)
         if attn_kind is None:
             raise ValueError(
@@ -526,7 +527,7 @@ def layer_group_ids(
             if multi_window and attn_kind == "sliding_window"
             else label
         )
-        for label, (attn_kind, window) in zip(layer_types, rows)
+        for label, (attn_kind, window) in zip(layer_types, rows, strict=True)
     ]
 
 
@@ -626,7 +627,7 @@ def group(
     fields: dict[str, tuple] = {}
     occurrences: dict[str, int] = {}
     for layer_id, ((attn_kind, window), gid) in enumerate(
-        zip(layer_policies, resolved_group_ids)
+        zip(layer_policies, resolved_group_ids, strict=True)
     ):
         if gid in specs:
             existing = specs[gid]
@@ -701,19 +702,19 @@ def apply_pd_transfer_policies(
 
 
 __all__ = [
+    "ATTN_KINDS",
     "FULL_ATTENTION",
     "LINEAR_ATTENTION",
-    "CacheGroupSpec",
-    "ATTN_KINDS",
-    "AttnKind",
-    "SlidingWindowTokens",
     "STATE_INPUT_SLOT",
     "STATE_LAYER_TYPES",
     "STATE_LIVE_SLOT",
     "STATE_TABLE_SLOTS",
+    "AttnKind",
+    "CacheGroupSpec",
+    "SlidingWindowTokens",
     "apply_pd_transfer_policies",
-    "group",
     "compute_max_logical_pages_for_capture",
+    "group",
     "hybrid_slab_group_size",
     "layer_attn_kind_windows",
     "layer_group_ids",

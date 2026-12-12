@@ -128,11 +128,11 @@ class Inkling2MTPAttention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         prefix = f"layers.{layer_id}.self_attn"
-        parallel = dict(
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
-        )
+        parallel = {
+            "tp_rank": mapping.attn.tp_rank,
+            "tp_size": mapping.attn.tp_size,
+            "tp_group": mapping.attn.tp_group,
+        }
         self.qkv_proj = QKVParallelLinear(
             config.hidden_size,
             config.head_dim,
@@ -226,11 +226,11 @@ class Inkling2MTPMLP(nn.Module):
         self, config: Inkling2MTPConfig, mapping: Mapping, layer_id: int
     ) -> None:
         super().__init__()
-        parallel = dict(
-            tp_rank=mapping.dense.tp_rank,
-            tp_size=mapping.dense.tp_size,
-            tp_group=mapping.dense.tp_group,
-        )
+        parallel = {
+            "tp_rank": mapping.dense.tp_rank,
+            "tp_size": mapping.dense.tp_size,
+            "tp_group": mapping.dense.tp_group,
+        }
         self.gate_up_proj = MergedColumnParallelLinear(
             config.hidden_size,
             [config.intermediate_size] * 2,

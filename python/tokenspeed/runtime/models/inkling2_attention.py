@@ -558,17 +558,17 @@ class Inkling2Attention(nn.Module):
         extent = config.sliding_window_size if is_local else config.rel_extent
         self.rel_logits_proj = Inkling2RelativeProjection(self.d_rel, extent)
         layout = inkling_conv_stream_layout(config, tp)
-        args = dict(
-            dim=self.num_kv_heads * self.head_dim,
-            kernel_size=config.sconv_kernel_size,
-            conv_layer_ids=self.conv_layer_ids,
-            tp_rank=mapping.attn.tp_rank,
-            dynamic=(
+        args = {
+            "dim": self.num_kv_heads * self.head_dim,
+            "kernel_size": config.sconv_kernel_size,
+            "conv_layer_ids": self.conv_layer_ids,
+            "tp_rank": mapping.attn.tp_rank,
+            "dynamic": (
                 None
                 if is_local
                 else Inkling2DynamicTaps(config.hidden_size, self.head_dim)
             ),
-        )
+        }
         self.k_sconv = Inkling2ShortConvolution(
             stream=InklingConvStream.K,
             channel_offset=layout[InklingConvStream.K][0],
@@ -619,7 +619,9 @@ class Inkling2Attention(nn.Module):
             return
         start = sum(self.split_sizes)
         with torch.no_grad():
-            for conv, size in zip((self.k_sconv, self.v_sconv), self.tap_sizes):
+            for conv, size in zip(
+                (self.k_sconv, self.v_sconv), self.tap_sizes, strict=True
+            ):
                 self.qkvr.weight[start : start + size].copy_(conv.weight_proj)
                 start += size
 
@@ -737,7 +739,9 @@ class Inkling2Attention(nn.Module):
                 ring=ring,
                 checkpoint=field,
             )
-            for conv, projected, ring, field in zip(convs, taps, rings, fields)
+            for conv, projected, ring, field in zip(
+                convs, taps, rings, fields, strict=True
+            )
         )
         return KVShortConv(
             k=k, v=v, batch=batch, output_scale=self.k_sconv.output_scale

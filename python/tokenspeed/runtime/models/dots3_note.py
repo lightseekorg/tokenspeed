@@ -121,7 +121,7 @@ class Dots3NoteAttention(nn.Module):
         self.scaling = self.qk_head_dim**-0.5
         self.index_topk = config.index_topk
 
-        replicated = dict(bias=False, quant_config=quant_config)
+        replicated = {"bias": False, "quant_config": quant_config}
         self.q_a_proj = ReplicatedLinear(
             config.hidden_size,
             self.q_lora_rank,
@@ -141,11 +141,11 @@ class Dots3NoteAttention(nn.Module):
             prefix=add_prefix("g_proj", prefix),
             **replicated,
         )
-        parallel = dict(
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
-        )
+        parallel = {
+            "tp_rank": mapping.attn.tp_rank,
+            "tp_size": mapping.attn.tp_size,
+            "tp_group": mapping.attn.tp_group,
+        }
         self.q_b_proj = ColumnParallelLinear(
             self.q_lora_rank,
             self.num_heads * self.qk_head_dim,

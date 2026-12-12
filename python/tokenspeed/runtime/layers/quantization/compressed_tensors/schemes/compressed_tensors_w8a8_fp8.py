@@ -80,7 +80,7 @@ def fp8_channel_gemm_available(platform=None) -> bool:
     """Whether a dense FP8 GEMM taking per-token activation and per-output-
     channel weight FP32 scales is registered for ``platform`` (default: this
     process's), and the per-token FP8 quantizer of its input."""
-    import tokenspeed_kernel.ops.gemm  # noqa: F401  (registers the GEMMs)
+    import tokenspeed_kernel.ops.gemm  # registers the GEMMs
     import tokenspeed_kernel.ops.quantization  # noqa: F401  (and the quantizers)
     from tokenspeed_kernel.platform import current_platform
     from tokenspeed_kernel.registry import KernelRegistry

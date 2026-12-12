@@ -144,12 +144,12 @@ def _int32_to_device(
     for tensor in tensors:
         starts.append(starts[-1] + -(-tensor.numel() // align) * align)
     staging = torch.empty(starts[-1], dtype=torch.int32, pin_memory=True)
-    for tensor, start in zip(tensors, starts):
+    for tensor, start in zip(tensors, starts, strict=False):
         staging[start : start + tensor.numel()] = tensor
     on_device = staging.to(device, non_blocking=True)
     return tuple(
         on_device[start : start + tensor.numel()]
-        for tensor, start in zip(tensors, starts)
+        for tensor, start in zip(tensors, starts, strict=False)
     )
 
 

@@ -362,12 +362,12 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
                 post_attn_layernorm=self.post_attention_layernorm,
                 query_sharded=False,
             )
-        conv_args = dict(
-            hidden_size=int(config.hidden_size),
-            taps=int(_dflash2_config_value(config, "conv_kernel_size")),
-            group_size=int(_dflash2_config_value(config, "conv_group_size")),
-            block_size=int(_dflash2_config_value(config, "block_size")),
-        )
+        conv_args = {
+            "hidden_size": int(config.hidden_size),
+            "taps": int(_dflash2_config_value(config, "conv_kernel_size")),
+            "group_size": int(_dflash2_config_value(config, "conv_group_size")),
+            "block_size": int(_dflash2_config_value(config, "block_size")),
+        }
         self.attention_conv = DFlashGroupedConv(
             **conv_args, prefix=add_prefix("attention_conv", prefix)
         )
@@ -438,11 +438,11 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             )
 
         hidden_states, coefficients = self.attention_conv.prepare(hidden_states)
-        attention_kwargs = dict(
-            positions=positions,
-            hidden_states=hidden_states,
-            ctx=ctx,
-        )
+        attention_kwargs = {
+            "positions": positions,
+            "hidden_states": hidden_states,
+            "ctx": ctx,
+        }
         if self.comm_manager is not None:
             attention_kwargs["comm_manager"] = self.comm_manager
         hidden_states = self.self_attn(**attention_kwargs)

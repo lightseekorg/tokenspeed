@@ -26,6 +26,7 @@
 
 import logging
 from collections.abc import Callable
+from typing import ClassVar
 
 import torch
 from compressed_tensors.quantization import ActivationOrdering
@@ -62,7 +63,7 @@ WNA16_SUPPORTED_BITS = list(WNA16_SUPPORTED_TYPES_MAP.keys())
 
 
 class CompressedTensorsWNA16(CompressedTensorsScheme):
-    _kernel_backends_being_used: set[str] = set()
+    _kernel_backends_being_used: ClassVar[set[str]] = set()
 
     def __init__(self,
                  strategy: str,
@@ -100,7 +101,6 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
                        input_size_per_partition: int,
                        params_dtype: torch.dtype, weight_loader: Callable,
                        **kwargs):
-
         output_size_per_partition = sum(output_partition_sizes)
 
         self.kernel_config = MarlinLinearLayerConfig(

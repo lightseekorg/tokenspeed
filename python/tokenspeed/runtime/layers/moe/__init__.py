@@ -29,8 +29,8 @@ from tokenspeed.runtime.layers.moe.schema import ExpertCheckpointSchema
 
 __all__ = [
     "ExpertCheckpointSchema",
-    "LatentMoELayer",
     "Kimi3LatentProjection",
+    "LatentMoELayer",
     "MoECheckpointLoadError",
     "MoECheckpointLoader",
     "MoELayer",

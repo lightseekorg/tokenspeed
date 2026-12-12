@@ -385,17 +385,17 @@ def domino_propose(
     """
     bs, num_slots = hidden.shape[:2]
     head_hidden = F.linear(hidden.float(), plan.head_hidden)
-    inputs = dict(
-        hidden_query=hidden_query,
-        head_hidden=head_hidden,
-        anchors=anchors,
-        token_table=token_table,
-        context=context,
-        context_valid=context_valid,
-        base_scores=base_scores,
-        candidate_ids=candidate_ids,
-        pick=pick,
-    )
+    inputs = {
+        "hidden_query": hidden_query,
+        "head_hidden": head_hidden,
+        "anchors": anchors,
+        "token_table": token_table,
+        "context": context,
+        "context_valid": context_valid,
+        "base_scores": base_scores,
+        "candidate_ids": candidate_ids,
+        "pick": pick,
+    }
     if hidden.is_cuda and _fused_steps_fit(plan, candidate_ids.shape[1]):
         if out is None:
             out = hidden.new_empty((bs, num_slots), dtype=torch.int64)

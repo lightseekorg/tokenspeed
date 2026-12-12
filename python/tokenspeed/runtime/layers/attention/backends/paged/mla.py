@@ -388,11 +388,14 @@ class MLAMetadataBackend(PagedMLABackend):
             )
             self._query_block_decode[key] = answer
             logger.info(
-                "MLA block decode uses the "
-                f"{('query-axis' if answer else 'flattened')!s} layout "
-                f"(heads={num_q_heads:d}, block={q_len:d}, page="
-                f"{self.kernel_page_size:d}, dtype={self.data_type!s}, window="
-                f"{sliding_window!s}).",
+                "MLA block decode uses the %s layout "
+                "(heads=%d, block=%d, page=%d, dtype=%s, window=%s).",
+                "query-axis" if answer else "flattened",
+                num_q_heads,
+                q_len,
+                self.kernel_page_size,
+                self.data_type,
+                sliding_window,
             )
         return answer
 
@@ -418,9 +421,12 @@ class MLAMetadataBackend(PagedMLABackend):
             )
             self._query_rows[key] = answer
             logger.info(
-                f"MLA {'DCP' if return_lse else 'block'} decode uses "
-                f"{'query rows' if answer else 'one launch row per query'} "
-                f"(q_len={q_len:d}, q={q_dtype!s}, kv={self.data_type!s})."
+                "MLA %s decode uses %s (q_len=%d, q=%s, kv=%s).",
+                "DCP" if return_lse else "block",
+                "query rows" if answer else "one launch row per query",
+                q_len,
+                q_dtype,
+                self.data_type,
             )
         return answer
 

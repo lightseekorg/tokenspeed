@@ -314,18 +314,18 @@ def _hybrid_kda_pool(
     )
 
     softmax_attn = _softmax_config(config, spec.family, MLAConfig)
-    common = dict(
-        arena=arena,
-        dtype=config.kv_cache_dtype,
-        model_dtype=config.dtype,
-        quant_method=config.kv_cache_quant_method,
-        kv_lora_rank=softmax_attn.kv_lora_rank,
-        qk_rope_head_dim=softmax_attn.qk_rope_head_dim,
-        layer_num=num_layers,
-        rank=rank,
-        layer_types=spec.layer_types,
-        field_layer_offset=field_layer_offset,
-    )
+    common = {
+        "arena": arena,
+        "dtype": config.kv_cache_dtype,
+        "model_dtype": config.dtype,
+        "quant_method": config.kv_cache_quant_method,
+        "kv_lora_rank": softmax_attn.kv_lora_rank,
+        "qk_rope_head_dim": softmax_attn.qk_rope_head_dim,
+        "layer_num": num_layers,
+        "rank": rank,
+        "layer_types": spec.layer_types,
+        "field_layer_offset": field_layer_offset,
+    }
     if isinstance(softmax_attn, DSAConfig):
         # Kimi-K3.1: MLA layers carry index-K planes in the DSA leaf's kernel pages.
         return HybridKDADSATokenToKVPool(

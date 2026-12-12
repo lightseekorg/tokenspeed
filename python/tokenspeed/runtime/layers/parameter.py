@@ -34,12 +34,12 @@ from tokenspeed.runtime.utils import get_colorful_logger
 
 __all__ = [
     "BaseWeightParameter",
-    "PackedWeightParameter",
-    "PerTensorScaleParameter",
-    "ModelWeightParameter",
     "ChannelQuantScaleParameter",
     "GroupQuantScaleParameter",
+    "ModelWeightParameter",
     "PackedColumnParameter",
+    "PackedWeightParameter",
+    "PerTensorScaleParameter",
     "RowParallelWeightParameter",
 ]
 
@@ -200,8 +200,6 @@ class ModelWeightParameter(_ColumnParallelWeightParameter, RowParallelWeightPara
     row parallelism.
     """
 
-    pass
-
 
 class GroupQuantScaleParameter(
     _ColumnParallelWeightParameter, RowParallelWeightParameter
@@ -211,16 +209,12 @@ class GroupQuantScaleParameter(
     grouped quantization. Uses both column and row parallelism.
     """
 
-    pass
-
 
 class ChannelQuantScaleParameter(_ColumnParallelWeightParameter):
     """
     Parameter class for weight scales loaded for weights with
     channel-wise quantization. Equivalent to _ColumnParallelWeightParameter.
     """
-
-    pass
 
 
 class PerTensorScaleParameter(BaseWeightParameter):
@@ -399,12 +393,11 @@ def permute_param_layout_(
     curr_input_dim = getattr(param, "input_dim", None)
     curr_output_dim = getattr(param, "output_dim", None)
 
-    if curr_input_dim is None or curr_output_dim is None:
-        if param.data.dim() != 2:
-            raise ValueError(
-                "permute_param_layout_ only supports 2D parameters when either "
-                "input_dim or output_dim is not set"
-            )
+    if (curr_input_dim is None or curr_output_dim is None) and param.data.dim() != 2:
+        raise ValueError(
+            "permute_param_layout_ only supports 2D parameters when either "
+            "input_dim or output_dim is not set"
+        )
 
     # if one of the dimensions is not set, set it to the opposite of the other
     #  we can only do this since we asserted the parameter is 2D above
@@ -426,14 +419,10 @@ def permute_param_layout_(
     perm.insert(input_dim, curr_input_dim)
     perm.insert(output_dim, curr_output_dim)
 
-    if "packed_dim" in kwargs:
-        if not (
-            hasattr(param, "packed_dim")
-            and param.packed_dim == perm[kwargs["packed_dim"]]
-        ):
-            raise ValueError(
-                "permute_param_layout_ currently doesn't support repacking"
-            )
+    if "packed_dim" in kwargs and not (
+        hasattr(param, "packed_dim") and param.packed_dim == perm[kwargs["packed_dim"]]
+    ):
+        raise ValueError("permute_param_layout_ currently doesn't support repacking")
 
     param.data = param.data.permute(*perm)
     if hasattr(param, "_input_dim"):
@@ -471,5 +460,3 @@ class BlockQuantScaleParameter(
     Parameter class for weight scales loaded for weights with
     block-wise quantization. Uses both column and row parallelism.
     """
-
-    pass

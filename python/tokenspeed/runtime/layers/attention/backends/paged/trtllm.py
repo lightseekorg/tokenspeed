@@ -483,7 +483,7 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
         q = self._prepare_q(q, layer)
         k_cache, v_cache = self._get_kv_cache_permuted(layer, token_to_kv_pool)
 
-        attention_sink = kwargs.get("sinks", None)
+        attention_sink = kwargs.get("sinks")
         if attention_sink is not None:
             attention_sink = attention_sink.float()
 
@@ -595,7 +595,7 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
         q = self._prepare_q(q, layer)
         k_cache, v_cache = self._get_kv_cache_permuted(layer, token_to_kv_pool)
 
-        attention_sink = kwargs.get("sinks", None)
+        attention_sink = kwargs.get("sinks")
         if attention_sink is not None:
             attention_sink = attention_sink.float()
 

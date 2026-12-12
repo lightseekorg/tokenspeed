@@ -363,11 +363,13 @@ class _ReferenceFp8LinearMethod(Fp8LinearMethod):
                 raise TypeError(
                     "V4.1 projection scales must be a 2D E8M0 checkpoint tensor"
                 )
-            if isinstance(layer, ReplicatedLinear):
-                if loaded_weight.shape != ((param.shape[0] + 31) // 32, param.shape[1]):
-                    raise ValueError(
-                        "V4.1 projection scales must use checkpoint 32x32 blocks"
-                    )
+            if isinstance(layer, ReplicatedLinear) and loaded_weight.shape != (
+                (param.shape[0] + 31) // 32,
+                param.shape[1],
+            ):
+                raise ValueError(
+                    "V4.1 projection scales must use checkpoint 32x32 blocks"
+                )
             expanded = loaded_weight.view(torch.uint8).repeat_interleave(32, dim=0)
             if isinstance(layer, ReplicatedLinear):
                 # Engram can have a partial final output block.
@@ -1104,9 +1106,12 @@ def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> 
             )
             if not fp8_ok and not bf16_ok:
                 logger.debug(
-                    f"Skipping MegaMHC warmup for hidden={hidden}, "
-                    f"sinkhorn_iters={module.hc_sinkhorn_iters} on {dev}: "
-                    "kernel unavailable or inputs ineligible"
+                    "Skipping MegaMHC warmup for hidden=%s, "
+                    "sinkhorn_iters=%s on %s: "
+                    "kernel unavailable or inputs ineligible",
+                    hidden,
+                    module.hc_sinkhorn_iters,
+                    dev,
                 )
                 continue
             remaining = warm_counts[1:]
@@ -1310,8 +1315,8 @@ def prepare_v41_all_reduce_buffers(
         )
     if prepared:
         logger.info(
-            "V4.1 Iris all-reduces prepared (staged, producer-direct elements): "
-            f"{list(capacities.values())}"
+            "V4.1 Iris all-reduces prepared (staged, producer-direct elements): %s",
+            list(capacities.values()),
         )
     return prepared
 
@@ -5820,6 +5825,7 @@ def _image_mask_from_spans(
         mm_context.mm_inputs,
         mm_context.extend_prefix_lens,
         mm_context.extend_seq_lens,
+        strict=False,
     ):
         if mm_input is not None and length > 0:
             for item in mm_input.mm_items:
@@ -5976,8 +5982,11 @@ def _prepare_iris_greedy_exchange(
     prepared_groups[group] = (word_max, exchange)
     word_max_rows = None if word_max is None else word_max.max_rows
     logger.info(
-        f"V4.1 Iris greedy exchanges prepared on group {group}: word max "
-        f"{word_max_rows} rows, pull exchange {exchange.max_bytes} bytes"
+        "V4.1 Iris greedy exchanges prepared on group %s: word max "
+        "%s rows, pull exchange %s bytes",
+        group,
+        word_max_rows,
+        exchange.max_bytes,
     )
     return True
 
@@ -6593,7 +6602,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 f"Missing {len(missing)} V4.1 checkpoint tensors: {', '.join(sorted(missing)[:16])}"
             )
         self.checkpoint_load_report = {"loaded": len(loaded), "skipped": dict(skipped)}
-        logger.info(f"V4.1 checkpoint coverage: {self.checkpoint_load_report!s}")
+        logger.info("V4.1 checkpoint coverage: %s", self.checkpoint_load_report)
 
     def _load_missing_engram_tables(self, loaded: set[str]) -> None:
         """Load Engram embed tables from safetensors get_slice only."""

@@ -231,7 +231,7 @@ class ParakeetEncoder(nn.Module):
         outputs: dict[int, torch.Tensor] = {}
         for indices in by_length.values():
             encoded = self(torch.stack([clips[i] for i in indices]))
-            outputs.update(zip(indices, encoded))
+            outputs.update(zip(indices, encoded, strict=True))
         return [outputs[i] for i in range(len(clips))]
 
     def load_weight(self, name: str, loaded: torch.Tensor) -> None:

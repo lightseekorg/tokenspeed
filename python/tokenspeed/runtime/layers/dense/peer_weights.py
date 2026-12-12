@@ -287,9 +287,13 @@ class DensePeerWeights:
                 )
         sources.clear()
         logger.info(
-            f"Dense DWDP weights ready: owners={partition.size}, layers={len(plans)}, "
-            f"replicated_bytes={source_bytes}, physical_bytes={store.physical_bytes}, "
-            f"staging_bytes={store.staging_bytes}"
+            "Dense DWDP weights ready: owners=%d, layers=%d, "
+            "replicated_bytes=%d, physical_bytes=%d, staging_bytes=%d",
+            partition.size,
+            len(plans),
+            source_bytes,
+            store.physical_bytes,
+            store.staging_bytes,
         )
         return cls(
             partition=dense_partition,

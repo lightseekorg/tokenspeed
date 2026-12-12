@@ -436,8 +436,9 @@ class DeepseekV4MoE(nn.Module):
                 f"{tuple(gate_up.weight.shape)} and {tuple(down.weight.shape)}"
             )
         logger.info(
-            f"Layer {self.layer_index} runs its shared expert outside MegaMoE: "
-            f"{reason}"
+            "Layer %s runs its shared expert outside MegaMoE: %s",
+            self.layer_index,
+            reason,
         )
 
     def warmup(self) -> None:

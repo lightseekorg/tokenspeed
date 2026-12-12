@@ -64,7 +64,7 @@ class Qwen3Attention(nn.Module):
         head_dim: int | None = None,
         max_position_embeddings: int = 32768,
         quant_config: QuantizationConfig | None = None,
-        rms_norm_eps: float = None,
+        rms_norm_eps: float | None = None,
         attention_bias: bool = False,
         prefix: str = "",
     ) -> None:

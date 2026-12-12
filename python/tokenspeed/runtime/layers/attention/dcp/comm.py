@@ -163,8 +163,10 @@ def prepare_decode_exchange(
     )
     if torch.distributed.get_rank() == group[0]:
         logger.info(
-            f"KVP group {group} exchanges up to {DECODE_EXCHANGE_CAP_BYTES >> 10} KiB "
-            f"per rank {'in one hop' if prepared else 'through its collectives'}"
+            "KVP group %s exchanges up to %d KiB per rank %s",
+            group,
+            DECODE_EXCHANGE_CAP_BYTES >> 10,
+            "in one hop" if prepared else "through its collectives",
         )
     return prepared
 

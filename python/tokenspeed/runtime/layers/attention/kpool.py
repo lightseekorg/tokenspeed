@@ -325,7 +325,7 @@ def dsa_prefill_host_lengths(metadata: Any, num_extends: int) -> tuple[int, int]
     prefix_lens = [int(value) for value in prefix]
     extend_lens = [int(value) for value in extend]
     return sum(extend_lens), max(
-        (p + e for p, e in zip(prefix_lens, extend_lens)), default=0
+        (p + e for p, e in zip(prefix_lens, extend_lens, strict=True)), default=0
     )
 
 
@@ -364,14 +364,14 @@ def _upload_plan_arrays(
     # copy has landed.
     host = torch.empty(max(total, 1), dtype=torch.uint8, pin_memory=pin)
     staging = host.numpy()
-    for part, offset in zip(parts, offsets):
+    for part, offset in zip(parts, offsets, strict=True):
         staging[offset : offset + part.nbytes] = np.ascontiguousarray(part).view(
             np.uint8
         )
     uploaded = host.to(device, non_blocking=True)
     return tuple(
         uploaded[offset : offset + part.nbytes].view(_TORCH_DTYPES[part.dtype])
-        for part, offset in zip(parts, offsets)
+        for part, offset in zip(parts, offsets, strict=True)
     )
 
 

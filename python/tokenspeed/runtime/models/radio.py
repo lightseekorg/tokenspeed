@@ -274,7 +274,7 @@ class RadioEncoderBatch:
     def num_items(self) -> int:
         return len(self.lengths)
 
-    def select(self, indices: list[int]) -> "RadioEncoderBatch":
+    def select(self, indices: list[int]) -> RadioEncoderBatch:
         """Sub-batch at ``indices``, preserving order."""
         sequences = self.tokens.split(self.lengths)
         return RadioEncoderBatch(
