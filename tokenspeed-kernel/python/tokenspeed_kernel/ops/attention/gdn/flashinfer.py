@@ -42,6 +42,9 @@ Other prefill conventions (verified equal to bf16 on B200):
 
 from __future__ import annotations
 
+import functools
+import logging
+
 import torch
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnCheckpointLayout,
@@ -58,6 +61,8 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, error_fn, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+
+logger = logging.getLogger(__name__)
 
 platform = current_platform()
 SUPPORTED_HEAD_DIM = 128
@@ -80,6 +85,17 @@ if platform.is_hopper_plus:
     _gated_delta_rule_bf16_mtp = _flashinfer_gdn.gated_delta_rule_bf16_mtp
 
 
+@functools.cache
+def _warn_rubin_unavailable(operation: str) -> None:
+    """Log once why SM107 runs the portable GDN kernels instead of FlashInfer's Rubin ones."""
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
+
+    logger.warning(
+        f"FlashInfer Rubin GDN {operation} is unavailable, the portable kernels "
+        f"run: {compatibility_error(operation)}"
+    )
+
+
 def is_available() -> bool:
     """Whether the flashinfer GDN chunk-prefill kernel can run on this platform."""
     cuda_major = int(torch.version.cuda.split(".")[0]) if torch.version.cuda else 0
@@ -87,6 +103,8 @@ def is_available() -> bool:
     supported_arch = platform.is_hopper or platform.is_blackwell
     if platform.arch_version == ArchVersion(10, 7):
         supported_arch = _flashinfer_gdn.is_rubin_prefill_available()
+        if not supported_arch:
+            _warn_rubin_unavailable("prefill")
     return supported_arch and cuda_major >= 13
 
 
@@ -535,7 +553,10 @@ if current_platform().arch_version == ArchVersion(10, 7):
 
 def is_rubin_decode_available() -> bool:
     """Whether PR6604 is installed on an SM107 GPU."""
-    return _rubin is not None and _rubin.is_available()
+    if _rubin is not None and not _rubin.is_available():
+        _warn_rubin_unavailable("decode")
+        return False
+    return _rubin is not None
 
 
 flashinfer_rubin_gdn_decode_step = error_fn

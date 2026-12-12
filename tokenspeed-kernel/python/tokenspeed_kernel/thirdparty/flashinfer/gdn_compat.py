@@ -46,22 +46,36 @@ _SOURCES = {
     "decode": {
         "gdn_kernels.gdn_decode_bf16_state_rubin": "4c9a841b1ed82afca447b649f9b3120de57c70ebd50479e54aeb87d56e0b481c",
     },
+    # The modules whose device bodies gdn_pdl inlines into its PDL kernels.
+    "pdl": {
+        "gdn_decode": "bc479cb63214c574d6b22fe8897f0da19a8fc0117db1587f2b6f50f7b3f36d6d",
+        "gdn_prefill": "6cc45de6c8e645965d183041703991b88fab7f659dda59e49291259b0d7414f9",
+        "gdn_kernels.gdn_decode_mtp": "a4961632a76eb36917f81b352becef8b5fd441c8f61ee9bf54b3acb1b7699139",
+        "gdn_kernels.gdn_decode_bf16_state": "81b2ce5e19433ccb697a648ab216a488ed70b541e2d4851600417e8e7d08c3df",
+        "gdn_kernels.gdn_decode_pretranspose": "3c6fd4497b649302172414eb8eb36db32b76b2a851f5c76438f8bdd6208933b6",
+        "gdn_kernels.blackwell.gdn_prefill": "0068d71f55cc5028f91fe1537e9d7b42143f4ab1cb089ded2d1307ee73438ae6",
+    },
 }
 
 
 @functools.cache
-def compatibility_error(operation: Literal["prefill", "decode"]) -> str | None:
+def compatibility_error(operation: Literal["prefill", "decode", "pdl"]) -> str | None:
     """Return why Rubin GDN cannot run, or None for the audited upstream ABI.
 
     Args:
-        operation: The prefill or T=1 decode adapter being selected.
+        operation: The prefill or T=1 decode adapter being selected, or
+            ``"pdl"`` for the modules whose device bodies ``gdn_pdl`` inlines.
 
     Returns:
         A diagnostic for missing/changed upstream code. An unavailable adapter
         must not be registered, allowing automatic portable-kernel selection.
     """
     sources = _SOURCES[operation]
-    prefix = f"FlashInfer Rubin GDN {operation}"
+    prefix = (
+        "FlashInfer GDN PDL"
+        if operation == "pdl"
+        else f"FlashInfer Rubin GDN {operation}"
+    )
     try:
         import flashinfer
 
@@ -78,6 +92,9 @@ def compatibility_error(operation: Literal["prefill", "decode"]) -> str | None:
             ):
                 return f"{prefix}: unsupported upstream source flashinfer.{name}"
             modules[name] = module
+        if operation == "pdl":
+            # The PDL adapters bind their symbols by name and fail on a missing one.
+            return None
         if operation == "decode":
             module = modules["gdn_kernels.gdn_decode_bf16_state_rubin"]
             for name in (

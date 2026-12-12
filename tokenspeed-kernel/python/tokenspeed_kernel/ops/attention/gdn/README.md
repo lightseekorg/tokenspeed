@@ -176,6 +176,12 @@ Shared CuTe adaptation lives in `thirdparty/flashinfer/gdn_pdl.py`; vendor
 adapters do not import the op registration package. This keeps direct adapter
 imports independent of the registry's initialization order.
 
+Because the adapters inline upstream device bodies, they accept only the audited
+FlashInfer sources: `thirdparty/flashinfer/gdn_compat.py` pins their SHA-256
+(`compatibility_error("pdl")`), and a PDL adapter raises on any other source.
+On SM107 the Rubin prefill and decode fall back to the portable kernels when
+their own pins do not match, with one warning naming the reason.
+
 The MTP registration declares K=V=128, the geometry supported by both its BF16
 and FP32 state paths. Other value widths use portable verification. Direct
 BF16-state calls outside that geometry are rejected before the FP32-only

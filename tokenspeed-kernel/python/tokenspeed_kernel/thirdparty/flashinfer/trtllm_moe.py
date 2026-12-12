@@ -225,26 +225,39 @@ def _install_profile_cache_key(tuner_type: type, runner_type: type) -> None:
     tuner_type._get_cache_key = classmethod(profile_cache_key)
 
 
+# Each public entry and its factory must reach the next through the cloned globals.
+_DISPATCH = {
+    "trtllm_fp4_block_scale_moe": {"get_trtllm_moe_sm100_module"},
+    "trtllm_fp4_block_scale_routed_moe": {"get_trtllm_moe_sm100_module"},
+    "trtllm_fp4_block_scale_moe_routing_tile_n": {"get_trtllm_moe_sm100_module"},
+    "get_trtllm_moe_sm100_module": {"_get_trtllm_moe_sm100_module_impl"},
+    "_get_trtllm_moe_sm100_module_impl": {"_build_trtllm_moe_namespace"},
+    "_build_trtllm_moe_namespace": {"TrtllmMoERunner"},
+}
+
+
+def _code_names(function) -> set[str]:
+    """Global names ``function`` and the functions nested in it reference."""
+    names = set()
+    codes = [inspect.unwrap(function).__code__]
+    while codes:
+        code = codes.pop()
+        names |= set(code.co_names)
+        codes += [
+            const for const in code.co_consts if isinstance(const, types.CodeType)
+        ]
+    return names
+
+
 def _require_runner_rebinding(namespace: dict) -> None:
-    names = (
-        "trtllm_fp4_block_scale_moe",
-        "trtllm_fp4_block_scale_routed_moe",
-        "get_trtllm_moe_sm100_module",
-        "_get_trtllm_moe_sm100_module_impl",
-        "_build_trtllm_moe_namespace",
-    )
-    for name in names:
-        if name in namespace:
-            function = inspect.unwrap(namespace[name])
-            if (
-                "TrtllmMoERunner" in function.__code__.co_names
-                and function.__globals__ is namespace
-            ):
-                return
-    raise RuntimeError(
-        "FlashInfer MoE entrypoints no longer construct TrtllmMoERunner "
-        "through cloned globals; review the private tile policy adapter."
-    )
+    for name, callees in _DISPATCH.items():
+        function = inspect.unwrap(namespace[name])
+        missing = callees - _code_names(function)
+        if function.__globals__ is not namespace or missing:
+            raise RuntimeError(
+                f"FlashInfer {name} no longer reaches {sorted(callees)} through "
+                "cloned globals; review the private tile policy adapter."
+            )
 
 
 @functools.cache

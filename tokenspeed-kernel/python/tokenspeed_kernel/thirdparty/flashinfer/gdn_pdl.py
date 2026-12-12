@@ -146,8 +146,14 @@ def _adapt_module(module, *, kernels, launchers, entrypoints, caches, overrides)
     """Bind explicit upstream symbols into a private PDL compilation namespace.
 
     Missing symbols intentionally fail rather than silently launching a kernel
-    without dependency synchronization after an incompatible FlashInfer update.
+    without dependency synchronization after an incompatible FlashInfer update,
+    and so does any upstream source but the audited one (``gdn_compat``).
     """
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
+
+    reason = compatibility_error("pdl")
+    if reason is not None:
+        raise RuntimeError(reason)
     namespace = dict(vars(module))
     namespace["build_and_load_cute_dsl_kernel"] = functools.partial(
         _build_and_load_pdl_kernel,
