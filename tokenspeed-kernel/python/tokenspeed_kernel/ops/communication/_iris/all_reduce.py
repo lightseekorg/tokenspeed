@@ -3148,11 +3148,31 @@ class ProducerLamportTwoShot:
 
     @staticmethod
     def capacity(max_numel: int, world_size: int) -> int:
+        """Return the largest payload the two-shot serves within ``max_numel``.
+
+        Args:
+            max_numel: Requested capacity in elements.
+            world_size: Ranks in the group.
+
+        Returns:
+            ``max_numel`` rounded down to whole TILE-element tiles per rank,
+            a multiple of ``world_size * TILE``; 0 if no tile fits.
+        """
         alignment = world_size * ProducerLamportTwoShot.TILE
         return max_numel // alignment * alignment
 
     @staticmethod
     def heap_bytes(max_numel: int, world_size: int) -> int:
+        """Return the symmetric heap bytes that the two-shot allocates.
+
+        Args:
+            max_numel: Requested capacity in elements (see capacity).
+            world_size: Ranks in the group.
+
+        Returns:
+            The allocation size, in bytes, of the BF16 mailboxes
+            [NUM_STAGES, 2, world_size, capacity / world_size].
+        """
         capacity = ProducerLamportTwoShot.capacity(max_numel, world_size)
         return allocation_bytes(
             (ProducerLamportTwoShot.NUM_STAGES, 2, world_size, capacity // world_size),

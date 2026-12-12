@@ -700,8 +700,8 @@ class DeepseekV4MoE(nn.Module):
         input_ids: torch.Tensor,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        split_shared: bool,
         out: torch.Tensor | None = None,
-        split_shared: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Write the routed + shared sum into out when supplied.
 
@@ -764,12 +764,8 @@ class DeepseekV4MoE(nn.Module):
         staging: MegaMoEStagingBuffers | None = None,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         gate_rows: V41GateRows | None = None,
-        split_shared: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """The MoE output; ``staging`` is ``forward_mega_moe``'s.
-
-        ``split_shared`` is forward_normal's.
-        """
+    ) -> torch.Tensor:
+        """The MoE output; ``staging`` is ``forward_mega_moe``'s."""
         if self.use_mega_moe:
             if out is not None:
                 raise ValueError("DeepSeek V4 MegaMoE does not support out")
@@ -791,6 +787,6 @@ class DeepseekV4MoE(nn.Module):
             input_ids,
             num_global_tokens,
             max_num_tokens_per_gpu,
+            False,
             out,
-            split_shared,
         )

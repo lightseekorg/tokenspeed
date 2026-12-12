@@ -685,7 +685,9 @@ def test_generation_token_blacklist_scatter_matches_index_fill_across_batches(
         torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
-def test_hc_post_rejects_unfinished_reduction():
+def test_hc_post_rejects_unfinished_reduction(monkeypatch):
+    # CUDA fuses a deferred reduction into the consumer's norm instead.
+    monkeypatch.setattr(v41, "_v41_reduces_in_post", lambda: False)
     x = torch.zeros(1, 4)
     pending = v41.V41HCPost(x, x, x, object())
     with pytest.raises(RuntimeError, match="deferred reduction"):
@@ -1471,6 +1473,7 @@ def test_attention_reduction_precedes_hc_join_unless_fusible(
 ):
     """Record the stream-join boundary while running real CPU layer arithmetic."""
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    monkeypatch.setattr(v41, "_v41_reduces_in_post", lambda: False)
     torch.manual_seed(41)
     config = _config()
     mapping = _mapping(0, tp_size, tp_size)
@@ -2336,6 +2339,7 @@ def test_single_pass_two_layer_chain_and_comb_orientation(monkeypatch):
 )
 def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    monkeypatch.setattr(v41, "_v41_reduces_in_post", lambda: False)
     torch.manual_seed(91)
     config = _config()
     layers = [

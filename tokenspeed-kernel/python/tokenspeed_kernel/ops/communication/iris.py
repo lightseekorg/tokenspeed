@@ -36,6 +36,9 @@ from tokenspeed_kernel.platform import current_platform
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris import IrisGroup
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        ProducerLamportTwoShot,
+    )
     from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
         QuantizedResidualRMSNorm,
     )
@@ -358,7 +361,7 @@ class IrisAllReduce:
         self.lamport = (
             ProducerLamport(peers, max_numel=lamport_numel) if lamport_numel else None
         )
-        self.lamport_two_shot = None
+        self.lamport_two_shot: "ProducerLamportTwoShot | None" = None
 
     @staticmethod
     def lamport_two_shot_heap_bytes(max_numel: int, world_size: int) -> int:
@@ -386,7 +389,11 @@ class IrisAllReduce:
             ProducerLamportTwoShot,
         )
 
-        assert self.lamport_two_shot_supported(self.world_size, self.dtype)
+        if not self.lamport_two_shot_supported(self.world_size, self.dtype):
+            raise RuntimeError(
+                "The Lamport two-shot requires CDNA4, a group of 4 ranks and "
+                f"BF16; got {self.world_size} ranks of {self.dtype}"
+            )
         if self.lamport_two_shot is not None:
             if self.lamport_two_shot.max_numel < ProducerLamportTwoShot.capacity(
                 max_numel, self.world_size
