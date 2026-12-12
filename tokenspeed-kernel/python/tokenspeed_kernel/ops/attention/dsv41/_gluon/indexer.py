@@ -195,7 +195,8 @@ def _gather_block_logits(
 ):
     """Compact each query row's selected blocks into out.
 
-    Program (q, p) handles block slots p * BLOCKS onward of row q. Block slot s
+    Program (q, p) handles block slots p * BLOCKS, (p + P) * BLOCKS, ... of row q
+    (P programs a row), BLOCKS slots from each. Block slot s
     of the row (a block id of logits, -1 for padding) fills
     out[q, s * 8 : s * 8 + 8] with that block's 8 logits. A padding block, or a
     column at or past the row's visible length (capped at width), stores -inf.
@@ -233,24 +234,23 @@ def _gather_row(row, blocks, visible, lens, out, live_widths, query, blocks_stri
     if tl.program_id(1) == 0:
         selected = tl.minimum(tl.load(lens + query).to(tl.int32), num_blocks)
         tl.store(live_widths + query, selected * 8)
-    slots = tl.program_id(1) * BLOCKS + tl.arange(0, BLOCKS)
-    in_range = slots < num_blocks
-    block = tl.load(blocks + query * blocks_stride + slots, mask=in_range, other=-1).to(
-        tl.int64
-    )
     vis = tl.minimum(tl.load(visible + query).to(tl.int64), width)
-    columns = block[:, None] * 8 + tl.arange(0, 8)[None, :]
-    valid_columns = (block[:, None] >= 0) & (columns < vis)
-    values = tl.load(
-        row + columns,
-        mask=valid_columns,
-        other=-float("inf"),
-    )
-    tl.store(
-        out + query * out_stride + slots[:, None] * 8 + tl.arange(0, 8)[None, :],
-        values,
-        mask=in_range[:, None],
-    )
+    for first in range(
+        tl.program_id(1) * BLOCKS, num_blocks, tl.num_programs(1) * BLOCKS
+    ):
+        slots = first + tl.arange(0, BLOCKS)
+        in_range = slots < num_blocks
+        block = tl.load(
+            blocks + query * blocks_stride + slots, mask=in_range, other=-1
+        ).to(tl.int64)
+        columns = block[:, None] * 8 + tl.arange(0, 8)[None, :]
+        valid_columns = (block[:, None] >= 0) & (columns < vis)
+        values = tl.load(row + columns, mask=valid_columns, other=-float("inf"))
+        tl.store(
+            out + query * out_stride + slots[:, None] * 8 + tl.arange(0, 8)[None, :],
+            values,
+            mask=in_range[:, None],
+        )
 
 
 @triton.jit
@@ -371,7 +371,9 @@ def _score_select_packed(
                     packed=packed,
                 )
             if within:
-                _gather_block_logits[(queries, triton.cdiv(block_k, 256))](
+                # Later windows rarely hold rows: one program a row costs less.
+                gather_grid = (queries, 1 if window else triton.cdiv(block_k, 256))
+                _gather_block_logits[gather_grid](
                     buffer,
                     blocks,
                     visible,

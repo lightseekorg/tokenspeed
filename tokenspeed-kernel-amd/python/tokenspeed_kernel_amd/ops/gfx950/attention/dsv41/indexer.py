@@ -1483,6 +1483,9 @@ def gluon_dsv41_index_grouped_gfx950(
     # This program's share [lo, hi) of all groups' tiles, in group order.
     groups = (rows + _GROUP_ROWS - 1) // _GROUP_ROWS
     blocks = (groups + _WALK_BLOCK - 1) // _WALK_BLOCK
+    if PACKED:
+        # Row starts ascend: a window past the last row's start has no rows.
+        blocks = gl.where(gl.load(row_starts + rows - 1) < src.window_lo, 0, blocks)
     total = 0
     for block in range(blocks):
         total += gl.sum(_group_block_tiles(src, block, PACKED), axis=0)
@@ -1653,12 +1656,17 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
     kernel's registers); the programs split the rows' visible tiles on the
     device, so the grid depends on neither the rows' lengths nor the width.
     """
+    grid = _group_slots(logits.device)
     if packed is None:
         rows, width = logits.shape
         stride = logits.stride(0)
     else:
         rows, width, stride = visible.shape[0], packed.width, 0
-    kernel = gluon_dsv41_index_grouped_gfx950[(_group_slots(logits.device),)](
+        if packed.window:
+            # Later windows hold rows only past the first window's capacity
+            # (rarely), and a launch with fewer programs costs less.
+            grid = min(grid, _cu_count(logits.device))
+    kernel = gluon_dsv41_index_grouped_gfx950[(grid,)](
         values,
         scales.view(torch.uint8),
         w,
@@ -3320,6 +3328,9 @@ def launch_gluon_dsv41_index_block_select_gfx950(
     block_count = torch.empty(queries, dtype=torch.int32, device=logits.device)
     per_cta = 256
     grid = (queries, min(triton.cdiv(blocks, per_cta), max(1, 4096 // queries)))
+    if packed is not None and packed.window:
+        # Later windows rarely hold rows: one program a row costs less.
+        grid = (queries, 1)
     gluon_dsv41_index_block_max_gfx950[grid](
         logits,
         visible,
