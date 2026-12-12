@@ -184,6 +184,7 @@ def _worker(rank, size, rendezvous):
             index_topk=2048,
             kvp_size=1,
             kvp_rank=0,
+            dsa_kernel_solution=None,
         )
         qkv_parallel, output_parallel = validate_projection_settings(
             mapping, qkv_size, output_size

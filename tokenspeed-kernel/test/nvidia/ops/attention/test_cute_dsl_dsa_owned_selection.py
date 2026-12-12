@@ -41,9 +41,9 @@ from tokenspeed_kernel import platform  # noqa: E402
 if (
     not platform.ArchVersion(10, 0)
     <= platform.current_platform().arch_version
-    <= platform.ArchVersion(10, 3)
+    <= platform.ArchVersion(10, 7)
 ):
-    pytest.skip("requires SM100 or SM103", allow_module_level=True)
+    pytest.skip("requires SM100, SM103 or SM107", allow_module_level=True)
 
 from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     dsa_select_owned_candidates,

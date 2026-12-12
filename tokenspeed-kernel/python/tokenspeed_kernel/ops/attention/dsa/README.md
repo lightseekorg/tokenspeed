@@ -176,7 +176,7 @@ position % page_size` in candidate order, padded with -1, with the count per
 row. That is bit for bit the `dsa_merge_candidates` selection compacted to
 the rank's slots, without exchanging positions. A score plane reads an invalid
 candidate off its score, so `scores_out` holds -inf for every -1 offset.
-gfx950 and SM100/SM103 register it for a topk of 512, 1024, or 2048, each as
+gfx950 and SM100-SM107 register it for a topk of 512, 1024, or 2048, each as
 one launch over the gathered planes. gfx950's leaf accepts a power-of-two rank
 count, at most 16384 gathered scores per row, and rank chunks within 32-bit
 offsets. `cute_dsl_dsa_select_owned_candidates` runs one 1024-thread CTA per
@@ -543,7 +543,7 @@ each request's `query_group_size` rows consecutive;
 count among them, and the owned decode top-k (`select_owned_dsa_topk`) falls
 back to `dsa_index_candidates` where it refuses.
 
-On SM100-SM103 the `cute_dsl` leaf runs the fused decode top-k's kernels in a
+On SM100-SM107 the `cute_dsl` leaf runs the fused decode top-k's kernels in a
 KVP mode after the shared query quantization (`compile_candidates`):
 
 - The scorer scores every request whose last row sees more than `topk` keys
@@ -934,9 +934,15 @@ heads; this changes neither arithmetic nor the supported numerics envelopes.
 ### FlashInfer sparse query head counts
 
 TRTLLM-GEN does not accept 65–127 query heads. The FlashInfer sparse adapter
-pads these queries to 128 heads and returns only the original heads. The
-selected KV slots, scales, and FP8/BF16 input values stay unchanged. Supplied
-output buffers retain their identity and shape. Padding tensors are call-local
+pads these queries to 128 heads and returns only the original heads; the
+selected KV slots, scales, and FP8/BF16 input values stay unchanged. The DSA
+backend's startup probe enables padded KVP queries per mode when the cache is
+FP8, no kernel plan is set, and every LSE selection of the mode is
+`flashinfer_trtllm_dsa_prefill` or `flashinfer_trtllm_dsa_decode`. When this
+optimization is enabled, a KVP prefill or decode that gathers 65–127 heads
+lands them in a zero-padded 128-head query itself, which the adapter runs
+without a copy, and keeps the live heads' partials. Supplied output buffers
+retain their identity and shape. Padding tensors are call-local
 and follow the same stream and graph lifetime rules described above.
 An output buffer must use BF16 and reside on the query device, as required by
 the underlying FlashInfer operation.
