@@ -53,7 +53,18 @@ def _score_query_tile(queries: int, width: int, budget: int | None = None) -> in
 
 
 @triton.jit(
-    do_not_specialize=["Q0", "Q1", "Q2", "W0", "W1", "P0", "CS0", "MAX_POS"],
+    do_not_specialize=[
+        "Q0",
+        "Q1",
+        "Q2",
+        "W0",
+        "W1",
+        "P0",
+        "CS0",
+        "MAX_POS",
+        "ROWS",
+        "WIDTH",
+    ],
 )
 def _pack_index_queries_padded(
     Q,
@@ -64,6 +75,8 @@ def _pack_index_queries_padded(
     Z,
     POS,
     CS,
+    VIS,
+    STARTS,
     Q0,
     Q1,
     Q2,
@@ -72,11 +85,15 @@ def _pack_index_queries_padded(
     P0,
     CS0,
     MAX_POS,
+    ROWS,
+    WIDTH,
     HEADS: tl.constexpr,
     ZERO: tl.constexpr,
     BLOCK_H: tl.constexpr,
     ROPE: tl.constexpr,
     SCALE: tl.constexpr,
+    PACKED_STARTS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     first = tl.program_id(1) * BLOCK_H
@@ -84,6 +101,14 @@ def _pack_index_queries_padded(
         # Zero a per-token int32 output alongside the pack, saving a launch.
         if first == 0:
             tl.store(Z + token, 0)
+    if PACKED_STARTS:
+        # The packed row starts (_packed_row_starts) alongside the pack, saving
+        # a launch.
+        if (token == 0) & (first == 0):
+            r = tl.arange(0, BLOCK_R)
+            vis = tl.load(VIS + r, mask=r < ROWS, other=0).to(tl.int64)
+            span = (tl.minimum(tl.maximum(vis, 0), WIDTH) + 63) // 64 * 64
+            tl.store(STARTS + r, tl.cumsum(span, 0) - span, mask=r < ROWS)
     head = (first + tl.arange(0, BLOCK_H)).to(tl.int64)
     d = tl.arange(0, 128)
     live = head < HEADS
@@ -123,12 +148,15 @@ def _pack_index_queries_padded(
     tl.store(F + row, weight)
 
 
-def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero, rope):
+def _pack_index_q(
+    q: torch.Tensor, weights: torch.Tensor, zero, rope, packed_starts=None
+):
     """Write AMD's dense 32-head FP4 planes and FP32 weights without relayouts.
 
     ``zero`` is None or an int32 [tokens] tensor to fill with zeros. ``rope`` is
     None or the IndexQueryInput of pre-RoPE ``q``: the pack applies its RoPE and
-    weight scale first.
+    weight scale first. ``packed_starts`` is None or (visible, starts, width):
+    the pack also writes the tokens' packed row starts into starts.
     """
     tokens, heads, _ = q.shape
     if not 1 <= heads <= 32:
@@ -148,16 +176,22 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero, rope):
             folded if zero is None else zero,
             positions,
             cos_sin,
+            folded if packed_starts is None else packed_starts[0],
+            folded if packed_starts is None else packed_starts[1],
             *q.stride(),
             *weights.stride(),
             0 if rope is None else positions.stride(0),
             0 if rope is None else cos_sin.stride(0),
             0 if rope is None else cos_sin.shape[0],
+            tokens,
+            0 if packed_starts is None else packed_starts[2],
             heads,
             zero is not None,
             4,
             rope is not None,
             1.0 if rope is None else float(rope.weight_scale),
+            packed_starts is not None,
+            triton.next_power_of_2(tokens) if packed_starts is not None else 1,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -300,6 +334,7 @@ def _score_select_packed(
     select_blocks,
     block_maxima=None,
     gather_blocks=False,
+    row_starts=None,
 ):
     """Score and select Full rows into packed logits windows (gfx950).
 
@@ -307,7 +342,8 @@ def _score_select_packed(
     row order. One flat buffer of buffer_elems holds a window (_packed_window),
     and each window scores and selects the rows that start in it. The window
     count covers capacity-wide rows, so the launches do not depend on the rows'
-    lengths; a window past the rows' total does nothing.
+    lengths; a window past the rows' total does nothing. ``row_starts`` is
+    None or the rows' packed starts (one query chunk), as the pack wrote them.
     """
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import PackedLogits
 
@@ -333,10 +369,13 @@ def _score_select_packed(
         if table.stride(0):
             table = table.contiguous()
         visible = visible_lens[start:end].contiguous()
-        starts = torch.empty(queries, dtype=torch.int64, device=device)
-        _packed_row_starts[(1,)](
-            visible, starts, queries, width, BLOCK=triton.next_power_of_2(queries)
-        )
+        if row_starts is not None and queries == page_table.shape[0]:
+            starts = row_starts
+        else:
+            starts = torch.empty(queries, dtype=torch.int64, device=device)
+            _packed_row_starts[(1,)](
+                visible, starts, queries, width, BLOCK=triton.next_power_of_2(queries)
+            )
         if make_blocks:
             blocks, lens = block_out[start:end], block_lens[start:end]
         elif within:
@@ -609,6 +648,15 @@ def run_dsv41_csa2_index_topk(
         budget = _LOGITS_BUDGET_BYTES
         query_chunk_size = min(query_chunk_size, _QUERY_CHUNK_CAP)
     make_blocks = bool(candidate_topk)
+    width = need
+    window = _packed_window(min(query_chunk_size, tokens), width, budget)
+    packed = (
+        packed_logits
+        and window is not None
+        and request_ids is not None
+        and candidate_blocks is None
+    )
+    packed_starts = None
     if isinstance(index_q, _inputs.PreparedIndexQuery):
         # The caller packed every query, with FP32 scaled head weights.
         if weights.dtype != torch.float32:
@@ -621,18 +669,20 @@ def run_dsv41_csa2_index_topk(
         if not make_blocks:
             block_lens.zero_()
     else:
-        # Pack every query once; the pack also zeroes unused block lengths.
+        # Pack every query once; the pack also zeroes unused block lengths and,
+        # for packed logits in one query chunk, writes the packed row starts.
         q, w, _shards = _index_gather_heads(index_q, weights, process_group)
+        if packed and tokens <= query_chunk_size and visible_lens.is_contiguous():
+            packed_starts = (
+                visible_lens,
+                torch.empty(tokens, dtype=torch.int64, device=q.device),
+                width,
+            )
         values, scales, folded = _pack_index_q(
-            q, w, None if make_blocks else block_lens, rope
+            q, w, None if make_blocks else block_lens, rope, packed_starts
         )
-    width = need
-    window = _packed_window(min(query_chunk_size, tokens), width, budget)
     if (
-        packed_logits
-        and window is not None
-        and request_ids is not None
-        and candidate_blocks is None
+        packed
         and values.is_contiguous()
         and scales.is_contiguous()
         and folded.is_contiguous()
@@ -657,6 +707,7 @@ def run_dsv41_csa2_index_topk(
             select_blocks,
             block_maxima,
             gather_blocks,
+            None if packed_starts is None else packed_starts[1],
         )
     else:
         # Every tile has the same width, so one logits buffer serves them all; a
