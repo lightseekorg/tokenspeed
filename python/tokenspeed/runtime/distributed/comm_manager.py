@@ -743,8 +743,7 @@ class CommManager:
         )
 
     def gather_final_residual(self, residual: torch.Tensor, ctx: ForwardContext):
-        """All-gather the final norm's residual where this last layer left its
-        rows scattered (for aux hidden capture); mirrors post_final_norm_comm."""
+        """All-gather the final norm's scattered residual for aux hidden capture."""
         if not self.needs_final_all_gather():
             return residual
         return self.gather_scattered_rows(residual, ctx)

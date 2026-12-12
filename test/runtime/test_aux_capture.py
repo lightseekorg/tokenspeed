@@ -140,8 +140,7 @@ def test_aux_capture_is_the_reduced_layer_input(model_cls):
 
 
 class _PassThroughLastLayer:
-    """A last layer with a real communication policy; it and its final norm
-    (a GPU kernel) leave the rows unchanged."""
+    """Keep rows unchanged through the last layer and its final norm."""
 
     def __init__(self, comm: CommManager):
         comm.final_norm = lambda hidden, residual, ctx, norm: (hidden, residual)

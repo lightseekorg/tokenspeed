@@ -2039,7 +2039,7 @@ class DeepseekV3Model(BaseTransformerModel):
 
     @override
     def resolve_embed(self, config: PretrainedConfig, prefix: str) -> nn.Module:
-        # Replicated on every rank.
+        """Return a token embedding replicated on every rank."""
         return VocabParallelEmbedding(config.vocab_size, config.hidden_size)
 
     @override
