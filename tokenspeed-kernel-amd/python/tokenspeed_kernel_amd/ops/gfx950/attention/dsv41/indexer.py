@@ -2513,8 +2513,9 @@ def gluon_dsv41_index_topk_select_gfx950(
 @gluon.jit
 def _select_regs_pass(key, lane, prefix, keep, count, hist, bins, SHIFT: gl.constexpr, FIRST: gl.constexpr, NUM_WARPS: gl.constexpr):  # fmt: skip
     # One 8-bit MSD digit (bits SHIFT..SHIFT+7) of the keep-th largest live key
-    # (nonzero) among those whose higher bits equal prefix. Lane l adds to copy
-    # l % 16 of each bin (bin * 16 + copy), so at most 4 lanes of a wave hit one
+    # (nonzero) among those whose higher bits equal prefix, histogrammed into
+    # this pass's zeroed bins. In the first pass lane l adds to copy l % 16 of
+    # each bin (bin * 16 + copy) of hist, so at most 4 lanes of a wave hit one
     # address however the keys crowd into a bin.
     if FIRST:
         match = key != 0
@@ -2522,20 +2523,18 @@ def _select_regs_pass(key, lane, prefix, keep, count, hist, bins, SHIFT: gl.cons
         match = (key != 0) & ((key >> (SHIFT + 8)) == prefix)
     digit = ((key >> SHIFT) & 255).to(gl.int32)
     if FIRST:
-        # Every live key counts: unmasked, adding 0 for the dead ones.
+        # Every live key counts, and they crowd into few bins: unmasked adds
+        # (0 for the dead keys) into 16 copies, summed once all have landed.
         hist.atomic_scatter_add(match.to(gl.int32), digit * 16 + lane % 16, axis=0)
+        gl.barrier()
+        LR: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [NUM_WARPS, 1], [1, 0])
+        bins.store(gl.sum(hist.reshape([256, 16]).load(LR), 1))
     else:
-        # Few keys share the prefix: a masked add skips a column that no lane
-        # of the wave matches.
+        # Few keys share the prefix, spread over the digit's bins: a masked add
+        # straight into this pass's zeroed bins skips a column no lane of the
+        # wave matches.
         ones = gl.full(key.shape, 1, gl.int32, layout=key.type.layout)
-        hist.atomic_scatter_add(ones, digit * 16 + lane % 16, axis=0, mask=match)
-    gl.barrier()
-    # Sum each bin's 16 copies, clearing them for the next pass (every copy is
-    # read once, by the thread that clears it).
-    LR: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [NUM_WARPS, 1], [1, 0])
-    copies = hist.reshape([256, 16]).load(LR)
-    hist.reshape([256, 16]).store(gl.zeros([256, 16], gl.int32, layout=LR))
-    bins.store(gl.sum(copies, 1))
+        bins.atomic_scatter_add(ones, digit, axis=0, mask=match)
     gl.barrier()
     # Every warp holds the 256 bins whole (the layout repeats them), so each
     # picks the digit alone, with no cross-warp exchange.
@@ -2590,15 +2589,19 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
         (values > -float("inf")) & (col < width), _select_order_key(values), 0
     )
     lane = (col // PER) % 64
+    # The first pass's 16 copies of 256 bins, then each pass's 256 bins, all
+    # zeroed once.
     hist = gl.allocate_shared_memory(gl.int32, [256 * 16], SL)
-    bins = gl.allocate_shared_memory(gl.int32, [256], SL)
+    bins = gl.allocate_shared_memory(gl.int32, [4 * 256], SL)
     LZ: gl.constexpr = gl.BlockedLayout([256 * 16 // LANES], [64], [NUM_WARPS], [0])
     hist.store(gl.zeros([256 * 16], gl.int32, layout=LZ))
+    LZB: gl.constexpr = gl.BlockedLayout([4 * 256 // LANES], [64], [NUM_WARPS], [0])
+    bins.store(gl.zeros([4 * 256], gl.int32, layout=LZB))
     gl.barrier()
-    prefix, keep, count = _select_regs_pass(key, lane, 0, 0, take, hist, bins, 24, True, NUM_WARPS)  # fmt: skip
-    prefix, keep, count = _select_regs_pass(key, lane, prefix, keep, count, hist, bins, 16, False, NUM_WARPS)  # fmt: skip
-    prefix, keep, count = _select_regs_pass(key, lane, prefix, keep, count, hist, bins, 8, False, NUM_WARPS)  # fmt: skip
-    prefix, keep, count = _select_regs_pass(key, lane, prefix, keep, count, hist, bins, 0, False, NUM_WARPS)  # fmt: skip
+    prefix, keep, count = _select_regs_pass(key, lane, 0, 0, take, hist, bins.slice(0, 256), 24, True, NUM_WARPS)  # fmt: skip
+    prefix, keep, count = _select_regs_pass(key, lane, prefix, keep, count, hist, bins.slice(256, 256), 16, False, NUM_WARPS)  # fmt: skip
+    prefix, keep, count = _select_regs_pass(key, lane, prefix, keep, count, hist, bins.slice(512, 256), 8, False, NUM_WARPS)  # fmt: skip
+    prefix, keep, count = _select_regs_pass(key, lane, prefix, keep, count, hist, bins.slice(768, 256), 0, False, NUM_WARPS)  # fmt: skip
     # prefix is the take-th largest key; the first keep of its ties are picked.
     # Picks go in column order: lanes in order, a lane's columns in order. A
     # column's flags (1 above prefix, 1 << 16 a live tie) are kept as int32 and
