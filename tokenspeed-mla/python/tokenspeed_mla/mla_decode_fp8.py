@@ -21,33 +21,18 @@
 import argparse
 import math
 from types import SimpleNamespace
-from typing import Optional, Tuple, Type
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.cute.nvgpu.cpasync as cpasync
 import cutlass.cute.testing as testing
 import cutlass.memory
-from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
-
-# Compat shim: get_max_tmem_alloc_cols added in cutlass-dsl 4.4;
-# older versions don't have it, so we provide a fallback implementation.
-_TMEM_MAX_ALLOC_COLUMNS_MAP = {"sm_100": 512, "sm_103": 512, "sm_107": 576}
-
-
-def _get_max_tmem_alloc_cols(compute_capability: str) -> int:
-    if hasattr(cute.arch, "get_max_tmem_alloc_cols"):
-        return cute.arch.get_max_tmem_alloc_cols(compute_capability)
-    if compute_capability not in _TMEM_MAX_ALLOC_COLUMNS_MAP:
-        raise ValueError(f"Unsupported compute capability: {compute_capability}")
-    return _TMEM_MAX_ALLOC_COLUMNS_MAP[compute_capability]
-
-
-import cutlass.cute.nvgpu.cpasync as cpasync
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass._mlir.dialects import builtin, llvm, nvvm
+from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cute.typing import Boolean, Int32
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
@@ -84,6 +69,19 @@ except ImportError:
         make_compact_split_workspace,
         offset_split_workspace,
     )
+
+# Compat shim: get_max_tmem_alloc_cols added in cutlass-dsl 4.4;
+# older versions don't have it, so we provide a fallback implementation.
+_TMEM_MAX_ALLOC_COLUMNS_MAP = {"sm_100": 512, "sm_103": 512, "sm_107": 576}
+
+
+def _get_max_tmem_alloc_cols(compute_capability: str) -> int:
+    if hasattr(cute.arch, "get_max_tmem_alloc_cols"):
+        return cute.arch.get_max_tmem_alloc_cols(compute_capability)
+    if compute_capability not in _TMEM_MAX_ALLOC_COLUMNS_MAP:
+        raise ValueError(f"Unsupported compute capability: {compute_capability}")
+    return _TMEM_MAX_ALLOC_COLUMNS_MAP[compute_capability]
+
 
 # Please refer to https://github.com/NVIDIA/cutlass/blob/main/include/cute/arch/mma_sm100_desc.hpp#L412
 # For how to construct the Instruction Descriptor value.
@@ -201,10 +199,10 @@ Constraints for this example:
 class BlackwellMultiHeadLatentAttentionForwardFP8:
     def __init__(
         self,
-        acc_dtype: Type[cutlass.Numeric],
-        lse_dtype: Type[cutlass.Numeric],
-        mma_qk_tiler_mn: Tuple[int, int],
-        mma_pv_tiler_mn: Tuple[int, int],
+        acc_dtype: type[cutlass.Numeric],
+        lse_dtype: type[cutlass.Numeric],
+        mma_qk_tiler_mn: tuple[int, int],
+        mma_pv_tiler_mn: tuple[int, int],
         max_active_clusters: int,
         page_size: int,
         skip_correction_threshold: float,
@@ -464,19 +462,19 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         c_rope: cute.Tensor,
         page_table: cute.Tensor,
         o: cute.Tensor,
-        lse: Optional[cute.Tensor],
+        lse: cute.Tensor | None,
         workspace: cute.Tensor,
         split_kv: cutlass.Int32,
-        cache_seqs: Optional[cute.Tensor],
-        causal_seqs: Optional[cute.Tensor],  # per-request global causal bound (DCP)
-        block_split_kvs: Optional[cute.Tensor],
+        cache_seqs: cute.Tensor | None,
+        causal_seqs: cute.Tensor | None,  # per-request global causal bound (DCP)
+        block_split_kvs: cute.Tensor | None,
         softmax_scale: cutlass.Float32,
         output_scale: cutlass.Float32,
         stream: cuda.CUstream,
         use_pdl: cutlass.Constexpr = True,
-        local_visible_lens: Optional[cute.Tensor] = None,
-        block_split_offsets: Optional[cute.Tensor] = None,
-        block_split_tasks: Optional[cute.Tensor] = None,
+        local_visible_lens: cute.Tensor | None = None,
+        block_split_offsets: cute.Tensor | None = None,
+        block_split_tasks: cute.Tensor | None = None,
     ):
         """Execute the Multi-Head Latent Attention operation on the provided tensors.
 
@@ -1181,28 +1179,28 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         tiled_mma_pv: cute.TiledMma,
         tiled_mma_ws_epi: cute.TiledMma,
         tiled_mma_ws_splitn_epi: cute.TiledMma,
-        tma_atom_q_latent: Optional[cute.CopyAtom],
+        tma_atom_q_latent: cute.CopyAtom | None,
         mQL: cute.Tensor,
-        tma_atom_q_rope: Optional[cute.CopyAtom],
+        tma_atom_q_rope: cute.CopyAtom | None,
         mQR: cute.Tensor,
-        tma_atom_c_latent: Optional[cute.CopyAtom],
+        tma_atom_c_latent: cute.CopyAtom | None,
         mCL: cute.Tensor,
-        tma_atom_c_rope: Optional[cute.CopyAtom],
+        tma_atom_c_rope: cute.CopyAtom | None,
         mKR: cute.Tensor,
-        tma_atom_c_latent_transpose: Optional[cute.CopyAtom],
+        tma_atom_c_latent_transpose: cute.CopyAtom | None,
         mCLT: cute.Tensor,
         mPT: cute.Tensor,
-        mO: Optional[cute.Tensor],
-        mLSE: Optional[cute.Tensor],
-        mAccO: Optional[cute.Tensor],
-        mAccLSE: Optional[cute.Tensor],
+        mO: cute.Tensor | None,
+        mLSE: cute.Tensor | None,
+        mAccO: cute.Tensor | None,
+        mAccLSE: cute.Tensor | None,
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
         causal_seqs: cute.Tensor,  # per-request global causal bound (DCP)
-        local_visible_lens: Optional[cute.Tensor],
+        local_visible_lens: cute.Tensor | None,
         block_split_kvs: cute.Tensor,
-        block_split_offsets: Optional[cute.Tensor],
-        block_split_tasks: Optional[cute.Tensor],
+        block_split_offsets: cute.Tensor | None,
+        block_split_tasks: cute.Tensor | None,
         softmax_scale_log2: cutlass.Float32,
         output_scale: cutlass.Float32,
         q_latent_smem_layout_staged: cute.ComposedLayout,
@@ -1211,9 +1209,9 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         kc_rope_smem_layout_staged: cute.ComposedLayout,
         p_smem_layout_staged: cute.ComposedLayout,
         vc_smem_layout_staged: cute.ComposedLayout,
-        kc_latent_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        kc_rope_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        vc_smem_layout_for_tma: Optional[cute.ComposedLayout],
+        kc_latent_smem_layout_for_tma: cute.ComposedLayout | None,
+        kc_rope_smem_layout_for_tma: cute.ComposedLayout | None,
+        vc_smem_layout_for_tma: cute.ComposedLayout | None,
         cta_layout_vmnk: cute.Layout,
         tile_sched_params: MLAStaticTileSchedulerParams,
         SharedStorage: cutlass.Constexpr,
@@ -1862,7 +1860,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 mO[row, index % self.latent_dim, blk_coord[1], blk_coord[2]] = (
                     self.o_dtype(0)
                 )
-                if cutlass.const_expr(mLSE is not None):
+                # Keep compile-time const_expr separate from runtime check.
+                if cutlass.const_expr(mLSE is not None):  # noqa: SIM102
                     if index % self.latent_dim == 0:
                         mLSE[row, blk_coord[1], blk_coord[2]] = -self.lse_dtype.inf
 
@@ -1870,13 +1869,13 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
     def reduction_kernel(
         self,
         mO: cute.Tensor,
-        mLSE: Optional[cute.Tensor],
+        mLSE: cute.Tensor | None,
         mAccO: cute.Tensor,
         mAccLSE: cute.Tensor,
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
         block_split_kvs: cute.Tensor,
-        block_split_offsets: Optional[cute.Tensor],
+        block_split_offsets: cute.Tensor | None,
         has_local_visible_lens: cutlass.Constexpr,
         output_scale: cutlass.Float32,
     ):
@@ -1903,13 +1902,13 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
     def _reduce(
         self,
         mO: cute.Tensor,
-        mLSE: Optional[cute.Tensor],
+        mLSE: cute.Tensor | None,
         mAccO: cute.Tensor,
         mAccLSE: cute.Tensor,
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
         block_split_kvs: cute.Tensor,
-        block_split_offsets: Optional[cute.Tensor],
+        block_split_offsets: cute.Tensor | None,
         has_local_visible_lens: cutlass.Constexpr,
         output_scale: cutlass.Float32,
     ):
@@ -2055,14 +2054,15 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             for i in cutlass.range_constexpr(lse_per_thread):
                 sum_lse += cute.math.exp2(local_lse[i] - lse_max, fastmath=True)
             sum_lse = cute.arch.warp_reduction_sum(sum_lse)
-            # calculate the global_lse
+            # calculate the global_lse (preserve CuTe DSL float comparison)
+            sum_lse_nonzero = not sum_lse == self.lse_dtype(0.0)  # noqa: SIM201
             global_lse = (
                 lse_max + cute.math.log2(sum_lse, fastmath=True)
-                if not sum_lse == self.lse_dtype(0.0)
-                or sum_lse != sum_lse  # noqa: SIM201
+                if sum_lse_nonzero or sum_lse != sum_lse
                 else -self.lse_dtype.inf
             )
-            if tidx == 0 and d_tile_idx == 0:
+            # Keep runtime check separate from compile-time const_expr.
+            if tidx == 0 and d_tile_idx == 0:  # noqa: SIM102
                 if cutlass.const_expr(not self.skip_lse):
                     mLSE[blk_coord[0], blk_coord[1], blk_coord[2]] = global_lse
             # store the scale to shared memory, including output_scale (0 past local_split_kv)
@@ -4427,7 +4427,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
 
             # Full TMEM load to registers
             cute.copy(tmem_load_tiled_copy, tTR_tAcc, tTR_rAcc)
-            if cutlass.const_expr(common_params.local_visible_lens is not None):
+            # Keep compile-time const_expr separate from runtime check.
+            if cutlass.const_expr(  # noqa: SIM102
+                common_params.local_visible_lens is not None
+            ):
                 if row_sum == 0.0:
                     tTR_rAcc.fill(0.0)
 
@@ -4514,10 +4517,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                         ),
                         (1, 1, 1),
                     )
-                    if cutlass.const_expr(self.use_m64_ws):
-                        if cute.elem_less(cLSE[tidx][0], common_params.H):
-                            gLSE[tidx] = lse
-                    elif cutlass.const_expr(self.warps_in_n == 2):
+                    # Keep compile-time const_expr separate from runtime check.
+                    if cutlass.const_expr(  # noqa: SIM102
+                        self.use_m64_ws or self.warps_in_n == 2
+                    ):
                         if cute.elem_less(cLSE[tidx][0], common_params.H):
                             gLSE[tidx] = lse
             else:
@@ -4551,10 +4554,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                     ),
                     (1, 1, 1),
                 )
-                if cutlass.const_expr(self.use_m64_ws):
-                    if cute.elem_less(cLSE[tidx][0], common_params.H):
-                        gLSE[tidx] = lse
-                elif cutlass.const_expr(self.warps_in_n == 2):
+                # Keep compile-time const_expr separate from runtime check.
+                if cutlass.const_expr(  # noqa: SIM102
+                    self.use_m64_ws or self.warps_in_n == 2
+                ):
                     if cute.elem_less(cLSE[tidx][0], common_params.H):
                         gLSE[tidx] = lse
 
@@ -4735,10 +4738,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
     def _compute_grid(
         o: cute.Tensor,
         split_kv: cutlass.Int32,
-        cluster_shape_mnk: Tuple[int, int, int],
+        cluster_shape_mnk: tuple[int, int, int],
         max_active_clusters: int,
         is_persistent: bool,
-    ) -> Tuple[MLAStaticTileSchedulerParams, Tuple[int, int, int]]:
+    ) -> tuple[MLAStaticTileSchedulerParams, tuple[int, int, int]]:
         """Compute grid shape for the output tensor C.
 
         :param c: The output tensor C
@@ -4772,7 +4775,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         D: int,
         B: int,
         split_kv: int,
-        acc_dtype: Type[cutlass.Numeric],
+        acc_dtype: type[cutlass.Numeric],
     ) -> int:
         """Get the extra workspace(device memory) size for the MLA kernel when split_kv is not 1.
 
@@ -4804,7 +4807,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         S: cutlass.Int32,
         B: cutlass.Int32,
         split_kv: cutlass.Int32,
-        acc_dtype: Type[cutlass.Numeric],
+        acc_dtype: type[cutlass.Numeric],
         workspace: cute.Tensor,
     ) -> tuple[cute.Tensor, cute.Tensor]:
         """Initialize the workspace for the MLA kernel. Construct the intermediate tensors
@@ -4872,12 +4875,12 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         H: int,
         L: int,
         R: int,
-        in_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
-        acc_dtype: Type[cutlass.Numeric],
-        lse_dtype: Type[cutlass.Numeric],
-        mma_qk_tiler_mn: Tuple[int, int],
-        mma_pv_tiler_mn: Tuple[int, int],
+        in_dtype: type[cutlass.Numeric],
+        out_dtype: type[cutlass.Numeric],
+        acc_dtype: type[cutlass.Numeric],
+        lse_dtype: type[cutlass.Numeric],
+        mma_qk_tiler_mn: tuple[int, int],
+        mma_pv_tiler_mn: tuple[int, int],
         split_kv: int,
         is_persistent: bool,
         is_var_seq: bool,
@@ -4946,21 +4949,19 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             return False
         if is_var_split_kv and not is_var_seq:
             return False
-        if H <= 0 or H > mma_qk_tiler_mn[0]:
+        if H <= 0 or mma_qk_tiler_mn[0] < H:
             return False
         # When H < M tile, fold S_q into H to fill the MMA M dimension
         # H*S can be < M tile (padding with zeros via TMA OOB); it just can't exceed it
         if (
             mma_qk_tiler_mn[0] == 64
-            and H < mma_qk_tiler_mn[0]
-            and H * S > mma_qk_tiler_mn[0]
+            and mma_qk_tiler_mn[0] > H
+            and mma_qk_tiler_mn[0] < H * S
         ):
             return False
         if S < 1:
             return False
-        if K <= 0:
-            return False
-        return True
+        return K > 0
 
 
 def run(
@@ -4970,12 +4971,12 @@ def run(
     num_heads: int,
     latent_dim: int,
     rope_dim: int,
-    in_dtype: Type[cutlass.Numeric],
-    out_dtype: Type[cutlass.Numeric],
-    acc_dtype: Type[cutlass.Numeric],
-    lse_dtype: Type[cutlass.Numeric],
-    mma_qk_tiler_mn: Tuple[int, int],
-    mma_pv_tiler_mn: Tuple[int, int],
+    in_dtype: type[cutlass.Numeric],
+    out_dtype: type[cutlass.Numeric],
+    acc_dtype: type[cutlass.Numeric],
+    lse_dtype: type[cutlass.Numeric],
+    mma_qk_tiler_mn: tuple[int, int],
+    mma_pv_tiler_mn: tuple[int, int],
     split_kv: int,
     is_persistent: bool,
     is_var_seq: bool,
@@ -5055,6 +5056,9 @@ def run(
     :raises RuntimeError: If GPU is unavailable for computation
     """
 
+    import cutlass.torch as cutlass_torch
+    import torch
+
     if num_heads * seq_len_q <= 64 and torch.cuda.get_device_capability() == (10, 0):
         mma_qk_tiler_mn = (64, 128)
         mma_pv_tiler_mn = (64, 256)
@@ -5085,9 +5089,6 @@ def run(
     print(f"  skip_ref_check: {skip_ref_check}")
     print(f"  use_cold_l2: {use_cold_l2}")
     print(f"  is_causal: {is_causal}")
-
-    import cutlass.torch as cutlass_torch
-    import torch
 
     # Prepare pytorch tensors: Q, K, V (random from 0 to 2) and O (all zero)
     if not torch.cuda.is_available():
@@ -5485,10 +5486,7 @@ def run(
         )
         v_ref_paged = c_latent.reshape(batch_size * page_count, page_size, latent_dim)
 
-        if is_var_seq:
-            max_seq_len = torch.max(cache_seqs_ref)
-        else:
-            max_seq_len = seq_len_k
+        max_seq_len = torch.max(cache_seqs_ref) if is_var_seq else seq_len_k
 
         k_ref = torch.zeros([batch_size, 1, max_seq_len, latent_dim + rope_dim])
         v_ref = torch.zeros([batch_size, 1, max_seq_len, latent_dim])
@@ -5501,7 +5499,7 @@ def run(
         for b in range(batch_size):
             k_ref[b, :, cache_seqs_ref[b] :, :] = 0
             v_ref[b, :, cache_seqs_ref[b] :, :] = 0
-        import torch.nn.functional as F
+        import torch.nn.functional as F  # noqa: N812 -- standard PyTorch alias
 
         # Build spec-decoding causal mask: for Q token qi ∈ [0, S_q) and batch b,
         # valid KV positions are [0, cache_seqs_ref[b] - S_q + 1 + qi). The
@@ -5772,7 +5770,7 @@ def run(
 
 if __name__ == "__main__":
 
-    def parse_comma_separated_ints(s: str) -> Tuple[int, ...]:
+    def parse_comma_separated_ints(s: str) -> tuple[int, ...]:
         try:
             return tuple(int(x.strip()) for x in s.split(","))
         except ValueError:
@@ -5780,7 +5778,7 @@ if __name__ == "__main__":
                 "Invalid format. Expected comma-separated integers."
             )
 
-    def parse_mma_tiler(s: str) -> Tuple[int, int, Tuple[int, int]]:
+    def parse_mma_tiler(s: str) -> tuple[int, int, tuple[int, int]]:
         ret = parse_comma_separated_ints(s)
         if len(ret) != 2:
             raise argparse.ArgumentTypeError(

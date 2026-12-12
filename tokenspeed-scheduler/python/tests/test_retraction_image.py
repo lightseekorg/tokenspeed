@@ -78,8 +78,8 @@ def _host_rows(op) -> dict[str, int]:
     """key -> Host page for every row of a WriteBackOp."""
     return {
         key: page
-        for keys, pages in zip(op.content_hashes, op.dst_pages)
-        for key, page in zip(keys, pages)
+        for keys, pages in zip(op.content_hashes, op.dst_pages, strict=True)
+        for key, page in zip(keys, pages, strict=True)
     }
 
 

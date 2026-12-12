@@ -21,34 +21,19 @@
 import argparse
 import math
 from types import SimpleNamespace
-from typing import Optional, Tuple, Type
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.cute.nvgpu.cpasync as cpasync
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
 import cutlass.cute.testing as testing
 import cutlass.memory
-import torch
-
-# Compat shim: get_max_tmem_alloc_cols added in cutlass-dsl 4.4;
-# older versions don't have it, so we provide a fallback implementation.
-_TMEM_MAX_ALLOC_COLUMNS_MAP = {"sm_100": 512, "sm_103": 512, "sm_107": 576}
-
-
-def _get_max_tmem_alloc_cols(compute_capability: str) -> int:
-    if hasattr(cute.arch, "get_max_tmem_alloc_cols"):
-        return cute.arch.get_max_tmem_alloc_cols(compute_capability)
-    if compute_capability not in _TMEM_MAX_ALLOC_COLUMNS_MAP:
-        raise ValueError(f"Unsupported compute capability: {compute_capability}")
-    return _TMEM_MAX_ALLOC_COLUMNS_MAP[compute_capability]
-
-
-import cutlass.cute.nvgpu.cpasync as cpasync
 import cutlass.pipeline as pipeline
 import cutlass.torch as cutlass_torch
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
+import torch
 from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cute.runtime import from_dlpack
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
@@ -85,6 +70,19 @@ except ImportError:
         make_compact_split_workspace,
         offset_split_workspace,
     )
+
+# Compat shim: get_max_tmem_alloc_cols added in cutlass-dsl 4.4;
+# older versions don't have it, so we provide a fallback implementation.
+_TMEM_MAX_ALLOC_COLUMNS_MAP = {"sm_100": 512, "sm_103": 512, "sm_107": 576}
+
+
+def _get_max_tmem_alloc_cols(compute_capability: str) -> int:
+    if hasattr(cute.arch, "get_max_tmem_alloc_cols"):
+        return cute.arch.get_max_tmem_alloc_cols(compute_capability)
+    if compute_capability not in _TMEM_MAX_ALLOC_COLUMNS_MAP:
+        raise ValueError(f"Unsupported compute capability: {compute_capability}")
+    return _TMEM_MAX_ALLOC_COLUMNS_MAP[compute_capability]
+
 
 """
 A Multi-Head Latent Attention (MLA) example with FP16/BF16 inputs for SM100, SM103 and SM107 using CuTe DSL.
@@ -157,10 +155,10 @@ Constraints for this example:
 class BlackwellMultiHeadLatentAttentionForwardFP16:
     def __init__(
         self,
-        acc_dtype: Type[cutlass.Numeric],
-        lse_dtype: Type[cutlass.Numeric],
-        mma_qk_tiler_mn: Tuple[int, int],
-        mma_pv_tiler_mn: Tuple[int, int],
+        acc_dtype: type[cutlass.Numeric],
+        lse_dtype: type[cutlass.Numeric],
+        mma_qk_tiler_mn: tuple[int, int],
+        mma_pv_tiler_mn: tuple[int, int],
         max_active_clusters: int,
         page_size: int,
         skip_correction_threshold: float,
@@ -332,15 +330,15 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
         lse: cute.Tensor,
         workspace: cute.Tensor,
         split_kv: cutlass.Int32,
-        cache_seqs: Optional[cute.Tensor],
-        block_split_kvs: Optional[cute.Tensor],
+        cache_seqs: cute.Tensor | None,
+        block_split_kvs: cute.Tensor | None,
         softmax_scale: cutlass.Float32,
         output_scale: cutlass.Float32,
         stream: cuda.CUstream,
         use_pdl: cutlass.Constexpr = False,
-        local_visible_lens: Optional[cute.Tensor] = None,
-        block_split_offsets: Optional[cute.Tensor] = None,
-        block_split_tasks: Optional[cute.Tensor] = None,
+        local_visible_lens: cute.Tensor | None = None,
+        block_split_offsets: cute.Tensor | None = None,
+        block_split_tasks: cute.Tensor | None = None,
     ):
         """Execute the Multi-Head Latent Attention operation on the provided tensors.
 
@@ -915,27 +913,27 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
         self,
         tiled_mma_qk: cute.TiledMma,
         tiled_mma_pv: cute.TiledMma,
-        tma_atom_q_latent: Optional[cute.CopyAtom],
+        tma_atom_q_latent: cute.CopyAtom | None,
         mQL: cute.Tensor,
-        tma_atom_q_rope: Optional[cute.CopyAtom],
+        tma_atom_q_rope: cute.CopyAtom | None,
         mQR: cute.Tensor,
-        tma_atom_c_latent: Optional[cute.CopyAtom],
+        tma_atom_c_latent: cute.CopyAtom | None,
         mCL: cute.Tensor,
-        tma_atom_c_rope: Optional[cute.CopyAtom],
+        tma_atom_c_rope: cute.CopyAtom | None,
         mKR: cute.Tensor,
-        tma_atom_c_latent_transpose: Optional[cute.CopyAtom],
+        tma_atom_c_latent_transpose: cute.CopyAtom | None,
         mCLT: cute.Tensor,
         mPT: cute.Tensor,
-        mO: Optional[cute.Tensor],
-        mLSE: Optional[cute.Tensor],
-        mAccO: Optional[cute.Tensor],
-        mAccLSE: Optional[cute.Tensor],
+        mO: cute.Tensor | None,
+        mLSE: cute.Tensor | None,
+        mAccO: cute.Tensor | None,
+        mAccLSE: cute.Tensor | None,
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
         block_split_kvs: cute.Tensor,
-        local_visible_lens: Optional[cute.Tensor],
-        block_split_offsets: Optional[cute.Tensor],
-        block_split_tasks: Optional[cute.Tensor],
+        local_visible_lens: cute.Tensor | None,
+        block_split_offsets: cute.Tensor | None,
+        block_split_tasks: cute.Tensor | None,
         softmax_scale_log2: cutlass.Float32,
         output_scale: cutlass.Float32,
         q_latent_smem_layout_staged: cute.ComposedLayout,
@@ -1539,7 +1537,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
                 mO[row, index % self.latent_dim, blk_coord[1], blk_coord[2]] = (
                     self.o_dtype(0)
                 )
-                if cutlass.const_expr(mLSE is not None):
+                # Keep compile-time const_expr separate from runtime check.
+                if cutlass.const_expr(mLSE is not None):  # noqa: SIM102
                     if index % self.latent_dim == 0:
                         mLSE[row, blk_coord[1], blk_coord[2]] = -self.lse_dtype.inf
 
@@ -1553,7 +1552,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
         block_split_kvs: cute.Tensor,
-        block_split_offsets: Optional[cute.Tensor],
+        block_split_offsets: cute.Tensor | None,
         has_local_visible_lens: cutlass.Constexpr,
     ):
         """Reduce split requests after attention; direct-output rows only wait for PDL."""
@@ -1584,7 +1583,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
         block_split_kvs: cute.Tensor,
-        block_split_offsets: Optional[cute.Tensor],
+        block_split_offsets: cute.Tensor | None,
         has_local_visible_lens: cutlass.Constexpr,
     ):
         """The reduction kernel for Multi-Head Latent Attention (MLA) that combines intermediate results
@@ -1678,14 +1677,15 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             for i in cutlass.range_constexpr(lse_per_thread):
                 sum_lse += cute.math.exp2(local_lse[i] - lse_max, fastmath=True)
             sum_lse = cute.arch.warp_reduction_sum(sum_lse)
-            # calculate the global_lse
+            # calculate the global_lse (preserve CuTe DSL float comparison)
+            sum_lse_nonzero = not sum_lse == self.lse_dtype(0.0)  # noqa: SIM201
             global_lse = (
                 lse_max + cute.math.log2(sum_lse, fastmath=True)
-                if not sum_lse == self.lse_dtype(0.0)
-                or sum_lse != sum_lse  # noqa: SIM201
+                if sum_lse_nonzero or sum_lse != sum_lse
                 else -self.lse_dtype.inf
             )
-            if tidx == 0:
+            # Keep runtime check separate from compile-time const_expr.
+            if tidx == 0:  # noqa: SIM102
                 if cutlass.const_expr(not self.skip_lse):
                     mLSE[blk_coord[0], blk_coord[1], blk_coord[2]] = global_lse
             # store the scale to shared memory
@@ -1858,9 +1858,9 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
                     )
                 else:
                     sPT_for_copy[None, idx, load_pt_producer_state.index].fill(0)
-            mbar_ptr = load_pt_pipeline.producer_get_barrier(
+            mbar_ptr = load_pt_pipeline.producer_get_barrier(  # noqa: F841
                 load_pt_producer_state
-            )  # noqa: F841
+            )
             load_pt_pipeline.producer_commit(load_pt_producer_state)
             load_pt_producer_state.advance()
             k_index += 1
@@ -3650,7 +3650,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             ):
                 tTR_rAcc[i] = tTR_rAcc[i] * epilogue_params.output_scale * inv_row_sum
 
-            if cutlass.const_expr(common_params.local_visible_lens is not None):
+            # Keep compile-time const_expr separate from runtime check.
+            if cutlass.const_expr(  # noqa: SIM102
+                common_params.local_visible_lens is not None
+            ):
                 if row_sum == 0.0:
                     tTR_rAcc.fill(0.0)
 
@@ -3704,7 +3707,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
                         ),
                         (1, 1, 1),
                     )
-                    if cutlass.const_expr(self.warps_in_n == 2):
+                    # Keep compile-time const_expr separate from runtime check.
+                    if cutlass.const_expr(self.warps_in_n == 2):  # noqa: SIM102
                         if cute.elem_less(cLSE[tidx][0], common_params.H):
                             gLSE[tidx] = lse
             else:
@@ -3738,7 +3742,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
                     ),
                     (1, 1, 1),
                 )
-                if cutlass.const_expr(self.warps_in_n == 2):
+                # Keep compile-time const_expr separate from runtime check.
+                if cutlass.const_expr(self.warps_in_n == 2):  # noqa: SIM102
                     if cute.elem_less(cLSE[tidx][0], common_params.H):
                         gLSE[tidx] = lse
 
@@ -3944,10 +3949,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
     def _compute_grid(
         o: cute.Tensor,
         split_kv: cutlass.Int32,
-        cluster_shape_mnk: Tuple[int, int, int],
+        cluster_shape_mnk: tuple[int, int, int],
         max_active_clusters: int,
         is_persistent: bool,
-    ) -> Tuple[MLAStaticTileSchedulerParams, Tuple[int, int, int]]:
+    ) -> tuple[MLAStaticTileSchedulerParams, tuple[int, int, int]]:
         """Compute grid shape for the output tensor C.
 
         :param c: The output tensor C
@@ -3981,7 +3986,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
         D: int,
         B: int,
         split_kv: int,
-        acc_dtype: Type[cutlass.Numeric],
+        acc_dtype: type[cutlass.Numeric],
     ) -> int:
         """Get the extra workspace(device memory) size for the MLA kernel when split_kv is not 1.
 
@@ -4013,7 +4018,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
         S: cutlass.Int32,
         B: cutlass.Int32,
         split_kv: cutlass.Int32,
-        acc_dtype: Type[cutlass.Numeric],
+        acc_dtype: type[cutlass.Numeric],
         workspace: cute.Tensor,
     ) -> tuple[cute.Tensor, cute.Tensor]:
         """Initialize the workspace for the MLA kernel. Construct the intermediate tensors
@@ -4076,12 +4081,12 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
         H: int,
         L: int,
         R: int,
-        in_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
-        acc_dtype: Type[cutlass.Numeric],
-        lse_dtype: Type[cutlass.Numeric],
-        mma_qk_tiler_mn: Tuple[int, int],
-        mma_pv_tiler_mn: Tuple[int, int],
+        in_dtype: type[cutlass.Numeric],
+        out_dtype: type[cutlass.Numeric],
+        acc_dtype: type[cutlass.Numeric],
+        lse_dtype: type[cutlass.Numeric],
+        mma_qk_tiler_mn: tuple[int, int],
+        mma_pv_tiler_mn: tuple[int, int],
         split_kv: int,
         is_persistent: bool,
         is_var_seq: bool,
@@ -4147,9 +4152,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             return False
         if S < 1:
             return False
-        if K <= 0:
-            return False
-        return True
+        return K > 0
 
 
 def run(
@@ -4159,12 +4162,12 @@ def run(
     num_heads: int,
     latent_dim: int,
     rope_dim: int,
-    in_dtype: Type[cutlass.Numeric],
-    out_dtype: Type[cutlass.Numeric],
-    acc_dtype: Type[cutlass.Numeric],
-    lse_dtype: Type[cutlass.Numeric],
-    mma_qk_tiler_mn: Tuple[int, int],
-    mma_pv_tiler_mn: Tuple[int, int],
+    in_dtype: type[cutlass.Numeric],
+    out_dtype: type[cutlass.Numeric],
+    acc_dtype: type[cutlass.Numeric],
+    lse_dtype: type[cutlass.Numeric],
+    mma_qk_tiler_mn: tuple[int, int],
+    mma_pv_tiler_mn: tuple[int, int],
     split_kv: int,
     is_persistent: bool,
     is_var_seq: bool,
@@ -4658,10 +4661,7 @@ def run(
         )
         v_ref_paged = c_latent.reshape(batch_size * page_count, page_size, latent_dim)
 
-        if is_var_seq:
-            max_seq_len = torch.max(cache_seqs_ref)
-        else:
-            max_seq_len = seq_len_k
+        max_seq_len = torch.max(cache_seqs_ref) if is_var_seq else seq_len_k
 
         k_ref = torch.zeros([batch_size, 1, max_seq_len, latent_dim + rope_dim])
         v_ref = torch.zeros([batch_size, 1, max_seq_len, latent_dim])
@@ -4674,7 +4674,7 @@ def run(
         for b in range(batch_size):
             k_ref[b, :, cache_seqs_ref[b] :, :] = 0
             v_ref[b, :, cache_seqs_ref[b] :, :] = 0
-        import torch.nn.functional as F
+        import torch.nn.functional as F  # noqa: N812 -- standard PyTorch alias
 
         o_ref = F.scaled_dot_product_attention(
             q_ref,
@@ -4925,7 +4925,7 @@ def run(
 
 if __name__ == "__main__":
 
-    def parse_comma_separated_ints(s: str) -> Tuple[int, ...]:
+    def parse_comma_separated_ints(s: str) -> tuple[int, ...]:
         try:
             return tuple(int(x.strip()) for x in s.split(","))
         except ValueError:
@@ -4933,7 +4933,7 @@ if __name__ == "__main__":
                 "Invalid format. Expected comma-separated integers."
             )
 
-    def parse_mma_tiler(s: str) -> Tuple[int, int, Tuple[int, int]]:
+    def parse_mma_tiler(s: str) -> tuple[int, int, tuple[int, int]]:
         ret = parse_comma_separated_ints(s)
         if len(ret) != 2:
             raise argparse.ArgumentTypeError(

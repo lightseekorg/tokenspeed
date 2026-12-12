@@ -255,7 +255,7 @@ def _fp8_block_gate_up_gfx1250(
     LOADS_PER_TILE: gl.constexpr = 2
     gl.static_assert(BLOCK_K % SCALE_BLOCK == 0 and HIDDEN % BLOCK_K == 0)
     gl.static_assert(SCALE_BLOCK % BLOCK_N == 0, "a column tile shares one scale row")
-    gl.static_assert(1 <= PREFETCH and PREFETCH < NUM_BUFFERS)
+    gl.static_assert(PREFETCH >= 1 and PREFETCH < NUM_BUFFERS)
     gl.static_assert(NUM_K_TILES >= PREFETCH)
 
     pid = gl.program_id(0)
@@ -473,7 +473,7 @@ def _fp8_block_down_gfx1250(
     LOADS_PER_TILE: gl.constexpr = 2
     gl.static_assert(BLOCK_K % SCALE_BLOCK == 0 and INTERMEDIATE % BLOCK_K == 0)
     gl.static_assert(SCALE_BLOCK % BLOCK_N == 0 or BLOCK_N % SCALE_BLOCK == 0)
-    gl.static_assert(1 <= PREFETCH and PREFETCH < NUM_BUFFERS)
+    gl.static_assert(PREFETCH >= 1 and PREFETCH < NUM_BUFFERS)
     gl.static_assert(NUM_K_TILES >= PREFETCH)
 
     pid = gl.program_id(0)
@@ -991,9 +991,11 @@ def _select_tiles(
     num_routes: int, num_experts: int, inter: int, num_sms: int
 ) -> tuple[_TileConfig, _TileConfig | _PersistentTiles]:
     """Gate/up and down tiles for a batch, from its average routes per expert."""
-    for max_routes, gate_up, down in _REGIMES:
-        if max_routes is None or num_routes <= max_routes * num_experts:
-            break
+    gate_up, down = next(
+        (g, d)
+        for max_routes, g, d in _REGIMES
+        if max_routes is None or num_routes <= max_routes * num_experts
+    )
     gate_up_programs = min(num_experts, num_routes) * (
         inter // _FEW_PROGRAMS_GATE_UP.block_n
     )

@@ -56,33 +56,33 @@ def dispatch():
             return args
 
     available = Mock(return_value=True)
-    namespace = dict(
-        torch=torch,
-        Any=object,
-        KimiLinearMLAAttention=Base,
-        mla_prolog_available=available,
-        mla_prolog=Mock(),
-        sigmoid_mul=lambda x, gate: x * torch.sigmoid(gate),
-    )
+    namespace = {
+        "torch": torch,
+        "Any": object,
+        "KimiLinearMLAAttention": Base,
+        "mla_prolog_available": available,
+        "mla_prolog": Mock(),
+        "sigmoid_mul": lambda x, gate: x * torch.sigmoid(gate),
+    }
     exec(
         compile(ast.Module(body=[cls], type_ignores=[]), str(SOURCE), "exec"), namespace
     )
     layer = namespace[cls.name]()
-    for name, value in dict(
-        hidden_size=3072,
-        num_heads=32,
-        q_lora_rank=1536,
-        kv_lora_rank=512,
-        qk_nope_head_dim=128,
-        qk_rope_head_dim=64,
-        v_head_dim=128,
-        use_output_gate=True,
-        attention_backend="mla",
-        _MLA_KERNEL_BACKENDS=("mla",),
-        w_kc=object(),
-        component_mapping=SimpleNamespace(tp_size=1),
-        attn_mqa=SimpleNamespace(layer_id=3),
-    ).items():
+    for name, value in {
+        "hidden_size": 3072,
+        "num_heads": 32,
+        "q_lora_rank": 1536,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "use_output_gate": True,
+        "attention_backend": "mla",
+        "_MLA_KERNEL_BACKENDS": ("mla",),
+        "w_kc": object(),
+        "component_mapping": SimpleNamespace(tp_size=1),
+        "attn_mqa": SimpleNamespace(layer_id=3),
+    }.items():
         setattr(layer, name, value)
     for name in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj"):
         setattr(layer, name, SimpleNamespace(_weight_nz_transposed=True))

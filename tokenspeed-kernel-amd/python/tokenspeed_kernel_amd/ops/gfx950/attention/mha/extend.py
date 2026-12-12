@@ -267,9 +267,10 @@ def _select_extend_tile(
         for tile in _EXTEND_TILES
         if (tile[1] == _WARP_PIPELINE_NUM_WARPS) == warp_pipeline
     ]
-    for block_m, num_warps in tiles:
-        if max_seqlen_q <= block_m:
-            break
+    block_m, num_warps = next(
+        ((bm, nw) for bm, nw in tiles if max_seqlen_q <= bm),
+        tiles[-1],
+    )
     return _extend_tile(block_m, num_warps, group_size)
 
 
@@ -1981,9 +1982,11 @@ def _extend(
     # Bound on q-blocks with query rows: the dense count plus one partial
     # block for each further request.
     num_q_blocks = min(rect_num_q_blocks, triton.cdiv(total_q, block_q) + batch - 1)
-    stage_args = dict(
-        head_dim=head_dim, page_size=page_size, element_size=k_cache.element_size()
-    )
+    stage_args = {
+        "head_dim": head_dim,
+        "page_size": page_size,
+        "element_size": k_cache.element_size(),
+    }
     num_stages = _extend_stages(
         num_workgroups=num_q_blocks * n_kv_heads,
         split=num_kv_splits > 1,

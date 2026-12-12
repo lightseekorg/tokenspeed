@@ -603,28 +603,28 @@ def _check_decode_gpu(case, variable_kv, dtype, partial_fp16, min_split_kv):
         else sorted({0, case.batch // 2, case.batch - 1})
     )
     expected = _reference_mla(q, kv, tables, lengths, indices)
-    kwargs = dict(
-        query=q,
-        kv_cache=kv,
-        workspace_buffer=workspace,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        block_tables=tables,
-        seq_lens=lengths,
-        max_seq_len=case.kv_len,
-        softmax_scale=192**-0.5,
-        output_scale=1.0,
-        out=out,
-        is_var_seq=variable_kv,
-        causal_mask=True,
-        window_left=-1,
-        enable_pdl=False,
-        return_lse=False,
-        causal_seqs=None,
-        cp_world=1,
-        cp_rank=0,
-        min_split_kv=min_split_kv,
-    )
+    kwargs = {
+        "query": q,
+        "kv_cache": kv,
+        "workspace_buffer": workspace,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "block_tables": tables,
+        "seq_lens": lengths,
+        "max_seq_len": case.kv_len,
+        "softmax_scale": 192**-0.5,
+        "output_scale": 1.0,
+        "out": out,
+        "is_var_seq": variable_kv,
+        "causal_mask": True,
+        "window_left": -1,
+        "enable_pdl": False,
+        "return_lse": False,
+        "causal_seqs": None,
+        "cp_world": 1,
+        "cp_rank": 0,
+        "min_split_kv": min_split_kv,
+    }
     tokenspeed_mla_decode(**kwargs)
     torch.cuda.synchronize()
     _check_output(out[indices], expected, dtype)
@@ -702,22 +702,24 @@ def _check_packed_gpu():
             device="cuda",
         )
         out = storage[512:-512].view(case.batch, case.q_len, case.heads, 512)
-        kwargs = dict(
-            query=q,
-            kv_cache=kv,
+        kwargs = {
+            "query": q,
+            "kv_cache": kv,
             # Exercise the runtime's workspace bound even for small H * Q.
-            workspace_buffer=workspace[: num_sms * case.heads * case.q_len * 513 * 4],
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            block_tables=tables,
-            seq_lens=lengths,
-            max_seq_len=case.kv_len,
-            softmax_scale=192**-0.5,
-            is_var_seq=variable_kv,
-            enable_pdl=pdl,
-            out=out,
-            return_lse=True,
-        )
+            "workspace_buffer": workspace[
+                : num_sms * case.heads * case.q_len * 513 * 4
+            ],
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "block_tables": tables,
+            "seq_lens": lengths,
+            "max_seq_len": case.kv_len,
+            "softmax_scale": 192**-0.5,
+            "is_var_seq": variable_kv,
+            "enable_pdl": pdl,
+            "out": out,
+            "return_lse": True,
+        }
         result, lse = decode.tokenspeed_mla_decode(**kwargs)
         assert selections[-1] is expected_packed
         torch.cuda.synchronize()
@@ -786,22 +788,22 @@ def _check_packed_masks_gpu(interleave):
                             torch.tensor(2.0, device="cuda")
                         )
                         visible[batch, row] = high - low
-                kwargs = dict(
-                    query=q,
-                    kv_cache=kv,
-                    workspace_buffer=workspace,
-                    kv_lora_rank=512,
-                    qk_rope_head_dim=64,
-                    block_tables=tables,
-                    seq_lens=lengths,
-                    max_seq_len=case.kv_len,
-                    softmax_scale=192**-0.5,
-                    is_var_seq=True,
-                    causal_mask=causal,
-                    window_left=window,
-                    enable_pdl=True,
-                    return_lse=True,
-                )
+                kwargs = {
+                    "query": q,
+                    "kv_cache": kv,
+                    "workspace_buffer": workspace,
+                    "kv_lora_rank": 512,
+                    "qk_rope_head_dim": 64,
+                    "block_tables": tables,
+                    "seq_lens": lengths,
+                    "max_seq_len": case.kv_len,
+                    "softmax_scale": 192**-0.5,
+                    "is_var_seq": True,
+                    "causal_mask": causal,
+                    "window_left": window,
+                    "enable_pdl": True,
+                    "return_lse": True,
+                }
                 result, lse = tokenspeed_mla_decode(**kwargs)
                 _check_output(result, expected, dtype)
                 lse_tol = 0.05 if dtype == "fp8" else 0.002
@@ -850,26 +852,26 @@ def _check_packed_masks_gpu(interleave):
             expected_lse[0, row] = logits.logsumexp(-1) / math.log(2)
             visible[0, row] = count
 
-        kwargs = dict(
-            query=query,
-            kv_cache=cache,
-            workspace_buffer=workspace,
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            block_tables=table,
-            seq_lens=torch.tensor(
+        kwargs = {
+            "query": query,
+            "kv_cache": cache,
+            "workspace_buffer": workspace,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "block_tables": table,
+            "seq_lens": torch.tensor(
                 [local_kv.shape[0]], device="cuda", dtype=torch.int32
             ),
-            max_seq_len=local_kv.shape[0],
-            softmax_scale=192**-0.5,
-            is_var_seq=False,
-            causal_mask=True,
-            cp_world=world,
-            cp_rank=rank,
-            cp_interleave_size=interleave,
-            causal_seqs=torch.tensor([length], device="cuda", dtype=torch.int32),
-            return_lse=True,
-        )
+            "max_seq_len": local_kv.shape[0],
+            "softmax_scale": 192**-0.5,
+            "is_var_seq": False,
+            "causal_mask": True,
+            "cp_world": world,
+            "cp_rank": rank,
+            "cp_interleave_size": interleave,
+            "causal_seqs": torch.tensor([length], device="cuda", dtype=torch.int32),
+            "return_lse": True,
+        }
         output, lse = tokenspeed_mla_decode(**kwargs)
         _check_output(output, expected, "fp8")
         torch.testing.assert_close(lse, expected_lse, atol=0.05, rtol=0.001)
@@ -913,8 +915,15 @@ def _check_reducer_variants(partial_fp16):
             ]:
                 # Exercise the original full-capacity reducer and all new
                 # topologies through the same wrapper/cache in one process.
-                def compile_variant(*args, **kwargs):
-                    kwargs.update(reducer_d_tiles=bands, reducer_max_splits=max_splits)
+                def compile_variant(
+                    *args,
+                    _bands=bands,
+                    _max_splits=max_splits,
+                    **kwargs,
+                ):
+                    kwargs.update(
+                        reducer_d_tiles=_bands, reducer_max_splits=_max_splits
+                    )
                     return original_compile(*args, **kwargs)
 
                 decode._get_compiled_mla_kernel = compile_variant
@@ -992,20 +1001,20 @@ def _check_reducer_capacity_preserves_outputs(q_len, causal_mask):
         for row, count in enumerate(pages):
             tables[row, :count] = torch.arange(first, first + count, device="cuda")
             first += count
-        kwargs = dict(
-            query=query,
-            kv_cache=kv,
-            workspace_buffer=workspace,
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            block_tables=tables,
-            seq_lens=torch.tensor(lengths, dtype=torch.int32, device="cuda"),
-            max_seq_len=max_seq_len,
-            softmax_scale=192**-0.5,
-            causal_mask=causal_mask,
-            return_lse=True,
-            min_split_kv=min_split_kv,
-        )
+        kwargs = {
+            "query": query,
+            "kv_cache": kv,
+            "workspace_buffer": workspace,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "block_tables": tables,
+            "seq_lens": torch.tensor(lengths, dtype=torch.int32, device="cuda"),
+            "max_seq_len": max_seq_len,
+            "softmax_scale": 192**-0.5,
+            "causal_mask": causal_mask,
+            "return_lse": True,
+            "min_split_kv": min_split_kv,
+        }
         results = []
         # The 8-split floor, the previous floor of 4, and the largest capacity.
         for compile_variant in (
@@ -1068,29 +1077,29 @@ def _check_sm107_output_gpu(
     # A partial M tile must not write beyond the caller's output tensor.
     out_storage.view(torch.uint8).fill_(0xA5)
     out = out_storage[:output_elements].view(case.batch, case.q_len, case.heads, 512)
-    kwargs = dict(
-        query=q,
-        kv_cache=kv,
-        workspace_buffer=workspace,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        block_tables=tables,
-        seq_lens=lengths,
-        max_seq_len=case.kv_len,
-        softmax_scale=192**-0.5,
-        output_scale=1.0,
-        out=out,
-        is_var_seq=variable_kv,
-        causal_mask=causal_mask,
-        window_left=-1,
-        enable_pdl=True,
-        return_lse=True,
-        causal_seqs=None,
-        cp_world=1,
-        cp_rank=0,
-        min_split_kv=min_split_kv,
-        local_visible_lens=None,
-    )
+    kwargs = {
+        "query": q,
+        "kv_cache": kv,
+        "workspace_buffer": workspace,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "block_tables": tables,
+        "seq_lens": lengths,
+        "max_seq_len": case.kv_len,
+        "softmax_scale": 192**-0.5,
+        "output_scale": 1.0,
+        "out": out,
+        "is_var_seq": variable_kv,
+        "causal_mask": causal_mask,
+        "window_left": -1,
+        "enable_pdl": True,
+        "return_lse": True,
+        "causal_seqs": None,
+        "cp_world": 1,
+        "cp_rank": 0,
+        "min_split_kv": min_split_kv,
+        "local_visible_lens": None,
+    }
     # Reference with Q and K positions laid out as in _reference_mla.
     expected, expected_lse = [], []
     for b in range(case.batch):
@@ -1509,13 +1518,13 @@ def _check_per_request_split_gpu(
         dtype=torch.int64,
         device="cuda",
     )
-    split_args = dict(
-        num_heads=heads,
-        q_len=q_len,
-        max_seq_len=case.kv_len,
-        min_split_kv=8,
-        dtype=q.dtype,
-    )
+    split_args = {
+        "num_heads": heads,
+        "q_len": q_len,
+        "max_seq_len": case.kv_len,
+        "min_split_kv": 8,
+        "dtype": q.dtype,
+    }
     uniform = torch.full_like(seq_lens, 4096)
     tokenspeed_mla_decode_split_kvs(uniform, splits, offsets, tasks, **split_args)
     (uniform_split,) = set(splits.tolist())
@@ -1551,23 +1560,23 @@ def _check_per_request_split_gpu(
         dtype=torch.bfloat16 if dtype_name == "fp8" else q.dtype,
         device="cuda",
     )
-    kwargs = dict(
-        query=q,
-        kv_cache=kv,
-        workspace_buffer=workspace,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        block_tables=tables,
-        seq_lens=seq_lens,
-        max_seq_len=case.kv_len,
-        softmax_scale=192**-0.5,
-        out=out,
-        min_split_kv=8,
-        block_split_kvs=splits,
-        block_split_offsets=offsets,
-        block_split_tasks=tasks,
-        causal_mask=causal,
-    )
+    kwargs = {
+        "query": q,
+        "kv_cache": kv,
+        "workspace_buffer": workspace,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "block_tables": tables,
+        "seq_lens": seq_lens,
+        "max_seq_len": case.kv_len,
+        "softmax_scale": 192**-0.5,
+        "out": out,
+        "min_split_kv": 8,
+        "block_split_kvs": splits,
+        "block_split_offsets": offsets,
+        "block_split_tasks": tasks,
+        "causal_mask": causal,
+    }
     indices = list(range(len(lengths))) if batch <= 6 else [0, 1, batch // 2, batch - 1]
     tokenspeed_mla_decode(**kwargs)
     torch.cuda.synchronize()
@@ -1673,26 +1682,26 @@ def _check_split_slice_gpu(dtype_name, partial_fp16):
     )
     for request in (0, 1):
         # Keep the full map: replanning either slice alone would choose one split.
-        args = dict(
-            query=q[request : request + 1],
-            kv_cache=kv,
-            workspace_buffer=workspace,
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            block_tables=tables[request : request + 1],
-            seq_lens=lengths[request : request + 1],
-            max_seq_len=case.kv_len,
-            softmax_scale=192**-0.5,
-            output_scale=1.75,
-            is_var_seq=True,
-            causal_mask=True,
-            enable_pdl=True,
-            return_lse=True,
-            min_split_kv=1,
-            block_split_kvs=splits[request : request + 1],
-            block_split_offsets=offsets[request : request + 2],
-            block_split_tasks=tasks,
-        )
+        args = {
+            "query": q[request : request + 1],
+            "kv_cache": kv,
+            "workspace_buffer": workspace,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "block_tables": tables[request : request + 1],
+            "seq_lens": lengths[request : request + 1],
+            "max_seq_len": case.kv_len,
+            "softmax_scale": 192**-0.5,
+            "output_scale": 1.75,
+            "is_var_seq": True,
+            "causal_mask": True,
+            "enable_pdl": True,
+            "return_lse": True,
+            "min_split_kv": 1,
+            "block_split_kvs": splits[request : request + 1],
+            "block_split_offsets": offsets[request : request + 2],
+            "block_split_tasks": tasks,
+        }
         decode.tokenspeed_mla_decode(**args)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -1785,25 +1794,25 @@ def _check_local_visible_gpu(
                 dtype=q.dtype,
             )
 
-    kwargs = dict(
-        query=q,
-        kv_cache=kv,
-        workspace_buffer=workspace,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        block_tables=tables,
-        seq_lens=lengths,
-        max_seq_len=case.kv_len,
-        softmax_scale=192**-0.5,
-        out=out,
-        is_var_seq=not persistent,
-        causal_mask=True,
-        return_lse=True,
-        local_visible_lens=visible,
-        block_split_kvs=splits,
-        block_split_offsets=offsets,
-        block_split_tasks=tasks,
-    )
+    kwargs = {
+        "query": q,
+        "kv_cache": kv,
+        "workspace_buffer": workspace,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "block_tables": tables,
+        "seq_lens": lengths,
+        "max_seq_len": case.kv_len,
+        "softmax_scale": 192**-0.5,
+        "out": out,
+        "is_var_seq": not persistent,
+        "causal_mask": True,
+        "return_lse": True,
+        "local_visible_lens": visible,
+        "block_split_kvs": splits,
+        "block_split_offsets": offsets,
+        "block_split_tasks": tasks,
+    }
     boundaries = [0, 1, 63, 64, 65, 127, 128, 129, 257, kv_len]
     initial = torch.tensor(
         [

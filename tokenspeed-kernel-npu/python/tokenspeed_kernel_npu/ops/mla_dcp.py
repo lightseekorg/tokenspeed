@@ -157,7 +157,7 @@ class _DCPMLAQueryHandler(_DCPMLAHandler):
 
 def mla_partial(query, cache, table, binding, scale):
     """Q[T,H,576] and packed local cache -> normalized O[T,H,512], ln LSE."""
-    import flash_ops  # noqa: F401 -- load the existing packed reader
+    import flash_ops  # noqa: F401 -- registers torch.ops.custom
 
     if not hasattr(torch.ops.custom.npu_mla_fia_packed, "out"):
         raise RuntimeError("MLA DCP requires the packed FIA .out operator")

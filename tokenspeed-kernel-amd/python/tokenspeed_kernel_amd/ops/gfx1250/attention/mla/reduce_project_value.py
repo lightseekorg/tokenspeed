@@ -358,7 +358,7 @@ def _mla_query_block_reduce_project_value_kernel(
 
     offs_d = d_block * BLOCK_D + gl.arange(0, BLOCK_D, layout=D_LAYOUT)
     acc = gl.zeros([SPLIT_CHUNK, BLOCK_D], gl.float32, layout=TILE_LAYOUT)
-    for chunk in range(0, gl.cdiv(active_splits, SPLIT_CHUNK)):
+    for chunk in range(gl.cdiv(active_splits, SPLIT_CHUNK)):
         offs_split = chunk * SPLIT_CHUNK + gl.arange(
             0, SPLIT_CHUNK, layout=CHUNK_LAYOUT
         )
@@ -519,6 +519,6 @@ def gluon_mla_query_block_reduce_project_value_gfx1250(
 
 
 __all__ = [
-    "gluon_mla_reduce_project_value_gfx1250",
     "gluon_mla_query_block_reduce_project_value_gfx1250",
+    "gluon_mla_reduce_project_value_gfx1250",
 ]

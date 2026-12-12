@@ -23,7 +23,7 @@ CDNA4-swizzled e8m0 block scales (optionally fused with routed gather)."""
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 import torch
 from tokenspeed_kernel_amd._triton import tl, triton
@@ -743,7 +743,7 @@ def _flatten_to_2d(x: torch.Tensor):
 def fp8_quantize(
     x: torch.Tensor,
     scale: float | torch.Tensor | None = None,
-    out: Optional[torch.Tensor] = None,
+    out: torch.Tensor | None = None,
     fp8_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> torch.Tensor:
     assert x.dtype in (

@@ -365,16 +365,16 @@ def transpose_fp32_router_weight_gfx950(weight: torch.Tensor) -> torch.Tensor:
 def _gemv_launch(x, weight, out, rows: int, multiplier: float):
     """The GEMV's arguments and compile-time options for ``rows`` rows."""
     k, n = x.shape[1], weight.shape[0]
-    return (x, weight, out, rows), dict(
-        K=k,
-        N=n,
+    return (x, weight, out, rows), {
+        "K": k,
+        "N": n,
         # Bucketed so at most five variants compile per (K, N).
-        BLOCK_M=triton.next_power_of_2(rows),
+        "BLOCK_M": triton.next_power_of_2(rows),
         # Scalar loads keep K values that are not 16-byte aligned addressable.
-        VECTOR=_VECTOR if k % _VECTOR == 0 else 1,
-        MULTIPLIER=float(multiplier),
-        num_warps=_NUM_WARPS,
-    )
+        "VECTOR": _VECTOR if k % _VECTOR == 0 else 1,
+        "MULTIPLIER": float(multiplier),
+        "num_warps": _NUM_WARPS,
+    }
 
 
 def _splitk_launch(
@@ -626,7 +626,7 @@ def supports_gluon_fp32_router_gemv_mm_a16w16_gfx950(
     block_m, block_n, split_k, waves, _ = _WITH_MM_ROUTER_CONFIG
     mm_config = _choose_decode_config(rows, mm_n, mm_k)
     return (
-        0 < rows
+        rows > 0
         and (
             rows <= _WITH_MM_ANY_ROUTER_MAX_ROWS
             or _choose_splitk_config(rows, n, k) == _WITH_MM_ROUTER_CONFIG
@@ -875,8 +875,8 @@ __all__ = [
     "gluon_fp32_router_gemv_mm_a16w16_gfx950",
     "gluon_fp32_router_gemv_mm_a16w16_num_counters_gfx950",
     "gluon_fp32_router_gemv_num_counters_gfx950",
+    "launch_gluon_fp32_router_gemv_gfx950",
     "launch_gluon_fp32_router_gemv_mm_a16w16_gfx950",
     "supports_gluon_fp32_router_gemv_mm_a16w16_gfx950",
-    "launch_gluon_fp32_router_gemv_gfx950",
     "transpose_fp32_router_weight_gfx950",
 ]

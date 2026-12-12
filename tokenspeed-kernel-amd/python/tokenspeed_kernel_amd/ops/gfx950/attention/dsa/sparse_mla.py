@@ -255,19 +255,19 @@ _topk_workspace_region: Callable[[], AbstractContextManager[object]] = (
 )
 
 __all__ = [
-    "set_topk_workspace_region",
-    "launch_gluon_dsa_decode_topk_bf16_gfx950",
-    "launch_gluon_dsa_decode_topk_fp8_gfx950",
-    "launch_gluon_dsa_decode_topk_fp8_rows_gfx950",
-    "launch_gluon_dsa_decode_topk_standard_gfx950",
     "gluon_dsa_kpool_prefill_logits_gfx950",
     "gluon_dsa_kpool_prefill_plan_logits_gfx950",
     "gluon_dsa_logical_topk_gfx950",
     "gluon_dsa_row_bounded_logical_topk_gfx950",
+    "launch_gluon_dsa_decode_topk_bf16_gfx950",
+    "launch_gluon_dsa_decode_topk_fp8_gfx950",
+    "launch_gluon_dsa_decode_topk_fp8_rows_gfx950",
+    "launch_gluon_dsa_decode_topk_standard_gfx950",
     "launch_gluon_dsa_prefill_topk_bf16_gfx950",
     "launch_gluon_dsa_prefill_topk_fp8_gfx950",
     "launch_gluon_dsa_prefill_topk_fp8_rows_gfx950",
     "launch_gluon_dsa_prefill_topk_standard_gfx950",
+    "set_topk_workspace_region",
 ]
 
 

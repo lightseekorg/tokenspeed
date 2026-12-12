@@ -398,9 +398,9 @@ __all__ = [
     "REGIONS",
     "ROW_BLOCKS",
     "UP_BLOCKS",
-    "up_tasks",
     "Weights",
     "down_stage",
     "stages",
     "up_stage",
+    "up_tasks",
 ]

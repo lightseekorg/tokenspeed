@@ -1065,11 +1065,11 @@ def launch_gluon_muse_spark_layer_gfx950(
 
 __all__ = [
     "BASES",
-    "MAX_ROWS",
-    "launch_gluon_muse_spark_layer_gfx950",
     "FULL_SPLITS",
     "KV_DTYPES",
+    "MAX_ROWS",
     "SLIDING_SPLITS",
     "gluon_muse_spark_layer_gfx950",
+    "launch_gluon_muse_spark_layer_gfx950",
     "layer_plan",
 ]

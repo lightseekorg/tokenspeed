@@ -764,7 +764,7 @@ def _mla_decode_fwd_reduce_kernel(
 
     offs_d = d_block * BLOCK_D + gl.arange(0, BLOCK_D, layout=D_LAYOUT)
     acc = gl.zeros([SPLIT_CHUNK, BLOCK_D], gl.float32, layout=TILE_LAYOUT)
-    for chunk in range(0, cdiv_fn(active_splits, SPLIT_CHUNK)):
+    for chunk in range(cdiv_fn(active_splits, SPLIT_CHUNK)):
         offs_split = chunk * SPLIT_CHUNK + gl.arange(
             0, SPLIT_CHUNK, layout=CHUNK_LAYOUT
         )
@@ -1628,7 +1628,7 @@ def launch_gluon_mla_decode_projected_value_gfx1250(
 
 __all__ = [
     "launch_gluon_mla_decode_gfx1250",
+    "launch_gluon_mla_decode_projected_value_gfx1250",
     "launch_gluon_mla_decode_query_blocks_gfx1250",
     "launch_gluon_mla_decode_query_blocks_projected_value_gfx1250",
-    "launch_gluon_mla_decode_projected_value_gfx1250",
 ]

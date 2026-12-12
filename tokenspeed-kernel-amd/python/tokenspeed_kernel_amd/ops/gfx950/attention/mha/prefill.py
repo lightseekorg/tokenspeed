@@ -797,7 +797,7 @@ def process_attention_tile(
     v_offsets = base_v_offsets
     offs_n = base_offs_n
 
-    for _ in range(0, main_end):
+    for _ in range(main_end):
         program.issue_load_k(k_offsets, k_smem)
         if cfg.DEFER_V_LOAD:
             async_copy.wait_group(0)
@@ -981,7 +981,7 @@ def process_long_window_attention_tile(
     kv_end = program.q_start + cfg.BLOCK_M
     kv_end = gl.where(kv_end < program.seq_len, kv_end, program.seq_len)
     num_kv_tiles = (kv_end - kv_start + cfg.BLOCK_N - 1) // cfg.BLOCK_N
-    for _ in range(0, num_kv_tiles):
+    for _ in range(num_kv_tiles):
         m_i, l_i, acc = process_sliding_kv_tile(
             program, k_smem, v_smem, q, kv_start, mask_n, mask_diff, m_i, l_i, acc
         )

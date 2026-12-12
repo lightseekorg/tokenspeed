@@ -914,7 +914,7 @@ def gluon_mm_a16w16_medium_gfx950(
                     mask=t_mask,
                 )
             async_copy.commit_group()
-        for k in range(0, k_tiles - (NUM_BUFFERS - 1)):
+        for k in range(k_tiles - (NUM_BUFFERS - 1)):
             refill = k + NUM_BUFFERS - 1
             async_copy.buffer_load_to_shared(
                 smemA.index(refill % NUM_BUFFERS),
@@ -2202,7 +2202,7 @@ def _derived_decode_config(bucket: int, N: int, K: int, cus: int) -> _DecodeConf
     return (block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, 1)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _derived_decode_configs(
     N: int, K: int, buckets: frozenset[int], cus: int
 ) -> dict[int, _DecodeConfig]:

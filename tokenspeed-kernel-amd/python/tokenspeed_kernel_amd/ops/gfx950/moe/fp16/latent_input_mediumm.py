@@ -265,7 +265,7 @@ def gluon_latent_input_mediumm_gfx950(
     # stage reads the next tile from LDS and refills the slot just consumed,
     # so NUM_BUFFERS - 1 copies stay in flight behind the MFMA block.
     main_rounds: gl.constexpr = (k_tiles - NUM_BUFFERS) // NUM_BUFFERS
-    for _ in range(0, main_rounds):
+    for _ in range(main_rounds):
         for slot in gl.static_range(NUM_BUFFERS):
             async_copy.wait_group(NUM_BUFFERS - 2)
             with gl.amd.warp_pipeline_stage("mfma", priority=0):
@@ -475,28 +475,28 @@ def launch_gluon_latent_input_mediumm_gfx950(
         routed.stride(0),
         shared.stride(0),
     )
-    common = dict(
-        K=_K3_HIDDEN,
-        ROUTER_N=_K3_ROUTER,
-        ROUTED_N=_K3_ROUTED,
-        SHARED_N=_K3_SHARED,
-        HAS_LINEAR_BETA=linear_beta is not None,
-        BLOCK_N=_BLOCK_N,
-        BLOCK_K=_BLOCK_K,
-        NUM_BUFFERS=_NUM_BUFFERS,
-        NUM_XCDS=_NUM_XCDS,
-        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
-    )
+    common = {
+        "K": _K3_HIDDEN,
+        "ROUTER_N": _K3_ROUTER,
+        "ROUTED_N": _K3_ROUTED,
+        "SHARED_N": _K3_SHARED,
+        "HAS_LINEAR_BETA": linear_beta is not None,
+        "BLOCK_N": _BLOCK_N,
+        "BLOCK_K": _BLOCK_K,
+        "NUM_BUFFERS": _NUM_BUFFERS,
+        "NUM_XCDS": _NUM_XCDS,
+        "llvm_fn_attrs": (("amdgpu-agpr-alloc", "0,0"),),
+    }
 
     def tile(rows: int) -> dict:
         warps_m, warps_n = _WARPS[rows]
-        return common | dict(
-            BLOCK_M=rows,
-            WARPS_M=warps_m,
-            WARPS_N=warps_n,
-            XCD_SCHEDULE=_XCD_SCHEDULE[rows],
-            num_warps=warps_m * warps_n,
-        )
+        return common | {
+            "BLOCK_M": rows,
+            "WARPS_M": warps_m,
+            "WARPS_N": warps_n,
+            "XCD_SCHEDULE": _XCD_SCHEDULE[rows],
+            "num_warps": warps_m * warps_n,
+        }
 
     if warm_variants:
         for rows in _WARPS:

@@ -144,13 +144,13 @@ class Runtime:
         for op in plan.cache:
             if isinstance(op, ts.Cache.LoadBackOp):
                 for op_id, groups_, sources in zip(
-                    op.op_ids, op.group_ids, op.src_pages
+                    op.op_ids, op.group_ids, op.src_pages, strict=True
                 ):
                     # Every source stands for a page the pool pins.
                     self.loads.append(
                         [
                             (group, self.pages[(group, source)])
-                            for group, source in zip(groups_, sources)
+                            for group, source in zip(groups_, sources, strict=True)
                         ]
                     )
                     self.open_loads.append(op_id)
@@ -348,7 +348,9 @@ def test_prompts_sharing_a_pool_prefix_both_resume_from_it():
     prefixes = {}
     for _ in range(6):
         for batch in reader_rt.plan(reader).forward:
-            for rid, prefix in zip(batch.request_ids, batch.extend_prefix_lens):
+            for rid, prefix in zip(
+                batch.request_ids, batch.extend_prefix_lens, strict=False
+            ):
                 prefixes.setdefault(rid, prefix)
                 _advance(reader, rid, [1000])
     assert prefixes == {"x": len(prompt), "y": len(prompt)}
@@ -482,7 +484,7 @@ def test_a_junction_cut_publishes_its_checkpoint_to_the_pool(role):
     rows = {
         rid: tokens
         for batch in plan.forward
-        for rid, tokens in zip(batch.request_ids, batch.input_lengths)
+        for rid, tokens in zip(batch.request_ids, batch.input_lengths, strict=True)
     }
     # The branch stops where the pool's KV ends, on either role.
     assert rows["branch"] == len(shared)

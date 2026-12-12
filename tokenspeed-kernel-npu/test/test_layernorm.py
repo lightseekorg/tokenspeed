@@ -23,7 +23,9 @@ import torch
 
 torch_npu = pytest.importorskip("torch_npu")
 
-from tokenspeed_kernel_npu.ops.layernorm import rmsnorm
+from tokenspeed_kernel_npu.ops.layernorm import (  # noqa: E402 -- requires torch_npu
+    rmsnorm,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.npu.is_available(), reason="Ascend RMSNorm tests require an NPU"

@@ -114,7 +114,7 @@ def _elements_are_disjoint(tensor) -> bool:
     for size, stride in sorted(
         (
             (size, stride)
-            for size, stride in zip(tensor.shape, tensor.stride())
+            for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
             if size > 1
         ),
         key=lambda dim: dim[1],

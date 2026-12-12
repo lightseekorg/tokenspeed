@@ -36,6 +36,7 @@ import urllib.request
 from fnmatch import fnmatchcase
 from html import escape
 from pathlib import Path
+from typing import ClassVar
 
 import yaml
 from cryptography import x509
@@ -226,8 +227,8 @@ def source_sha(package, version, workflow):
                     )
                 )
 
-                def claim(number):
-                    return certificate.extensions.get_extension_for_oid(
+                def claim(number, cert=certificate):
+                    return cert.extensions.get_extension_for_oid(
                         x509.ObjectIdentifier(f"1.3.6.1.4.1.57264.1.{number}")
                     ).value.value.decode()
 
@@ -454,8 +455,8 @@ def index_release(root, variant, package, release):
 
 
 class Release:
-    packages_by_stage = PACKAGES
-    pr_files = PR_FILES
+    packages_by_stage: ClassVar[dict[str, str]] = PACKAGES
+    pr_files: ClassVar[dict[str, list[str]]] = PR_FILES
     pr_body = "Keep the weekly release ordered so downstream packages require already published component versions.\n"
 
     def __init__(self, state_path, stage, *, resume_run_id=""):
@@ -607,7 +608,7 @@ class Release:
                             REPO,
                             "--failed",
                         )
-                    except subprocess.CalledProcessError:
+                    except subprocess.CalledProcessError as error:
                         current = api(f"actions/runs/{record['id']}")
                         if (
                             current["run_attempt"] <= retry["attempt"]
@@ -615,7 +616,7 @@ class Release:
                         ):
                             raise RuntimeError(
                                 "CI retry outcome is unknown; inspect the recorded run"
-                            )
+                            ) from error
                     retry["requested"] = True
                     self.save()
                 elif not retry["requested"]:
@@ -1755,8 +1756,12 @@ class ComponentRelease(Release):
 class SchedulerRelease(ComponentRelease):
     package = "tokenspeed-scheduler"
     stages = SCHEDULER_STAGES
-    packages_by_stage = {"scheduler-version": "tokenspeed-scheduler"}
-    pr_files = {"scheduler-version": [PROJECTS["tokenspeed-scheduler"]]}
+    packages_by_stage: ClassVar[dict[str, str]] = {
+        "scheduler-version": "tokenspeed-scheduler",
+    }
+    pr_files: ClassVar[dict[str, list[str]]] = {
+        "scheduler-version": [PROJECTS["tokenspeed-scheduler"]],
+    }
     # TokenSpeed uses the scheduler tokenspeed-engine builds in, so the
     # standalone wheel has no downstream requirement to update.
     pr_body = "Set the scheduler version to publish.\n"
@@ -1838,11 +1843,11 @@ class SchedulerRelease(ComponentRelease):
 class MLARelease(ComponentRelease):
     package = "tokenspeed-mla"
     stages = MLA_STAGES
-    packages_by_stage = {
+    packages_by_stage: ClassVar[dict[str, str]] = {
         "mla-version": "tokenspeed-mla",
         "mla-dependency": "tokenspeed-mla",
     }
-    pr_files = {
+    pr_files: ClassVar[dict[str, list[str]]] = {
         "mla-version": [PROJECTS["tokenspeed-mla"]],
         "mla-dependency": ["tokenspeed-kernel/python/requirements/cuda-thirdparty.txt"],
     }

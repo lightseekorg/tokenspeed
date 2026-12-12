@@ -45,12 +45,12 @@ _PREFILL_OUTPUTS_GL = gl.constexpr(_PREFILL_OUTPUTS)
 __all__ = [
     "SHIFTED_MIN_TOKENS",
     "launch_gluon_mhc_apply_pre_gfx950",
-    "launch_gluon_mhc_shifted_post_pre_norm_gfx950",
     "launch_gluon_mhc_mixes_gfx950",
     "launch_gluon_mhc_post_gfx950",
     "launch_gluon_mhc_pre_decode_gfx950",
     "launch_gluon_mhc_prefill_gfx950",
     "launch_gluon_mhc_prefill_project_gfx950",
+    "launch_gluon_mhc_shifted_post_pre_norm_gfx950",
     "prepare_gluon_mhc_shifted_weight_gfx950",
 ]
 

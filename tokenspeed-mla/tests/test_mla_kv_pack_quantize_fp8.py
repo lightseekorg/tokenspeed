@@ -67,14 +67,14 @@ class TestGPU:
         strides = [_far_row_stride(s, s_ * d) for (_, s_, d), _ in specs]
         needed = sum(
             ((s - 1) * stride + s_ * d) * dtype.itemsize
-            for stride, ((_, s_, d), dtype) in zip(strides, specs)
+            for stride, ((_, s_, d), dtype) in zip(strides, specs, strict=True)
         )
         free, _ = torch.cuda.mem_get_info()
         if free < needed * 1.1:
             pytest.skip(f"needs {needed >> 30} GiB free GPU memory")
 
         views = []
-        for (shape, dtype), stride in zip(specs, strides):
+        for (shape, dtype), stride in zip(specs, strides, strict=True):
             s_, h_, d = shape
             storage = torch.empty((s - 1) * stride + h_ * d, dtype=dtype, device="cuda")
             views.append(storage.as_strided(shape, (stride, d, 1)))

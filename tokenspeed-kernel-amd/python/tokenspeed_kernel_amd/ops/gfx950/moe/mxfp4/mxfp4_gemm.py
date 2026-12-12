@@ -492,7 +492,7 @@ def _group_routes_one_program(
         # The block sort's view of the same rows: panel experts, padding ids
         # and the row count.
         gl.store(num_valid_ids_ptr, gl.sum(rows, 0))
-        for j in range(0, gl.max(rows, 0) // PANEL):
+        for j in range(gl.max(rows, 0) // PANEL):
             gl.store(
                 panel_experts_ptr + row_start // PANEL + j,
                 expert,
@@ -1434,7 +1434,7 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_gfx950(
     num_tiles = gl.sum((t_live & ((first_ids & 0xFFFFFF) < M)).to(gl.int32), 0)
 
     row0 = b0 * SORT_BLOCK
-    for tile in range(0, num_tiles):
+    for tile in range(num_tiles):
         a_bufs, ids = _stage2_load_chunk_tile(
             row0 + tile * 16,
             iq_ptr,
@@ -3285,14 +3285,14 @@ def _run_stage2(
     """
     w2, w2_scale, shared_w2, shared_s2 = weights
     n_chunk = int(route_out.shape[1])
-    common = dict(
-        E=shape.num_experts,
-        TOP_K=shape.top_k,
-        H=shape.hidden,
-        I=shape.inter,
-        N_CHUNK=n_chunk,
-        HAS_SHARED=shape.has_shared,
-    )
+    common = {
+        "E": shape.num_experts,
+        "TOP_K": shape.top_k,
+        "H": shape.hidden,
+        "I": shape.inter,
+        "N_CHUNK": n_chunk,
+        "HAS_SHARED": shape.has_shared,
+    }
     if isinstance(stage1, _DecodeStage1Output):
         cfg = stage1.cfg
         num_groups = int(stage1.groups.shape[0]) + (

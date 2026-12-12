@@ -30,7 +30,7 @@ import torch
 
 pytest.importorskip("torch_npu")
 
-from tokenspeed_kernel_npu.ops.dsa import (  # noqa: E402
+from tokenspeed_kernel_npu.ops.dsa import (
     AscendDSAKernels,
     _qcp_prefill_metadata,
     _scatter,
@@ -159,7 +159,7 @@ def test_qcp_prefill_metadata_exact(prefixes, extends, degree, rank, page_size):
     base, extra = divmod(total, degree)
     first = rank * base + min(rank, extra)
     rows = base + (1 if rank < extra else 0)
-    max_len = max((p + e for p, e in zip(prefixes, extends)), default=0)
+    max_len = max((p + e for p, e in zip(prefixes, extends, strict=True)), default=0)
     columns = max(max_len // page_size + 4, 32)
     history_pages = 1025
     current_rank_stride = (
@@ -239,21 +239,21 @@ def test_qcp_prefill_metadata_rejects_unsupported_config():
     prefixes = torch.zeros(2, dtype=torch.int32, device=device)
     patch = torch.empty(128, dtype=torch.int64, device=device)
 
-    base_kwargs = dict(
-        first=0,
-        rows=16,
-        total=128,
-        per_block=1,
-        degree=8,
-        local_pages=512,
-        current_rank_stride=128,
-        page_size=128,
-        topk=2048,
-        active_requests=1,
-        history_table=hist,
-        patch_slots=patch,
-        history_pages=16,
-    )
+    base_kwargs = {
+        "first": 0,
+        "rows": 16,
+        "total": 128,
+        "per_block": 1,
+        "degree": 8,
+        "local_pages": 512,
+        "current_rank_stride": 128,
+        "page_size": 128,
+        "topk": 2048,
+        "active_requests": 1,
+        "history_table": hist,
+        "patch_slots": patch,
+        "history_pages": 16,
+    }
 
     with pytest.raises(ValueError, match="history_table"):
         AscendDSAKernels.qcp_prefill_metadata(

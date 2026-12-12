@@ -552,7 +552,7 @@ def _grouped_a16w4_stage2_kernel(
     )
     gl.amd.cdna4.async_copy.commit_group()
 
-    for k_tile in range(0, num_k - 1):
+    for k_tile in range(num_k - 1):
         l_idx = k_tile % 2
         g_idx = 1 - l_idx
         k_base = k_tile * BLOCK_K

@@ -173,7 +173,7 @@ def _scatter_mesh(
             gl.store(valid_ids, total)
             gl.store(valid_ids + 1, M)
         if pid >= START and pid < START + LOCAL_E and own_count > 0:
-            for block in range(0, gl.cdiv(own_count, BM)):
+            for block in range(gl.cdiv(own_count, BM)):
                 gl.store(expert_ids + start_slot // BM + block, pid - START)
             x = gl.arange(0, 1024, layout=gl.BlockedLayout([4], [64], [4], [0]))
             written = 0

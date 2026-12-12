@@ -112,7 +112,7 @@ def write(pool, client, prompt):
     ticket, pages = pool.reserve(client, keys, [0] * len(keys))
     assert ticket and min(pages) >= 1
     pool.commit(client, ticket, [prompt.checkpoint(1)])
-    return dict(zip(keys, pages))
+    return dict(zip(keys, pages, strict=True))
 
 
 def test_a_client_reads_the_pages_another_client_wrote():

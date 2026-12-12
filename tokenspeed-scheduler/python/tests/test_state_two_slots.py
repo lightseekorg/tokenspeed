@@ -47,7 +47,7 @@ MAX_ROUNDS = 200
 IDLE_LIMIT = 10
 
 
-def _fused_config(decode_input_tokens: int) -> "ts.SchedulerConfig":
+def _fused_config(decode_input_tokens: int) -> ts.SchedulerConfig:
     cfg = _make_k3_config()
     cfg.decode_input_tokens = decode_input_tokens
     cfg.max_batch_size = 8
@@ -55,7 +55,7 @@ def _fused_config(decode_input_tokens: int) -> "ts.SchedulerConfig":
     return cfg
 
 
-def _retraction_config() -> "ts.SchedulerConfig":
+def _retraction_config() -> ts.SchedulerConfig:
     """Host and snapshot pools, and a forced retraction of the oldest decoder."""
     cfg = _fused_config(decode_input_tokens=1)
     cfg.disable_l2_cache = False
@@ -67,7 +67,7 @@ def _retraction_config() -> "ts.SchedulerConfig":
     return cfg
 
 
-def _spec(request_id: str, tokens: list[int], max_new_tokens: int) -> "ts.RequestSpec":
+def _spec(request_id: str, tokens: list[int], max_new_tokens: int) -> ts.RequestSpec:
     spec = ts.RequestSpec()
     spec.request_id = request_id
     spec.tokens = list(tokens)
@@ -125,7 +125,7 @@ def _submit(scheduler, rids: list[str]) -> None:
 def _run_closed_loop(scheduler, rids: list[str]) -> dict:
     """Drive the Fused scheduler like the event loop: every dispatched row (prefill
     or decode) yields one token, requests finish at MAX_NEW_TOKENS."""
-    generated = {rid: 0 for rid in rids}
+    generated = dict.fromkeys(rids, 0)
     finished: list[str] = []
     idle_rounds = rounds = 0
     while len(finished) < len(rids) and rounds < MAX_ROUNDS:

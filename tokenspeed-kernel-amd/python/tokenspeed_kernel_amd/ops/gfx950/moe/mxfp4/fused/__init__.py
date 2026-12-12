@@ -67,9 +67,15 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
 )
 
 __all__ = [
-    "A8W4_SORT_BLOCK_SIZE",
     "A8W4_SORTED_DECODE_ROWS",
+    "A8W4_SORT_BLOCK_SIZE",
     "MXFP4SortedRoutes",
+    # Private helpers shared with the tokenspeed-kernel MoE adapter and the
+    # unit tests.
+    "_biased_grouped_topk_reference",
+    "_extract_gluon_raw_s",
+    "_extract_gluon_raw_w",
+    "_quantize_mxfp4_activation",
     "gluon_mxfp4_fp8_precomputed_situ",
     "gluon_mxfp4_sorted_down_gfx950",
     "gluon_mxfp4_sorted_gate_up_gfx950",
@@ -79,10 +85,4 @@ __all__ = [
     "set_sorted_ready_region",
     "sorted_route_capacity",
     "warm_gluon_mxfp4_situ_prefill_rows",
-    # Private helpers shared with the tokenspeed-kernel MoE adapter and the
-    # unit tests.
-    "_biased_grouped_topk_reference",
-    "_extract_gluon_raw_s",
-    "_extract_gluon_raw_w",
-    "_quantize_mxfp4_activation",
 ]

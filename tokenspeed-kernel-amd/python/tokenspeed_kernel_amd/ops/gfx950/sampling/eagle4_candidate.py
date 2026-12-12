@@ -287,7 +287,7 @@ def launch_gluon_eagle4_shard_topk_gfx950(
     hist = torch.empty((rows, 2, splits, 256), dtype=torch.int32, device=scores.device)
     sel = torch.empty((rows, 2 * splits + 2), dtype=torch.int32, device=scores.device)
     splits_pad = triton.next_power_of_2(splits)
-    tiles = dict(CHUNK=chunk, TILE=tile, num_warps=tile // _SHARD_MIN_TILE)
+    tiles = {"CHUNK": chunk, "TILE": tile, "num_warps": tile // _SHARD_MIN_TILE}
     for p in range(2):
         gluon_eagle4_shard_topk_hist_gfx950[(rows, splits)](
             scores,

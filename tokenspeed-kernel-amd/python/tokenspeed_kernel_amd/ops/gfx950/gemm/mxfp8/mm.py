@@ -37,7 +37,8 @@ See the ops README for the contract and routing.
 
 from __future__ import annotations
 
-from typing import Callable, NamedTuple
+from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._scratch import growing_stream_scratch

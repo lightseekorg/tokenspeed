@@ -125,7 +125,7 @@ def w4a4_grouped_experts(
     retain their prepared storage. Official GMM's BF16 output rounds through
     FP16, unlike the fused operator's INT32/vector dequantization.
     """
-    import flash_ops  # noqa: F401
+    import flash_ops  # noqa: F401 -- registers torch.ops.custom
     import torch_npu
 
     state = plan.weights

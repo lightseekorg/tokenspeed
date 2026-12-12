@@ -84,7 +84,7 @@ _BLOCK_M = 32
 # Union keys a program stages per step: 32 per wave of the four.
 _TILE_K = 128
 # Two programs a CU: their LDS fits, and 256 VGPRs hold a wave's loop.
-_KERNEL_LAUNCH = dict(num_warps=4, waves_per_eu=2)
+_KERNEL_LAUNCH = {"num_warps": 4, "waves_per_eu": 2}
 
 
 def union_rows(num_heads: int) -> tuple[int, int]:
@@ -578,16 +578,16 @@ def _union_table_bits(entries: int) -> int:
 def _union_build_config(rows: int, topk: int) -> tuple[dict, dict]:
     """``(constexprs, launch options)`` of the union build of ``rows``-row
     groups over top-``topk`` selections."""
-    constexprs = dict(
-        TOPK=topk,
-        ROWS=rows,
-        UNION_CAP=union_capacity(rows, topk),
-        TABLE_BITS=_union_table_bits(rows * topk),
-        SKETCH_BITS=(_UNION_SKETCH_WORDS * 32).bit_length() - 1,
-        SKETCH_SAMPLING=_UNION_SKETCH_SAMPLING,
-        DEDUP_RATIO=_UNION_DEDUP_RATIO,
-        UNCHECKED_PROBES=_UNION_UNCHECKED_PROBES,
-    )
+    constexprs = {
+        "TOPK": topk,
+        "ROWS": rows,
+        "UNION_CAP": union_capacity(rows, topk),
+        "TABLE_BITS": _union_table_bits(rows * topk),
+        "SKETCH_BITS": (_UNION_SKETCH_WORDS * 32).bit_length() - 1,
+        "SKETCH_SAMPLING": _UNION_SKETCH_SAMPLING,
+        "DEDUP_RATIO": _UNION_DEDUP_RATIO,
+        "UNCHECKED_PROBES": _UNION_UNCHECKED_PROBES,
+    }
     options = dict(
         num_warps=_UNION_BUILD_NUM_WARPS,
         waves_per_eu=_UNION_BUILD_WAVES_PER_EU,

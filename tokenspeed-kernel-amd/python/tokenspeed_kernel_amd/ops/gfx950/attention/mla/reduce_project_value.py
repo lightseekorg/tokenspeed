@@ -77,7 +77,7 @@ def _mla_reduce_project_value_kernel(
     e_sum = 0.0
     e_max = -float("inf")
     acc = gl.zeros([LATENT], gl.float32, k_layout)
-    for split in range(0, NUM_KV_SPLITS):
+    for split in range(NUM_KV_SPLITS):
         valid = split * pages_per_split < num_pages
         partial = gl.load(
             logits_ptr + (batch_head * NUM_KV_SPLITS + split) * LATENT + offs_k,

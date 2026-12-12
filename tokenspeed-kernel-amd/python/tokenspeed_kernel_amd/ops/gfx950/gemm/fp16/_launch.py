@@ -27,7 +27,7 @@ import functools
 import torch
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def num_cus(device_index: int) -> int:
     """Compute units of the GPU with this index."""
     return torch.cuda.get_device_properties(device_index).multi_processor_count

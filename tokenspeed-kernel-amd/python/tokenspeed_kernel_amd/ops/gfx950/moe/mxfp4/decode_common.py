@@ -514,7 +514,7 @@ def _direct_mxfp4_k_loop(
             BLOCK_K_SCALE,
             STREAM_WEIGHTS,
         )
-        for kt in range(0, NUM_KT - 1):
+        for kt in range(NUM_KT - 1):
             next_a, next_b, next_a_scale, next_b_scale = _direct_mxfp4_load_tile(
                 kt + 1,
                 ak,

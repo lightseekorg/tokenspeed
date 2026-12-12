@@ -57,12 +57,12 @@ except ImportError as exc:
 
 __all__ = [
     "PER_REQUEST_SPLIT_KV_CAPACITY",
+    "get_num_sm",
+    "mla_kv_pack_quantize_fp8",
     "tokenspeed_mla_decode",
     "tokenspeed_mla_decode_split_kvs",
     "tokenspeed_mla_decode_task_capacity",
     "tokenspeed_mla_decode_workspace_size",
     "tokenspeed_mla_prefill",
-    "mla_kv_pack_quantize_fp8",
-    "get_num_sm",
     "warmup_compile_prefill",
 ]

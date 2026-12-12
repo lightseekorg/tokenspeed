@@ -485,19 +485,19 @@ def _launch_packed_projection(
         weight.stride(1),
         weight.stride(0),
     )
-    options = dict(
-        K=_K3_HIDDEN,
-        BLOCK_M=_BLOCK_M,
-        BLOCK_N=_BLOCK_N,
-        BLOCK_K=_BLOCK_K,
-        WARPS_M=_WARPS_M,
-        WARPS_N=_WARPS_N,
-        GRID_MN=grid_mn,
-        NUM_XCDS=_NUM_XCDS,
-        GROUP_SIZE_M=_GROUP_SIZE_M,
-        num_warps=_NUM_WARPS,
-        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
-    )
+    options = {
+        "K": _K3_HIDDEN,
+        "BLOCK_M": _BLOCK_M,
+        "BLOCK_N": _BLOCK_N,
+        "BLOCK_K": _BLOCK_K,
+        "WARPS_M": _WARPS_M,
+        "WARPS_N": _WARPS_N,
+        "GRID_MN": grid_mn,
+        "NUM_XCDS": _NUM_XCDS,
+        "GROUP_SIZE_M": _GROUP_SIZE_M,
+        "num_warps": _NUM_WARPS,
+        "llvm_fn_attrs": (("amdgpu-agpr-alloc", "0,0"),),
+    }
     if warm_variants:
         for split in _PACKED_SPLITS:
             compile_ahead(

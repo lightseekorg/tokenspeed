@@ -188,7 +188,7 @@ def head_sleep(
     _, a = stage_rounds(plan, first)
     _, b = stage_rounds(plan, second)
     if not ((a > 0) or (b > 0)):
-        for i in gl.static_range(units // 127):
+        for _ in gl.static_range(units // 127):
             gl.inline_asm("s_sleep 127")
         if units % 127:
             gl.inline_asm(f"s_sleep {units % 127}")

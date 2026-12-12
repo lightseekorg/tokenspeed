@@ -24,7 +24,9 @@ import pytest
 import torch
 
 torch_npu = pytest.importorskip("torch_npu")
-from tokenspeed_kernel_npu.ops.rotary_embedding import apply_rope
+from tokenspeed_kernel_npu.ops.rotary_embedding import (  # noqa: E402 -- requires torch_npu
+    apply_rope,
+)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

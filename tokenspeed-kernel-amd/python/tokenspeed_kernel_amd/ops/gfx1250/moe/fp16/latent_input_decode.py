@@ -238,7 +238,7 @@ def gluon_latent_input_decode_gfx1250(
         gl.amd.cdna5.tdm.async_load(b_desc, [0, offset], b_smem.index(tile))
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
     main_k_tiles = k_tiles - (NUM_BUFFERS - 1)
-    for tile in range(0, main_k_tiles):
+    for tile in range(main_k_tiles):
         gl.amd.cdna5.tdm.async_wait(2 * (NUM_BUFFERS - 2))
         slot = tile % NUM_BUFFERS
         a = a_smem.index(slot).load(layout=dot_layout_a)
@@ -429,7 +429,7 @@ def gluon_latent_input_decode_nosplit_gfx1250(
     acc_hi = gl.zeros((BLOCK_M, HALF_N), gl.float32, wmma_layout)
     # Three TDM loads fill each buffer.
     main_k_tiles: gl.constexpr = num_k_tiles - (NUM_BUFFERS - 1)
-    for tile in range(0, main_k_tiles):
+    for tile in range(main_k_tiles):
         gl.amd.cdna5.tdm.async_wait(3 * (NUM_BUFFERS - 2))
         slot = tile % NUM_BUFFERS
         a = a_smem.index(slot).load(layout=dot_layout_a)

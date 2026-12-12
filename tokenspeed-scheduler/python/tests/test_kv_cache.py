@@ -568,7 +568,7 @@ def test_k3_retraction_images_every_group_and_restores_it_in_place() -> None:
         for group_index, group_id in enumerate(K3_GROUP_IDS)
         for page in _positive_pages(a_rows[group_id])
     ]
-    assert list(zip(group_ids, src_pages)) == expected_sources
+    assert list(zip(group_ids, src_pages, strict=True)) == expected_sources
     assert len(expected_sources) == 5 + 3
     assert len(set(dst_pages)) == len(dst_pages) == 8
     assert scheduler.snapshot_pool_free_blocks() == 32 - 8
@@ -607,7 +607,7 @@ def test_k3_retraction_images_every_group_and_restores_it_in_place() -> None:
     assert set(source_tiers) == {int(ts.Cache.HostTier.SnapshotPool)}
     assert all(not key for key in restore.content_hashes[0])
     zeroed = dict(restore_plan.pages_to_zero)
-    for group_index, page in zip(restore_groups, restore_destinations):
+    for group_index, page in zip(restore_groups, restore_destinations, strict=True):
         assert page not in zeroed[K3_GROUP_IDS[group_index]]
     assert any(len(pages) > 0 for pages in zeroed.values())
     # The restore holds the rebuilt tables plus the History decode growth (a
@@ -640,7 +640,7 @@ def test_k3_retraction_images_every_group_and_restores_it_in_place() -> None:
     assert list(resume.extend_prefix_lens) == []
     rows = _rows(resume)
     restored_rows = {group_id: [] for group_id in K3_GROUP_IDS}
-    for group_index, page in zip(restore_groups, restore_destinations):
+    for group_index, page in zip(restore_groups, restore_destinations, strict=True):
         restored_rows[K3_GROUP_IDS[group_index]].append(page)
     history_row = rows[K3_GROUP_IDS[0]]
     assert len(history_row) == len(a_rows[K3_GROUP_IDS[0]]) + 1

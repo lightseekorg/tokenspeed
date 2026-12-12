@@ -33,7 +33,7 @@ pytestmark = pytest.mark.skipif(
 
 def inputs(queries, prefixes, page):
     torch.manual_seed(423)
-    lengths = [q + p for q, p in zip(queries, prefixes)]
+    lengths = [q + p for q, p in zip(queries, prefixes, strict=True)]
     pages = (max(lengths) + page - 1) // page + 3
     backing = (
         torch.randn(pages + 4, page, 1, 576, device="npu", dtype=torch.bfloat16) * 0.2
@@ -44,32 +44,32 @@ def inputs(queries, prefixes, page):
     )
     q = torch.randn(sum(queries), 32, 576, device="npu", dtype=torch.bfloat16) * 0.2
     return (
-        dict(
-            q=q,
-            kv_cache=cache,
-            page_table=table,
-            cache_seqlens=torch.tensor(lengths, dtype=torch.int64, device="npu"),
-            cu_seqlens_q=torch.tensor(
+        {
+            "q": q,
+            "kv_cache": cache,
+            "page_table": table,
+            "cache_seqlens": torch.tensor(lengths, dtype=torch.int64, device="npu"),
+            "cu_seqlens_q": torch.tensor(
                 [0, *torch.tensor(queries).cumsum(0).tolist()],
                 dtype=torch.int32,
                 device="npu",
             ),
-            cu_seqlens_kv=torch.tensor(
+            "cu_seqlens_kv": torch.tensor(
                 [0, *torch.tensor(lengths).cumsum(0).tolist()],
                 dtype=torch.int32,
                 device="npu",
             ),
-            max_seqlen_q=max(queries),
-            max_seqlen_k=max(lengths),
-            qk_nope_head_dim=128,
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            softmax_scale=192**-0.5,
-            is_causal=True,
-            logit_cap=0.0,
-            return_lse=True,
-            out=None,
-        ),
+            "max_seqlen_q": max(queries),
+            "max_seqlen_k": max(lengths),
+            "qk_nope_head_dim": 128,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "softmax_scale": 192**-0.5,
+            "is_causal": True,
+            "logit_cap": 0.0,
+            "return_lse": True,
+            "out": None,
+        },
         backing,
     )
 

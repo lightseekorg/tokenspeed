@@ -82,7 +82,7 @@ def _config(
     max_retracted_requests: int,
     force_retraction_interval: int,
     mixed: bool,
-) -> "ts.SchedulerConfig":
+) -> ts.SchedulerConfig:
     cfg = ts.SchedulerConfig()
     cfg.prefix_granularity = P
     cfg.num_device_pages = pages
@@ -345,10 +345,10 @@ class _Loop:
                     ), "a write-back pins no Device source"
                 # A page's shard is (page id - 1) % kv_shards.
                 for groups, sources, destinations in zip(
-                    op.group_ids, op.src_pages, op.dst_pages
+                    op.group_ids, op.src_pages, op.dst_pages, strict=True
                 ):
                     for group, source, destination in zip(
-                        groups, sources, destinations
+                        groups, sources, destinations, strict=True
                     ):
                         if group == self.history_group:
                             assert (source - 1) % self.kv_shards == (

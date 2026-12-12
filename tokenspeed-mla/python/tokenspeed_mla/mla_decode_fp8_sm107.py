@@ -57,7 +57,6 @@ Tensors use the TokenSpeed layout: Q/O ``[B, S_q, H, D]``, KV
 
 import math
 from types import SimpleNamespace
-from typing import Optional, Tuple, Type
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -213,10 +212,10 @@ class _Sm107FallbackBlackwellBase:
 
     def __init__(
         self,
-        acc_dtype: Type[cutlass.Numeric],
-        lse_dtype: Type[cutlass.Numeric],
-        mma_qk_tiler_mn: Tuple[int, int],
-        mma_pv_tiler_mn: Tuple[int, int],
+        acc_dtype: type[cutlass.Numeric],
+        lse_dtype: type[cutlass.Numeric],
+        mma_qk_tiler_mn: tuple[int, int],
+        mma_pv_tiler_mn: tuple[int, int],
         max_active_clusters: int,
         page_size: int,
         skip_correction_threshold: float,
@@ -1816,10 +1815,10 @@ class _Sm107FallbackBlackwellBase:
 class Sm107MultiHeadLatentAttentionForwardFP8:
     def __init__(
         self,
-        acc_dtype: Type[cutlass.Numeric],
-        lse_dtype: Type[cutlass.Numeric],
-        mma_qk_tiler_mn: Tuple[int, int],
-        mma_pv_tiler_mn: Tuple[int, int],
+        acc_dtype: type[cutlass.Numeric],
+        lse_dtype: type[cutlass.Numeric],
+        mma_qk_tiler_mn: tuple[int, int],
+        mma_pv_tiler_mn: tuple[int, int],
         max_active_clusters: int,
         page_size: int,
         skip_correction_threshold: float,
@@ -2176,10 +2175,10 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         page_table: cute.Tensor,
         o: cute.Tensor,
         lse: cute.Tensor,
-        workspace: Optional[cute.Tensor],
+        workspace: cute.Tensor | None,
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
-        block_split_kvs: Optional[cute.Tensor],
+        block_split_kvs: cute.Tensor | None,
         softmax_scale: cutlass.Float32,
         output_scale: cutlass.Float32,
         stream: cuda.CUstream,
@@ -2539,14 +2538,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                 (None, None, None, self.iterations_pv_k * self.iterations_pv_n),
             ),
             (None, None, None, (self.iterations_pv_n, None)),
-        )
-
-        tStS_shape = qk_tiled_mma.partition_shape_C(
-            cute.select(self.mma_qk_tiler, mode=[0, 1])
-        )
-        # O accumulator shape in tmem (partition_shape_C of PV MMA)
-        tOtO_shape = pv_tiled_mma.partition_shape_C(
-            cute.select(self.mma_pv_tiler, mode=[0, 1])
         )
 
         # TMA load for Q latent and rope
@@ -2917,21 +2908,21 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         q_latent_tmem_layout: cute.Layout,
         q_latent_half_tmem_layout: cute.Layout,
         q_rope_tmem_layout: cute.Layout,
-        tma_atom_q_latent: Optional[cute.CopyAtom],
+        tma_atom_q_latent: cute.CopyAtom | None,
         mQL: cute.Tensor,
-        tma_atom_q_rope: Optional[cute.CopyAtom],
+        tma_atom_q_rope: cute.CopyAtom | None,
         mQR: cute.Tensor,
-        tma_atom_c_latent: Optional[cute.CopyAtom],
+        tma_atom_c_latent: cute.CopyAtom | None,
         mCL: cute.Tensor,
-        tma_atom_c_rope: Optional[cute.CopyAtom],
+        tma_atom_c_rope: cute.CopyAtom | None,
         mKR: cute.Tensor,
-        tma_atom_c_latent_transpose: Optional[cute.CopyAtom],
+        tma_atom_c_latent_transpose: cute.CopyAtom | None,
         mCLT: cute.Tensor,
         mPT: cute.Tensor,
-        mO: Optional[cute.Tensor],
-        mLSE: Optional[cute.Tensor],
-        mAccO: Optional[cute.Tensor],
-        mAccLSE: Optional[cute.Tensor],
+        mO: cute.Tensor | None,
+        mLSE: cute.Tensor | None,
+        mAccO: cute.Tensor | None,
+        mAccLSE: cute.Tensor | None,
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
         block_split_kvs: cute.Tensor,
@@ -2944,30 +2935,30 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         kc_rope_smem_layout_staged: cute.ComposedLayout,
         p_smem_layout_staged: cute.ComposedLayout,
         vc_smem_layout_staged: cute.ComposedLayout,
-        kc_latent_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        kc_rope_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        vc_smem_layout_for_tma: Optional[cute.ComposedLayout],
+        kc_latent_smem_layout_for_tma: cute.ComposedLayout | None,
+        kc_rope_smem_layout_for_tma: cute.ComposedLayout | None,
+        vc_smem_layout_for_tma: cute.ComposedLayout | None,
         cta_layout_vmnk: cute.Layout,
         SharedStorageQK: cutlass.Constexpr,
         SharedStoragePV: cutlass.Constexpr,
         smem_size_bytes: cutlass.Constexpr,
         fb_tiled_mma_qk: cute.TiledMma,
         fb_tiled_mma_pv: cute.TiledMma,
-        fb_tma_atom_q_latent: Optional[cute.CopyAtom],
+        fb_tma_atom_q_latent: cute.CopyAtom | None,
         fb_mQL: cute.Tensor,
-        fb_tma_atom_q_rope: Optional[cute.CopyAtom],
+        fb_tma_atom_q_rope: cute.CopyAtom | None,
         fb_mQR: cute.Tensor,
-        fb_tma_atom_c_latent: Optional[cute.CopyAtom],
+        fb_tma_atom_c_latent: cute.CopyAtom | None,
         fb_mCL: cute.Tensor,
-        fb_tma_atom_c_rope: Optional[cute.CopyAtom],
+        fb_tma_atom_c_rope: cute.CopyAtom | None,
         fb_mKR: cute.Tensor,
-        fb_tma_atom_c_latent_transpose: Optional[cute.CopyAtom],
+        fb_tma_atom_c_latent_transpose: cute.CopyAtom | None,
         fb_mCLT: cute.Tensor,
         fb_mPT: cute.Tensor,
-        fb_mO: Optional[cute.Tensor],
-        fb_mLSE: Optional[cute.Tensor],
-        fb_mAccO: Optional[cute.Tensor],
-        fb_mAccLSE: Optional[cute.Tensor],
+        fb_mO: cute.Tensor | None,
+        fb_mLSE: cute.Tensor | None,
+        fb_mAccO: cute.Tensor | None,
+        fb_mAccLSE: cute.Tensor | None,
         fb_split_kv: cutlass.Int32,
         fb_cache_seqs: cute.Tensor,
         fb_block_split_kvs: cute.Tensor,
@@ -2979,9 +2970,9 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         fb_kc_rope_smem_layout_staged: cute.ComposedLayout,
         fb_p_smem_layout_staged: cute.ComposedLayout,
         fb_vc_smem_layout_staged: cute.ComposedLayout,
-        fb_kc_latent_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        fb_kc_rope_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        fb_vc_smem_layout_for_tma: Optional[cute.ComposedLayout],
+        fb_kc_latent_smem_layout_for_tma: cute.ComposedLayout | None,
+        fb_kc_rope_smem_layout_for_tma: cute.ComposedLayout | None,
+        fb_vc_smem_layout_for_tma: cute.ComposedLayout | None,
         fb_cta_layout_vmnk: cute.Layout,
         fb_SharedStorage: cutlass.Constexpr,
         work_q_fdd,
@@ -3211,21 +3202,21 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         q_latent_tmem_layout: cute.Layout,
         q_latent_half_tmem_layout: cute.Layout,
         q_rope_tmem_layout: cute.Layout,
-        tma_atom_q_latent: Optional[cute.CopyAtom],
+        tma_atom_q_latent: cute.CopyAtom | None,
         mQL: cute.Tensor,
-        tma_atom_q_rope: Optional[cute.CopyAtom],
+        tma_atom_q_rope: cute.CopyAtom | None,
         mQR: cute.Tensor,
-        tma_atom_c_latent: Optional[cute.CopyAtom],
+        tma_atom_c_latent: cute.CopyAtom | None,
         mCL: cute.Tensor,
-        tma_atom_c_rope: Optional[cute.CopyAtom],
+        tma_atom_c_rope: cute.CopyAtom | None,
         mKR: cute.Tensor,
-        tma_atom_c_latent_transpose: Optional[cute.CopyAtom],
+        tma_atom_c_latent_transpose: cute.CopyAtom | None,
         mCLT: cute.Tensor,
         mPT: cute.Tensor,
-        mO: Optional[cute.Tensor],
-        mLSE: Optional[cute.Tensor],
-        mAccO: Optional[cute.Tensor],
-        mAccLSE: Optional[cute.Tensor],
+        mO: cute.Tensor | None,
+        mLSE: cute.Tensor | None,
+        mAccO: cute.Tensor | None,
+        mAccLSE: cute.Tensor | None,
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
         block_split_kvs: cute.Tensor,
@@ -3238,9 +3229,9 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         kc_rope_smem_layout_staged: cute.ComposedLayout,
         p_smem_layout_staged: cute.ComposedLayout,
         vc_smem_layout_staged: cute.ComposedLayout,
-        kc_latent_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        kc_rope_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        vc_smem_layout_for_tma: Optional[cute.ComposedLayout],
+        kc_latent_smem_layout_for_tma: cute.ComposedLayout | None,
+        kc_rope_smem_layout_for_tma: cute.ComposedLayout | None,
+        vc_smem_layout_for_tma: cute.ComposedLayout | None,
         cta_layout_vmnk: cute.Layout,
         SharedStorageQK: cutlass.Constexpr,
         SharedStoragePV: cutlass.Constexpr,
@@ -5578,8 +5569,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         :rtype: tuple[pipeline.PipelineState, pipeline.PipelineState, pipeline.PipelineState]
         """
 
-        k_tile_total = cute.ceil_div(common_params.K, self.mma_qk_tiler[1])
-
         # 2softmax: the running (row_max, row_sum) is inherited from the peer
         # group every tile; the seed below provides the online-softmax identity
         # for the first tile.
@@ -5589,11 +5578,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         odd_k_tile = k_tile_count % 2 == 1
         # lazySum: the split's serially-final tile belongs to g0 iff the
         # ORIGINAL tile count is odd (g0 takes even ordinals + the extra).
-        is_serial_last = odd_k_tile
-        if is_second_compute_warp:
-            is_serial_last = k_tile_count % 2 == 0
-        else:
-            is_serial_last = odd_k_tile
+        is_serial_last = k_tile_count % 2 == 0 if is_second_compute_warp else odd_k_tile
         # g0 takes even k-tiles, g1 odd k-tiles (g0 gets the extra tile if odd).
         if is_second_compute_warp:
             k_index = k_index + 1
@@ -6174,11 +6159,9 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         # above the mailbox publish (the published max must be the
         # post-rollback value). Single source of truth: the exchange helper
         # no longer recomputes/rolls back.
-        no_correction = cutlass.Int32(0)
         if (
             row_max_new - row_max
         ) * softmax_params.softmax_scale_log2 <= self.skip_correction_threshold:
-            no_correction = cutlass.Int32(1)
             row_max_new = row_max
 
         # critShort: publish this tile's row_max and release the peer group
@@ -6699,9 +6682,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         rCor = cute.make_rmem_tensor(
             cute.make_layout(self.corr_words_per_row), self.acc_dtype
         )
-        rCor_int = cute.make_tensor(
-            cute.recast_ptr(rCor.iterator, dtype=cutlass.Int32), rCor.layout
-        )
         for w in range(self.corr_words_per_row):
             rCor[w] = common_params.smem_corr[tidx, w, p_cor_consumer_state.index]
         row_sum = rCor[0]
@@ -6899,8 +6879,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         :rtype: pipeline.PipelineState
         """
 
-        tidx = common_params.tidx % (self.num_compute_warps * self.threads_per_warp)
-
         for iter_n in cutlass.range_constexpr(self.iterations_pv_n):
             # mma_o pipeline consumer wait
             common_params.mma_o_pipeline.consumer_wait(mma_o_consumer_state)
@@ -6962,7 +6940,8 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
 
             # Both correction groups and both N iterations see the same
             # metadata. Store LSE exactly once from group 0's first N tile.
-            if cutlass.const_expr(iter_n == 0):
+            # Compile-time const_expr guard before runtime group check.
+            if cutlass.const_expr(iter_n == 0):  # noqa: SIM102
                 if correction_group_idx == 0:
                     self._store_lse(common_params, epilogue_params, row_sum, row_max)
 
@@ -7215,8 +7194,8 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
     def _compute_grid(
         o: cute.Tensor,
         split_kv: cutlass.Int32,
-        cluster_shape_mnk: Tuple[int, int, int],
-    ) -> Tuple[int, int, int]:
+        cluster_shape_mnk: tuple[int, int, int],
+    ) -> tuple[int, int, int]:
         """Return the unswizzled CLC grid: CTA rank, batch/query tile, KV split.
 
         The grid is aligned to the preferred cluster. A fallback pair covers
@@ -7238,7 +7217,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         D: int,
         B: int,
         split_kv: int,
-        acc_dtype: Type[cutlass.Numeric],
+        acc_dtype: type[cutlass.Numeric],
     ) -> int:
         """Get the extra workspace(device memory) size for the MLA kernel when split_kv is not 1.
 
@@ -7270,7 +7249,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         S: cutlass.Int32,
         B: cutlass.Int32,
         split_kv: cutlass.Int32,
-        acc_dtype: Type[cutlass.Numeric],
+        acc_dtype: type[cutlass.Numeric],
         workspace: cute.Tensor,
     ) -> tuple[cute.Tensor, cute.Tensor]:
         """Initialize the workspace for the MLA kernel. Construct the intermediate tensors
@@ -7325,8 +7304,8 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         seq_len_q: int,
         latent_dim: int,
         rope_dim: int,
-        in_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
+        in_dtype: type[cutlass.Numeric],
+        out_dtype: type[cutlass.Numeric],
         page_size: int,
         is_var_seq: bool,
         is_var_split_kv: bool,
@@ -7381,9 +7360,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         # page size 1 is rejected by TMA: rows are not 128B aligned.
         if page_size == 1 or 128 % page_size != 0:
             return False
-        if is_var_split_kv and not is_var_seq:
-            return False
-        return True
+        return not (is_var_split_kv and not is_var_seq)
 
 
 class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
@@ -8242,7 +8219,8 @@ class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
             cute.math.log2(row_sum, fastmath=True)
             + epilogue_params.softmax_scale_log2 * row_max
         )
-        if cutlass.const_expr(self.warps_in_n == 2):
+        # Compile-time const_expr guard before runtime bounds check.
+        if cutlass.const_expr(self.warps_in_n == 2):  # noqa: SIM102
             if cute.elem_less(cLSE[tidx][0], common_params.H):
                 gLSE[tidx] = lse
 
@@ -8259,7 +8237,7 @@ class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
         S: cutlass.Int32,
         B: cutlass.Int32,
         split_kv: cutlass.Int32,
-        acc_dtype: Type[cutlass.Numeric],
+        acc_dtype: type[cutlass.Numeric],
         workspace: cute.Tensor,
     ) -> tuple[cute.Tensor, cute.Tensor]:
         """Initialize the workspace for the MLA kernel. Construct the intermediate tensors
@@ -8316,12 +8294,12 @@ class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
         H: int,
         L: int,
         R: int,
-        in_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
-        acc_dtype: Type[cutlass.Numeric],
-        lse_dtype: Type[cutlass.Numeric],
-        mma_qk_tiler_mn: Tuple[int, int],
-        mma_pv_tiler_mn: Tuple[int, int],
+        in_dtype: type[cutlass.Numeric],
+        out_dtype: type[cutlass.Numeric],
+        acc_dtype: type[cutlass.Numeric],
+        lse_dtype: type[cutlass.Numeric],
+        mma_qk_tiler_mn: tuple[int, int],
+        mma_pv_tiler_mn: tuple[int, int],
         split_kv: int,
         is_persistent: bool,
         is_var_seq: bool,
@@ -8383,16 +8361,14 @@ class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
             return False
         if is_var_split_kv and not is_var_seq:
             return False
-        if H > mma_qk_tiler_mn[0]:
+        if mma_qk_tiler_mn[0] < H:
             return False
         # When H < M tile, fold up to F tokens of S into H (M_eff = H*F ≤ M_tile).
         # F is auto-picked by run() as the largest divisor of S with H*F ≤ M_tile.
         # F=1 always works, so any (H ≤ M_tile, S ≥ 1) is implementable.
         if S <= 0:
             return False
-        if K <= 0:
-            return False
-        return True
+        return K > 0
 
 
 class _MixedFallbackPrep(_MixedFallbackBase):
@@ -8491,11 +8467,11 @@ class _MixedFallbackPrep(_MixedFallbackBase):
         page_table: cute.Tensor,
         o: cute.Tensor,
         lse: cute.Tensor,
-        acc_o: Optional[cute.Tensor],
-        acc_lse: Optional[cute.Tensor],
+        acc_o: cute.Tensor | None,
+        acc_lse: cute.Tensor | None,
         split_kv: cutlass.Int32,
-        cache_seqs: Optional[cute.Tensor],
-        block_split_kvs: Optional[cute.Tensor],
+        cache_seqs: cute.Tensor | None,
+        block_split_kvs: cute.Tensor | None,
         softmax_scale: cutlass.Float32,
         output_scale: cutlass.Float32,
     ):
@@ -8964,21 +8940,21 @@ class _MixedFallbackPrep(_MixedFallbackBase):
         self,
         tiled_mma_qk: cute.TiledMma,
         tiled_mma_pv: cute.TiledMma,
-        tma_atom_q_latent: Optional[cute.CopyAtom],
+        tma_atom_q_latent: cute.CopyAtom | None,
         mQL: cute.Tensor,
-        tma_atom_q_rope: Optional[cute.CopyAtom],
+        tma_atom_q_rope: cute.CopyAtom | None,
         mQR: cute.Tensor,
-        tma_atom_c_latent: Optional[cute.CopyAtom],
+        tma_atom_c_latent: cute.CopyAtom | None,
         mCL: cute.Tensor,
-        tma_atom_c_rope: Optional[cute.CopyAtom],
+        tma_atom_c_rope: cute.CopyAtom | None,
         mKR: cute.Tensor,
-        tma_atom_c_latent_transpose: Optional[cute.CopyAtom],
+        tma_atom_c_latent_transpose: cute.CopyAtom | None,
         mCLT: cute.Tensor,
         mPT: cute.Tensor,
-        mO: Optional[cute.Tensor],
-        mLSE: Optional[cute.Tensor],
-        mAccO: Optional[cute.Tensor],
-        mAccLSE: Optional[cute.Tensor],
+        mO: cute.Tensor | None,
+        mLSE: cute.Tensor | None,
+        mAccO: cute.Tensor | None,
+        mAccLSE: cute.Tensor | None,
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
         block_split_kvs: cute.Tensor,
@@ -8990,9 +8966,9 @@ class _MixedFallbackPrep(_MixedFallbackBase):
         kc_rope_smem_layout_staged: cute.ComposedLayout,
         p_smem_layout_staged: cute.ComposedLayout,
         vc_smem_layout_staged: cute.ComposedLayout,
-        kc_latent_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        kc_rope_smem_layout_for_tma: Optional[cute.ComposedLayout],
-        vc_smem_layout_for_tma: Optional[cute.ComposedLayout],
+        kc_latent_smem_layout_for_tma: cute.ComposedLayout | None,
+        kc_rope_smem_layout_for_tma: cute.ComposedLayout | None,
+        vc_smem_layout_for_tma: cute.ComposedLayout | None,
         cta_layout_vmnk: cute.Layout,
         SharedStorage: cutlass.Constexpr,
         work_q_fdd,

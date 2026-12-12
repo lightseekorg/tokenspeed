@@ -252,7 +252,7 @@ def _k_loop_steady(pgm, loop_k):
     _wait_global_loads(cfg, num_buffers - 2)
     pgm.cluster_sync()
     # Unroll by the ring size so every slot index is a compile-time constant.
-    for round_idx in range(0, num_rounds):
+    for round_idx in range(num_rounds):
         for slot in gl.static_range(num_buffers):
             tile_idx = round_idx * num_buffers + slot
             c0, c1 = _consume_and_refill(

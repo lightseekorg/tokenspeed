@@ -276,7 +276,7 @@ def gluon_dsv41_index_topk_select_gfx1250(
         # Slots past ``count`` hold the int64 max and rank no picked id, so
         # skip them.
         chunks = picked_smem.reinterpret(shape=[2 * TOPK // 64, 64], layout=SL)
-        for j in range(0, gl.cdiv(count, 64)):
+        for j in range(gl.cdiv(count, 64)):
             other = chunks.index(j).load(LC)
             rank += gl.sum(
                 (gl.expand_dims(other, 0) < gl.expand_dims(mine, 1)).to(gl.int32),

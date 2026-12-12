@@ -266,7 +266,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                     BLOCK_K_SCALE,
                     False,
                 )
-                for kt in range(0, TOTAL_KT - 1):
+                for kt in range(TOTAL_KT - 1):
                     next_a, next_b, next_a_scale, next_b_scale = (
                         _direct_mxfp4_load_tile(
                             kt + 1,
@@ -309,7 +309,7 @@ def _stage2_mxfp4_direct_mfma_gluon(
                     )
                 acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
             elif owned:
-                for kt in range(0, TOTAL_KT):
+                for kt in range(TOTAL_KT):
                     a, b, a_scale, b_scale = _direct_mxfp4_load_tile(
                         kt,
                         ak,

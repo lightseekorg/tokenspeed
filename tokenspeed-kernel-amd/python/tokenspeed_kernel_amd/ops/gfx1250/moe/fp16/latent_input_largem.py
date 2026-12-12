@@ -429,7 +429,7 @@ def gluon_latent_input_largem_gfx1250(
     acc_lo = gl.zeros((BLOCK_M, PANEL_N), gl.float32, WMMA_LAYOUT)
     acc_hi = gl.zeros((BLOCK_M, PANEL_N), gl.float32, WMMA_LAYOUT)
     # Double buffer: consuming K tile i refills the other slot with tile i + 1.
-    for i in range(0, num_k_tiles - 1):
+    for i in range(num_k_tiles - 1):
         a_desc, lo_desc, hi_desc, acc_lo, acc_hi = _consume_tile(
             a_smem,
             lo_smem,

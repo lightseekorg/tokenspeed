@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
@@ -193,7 +193,8 @@ def _validate_deferred_out(
         # Disjoint views of one symmetric heap are valid. Include the full
         # addressed span of strided inputs, including gaps between rows.
         offsets = [
-            (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+            (size - 1) * stride
+            for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
         ]
         first = (
             tensor.data_ptr()
@@ -1219,8 +1220,8 @@ def gluon_mxfp_fused_moe(
     w13_act_scale: torch.Tensor,
     w2_act_scale: torch.Tensor,
     top_k: int,
-    w13_bias: Optional[torch.Tensor] = None,
-    w2_bias: Optional[torch.Tensor] = None,
+    w13_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
     out_dtype: torch.dtype = torch.bfloat16,
     enable_warp_decode: bool = True,
     swiglu_alpha: float = 1.702,
@@ -1510,8 +1511,8 @@ def _maybe_precomputed_mxfp4_direct_mfma_decode(
     w13_mx_scale: torch.Tensor,
     w2_mx_scale: torch.Tensor,
     top_k: int,
-    w13_bias: Optional[torch.Tensor],
-    w2_bias: Optional[torch.Tensor],
+    w13_bias: torch.Tensor | None,
+    w2_bias: torch.Tensor | None,
     out_dtype: torch.dtype,
     max_m: int,
     route_tile_max_m: int,
@@ -1789,8 +1790,8 @@ def _maybe_precomputed_mxfp4_mfma_decode(
     w13_mx_scale: torch.Tensor,
     w2_mx_scale: torch.Tensor,
     top_k: int,
-    w13_bias: Optional[torch.Tensor],
-    w2_bias: Optional[torch.Tensor],
+    w13_bias: torch.Tensor | None,
+    w2_bias: torch.Tensor | None,
     out_dtype: torch.dtype,
     max_m: int,
     precomputed_topk_weights: torch.Tensor | None,
@@ -1964,8 +1965,8 @@ def _maybe_route_owned_mxfp4_mfma_decode(
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
     routing_method_type: int,
-    w13_bias: Optional[torch.Tensor],
-    w2_bias: Optional[torch.Tensor],
+    w13_bias: torch.Tensor | None,
+    w2_bias: torch.Tensor | None,
     out_dtype: torch.dtype,
     max_m: int,
     swiglu_alpha: float,
@@ -2950,8 +2951,8 @@ def gluon_mxfp_dynamic_mxfp4_fused_moe(
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
     routing_method_type: int = 0,
-    w13_bias: Optional[torch.Tensor] = None,
-    w2_bias: Optional[torch.Tensor] = None,
+    w13_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
     out_dtype: torch.dtype = torch.bfloat16,
     swiglu_alpha: float = 1.702,
     swiglu_limit: float = 7.0,
@@ -3137,8 +3138,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     global_num_experts: int,
     do_finalize: bool,
     x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
-    w13_bias: Optional[torch.Tensor] = None,
-    w2_bias: Optional[torch.Tensor] = None,
+    w13_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
     out_dtype: torch.dtype = torch.bfloat16,
     swiglu_alpha: float = 1.702,
     swiglu_limit: float = 7.0,
@@ -3333,8 +3334,8 @@ def _gluon_mxfp_dynamic_mxfp4_fused_moe_from_route(
     scatter_indx: torch.Tensor,
     gate_scal: torch.Tensor,
     top_k: int,
-    w13_bias: Optional[torch.Tensor] = None,
-    w2_bias: Optional[torch.Tensor] = None,
+    w13_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
     out_dtype: torch.dtype = torch.bfloat16,
     swiglu_alpha: float = 1.702,
     swiglu_limit: float = 7.0,

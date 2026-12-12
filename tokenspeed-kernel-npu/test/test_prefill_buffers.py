@@ -134,20 +134,20 @@ def test_growing_history_reuses_one_allocation_without_stale_bytes(
                 torch.cat((index[owner][128 : 128 + count], kv), 1) if has_index else kv
             )
 
-        def gather(*, output, input, output_split_sizes, group):
+        def gather(*, output, input, output_split_sizes, group, expected_pieces=pieces):
             columns = slice(-576, None) if output.shape[1] == 576 else slice(0, 128)
-            exact(input, pieces[rank][:, columns])
-            output.copy_(torch.cat(pieces)[:, columns])
+            exact(input, expected_pieces[rank][:, columns])
+            output.copy_(torch.cat(expected_pieces)[:, columns])
 
         monkeypatch.setattr(
             collectives, "all_gather_into_tensor_uneven", gather, raising=False
         )
-        options = dict(
-            total_rows=129,
-            has_history=True,
-            history_slots=torch.arange(128, 128 + counts[rank]),
-            history_counts=counts,
-        )
+        options = {
+            "total_rows": 129,
+            "has_history": True,
+            "history_slots": torch.arange(128, 128 + counts[rank]),
+            "history_counts": counts,
+        }
         kv, index_k = runtime.gather_history(
             cache[rank], index[rank] if has_index else None, **options
         )

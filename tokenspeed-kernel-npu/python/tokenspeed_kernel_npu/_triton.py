@@ -54,7 +54,6 @@ triton.jit = _jit_with_ascend_compatibility
 @triton.jit
 def _unsupported_pdl_noop():
     """Keep disabled CUDA PDL branches parseable on Triton-Ascend."""
-    pass
 
 
 if not hasattr(tl.extra, "cuda"):

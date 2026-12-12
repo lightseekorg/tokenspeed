@@ -2411,7 +2411,7 @@ def _requires_wide_addressing(*tensors: torch.Tensor | None) -> bool:
             continue
         max_element_offset = sum(
             (size - 1) * abs(stride)
-            for size, stride in zip(tensor.shape, tensor.stride())
+            for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
         )
         if (max_element_offset + 1) * tensor.element_size() > 2**32:
             return True
@@ -2423,7 +2423,7 @@ def _count_live_workgroups(
 ) -> int:
     return n_heads * sum(
         triton_cdiv(seq_end - seq_start, block_m)
-        for seq_start, seq_end in zip(cu_seqlens_cpu, cu_seqlens_cpu[1:])
+        for seq_start, seq_end in zip(cu_seqlens_cpu, cu_seqlens_cpu[1:], strict=False)
     )
 
 
@@ -2706,7 +2706,7 @@ def launch_gluon_mha_prefill_gfx1250(
     wide_addressing = _requires_wide_addressing(q, k, v, output, lse)
     seqlens = [
         seq_end - seq_start
-        for seq_start, seq_end in zip(cu_seqlens_cpu, cu_seqlens_cpu[1:])
+        for seq_start, seq_end in zip(cu_seqlens_cpu, cu_seqlens_cpu[1:], strict=False)
     ]
     packed_group_size = config.n_heads // config.n_kv_heads
     packed_query_span = 256 // packed_group_size

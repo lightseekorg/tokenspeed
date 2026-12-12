@@ -602,7 +602,7 @@ def _store_swiglu_tile_group(
             # padding (for example, I=384 padded to K=512 with a 64-wide W13
             # tile). The final active CTA initializes every padded tile.
             num_tail_tiles: gl.constexpr = gl.cdiv(OUTPUT_K - I_r, BLOCK_N)
-            for tail_tile in range(0, num_tail_tiles):
+            for tail_tile in range(num_tail_tiles):
                 if OUTPUT_FP8:
                     tail_quantized_cols = I_r + tail_tile * BLOCK_N + quantized_n
                     tail_output_cols: gl.constexpr = OUTPUT_K

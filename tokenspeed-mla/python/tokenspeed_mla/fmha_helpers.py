@@ -19,7 +19,6 @@
 # SOFTWARE.
 
 import enum
-from typing import Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
@@ -85,7 +84,9 @@ class FmhaStaticTileSchedulerParams:
 
     def __new_from_mlir_values__(self, values):
         obj_list = []
-        for obj, n_items in zip([self.problem_shape_mbh], self._values_pos):
+        for obj, n_items in zip(
+            [self.problem_shape_mbh], self._values_pos, strict=True
+        ):
             obj_list.append(new_from_mlir_values(obj, values[:n_items]))
             values = values[n_items:]
         return FmhaStaticTileSchedulerParams(
@@ -328,10 +329,10 @@ def create_fmha_static_tile_scheduler_params(
 
 def compute_grid(
     o_shape: cute.Shape,
-    cta_tiler: Tuple[int, int, int],
+    cta_tiler: tuple[int, int, int],
     is_persistent: bool,
     is_2cta: bool = False,
-) -> Tuple[FmhaStaticTileSchedulerParams, Tuple[int, int, int]]:
+) -> tuple[FmhaStaticTileSchedulerParams, tuple[int, int, int]]:
     """
     Compute grid parameters for FMHA operation.
 
@@ -410,13 +411,13 @@ class FusedMask:
     """
 
     def get_trip_count(
-        mask_type: MaskEnum,
+        mask_type: MaskEnum,  # noqa: N805 -- CuTe DSL static-style helper
         blk_coord: cute.Coord,
         tile_shape: cute.Shape,
         seqlen_q: Int32,
         seqlen_k: Int32,
-        window_size_left: Optional[Int32] = None,
-        window_size_right: Optional[Int32] = None,
+        window_size_left: Int32 | None = None,
+        window_size_right: Int32 | None = None,
     ) -> Int32:
         """
         Calculate the number of trips needed for the current block.
@@ -490,13 +491,13 @@ class FusedMask:
 
     @cute.jit
     def get_trip_start(
-        mask_type: MaskEnum,
+        mask_type: MaskEnum,  # noqa: N805 -- CuTe DSL static-style helper
         blk_coord: cute.Coord,
         tile_shape: cute.Shape,
         seqlen_q: Int32,
         seqlen_k: Int32,
-        window_size_left: Optional[Int32] = None,
-        window_size_right: Optional[Int32] = None,
+        window_size_left: Int32 | None = None,
+        window_size_right: Int32 | None = None,
     ) -> Int32:
         """
         Get the start of the trip for the current block.
@@ -523,35 +524,39 @@ class FusedMask:
         if cutlass.const_expr(mask_type is MaskEnum.WINDOW_MASK_BWD_INFERENCE):
             offset = seqlen_q - seqlen_k
         if cutlass.const_expr(
-            mask_type is MaskEnum.WINDOW_MASK
-            or mask_type is MaskEnum.WINDOW_MASK_INFERENCE
+            (
+                mask_type is MaskEnum.WINDOW_MASK
+                or mask_type is MaskEnum.WINDOW_MASK_INFERENCE
+            )
+            and window_size_left is not None
         ):
-            if cutlass.const_expr(window_size_left is not None):
-                min_idx_q = blk_coord[0] * tile_shape[0]
-                idx_k = min_idx_q + offset - window_size_left
-                tmp_blocks_k = idx_k // tile_shape[1]
-                result = max(tmp_blocks_k, result)
+            min_idx_q = blk_coord[0] * tile_shape[0]
+            idx_k = min_idx_q + offset - window_size_left
+            tmp_blocks_k = idx_k // tile_shape[1]
+            result = max(tmp_blocks_k, result)
         if cutlass.const_expr(
-            mask_type is MaskEnum.WINDOW_MASK_BWD
-            or mask_type is MaskEnum.WINDOW_MASK_BWD_INFERENCE
+            (
+                mask_type is MaskEnum.WINDOW_MASK_BWD
+                or mask_type is MaskEnum.WINDOW_MASK_BWD_INFERENCE
+            )
+            and window_size_right is not None
         ):
-            if cutlass.const_expr(window_size_right is not None):
-                min_idx_k = blk_coord[1] * tile_shape[1]
-                idx_q = min_idx_k + offset - window_size_right
-                tmp_blocks_q = idx_q // tile_shape[0]
-                result = max(tmp_blocks_q, result)
+            min_idx_k = blk_coord[1] * tile_shape[1]
+            idx_q = min_idx_k + offset - window_size_right
+            tmp_blocks_q = idx_q // tile_shape[0]
+            result = max(tmp_blocks_q, result)
         return result
 
     @cute.jit
     def get_leading_mask_id(
-        mask_type: MaskEnum,
+        mask_type: MaskEnum,  # noqa: N805 -- CuTe DSL static-style helper
         blk_coord: cute.Coord,
         tile_shape: cute.Shape,
         seqlen_q: Int32,
         seqlen_k: Int32,
-        window_size_left: Optional[Int32] = None,
-        window_size_right: Optional[Int32] = None,
-    ) -> Tuple[Int32, Int32]:
+        window_size_left: Int32 | None = None,
+        window_size_right: Int32 | None = None,
+    ) -> tuple[Int32, Int32]:
         """
         Get the begin and end tile idx for the leading mask.
 
@@ -627,14 +632,14 @@ class FusedMask:
 
     @cute.jit
     def get_trailing_mask_id(
-        mask_type: MaskEnum,
+        mask_type: MaskEnum,  # noqa: N805 -- CuTe DSL static-style helper
         blk_coord: cute.Coord,
         tile_shape: cute.Shape,
         seqlen_q: Int32,
         seqlen_k: Int32,
-        window_size_left: Optional[Int32] = None,
-        window_size_right: Optional[Int32] = None,
-    ) -> Tuple[Optional[Int32], Optional[Int32]]:
+        window_size_left: Int32 | None = None,
+        window_size_right: Int32 | None = None,
+    ) -> tuple[Int32 | None, Int32 | None]:
         """
         Get the begin and end tile idx for the trailing mask.
 
@@ -718,13 +723,13 @@ class FusedMask:
 
     @cute.jit
     def get_masked_leading_count(
-        mask_type: MaskEnum,
+        mask_type: MaskEnum,  # noqa: N805 -- CuTe DSL static-style helper
         blk_coord: cute.Coord,
         tile_shape: cute.Shape,
         seqlen_q: Int32,
         seqlen_k: Int32,
-        window_size_left: Optional[Int32] = None,
-        window_size_right: Optional[Int32] = None,
+        window_size_left: Int32 | None = None,
+        window_size_right: Int32 | None = None,
     ) -> Int32:
         """
         Calculate the number of masked trips for the leading mask.
@@ -753,33 +758,31 @@ class FusedMask:
         if cutlass.const_expr(
             mask_type is not MaskEnum.RESIDUAL_MASK
             and mask_type is not MaskEnum.RESIDUAL_MASK_BWD
+            and (window_size_left is not None or window_size_right is not None)
         ):
-            if cutlass.const_expr(
-                window_size_left is not None or window_size_right is not None
-            ):
-                leading_mask_begin, leading_mask_end = FusedMask.get_leading_mask_id(
-                    mask_type,
-                    blk_coord,
-                    tile_shape,
-                    seqlen_q,
-                    seqlen_k,
-                    window_size_left,
-                    window_size_right,
-                )
-                result = max(leading_mask_end - leading_mask_begin + 1, 0)
+            leading_mask_begin, leading_mask_end = FusedMask.get_leading_mask_id(
+                mask_type,
+                blk_coord,
+                tile_shape,
+                seqlen_q,
+                seqlen_k,
+                window_size_left,
+                window_size_right,
+            )
+            result = max(leading_mask_end - leading_mask_begin + 1, 0)
 
         return result
 
     @cute.jit
     def get_masked_trailing_count(
-        mask_type: MaskEnum,
+        mask_type: MaskEnum,  # noqa: N805 -- CuTe DSL static-style helper
         blk_coord: cute.Coord,
         tile_shape: cute.Shape,
         seqlen_q: Int32,
         seqlen_k: Int32,
-        window_size_left: Optional[Int32] = None,
-        window_size_right: Optional[Int32] = None,
-        rem_count: Optional[Int32] = 0,
+        window_size_left: Int32 | None = None,
+        window_size_right: Int32 | None = None,
+        rem_count: Int32 | None = 0,
     ) -> Int32:
         """
         Calculate the number of masked trips for the trailing mask.
@@ -841,7 +844,7 @@ class FusedMask:
                     else:
                         result = max(trailing_mask_end - trailing_mask_begin + 1, 0)
         else:
-            if seqlen_k % tile_shape[1] != 0:
+            if seqlen_k % tile_shape[1] != 0:  # noqa: SIM108 -- CuTe runtime branch
                 result = 1
             else:
                 result = 0
@@ -850,13 +853,13 @@ class FusedMask:
 
     @cute.jit
     def get_unmasked_trip_count(
-        mask_type: MaskEnum,
+        mask_type: MaskEnum,  # noqa: N805 -- CuTe DSL static-style helper
         blk_coord: cute.Coord,
         tile_shape: cute.Shape,
         seqlen_q: Int32,
         seqlen_k: Int32,
-        window_size_left: Optional[Int32] = None,
-        window_size_right: Optional[Int32] = None,
+        window_size_left: Int32 | None = None,
+        window_size_right: Int32 | None = None,
     ) -> Int32:
         """
         Calculate the number of unmasked trips for the current block.
@@ -916,15 +919,15 @@ class FusedMask:
 
     @cute.jit
     def get_masked_info(
-        mask_type: MaskEnum,
+        mask_type: MaskEnum,  # noqa: N805 -- CuTe DSL static-style helper
         blk_coord: cute.Coord,
         tile_shape: cute.Shape,
         seqlen_q: Int32,
         seqlen_k: Int32,
-        window_size_left: Optional[Int32] = None,
-        window_size_right: Optional[Int32] = None,
-        rem_count: Optional[Int32] = 0,
-    ) -> Tuple[Int32, Int32, Int32, Int32, Int32]:
+        window_size_left: Int32 | None = None,
+        window_size_right: Int32 | None = None,
+        rem_count: Int32 | None = 0,
+    ) -> tuple[Int32, Int32, Int32, Int32, Int32]:
         """
         Calculate the number of masked trips for the trailing mask.
 
@@ -1000,13 +1003,13 @@ class FusedMask:
 
     @cute.jit
     def apply_mask(
-        mask_type: MaskEnum,
+        mask_type: MaskEnum,  # noqa: N805 -- CuTe DSL static-style helper
         acc_qk: cute.Tensor,
         index_qk: cute.Tensor,
         seqlen_q: Int32,
         seqlen_k: Int32,
-        window_size_left: Optional[int] = None,
-        window_size_right: Optional[int] = None,
+        window_size_left: int | None = None,
+        window_size_right: int | None = None,
         index_transform: cutlass.Constexpr = lambda index_q, index_k: (
             index_q,
             index_k,
@@ -1067,7 +1070,7 @@ class FusedMask:
                     if index_k >= seqlen_k or index_q >= seqlen_q:  # residual mask
                         acc_qk[i] = -Float32.inf
 
-            if cutlass.const_expr(
+            if cutlass.const_expr(  # noqa: SIM102 -- compile-time const_expr branch
                 mask_type == MaskEnum.RESIDUAL_MASK
                 or mask_type == MaskEnum.RESIDUAL_MASK_BWD
             ):
@@ -1078,7 +1081,7 @@ class FusedMask:
 @dsl_user_op
 def ex2_emulation_packed_f32x2(
     x: Float32, y: Float32, *, loc=None, ip=None
-) -> Tuple[Float32, Float32]:
+) -> tuple[Float32, Float32]:
     # Clamp the xy so they fit within the FP32 exponent range
     # The upper side is ensured by the (s - row_max)
     xy_clamped = (cute.arch.fmax(x, -127.0), cute.arch.fmax(y, -127.0))
@@ -1096,7 +1099,7 @@ def ex2_emulation_packed_f32x2(
     xy_rounded = cute.arch.add_packed_f32x2(
         xy_clamped, (fp32_round_int, fp32_round_int), rnd="rm"
     )
-    pass  # warp_switch removed (internal-only API)
+    # warp_switch removed (internal-only API)
     # The integer floor of x & y are now in the last 8 bits of xy_rounded
     # We want the next 2 ops to round to nearest even. The rounding mode is important.
     # sub_packed_f32x2(a, b) = a - b, implemented via add(a, neg(b))
@@ -1104,7 +1107,7 @@ def ex2_emulation_packed_f32x2(
     xy_rounded_back = cute.arch.add_packed_f32x2(
         xy_rounded, (neg_fp32_round_int, neg_fp32_round_int)
     )
-    pass  # warp_switch removed (internal-only API)
+    # warp_switch removed (internal-only API)
     # xy_frac = xy_clamped - xy_rounded_back, use fma: (-1)*xy_rounded_back + xy_clamped
     xy_frac = cute.arch.fma_packed_f32x2(xy_rounded_back, (-1.0, -1.0), xy_clamped)
 
@@ -1112,7 +1115,7 @@ def ex2_emulation_packed_f32x2(
     @cute.jit
     def polynomial_deg3_packed_f32x2(
         x: Float32, y: Float32, *, loc=None, ip=None
-    ) -> Tuple[Float32, Float32]:
+    ) -> tuple[Float32, Float32]:
         # 2^x ~= (0.077 * x + 0.228) * x + 0.695) * x + 1, for x in [0, 1)
         coeff = (
             1.0,  # coeff of deg0
@@ -1126,7 +1129,7 @@ def ex2_emulation_packed_f32x2(
             out = cute.arch.fma_packed_f32x2(
                 out, (x, y), (coeff[i], coeff[i]), loc=loc, ip=ip
             )
-            pass  # warp_switch removed (internal-only API)
+            # warp_switch removed (internal-only API)
         return out
 
     xy_frac_ex2 = polynomial_deg3_packed_f32x2(*xy_frac, loc=loc, ip=ip)
@@ -1200,7 +1203,7 @@ def cvt_f32x4_to_f8x4_pack_i32(fp32x4, fp8_type, *, loc=None, ip=None):
     if cutlass.const_expr(fp8_type == cutlass.Float8E4M3FN):
         cvt_instruction = "cvt.rn.satfinite.e4m3x2.f32"
     else:
-        assert False, "Unsupported fp8 element type"
+        raise AssertionError("Unsupported fp8 element type")
 
     asm_tmpl = (
         "{\n"

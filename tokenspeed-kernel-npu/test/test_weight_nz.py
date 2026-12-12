@@ -23,7 +23,7 @@ from __future__ import annotations
 import pytest
 import tokenspeed_kernel
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812 -- standard PyTorch alias
 import torch_npu
 from tokenspeed_kernel.platform import current_platform
 

@@ -328,7 +328,7 @@ def _medium_decode_body(
     gl.assume(total_kt >= 0)
     num_full = K // BLOCK_K
     gl.assume(num_full >= 0)
-    for kt in range(0, num_full):
+    for kt in range(num_full):
         gl.assume(kt >= 0)
         acc = _medium_decode_mfma_tile(
             X,

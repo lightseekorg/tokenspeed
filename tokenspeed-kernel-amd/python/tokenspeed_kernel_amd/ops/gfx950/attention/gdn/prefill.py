@@ -1087,15 +1087,15 @@ def _launch_state_walk(
     groups = _scan_groups(num_sequences, v_heads, num_chunks, split_block, value_dim)
     groups = _WALK_CONFIG.get("groups", groups)
     split_block = _WALK_CONFIG.get("split_block", split_block)
-    common = dict(
-        HQ=q_heads,
-        HV=v_heads,
-        K=key_dim,
-        V=value_dim,
-        BT=chunk_size,
-        num_stages=1,
-        waves_per_eu=1,
-    )
+    common = {
+        "HQ": q_heads,
+        "HV": v_heads,
+        "K": key_dim,
+        "V": value_dim,
+        "BT": chunk_size,
+        "num_stages": 1,
+        "waves_per_eu": 1,
+    }
     summary_blocks = (value_dim + key_dim, (value_dim + key_dim) // 2)
     unsplit_blocks = (32, 64, value_dim)
 

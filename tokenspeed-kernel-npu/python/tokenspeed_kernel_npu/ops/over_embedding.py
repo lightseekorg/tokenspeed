@@ -27,7 +27,7 @@ import torch
 
 def _load_flash_oe_ops() -> None:
     try:
-        import flash_ops  # noqa: F401
+        import flash_ops  # noqa: F401 -- registers torch.ops.custom
     except ImportError as exc:
         raise RuntimeError(
             "flash_ops with the standard LongCat OE operator is required"

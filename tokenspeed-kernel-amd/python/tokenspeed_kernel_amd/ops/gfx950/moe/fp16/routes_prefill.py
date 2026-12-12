@@ -146,7 +146,7 @@ def gluon_bf16_moe_routes_offsets_gfx950(
     gl.store(num_tiles_ptr, gl.sum(big_tiles, axis=0))
     gl.store(num_tiles_ptr + 1, gl.sum(small_tiles, axis=0))
     # Each expert labels its own tiles, one per expert per step.
-    for k in range(0, gl.max(big_tiles, axis=0)):
+    for k in range(gl.max(big_tiles, axis=0)):
         live = is_expert & (k < big_tiles)
         gl.store(big_expert_ptr + first_big_tile + k, expert, mask=live)
         gl.store(

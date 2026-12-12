@@ -20,7 +20,6 @@
 
 import ctypes
 import functools
-from typing import Union
 
 import cutlass
 import cutlass._mlir.dialects.cute as _cute_ir
@@ -63,7 +62,6 @@ def torch_to_cutlass_dtype(dtype: torch.dtype) -> cutlass.dtype:
 
 @functools.cache
 def get_num_sm(device: torch.device) -> int:
-    # get the compute capability of the device, which would be cached
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
@@ -175,12 +173,9 @@ class _Pointer(Pointer):
         raise NotImplementedError("align is not supported in runtime")
 
     def verify(self, expected_py_type):
-        if expected_py_type is Pointer or (
+        return expected_py_type is Pointer or (
             isinstance(expected_py_type, ir.Value) and expected_py_type.ty is Pointer
-        ):
-            return True
-
-        return False
+        )
 
     def __str__(self) -> str:
         return f"Ptr<0x{int(self._pointer):016x}@{self._addr_space}>"
@@ -191,7 +186,7 @@ class _Pointer(Pointer):
 
 def make_ptr(
     dtype: Type[Numeric],
-    value: Union[int, ctypes._Pointer],
+    value: int | ctypes._Pointer,
     mem_space: AddressSpace = AddressSpace.generic,
     assumed_align=None,
 ) -> Pointer:

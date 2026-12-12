@@ -102,7 +102,7 @@ def _cpu_metadata(
     """Independent integer oracle using logical page/token interval intersections."""
     columns = len(pages[0])
     tables, local, starts, windows = [], [], [], []
-    for source, final in zip(pages, lengths):
+    for source, final in zip(pages, lengths, strict=True):
         owned = [
             (col, page)
             for col, page in enumerate(source)
@@ -116,10 +116,10 @@ def _cpu_metadata(
         for offset in range(width):
             end = max(1, final + offset + 1 - width) if width > 1 else final
 
-            def count(start, stop):
+            def count(start, stop, owned_pages=owned):
                 return sum(
                     max(0, min(stop, (col + 1) * 128) - max(start, col * 128))
-                    for col, _ in owned
+                    for col, _ in owned_pages
                 )
 
             tables.append(packed + [0] * (columns - len(packed)))
@@ -258,7 +258,7 @@ def test_fused_dsa_cp_metadata_exact_replay(
             window=129,
             capacity=capacity,
         )
-        for actual, wanted in zip(outputs, expected):
+        for actual, wanted in zip(outputs, expected, strict=True):
             torch.testing.assert_close(
                 actual.cpu(), torch.tensor(wanted, dtype=actual.dtype), rtol=0, atol=0
             )
@@ -326,7 +326,7 @@ def test_metadata_temporaries_survive_foreign_stream_allocator_reuse():
             torch.full((8,), 7, dtype=torch.int64, device="npu") for _ in range(8)
         ]
         consumer.synchronize()
-        for actual, wanted in zip(outputs, expected):
+        for actual, wanted in zip(outputs, expected, strict=True):
             torch.testing.assert_close(
                 actual.cpu(), torch.tensor(wanted, dtype=actual.dtype), rtol=0, atol=0
             )

@@ -1209,7 +1209,7 @@ def gluon_mm_mxfp8_ue8m0_largem_bk256_gfx1250(
     gl.assume(num_k_tiles >= 4)
     gl.assume(num_k_tiles % 2 == 0)
     # Six tiles cycle both the two data slots and the three scale slots.
-    for _ in range(0, (num_k_tiles - 4) // 6):
+    for _ in range((num_k_tiles - 4) // 6):
         for inner in gl.static_range(6):
             a_desc, b_desc, a_scale_desc, b_scale_desc, acc0, acc1 = (
                 _bk256_consume_refill(
@@ -1237,7 +1237,7 @@ def gluon_mm_mxfp8_ue8m0_largem_bk256_gfx1250(
                     CLUSTER_SYNC,
                 )
             )
-    for pair in range(0, (num_k_tiles - 4) % 6 // 2):
+    for pair in range((num_k_tiles - 4) % 6 // 2):
         for half in gl.static_range(2):
             a_desc, b_desc, a_scale_desc, b_scale_desc, acc0, acc1 = (
                 _bk256_consume_refill(

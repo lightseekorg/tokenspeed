@@ -1663,7 +1663,8 @@ def _exact_chunks(cu_seqlens_cpu: torch.Tensor, chunk_size: int) -> int:
         raise ValueError("cu_seqlens_cpu must be a 1-D host tensor")
     bounds = cu_seqlens_cpu.tolist()
     return sum(
-        -(-(end - begin) // chunk_size) for begin, end in zip(bounds, bounds[1:])
+        -(-(end - begin) // chunk_size)
+        for begin, end in zip(bounds, bounds[1:], strict=False)
     )
 
 
@@ -1767,9 +1768,14 @@ def _launch_state_walk(
     )
     split_block = value_dim // 2 if chunk_limited else value_dim
     groups = _scan_groups(plan_sequences, heads, plan_chunks, split_block, value_dim)
-    common = dict(
-        H=heads, K=key_dim, V=value_dim, BT=chunk_size, num_stages=1, waves_per_eu=1
-    )
+    common = {
+        "H": heads,
+        "K": key_dim,
+        "V": value_dim,
+        "BT": chunk_size,
+        "num_stages": 1,
+        "waves_per_eu": 1,
+    }
     walk_args = (w, u, kg, qg, aqk, decay, initial_state, output, final_state)
     if checkpoints is None:
         checkpoint_args = (output, cu_seqlens, 1)

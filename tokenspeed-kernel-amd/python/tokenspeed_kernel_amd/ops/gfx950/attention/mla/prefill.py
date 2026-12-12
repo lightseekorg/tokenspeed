@@ -863,7 +863,7 @@ def process_query_block(
         issue_tile_loads(
             program, k_smem.index(0), k_pe_smem.index(0), v_smem.index(0), 0, False
         )
-    for i in range(0, main_end):
+    for i in range(main_end):
         buf = i % 2
         async_copy.wait_group(0)
         if i + 1 < main_end:

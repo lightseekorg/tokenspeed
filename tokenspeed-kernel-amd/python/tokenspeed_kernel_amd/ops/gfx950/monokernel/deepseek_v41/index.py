@@ -104,7 +104,7 @@ def stages(
     """
     names = ("isc", "imr") if reindex else ("isc", "isl", "imr")
     names += ("ibm", "ibs") if produce else ()
-    at = dict(zip(names, placement({n: bases[n] for n in names}, names)))
+    at = dict(zip(names, placement({n: bases[n] for n in names}, names), strict=True))
     s, c = splits(rows // group), chunks(rows)
     out = (
         Stage(

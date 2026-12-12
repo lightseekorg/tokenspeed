@@ -322,7 +322,6 @@ class MoEConfig:
 
 @aggregate
 class MoEProgramBase:
-
     @gluon.constexpr_function
     def __init__(self):
         pass
@@ -1093,7 +1092,7 @@ class MoEPipelinedProgram:
         main_iters = K_iters - (cfg.NUM_BUFFERS - 1 if EVEN_K else cfg.NUM_BUFFERS)
         gl.assume(main_iters >= 0)
 
-        for _ in range(0, main_iters):
+        for _ in range(main_iters):
             load_idx = self.issue_global_loads(load_idx, USE_MASK=0)
             self.async_wait(cfg.NUM_BUFFERS - 1)
 
@@ -1174,7 +1173,7 @@ class MoEPipelinedProgram:
         unroll_pairs = main_iters // 2
         odd_main = main_iters - unroll_pairs * 2
 
-        for _ in range(0, unroll_pairs):
+        for _ in range(unroll_pairs):
             load_idx = self.issue_global_loads(load_idx, USE_MASK=-1)
             accumulator = self.mfma(x0, scale_x0, w0, scale_w0, accumulator)
             self.async_wait(cfg.NUM_BUFFERS - 1)
@@ -1230,7 +1229,7 @@ class MoEPipelinedProgram:
         # Drain oldest prologue batch into LDS; rest remain in flight.
         self.async_wait(cfg.NUM_BUFFERS - 2)
 
-        for _ in range(0, main_iters):
+        for _ in range(main_iters):
             with gl.amd.warp_pipeline_stage("lds+tdm", priority=1):
                 x, w, scale_x, scale_w = self.issue_local_loads(mfma_idx)
                 mfma_idx += 1
@@ -1590,7 +1589,7 @@ class MoESliceMNProgram:
         # (raising the wait target by 1 to compensate).
         unroll_pairs = main_iters // 2
         odd_main = main_iters - unroll_pairs * 2
-        for _ in range(0, unroll_pairs):
+        for _ in range(unroll_pairs):
             # iter k: 4 regions (consume buffer (m % NB), refill same).
             c_tl = self.mfma(x_top, sx_top, w_left, sw_left, c_tl)
             load_idx = self.issue_w_left(load_idx, USE_MASK=-1)
@@ -2047,7 +2046,7 @@ class MoESliceNProgram:
         unroll_pairs = main_iters // 2
         odd_main = main_iters - unroll_pairs * 2
 
-        for _ in range(0, unroll_pairs):
+        for _ in range(unroll_pairs):
             load_idx = self.issue_global_loads(load_idx, USE_MASK=-1)
             c0 = self.mfma(x0, sx0, w00, sw00, c0)
             gl.amd.cdna4.async_copy.wait_group(2 * NB - 1)
@@ -2123,7 +2122,7 @@ class MoESliceNProgram:
         unroll_pairs = main_iters // 2
         odd_main = main_iters - unroll_pairs * 2
 
-        for _ in range(0, unroll_pairs):
+        for _ in range(unroll_pairs):
             c0 = self.mfma(x0, sx0, w00, sw00, c0)
             load_idx = self.issue_global_load_top(load_idx, USE_MASK=-1)
             gl.amd.cdna4.async_copy.wait_group(2 * (NB - 1))

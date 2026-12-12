@@ -42,7 +42,7 @@ def _config(
     prefix_cache: bool,
     overlap_schedule_depth: int,
     max_scheduled_tokens: int,
-) -> "ts.SchedulerConfig":
+) -> ts.SchedulerConfig:
     """Fused role, one sliding-window and one full-history group drawing one
     page each from the same LCM pool."""
     cfg = ts.SchedulerConfig()
@@ -81,7 +81,7 @@ def _config(
     return cfg
 
 
-def _d_role(cfg: "ts.SchedulerConfig") -> "ts.SchedulerConfig":
+def _d_role(cfg: ts.SchedulerConfig) -> ts.SchedulerConfig:
     """The same groups on a decode worker, whose peer sends every group's
     whole suffix."""
     cfg.role = ts.SchedulerConfig.Role.D
@@ -90,7 +90,7 @@ def _d_role(cfg: "ts.SchedulerConfig") -> "ts.SchedulerConfig":
     return cfg
 
 
-def _spec(request_id: str, tokens: list[int], max_new_tokens: int) -> "ts.RequestSpec":
+def _spec(request_id: str, tokens: list[int], max_new_tokens: int) -> ts.RequestSpec:
     spec = ts.RequestSpec()
     spec.request_id = request_id
     spec.tokens = list(tokens)
@@ -172,7 +172,7 @@ def _run_closed_loop(
     submit(specs[:1])
     later = specs[1:]
 
-    generated = {rid: 0 for rid in prompts}
+    generated = dict.fromkeys(prompts, 0)
     finished: set[str] = set()
     aborted: set[str] = set()
     # Requests suspended by a retraction; each comes back by a restore.

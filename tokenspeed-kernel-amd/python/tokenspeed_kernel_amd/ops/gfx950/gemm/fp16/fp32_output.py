@@ -58,7 +58,10 @@ def supports_gluon_mm_bf16_fp32_gfx950(m: int, n: int, k: int) -> bool:
 def _check_buffer_span(tensor: torch.Tensor) -> None:
     # Raw-buffer instructions use 32-bit byte offsets from the view's base.
     span = (
-        sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+        sum(
+            (size - 1) * stride
+            for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+        )
         + 1
     )
     if tensor.numel() and span * tensor.element_size() > 2**32:
