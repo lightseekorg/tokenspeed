@@ -37,6 +37,7 @@ __all__ = [
     "dsv41_index_logits_gfx950",
     "launch_gluon_dsv41_index_block_select_gfx950",
     "launch_gluon_dsv41_index_topk_select_gfx950",
+    "select_parts_gfx950",
 ]
 
 _HEAD_DIM = 128
@@ -2222,8 +2223,7 @@ _SELECT_WARPS = 16
 _SELECT_UNROLL = gl.constexpr(4)
 _SELECT_SEGMENT = 512
 # Columns a lane of the register select holds.
-# Warps and row columns of the register select.
-_REG_WARPS = gl.constexpr(16)
+# The most columns of the register select (16 warps of 16 columns a lane).
 _REG_PER = gl.constexpr(16384)
 
 
@@ -2499,7 +2499,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     HAS_CANDIDATES: gl.constexpr,
     HAS_LIMITS: gl.constexpr,
     HAS_IDS: gl.constexpr,
-    SPLIT: gl.constexpr,  # row_chunks programs a query row, each a chunk_width chunk
+    SPLIT: gl.constexpr,  # row_chunks programs a query row, each a part of its live width
     RADIX_BITS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     REGION: gl.constexpr,  # LDS entries per warp, a power of two
@@ -2509,6 +2509,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     PACKED: gl.constexpr,  # logits is a flat window, row q at its start / UNIT
     UNIT: gl.constexpr,
     ORDERED: gl.constexpr,  # candidate blocks are listed in ascending order
+    REGS: gl.constexpr,  # rows of at most NUM_WARPS * 1024 columns use registers (VEC)
 ):
     """:func:`select_program` for program ``gl.program_id(0)``.
 
@@ -2525,7 +2526,7 @@ def gluon_dsv41_index_topk_select_gfx950(
         if PACKED:
             row = logits + start // UNIT
     if run:
-        _select_entry(pid, row, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC, ORDERED)  # fmt: skip
+        _select_entry(pid, row, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC, ORDERED, REGS)  # fmt: skip
 
 
 @gluon.jit
@@ -2585,9 +2586,9 @@ def _select_regs_flags(key, threshold):
 
 
 @gluon.jit
-def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, NUM_WARPS: gl.constexpr, ORDERED: gl.constexpr):  # fmt: skip
+def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, ids, ids_stride, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_IDS: gl.constexpr, NUM_WARPS: gl.constexpr, ORDERED: gl.constexpr):  # fmt: skip
     """:func:`select_program`'s selection for a row of at most
-    _REG_PER live columns, from registers.
+    NUM_WARPS * 1024 live columns, from registers.
 
     Lane l of warp w holds PER columns from (64 w + l) * PER on, read once.
     Four 8-bit radix passes over LDS histograms find the take-th largest key
@@ -2595,7 +2596,7 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
     places every pick in column order, ties keeping the lowest columns.
     """
     LANES: gl.constexpr = NUM_WARPS * 64
-    PER: gl.constexpr = _REG_PER // LANES
+    PER: gl.constexpr = 16
     BLOCK: gl.constexpr = LANES * PER
     L: gl.constexpr = gl.BlockedLayout([PER], [64], [NUM_WARPS], [0])
     L2: gl.constexpr = gl.BlockedLayout([1, PER], [64, 1], [NUM_WARPS, 1], [1, 0])
@@ -2681,12 +2682,12 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
             block = gl.load(
                 candidates + pid * cand_stride + c // 8, mask=taken, other=-1
             )
-            ids = (block * 8 + c % 8).to(gl.int32)
+            block_ids = (block * 8 + c % 8).to(gl.int32)
             # Ids of candidate blocks listed out of order are sorted by rank: an id
             # ranks after every smaller picked one (free slots hold the int32
             # maximum and rank after all).
             gl.barrier()
-            table.slice(0, TOPK).store(gl.where(taken, ids, 0x7FFFFFFF))
+            table.slice(0, TOPK).store(gl.where(taken, block_ids, 0x7FFFFFFF))
             gl.barrier()
             LT: gl.constexpr = gl.BlockedLayout(
                 [1, 64], [64, 1], [NUM_WARPS, 1], [1, 0]
@@ -2719,25 +2720,52 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
             block = gl.load(
                 candidates + pid * cand_stride + c // 8, mask=taken, other=-1
             )
-            ids = (block * 8 + c % 8).to(gl.int32)
-            gl.store(out + i, gl.where(taken, ids, -1), mask=i < topk)
+            block_ids = (block * 8 + c % 8).to(gl.int32)
+            gl.store(out + i, gl.where(taken, block_ids, -1), mask=i < topk)
+    elif HAS_IDS:
+        picked = gl.load(ids + pid * ids_stride + c, mask=taken, other=-1)
+        gl.store(out + i, gl.where(taken, picked, -1), mask=i < topk)
     else:
         gl.store(out + i, gl.where(taken, c, -1), mask=i < topk)
     gl.store(row_lens + pid, count)
 
 
 @gluon.jit
-def _select_entry(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_LIMITS: gl.constexpr, HAS_IDS: gl.constexpr, SPLIT: gl.constexpr, RADIX_BITS: gl.constexpr, NUM_WARPS: gl.constexpr, REGION: gl.constexpr, SEGMENT: gl.constexpr, VEC: gl.constexpr, ORDERED: gl.constexpr):  # fmt: skip
-    if HAS_IDS or SPLIT:
+def _split_part(pid, q, width, row_limits, row_limits_stride, row_chunks, HAS_LIMITS: gl.constexpr):  # fmt: skip
+    """Part pid % row_chunks of row q's live columns: its first column, its
+    columns and the parts' width (the live width split evenly in whole
+    256-column groups, so every part starts 16-byte aligned)."""
+    live = width
+    if HAS_LIMITS:
+        limit = gl.load(row_limits + q * row_limits_stride).to(gl.int64)
+        live = gl.minimum(width.to(gl.int64), gl.maximum(limit, 0)).to(gl.int32)
+    chunk = gl.cdiv(gl.cdiv(live, row_chunks), 256) * 256
+    first = (pid % row_chunks).to(gl.int32) * chunk
+    part = gl.minimum(gl.maximum(live - first, 0), chunk)
+    return first, part, chunk
+
+
+@gluon.jit
+def _select_entry(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_LIMITS: gl.constexpr, HAS_IDS: gl.constexpr, SPLIT: gl.constexpr, RADIX_BITS: gl.constexpr, NUM_WARPS: gl.constexpr, REGION: gl.constexpr, SEGMENT: gl.constexpr, VEC: gl.constexpr, ORDERED: gl.constexpr, REGS: gl.constexpr):  # fmt: skip
+    if HAS_IDS and not REGS:
         _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC)  # fmt: skip
+    elif SPLIT:
+        # Part pid % row_chunks of row q; a part that fits the lanes'
+        # registers is selected from them.
+        q = pid // row_chunks
+        first, part, chunk = _split_part(pid, q, width, row_limits, row_limits_stride, row_chunks, HAS_LIMITS)  # fmt: skip
+        if REGS & (chunk <= NUM_WARPS * 1024):
+            _select_regs(pid, logits + q * logits_stride + first, part, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, ids, ids_stride, TOPK, False, False, NUM_WARPS, ORDERED)  # fmt: skip
+        else:
+            _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC)  # fmt: skip
     else:
         live = width
         if HAS_LIMITS:
             limit = gl.load(row_limits + pid * row_limits_stride).to(gl.int64)
             live = gl.minimum(width.to(gl.int64), gl.maximum(limit, 0)).to(gl.int32)
         # A row that fits the lanes' registers is selected from them.
-        if VEC & (NUM_WARPS == _REG_WARPS) & (live <= _REG_PER):
-            _select_regs(pid, logits + pid * logits_stride, live, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, TOPK, HAS_CANDIDATES, NUM_WARPS, ORDERED)  # fmt: skip
+        if REGS & (live <= NUM_WARPS * 1024):
+            _select_regs(pid, logits + pid * logits_stride, live, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, ids, ids_stride, TOPK, HAS_CANDIDATES, HAS_IDS, NUM_WARPS, ORDERED)  # fmt: skip
         else:
             _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC)  # fmt: skip
 
@@ -2820,9 +2848,10 @@ def select_program(
     alone. A region overflow falls back to a three-pass MSD radix select
     over the row. Positions >= K are written as -1.
 
-    With ``SPLIT``, program ``q row_chunks + s`` selects in chunk ``s``
-    (columns ``s chunk_width ..``) of row ``q`` and writes its row ``q row_chunks
-    + s`` of ``row_out`` and ``row_lens`` with chunk-local columns. With
+    With ``SPLIT``, program ``q row_chunks + s`` selects in part ``s`` of row
+    ``q`` (its live width split evenly into ``row_chunks`` parts of whole
+    256-column groups) and writes its row ``q row_chunks + s`` of ``row_out``
+    and ``row_lens`` with part-local columns. With
     ``HAS_IDS``, a picked column ``c`` is written as ``ids[q, c]``.
 
     Args:
@@ -2847,7 +2876,8 @@ def select_program(
         take: Picks at most, ``min(topk, width)`` for a whole row.
         ids: With ``HAS_IDS``, int32 ``[Q, width]`` the id each column
             writes; else unused.
-        chunk_width: With ``SPLIT``, the columns of a chunk.
+        chunk_width: With ``SPLIT``, the most columns of a part (launch
+            metadata only).
         row_chunks: With ``SPLIT``, the programs (chunks) a query row, else 1.
         TOPK: A power-of-two capacity, at least ``topk`` and 512.
         HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT: The operands above that
@@ -2886,9 +2916,10 @@ def select_program(
             gl.maximum(gl.load(row_limits + q * row_limits_stride).to(gl.int64), 0),
         ).to(gl.int32)
     if SPLIT:
-        first = (pid % row_chunks).to(gl.int32) * chunk_width
+        chunk = gl.cdiv(gl.cdiv(width, row_chunks), 256) * 256
+        first = (pid % row_chunks).to(gl.int32) * chunk
         row = row + first
-        width = gl.minimum(gl.maximum(width - first, 0), chunk_width)
+        width = gl.minimum(gl.maximum(width - first, 0), chunk)
     hist_smem = gl.allocate_shared_memory(gl.int32, [BINS], SL)
     ones = gl.full([BLOCK], 1, gl.int32, layout=L)
     d = gl.arange(0, BINS, layout=LBIN)
@@ -3268,19 +3299,22 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         or live_widths.dtype not in (torch.int32, torch.int64)
     ):
         raise ValueError(f"live_widths must be int32/int64 [{queries}]")
-    chunks = 1 if window is not None else _select_chunks(queries, width, topk)
+    chunks = (
+        1
+        if window is not None
+        else select_parts_gfx950(queries, width, topk, logits.device)
+    )
     if chunks == 1:
         _launch_select(
             logits, candidates, live_widths, row_out, row_lens, topk, take, None, 1, 0,
             width, window, unit, ordered,
         )  # fmt: skip
         return
-    # Split: each chunk's top-take (chunk-local columns), then the top-take of
-    # the chunks' picks. A row's top-take is among its chunks' (a chunk cut
-    # only keys below, or ties past, take keys of its own), and the chunks'
-    # picks in chunk order are in column order, so ties and order are kept.
+    # Split: each part's top-take (part-local columns), then the top-take of
+    # the parts' picks. A row's top-take is among its parts' (a part cuts
+    # only keys below, or ties past, take keys of its own), and the parts'
+    # picks in part order are in column order, so ties and order are kept.
     chunk_width = triton.cdiv(triton.cdiv(width, chunks), 256) * 256
-    chunks = triton.cdiv(width, chunk_width)
     local = torch.empty(
         (queries * chunks, topk), dtype=torch.int32, device=logits.device
     )
@@ -3306,33 +3340,43 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         logits,
         local,
         logits if candidates is None else candidates,
+        logits if live_widths is None else live_widths,
         picks,
         ids,
         logits.stride(0),
         local.stride(0),
         0 if candidates is None else candidates.stride(0),
-        chunk_width,
+        0 if live_widths is None else live_widths.stride(0),
+        width,
         topk,
         chunks,
         HAS_CANDIDATES=candidates is not None,
+        HAS_LIMITS=live_widths is not None,
         BLOCK=triton.next_power_of_2(topk),
         num_warps=4,
     )
+    # Without candidates, or with them in ascending order, the ids ascend by
+    # column. The merge's warps hold the most parts' picks, whatever the batch.
     _launch_select(
         picks, None, None, row_out, row_lens, topk, min(take, width), ids, 1, 0,
-        picks.shape[1],
+        picks.shape[1], ordered=candidates is None or ordered, widest=16 * topk,
     )  # fmt: skip
 
 
-def _select_chunks(queries: int, width: int, topk: int) -> int:
-    """Chunks a row of the select splits into: one for a row of at most 64K
-    columns or for more than 6 rows (one request's verify block; the split's
-    extra launches cost more there: a row's live width is not known on the
-    host, and a wide-capacity tile of more rows is mostly past it), else
-    about 256 programs, each at least 2048 columns."""
-    if width <= 65536 or queries > 6:
+def select_parts_gfx950(queries: int, width: int, topk: int, device) -> int:
+    """Parts a row of the select splits into, for rows wider than one register
+    select: as many as the CUs hold of each row's (two 8-warp parts a CU for at
+    most 512 picks, else one 16-warp part), at most 16; one when fewer than 2
+    fit."""
+    if width <= _REG_PER:
         return 1
-    return max(1, min(triton.cdiv(width, 2048), 256 // queries))
+    parts = min(16, (2 if topk <= 512 else 1) * _cu_count(device.index) // queries)
+    return parts if parts >= 2 else 1
+
+
+@functools.cache
+def _cu_count(index) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
 
 
 def _launch_select(
@@ -3350,15 +3394,34 @@ def _launch_select(
     window=None,
     unit=1,
     ordered=False,
+    widest=None,
 ):
+    """ordered: candidate blocks, or with ids and no candidates the ids, are in
+    ascending order. widest: the most columns of the launch's rows over every
+    batch (default width), which sets its warps."""
     queries = row_out.shape[0] // chunks
-    # Candidate rows (16384 columns, already their own binary) and many rows
-    # take 8 warps a row: fewer collected slots to scan in LDS.
-    warps = 8 if queries * chunks >= 256 or candidates is not None else _SELECT_WARPS
-    if queries < 256 and width <= _REG_PER and ids is None:
-        # Every row fits the register select at 16 warps. From 256 rows, two
-        # 8-warp programs a CU on the LDS select are faster.
-        warps = _REG_WARPS.value
+    widest = width if widest is None else widest
+    # Rows start 16-byte aligned (the register select's vector loads rely on
+    # it) and hold whole 4-column groups.
+    vec = width % 4 == 0 and (logits.dim() == 1 or logits.stride(0) % 4 == 0)
+    # Ids out of order are sorted in LDS.
+    ids_ordered = ids is None or (candidates is None and ordered)
+    if chunks > 1:
+        # A split's parts (select_parts_gfx950): parts of at most NUM_WARPS *
+        # 1024 columns use registers.
+        warps = 8 if topk <= 512 else 16
+        regs = vec
+    elif vec and ids_ordered and widest <= _REG_PER and queries < 256:
+        # Rows of at most 16 columns a lane use registers, with as few warps
+        # as hold them. From 256 rows 16 warps a row are slower than two
+        # 8-warp LDS selects a CU.
+        warps = max(4, triton.next_power_of_2(triton.cdiv(widest, 1024)))
+        regs = True
+    else:
+        # Candidate rows and many rows take 8 warps a row: fewer collected
+        # slots to scan in LDS. Rows that turn out short use registers.
+        warps = 8 if queries >= 256 or candidates is not None else _SELECT_WARPS
+        regs = vec and ids_ordered and queries < 256
     gluon_dsv41_index_topk_select_gfx950[(queries * chunks,)](
         logits,
         logits if candidates is None else candidates,
@@ -3388,55 +3451,57 @@ def _launch_select(
         NUM_WARPS=warps,
         REGION=512,
         SEGMENT=_SELECT_SEGMENT,
-        # Rows start 16-byte aligned (the register select's vector loads rely
-        # on it) and hold whole 4-column groups.
-        VEC=width % 4 == 0 and (logits.dim() == 1 or logits.stride(0) % 4 == 0),
+        VEC=vec,
         WINDOWED=window is not None,
         PACKED=logits.dim() == 1,
         UNIT=unit,
         ORDERED=ordered,
+        REGS=regs,
         num_warps=warps,
     )
 
 
 @gluon.jit(
     launch_metadata=_select_gather_launch_metadata,
-    do_not_specialize=("chunk_width", "topk", "chunks"),
+    do_not_specialize=("width", "topk", "chunks"),
 )
 def _select_gather_gfx950(
     logits,
     local,
     candidates,
+    row_limits,
     picks,
     ids,
     logits_stride,
     local_stride,
     cand_stride,
-    chunk_width,
+    row_limits_stride,
+    width,
     topk,
     chunks,
     HAS_CANDIDATES: gl.constexpr,
+    HAS_LIMITS: gl.constexpr,
     BLOCK: gl.constexpr,
 ):
-    """A chunk's picks (chunk-local columns, -1 past its count) as row ``q``'s
+    """A part's picks (part-local columns, -1 past its count) as row ``q``'s
     candidates of the final select: their logits (-inf when unpicked) and
     their output ids (the logical row, through ``candidates`` when given)."""
     pid = gl.program_id(0).to(gl.int64)
     q = pid // chunks
-    s = pid % chunks
+    first, part, chunk = _split_part(pid, q, width, row_limits, row_limits_stride, chunks, HAS_LIMITS)  # fmt: skip
     L: gl.constexpr = gl.BlockedLayout([4], [64], [gl.num_warps()], [0])
     j = gl.arange(0, BLOCK, layout=L)
     m = j < topk
     c = gl.load(local + pid * local_stride + j, mask=m, other=-1)
     live = c >= 0
-    col = s * chunk_width + c
+    col = first + c
     value = gl.load(logits + q * logits_stride + col, mask=live, other=-float("inf"))
     if HAS_CANDIDATES:
         block = gl.load(candidates + q * cand_stride + col // 8, mask=live, other=-1)
         logical = (block.to(gl.int64) * 8 + col % 8).to(gl.int32)
     else:
         logical = col.to(gl.int32)
-    at = q * (chunks * topk) + s * topk + j
+    at = pid * topk + j
     gl.store(picks + at, gl.where(live, value, -float("inf")), mask=m)
     gl.store(ids + at, gl.where(live, logical, -1), mask=m)
 

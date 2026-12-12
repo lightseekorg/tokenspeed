@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
     select_blocks_gfx950,
     select_rows_gfx950,
     select_rows_gfx1250,
+    split_rows_gfx950,
 )
 from tokenspeed_kernel.ops.attention.dsv41.triton import index_block_select
 from tokenspeed_kernel.platform import (
@@ -331,6 +332,7 @@ if current_platform().is_amd:
             rows_within_blocks=True,
             group_requests=True,
             packed_logits=True,
+            split_rows=split_rows_gfx950,
         )
 
     @register_kernel(

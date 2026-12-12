@@ -479,6 +479,7 @@ def run_dsv41_csa2_index_topk(
     rows_within_blocks,
     group_requests,
     packed_logits,
+    split_rows=None,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
@@ -505,7 +506,9 @@ def run_dsv41_csa2_index_topk(
     best ``candidate_topk`` blocks when ``topk`` is smaller, so the selection
     reads ``candidate_topk * 8`` columns instead of the whole row. A Full layer
     without candidate blocks selects the same way over its best ``2 * topk``
-    blocks, when its rows are wider than ``16 * topk`` columns.
+    blocks, when its rows are wider than ``16 * topk`` columns, unless
+    ``split_rows`` (rows, width, topk, device) gives at least 3: ``select_rows``
+    then splits each row into that many parts of its own.
     ``group_requests`` passes the metadata's request ids to ``launch_logits``,
     which then scores the rows of one request together. ``packed_logits`` (with
     request ids, and Full rows) packs each row's logits at its own offset in
@@ -702,6 +705,13 @@ def run_dsv41_csa2_index_topk(
                     and tile_candidates is None
                     and not make_blocks
                     and int(topk) * 16 < width
+                    and (
+                        split_rows is None
+                        or split_rows(
+                            query_end - query_begin, width, int(topk), logits.device
+                        )
+                        < 3
+                    )
                 )
                 within = within or full_within
                 if not within:
@@ -884,6 +894,12 @@ def select_rows_gfx950(
         window=window,
         ordered=ordered,
     )
+
+
+def split_rows_gfx950(queries, width, topk, device):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import select_parts_gfx950
+
+    return select_parts_gfx950(queries, width, topk, device)
 
 
 def select_blocks_gfx950(
