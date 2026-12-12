@@ -24,8 +24,14 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
+from tokenspeed_kernel.ops.attention.dsv41._inputs import (
+    IndexQueryInput,
+    PreparedIndexQuery,
+)
 from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
+from tokenspeed_kernel.ops.attention.dsv41._triton.rope import (
+    triton_dsv41_index_query_rope_quant,
+)
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
     _index_topk_outputs,
@@ -213,8 +219,12 @@ def run_dsv41_csa2_index_topk(
     logits tiles and 256-query chunks instead of tiled_index_logit_rows.
     """
     del index_metadata
+    if isinstance(index_q, IndexQueryInput) and index_q.values.shape[1] != 32:
+        # The spec lists 32 index_query_input_heads, so index_topk rotates
+        # other head counts before they get here.
+        raise ValueError("The fused index query pack takes 32 heads")
     out = _index_topk_outputs(
-        index_q,
+        index_q.values if isinstance(index_q, IndexQueryInput) else index_q,
         weights,
         index_cache,
         page_table,
@@ -269,7 +279,24 @@ def run_dsv41_csa2_index_topk(
         # The caller packed every query, with FP32 scaled head weights.
         if weights.dtype != torch.float32:
             raise ValueError("Prepared index queries need FP32 head weights")
-        values, scales, folded = index_q.data, index_q.scales, weights
+        # Row-sliced queries (an interleaved query partition) are strided; the
+        # scorer reads dense planes, so copy them (a no-op when dense).
+        values = index_q.data.contiguous()
+        scales = index_q.scales.contiguous()
+        folded = weights.contiguous()
+        if not make_blocks:
+            block_lens.zero_()
+    elif isinstance(index_q, IndexQueryInput):
+        # A deferred 32-head query is rotated and packed in one launch, in the
+        # layout _pack_index_q writes.
+        (values, scales), folded = triton_dsv41_index_query_rope_quant(
+            index_q.values,
+            weights,
+            index_q.positions,
+            index_q.cos_sin_cache,
+            index_q.weight_scale,
+            torch.float32,
+        )
         if not make_blocks:
             block_lens.zero_()
     else:

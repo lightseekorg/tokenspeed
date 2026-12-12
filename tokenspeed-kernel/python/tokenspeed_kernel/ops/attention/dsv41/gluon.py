@@ -72,12 +72,16 @@ if current_platform().is_amd:
         "index_shards": frozenset({1}),
         "native_indexer": frozenset({False}),
     }
-    # The gfx950 wrapper resolves the selected rows' slots into slots.out and
-    # takes queries packed ahead (the decode monokernel's front).
+    # The gfx950 wrapper resolves the selected rows' slots into slots.out.
+    # Its fused pack reads [tokens, 32, 64] planes, so it takes queries packed
+    # ahead (the decode monokernel's front) and rotates and packs
+    # IndexQueryInput rows in one launch for 32 local heads only; the caller
+    # rotates other head counts first.
     _GFX950_INDEX_TRAITS = {
         **_INDEX_TRAITS,
         "supports_selection_slots": frozenset({True}),
-        "supports_prepared_index_query": frozenset({True}),
+        "index_query_input_heads": frozenset({32}),
+        "prepared_index_query_heads": frozenset({32}),
     }
 
     @register_kernel(
@@ -101,7 +105,8 @@ if current_platform().is_amd:
         priority=Priority.SPECIALIZED,
         traits={
             "head_dim": frozenset({512}),
-            "selected_width": _GFX950_PREFILL_WIDTHS,
+            # 133: DSpark draft attention, a 128-row window plus the 5-row block.
+            "selected_width": _GFX950_PREFILL_WIDTHS | {133},
             "cache_layout": frozenset({"dense_workspace"}),
             "metadata_dtypes": frozenset({torch.int32}),
             "sinks": frozenset({True}),

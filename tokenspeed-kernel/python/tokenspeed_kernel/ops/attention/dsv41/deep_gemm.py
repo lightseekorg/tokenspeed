@@ -159,7 +159,7 @@ if (
         traits={
             "supports_selection_slots": frozenset({True}),
             "writes_dense_prefill_slots": frozenset({True}),
-            "supports_index_query_input": frozenset({True}),
+            "index_query_input_heads": frozenset(range(4, 65, 4)),
             "index_k_format": frozenset({"mxfp4"}),
             "index_shards": frozenset({1}),
             "index_heads": frozenset(range(4, 65, 4)),
@@ -614,8 +614,8 @@ def _dense_scores(
     traits={
         "native_indexer": frozenset({True}),
         "supports_selection_slots": frozenset({True}),
-        "supports_index_query_input": frozenset({True}),
-        "supports_prepared_index_query": frozenset({True}),
+        "index_query_input_heads": frozenset({32}),
+        "prepared_index_query_heads": frozenset({32}),
     },
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),

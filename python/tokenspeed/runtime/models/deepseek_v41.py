@@ -1523,7 +1523,11 @@ class DeepseekV41Indexer(nn.Module):
             return IndexQueryInput(q, positions, prefill_cos_sin, self.scale), weights
         if (
             q.is_cuda
-            and current_platform().is_blackwell
+            and (
+                current_platform().is_blackwell
+                # gfx950's Gluon scorer packs a 32-head IndexQueryInput itself.
+                or (current_platform().is_cdna4 and self.n_local_heads == 32)
+            )
             and q.dtype == weights.dtype == torch.bfloat16
             and self.head_dim == 128
             and rotary.dim == 64
@@ -1565,7 +1569,7 @@ class DeepseekV41Indexer(nn.Module):
             )
         if (
             key.is_cuda
-            and current_platform().is_blackwell
+            and (current_platform().is_blackwell or current_platform().is_cdna4)
             and key.dtype == torch.bfloat16
             and self.head_dim == 128
             and rotary.dim == 64
@@ -2216,7 +2220,7 @@ class DeepseekV41Attention(nn.Module):
             main_k = latent
         elif (
             latent.is_cuda
-            and current_platform().is_blackwell
+            and (current_platform().is_blackwell or current_platform().is_cdna4)
             and latent.dtype == torch.bfloat16
             and latent.shape[-1] == 512
             and self.rotary_emb.dim == 64
@@ -3250,6 +3254,7 @@ class DeepseekV41Attention(nn.Module):
                 and mode.is_decode()
                 and self.head_dim == 512
                 and self.n_local_heads != self.n_kernel_heads
+                and backend.pads_decode_query_heads
             ):
                 padded = None
                 # The query's RoPE and this step's SWA rows in one launch, on
