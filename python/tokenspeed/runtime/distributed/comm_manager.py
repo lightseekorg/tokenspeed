@@ -742,6 +742,12 @@ class CommManager:
             and not self.use_all_reduce(self.is_moe)
         )
 
+    def gather_final_residual(self, residual: torch.Tensor, ctx: ForwardContext):
+        """All-gather the final norm's scattered residual for aux hidden capture."""
+        if not self.needs_final_all_gather():
+            return residual
+        return self.gather_scattered_rows(residual, ctx)
+
     def post_final_norm_comm(
         self, hidden_states: torch.Tensor, residual: torch.Tensor, ctx: ForwardContext
     ):

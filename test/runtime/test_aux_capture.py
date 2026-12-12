@@ -34,16 +34,26 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed.runtime.distributed import comm_manager  # noqa: E402
+from tokenspeed.runtime.distributed.comm_manager import CommManager  # noqa: E402
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
+from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
 from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows  # noqa: E402
+from tokenspeed.runtime.models.base import BaseTransformerModel  # noqa: E402
 from tokenspeed.runtime.models.base.decoder_layer import (  # noqa: E402
     capture_layer_input,
 )
 from tokenspeed.runtime.models.deepseek_v3 import (  # noqa: E402
     DeepseekV3DecoderLayer,
+    DeepseekV3ForCausalLM,
     DeepseekV3Model,
 )
 from tokenspeed.runtime.models.deepseek_v41 import DeepseekV41ForCausalLM  # noqa: E402
-from tokenspeed.runtime.models.glm5 import GlmMoeDsaDecoderLayer  # noqa: E402
+from tokenspeed.runtime.models.glm5 import (  # noqa: E402
+    GlmMoeDsaDecoderLayer,
+    GlmMoeDsaForCausalLM,
+)
 from tokenspeed.runtime.models.gpt_oss import GptOssForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.llama import LlamaForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.longcat_flash import (  # noqa: E402
@@ -127,6 +137,71 @@ def test_aux_capture_is_the_reduced_layer_input(model_cls):
     assert len(aux) == 2
     for got, layer in zip(aux, (layers[1], layers[3])):
         torch.testing.assert_close(got, layer.input_stream, rtol=0, atol=0)
+
+
+class _PassThroughLastLayer:
+    """Keep rows unchanged through the last layer and its final norm."""
+
+    def __init__(self, comm: CommManager):
+        comm.final_norm = lambda hidden, residual, ctx, norm: (hidden, residual)
+        self.comm_manager = comm
+
+    def __call__(self, positions, hidden_states, ctx, residual, aux_hidden_states=None):
+        return hidden_states, hidden_states
+
+
+@pytest.mark.parametrize(
+    "layer_id, prev_is_moe, is_moe",
+    [(3, False, True), (3, True, False), (3, True, True), (0, False, True)],
+)
+def test_final_tap_gathers_where_the_last_layer_scattered(
+    monkeypatch, layer_id, prev_is_moe, is_moe
+):
+    # Attention TP 2 x DP 2: dense TP 2 all-reduces, MoE EP 4 scatters rows.
+    mapping = Mapping(
+        rank=0,
+        world_size=4,
+        attn_tp_size=2,
+        attn_dp_size=2,
+        dense_tp_size=2,
+        moe_tp_size=1,
+        moe_ep_size=4,
+    )
+    comm = CommManager(
+        mapping, layer_id, is_moe, prev_is_moe, False, query_sharded=False
+    )
+    peer_rows = torch.full((2, 8), 7.0)
+    monkeypatch.setattr(
+        comm_manager,
+        "token_all_gather",
+        lambda rows, group, scattered_num_tokens: torch.cat([rows, peer_rows]),
+    )
+    model = SimpleNamespace(
+        layers=[_PassThroughLastLayer(comm)],
+        layers_to_capture=[2],
+        _dflash_capture_idx_map={},
+        norm=None,
+        config=SimpleNamespace(hidden_size=8),
+    )
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=2,
+        num_extends=2,
+        input_num_tokens=2,
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=None,
+        global_num_tokens=[4, 4, 4, 4],
+    )
+    x = torch.randn(2, 8)
+
+    _, aux = BaseTransformerModel.forward(
+        model, torch.zeros(2, dtype=torch.long), None, ctx, input_embeds=x
+    )
+
+    # The last layer's own MLP layout decides, not the previous layer's.
+    expected = torch.cat([x, peer_rows]) if is_moe else x
+    torch.testing.assert_close(aux[0], expected, rtol=0, atol=0)
 
 
 def test_capture_layer_input_gathers_and_detaches():
@@ -429,6 +504,18 @@ def test_capture_is_accepted_where_forward_returns_taps(model_cls):
     lm.set_eagle3_layers_to_capture([1, 5])
 
     assert lm.model.layers_to_capture == [2, 6]
+
+
+@pytest.mark.parametrize("model_cls", [DeepseekV3ForCausalLM, GlmMoeDsaForCausalLM])
+def test_deepseek_v3_family_taps_the_last_layer_at_the_final_norm(model_cls):
+    # The base loop taps the last layer's output at the final norm (num_layers + 1).
+    lm = _bare(model_cls)
+    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
+
+    lm.set_dflash_layers_to_capture([3, 1])
+
+    assert lm.model.layers_to_capture == [2, 5]
+    assert lm.model._dflash_capture_idx_map == {2: 0, 5: 1}
 
 
 @pytest.mark.parametrize(

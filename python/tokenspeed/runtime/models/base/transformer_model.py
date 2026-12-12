@@ -182,7 +182,9 @@ class BaseTransformerModel(nn.Module):
                 and final_residual is not None
                 and len(self.layers) + 1 in self.layers_to_capture
             ):
-                final_residual = layer.comm_manager.gather_residual(final_residual, ctx)
+                final_residual = layer.comm_manager.gather_final_residual(
+                    final_residual, ctx
+                )
                 aux_hidden_states.append(final_residual.clone())
                 if ctx.target_capture_sink is not None:
                     notify_target_capture(
