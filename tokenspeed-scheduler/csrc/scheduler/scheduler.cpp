@@ -398,13 +398,13 @@ bool Scheduler::clearCache(bool include_host) {
         spdlog::info("[Scheduler] flush {}cache rejected: cached blocks are still pinned", include_host ? "" : "L1 ");
         return false;
     }
-    for (auto& request : requests_) {
-        if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
-            admission->peer_landing->cache_cleared = true;
-        }
-    }
     ++plan_calls_;
     if (include_host) {
+        for (auto& request : requests_) {
+            if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
+                admission->peer_landing->cache_cleared = true;
+            }
+        }
         kv_event_undescribed_lower_tier_.clear();
         if (storage_transfers_) storage_transfers_->ClearMetadata();
     }

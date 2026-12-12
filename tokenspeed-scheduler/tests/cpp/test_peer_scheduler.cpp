@@ -2486,6 +2486,37 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
                   (std::pair<std::string, std::string>{"r-clr", "landing_cache_cleared"}));
     }
 
+    // 3b. Device-only ClearL1Cache leaves Host L2 untouched and must not mask a later
+    // Ready hold expiry + eviction as landing_cache_cleared.
+    {
+        Scheduler reader = make_reader();
+        Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+        start_blocker(reader);
+
+        reader.SubmitRequests(
+            {RequestSpec{.request_id = "r-l1", .peer_holder = "holder", .tokens = prompt, .max_new_tokens = 1}});
+        plan_and_ack_wb(reader);
+        const auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        HolderServicer servicer{holder};
+        const PeerAnswer ans = servicer.Lookup(lookups[0]);
+        Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
+        const ExecutionPlan p_land = plan_and_ack_wb(reader);
+        ASSERT_EQ(p_land.peer_fetches.size(), 1u);
+        Send(reader, cache::PeerFetchDone{.request_id = "r-l1", .num_tokens = p_land.peer_fetches[0].end_tokens});
+
+        release_blocker(reader);
+        ASSERT_TRUE(reader.ClearL1Cache());
+        Send(reader, cache::PeerTick{.now_us = 100, .expire = true});
+        EvictHostTokens(reader, prefix);
+
+        const ExecutionPlan admitted = Plan(reader);
+        ASSERT_EQ(PrefillRows(admitted), (std::vector<std::pair<std::string, std::int32_t>>{{"r-l1", 0}}));
+        ASSERT_EQ(admitted.peer_local_choices.size(), 1u);
+        EXPECT_EQ(admitted.peer_local_choices[0],
+                  (std::pair<std::string, std::string>{"r-l1", "landing_ready_hold_expired"}));
+    }
+
     // 4. TailTable displacement under kMaxTailsPerPrior while Ready hold is live -> landing_tail_evicted.
     // Use kTailP = 4 so r-tail lands a 1-token tail that can be displaced by distinct 2-token tails
     // (leaving no offset=1 hint in TailTable even while r-tail's Ready hold pins its Host block).
