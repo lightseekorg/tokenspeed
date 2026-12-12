@@ -616,14 +616,14 @@ FC2 through the `("moe", "mxfp4_down")` op, if the platform has a kernel whose
 traits match the tactic's FC2: route tile, input `block_scale_layout`, MMA K
 and K slices, and the layer's hidden and intermediate sizes.
 
-**How.** `cute_dsl_mxfp4_down` (tcgen05 GPUs; route tiles of 8-64 rows, R8c4
-input scales, FC2 configs that keep K in one CTA, hidden and intermediate
-sizes multiples of 128) walks (route tile, 128-row hidden tile) units in
-persistent CTAs through one TMA ring of 128-wide K stages, so each unit's
-weights stream while the previous units finish. The startup warm-up compiles
-every variant a layer can select (each route tile and MMA K that some
-trtllm-gen FC2 config of the device maps to) by launching it on zero route
-tiles, so the serving path uses the precompiled kernels.
+**How.** `cute_dsl_mxfp4_down` requires a tcgen05 GPU, route tiles of 8-64
+rows, R8c4 input scales, an FC2 config that keeps K in one CTA, and hidden and
+intermediate sizes that are multiples of 128. It walks (route tile, 128-row
+hidden tile) units in persistent CTAs through one TMA ring of 128-wide K
+stages, so each unit's weights stream while the previous units finish. The
+startup warm-up compiles every variant a layer can select (each route tile and
+MMA K that some trtllm-gen FC2 config of the device maps to) by launching it on
+zero route tiles, so the serving path uses the precompiled kernels.
 
 **Numerics.** It reads the trtllm-gen layouts as they are (shuffled W2,
 R128c4 weight scales, R8c4 FC1 scales, the routing slot's tile tables) and

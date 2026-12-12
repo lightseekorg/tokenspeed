@@ -58,6 +58,27 @@ _SF_VEC = 32
 _EVICT_FIRST = Int64(0x12F0000000000000)
 
 
+def _s2t_broadcast_layout(smem_layout: cute.Layout) -> cute.Layout:
+    """Add the stride-0 mode of 4 to the row mode of a compact scale layout.
+
+    With it, the 4x32x128b ``tcgen05.cp`` atom reads each 32-row slab of scales
+    once and writes it to all four 32-lane TMEM sub-partitions.
+
+    Args:
+        smem_layout: The compact (zero-stride modes dropped) shared-memory layout
+            of one operand's staged scale atoms.
+
+    Returns:
+        The same layout with the broadcast mode, in the S2T copy's mode order.
+    """
+    mn = cute.get(smem_layout, mode=[0, 0])
+    mn = cute.append(mn, cute.make_layout((4), stride=(0)))
+    layout = cute.append(cute.group_modes(mn, 0), cute.get(smem_layout, mode=[0, 1]))
+    layout = cute.append(cute.group_modes(layout, 0), cute.get(smem_layout, mode=[1]))
+    layout = cute.append(layout, cute.get(smem_layout, mode=[2]))
+    return cute.append(layout, cute.get(smem_layout, mode=[3]))
+
+
 class Mxfp4DownKernel:
     """FC2 of ``tile_n``-row route tiles: out[rows, hidden] = x[rows, k] @ w[e, hidden, k]^T.
 
@@ -233,19 +254,9 @@ class Mxfp4DownKernel:
         tiled_copy = tcgen05.make_s2t_copy(atom, tCtSF_compact)
         thr_copy = tiled_copy.get_slice(0)
 
-        def broadcast(smem_layout):
-            mn = cute.get(smem_layout, mode=[0, 0])
-            mn = cute.append(mn, cute.make_layout((4), stride=(0)))
-            layout = cute.append(
-                cute.group_modes(mn, 0), cute.get(smem_layout, mode=[0, 1])
-            )
-            layout = cute.append(
-                cute.group_modes(layout, 0), cute.get(smem_layout, mode=[1])
-            )
-            layout = cute.append(layout, cute.get(smem_layout, mode=[2]))
-            return cute.append(layout, cute.get(smem_layout, mode=[3]))
-
-        src = cute.make_tensor(tCsSF_compact.iterator, broadcast(tCsSF_compact.layout))
+        src = cute.make_tensor(
+            tCsSF_compact.iterator, _s2t_broadcast_layout(tCsSF_compact.layout)
+        )
         src = tcgen05.get_s2t_smem_desc_tensor(tiled_copy, thr_copy.partition_S(src))
         return tiled_copy, src, thr_copy.partition_D(tCtSF_compact)
 
