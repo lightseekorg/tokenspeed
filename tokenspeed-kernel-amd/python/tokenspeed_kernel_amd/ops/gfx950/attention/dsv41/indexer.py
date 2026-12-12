@@ -1928,7 +1928,11 @@ def dsv41_index_logits_gfx950(
         logits: FP32 destination shaped [T, scored_rows]. Every column below
             a query's visible count (all columns with candidates) is written,
             -inf where no cache row is scored; other columns are untouched.
-        score_chunk_size: Positive multiple-of-eight upper bound on rows per CTA.
+        score_chunk_size: Positive multiple of eight: the upper bound on rows
+            per CTA of the per-row and shared-table scorers. The grouped scorer
+            (request_ids, no candidates) and the candidate scorer (candidates
+            filling logits, a multiple of 64 columns) do not read it: they size
+            their runs of 64-key tiles to fill the GPU's resident waves.
         request_ids: Contiguous int32 [T], or None. Consecutive equal IDs mark
             rows of one request with the same page table; Full scoring then
             reads each page once for the rows of a six-row group that share
