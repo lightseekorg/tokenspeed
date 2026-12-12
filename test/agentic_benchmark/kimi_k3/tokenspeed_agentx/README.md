@@ -30,6 +30,8 @@ interactivity is InferenceX's per-user output speed (1/ITL).
 | ---: | ---: | --- | ---: |
 | 338.57 | 353.85 | 53.9 / 39.3 | 12.75 |
 
+The recorded results predate the client upgrade to `agentx-harness==1.0.14`.
+
 ## Pinned revisions
 
 | Component | Revision |
@@ -38,7 +40,7 @@ interactivity is InferenceX's per-user output speed (1/ITL).
 | Base image | `lightseekorg/tokenspeed-runner:cu130-torch-2.14.0-flashinfer-0.6.18` |
 | FlashInfer, SMG gateway, Mooncake, MLA | as pinned by TokenSpeed at that commit |
 | InferenceX | [SemiAnalysisAI/InferenceX](https://github.com/SemiAnalysisAI/InferenceX) `1f60c15b5aefe948b7fdc60898b439831413d299` |
-| AIPerf | [SemiAnalysisAI/aiperf](https://github.com/SemiAnalysisAI/aiperf) `89b21867872a5bbc4b0676bf5005c404da5e9f94` + `aiperf-smg-routing-key-source.patch` |
+| AgentX client | `agentx-harness==1.0.14` |
 | Model | `nvidia/Kimi-K3-NVFP4` `b2428a0b83a8b712ff2e1a8448a103d4175341f1` |
 | Draft model | `lightseekorg/kimi-k3-eagle3-mla` `4c48d2bb72134094340067e3012ebe0e822fac37` |
 | Trace | `semianalysisai/cc-traces-weka-062126` `23f152f6f0f9399a85901b89a6458def0ef16729` |
@@ -90,37 +92,32 @@ the recipe runs as `python3 -m smg`.
 
 ### Client
 
-The client gets its own Python 3.11 environment, because its pinned packages
-conflict with the server's. The image has no uv; install it, and keep uv's
-Python under `CLIENT_ROOT` so the environment also works in later containers:
+Install the released client in the container's existing Python environment.
+`CLIENT_ROOT` holds the pinned InferenceX checkout used for replay and reporting:
 
 ```bash
 CLIENT_ROOT=/path/to/shared/agentx-client
 mkdir -p "$CLIENT_ROOT"
 git clone https://github.com/SemiAnalysisAI/InferenceX.git "$CLIENT_ROOT/inferencex"
 git -C "$CLIENT_ROOT/inferencex" checkout 1f60c15b5aefe948b7fdc60898b439831413d299
-git clone https://github.com/SemiAnalysisAI/aiperf.git "$CLIENT_ROOT/aiperf"
-git -C "$CLIENT_ROOT/aiperf" checkout 89b21867872a5bbc4b0676bf5005c404da5e9f94
-git -C "$CLIENT_ROOT/aiperf" apply \
-  "$SOURCE_ROOT/test/agentic_benchmark/kimi_k3/tokenspeed_agentx/aiperf-smg-routing-key-source.patch"
-python3 -m pip install uv
-export UV_PYTHON_INSTALL_DIR="$CLIENT_ROOT/python" UV_CACHE_DIR="$CLIENT_ROOT/uv-cache"
-uv venv --python 3.11 --seed "$CLIENT_ROOT/venv"
-source "$CLIENT_ROOT/venv/bin/activate"
-python -m pip install -e "$CLIENT_ROOT/aiperf" \
-  'transformers==4.57.1' 'numpy>=1.24' 'pandas>=2.0' 'aiohttp>=3.10' \
-  'xlsxwriter>=3.2.1' 'tqdm>=4.66' 'datasets>=4.7' tiktoken matplotlib \
-  'huggingface_hub[cli]>=0.25' urllib3 requests
-python -m pip check
+python3 -m pip install 'agentx-harness==1.0.14'
+python3 -m pip install 'prometheus-client==0.26.0'
 ```
 
-The AIPerf patch adds `AIPERF_HTTP_X_SMG_ROUTING_KEY_SOURCE`, which selects
-the identity sent in the `X-SMG-Routing-Key` header; `agentx_client.sh` sends
-each request's branch correlation ID.
+AgentX 1.0.14 declares `prometheus-client~=0.23.1`, while current TokenSpeed
+requires `>=0.26,<0.27`. The second command retains TokenSpeed's required version;
+this combination completed the AgentX sanity runs. `pip check` will report the
+AgentX metadata mismatch.
+
+`agentx_client.sh` uses the installed `agentx`, `python3`, and `hf` commands.
+AgentX natively sends each request's branch correlation ID in
+`X-SMG-Routing-Key` when `AIPERF_HTTP_X_SMG_ROUTING_KEY_FROM_CORRELATION_ID=true`.
+The launcher disables the additional `X-Session-Affinity` header to preserve
+this routing configuration.
 
 ### Models and trace
 
-With the client environment active, which provides `hf`:
+In the same container, using the installed `hf` command:
 
 ```bash
 MODEL_CACHE=/path/to/shared/hf-cache/hub
