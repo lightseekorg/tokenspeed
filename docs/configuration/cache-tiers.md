@@ -96,8 +96,8 @@ history a decode server evicted stays reusable from its Host: a later
 request's remote admission loads its Host hit, and the prefill server sends
 only the rest ([RFC 0005](../rfcs/0005-runtime-pd-roles.md)). Both cached and replayable sliding-window
 groups are supported. It requires Host L2,
-`--pipeline-parallel-size 1`, `--query-context-parallel-size 1` and no
-`--kvstore-storage-backend`, and a model with at most 64 cache groups;
+`--pipeline-parallel-size 1`, `--query-context-parallel-size 1` and a model
+with at most 64 cache groups;
 startup refuses it otherwise, the group limit once the model's cache groups are
 built.
 
@@ -112,6 +112,11 @@ Under `write_back`:
 - Not everything the GPU evicts reaches the Host: what a request releases
   itself, what nothing can resume from any more, and pages evicted together
   that the Host cannot fit as a whole are dropped.
+- With an L3 backend (`--kvstore-storage-backend`), a page reaches L3 only
+  after the GPU evicts it and its copy to the Host completes, rather than
+  when it is cached. What the GPU still holds is not in L3, and is lost
+  if the server stops. L3 reads restore into the Host as they do under
+  `write_through`.
 - [KV cache events](observability.md#kv-cache-events) keep describing the GPU cache only,
   so a router reading them does not see the Host's share of the reusable
   cache, which `write_back` makes larger.

@@ -272,6 +272,11 @@ void SchedulerConfig::Validate() const {
         if (disable_prefix_cache) {
             throw std::invalid_argument("Scheduler: a Disk tier needs prefix caching");
         }
+        // Disk and L3 would both stage into Host and both take its write-backs;
+        // no scheduler runs the two together.
+        if (enable_l3_storage) {
+            throw std::invalid_argument("Scheduler: a Disk tier excludes L3 storage");
+        }
         if (disk_config->max_host_blocks > HostBlockCapacity()) {
             throw std::invalid_argument(
                 "Scheduler: Disk tier Host credits must not exceed the usable Host parents times the densest "
@@ -322,16 +327,15 @@ void SchedulerConfig::Validate() const {
         }
     }
     // Write-back needs no KV-parallel check: each Host block takes its Device
-    // block's bucket (docs/design/scheduler.md §5).
+    // block's bucket (docs/design/scheduler.md §5). With L3, what an eviction
+    // writes back is backed up once its segment publishes on the Host, and an
+    // L3 GET lands in Host blocks as a Disk read does.
     //
     // Device copies read their sources before any copy in the plan overwrites
     // those bytes, including when another group reuses the same LCM block.
     if (host_write_policy == HostWritePolicy::kWriteBack) {
         if (!HasHostCache()) {
             throw std::invalid_argument("Scheduler: host_write_policy WriteBack requires a Host L2 cache");
-        }
-        if (enable_l3_storage) {
-            throw std::invalid_argument("Scheduler: host_write_policy WriteBack excludes L3 storage");
         }
         // BoundaryTree::Node::written_back_group_bits keeps one bit per group.
         if (cache_groups.size() > 64) {

@@ -3415,8 +3415,9 @@ class ServerArgs:
             ("write_through", "write_back"),
         )
         if self.kvstore_write_policy == "write_back":
-            # L3 staging would split what is written back; pipeline stages and query context
-            # parallelism have not run write-back. Attention TP and
+            # Pipeline stages and query context parallelism have not run
+            # write-back. An L3 backend backs up what eviction writes back,
+            # once it is on the Host. Attention TP and
             # --kv-parallel-size need no refusal: a written-back segment
             # publishes once every rank of the replica has acknowledged it
             # (docs/design/scheduler.md section 3.1). More than 64 cache
@@ -3428,10 +3429,6 @@ class ServerArgs:
                     # A pool is written when a page is published.
                     ("--shared-l2-config", self.shared_l2_config is not None),
                     ("--disable-kvstore (no Host L2)", not self.enable_kvstore),
-                    (
-                        "--kvstore-storage-backend",
-                        self.kvstore_storage_backend is not None,
-                    ),
                     (
                         "--query-context-parallel-size > 1",
                         self.query_context_parallel_size > 1,
@@ -4765,8 +4762,10 @@ class ServerArgs:
             "the copy), so the two tiers hold mostly different pages; on "
             "--disaggregation-mode decode a remote admission then loads its "
             "Host hit and the prefill node sends only the rest. "
+            "With --kvstore-storage-backend, L3 under write_back receives "
+            "pages when the GPU evicts them, not when they are cached. "
             "write_back is refused with "
-            "--disable-kvstore, --kvstore-storage-backend, "
+            "--disable-kvstore, "
             "--pipeline-parallel-size > 1 or --query-context-parallel-size > 1, "
             "and at startup for a model with more than 64 cache groups; see "
             "docs/configuration/server.md.",

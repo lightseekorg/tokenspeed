@@ -262,6 +262,18 @@ only in the reservation check; quarantine retains the actual I/O references.
 This can underuse packed Host capacity but cannot
 oversubscribe it.
 
+A Host entry becomes a backup candidate when it is published on the Host.
+Under `--kvstore-write-policy write_through` that is when the GPU caches a
+page and its copy lands. Under `write_back` it is when the GPU evicts the page
+and its written-back segment publishes, so a page the GPU still holds is not
+in L3. A written-back segment also republishes pages the Host already held, so
+under `write_back` a key the scheduler believes L3 holds (a PUT or GET
+succeeded for it, and no later query missed it) is not queued again. That
+belief is a bounded hint, not a guarantee that the store still has the object.
+Exact-prefix publication receipts are unsupported under `write_back`, since a
+cached prompt reaches L3 only after eviction. An L3 read lands in Host blocks
+the same way under either policy.
+
 Backups may occupy at most half of the operation credits and half of the Host
 credits, rounded down. Queries and reads may use the entire shared budget.
 These are admission limits in the C++ cache owner, not separate allocators or

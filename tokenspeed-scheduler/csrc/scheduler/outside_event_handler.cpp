@@ -497,9 +497,17 @@ void Scheduler::handleEvent(const cache::WriteBackDone& event) {
         }
     }
     if (storage_transfers_ && storage_allowed_) {
+        // Under write-back a segment publishes every member, including those
+        // the Host already held: a page an L3 GET restored, or one written
+        // back before and loaded again. What L3 is known to hold is not
+        // backed up again each time the Device evicts it.
+        const bool skip_known = config_.host_write_policy == SchedulerConfig::HostWritePolicy::kWriteBack;
         std::vector<CacheKey> keys;
         keys.reserve(published.size());
-        for (const auto& entry : published) keys.push_back(entry.key);
+        for (const auto& entry : published) {
+            if (skip_known && storage_transfers_->WasPublished(entry.key)) continue;
+            keys.push_back(entry.key);
+        }
         storage_transfers_->QueueBackups(keys);
     }
 }
