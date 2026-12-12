@@ -4919,6 +4919,55 @@ async fn epd_requests_wait_for_their_embeddings_on_every_rank() {
     }
 }
 
+#[tokio::test]
+async fn epd_wait_metric_counts_each_admitted_multimodal_request_once() {
+    let directory = std::env::temp_dir().join(format!(
+        "ts-metrics-epd-wait-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            epd_receive_enabled: true,
+            metrics_dir: Some(directory.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let outputs = run_all(
+        &engine.client,
+        vec![
+            epd_request("img-single"),
+            epd_request_with_items("img-multi", 3),
+            epd_request("lost-0"),
+            request("text-0", 8, budget(3)),
+        ],
+    )
+    .await;
+    assert_eq!(tokens(&outputs[0]), [1000, 1001, 1002]);
+    assert_eq!(tokens(&outputs[1]), [1000, 1001, 1002]);
+    assert_eq!(
+        outputs[2].last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+    assert_eq!(tokens(&outputs[3]), [1000, 1001, 1002]);
+    engine.settle().await;
+    let counts = exported_histogram_counts(&directory.join("0"));
+    assert_eq!(
+        counts
+            .get("tokenspeed:request_epd_wait_seconds_count")
+            .copied()
+            .unwrap_or(0.0),
+        2.0,
+        "single-image and multi-image admitted requests each emit one sample; failed and text requests emit none"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn epd_prefill_distinguishes_invalid_item_counts_from_capacity_pressure() {
     let wire = Wire {

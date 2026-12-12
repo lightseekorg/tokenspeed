@@ -635,6 +635,7 @@ pub struct EngineMetrics {
     num_capacity_aborted_requests: Metric,
     num_preemptions: Metric,
     request_queue_time: Metric,
+    request_epd_wait: Metric,
     decode_ready_wait: Metric,
     pd_phases: [Metric; 7],
     /// Active (non-reclaimable) KV occupancy.
@@ -932,6 +933,21 @@ impl EngineMetrics {
                 &[
                     0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0,
                     60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 7680.0,
+                ],
+            ),
+            request_epd_wait: Metric::histogram(
+                exporter,
+                "tokenspeed:request_epd_wait_seconds",
+                "Wall time from request creation on the prefill role until all EPD multimodal \
+                 embeddings have landed from the encoder and been published for scheduler \
+                 admission, observed once per multimodal request regardless of item count. \
+                 Aborted and failed EPD receives are excluded. This wait precedes \
+                 tokenspeed:request_queue_time_seconds and is included in the prefill role's \
+                 time to first token.",
+                names,
+                &[
+                    0.001, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.5, 1.0, 2.0, 5.0,
+                    10.0, 30.0, 60.0, 120.0,
                 ],
             ),
             decode_ready_wait: Metric::histogram(
@@ -1362,6 +1378,11 @@ impl EngineMetrics {
     /// A request's wait from submission to its first forward.
     pub fn observe_request_queue_time(&self, seconds: f64) {
         self.request_queue_time.observe(&self.labels(), seconds);
+    }
+
+    /// A multimodal request's wait from prefill receipt until all EPD embeddings land.
+    pub fn observe_request_epd_wait(&self, seconds: f64) {
+        self.request_epd_wait.observe(&self.labels(), seconds);
     }
 
     /// The decode role's KV-ready wait before its first decode dispatch.
