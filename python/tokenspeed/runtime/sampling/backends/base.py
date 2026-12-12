@@ -191,7 +191,7 @@ class SamplingBackendConfig:
             enable_speculative_sampling=(
                 server_args.enable_speculative_sampling
                 and not server_args.speculative_draft_tree
-                and not prefill_only
+                and (not prefill_only or server_args.samples_prefill_draft_handoff)
             ),
             sampled_draft_trees=(
                 server_args.enable_speculative_sampling
@@ -202,7 +202,11 @@ class SamplingBackendConfig:
                 server_args.spec_reject_draft_prob_threshold
             ),
             max_bs=max_bs,
-            max_draft_tokens_per_req=max(max_draft_tokens_per_req, 1),
+            # Prefill samples one target token; only its drafter needs the
+            # proposal width. No multi-token verification scratch is needed.
+            max_draft_tokens_per_req=(
+                1 if prefill_only else max(max_draft_tokens_per_req, 1)
+            ),
             draft_tree=server_args.speculative_draft_tree,
             max_req_pool_size=max_req_pool_size,
             vocab_size=vocab_size,

@@ -375,6 +375,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
     )
     executor.forward_step = _ForwardStep()
     executor.drafter = _Drafter()
+    executor.prefill_dflash_hidden_handoff = False
     executor.dspark_context_producer = None
     executor.tree_spec = None
     executor.nan_guard = SimpleNamespace(reset=lambda _bs: None, flags_cpu=None)
@@ -426,7 +427,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         extend_replay_lens_cpu=torch.zeros(4, dtype=torch.int32),
         extend_prompt_lens_cpu=torch.tensor([4, 0, 0, 0], dtype=torch.int32),
         extend_state_checkpoint_lens_cpu=torch.zeros(4, dtype=torch.int32),
-        fill_input_buffers=lambda **k: None,
+        fill_input_buffers=lambda *a, **k: None,
         fresh_execution_slots=lambda: torch.empty(0, dtype=torch.int64),
         load_round_inputs=lambda *a, **k: None,
     )

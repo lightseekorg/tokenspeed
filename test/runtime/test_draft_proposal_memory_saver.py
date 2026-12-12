@@ -24,6 +24,7 @@ import dataclasses
 import gc
 import subprocess
 import sys
+import tempfile
 from functools import partial
 from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
@@ -218,6 +219,58 @@ def _check_on_cuda():
     print(
         "CANONICAL_DRAFT_RELEASE_RESTORE_OK cycles=3 ordinary_bytes=0 relocated_slot=7"
     )
+    from test.runtime.test_dflash_pd_handoff import (
+        handoff_args,
+        handoff_drafter,
+        round_trip,
+    )
+
+    from transformers import LlamaConfig
+
+    with tempfile.TemporaryDirectory() as model:
+        LlamaConfig().save_pretrained(model)
+        args = handoff_args(model)
+    with saver.named_region("runtime_states"):
+        drafter = handoff_drafter(states, buffers, backend, args)
+        hidden = torch.randn(
+            rows, width, drafter.hidden_size, dtype=torch.bfloat16, device="cuda"
+        )
+    expected_hidden = round_trip(drafter, backend, hidden)
+    persistent = [
+        hidden,
+        drafter.lm_head.weight,
+        drafter.next_tokens_buf,
+        states.draft_probs,
+        *_tensors(drafter.draft_sampler._sample_workspace),
+    ]
+    saved = [(t, t.data_ptr(), t.detach().cpu()) for t in persistent]
+    for _ in range(3):
+        torch.cuda.synchronize()
+        # Match the eager DeviceHandle release after the projection has drained.
+        torch._C._cuda_clearCublasWorkspaces()
+        gc.collect()
+        torch.cuda.empty_cache()
+        saver.pause(tag="cuda_graph")
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        ordinary = sum(
+            s["total_size"]
+            for s in torch.cuda.memory_snapshot()
+            if s["device"] == torch.cuda.current_device()
+            and tuple(s["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary == 0, ordinary
+        saver.resume(tag="weights")
+        saver.resume(tag="cuda_graph")
+        for tensor, address, contents in saved:
+            assert tensor.data_ptr() == address
+            assert torch.equal(
+                tensor.detach().view(torch.uint8).cpu(), contents.view(torch.uint8)
+            )
+        actual = round_trip(drafter, backend, hidden)
+        for got, want in zip(actual, expected_hidden, strict=True):
+            assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    print("DFLASH_HIDDEN_RELEASE_RESUME_OK cycles=3 ordinary_bytes=0")
 
 
 def test_draft_proposal_release_resume_and_slot_restore():

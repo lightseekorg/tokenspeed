@@ -92,6 +92,7 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 )
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.draft_bootstrap import RemoteDraftHidden
     from tokenspeed.runtime.execution.drafter.speculative_sampling import (
         DraftProposalSampler,
     )
@@ -1791,6 +1792,10 @@ class DFlash(BaseDrafter):
         *,
         base_ctx: ForwardContext | None,
     ) -> torch.Tensor:
+        if base_ctx is not None and base_ctx.draft_hidden_capture is not None:
+            base_ctx.draft_hidden_capture.capture(draft_hidden[:, 1:])
+            next_tokens[:, 0] = block_ids[:, 0]
+            return next_tokens[:, :1]
         if not self._shares_dp_head:
             return self._sample_block(draft_hidden, block_ids, next_tokens)
         if base_ctx is None:
@@ -1914,6 +1919,69 @@ class DFlash(BaseDrafter):
         next_tokens.clamp_(min=0)
         return next_tokens
 
+    def sample_pd_bootstrap(
+        self, pending: tuple[tuple[int, RemoteDraftHidden], ...]
+    ) -> None:
+        """Materialize the remote proposals before the target reads its inputs."""
+        steps = self.spec_num_tokens - 1
+        row_bytes = steps * self.hidden_size * 2
+        sampler = self.draft_sampler
+        if (
+            sampler is None
+            or not self.draft_model_runner.server_args.supports_dflash_pd_hidden
+            or self._shares_dp_head
+            or self.logits_processor.tp_size != 1
+        ):
+            raise RuntimeError(
+                "DFlash hidden handoff requires a rank-local sampled LM head"
+            )
+
+        batch_size = len(pending)
+        hidden = torch.empty(
+            (batch_size, steps, self.hidden_size),
+            dtype=torch.bfloat16,
+            device="cpu",
+            pin_memory=True,
+        )
+        raw = memoryview(hidden.view(torch.uint8).numpy()).cast("B")
+        for row, (_, bootstrap) in enumerate(pending):
+            if bootstrap.steps != steps or len(bootstrap.rows) != row_bytes:
+                raise ValueError(
+                    "remote DFlash hidden rows do not match the local drafter"
+                )
+            raw[row * row_bytes : (row + 1) * row_bytes] = bootstrap.rows
+
+        def copy_to_device(values: list[int]) -> torch.Tensor:
+            return torch.tensor(
+                values, dtype=torch.int64, device="cpu", pin_memory=True
+            ).to(self.device, non_blocking=True)
+
+        slots = copy_to_device([slot for slot, _ in pending])
+        seeds = copy_to_device([bootstrap.seed for _, bootstrap in pending])
+        # Preserve the warmed pointer alignment even for a single request.
+        offsets = copy_to_device([bootstrap.offset for _, bootstrap in pending])
+        logits = self._project_proposal_hidden(
+            hidden.to(self.device, non_blocking=True)
+        )
+        # Use the same output layout and alignment as the warmed local sampler.
+        tail = self.next_tokens_buf[:batch_size, 1:]
+        sampler.propose_remote(logits, slots, seeds, offsets, tail)
+        self.runtime_states.future_input_map[:, 1:].index_copy_(0, slots, tail)
+        self.runtime_states.mark_spec_candidates_drafted(slots)
+
+    def _project_proposal_hidden(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Project [B, S, H] rows with the target head into step-major logits."""
+        batch_size, steps, _ = hidden.shape
+        rows = hidden.transpose(0, 1).reshape(-1, self.hidden_size)
+        return self.logits_processor._get_logits(
+            rows,
+            self.lm_head,
+            LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None),
+            embedding_bias=None,
+            plan=None,
+            require_full_vocab=True,
+        ).view(steps, batch_size, -1)
+
     def _sample_block_from_q(
         self,
         draft_hidden: torch.Tensor,
@@ -1938,21 +2006,8 @@ class DFlash(BaseDrafter):
         takes the scale and softcap of its candidate selector's own
         projection, which the head monokernel bakes in.)
         """
-        bs = draft_hidden.shape[0]
-        num_steps = self.spec_num_tokens - 1
-        # Step-major, so each step's logits are one contiguous [bs, V] block.
         if block_logits is None:
-            rows = draft_hidden[:, 1:, :].transpose(0, 1).reshape(-1, self.hidden_size)
-            metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
-            logits = self.logits_processor._get_logits(
-                rows,
-                self.lm_head,
-                metadata,
-                embedding_bias=None,
-                plan=None,
-                require_full_vocab=True,
-            )
-            block_logits = logits.view(num_steps, bs, logits.shape[-1])
+            block_logits = self._project_proposal_hidden(draft_hidden[:, 1:])
         sampler.propose(block_logits, step=0, out=next_tokens[:, 1:])
 
     # ------------------------------------------------------------------
@@ -2080,6 +2135,8 @@ class DFlash(BaseDrafter):
     def _replays_block(self, base_ctx: ForwardContext) -> bool:
         """Whether this round replays its block draft rather than running it."""
         bs = base_ctx.bs
+        if base_ctx.draft_hidden_capture is not None:
+            return False
         if bs not in self._block_graphs or base_ctx.num_extends != bs:
             return False
         if base_ctx.global_num_tokens is not None:

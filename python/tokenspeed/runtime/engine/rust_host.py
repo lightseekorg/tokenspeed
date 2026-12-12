@@ -140,6 +140,11 @@ from tokenspeed.runtime.execution.device import (
     build_device_side,
     maybe_control_plane_guard,
 )
+from tokenspeed.runtime.execution.draft_bootstrap import (
+    HIDDEN,
+    PROBABILITIES,
+    RemoteDraftHidden,
+)
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
@@ -853,6 +858,7 @@ class _AdmittedRequest:
     # The slot whose last decode could have left replay. Retraction ends
     # that ownership even though the request's admission stays alive.
     replay_slot: int | None = None
+    draft_hidden: tuple[int, RemoteDraftHidden] | None = None
 
 
 @dataclass(frozen=True)
@@ -1063,6 +1069,24 @@ class HostDataPlane:
         ):
             forward_op = forward_ops[0]
             requests = [self._requests[rid] for rid in forward_op.request_ids]
+            remote_draft_hidden = []
+            if any(request.draft_hidden is not None for request in requests):
+                num_extends = forward_op.num_extends()
+                decode_ids = forward_op.decode_input_ids
+                for row in range(num_extends, len(requests)):
+                    request = requests[row]
+                    if request.draft_hidden is None:
+                        continue
+                    anchor, hidden = request.draft_hidden
+                    if decode_ids is None or decode_ids[row - num_extends] != anchor:
+                        raise RuntimeError(
+                            "remote draft hidden rows do not match first decode"
+                        )
+                    # Retraction can move this request to a new slot.
+                    remote_draft_hidden.append(
+                        (forward_op.request_pool_indices[row], hidden)
+                    )
+                    request.draft_hidden = None
             input_rows, sampled_top_k = logprobs
             planned = PlannedForward(
                 forward_op=forward_op,
@@ -1113,6 +1137,7 @@ class HostDataPlane:
                 ),
                 sampled_top_k=sampled_top_k,
                 stop_criteria=tuple(request.stop_criteria for request in requests),
+                remote_draft_hidden=tuple(remote_draft_hidden),
             )
             # Every handshaked image this forward scatters was received at
             # admission; one that was not is a bug, not a cue to encode.
@@ -1271,13 +1296,23 @@ class HostDataPlane:
 
     def land(
         self,
-        spec_candidates: tuple[int, list[int]] | None,
+        spec_candidates: tuple[str, int, list[int], bytes | None] | None,
         cache_slot: int | None,
     ) -> None:
-        """D role: a remote prefill landed; write its drafter candidates
-        ``(slot, ids)`` and make ``cache_slot`` ready for the first decode
-        (``run_remote_prefill_landing``)."""
-        self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
+        """D role: store the hidden handoff or land the full proposal rows."""
+        candidate_info = None
+        if spec_candidates is not None:
+            rid, slot, ids, payload = spec_candidates
+            if payload is not None and payload.startswith(HIDDEN):
+                self._requests[rid].draft_hidden = (
+                    ids[0],
+                    RemoteDraftHidden.from_wire(payload),
+                )
+            else:
+                if payload is not None and not payload.startswith(PROBABILITIES):
+                    raise ValueError("unknown draft bootstrap format")
+                candidate_info = slot, ids, None if payload is None else payload[1:]
+        self._device.run_remote_prefill_landing(candidate_info, cache_slot)
 
     def idle_forward(self, dp: tuple[list[int], list[int], list[int]]) -> None:
         """A frozen round's idle forward: every rank's tokens, requests and

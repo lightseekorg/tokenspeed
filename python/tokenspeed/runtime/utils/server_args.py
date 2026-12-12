@@ -2545,6 +2545,37 @@ class ServerArgs:
         )
 
     @property
+    def samples_prefill_draft_handoff(self) -> bool:
+        """Whether Prefill supplies dense DFlash proposals for first verify."""
+        return self.disaggregation_mode == "prefill" and self._has_dense_dflash_sampling
+
+    @property
+    def _has_dense_dflash_sampling(self) -> bool:
+        return (
+            self.enable_speculative_sampling
+            and self.speculative_algorithm == "DFLASH"
+            and (
+                self.sampling_backend != DFLASH_SPECULATIVE_SAMPLING_BACKEND
+                or self._block_verifies_on_triton
+            )
+        )
+
+    @property
+    def supports_dflash_pd_hidden(self) -> bool:
+        """Whether local PD numerics and layout support a rank-local hidden replay."""
+        return (
+            self._has_dense_dflash_sampling
+            and self.disaggregation_mode in ("prefill", "decode")
+            and self.sampling_stream == "per-request"
+            and self.numerics in BITWISE_ENVELOPES
+            and self.device == "cuda"
+            and self.mapping.lm_head.tp_size == 1
+            and self.mapping.attn.tp_size == 1
+            and self.mapping.pp_size == 1
+            and (self.disaggregation_mode == "decode" or self.disable_prefill_graph)
+        )
+
+    @property
     def eagle_harness(self) -> bool:
         """EAGLE-4 drafting through the EAGLE-Harness dynamic trees."""
         return (
@@ -2617,9 +2648,9 @@ class ServerArgs:
         under block verification the dense q every DFLASH draft then records)
         or a draft-prob backend (a dense q); only the loaded checkpoint says
         which, so the drafter refuses the wrong pairing when it binds the
-        verifier. The prefill role accepts these settings but disables
-        verification state in its runtime configs. The sentinel threshold is
-        validated here once for every layer below: at least 1.0 so no real
+        verifier. Prefill samples dense DFLASH proposals for the Decode handoff.
+        The sentinel threshold is validated here once for every layer below:
+        at least 1.0 so no real
         probability reads as the sentinel, and at most 2**20 so the fp32
         sentinel ``threshold + 1.0`` stays distinguishable from it.
         """
@@ -6033,10 +6064,11 @@ class ServerArgs:
             "flashinfer or flashinfer_full sampling backend, EAGLE4 on "
             "EAGLE-Harness (--speculative-exec-mode 0 or 1, trees or chains) "
             "and the flashinfer backend, or DFLASH with a DFlash2 (candidate "
-            "selector) draft and the triton backend; refused on the prefill "
-            "role of a disaggregated deployment. Every drafter but a DFlash2 "
-            "draft costs a per-request fp32 draft distribution buffer; see "
-            "docs/configuration/server.md.",
+            "selector) draft and the triton backend. Dense DFlash PD requires "
+            "the flag on both roles; supported BF16 Prefill configurations "
+            "send hidden rows instead of allocating full FP32 q. Other dense "
+            "paths keep a per-request FP32 draft distribution buffer; see "
+            "docs/configuration/speculative-decoding.md.",
         )
         parser.add_argument(
             "--enable-draft-forward-batch-invariant",

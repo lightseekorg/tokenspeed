@@ -195,12 +195,10 @@ resuming accepts drafts exactly as the uninterrupted run would. The
 sentinel is written as
 `threshold + 1.0` in fp32, hence the range: below `1.0` a real probability
 would read as the sentinel, and the cap keeps the `+ 1.0` representable.
-Under PD disaggregation the prefill node's candidates land the same way, so
-the decode node's first verify of a landed request accepts nothing.
-TokenSpeed refuses the flag on the prefill role (`--disaggregation-mode
-prefill`): that role never verifies a chain and its candidates ship without
-`q`, so it would only allocate the distribution buffer. Pass it to the decode
-role only.
+If Prefill sends candidates without `q`, the first Decode verify uses
+sentinel rows and samples from the full target distribution.
+[Dense DFlash PD sampling](#dense-dflash-pd-sampling) supplies the proposal
+state for the first Decode verify.
 
 Requirements: `--speculative-algorithm EAGLE3`, `MTP`, `DSPARK` (each
 DSpark Markov step samples its token), or `DFLASH` (described in the following
@@ -226,11 +224,8 @@ its columns do not line up with the target's shards, but each rank records
 `q` over its own vocabulary columns only (`Draft steps gather the hot-token
 head's logits and each rank records q over its own columns`).
 
-Known limits, kept as in the reference engine for now: a landed PD request's
-first verify always rejects its shipped candidates (sentinel rows) rather than
-verifying them target-only, and the verifier gathers the full `[bs, N, vocab]`
-block of recorded rows per step instead of only the entries the accept test
-reads. A draft step whose logits give no finite distribution (all NaN, or an
+Backends that gather dense `q` read the full `[bs, N, vocab]` block of
+recorded rows per step. A draft step whose logits give no finite distribution (all NaN, or an
 overflow) proposes a junk token and records the sentinel for that row, so
 verify rejects the token and samples from the full target. It never raises a
 device error.
@@ -279,14 +274,33 @@ greedily is a measurement, not a given.
   one `batch x vocab_size` fp32 `q` per row. A greedy block keeps only the
   shard, so expect the drafting round's logits to grow by the head's TP size
   when the flag goes on.
-- No proposal: a fresh admission and a PD landing hold the sentinel, so their
-  first verify rejects every draft and samples from the full target, as for the
-  step drafters. `--spec-reject-draft-prob-threshold` applies. Pass the flag to
-  the decode role only.
+- No proposal: a verify without a recorded proposal uses the sentinel and
+  samples from the full target. `--spec-reject-draft-prob-threshold` applies.
 - The draft head: sampling needs the whole row, so the head's logits are
   gathered to full vocabulary rather than reduced to an argmax. Under
   `--lm-head-tp-size` with attention DP the draft already holds a rank-local
   copy of the head, so this adds no collective.
+
+#### Dense DFlash PD sampling
+
+Enable `--enable-speculative-sampling` on both Prefill and Decode. Use matching
+target and draft checkpoints, proposal settings, and sampling backends.
+Prefill sends the first target token and the proposal state. Decode uses
+that state to run draft-prob rejection sampling on its first verify.
+
+- **Hidden rows.** The base DFlash path uses BF16 model dtypes for the target
+  and draft on CUDA. Both roles use `--numerics rl-bitwise`, per-request
+  sampling, and attention TP, LM-head TP, and PP sizes of 1. Set
+  `--disable-prefill-graph` on Prefill. Prefill sends the BF16 rows before the
+  LM head and the proposal seed and offset. Decode applies its LM head and
+  reconstructs the candidate IDs and FP32 `q`. For S proposal rows of hidden
+  width H, the tagged payload is `19 + 2 × S × H` bytes.
+- **Full probabilities.** Other supported dense configurations send sampled
+  candidate IDs and FP32 `q`. For vocabulary size V, the tagged `q` payload
+  is `1 + 4 × S × V` bytes, plus the separate candidate IDs.
+
+Upgrade Decode before enabling the new Prefill sender so it can read both
+payload formats.
 
 ### DFLASH with a DFlash2 draft
 
@@ -441,8 +455,9 @@ zero outside each step's `K` edges and a Domino corrector's outside its
 candidate pool. The feature is disabled by default; without it, the greedy
 DSpark path and the token-wise EAGLE3 and DFLASH verifiers are unchanged. The
 verifier supports attention DP and PD decode; the FlashInfer backend also
-supports DP sampling. Prefill-only workers accept the settings but do not
-verify chains or allocate draft probabilities. Pipeline parallelism is not
+supports DP sampling. Prefill-only workers perform no verification.
+[Dense DFlash PD sampling](#dense-dflash-pd-sampling) describes when Prefill
+allocates draft probabilities for handoff. Pipeline parallelism is not
 supported.
 
 Draft probabilities follow the request temperature; greedy requests retain

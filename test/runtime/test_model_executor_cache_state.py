@@ -393,6 +393,7 @@ def test_input_allocation_covers_decode(
         device="cpu",
         max_num_seqs=160,
         enable_memory_saver=False,
+        full_vocab_top_k=0,
         data_parallel_size=dp_size,
         chunked_prefill_size=prefill_tokens,
         output_length=width,
@@ -410,6 +411,7 @@ def test_input_allocation_covers_decode(
                 arena=SimpleNamespace(runtime_contract=None)
             ),
             sampling_backend=None,
+            prefill_dflash_hidden_handoff=False,
             draft_model_runner=None,
             draft_attn_backend=None,
             draft_token_to_kv_pool=None,
