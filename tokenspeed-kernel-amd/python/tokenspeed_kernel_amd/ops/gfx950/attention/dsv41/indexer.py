@@ -1583,12 +1583,21 @@ def gluon_dsv41_index_grouped_gfx950(
         before_block += gl.sum(tiles, axis=0)
     while (cursor < hi) & (g < groups):
         first_row = g * _GROUP_ROWS
-        group = _group_load(
-            q, q_scales, weights, src, first_row, mfma, dot_a, a_half, PACKED
-        )
         # The share's tiles of this group.
         first_tile = gl.maximum(lo - cursor, 0)
         last_tile = hi - cursor
+        # A decode group is one request, so the walk starts at row first_row,
+        # tile first_tile: read those page ids now, beside the group's loads.
+        # Their indices stay within the share and the table row; a scored
+        # tile's id is the walk's own.
+        bound = gl.minimum(last_tile, ((src.capacity + 63) // 64).to(gl.int32)) - 1
+        table_0 = page_table + first_row.to(gl.int64) * table_stride
+        early_0 = gl.load(table_0 + gl.minimum(first_tile, bound))
+        early_1 = gl.load(table_0 + gl.minimum(first_tile + 1, bound))
+        early_2 = gl.load(table_0 + gl.minimum(first_tile + 2, bound))
+        group = _group_load(
+            q, q_scales, weights, src, first_row, mfma, dot_a, a_half, PACKED
+        )
         # The rows that start a run of one request id, a bit each (computed
         # once: a decode group is one request's rows, a single run); a later
         # row of the same request has nothing to score.
@@ -1613,9 +1622,14 @@ def gluon_dsv41_index_grouped_gfx950(
                     )
                     # Page ids as scalars, read two tiles before their copy is issued: by
                     # then the in-order vmcnt has passed them.
-                    page_0 = gl.load(table_row + start)
-                    page_1 = gl.load(table_row + gl.minimum(start + 1, end - 1))
-                    page_2 = gl.load(table_row + gl.minimum(start + 2, end - 1))
+                    if head == 0:
+                        page_0 = early_0
+                        page_1 = early_1
+                        page_2 = early_2
+                    else:
+                        page_0 = gl.load(table_row + start)
+                        page_1 = gl.load(table_row + gl.minimum(start + 1, end - 1))
+                        page_2 = gl.load(table_row + gl.minimum(start + 2, end - 1))
                     full = _group_full(group, live)
                     count = end - start
                     for stage in gl.static_range(_GROUP_STAGES - 1):
