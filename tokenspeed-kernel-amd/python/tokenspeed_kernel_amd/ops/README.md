@@ -4718,10 +4718,23 @@ the gates and Sinkhorn coefficients (the mixes reduction's arithmetic) and
 applies the collapse RMSNorm in place, four tokens a CTA, with the optional
 group-32 codes.
 
-Decode-sized batches are latency bound. Each CTA of the main kernel takes one
-K tile (`SINGLE_TILE`, no pair loop), and
-`gluon_mhc_shifted_finish_decode_gfx950` finishes one token a CTA: it reads the
-whole collapse row and sums its squares itself.
+Decode-sized batches are latency bound. Up to 768 rows with H = 5120 on a
+256-CU device, `gluon_mhc_boundary_gfx950` runs the whole boundary in one
+launch, after ATOM's mega_mhc distributed tiles. The 16-token blocks are split
+over H, and CTA b runs on XCD b % 8, so a block's splits exchange partials
+through one L2. Each split publishes its partials, counts itself in on a
+per-block arrival counter, and waits (device-scope polls) until all are in;
+every split of a block must be resident at once. Split s then runs the gates
+and Sinkhorn of some of the block's tokens, and the splits normalize their
+columns (with PAIR, the gate splits stage their collapse and a partner split
+normalizes it). The prepared weight holds the two BF16 terms and a copy packed
+as MFMA operands. The configurations per row range (splits, waves, column
+chunks, PAIR, the residual's cache policy) differ with and without codes.
+
+From 769 to 1536 rows, each CTA of the main kernel takes one K tile
+(`SINGLE_TILE`, no pair loop), and `gluon_mhc_shifted_finish_decode_gfx950`
+finishes one token a CTA: it reads the whole collapse row and sums its squares
+itself.
 
 ### gfx950 Qwen4 hyper-connection mix
 
