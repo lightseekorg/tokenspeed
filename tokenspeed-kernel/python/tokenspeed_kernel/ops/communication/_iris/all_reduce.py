@@ -610,9 +610,10 @@ class ProducerLamportTwoShot:
             and dtype == torch.bfloat16
         ):
             return 0
-        # On by default from 512 KiB across gfx1250's two trays (a31, Dec 12:
-        # +7.5-11% per user at c32, +16% at c48); the variable overrides it, and
-        # 0 keeps every payload on the one-shot.
+        # On by default from 512 KiB across gfx1250's two trays (a31, Dec 12,
+        # per user against head: c8 +5.7%, c16 +5.9%, c24 +10%, c32 +16%, c48
+        # +21%); the variable overrides it, and 0 keeps every payload on the
+        # one-shot.
         value = os.environ.get(ProducerLamportTwoShot.MIN_BYTES_ENV)
         min_bytes = int(value) if value not in (None, "") else ProducerLamportTwoShot.DEFAULT_MIN_BYTES
         return -(-min_bytes // dtype.itemsize) if min_bytes > 0 else 0
