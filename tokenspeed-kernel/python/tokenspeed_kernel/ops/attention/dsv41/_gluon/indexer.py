@@ -317,14 +317,14 @@ def _score_select_packed(
     buffer = torch.empty(buffer_elems, dtype=torch.float32, device=device)
     make_blocks = bool(candidate_topk)
     # Rows select within their best blocks: a candidate source within its
-    # candidate_topk blocks, a Full row without blocks within 2 * topk blocks
+    # candidate_topk blocks, a Full row without blocks within topk + 1 blocks
     # (the top-k rows lie in at most topk of them, the forced newest block takes
     # one more). Either holds every top-k row for finite scores.
     if make_blocks:
         block_k = candidate_topk
         within = topk < candidate_topk and candidate_topk * 8 < width
     else:
-        block_k = 2 * topk
+        block_k = topk + 1
         within = topk * 16 < width
     for start in range(0, page_table.shape[0], query_chunk_size):
         end = min(start + query_chunk_size, page_table.shape[0])
@@ -527,7 +527,7 @@ def run_dsv41_csa2_index_topk(
     selected blocks only: for finite scores every top-k row lies in one of the
     best ``candidate_topk`` blocks when ``topk`` is smaller, so the selection
     reads ``candidate_topk * 8`` columns instead of the whole row. A Full layer
-    without candidate blocks selects the same way over its best ``2 * topk``
+    without candidate blocks selects the same way over its best ``topk + 1``
     blocks, when its rows are wider than ``16 * topk`` columns, unless
     ``split_rows`` (rows, width, topk, device) gives at least 3: ``select_rows``
     then splits each row into that many parts of its own. ``block_maxima``
@@ -710,7 +710,7 @@ def run_dsv41_csa2_index_topk(
                     and int(candidate_topk) * 8 < width
                 )
                 # A Full row that emits no blocks (a ratio-2 layer) selects over its
-                # best 2 * topk blocks: the top-k rows lie in at most topk blocks,
+                # best topk + 1 blocks: the top-k rows lie in at most topk blocks,
                 # and the forced newest block takes at most one more.
                 full_within = (
                     rows_within_blocks
@@ -769,7 +769,7 @@ def run_dsv41_csa2_index_topk(
                     )
                 gathered = {}
                 if within:
-                    block_k = int(block_out.shape[1]) if make_blocks else 2 * int(topk)
+                    block_k = int(block_out.shape[1]) if make_blocks else int(topk) + 1
                     compact = torch.empty(
                         (query_end - query_begin, block_k * 8),
                         dtype=torch.float32,
@@ -794,7 +794,7 @@ def run_dsv41_csa2_index_topk(
                     )
                 if full_within:
                     blocks = torch.empty(
-                        (query_end - query_begin, 2 * int(topk)),
+                        (query_end - query_begin, int(topk) + 1),
                         dtype=torch.int32,
                         device=logits.device,
                     )
@@ -804,7 +804,7 @@ def run_dsv41_csa2_index_topk(
                     done = select_blocks(
                         logits,
                         tile_visible,
-                        2 * int(topk),
+                        int(topk) + 1,
                         blocks,
                         lens,
                         visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
