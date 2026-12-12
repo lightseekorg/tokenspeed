@@ -298,6 +298,7 @@ def _score_select_packed(
     launch_logits,
     select_rows,
     select_blocks,
+    block_maxima=None,
 ):
     """Score and select Full rows into packed logits windows (gfx950).
 
@@ -345,6 +346,14 @@ def _score_select_packed(
                 (queries, block_k * 8), dtype=torch.float32, device=device
             )
             live_widths = torch.empty(queries, dtype=torch.int32, device=device)
+        fused = {}
+        if block_maxima is not None and (make_blocks or within):
+            # The scorer writes the block maxima: one buffer for every window.
+            fused = {
+                "block_max": block_maxima(
+                    buffer, visible, PackedLogits(starts, 0, window_elems, width)
+                )
+            }
         for window in range(triton.cdiv(queries * span + 1, window_elems)):
             packed = PackedLogits(starts, window, window_elems, width)
             launch_logits(
@@ -359,6 +368,7 @@ def _score_select_packed(
                 score_chunk_size,
                 request_ids=request_ids[start:end],
                 packed=packed,
+                **fused,
             )
             if make_blocks or within:
                 select_blocks(
@@ -369,6 +379,7 @@ def _score_select_packed(
                     lens,
                     visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
                     packed=packed,
+                    **fused,
                 )
             if within:
                 # Later windows rarely hold rows: one program a row costs less.
@@ -480,6 +491,7 @@ def run_dsv41_csa2_index_topk(
     group_requests,
     packed_logits,
     split_rows=None,
+    block_maxima=None,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
@@ -508,7 +520,10 @@ def run_dsv41_csa2_index_topk(
     without candidate blocks selects the same way over its best ``2 * topk``
     blocks, when its rows are wider than ``16 * topk`` columns, unless
     ``split_rows`` (rows, width, topk, device) gives at least 3: ``select_rows``
-    then splits each row into that many parts of its own.
+    then splits each row into that many parts of its own. ``block_maxima``
+    (logits, visible, packed) returns buffers for the scorer to also write the
+    8-row block maxima into (``launch_logits`` and ``select_blocks`` then take
+    them as ``block_max``), for rows scored with request ids.
     ``group_requests`` passes the metadata's request ids to ``launch_logits``,
     which then scores the rows of one request together. ``packed_logits`` (with
     request ids, and Full rows) packs each row's logits at its own offset in
@@ -627,6 +642,7 @@ def run_dsv41_csa2_index_topk(
             launch_logits,
             select_rows,
             select_blocks,
+            block_maxima,
         )
     else:
         # Every tile has the same width, so one logits buffer serves them all; a
@@ -672,24 +688,6 @@ def run_dsv41_csa2_index_topk(
                 )
                 tile_visible = visible[query_begin:query_end]
                 logits = logits_buffer[: query_end - query_begin]
-                grouping = {}
-                if group_requests:
-                    tile_requests = None
-                    if request_ids is not None:
-                        tile_requests = request_ids[output_begin:output_end]
-                    grouping["request_ids"] = tile_requests
-                launch_logits(
-                    values[output_begin:output_end],
-                    scales[output_begin:output_end],
-                    folded[output_begin:output_end],
-                    cache_2d,
-                    table[query_begin:query_end],
-                    tile_visible,
-                    tile_candidates,
-                    logits,
-                    score_chunk_size,
-                    **grouping,
-                )
                 within = (
                     rows_within_blocks
                     and tile_candidates is None
@@ -714,6 +712,35 @@ def run_dsv41_csa2_index_topk(
                     )
                 )
                 within = within or full_within
+                maxima = None
+                if (
+                    block_maxima is not None
+                    and (make_blocks or within)
+                    and tile_candidates is None
+                    and group_requests
+                    and request_ids is not None
+                ):
+                    maxima = block_maxima(logits, tile_visible, None)
+                fused = {} if maxima is None else {"block_max": maxima}
+                grouping = {}
+                if group_requests:
+                    tile_requests = None
+                    if request_ids is not None:
+                        tile_requests = request_ids[output_begin:output_end]
+                    grouping["request_ids"] = tile_requests
+                launch_logits(
+                    values[output_begin:output_end],
+                    scales[output_begin:output_end],
+                    folded[output_begin:output_end],
+                    cache_2d,
+                    table[query_begin:query_end],
+                    tile_visible,
+                    tile_candidates,
+                    logits,
+                    score_chunk_size,
+                    **grouping,
+                    **fused,
+                )
                 if not within:
                     select_rows(
                         logits,
@@ -734,6 +761,7 @@ def run_dsv41_csa2_index_topk(
                         block_out[output_begin:output_end],
                         block_lens[output_begin:output_end],
                         visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
+                        **fused,
                     )
                 if full_within:
                     blocks = torch.empty(
@@ -751,6 +779,7 @@ def run_dsv41_csa2_index_topk(
                         blocks,
                         lens,
                         visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
+                        **fused,
                     )
                 elif within:
                     blocks = block_out[output_begin:output_end]
@@ -822,6 +851,7 @@ def launch_gfx950_logits(
     score_chunk_size,
     request_ids,
     packed=None,
+    block_max=None,
 ):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         dsv41_index_logits_gfx950,
@@ -839,6 +869,7 @@ def launch_gfx950_logits(
         score_chunk_size,
         request_ids,
         packed,
+        block_max,
     )
 
 
@@ -911,6 +942,7 @@ def select_blocks_gfx950(
     *,
     visible_capacity,
     packed=None,
+    block_max=None,
 ):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_index_block_select_gfx950,
@@ -924,7 +956,14 @@ def select_blocks_gfx950(
         block_lens,
         visible_capacity,
         packed,
+        block_max,
     )
+
+
+def block_maxima_gfx950(logits, visible, packed):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import new_block_maxima
+
+    return new_block_maxima(logits, visible, packed)
 
 
 def select_rows_gfx1250(logits, candidates, live_widths, topk, row_out, row_lens):

@@ -37,6 +37,7 @@ __all__ = [
     "dsv41_index_logits_gfx950",
     "launch_gluon_dsv41_index_block_select_gfx950",
     "launch_gluon_dsv41_index_topk_select_gfx950",
+    "new_block_maxima",
     "select_parts_gfx950",
 ]
 
@@ -1063,7 +1064,27 @@ def _group_second_half(heads, weight, partial):
 
 
 @gluon.jit
-def _group_store(s0, s1, ok, logits, base, live, vis, positions, width, MASKED: gl.constexpr):  # fmt: skip
+def _group_block_max(scores, block_max, base, vis, positions, live):
+    # The tile's 8 block maxima (lane L holds key L: maxima of 8 lanes), the
+    # newest finite block +inf, at the row's maxima from base / 8: one store
+    # instruction a row, as the scorer's vmcnt waits count (a buffer store's
+    # mask needs no branch).
+    LB: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [1, 1], [1, 0])
+    x = gl.convert_layout(scores, gl.BlockedLayout([1], [64], [1], [0]))
+    m = gl.max(gl.convert_layout(gl.reshape(x, [8, 8]), LB), axis=1)
+    p = gl.convert_layout(positions, gl.BlockedLayout([1], [64], [1], [0]))
+    block = gl.max(gl.convert_layout(gl.reshape(p, [8, 8]), LB), axis=1) // 8
+    m = gl.where((block == (vis - 1) // 8) & (m > -float("inf")), float("inf"), m)
+    gl.amd.cdna4.buffer_store(
+        stored_value=m,
+        ptr=block_max + base // 8,
+        offsets=block,
+        mask=live & (block < (vis + 7) // 8),
+    )
+
+
+@gluon.jit
+def _group_store(s0, s1, ok, logits, base, live, vis, positions, width, bm, MASKED: gl.constexpr, BLOCK_MAX: gl.constexpr):  # fmt: skip
     # A row's head sums over keys 0-31 (s0) and 32-63 (s1), [lane group, key]
     # each: one permlane32 swap gives lane L both lane groups' sums of key L,
     # added locally and stored with no duplicate lanes.
@@ -1071,6 +1092,9 @@ def _group_store(s0, s1, ok, logits, base, live, vis, positions, width, MASKED: 
     scores = gl.convert_layout(
         gl.reshape(gl.sum(x, axis=0), [_GROUP_TILE]), gl.SliceLayout(0, _GROUP_OUT)
     )
+    if BLOCK_MAX:
+        stored = gl.where(ok & (positions < vis), scores, -float("inf"))
+        _group_block_max(stored, bm, base, vis, positions, live)
     if MASKED:
         bound = gl.minimum((vis + 7) // 8 * 8, width)
         gl.store(
@@ -1275,7 +1299,7 @@ def _group_step(prev, w_prev, query, k_a, ks_a, k_b, ks_b, mfma: gl.constexpr):
 
 
 @gluon.jit
-def _group_tile(group, keys, live, ok, logits, positions, width, mfma: gl.constexpr, MASKED: gl.constexpr):  # fmt: skip
+def _group_tile(group, keys, live, ok, logits, positions, width, bm, mfma: gl.constexpr, MASKED: gl.constexpr, BLOCK_MAX: gl.constexpr):  # fmt: skip
     # Items in order: (row r, keys 0-31), (row r, keys 32-63), (row r + 1, keys
     # 0-31), ... Each item's MFMAs run under the previous item's head sum; a
     # row is stored once both its halves are summed.
@@ -1293,7 +1317,7 @@ def _group_tile(group, keys, live, ok, logits, positions, width, mfma: gl.conste
         else:
             gl.amd.hint.sched_barrier()
             sum1 = _group_second_half(acc, w, _group_first_half(acc, w))
-        _group_store(sum0, sum1, ok, logits, group[r].base, live[r], group[r].vis, positions, width, MASKED)  # fmt: skip
+        _group_store(sum0, sum1, ok, logits, group[r].base, live[r], group[r].vis, positions, width, bm, MASKED, BLOCK_MAX)  # fmt: skip
 
 
 @gluon.constexpr_function
@@ -1422,7 +1446,10 @@ def gluon_dsv41_index_grouped_gfx950(
     row_starts,
     window,
     window_elems,
+    block_max,
+    block_count,
     PACKED: gl.constexpr,
+    BLOCK_MAX: gl.constexpr,
 ):
     """Score groups of 6 consecutive query rows against the paged FP4 index cache.
 
@@ -1458,7 +1485,12 @@ def gluon_dsv41_index_grouped_gfx950(
             packed layout of all windows.
         window, window_elems: With PACKED, the launch scores only the rows
             starting in [window * window_elems, (window + 1) * window_elems).
+        block_max, block_count: With BLOCK_MAX, FP32 8-key block maxima
+            (a row's at its logits start / 8; the newest finite block +inf,
+            the index_block_select scores) for its blocks below
+            ceil(visible / 8), and each scored row's block count; else unused.
         PACKED: Whether logits rows are packed by row_starts.
+        BLOCK_MAX: Whether to write block_max and block_count.
     """
     layouts: gl.constexpr = _group_layouts()
     mfma: gl.constexpr = layouts[0]
@@ -1481,6 +1513,20 @@ def gluon_dsv41_index_grouped_gfx950(
     scale_ring = gl.allocate_shared_memory(
         gl.uint8, [_GROUP_STAGES * _GROUP_TILE, _SCALE_DIM], ring_layout
     )
+    if BLOCK_MAX:
+        if gl.program_id(0) == 0:
+            # Every row's block count, the launch's rows only with PACKED.
+            for r0 in range(0, rows, 64):
+                r = r0 + gl.arange(0, 64, layout=_WALK_LAYOUT)
+                vis = gl.load(visible + r, mask=r < rows, other=0).to(gl.int64)
+                vis = gl.minimum(gl.maximum(vis, 0), capacity).to(gl.int32)
+                here = r < rows
+                if PACKED:
+                    start = gl.load(row_starts + r, mask=here, other=0) - src.window_lo
+                    here = here & (start >= 0) & (start < src.window_elems)
+                gl.store(
+                    block_count + r, gl.minimum((vis + 7) // 8, width // 8), mask=here
+                )
     # This program's share [lo, hi) of all groups' tiles, in group order.
     groups = (rows + _GROUP_ROWS - 1) // _GROUP_ROWS
     blocks = (groups + _WALK_BLOCK - 1) // _WALK_BLOCK
@@ -1566,10 +1612,11 @@ def gluon_dsv41_index_grouped_gfx950(
                             )
                             # Wait for tile i's copy. Issued after it, in the in-order
                             # vmcnt: tile i + 1's copy (5 instructions) and, past an
-                            # unmasked tile, that tile's 6 buffer stores. wait_group
-                            # counts only the copies, so it would wait for the stores.
+                            # unmasked tile, that tile's 6 buffer stores (12 with the
+                            # block maxima). wait_group counts only the copies, so it
+                            # would wait for the stores.
                             if (i > 0) & ((start + i) * _GROUP_TILE <= full):
-                                lanes = _group_wait_vmcnt(columns, 11)
+                                lanes = _group_wait_vmcnt(columns, 11 + 6 * BLOCK_MAX)
                             else:
                                 lanes = _group_wait_vmcnt(columns, 5)
                             ok = (page_0 >= 0) & (page_0 < num_pages)
@@ -1591,12 +1638,12 @@ def gluon_dsv41_index_grouped_gfx950(
                             if (start + i + 1) * _GROUP_TILE <= full:
                                 _group_tile(
                                     group, keys, live, ok, logits, positions,
-                                    width, mfma, False,
+                                    width, block_max, mfma, False, BLOCK_MAX,
                                 )  # fmt: skip
                             else:
                                 _group_tile(
                                     group, keys, live, ok, logits, positions,
-                                    width, mfma, True,
+                                    width, block_max, mfma, True, BLOCK_MAX,
                                 )  # fmt: skip
                 gl.amd.cdna4.async_copy.wait_group(0)
         valid = (
@@ -1638,7 +1685,7 @@ class PackedLogits(NamedTuple):
     width: int  # columns of a row at most
 
 
-def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, logits, packed=None):  # fmt: skip
+def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, logits, packed=None, block_max=None):  # fmt: skip
     """Score the rows of logits with the request-grouped Full scorer, in place.
 
     Args:
@@ -1652,6 +1699,7 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
         logits: FP32 destination, [rows, width], or a PackedLogits window's
             flat buffer with packed; written as the kernel documents.
         packed: A PackedLogits window, or None.
+        block_max: None, or (maxima, counts) the kernel also writes (BLOCK_MAX).
 
     The grid is the resident waves (cached per device from the compiled
     kernel's registers); the programs split the rows' visible tiles on the
@@ -1689,7 +1737,10 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
         logits if packed is None else packed.starts,
         0 if packed is None else packed.window,
         0 if packed is None else packed.window_elems,
+        logits if block_max is None else block_max[0],
+        visible if block_max is None else block_max[1],
         PACKED=packed is not None,
+        BLOCK_MAX=block_max is not None,
         num_warps=1,
         enable_fp_fusion=False,
         llvm_cl_opts="vectorize-slp=false",
@@ -2062,6 +2113,7 @@ def dsv41_index_logits_gfx950(
     score_chunk_size,
     request_ids: torch.Tensor | None,
     packed: PackedLogits | None = None,
+    block_max=None,
 ):
     """Score prepared 32-head MXFP4 queries into caller-owned CSA2 logits.
 
@@ -2088,6 +2140,11 @@ def dsv41_index_logits_gfx950(
         packed: None, or a PackedLogits window: ``logits`` is the window's flat
             buffer and only the rows starting in it are scored. Needs
             ``request_ids`` and no ``candidates``.
+        block_max: None, or (maxima, counts) for
+            launch_gluon_dsv41_index_block_select_gfx950: FP32 8-row block
+            maxima as its block select scores them ([T, scored_rows // 8], or
+            a window's flat buffer / 8 with packed) and int32 [T] block
+            counts. Needs no ``candidates``.
 
     Returns:
         None. ``logits`` is mutated in place.
@@ -2101,8 +2158,9 @@ def dsv41_index_logits_gfx950(
         if candidates is not None or request_ids is None:
             raise ValueError("packed logits need request ids and no candidates")
         _launch_grouped(
-            values, scales, w, cache_2d, table, visible, request_ids, logits, packed
-        )
+            values, scales, w, cache_2d, table, visible, request_ids, logits, packed,
+            block_max,
+        )  # fmt: skip
         return
     queries, width = logits.shape
     if (
@@ -2112,10 +2170,25 @@ def dsv41_index_logits_gfx950(
         and scales.is_contiguous()
         and w.is_contiguous()
         and logits.stride(1) == 1
+        # The kernel writes a row's maxima at its logits offset / 8.
+        and (block_max is None or block_max[0].stride(0) * 8 == logits.stride(0))
     ):
         _launch_grouped(
-            values, scales, w, cache_2d, table, visible, request_ids, logits
-        )
+            values, scales, w, cache_2d, table, visible, request_ids, logits, None,
+            block_max,
+        )  # fmt: skip
+        return
+    if block_max is not None:
+        # Not the grouped scorer: score, then take the maxima apart.
+        if candidates is not None:
+            raise ValueError("block maxima need no candidates")
+        dsv41_index_logits_gfx950(
+            values, scales, w, cache_2d, table, visible, None, logits,
+            score_chunk_size, request_ids,
+        )  # fmt: skip
+        _launch_block_max(
+            logits, visible, *block_max, int(table.shape[1]) * _PAGE_SIZE, None
+        )  # fmt: skip
         return
     if (
         candidates is not None
@@ -3564,6 +3637,24 @@ def _block_max_row(row, visible, out, block_count, q, n_cap, visible_capacity, B
         gl.store(out + block, x, mask=block < n)
 
 
+def new_block_maxima(logits, visible, packed=None):
+    """Uninitialized (maxima, counts) buffers for the block maxima of logits
+    (a PackedLogits window's flat buffer with packed)."""
+    if packed is None:
+        maxima = torch.empty(
+            (logits.shape[0], logits.shape[1] // 8),
+            dtype=torch.float32,
+            device=logits.device,
+        )
+    else:
+        # A row's block maxima start at its packed start / 8 (a multiple of 8).
+        maxima = torch.empty(
+            logits.numel() // 8, dtype=torch.float32, device=logits.device
+        )
+    counts = torch.empty(visible.shape[0], dtype=torch.int32, device=logits.device)
+    return maxima, counts
+
+
 def launch_gluon_dsv41_index_block_select_gfx950(
     logits,
     visible,
@@ -3572,6 +3663,7 @@ def launch_gluon_dsv41_index_block_select_gfx950(
     block_lens,
     visible_capacity,
     packed=None,
+    block_max=None,
 ):
     """Select each query's best 8-row blocks, position-sorted.
 
@@ -3583,7 +3675,9 @@ def launch_gluon_dsv41_index_block_select_gfx950(
     then -1, and equal-score boundary ties keep the lowest blocks.
 
     With ``packed`` (a PackedLogits window), ``logits`` is the window's flat
-    buffer and only the rows starting in the window are selected.
+    buffer and only the rows starting in the window are selected. ``block_max``
+    (maxima, counts), as dsv41_index_logits_gfx950 wrote them for these logits,
+    skips computing them.
     """
     if packed is None:
         queries, width = logits.shape
@@ -3600,17 +3694,31 @@ def launch_gluon_dsv41_index_block_select_gfx950(
         raise ValueError("block select requires unit inner strides")
     if queries > 1 and visible.stride(0) != 1:
         raise ValueError("block select requires contiguous visible row counts")
-    blocks = width // 8
-    if packed is None:
-        block_max = torch.empty(
-            (queries, blocks), dtype=torch.float32, device=logits.device
-        )
-    else:
-        # A row's block maxima start at its packed start / 8 (a multiple of 8).
-        block_max = torch.empty(
-            logits.numel() // 8, dtype=torch.float32, device=logits.device
-        )
-    block_count = torch.empty(queries, dtype=torch.int32, device=logits.device)
+    if block_max is not None:
+        block_max, block_count = block_max
+        launch_gluon_dsv41_index_topk_select_gfx950(
+            block_max, None, block_count, block_out.shape[1], block_out, block_lens,
+            take=k, window=packed, unit=8,
+        )  # fmt: skip
+        return
+    block_max, block_count = new_block_maxima(logits, visible, packed)
+    _launch_block_max(logits, visible, block_max, block_count, visible_capacity, packed)
+    launch_gluon_dsv41_index_topk_select_gfx950(
+        block_max,
+        None,
+        block_count,
+        block_out.shape[1],
+        block_out,
+        block_lens,
+        take=k,
+        window=packed,
+        unit=8,
+    )
+
+
+def _launch_block_max(logits, visible, block_max, block_count, visible_capacity, packed):  # fmt: skip
+    queries = visible.shape[0]
+    blocks = (logits.shape[1] if packed is None else packed.width) // 8
     per_cta = 256
     grid = (queries, min(triton.cdiv(blocks, per_cta), max(1, 4096 // queries)))
     if packed is not None and packed.window:
@@ -3632,15 +3740,4 @@ def launch_gluon_dsv41_index_block_select_gfx950(
         NUM_WARPS=4,
         PACKED=packed is not None,
         num_warps=4,
-    )
-    launch_gluon_dsv41_index_topk_select_gfx950(
-        block_max,
-        None,
-        block_count,
-        block_out.shape[1],
-        block_out,
-        block_lens,
-        take=k,
-        window=packed,
-        unit=8,
     )

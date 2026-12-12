@@ -26,6 +26,7 @@ import torch
 from tokenspeed_kernel import workspace
 from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
 from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
+    block_maxima_gfx950,
     launch_gfx950_logits,
     launch_gfx1250_logits,
     run_dsv41_csa2_index_topk,
@@ -333,6 +334,7 @@ if current_platform().is_amd:
             group_requests=True,
             packed_logits=True,
             split_rows=split_rows_gfx950,
+            block_maxima=block_maxima_gfx950,
         )
 
     @register_kernel(
