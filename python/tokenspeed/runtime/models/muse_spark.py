@@ -3568,16 +3568,20 @@ class MuseSparkModel(BaseTransformerModel):
         across a capture.
         """
         if owned_global_rows is None:
-            # The final capture (index num_layers + 1) gathers like the last layer's.
-            layer = self.layers[min(layer_index, len(self.layers) - 1)]
+            if layer_index < len(self.layers):
+                comm = self.layers[layer_index].comm_manager
+                scattered = comm.needs_pre_attn_all_gather()
+                gather = comm.gather_residual
+            else:
+                # The final capture (num_layers + 1) is in the last layer's MLP layout.
+                comm = self.layers[-1].comm_manager
+                scattered = comm.needs_final_all_gather()
+                gather = comm.gather_final_residual
             tap = hidden_states
             # Scattered rows are rounded before the gather, so it moves BF16.
-            if (
-                ctx.target_capture_sink is None
-                or layer.comm_manager.needs_pre_attn_all_gather()
-            ):
+            if ctx.target_capture_sink is None or scattered:
                 tap = tap.to(self.embed_tokens.weight.dtype)
-            tap = layer.comm_manager.gather_residual(tap, ctx)
+            tap = gather(tap, ctx)
         elif self.iris_state is None:
             tap = self.owned_projections.gather_rows(
                 hidden_states.to(self.embed_tokens.weight.dtype), owned_global_rows
