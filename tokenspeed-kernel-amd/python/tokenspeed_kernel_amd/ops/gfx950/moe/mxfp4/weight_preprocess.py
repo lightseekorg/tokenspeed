@@ -315,7 +315,7 @@ def preprocess_gluon_mxfp4_gfx950_moe_weights(
         )
         _release_parameter(w, "w13_weight_scale")
 
-    if hasattr(w, "w13_weight_bias"):
+    if getattr(w, "w13_weight_bias", None) is not None:
         w13_weight_bias = w.w13_weight_bias.to(torch.float32)
         if w13_layout == "concatenated":
             w13_weight_bias = _interleave_gate_up_rows(w13_weight_bias, dim=-1)
@@ -323,7 +323,7 @@ def preprocess_gluon_mxfp4_gfx950_moe_weights(
             torch.count_nonzero(w13_weight_bias).item()
         )
         w.w13_weight_bias = torch.nn.Parameter(w13_weight_bias, requires_grad=False)
-    if hasattr(w, "w2_weight_bias"):
+    if getattr(w, "w2_weight_bias", None) is not None:
         w2_weight_bias = w.w2_weight_bias.to(torch.float32)
         w._gluon_w2_bias_is_zero = not bool(torch.count_nonzero(w2_weight_bias).item())
         w.w2_weight_bias = torch.nn.Parameter(w2_weight_bias, requires_grad=False)
