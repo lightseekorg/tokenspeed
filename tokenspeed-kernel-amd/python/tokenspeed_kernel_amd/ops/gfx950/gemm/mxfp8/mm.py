@@ -480,11 +480,17 @@ def gluon_mm_mxfp8_gfx950(
     # Per-token x per-channel FP8: FP32 a_scales [M] and b_scales [N] apply to
     # the FP32 accumulator in the epilogue; the K loop runs unscaled MFMAs.
     CHANNEL_SCALES: gl.constexpr,
+    # E8M0 weight scales in the shuffle_mxfp8_weight_scales order.
+    SHUFFLED_B_SCALES: gl.constexpr,
 ):
     """Four/eight-wave, double-buffered E4M3xE4M3 scaled-MFMA GEMM."""
     gl.static_assert(
         not CHANNEL_SCALES or (not FP32_SCALES and SCALE_MODE == MXFP8_SCALES_DIRECT),
         "channel scales use the native-scale walk without scale staging",
+    )
+    gl.static_assert(
+        not SHUFFLED_B_SCALES or (SCALE_MODE == MXFP8_SCALES_ASYNC and not FP32_SCALES),
+        "shuffled weight scales use the native async walk",
     )
     SMALL_PIPELINE: gl.constexpr = FP32_SCALES and BLOCK_M == 64 and BLOCK_N == 64
     WAVES: gl.constexpr = WARPS_M * WARPS_N
@@ -706,6 +712,24 @@ def gluon_mm_mxfp8_gfx950(
         smem_as_top_all = smem_as_top
         smem_as_bot_all = smem_as_bot
         smem_bs_all = smem_bs
+    smem_bs_read = smem_bs
+    if SHUFFLED_B_SCALES:
+        gl.static_assert(
+            BLOCK_N == 256 and 2 * BLOCK_K // SCALE_GROUP == 8,
+            "the shuffled-scale LDS view hardcodes the 256x8 native scale tile",
+        )
+        # Each row stores a K-tile pair's eight scales as [t0g0, t0g2, t1g0,
+        # t1g2, t0g1, t0g3, t1g1, t1g3]: a lane's MFMA scale bytes of one row
+        # are one dword. This view reads the logical [BLOCK_N, 8] tile.
+        shuffled_b: gl.constexpr = gl.SharedLinearLayout(
+            [[0, 2], [0, 4], [0, 1], [1, 0], [2, 0], [4, 0], [8, 0]]
+            + [[16, 0], [32, 0], [64, 0], [128, 0]]
+        )
+        smem_bs_read = smem_bs.reinterpret(
+            b_scales_ptr.dtype.element_ty,
+            [BLOCK_N, 2 * BLOCK_K // SCALE_GROUP],
+            shuffled_b,
+        )
 
     # A ragged last tile is shifted back to end at row M (column N), so it
     # overlaps its neighbor and both write identical values; the hot loop and
@@ -1181,7 +1205,7 @@ def gluon_mm_mxfp8_gfx950(
     b_left = smem_b_left.index(0).load(dot_b)
     if LDS_SCALES:
         bs_left, bs_right, bs_left_next, bs_right_next = _load_scale_pair(
-            _scale_pair_buffer(smem_bs, smem_bs_all, k_group // 8, SCALE_MODE),
+            _scale_pair_buffer(smem_bs_read, smem_bs_all, k_group // 8, SCALE_MODE),
             scale_b_combined,
             scale_b,
             BLOCK_N // 2,
@@ -1698,7 +1722,7 @@ def gluon_mm_mxfp8_gfx950(
                             bs_left, bs_right, bs_left_next, bs_right_next = (
                                 _load_scale_pair(
                                     _scale_pair_buffer(
-                                        smem_bs,
+                                        smem_bs_read,
                                         smem_bs_all,
                                         k_group // 8 + 1,
                                         SCALE_MODE,
@@ -2404,6 +2428,45 @@ def _fp32_full_wave_rows(m: int, n: int, k: int) -> int:
     return rows
 
 
+def shuffle_mxfp8_weight_scales(scales: torch.Tensor) -> torch.Tensor:
+    """Reorder E8M0 [N, K / 32] scales so the GEMM reads one dword per row.
+
+    Every eight K32 groups c = 4 * t + g of a K-tile pair t become
+    [t0g0, t0g2, t1g0, t1g2, t0g1, t0g3, t1g1, t1g3]. The result is the
+    shuffled_B_scales operand of launch_gluon_mm_mxfp8_gfx950.
+
+    Args:
+        scales: uint8 E8M0 [N, K / 32] scales with K divisible by 256.
+
+    Returns:
+        A new contiguous [N, K / 32] tensor in the shuffled order.
+    """
+    rows, groups = scales.shape
+    if groups % 8:
+        raise ValueError("shuffled MXFP8 weight scales require K divisible by 256")
+    return (
+        scales.reshape(rows, groups // 8, 2, 2, 2)
+        .permute(0, 1, 4, 2, 3)
+        .reshape(rows, groups)
+        .contiguous()
+    )
+
+
+def supports_shuffled_mxfp8_weight_scales(weight_scales: torch.Tensor) -> bool:
+    """Return whether the native GEMM can read a shuffled copy of the scales.
+
+    The dword scale walk needs contiguous uint8 E8M0 [N, K / 32] scales on a
+    GPU with K divisible by 256.
+    """
+    return (
+        weight_scales.is_cuda
+        and weight_scales.dtype == torch.uint8
+        and weight_scales.ndim == 2
+        and weight_scales.is_contiguous()
+        and (weight_scales.shape[1] * MXFP8_SCALE_GROUP) % MXFP8_K_UNROLL == 0
+    )
+
+
 def launch_gluon_mm_mxfp8_gfx950(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -2414,6 +2477,7 @@ def launch_gluon_mm_mxfp8_gfx950(
     alpha: torch.Tensor | None,
     block_size: list[int],
     out: torch.Tensor | None,
+    shuffled_B_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute an E4M3 ``A @ B.T`` projection with either scale contract.
 
@@ -2428,6 +2492,9 @@ def launch_gluon_mm_mxfp8_gfx950(
         block_size: Explicit scale block: ``[1, 32]`` for E8M0 or
             ``[128, 128]`` for FP32 (BF16 output only).
         out: Optional row-contiguous output buffer shaped ``[M, N]``.
+        shuffled_B_scales: Optional shuffle_mxfp8_weight_scales(B_scales)
+            for E8M0 scales; read instead of B_scales when K is divisible by
+            256 and the scales allow dword copies.
 
     Returns:
         The supplied ``out`` tensor or a newly allocated ``[M, N]`` tensor.
@@ -2465,6 +2532,22 @@ def launch_gluon_mm_mxfp8_gfx950(
     else:
         _validate_scale("A_scales", A_scales, m, k)
         _validate_scale("B_scales", B_scales, n, k)
+    if shuffled_B_scales is not None and fp32_scales:
+        raise ValueError(
+            "gfx950 MXFP8 shuffled_B_scales is supported only with "
+            "block_size=[1, 32]"
+        )
+    if shuffled_B_scales is not None and (
+        shuffled_B_scales.shape != B_scales.shape
+        or shuffled_B_scales.dtype != B_scales.dtype
+        or shuffled_B_scales.device != B_scales.device
+        or not shuffled_B_scales.is_contiguous()
+        or shuffled_B_scales.data_ptr() % 4
+    ):
+        raise ValueError(
+            "gfx950 MXFP8 shuffled_B_scales must be contiguous, dword-aligned "
+            "E8M0 scales shaped like and colocated with B_scales"
+        )
 
     if out is None:
         output = torch.empty((m, n), device=A.device, dtype=out_dtype)
@@ -2486,6 +2569,7 @@ def launch_gluon_mm_mxfp8_gfx950(
     block_n = config.block_n if fp32_scales else MXFP8_BLOCK_N
     grid_mn = triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
     even_k = k % MXFP8_K_UNROLL == 0
+    shuffled_b_scales = False
     if fp32_scales:
         scale_mode = MXFP8_SCALES_DIRECT
     else:
@@ -2498,6 +2582,9 @@ def launch_gluon_mm_mxfp8_gfx950(
         )
         if async_scales:
             scale_mode = MXFP8_SCALES_ASYNC
+            if shuffled_B_scales is not None:
+                B_scales = shuffled_B_scales
+                shuffled_b_scales = True
         elif triton.cdiv(k, MXFP8_K_UNROLL) * 2 <= MXFP8_PRELOAD_TILES:
             scale_mode = MXFP8_SCALES_PRELOAD
         else:
@@ -2538,6 +2625,7 @@ def launch_gluon_mm_mxfp8_gfx950(
             else MXFP8_WAVES_PER_EU
         ),
         channel_scales=False,
+        shuffled_b_scales=shuffled_b_scales,
     )
     if splits > 1:
         reduce_m, reduce_n = (
@@ -2585,6 +2673,7 @@ def _launch_pipeline_fp32_or_native(
     waves_per_eu,
     *,
     channel_scales: bool,
+    shuffled_b_scales: bool,
 ):
     warps_m, warps_n = (
         (2, 2) if fp32_scales and block_m == 64 else (MXFP8_WARPS_M, MXFP8_WARPS_N)
@@ -2637,6 +2726,7 @@ def _launch_pipeline_fp32_or_native(
             _fp32_weight_scale_table_groups(n, k, block_n) if fp32_scales else 0
         ),
         CHANNEL_SCALES=channel_scales,
+        SHUFFLED_B_SCALES=shuffled_b_scales,
         num_warps=waves,
         waves_per_eu=waves_per_eu,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
@@ -2779,6 +2869,7 @@ def launch_gluon_mm_fp8_channel_gfx950(
         MXFP8_NUM_WARPS,
         MXFP8_WAVES_PER_EU,
         channel_scales=True,
+        shuffled_b_scales=False,
     )
     if splits > 1:
         gluon_mm_mxfp8_reduce_gfx950[
@@ -2985,6 +3076,8 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
 
 __all__ = [
     "FP8_CHANNEL_MIN_M",
+    "shuffle_mxfp8_weight_scales",
+    "supports_shuffled_mxfp8_weight_scales",
     "is_fp32_blockscale_decode_problem",
     "launch_gluon_mm_fp8_blockscale_gfx950",
     "launch_gluon_mm_fp8_channel_gfx950",
