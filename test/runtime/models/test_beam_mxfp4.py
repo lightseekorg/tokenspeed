@@ -79,11 +79,12 @@ def test_bf16_precision_policy_keeps_input_and_backend_validation(
         )
 
 
+@pytest.mark.usefixtures("amd_platform")
 @pytest.mark.parametrize(
     "world,rank,ep", [(1, 0, 1), (4, 0, 1), (4, 3, 1), (4, 0, 4), (4, 3, 4)]
 )
 def test_beam_mxfp4_keeps_packed_experts_and_bf16_dense_weights(
-    server, amd_platform, world, rank, ep
+    server, world, rank, ep
 ):
     server("triton")
     config = tiny_config()
@@ -182,8 +183,9 @@ def test_beam_mxfp4_refuses_unpacked_selected_experts():
         list(policy.adapt([("model.layers.1.mlp.experts.0.gate_proj.weight", weight)]))
 
 
+@pytest.mark.usefixtures("amd_platform")
 @pytest.mark.parametrize("backend", ["flashinfer_trtllm", "gluon"])
-def test_beam_mxfp4_refuses_unqualified_backends(server, amd_platform, backend):
+def test_beam_mxfp4_refuses_unqualified_backends(server, backend):
     from tokenspeed_kernel.selection import NoKernelFoundError
 
     server(backend)

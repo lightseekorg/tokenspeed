@@ -1,5 +1,6 @@
 import json
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 import torch
@@ -14,7 +15,7 @@ class _VisionConfig:
 
 
 class _Qwen35Config:
-    architectures = ["Qwen3_5ForConditionalGeneration"]
+    architectures: ClassVar[list[str]] = ["Qwen3_5ForConditionalGeneration"]
     image_token_id = 151655
     video_token_id = 151656
     vision_start_token_id = 151652

@@ -4,13 +4,6 @@ import os
 import sys
 
 import pytest
-
-# CI Registration (parsed via AST, runtime no-op)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
 import torch
 from torch import nn
 
@@ -19,6 +12,12 @@ from tokenspeed.runtime.layers.moe.weights.loaders import load_model_weight
 from tokenspeed.runtime.layers.moe.weights.mxfp4 import (
     create_mxfp4_weight_pair,
 )
+
+# CI Registration (parsed via AST, runtime no-op)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 def _mxfp4_spec(num_local_experts: int, hidden_size: int, intermediate_size: int):

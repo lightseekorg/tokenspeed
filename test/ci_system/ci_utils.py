@@ -9,9 +9,10 @@ import re
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, List, Mapping
+from typing import IO
 
 from ci_system import cuda_coredump
 from ci_system.ci_register import CIRegistry
@@ -153,7 +154,7 @@ class _Attempt:
 
 
 def _can_start(
-    test: CIRegistry, running: List[_Attempt], max_parallel_files: int
+    test: CIRegistry, running: list[_Attempt], max_parallel_files: int
 ) -> bool:
     """Whether ``test`` may start next to the files already running."""
     if not running:
@@ -165,7 +166,7 @@ def _can_start(
     return not _waits_for_group(test, running) and len(running) < max_parallel_files
 
 
-def _waits_for_group(test: CIRegistry, running: List[_Attempt]) -> bool:
+def _waits_for_group(test: CIRegistry, running: list[_Attempt]) -> bool:
     """Whether another file of ``test``'s exclusive group is running."""
     return test.exclusive_group is not None and any(
         r.test.exclusive_group == test.exclusive_group for r in running
@@ -173,7 +174,7 @@ def _waits_for_group(test: CIRegistry, running: List[_Attempt]) -> bool:
 
 
 def run_unittest_files(
-    files: List[CIRegistry],
+    files: list[CIRegistry],
     timeout_per_file: float,
     max_parallel_files: int,
     continue_on_error: bool = False,
@@ -216,7 +217,7 @@ def run_unittest_files(
     last = len(ordered) - 1
     # (index, test, attempt, earliest start)
     pending = [(i, test, 1, 0.0) for i, test in enumerate(ordered)]
-    running: List[_Attempt] = []
+    running: list[_Attempt] = []
     attempts = max_attempts if enable_retry else 1
     # Set by a failure without continue_on_error; no file or retry starts after it.
     stopped = False
@@ -233,9 +234,17 @@ def run_unittest_files(
         ]
         if attempt > 1:
             logger.info(
-                f"\n[CI Retry] Attempt {attempt}/{max_attempts} for {test.filename}\n"
+                "\n[CI Retry] Attempt %d/%d for %s\n",
+                attempt,
+                max_attempts,
+                test.filename,
             )
-        logger.info(f".\n.\nBegin ({index}/{last}):\n{' '.join(command)}\n.\n.\n")
+        logger.info(
+            ".\n.\nBegin (%d/%d):\n%s\n.\n.\n",
+            index,
+            last,
+            " ".join(command),
+        )
         # The stack closes the output if Popen fails; the attempt owns it after.
         with contextlib.ExitStack() as stack:
             # Ignore non-UTF-8 bytes to prevent UnicodeDecodeError.
@@ -262,13 +271,20 @@ def run_unittest_files(
         run.output.seek(0)
         output = run.output.read()
         run.output.close()
-        logger.info(f".\n.\nOutput ({run.index}/{last}): {filename}\n{output}")
+        logger.info(".\n.\nOutput (%d/%d): %s\n%s", run.index, last, filename, output)
         logger.info(
-            f".\n.\nEnd ({run.index}/{last}):\n{filename=}, {elapsed=:.0f}, "
-            f"estimated_time={run.test.est_time}\n.\n.\n"
+            ".\n.\nEnd (%d/%d):\nfilename=%r, elapsed=%.0f, "
+            "estimated_time=%s\n.\n.\n",
+            run.index,
+            last,
+            filename,
+            elapsed,
+            run.test.est_time,
         )
         if timed_out:
-            logger.info(f"\n✗ TIMEOUT: {filename} after {timeout_per_file} seconds\n")
+            logger.info(
+                "\n✗ TIMEOUT: %s after %s seconds\n", filename, timeout_per_file
+            )
             if run.attempt > 1:
                 retried_tests.append((filename, run.attempt, "timeout"))
             failed_tests.append((filename, f"timeout after {timeout_per_file}s"))
@@ -278,7 +294,7 @@ def run_unittest_files(
         if ret_code == 0:
             if run.attempt > 1:
                 logger.info(
-                    f"\n✓ PASSED on retry (attempt {run.attempt}): {filename}\n"
+                    "\n✓ PASSED on retry (attempt %d): %s\n", run.attempt, filename
                 )
                 retried_tests.append((filename, run.attempt, "passed"))
             passed_tests.append(filename)
@@ -286,9 +302,9 @@ def run_unittest_files(
         if enable_retry and ret_code == 1 and run.attempt < attempts and not stopped:
             is_retriable, reason = is_retriable_failure(output)
             if is_retriable:
-                logger.info(f"\n[CI Retry] {filename} failed with {reason}")
+                logger.info("\n[CI Retry] %s failed with %s", filename, reason)
                 logger.info(
-                    f"[CI Retry] Waiting {retry_wait_seconds}s before retry...\n"
+                    "[CI Retry] Waiting %ss before retry...\n", retry_wait_seconds
                 )
                 pending.insert(
                     0,
@@ -301,9 +317,9 @@ def run_unittest_files(
                 )
                 return True
             logger.info(
-                f"\n[CI Retry] {filename} failed with {reason} - not retrying\n"
+                "\n[CI Retry] %s failed with %s - not retrying\n", filename, reason
             )
-        logger.info(f"\n✗ FAILED: {filename} returned exit code {ret_code}\n")
+        logger.info("\n✗ FAILED: %s returned exit code %d\n", filename, ret_code)
         if run.attempt > 1:
             retried_tests.append((filename, run.attempt, "failed"))
         failed_tests.append((filename, f"exit code {ret_code}"))
@@ -351,29 +367,29 @@ def run_unittest_files(
         cuda_coredump.report()
 
     if success:
-        logger.info(f"Success. Time elapsed: {elapsed_total:.2f}s")
+        logger.info("Success. Time elapsed: %.2fs", elapsed_total)
     else:
-        logger.info(f"Fail. Time elapsed: {elapsed_total:.2f}s")
+        logger.info("Fail. Time elapsed: %.2fs", elapsed_total)
 
     # Print summary
-    logger.info(f"\n{'='*60}")
-    logger.info(f"Test Summary: {len(passed_tests)}/{len(files)} passed")
+    logger.info("\n%s", "=" * 60)
+    logger.info("Test Summary: %d/%d passed", len(passed_tests), len(files))
     if enable_retry and retried_tests:
-        logger.info(f"Retries: {len(retried_tests)} test(s) were retried")
-    logger.info(f"{'='*60}")
+        logger.info("Retries: %d test(s) were retried", len(retried_tests))
+    logger.info("%s", "=" * 60)
     if passed_tests:
         logger.info("✓ PASSED:")
         for test in passed_tests:
-            logger.info(f"  {test}")
+            logger.info("  %s", test)
     if failed_tests:
         logger.info("\n✗ FAILED:")
         for test, reason in failed_tests:
-            logger.info(f"  {test} ({reason})")
+            logger.info("  %s (%s)", test, reason)
     if retried_tests:
         logger.info("\n↻ RETRIED:")
         for test, attempts, result in retried_tests:
-            logger.info(f"  {test} ({attempts} attempts, {result})")
-    logger.info(f"{'='*60}\n")
+            logger.info("  %s (%d attempts, %s)", test, attempts, result)
+    logger.info("%s\n", "=" * 60)
 
     # Write GitHub Step Summary only if retries occurred
     if retried_tests:

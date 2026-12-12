@@ -8,12 +8,12 @@ import pytest
 
 pytest.importorskip("pier")
 
-from kimi_code_environment import (  # noqa: E402
+from kimi_code_environment import (
     KIMI_CODE_CONTAINER_BINARY,
     KimiCodeDockerEnvironment,
 )
-from kimi_code_pier_agent import KimiCodeAgent  # noqa: E402
-from pier.environments.docker.docker import DockerEnvironment  # noqa: E402
+from kimi_code_pier_agent import KimiCodeAgent
+from pier.environments.docker.docker import DockerEnvironment
 
 
 def test_environment_preserves_log_mounts_and_adds_binary(

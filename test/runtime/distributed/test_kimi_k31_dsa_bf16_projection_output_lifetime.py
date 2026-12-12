@@ -163,7 +163,7 @@ def _worker(rank, rendezvous, kind):
     global_rows = rank * modules[0].weight.shape[0] + local_indices
     valid = global_rows < n
     weights = (7, 11)
-    for mod, stride in zip(modules, weights):
+    for mod, stride in zip(modules, weights, strict=True):
         mod.weight.data.zero_()
         mod.weight.data[local_indices[valid], (global_rows[valid] * stride) % k] = 1
         mod.quant_method.process_weights_after_loading(mod)

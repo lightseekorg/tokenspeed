@@ -10,13 +10,6 @@ from typing import ClassVar
 from unittest.mock import Mock, patch
 
 import pytest
-
-# CI Registration (parsed via AST, runtime no-op)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
-
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.numerics.torch.residual import (
@@ -70,6 +63,12 @@ from tokenspeed.runtime.utils.env import (
 from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.spec_block_geometry import count_dspark_stages
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+# CI Registration (parsed via AST, runtime no-op)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 
 def _fake_pool(*group_specs, **arena_attrs) -> SimpleNamespace:
@@ -1068,7 +1067,7 @@ class TestDeepseekV4Config:
         # CLI flags parse
         parser = argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)
-        with redirect_stderr(StringIO()), pytest.raises((SystemExit)):
+        with redirect_stderr(StringIO()), pytest.raises(SystemExit):
             parser.parse_args(
                 [
                     "--model=stub",

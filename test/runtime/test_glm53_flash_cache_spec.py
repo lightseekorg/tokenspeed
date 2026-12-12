@@ -347,6 +347,7 @@ def test_lcm_parent_demand_uses_per_group_packing() -> None:
             model.concurrent_group_pages(
                 max_total_tokens=token_capacity, max_context_len=4096
             ),
+            strict=True,
         )
     )
     # Full history reserves an unaligned tail, prefix handover, and prompt-end

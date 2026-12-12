@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import statistics
 import subprocess
@@ -193,7 +192,7 @@ class GuardError(RuntimeError):
 def parse_callgrind_totals(text: str) -> int:
     """The total cost a Callgrind output file reports."""
     for line in text.splitlines():
-        if line.startswith("totals:") or line.startswith("summary:"):
+        if line.startswith(("totals:", "summary:")):
             return int(line.split()[1])
     raise GuardError("Callgrind output has no totals line")
 
@@ -488,7 +487,9 @@ def run_timing(args: argparse.Namespace) -> int:
             if ("base", case.name, metric) in samples:
                 base = samples[("base", case.name, metric)]
                 entry["base_ms"] = statistics.median([x for run in base for x in run])
-                rounds = [round_change(b, c) for b, c in zip(base, candidate)]
+                rounds = [
+                    round_change(b, c) for b, c in zip(base, candidate, strict=True)
+                ]
                 entry["round_changes"] = [change for change, _ in rounds]
                 entry["classification"], entry["change"], entry["delta_ms"] = (
                     classify_timing(rounds)

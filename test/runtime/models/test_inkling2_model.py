@@ -25,7 +25,7 @@ from test.runtime.test_inkling2_quantization import _group
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 
 from tokenspeed.runtime.configs.inkling2 import Inkling2MMConfig
 from tokenspeed.runtime.distributed.mapping import Mapping

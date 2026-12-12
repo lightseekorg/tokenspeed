@@ -11,42 +11,50 @@ import torch
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=120, suite="runtime-1gpu")
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-from test.runtime.cache_pool_test_utils import (
+from test.runtime.cache_pool_test_utils import (  # noqa: E402
     assert_no_alias,
     storages_of,
 )
-from test.runtime.conftest import KIMI_STATE_GROUPS as _STATE_GROUPS
-from test.runtime.conftest import block_tables_for as _tables_for
-from test.runtime.conftest import kimi_recipe as _kimi_recipe
-from test.runtime.conftest import make_kimi_pool as _make_kimi_pool
-from test.runtime.kda_torch_reference import kda_logical_conv
+from test.runtime.conftest import KIMI_STATE_GROUPS as _STATE_GROUPS  # noqa: E402
+from test.runtime.conftest import block_tables_for as _tables_for  # noqa: E402
+from test.runtime.conftest import kimi_recipe as _kimi_recipe  # noqa: E402
+from test.runtime.conftest import make_kimi_pool as _make_kimi_pool  # noqa: E402
+from test.runtime.kda_torch_reference import kda_logical_conv  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
-from tokenspeed_kernel.ops.kvcache.triton import store_state_rows
+from tokenspeed_kernel.ops.kvcache.triton import store_state_rows  # noqa: E402
 
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
-from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
-from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.execution.request_slots import RequestSlotLayout  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
+    AttentionBackend,
+)
+from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (  # noqa: E402
     HybridLinearAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.state.kda import KdaAttnBackend
-from tokenspeed.runtime.layers.attention.backends.state.mamba import (
+from tokenspeed.runtime.layers.attention.backends.state.kda import (  # noqa: E402
+    KdaAttnBackend,
+)
+from tokenspeed.runtime.layers.attention.backends.state.mamba import (  # noqa: E402
     _packed_qkv_views,
 )
-from tokenspeed.runtime.layers.attention.configs.base import (
+from tokenspeed.runtime.layers.attention.configs.base import (  # noqa: E402
     AttnConfig,
     SoftmaxAttnConfig,
 )
-from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
-from tokenspeed.runtime.layers.attention.registry import _prepare_fixed_workspaces
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (  # noqa: E402
+    LinearAttnConfig,
+)
+from tokenspeed.runtime.layers.attention.registry import (  # noqa: E402
+    _prepare_fixed_workspaces,
+)
 
 _LOWER_BOUND = -5.0
 H, D, D_FA = 12, 128, 128
@@ -156,20 +164,22 @@ class _Harness:
         self.layer_ids = list(self.backend._state_layer_ids())
         with saver.named_region("runtime_states"):
             self.params = {
-                layer_id: dict(
-                    conv_weights=torch.randn(
+                layer_id: {
+                    "conv_weights": torch.randn(
                         self.conv_dim, 4, device=DEV, dtype=torch.bfloat16
                     )
                     * 0.1,
-                    f_b_weight=torch.randn(
+                    "f_b_weight": torch.randn(
                         self.key_dim, D_FA, device=DEV, dtype=torch.bfloat16
                     )
                     * 0.05,
-                    A_log=torch.randn(self.H, device=DEV, dtype=torch.float32) * 0.1,
-                    dt_bias=torch.randn(self.key_dim, device=DEV, dtype=torch.float32)
+                    "A_log": torch.randn(self.H, device=DEV, dtype=torch.float32) * 0.1,
+                    "dt_bias": torch.randn(
+                        self.key_dim, device=DEV, dtype=torch.float32
+                    )
                     * 0.1,
-                    lower_bound=_LOWER_BOUND,
-                )
+                    "lower_bound": _LOWER_BOUND,
+                }
                 for layer_id in self.layer_ids
             }
 
@@ -424,7 +434,7 @@ def test_retained_commit_matches_torch_over_multiple_rounds_and_layers(
         # overflow folds the records first, and a round accepts one token at least.
         counts = [
             (0 if count + T > expected_capacity else count) + max(1, accept)
-            for count, accept in zip(counts, accepted)
+            for count, accept in zip(counts, accepted, strict=True)
         ]
         assert harness.backend._replay_length[rpis].flatten().tolist() == counts
         for layer_id, (state, conv) in expected.items():
@@ -438,7 +448,10 @@ def test_retained_commit_matches_torch_over_multiple_rounds_and_layers(
             torch.testing.assert_close(
                 _logical_conv(harness, layer_id, ids, rpis), conv, atol=0, rtol=0
             )
-        seq_lens = [length + max(1, count) for length, count in zip(seq_lens, accepted)]
+        seq_lens = [
+            length + max(1, count)
+            for length, count in zip(seq_lens, accepted, strict=True)
+        ]
 
 
 def test_graph_replay_then_post_forward_commit_matches_eager_over_rounds():
@@ -529,7 +542,9 @@ def test_graph_replay_then_post_forward_commit_matches_eager_over_rounds():
         assert torch.equal(
             captured.backend._qkv_ring[rpis], eager.backend._qkv_ring[rpis]
         )
-        seq_lens = [length + count for length, count in zip(seq_lens, accepted)]
+        seq_lens = [
+            length + count for length, count in zip(seq_lens, accepted, strict=True)
+        ]
 
     assert payload.data_ptr() == payload_ptr
     assert not torch.equal(payload, captured_payload)
@@ -762,14 +777,19 @@ def test_rebinding_the_pool_commits_like_a_fresh_bind():
         for harness in (rebound, fresh):
             harness.round(rpis, pages, seq_lens, 200 + round_index, accepted)
         _assert_committed_pages_equal(rebound, fresh, pages, rpis)
-        seq_lens = [length + count for length, count in zip(seq_lens, accepted)]
+        seq_lens = [
+            length + count for length, count in zip(seq_lens, accepted, strict=True)
+        ]
     # Decode rounds keep the window in the ring; a retraction fold writes it
     # and the records into the new pool's pages, which then alone hold both.
     for harness in (rebound, fresh):
         harness.backend.fold_deferred_state(
             {
                 group_id: torch.tensor(
-                    [[page, slot] for slot, page in zip(rpis, pages[group_id])],
+                    [
+                        [page, slot]
+                        for slot, page in zip(rpis, pages[group_id], strict=True)
+                    ],
                     dtype=torch.int32,
                 )
                 for group_id in _STATE_GROUPS
@@ -1018,7 +1038,7 @@ def test_padded_graph_verify_keeps_live_rows_and_commits_isolated():
                     atol=1e-5 if component == "recurrent_state" else 0,
                     rtol=1e-3 if component == "recurrent_state" else 0,
                 )
-        for slot, count in zip(rpis, counts):
+        for slot, count in zip(rpis, counts, strict=True):
             slot_acc[slot] += count
             slot_seq[slot] += count
         assert torch.equal(
@@ -1379,7 +1399,9 @@ def test_decode_records_commit_after_acceptance(draft_tokens, captured):
             actual.backend.preallocate_verify_workspace(actual.config.max_bs, width)
             == planned_bytes
         )
-        all_lengths[:live] = [length + count for length, count in zip(lengths, counts)]
+        all_lengths[:live] = [
+            length + count for length, count in zip(lengths, counts, strict=True)
+        ]
 
 
 @pytest.mark.parametrize("width", [1, 4])
@@ -1779,7 +1801,10 @@ def test_ending_round_commit_leaves_a_dense_live_page(width, mamba_ssm_dtype):
             # Slot 1 keeps decoding: its page keeps the dense base.
             assert counts[1].item() > 0
             torch.testing.assert_close(dense[1], dense_before[layer][1], atol=0, rtol=0)
-        seq_lens = [length + max(1, count) for length, count in zip(seq_lens, accepted)]
+        seq_lens = [
+            length + max(1, count)
+            for length, count in zip(seq_lens, accepted, strict=True)
+        ]
 
 
 def _seed_retained_history(harness, *, slot, length):
@@ -2543,7 +2568,9 @@ def test_verify_fuses_producers_and_commits_like_split(monkeypatch, draft_tokens
                     atol=1e-5,
                     rtol=1e-3,
                 )
-        seq_lens = [length + count for length, count in zip(seq_lens, accepted)]
+        seq_lens = [
+            length + count for length, count in zip(seq_lens, accepted, strict=True)
+        ]
     # Only the split harness ran the separate convolution producer.
     assert convolutions == [width] * (3 * len(split.layer_ids))
 

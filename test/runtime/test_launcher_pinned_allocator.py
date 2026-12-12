@@ -29,9 +29,9 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
-from tokenspeed.runtime.utils import launcher  # noqa: E402
+from tokenspeed.runtime.utils import launcher
 
 register_cuda_ci(est_time=240, suite="runtime-1gpu")
 

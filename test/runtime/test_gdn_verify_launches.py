@@ -27,20 +27,22 @@ import sys
 
 import pytest
 import torch
-
-_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, _TEST_DIR)
-sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
-
-from test.runtime.test_gdn_state_paging import _ContractPool, _mamba_config_pair
-
 from tokenspeed_kernel.ops.attention.gdn import flashinfer as gdn
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.state.mamba import MambaAttnBackend
+
+_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _TEST_DIR)
+sys.path.insert(0, os.path.dirname(_TEST_DIR))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
+
+from test.runtime.test_gdn_state_paging import (  # noqa: E402
+    _ContractPool,
+    _mamba_config_pair,
+)
 
 
 @pytest.mark.skipif(
@@ -76,27 +78,27 @@ def test_verify_has_no_elementwise_launches(
     )
     backend.set_kv_pool(pool)
     backend.init_cuda_graph_state(batch)
-    inputs = dict(
-        mixed_qkv=torch.randn(
+    inputs = {
+        "mixed_qkv": torch.randn(
             batch * steps, channels, dtype=torch.bfloat16, device="cuda"
         ),
-        conv_weights=torch.randn(
+        "conv_weights": torch.randn(
             channels, conv_width, dtype=torch.bfloat16, device="cuda"
         ),
-        bias=None,
-        activation="silu",
-        key_dim=heads * dim,
-        value_dim=heads * dim,
-        attention_tp_size=1,
-        head_k_dim=dim,
-        head_v_dim=dim,
-        a=torch.randn(batch * steps, heads, dtype=torch.bfloat16, device="cuda"),
-        b=torch.randn(batch * steps, heads, dtype=torch.bfloat16, device="cuda"),
-        A_log=torch.randn(heads, dtype=torch.float32, device="cuda"),
-        dt_bias=torch.randn(heads, dtype=torch.float32, device="cuda"),
-        layer_id=0,
-        seq_len=batch * steps,
-    )
+        "bias": None,
+        "activation": "silu",
+        "key_dim": heads * dim,
+        "value_dim": heads * dim,
+        "attention_tp_size": 1,
+        "head_k_dim": dim,
+        "head_v_dim": dim,
+        "a": torch.randn(batch * steps, heads, dtype=torch.bfloat16, device="cuda"),
+        "b": torch.randn(batch * steps, heads, dtype=torch.bfloat16, device="cuda"),
+        "A_log": torch.randn(heads, dtype=torch.float32, device="cuda"),
+        "dt_bias": torch.randn(heads, dtype=torch.float32, device="cuda"),
+        "layer_id": 0,
+        "seq_len": batch * steps,
+    }
     req_rows = torch.arange(batch, dtype=torch.int32, device="cuda")
     seq_lens = torch.full((batch,), 7, dtype=torch.int32, device="cuda")
     tables = torch.arange(1, pool_size, dtype=torch.int32, device="cuda").view(batch, 2)
@@ -195,23 +197,23 @@ def test_gdn_backend_reads_projection_views_like_dense_inputs(
         rows, channels + heads * dim + 2 * heads, dtype=torch.bfloat16, device="cuda"
     )
     b, a = projection[:, -2 * heads :].split(heads, dim=-1)
-    views = dict(mixed_qkv=projection[:, :channels], a=a, b=b)
-    fixed = dict(
-        conv_weights=torch.randn(
+    views = {"mixed_qkv": projection[:, :channels], "a": a, "b": b}
+    fixed = {
+        "conv_weights": torch.randn(
             channels, conv_width, dtype=torch.bfloat16, device="cuda"
         ),
-        bias=None,
-        activation="silu",
-        key_dim=heads * dim,
-        value_dim=heads * dim,
-        attention_tp_size=1,
-        head_k_dim=dim,
-        head_v_dim=dim,
-        A_log=torch.randn(heads, device="cuda"),
-        dt_bias=torch.randn(heads, device="cuda"),
-        layer_id=0,
-        seq_len=rows,
-    )
+        "bias": None,
+        "activation": "silu",
+        "key_dim": heads * dim,
+        "value_dim": heads * dim,
+        "attention_tp_size": 1,
+        "head_k_dim": dim,
+        "head_v_dim": dim,
+        "A_log": torch.randn(heads, device="cuda"),
+        "dt_bias": torch.randn(heads, device="cuda"),
+        "layer_id": 0,
+        "seq_len": rows,
+    }
     tables = torch.arange(1, pool_size, dtype=torch.int32, device="cuda").view(batch, 2)
     results = []
     for inputs in (views, {name: t.contiguous() for name, t in views.items()}):
@@ -261,7 +263,7 @@ def test_gdn_backend_reads_projection_views_like_dense_inputs(
         if strided_state:
             assert torch.all(backing[1::2] == 123.0)
         results.append((out, conv, ssm))
-    for strided, dense in zip(*results):
+    for strided, dense in zip(*results, strict=True):
         assert torch.equal(strided, dense)
 
 

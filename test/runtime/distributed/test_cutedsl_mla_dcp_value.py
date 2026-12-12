@@ -41,9 +41,9 @@ import torch.distributed as dist
 _TEST_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_TEST_DIR))  # ``ci_system``
 sys.path.insert(0, str(_TEST_DIR.parent))  # ``test.runtime.*``
-from test.runtime.rank_workers_test_utils import RankWorkers
+from test.runtime.rank_workers_test_utils import RankWorkers  # noqa: E402
 
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.attention.mla.cute_dsl import DcpValueTail
@@ -262,9 +262,11 @@ def _case(rank: int, dtype, queries: int, draft: bool, value_tail: bool):
         )
     # A draft tree's attention, through either dispatch, projects none either.
     for dispatch in ("_tree_lane_rows", "_tree_verify_rows"):
-        with mock.patch.object(leaf, dispatch, return_value=object()):
-            with pytest.raises(ValueError, match="projects no values"):
-                forward(value_weight=k_major, output_gate=None, projected_output=out)
+        with (
+            mock.patch.object(leaf, dispatch, return_value=object()),
+            pytest.raises(ValueError, match="projects no values"),
+        ):
+            forward(value_weight=k_major, output_gate=None, projected_output=out)
 
 
 def _setup(rank: int, world_size: int, rendezvous: str) -> None:

@@ -31,18 +31,18 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import (  # noqa: E402
+from ci_system.ci_register import (
     CIRegistry,
     DeviceBackend,
     register_cuda_ci,
     ut_parse_one_file,
 )
-from ci_system.ci_utils import (  # noqa: E402
+from ci_system.ci_utils import (
     TEST_FILE_CPU_THREADS,
     host_resources,
     run_unittest_files,
 )
-from ci_system.runtime_suite import (  # noqa: E402
+from ci_system.runtime_suite import (
     max_parallel_files,
     parse_suite_arguments,
 )

@@ -51,12 +51,12 @@ def check_attention_merge(group) -> None:
         )
         sink = torch.randn(64 // len(group), device="cuda")
 
-        def merge():
+        def merge(output=output, lse=lse, sink=sink):
             return combine_attention_partials(
                 output, lse, group=group, rank=rank, sink=sink, keep_all_heads=False
             )
 
-        def reference():
+        def reference(output=output, lse=lse, sink=sink):
             gathered = backend.nccl.all_gather(
                 lse.unsqueeze(0).contiguous(), group, dim=0
             )
@@ -143,14 +143,14 @@ def main() -> None:
     )
     requests = torch.zeros(3, device="cuda", dtype=torch.int32)
     lengths = torch.tensor([0, 87, 1007], device="cuda", dtype=torch.int32)
-    kw = dict(
-        page_size=page_size,
-        topk=topk,
-        softmax_scale=0.1,
-        initial_tokens=4,
-        local_tokens=8,
-        max_logits_bytes=1 << 20,
-    )
+    kw = {
+        "page_size": page_size,
+        "topk": topk,
+        "softmax_scale": 0.1,
+        "initial_tokens": 4,
+        "local_tokens": 8,
+        "max_logits_bytes": 1 << 20,
+    }
     reference, ref_lens = select_dsa_topk(
         q,
         w,
@@ -286,18 +286,18 @@ def main() -> None:
         virtual_slots, CachePlacement(64, pages, group, rank)
     )
     local_slots = torch.where(owned, local_slots, -1)
-    kwargs = dict(
-        sparse_kv_cache=None,
-        topk_lens=lens,
-        max_seqlen_k=1024,
-        qk_nope_head_dim=128,
-        kv_lora_rank=128,
-        qk_rope_head_dim=0,
-        softmax_scale=0.1,
-        page_size=64,
-        return_lse=True,
-        slot_order="selection",
-    )
+    kwargs = {
+        "sparse_kv_cache": None,
+        "topk_lens": lens,
+        "max_seqlen_k": 1024,
+        "qk_nope_head_dim": 128,
+        "kv_lora_rank": 128,
+        "qk_rope_head_dim": 0,
+        "softmax_scale": 0.1,
+        "page_size": 64,
+        "return_lse": True,
+        "slot_order": "selection",
+    }
     ref_out, _ = dsa_decode(
         q=all_q, kv_cache=latent, topk_slots=virtual_slots, **kwargs
     )
@@ -467,9 +467,13 @@ def main() -> None:
         - (q_len - 1)
         + torch.arange(2 * q_len, device="cuda") % q_len
     )
-    k31_kw = dict(
-        page_size=64, topk=2048, softmax_scale=0.1, initial_tokens=0, local_tokens=0
-    )
+    k31_kw = {
+        "page_size": 64,
+        "topk": 2048,
+        "softmax_scale": 0.1,
+        "initial_tokens": 0,
+        "local_tokens": 0,
+    }
     metadata = build_dcp_index_metadata(
         k31_q,
         k31_w,

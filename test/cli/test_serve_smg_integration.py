@@ -37,7 +37,7 @@ import pytest
 
 pytest.importorskip("smg")
 pytest.importorskip("zmq")
-import aiohttp  # noqa: E402,F401
+import aiohttp  # noqa: F401
 
 
 def _free_port() -> int:

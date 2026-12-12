@@ -201,7 +201,7 @@ def test_stage2_matches_reference_in_eager_and_graph(m):
     try:
         for generation in range(2):
             new_inputs = _inputs(rank, dev, m, seed=100 + generation)
-            for target, value in zip((routed, shared, prefix), new_inputs):
+            for target, value in zip((routed, shared, prefix), new_inputs, strict=True):
                 target.copy_(value)
             expected = _run_tail(comm, routed, shared, prefix, m, aux).clone()
             next_expected = _run_tail(comm, routed, shared * 2, prefix, m, aux).clone()

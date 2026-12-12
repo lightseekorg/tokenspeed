@@ -39,11 +39,11 @@ from tokenspeed.runtime.utils.server_args import (  # noqa: E402
     prepare_server_args,
 )
 
-DEFERRED = dict(
-    model="unused",
-    disaggregation_mode="prefill",
-    disaggregation_decode_allocation_policy="deferred",
-)
+DEFERRED = {
+    "model": "unused",
+    "disaggregation_mode": "prefill",
+    "disaggregation_decode_allocation_policy": "deferred",
+}
 
 
 def test_prefill_admits_early_unless_the_launch_chooses():
@@ -109,13 +109,13 @@ def test_deferred_allocation_refuses_layerwise_transfer_without_overriding_it():
 @pytest.mark.parametrize(
     "layout, refused",
     [
-        (dict(world_size=2, attn_tp_size=2), "attention TP > 1"),
-        (dict(world_size=2, kv_parallel_size=2), "--kv-parallel-size > 1"),
+        ({"world_size": 2, "attn_tp_size": 2}, "attention TP > 1"),
+        ({"world_size": 2, "kv_parallel_size": 2}, "--kv-parallel-size > 1"),
         (
-            dict(world_size=2, pipeline_parallel_size=2),
+            {"world_size": 2, "pipeline_parallel_size": 2},
             "--pipeline-parallel-size > 1",
         ),
-        (dict(enable_external_encoder=True), "--enable-external-encoder"),
+        ({"enable_external_encoder": True}, "--enable-external-encoder"),
     ],
 )
 def test_deferred_allocation_refuses_unsupported_layouts(layout, refused):

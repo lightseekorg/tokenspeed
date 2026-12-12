@@ -31,24 +31,24 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
-from tokenspeed.runtime.layers.attention.backends.paged.tokenspeed_mla import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.tokenspeed_mla import (
     CuteDSLMLABackend,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
     TreeDraftInputs,
     TreeVerifyInputs,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
     TRTLLMMHAAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (
     TRTLLMMLABackend,
 )
-from tokenspeed.runtime.layers.attention.configs.base import AttnConfig  # noqa: E402
-from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E402
-from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig  # noqa: E402
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 
 register_cuda_ci(
     est_time=30,
@@ -232,10 +232,12 @@ def test_lane_forward_ends_the_lane_step_when_the_forward_raises():
     )
     lanes = TreeDraftInputs(topk, steps, 8, torch.device("cuda"))
     backend.bind_tree_draft(lanes)
-    with pytest.raises(RuntimeError, match="draft step failed"):
-        with lanes.lane_forward():
-            assert backend.tree_lane_step_active
-            raise RuntimeError("draft step failed")
+    with (
+        pytest.raises(RuntimeError, match="draft step failed"),
+        lanes.lane_forward(),
+    ):
+        assert backend.tree_lane_step_active
+        raise RuntimeError("draft step failed")
     # The next draft forward (a reload's rollback capture) takes the plain decode layout.
     assert not backend.tree_lane_step_active
 

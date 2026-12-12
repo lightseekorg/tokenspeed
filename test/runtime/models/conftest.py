@@ -96,19 +96,19 @@ def server_args(path, **overrides):
     """The ServerArgs of one CPU launch of ``path`` (rank 0)."""
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    launch = dict(
-        model=str(path),
-        device="cpu",
-        dtype="bfloat16",
-        trust_remote_code=False,
-        max_model_len=512,
-        max_num_seqs=2,
-        chunked_prefill_size=256,
-        max_total_tokens=512,
-        enforce_eager=True,
-        disable_prefill_graph=True,
-        seed=0,
-    )
+    launch = {
+        "model": str(path),
+        "device": "cpu",
+        "dtype": "bfloat16",
+        "trust_remote_code": False,
+        "max_model_len": 512,
+        "max_num_seqs": 2,
+        "chunked_prefill_size": 256,
+        "max_total_tokens": 512,
+        "enforce_eager": True,
+        "disable_prefill_graph": True,
+        "seed": 0,
+    }
     args = ServerArgs(**{**launch, **overrides})
     args.mapping.rank = 0
     return args

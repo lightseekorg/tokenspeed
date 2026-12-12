@@ -119,9 +119,11 @@ class TestPrefillCaptureArgsTest:
                     argv = ["--model", "test", *args]
                     for routed in (argv, split_argv(argv).engine):
                         with subtests.test(argv=routed):
-                            with contextlib.redirect_stderr(io.StringIO()) as error:
-                                with pytest.raises((SystemExit)) as raised:
-                                    self.parser.parse_args(routed)
+                            with (
+                                contextlib.redirect_stderr(io.StringIO()) as error,
+                                pytest.raises(SystemExit) as raised,
+                            ):
+                                self.parser.parse_args(routed)
                             assert (raised.value.code) == (2)
                             assert ("not allowed with argument") in (error.getvalue())
                             assert (first) in (error.getvalue())
@@ -147,37 +149,37 @@ class TestPrefillCaptureArgsTest:
             resolve_prefill_capture_batch_sizes,
         )
 
-        config_args = dict(
-            acl_graph_memory_policy="discard",
-            max_req_pool_size=5,
-            output_length=1,
-            enforce_eager=False,
-            prefix_granularity=128,
-            max_num_seqs=4,
-            chunked_prefill_size=4096,
-            input_vocab_size=32,
-            vocab_size=32,
-            context_len=4096,
-            physical_context_len=4096,
-            device="cpu",
-            gpu_id=0,
-            global_rank=0,
-            cudagraph_capture_sizes=[1, 2, 4],
-            disable_cuda_graph_padding=False,
-            spec_topk=1,
-            max_cudagraph_capture_size=4,
-            model_is_mrope=False,
-            autotune_cache_key=None,
-            prefill_only=False,
-            full_vocab_top_k=0,
-            input_logprob_chunk_tokens=1024,
-            enable_speculative_sampling=False,
-            decode_only_attention=False,
-            query_shard_size=1,
-            query_shard_rank=0,
-            enable_memory_saver=False,
-            enable_dp_local_cuda_graph=False,
-        )
+        config_args = {
+            "acl_graph_memory_policy": "discard",
+            "max_req_pool_size": 5,
+            "output_length": 1,
+            "enforce_eager": False,
+            "prefix_granularity": 128,
+            "max_num_seqs": 4,
+            "chunked_prefill_size": 4096,
+            "input_vocab_size": 32,
+            "vocab_size": 32,
+            "context_len": 4096,
+            "physical_context_len": 4096,
+            "device": "cpu",
+            "gpu_id": 0,
+            "global_rank": 0,
+            "cudagraph_capture_sizes": [1, 2, 4],
+            "disable_cuda_graph_padding": False,
+            "spec_topk": 1,
+            "max_cudagraph_capture_size": 4,
+            "model_is_mrope": False,
+            "autotune_cache_key": None,
+            "prefill_only": False,
+            "full_vocab_top_k": 0,
+            "input_logprob_chunk_tokens": 1024,
+            "enable_speculative_sampling": False,
+            "decode_only_attention": False,
+            "query_shard_size": 1,
+            "query_shard_rank": 0,
+            "enable_memory_saver": False,
+            "enable_dp_local_cuda_graph": False,
+        }
         with pytest.raises((TypeError), match=("prefill_graph_capture_batch_sizes")):
             ModelExecutorConfig(**config_args)
 
@@ -301,7 +303,7 @@ class TestKdaPrefillFallbackTest:
                 live = SimpleNamespace()
                 backend.forward_metadata = live
 
-                def forward():
+                def forward(*, bs=bs, bucket=bucket):
                     results.append(
                         backend.forward_extend(
                             None,
@@ -569,7 +571,7 @@ class TestDummyGroupTablesTest:
         )
         # The bound the runtime actually enforces, restated here so the number
         # above is tied to it: ceil-1 of the largest position in the extend.
-        assert ((8192 - 1) // 128) < (tables["sliding_attention"].shape[1])
+        assert (tables["sliding_attention"].shape[1]) > ((8192 - 1) // 128)
 
     def test_width_follows_each_groups_own_geometry(self):
         # DeepSeek V4.1 shape: sibling groups with very different grains. Each
@@ -860,15 +862,17 @@ class TestDummyGroupTablesTest:
         assert (seen["extend_seq_lens_cpu"].tolist()) == ([869, 868])
         assert (seen["block_tables"]["full_attention"].shape[0]) == (2)
         for tokens, bs in [(1, 2), (1737, 0), (1737, 17), (4096, 1)]:
-            with subtests.test(tokens=tokens, bs=bs):
-                with pytest.raises((ValueError), match=("token/context capacity")):
-                    self._dummy_batch_probe(
-                        num_tokens=tokens,
-                        context_len=2048,
-                        physical=2048,
-                        specs=(spec,),
-                        capture_bs=bs,
-                    )
+            with (
+                subtests.test(tokens=tokens, bs=bs),
+                pytest.raises((ValueError), match=("token/context capacity")),
+            ):
+                self._dummy_batch_probe(
+                    num_tokens=tokens,
+                    context_len=2048,
+                    physical=2048,
+                    specs=(spec,),
+                    capture_bs=bs,
+                )
 
     def test_a_query_sharding_engine_shards_the_dummy_extend(self):
         """The one extend form a query-sharding engine runs is the sharded
@@ -993,7 +997,7 @@ class TestDummyGroupTablesTest:
             capture_bs=None,
             arena_blocks=2,
         )
-        with pytest.raises((ValueError)) as caught:
+        with pytest.raises(ValueError) as caught:
             self._dummy_batch_probe(
                 num_tokens=2880,
                 context_len=960,
@@ -1174,7 +1178,7 @@ class TestCaptureFailureIsLoudTest:
         cannot be left behind -- the boot dies with it."""
         cause = RuntimeError("backend refused the dummy batch")
         pg = self._bare(raises=cause)
-        with pytest.raises((RuntimeError)) as caught:
+        with pytest.raises(RuntimeError) as caught:
             pg.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
         assert (caught.value) is (cause)
 
@@ -1504,14 +1508,18 @@ class TestNarrowingPrefillGraphTest:
     def test_stage_filter_restores_eager_routing_after_failure(self):
         graph = self._dp_graph()
         counts = graph._dp_stage_live_counts
-        with pytest.raises(RuntimeError, match="replay failed"):
-            with graph._stage_rows(6, 128):
-                assert counts.tolist() == [6, 128]
-                raise RuntimeError("replay failed")
+        with (
+            pytest.raises(RuntimeError, match="replay failed"),
+            graph._stage_rows(6, 128),
+        ):
+            assert counts.tolist() == [6, 128]
+            raise RuntimeError("replay failed")
         assert counts.tolist() == [1, 1]
-        with pytest.raises(ValueError, match="exceed"):
-            with graph._stage_rows(129, 128):
-                pass
+        with (
+            pytest.raises(ValueError, match="exceed"),
+            graph._stage_rows(129, 128),
+        ):
+            pass
 
     def test_dp_stages_refresh_the_same_filter_seen_by_real_captured_kernels(self):
         from tokenspeed.runtime.distributed.mapping import Mapping
@@ -2003,16 +2011,15 @@ def test_all_capture_stages_warm_the_execution_stream():
             wrapper = SimpleNamespace(stream=stream) if shared_stream else None
             from contextlib import contextmanager
 
-            observing = False
+            observing_state = SimpleNamespace(active=False)
 
             @contextmanager
-            def observer():
-                nonlocal observing
-                observing = True
+            def observer(*, observing_state=observing_state):
+                observing_state.active = True
                 try:
                     yield
                 finally:
-                    observing = False
+                    observing_state.active = False
 
             warmed = set()
             x = torch.zeros(17, 32, device="cuda")
@@ -2030,32 +2037,38 @@ def test_all_capture_stages_warm_the_execution_stream():
             owner._narrowing = None
             owner.capture_buckets = owner.decoder_buckets = [17]
 
-            def forward():
+            def forward(*, observing_state=observing_state, warmed=warmed, x=x):
                 current = torch.cuda.current_stream()
                 if torch.cuda.is_current_stream_capturing():
-                    assert observing
+                    assert observing_state.active
                     assert current in warmed
                     assert BreakableCapture.current().stream == current
                 else:
-                    assert not observing
+                    assert not observing_state.active
                     assert BreakableCapture.current() is None
                     warmed.add(current)
                 return x * 2
 
             if stage == "bucket":
-                owner._run_inner = lambda bucket: (forward(), None)
+                owner._run_inner = lambda bucket, *, forward=forward: (forward(), None)
                 cap, result = owner._capture_bucket(17, wrapper, observer())
                 output = result.hidden_states
             elif stage == "encoder":
-                owner._run_encoder = lambda bucket: forward()
+                owner._run_encoder = lambda bucket, *, forward=forward: forward()
                 result = owner._capture_encoder(17, wrapper, observer())
                 cap, output = result.capture, result.state
             else:
                 owner._narrowing = SimpleNamespace(
-                    decoder_forward=lambda statics, ctx: (forward(), None)
+                    decoder_forward=lambda statics, ctx, *, forward=forward: (
+                        forward(),
+                        None,
+                    )
                 )
                 result = owner._capture_decoder(
-                    x, lambda: x.copy_(fresh), wrapper, observer()
+                    x,
+                    lambda *, fresh=fresh, x=x: x.copy_(fresh),
+                    wrapper,
+                    observer(),
                 )
                 cap, output = result.capture, result.output.hidden_states
             assert warmed == {cap.stream}

@@ -31,7 +31,7 @@ import torch
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -86,23 +86,25 @@ def _profile(factory, *, linear_attention):
 def model_and_args(tmp_path):
     (tmp_path / "config.json").write_text(
         json.dumps(
-            dict(
-                model_type="qwen3",
-                architectures=["Qwen3ForCausalLM"],
-                torch_dtype="bfloat16",
-                vocab_size=128,
-                hidden_size=64,
-                intermediate_size=128,
-                num_hidden_layers=2,
-                num_attention_heads=4,
-                num_key_value_heads=2,
-                head_dim=16,
-                max_position_embeddings=256,
-                linear_layer_ids=[1],
-                linear_attn_config=dict(
-                    num_heads=2, head_dim=16, short_conv_kernel_size=4
-                ),
-            )
+            {
+                "model_type": "qwen3",
+                "architectures": ["Qwen3ForCausalLM"],
+                "torch_dtype": "bfloat16",
+                "vocab_size": 128,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "max_position_embeddings": 256,
+                "linear_layer_ids": [1],
+                "linear_attn_config": {
+                    "num_heads": 2,
+                    "head_dim": 16,
+                    "short_conv_kernel_size": 4,
+                },
+            }
         )
     )
     args = ServerArgs(

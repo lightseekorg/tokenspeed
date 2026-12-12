@@ -31,7 +31,7 @@ import torch
 from torch import nn
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -177,7 +177,12 @@ def test_encoder_calls_pack_items_in_order_under_the_bound() -> None:
     assert calls == [1, 1, 2]
     torch.testing.assert_close(
         embeds.cpu(),
-        torch.cat([rows(image, 0, n - 1) for image, n in zip(images, [2, 6, 1, 3])]),
+        torch.cat(
+            [
+                rows(image, 0, n - 1)
+                for image, n in zip(images, [2, 6, 1, 3], strict=True)
+            ]
+        ),
     )
 
 

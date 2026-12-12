@@ -239,11 +239,13 @@ class ChangeSelectionTest(unittest.TestCase):
 
     def test_invalid_repository_or_event(self):
         for repository in ("repo", "owner/repo?query", "owner/repo/extra"):
-            with self.subTest(repository=repository):
-                with self.assertRaisesRegex(ValueError, "Invalid repository"):
-                    changed_paths(
-                        repository, "pull_request", pr_event(), api=GitHubFixture([])
-                    )
+            with (
+                self.subTest(repository=repository),
+                self.assertRaisesRegex(ValueError, "Invalid repository"),
+            ):
+                changed_paths(
+                    repository, "pull_request", pr_event(), api=GitHubFixture([])
+                )
         with self.assertRaisesRegex(ValueError, "Unsupported event"):
             changed_paths(REPOSITORY, "release", {}, api=GitHubFixture([]))
 

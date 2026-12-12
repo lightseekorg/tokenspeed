@@ -27,12 +27,12 @@ from contextlib import contextmanager
 import pytest
 import torch
 
+from tokenspeed.runtime.utils import cuda_stream
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
-from tokenspeed.runtime.utils import cuda_stream
 
 
 @pytest.mark.parametrize("enable", [False, True])
@@ -163,10 +163,9 @@ def test_captured_branch_stream_follows_platform():
     assert torch.equal(x, torch.ones_like(x))
     assert torch.equal(y, torch.full_like(y, 3))
     # Outside a capture the branch keeps the auxiliary stream on every platform.
-    with fork.scope(enable=True):
-        with fork.branch():
-            assert torch.cuda.current_stream() == aux
-            x.add_(1)
+    with fork.scope(enable=True), fork.branch():
+        assert torch.cuda.current_stream() == aux
+        x.add_(1)
     torch.cuda.synchronize()
     assert torch.equal(x, torch.full_like(x, 2))
 

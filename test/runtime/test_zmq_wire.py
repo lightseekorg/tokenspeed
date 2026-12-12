@@ -48,12 +48,12 @@ _ENCODER = MsgpackEncoder()
 
 
 def _make_request(rid: str = "r1", **overrides) -> TokenizedGenerateReqInput:
-    fields = dict(
-        rid=rid,
-        input_ids=[1, 2, 3],
-        sampling_params=SamplingParams(),
-        stream=True,
-    )
+    fields = {
+        "rid": rid,
+        "input_ids": [1, 2, 3],
+        "sampling_params": SamplingParams(),
+        "stream": True,
+    }
     fields.update(overrides)
     return TokenizedGenerateReqInput(**fields)
 

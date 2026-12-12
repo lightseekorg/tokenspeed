@@ -16,6 +16,7 @@ from tokenspeed.runtime.configs.model_config import (
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.layers.mlp import GatedMLP
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
+from tokenspeed.runtime.layers.quantization.modelopt_mixed import ModelOptMixedConfig
 from tokenspeed.runtime.models.minimax_m3 import (
     MiniMaxM3SparseForConditionalGeneration,
     MiniMaxM3SparseMoeBlock,
@@ -177,24 +178,24 @@ def _msa_model_config() -> SimpleNamespace:
 
 
 def _msa_server_args(**overrides) -> SimpleNamespace:
-    args = dict(
-        device="cuda",
-        kv_cache_dtype="fp8_e4m3",
-        kv_cache_quant_method="none",
-        speculative_algorithm=None,
-        speculative_num_draft_tokens=1,
-        spec_context_pad=0,
-        attention_backend="trtllm",
-        drafter_attention_backend=None,
-        max_num_seqs=16,
-        disaggregation_decode_extra_slots=0,
-        data_parallel_size=1,
-        attn_tp_size=4,
-        max_cudagraph_capture_size=16,
-        mapping=_tp4_mapping(),
-        chunked_prefill_size=8192,
-        disaggregation_mode="null",
-    )
+    args = {
+        "device": "cuda",
+        "kv_cache_dtype": "fp8_e4m3",
+        "kv_cache_quant_method": "none",
+        "speculative_algorithm": None,
+        "speculative_num_draft_tokens": 1,
+        "spec_context_pad": 0,
+        "attention_backend": "trtllm",
+        "drafter_attention_backend": None,
+        "max_num_seqs": 16,
+        "disaggregation_decode_extra_slots": 0,
+        "data_parallel_size": 1,
+        "attn_tp_size": 4,
+        "max_cudagraph_capture_size": 16,
+        "mapping": _tp4_mapping(),
+        "chunked_prefill_size": 8192,
+        "disaggregation_mode": "null",
+    }
     args.update(overrides)
     return SimpleNamespace(**args)
 
@@ -283,11 +284,7 @@ def test_minimax_m3_layers_open_on_the_previous_layers_layout(
     ]
 
 
-def _mixed_precision_config() -> "ModelOptMixedConfig":
-    from tokenspeed.runtime.layers.quantization.modelopt_mixed import (
-        ModelOptMixedConfig,
-    )
-
+def _mixed_precision_config() -> ModelOptMixedConfig:
     layers: dict = {}
     for i in range(4):
         for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):

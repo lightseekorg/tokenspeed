@@ -94,7 +94,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
 )
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
@@ -515,22 +515,22 @@ def test_window_attention_kernel_matches_reference():
     )
     sink[:real_heads] = torch.tensor([0.1, -0.3], device=device)
     backend = _window_backend(positions, field, history, block, rows)
-    kwargs = dict(
-        layer_id=0,
-        positions=positions,
-        request_indices=backend.meta.request_indices,
-        forward_mode=ForwardMode.DECODE,
-        index_q=None,
-        index_weights=None,
-        attn_sink=sink,
-        softmax_scale=dim**-0.5,
-        index_process_group=None,
-        swa_rope_cache=rotary.cos_sin_cache,
-        swa_norm_weight=None,
-        swa_norm_eps=config.rms_norm_eps,
-        fused_decode_groups=None,
-        key_rows=None,
-    )
+    kwargs = {
+        "layer_id": 0,
+        "positions": positions,
+        "request_indices": backend.meta.request_indices,
+        "forward_mode": ForwardMode.DECODE,
+        "index_q": None,
+        "index_weights": None,
+        "attn_sink": sink,
+        "softmax_scale": dim**-0.5,
+        "index_process_group": None,
+        "swa_rope_cache": rotary.cos_sin_cache,
+        "swa_norm_weight": None,
+        "swa_norm_eps": config.rms_norm_eps,
+        "fused_decode_groups": None,
+        "key_rows": None,
+    }
     actual = backend.forward_v41(q, swa, **kwargs)
     kv = backend._workspace(
         swa, positions, rotary.cos_sin_cache, None, config.rms_norm_eps
@@ -1513,16 +1513,16 @@ def test_tp1_ep2_draft_checkpoint_and_idle_schedule(monkeypatch, rank, mode):
     runner = Mock(spec=ModelRunner)
     runner.model, runner.mapping, runner.device = adapter, mapping, "cpu"
     runner.server_args = ServerArgs(model="unused", disaggregation_mode=mode)
-    kwargs = dict(
-        spec_num_tokens=6,
-        spec_num_steps=5,
-        draft_model_runner=runner,
-        attn_backend=None,
-        token_to_kv_pool=None,
-        runtime_states=None,
-        input_buffers=InputBuffers(3, 1024, 8, device="cpu"),
-        vocab_size=adapter.model.config.vocab_size,
-    )
+    kwargs = {
+        "spec_num_tokens": 6,
+        "spec_num_steps": 5,
+        "draft_model_runner": runner,
+        "attn_backend": None,
+        "token_to_kv_pool": None,
+        "runtime_states": None,
+        "input_buffers": InputBuffers(3, 1024, 8, device="cpu"),
+        "vocab_size": adapter.model.config.vocab_size,
+    }
     drafter = DeepseekV41DSpark(**kwargs)
     # Idle and active ranks must perform the same number of block forwards.
     assert drafter.idle_forward_global_num_tokens(
@@ -1721,10 +1721,12 @@ def _assert_adaptive_inputs_and_state(adapter):
     # The allocator publishes the layout for the reordered request rows.
     ctx = prepare([102, 101], [3, 1])
     drafter.prepare_verify_layout((3, 2), num_tokens=5)
-    with pytest.raises(RuntimeError, match="target failed"):
-        with drafter.target_forward_context(ctx):
-            assert ctx.decode_query_indptr.tolist() == [0, 3, 5]
-            raise RuntimeError("target failed")
+    with (
+        pytest.raises(RuntimeError, match="target failed"),
+        drafter.target_forward_context(ctx),
+    ):
+        assert ctx.decode_query_indptr.tolist() == [0, 3, 5]
+        raise RuntimeError("target failed")
     torch.testing.assert_close(ib.input_ids_buf[:12], original)
     torch.testing.assert_close(ib.ngram_hash_ids_buf[:12], original_hashes)
     torch.testing.assert_close(ib.ngram_token_mask_buf[:12], original_mask)

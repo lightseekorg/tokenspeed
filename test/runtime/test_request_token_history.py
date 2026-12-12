@@ -23,13 +23,6 @@ seeds are ``ts-control``'s (``HistoryRows``)."""
 
 import os
 import sys
-
-# CI Registration (parsed via AST, runtime no-op)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
 from types import SimpleNamespace
 
 import pytest
@@ -38,6 +31,12 @@ import torch
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.execution.types import RequestHistorySeeds
+
+# CI Registration (parsed via AST, runtime no-op)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 def test_seeds_must_be_aligned() -> None:

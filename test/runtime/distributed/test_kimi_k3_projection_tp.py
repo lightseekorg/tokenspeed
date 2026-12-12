@@ -71,16 +71,16 @@ def test_projection_settings_reject_invalid_configuration(
         validate_projection_settings,
     )
 
-    mapping_args = dict(
-        rank=0,
-        world_size=4,
-        attn_tp_size=1,
-        linear_attn_tp_size=1,
-        dense_tp_size=1,
-        moe_tp_size=1,
-        moe_ep_size=4,
-        pp_size=1,
-    )
+    mapping_args = {
+        "rank": 0,
+        "world_size": 4,
+        "attn_tp_size": 1,
+        "linear_attn_tp_size": 1,
+        "dense_tp_size": 1,
+        "moe_tp_size": 1,
+        "moe_ep_size": 4,
+        "pp_size": 1,
+    }
     mapping_args.update(mapping_overrides)
     mapping = Mapping(**mapping_args)
     with pytest.raises(ValueError, match=message):
@@ -151,7 +151,9 @@ def test_checkpoint_shards():
                         )
                 if kind == "kda":
                     start = 0
-                    for name, width in zip(("q", "k", "v", "g", "f_a", "b"), widths):
+                    for name, width in zip(
+                        ("q", "k", "v", "g", "f_a", "b"), widths, strict=True
+                    ):
                         module.weight.weight_loader(
                             module.weight, weight[start : start + width], name
                         )
@@ -176,7 +178,7 @@ def test_checkpoint_shards():
                                 weight[start : start + rows],
                                 scales[start // 128 : ceil_div(start + rows, 128)],
                             )
-                            for start, rows in zip(starts, widths)
+                            for start, rows in zip(starts, widths, strict=True)
                         ],
                         total_rows=module.output_size,
                     )
@@ -371,7 +373,9 @@ def _model_worker(rank, size, rendezvous, fp8_output):
             modules.append(module)
         if kind == "kda":
             for name, width in zip(
-                ("q", "k", "v", "g", "f_a", "b"), [proj] * 4 + [head_dim, heads]
+                ("q", "k", "v", "g", "f_a", "b"),
+                [proj] * 4 + [head_dim, heads],
+                strict=True,
             ):
                 weight = sparse_weight(width, hidden)
                 for module in modules:
@@ -408,7 +412,7 @@ def _model_worker(rank, size, rendezvous, fp8_output):
         capacity = 32 if fp8_output else 256
         prepare_dp_linear_communication(model, capacity, torch.bfloat16, AutoBackend())
 
-        def forward(module, x, ctx):
+        def forward(module, x, ctx, kind=kind):
             # MLA core attention is replaced only at its local computation
             # boundary; construction, Q-A/Q-B/norm/gate/O calls remain real.
             if kind == "mla":
@@ -502,7 +506,7 @@ def _model_worker(rank, size, rendezvous, fp8_output):
                     refreshed,
                     rtol=0,
                     atol=0,
-                    msg=lambda detail: (
+                    msg=lambda detail, kind=kind, gated=gated, counts=counts, index=index: (
                         f"{kind=}, {gated=}, {fp8_output=}, {counts=}, "
                         f"projection={index}: {detail}"
                     ),

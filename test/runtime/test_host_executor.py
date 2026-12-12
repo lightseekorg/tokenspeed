@@ -184,9 +184,11 @@ def _load_executor_module_without_triton(*, force_isolated=False):
 
         def __iter__(self):
             for group_index, (device_ids, host_ids) in enumerate(
-                zip(self.device_groups, self.host_groups)
+                zip(self.device_groups, self.host_groups, strict=True)
             ):
-                for d_id, h_id in zip(device_ids.tolist(), host_ids.tolist()):
+                for d_id, h_id in zip(
+                    device_ids.tolist(), host_ids.tolist(), strict=True
+                ):
                     yield (group_index, d_id, h_id)
 
         def __eq__(self, other: object) -> bool:
@@ -876,15 +878,17 @@ class TestGroupAwareWireTest:
                 self.dst_pages = [[5], [6]]
                 self.source_pinned = [True]
 
-        with patch.object(
-            executor_module.Cache, "WriteBackOp", WriteBackOp, create=True
+        with (
+            patch.object(
+                executor_module.Cache, "WriteBackOp", WriteBackOp, create=True
+            ),
+            pytest.raises(ValueError),
         ):
-            with pytest.raises((ValueError)):
-                executor.submit_write_backs(
-                    [WriteBackOp()],
-                    prerequisite_stream=prerequisite,
-                    fence_stream=object(),
-                )
+            executor.submit_write_backs(
+                [WriteBackOp()],
+                prerequisite_stream=prerequisite,
+                fence_stream=object(),
+            )
 
     def test_cache_operation_without_transfers_is_refused(self, subtests):
         # An op is acknowledged by its copy's completion event, so one with
@@ -1424,9 +1428,9 @@ class TestGroupAwareWireTest:
                 "transfer_cache_blocks",
                 side_effect=RuntimeError("layer launch failed"),
             ) as transfer,
+            pytest.raises((RuntimeError), match=("layer launch failed")),
         ):
-            with pytest.raises((RuntimeError), match=("layer launch failed")):
-                executor._start_loading([9], [(0, 2, 1)], prerequisite_stream=object())
+            executor._start_loading([9], [(0, 2, 1)], prerequisite_stream=object())
 
         assert (transfer.call_count) == (1)
         retirement.record.assert_called_once_with(executor.load_stream)
@@ -1476,7 +1480,7 @@ class TestGroupAwareWireTest:
                 side_effect=original_error,
             ),
         ):
-            with pytest.raises((RuntimeError)) as raised:
+            with pytest.raises(RuntimeError) as raised:
                 executor._start_loading([9], [(0, 2, 1)], prerequisite_stream=object())
 
             assert (raised.value) is (original_error)
@@ -1914,7 +1918,14 @@ class TestHostMemoryShareTest:
                 (2 * self.BLOCK_BYTES, self.BLOCK_BYTES),
             ):
 
-                def all_reduce(tensor, *, op, group):
+                def all_reduce(
+                    tensor,
+                    *,
+                    op,
+                    group,
+                    block_bytes=block_bytes,
+                    peer_block_bytes=peer_block_bytes,
+                ):
                     assert (op) is (torch.distributed.ReduceOp.MIN)
                     count = int(tensor.item())
                     tensor.fill_(min(count, count * block_bytes // peer_block_bytes))

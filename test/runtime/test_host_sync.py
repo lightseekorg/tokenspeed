@@ -29,7 +29,7 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -58,7 +58,7 @@ def test_error_mode_rejects_the_hidden_syncs_and_passes_the_async_forms(sync_deb
     flags = torch.ones(8, dtype=torch.bool, device="cuda")
     slots = torch.tensor([1, 3], device="cuda")
     torch.cuda.set_sync_debug_mode("error")
-    for name, fn in (
+    for _name, fn in (
         ("cpu", lambda: x.cpu()),
         ("tolist", lambda: x.tolist()),
         ("bool(any)", lambda: bool((x < 0).any())),
@@ -162,7 +162,9 @@ def test_host_to_device_refuses_device_tensors():
 def test_host_to_device_refuses_graph_capture():
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        with pytest.raises(RuntimeError, match="graph capture"):
-            with torch.cuda.graph(graph, stream=stream):
-                host_to_device([1, 2], dtype=torch.int32, device="cuda")
+    with (
+        torch.cuda.stream(stream),
+        pytest.raises(RuntimeError, match="graph capture"),
+        torch.cuda.graph(graph, stream=stream),
+    ):
+        host_to_device([1, 2], dtype=torch.int32, device="cuda")

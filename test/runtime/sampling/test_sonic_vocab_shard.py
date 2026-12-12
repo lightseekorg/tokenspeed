@@ -40,7 +40,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=60,
@@ -89,36 +89,39 @@ STEPS = 4
 
 # One request per sampling setting, each in its own slot.
 SETTINGS = (
-    dict(temperature=0.0),
-    dict(temperature=0.7),
-    dict(temperature=0.9, top_k=20),
-    dict(top_p=0.8),
-    dict(min_p=0.1),
-    dict(repetition_penalty=1.3, frequency_penalty=0.4, presence_penalty=0.2),
-    dict(temperature=0.8, logit_bias={str(t): 15.0 for t in (97, 9000, 17000, 30000)}),
+    {"temperature": 0.0},
+    {"temperature": 0.7},
+    {"temperature": 0.9, "top_k": 20},
+    {"top_p": 0.8},
+    {"min_p": 0.1},
+    {"repetition_penalty": 1.3, "frequency_penalty": 0.4, "presence_penalty": 0.2},
+    {
+        "temperature": 0.8,
+        "logit_bias": {str(t): 15.0 for t in (97, 9000, 17000, 30000)},
+    },
     # A grammar request: its mask (``_mask``) allows every third token.
-    dict(top_p=0.9, json_schema="{}"),
+    {"top_p": 0.9, "json_schema": "{}"},
 )
 BS = len(SETTINGS)
 GRAMMAR_REQUEST = 7
 
 
 def _config(**overrides) -> SamplingBackendConfig:
-    fields = dict(
-        synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
-        sampling_stream="batch",
-        logprob_order="torch",
-        enable_packed_verify=False,
-        max_bs=BS,
-        max_draft_tokens_per_req=N,
-        max_req_pool_size=POOL,
-        vocab_size=VOCAB,
-        device="cuda",
-        tp_group=tuple(range(RANKS)),
+    fields = {
+        "synthetic_acceptance_length": None,
+        "enable_speculative_sampling": False,
+        "sampling_stream": "batch",
+        "logprob_order": "torch",
+        "enable_packed_verify": False,
+        "max_bs": BS,
+        "max_draft_tokens_per_req": N,
+        "max_req_pool_size": POOL,
+        "vocab_size": VOCAB,
+        "device": "cuda",
+        "tp_group": tuple(range(RANKS)),
         # One process stands in for the group: nothing to broadcast.
-        enable_tp_sync=False,
-    )
+        "enable_tp_sync": False,
+    }
     fields.update(overrides)
     return SamplingBackendConfig(**fields)
 
@@ -368,9 +371,9 @@ def test_shards_need_tp_and_whole_row_readers_off() -> None:
     assert not sharded.supports_vocab_shard(torch.float16, SHARD, RANKS)
     assert not sharded.supports_vocab_shard(torch.bfloat16, SHARD, 2)
     for overrides in (
-        dict(tp_group=None),
-        dict(enable_output_logprobs=True),
-        dict(enable_nan_detection=True),
+        {"tp_group": None},
+        {"enable_output_logprobs": True},
+        {"enable_nan_detection": True},
     ):
         backend = SonicSamplingBackend(_config(**overrides))
         assert backend.vocab_shard_top_k() is None

@@ -18,13 +18,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
-from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
-
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.types import DpForwardMetadata
@@ -34,6 +27,13 @@ from tokenspeed.runtime.layers.attention.backends.paged.cache_group_geometry imp
 )
 from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
 
 FULL = "full_attention"
 

@@ -29,13 +29,13 @@ from tokenspeed_kernel.platform import current_platform
 if not current_platform().is_amd:
     pytest.skip("Dynamic MXFP4 activations are AMD-only", allow_module_level=True)
 
-from tokenspeed_kernel.ops.activation.triton import silu_and_mul  # noqa: E402
-from tokenspeed_kernel.ops.gemm.triton import triton_mm_mxfp4  # noqa: E402
-from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize  # noqa: E402
+from tokenspeed_kernel.ops.activation.triton import silu_and_mul
+from tokenspeed_kernel.ops.gemm.triton import triton_mm_mxfp4
+from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize
 
-from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod  # noqa: E402
-from tokenspeed.runtime.layers.linear import ReplicatedLinear  # noqa: E402
-from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config  # noqa: E402
+from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
+from tokenspeed.runtime.layers.linear import ReplicatedLinear
+from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 
 _HIDDEN = 2560
 _INTERMEDIATE = 320

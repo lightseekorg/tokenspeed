@@ -368,7 +368,7 @@ def run_prefill_case(*, rank, mapping, context, dtype):
     positions = torch.cat(
         [
             torch.arange(p, p + n, device=device)
-            for p, n in zip(prefix.tolist(), extend.tolist())
+            for p, n in zip(prefix.tolist(), extend.tolist(), strict=True)
         ]
     )
     request_ids = torch.repeat_interleave(

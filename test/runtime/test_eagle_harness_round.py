@@ -40,15 +40,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import pytest  # noqa: E402
-import tokenspeed_engine.scheduler as ts  # noqa: E402
-import torch  # noqa: E402
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
-from tokenspeed_kernel.ops.sampling.eagle_harness import (  # noqa: E402
+import pytest
+import tokenspeed_engine.scheduler as ts
+import torch
+from ci_system.ci_register import register_cuda_ci
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_device_chain_available,
 )
-from tokenspeed_kernel.platform import current_platform  # noqa: E402
-from transformers import LlamaConfig  # noqa: E402
+from tokenspeed_kernel.platform import current_platform
+from transformers import LlamaConfig
 
 register_cuda_ci(
     est_time=10,
@@ -561,7 +561,7 @@ def test_rounds_write_the_same_trees_however_their_streams_interleave(
             rounds.drafter.complete_round()
             trees[-1].append(rounds.verify_tree(slots))
     depths = set()
-    for timed_tree, ordered_tree in zip(*trees):
+    for timed_tree, ordered_tree in zip(*trees, strict=True):
         assert torch.equal(timed_tree, ordered_tree)
         depths.update(max(_depths(row[NODES:])) for row in ordered_tree)
     # The rounds stop at different depths, some at the last one.
@@ -767,7 +767,7 @@ def test_a_padded_batch_captures_the_depths_its_rounds_reach(tmp_path) -> None:
     root = str(tmp_path)
     _write_cost_data(root, chain=True)
     ladder = (2, 4, 6, 8)
-    floors = tuple(zip(ladder, (0, *ladder[:-1])))
+    floors = tuple(zip(ladder, (0, *ladder[:-1]), strict=True))
     shape = _chain(_CHAIN_TABLE, floors)
     replayed = _rounds(root, late=None, forward_cycles=0, shape=shape)
     eager = _rounds(root, late=None, forward_cycles=0, shape=shape)

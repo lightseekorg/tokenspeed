@@ -16,7 +16,6 @@ Usage:
 import os
 import sys
 from pathlib import Path
-from typing import List
 
 # Add test directory to path for importing CI system helpers.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -35,7 +34,7 @@ from ci_system.runtime_test_selection import CHANGED_PATHS_ENV
 
 
 def pretty_print_tests(
-    args, ci_tests: List[CIRegistry], skipped_tests: List[CIRegistry]
+    args, ci_tests: list[CIRegistry], skipped_tests: list[CIRegistry]
 ):
     """Print test information."""
     device = DEVICE_MAPPING[args.device]

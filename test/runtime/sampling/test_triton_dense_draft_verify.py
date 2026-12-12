@@ -48,8 +48,8 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 VOCAB, BS, THRESHOLD = 48, 128, 2.0
 _CHI2_MIN_P_VALUE = 1.0e-3
 ROUTES = {
-    "no_filter": dict(temperature=1.2, top_k=-1, top_p=1.0),
-    "top_k_top_p": dict(temperature=0.8, top_k=12, top_p=0.85),
+    "no_filter": {"temperature": 1.2, "top_k": -1, "top_p": 1.0},
+    "top_k_top_p": {"temperature": 0.8, "top_k": 12, "top_p": 0.85},
 }
 
 
@@ -193,7 +193,11 @@ def test_greedy_requests_accept_the_argmax_chain():
     n = 4
     generator = torch.Generator().manual_seed(1)
     params = [
-        dict(temperature=0.0, top_k=-1, top_p=1.0) if i % 2 else ROUTES["top_k_top_p"]
+        (
+            {"temperature": 0.0, "top_k": -1, "top_p": 1.0}
+            if i % 2
+            else ROUTES["top_k_top_p"]
+        )
         for i in range(BS)
     ]
     backend = _backend(n, params, "greedy", tree=False)

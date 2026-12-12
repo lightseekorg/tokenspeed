@@ -89,7 +89,7 @@ def _pages(blocks):
 
 def _check(metadata, blocks, ends, *, rank, degree, queries, block, causal=False):
     expected = []
-    for row, length in zip(blocks, ends):
+    for row, length in zip(blocks, ends, strict=True):
         owned = [b > 0 and (b - 1) % degree == rank for b in row for _ in range(128)]
         bounds = (
             [length] * queries

@@ -25,7 +25,7 @@ import sys
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from tokenspeed_kernel.numerics.torch.activation import torch_swiglu_oai
 from tokenspeed_kernel.platform import current_platform
 
@@ -38,7 +38,7 @@ from tokenspeed.runtime.layers.quantization.nvfp4 import Nvfp4Config
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 

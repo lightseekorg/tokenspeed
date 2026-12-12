@@ -31,6 +31,16 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.thirdparty.cuda import kimi3_latent_front
 from torch import nn
 
+from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
+from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution import forward_step
+from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.layers.moe.topk import TopKOutputFormat
+from tokenspeed.runtime.layers.moe.utils import All2AllBackend, MoeBackend
+from tokenspeed.runtime.models import kimi_k3
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
@@ -41,15 +51,6 @@ register_cuda_ci(
     disabled_on_runners_reason="the fused front and the CuTe DSL MegaMoE runner are NVIDIA-only",
 )
 
-from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
-from tokenspeed.runtime.distributed.mapping import Mapping
-from tokenspeed.runtime.execution import forward_step
-from tokenspeed.runtime.execution.context import ForwardContext
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
-from tokenspeed.runtime.layers.moe.topk import TopKOutputFormat
-from tokenspeed.runtime.layers.moe.utils import All2AllBackend, MoeBackend
-from tokenspeed.runtime.models import kimi_k3
 
 #: Largest row count the test drives through the block.
 MAX_ROWS = 32768

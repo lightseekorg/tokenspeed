@@ -44,8 +44,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
-from ci_system.worker_diagnostics import worker_diagnostics  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
+from ci_system.worker_diagnostics import worker_diagnostics
 
 register_cuda_ci(
     est_time=120,
@@ -165,7 +165,9 @@ def _run_worker(
             reduced = sum(
                 _project(attended, weight)
                 for attended, weight in zip(
-                    _all_gather(values["attended"]), _all_gather(values["output"])
+                    _all_gather(values["attended"]),
+                    _all_gather(values["output"]),
+                    strict=True,
                 )
             ).to(torch.bfloat16)
             columns = torch.cat(_all_gather(values["post_expert"]))
@@ -184,7 +186,7 @@ def _run_worker(
             phase(f"eager_projections_and_reference rows={rows}")
             values = operands(rows, seed)
             for got, want in zip(
-                layer_projections(rows, values), expected(rows, values)
+                layer_projections(rows, values), expected(rows, values), strict=True
             ):
                 torch.testing.assert_close(got, want, atol=0, rtol=0)
 
@@ -212,7 +214,7 @@ def _run_worker(
         phase("graph_replay")
         graph.replay()
         phase("replay_reference_and_comparison")
-        for got, want in zip(outputs, expected(rows, second)):
+        for got, want in zip(outputs, expected(rows, second), strict=True):
             torch.testing.assert_close(got, want, atol=0, rtol=0)
         # A live graph holding NCCL work blocks the process group's teardown.
         phase("graph_reset")

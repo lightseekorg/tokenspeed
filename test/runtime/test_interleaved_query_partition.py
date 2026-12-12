@@ -28,7 +28,7 @@ from tokenspeed.runtime.layers.attention import query_partition as implementatio
 from tokenspeed.runtime.layers.attention.query_partition import InterleavedQueryPlan
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
@@ -66,7 +66,7 @@ def test_gather_restores_rows_and_lengths_including_empty_ranks(
         plan = InterleavedQueryPlan(total_rows=total, rank=rank, size=size)
         calls = []
 
-        def gather(output, value, group, backend):
+        def gather(output, value, group, backend, *, calls=calls, plan=plan):
             assert group == tuple(range(size))
             assert backend is None
             assert value.shape[1] * value.element_size() % 16 == 0

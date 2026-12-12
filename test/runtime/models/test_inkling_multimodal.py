@@ -26,7 +26,7 @@ import sys
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 
 # Add project root directory to path for importing test.* helpers.
 sys.path.insert(
@@ -39,13 +39,13 @@ sys.path.insert(
     0,
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
 )
-from test.runtime.models.inkling_fixtures import (  # noqa: E402
+from test.runtime.models.inkling_fixtures import (
     INKLING_BF16,
     load_inkling_config,
     truncation_hf_overrides,
 )
 
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=120,
@@ -81,7 +81,9 @@ def _naive_hmlp_forward(encoder, x: torch.Tensor) -> torch.Tensor:
         )
 
     num_patches = x.shape[0]
-    for i, (start, end) in enumerate(zip(encoder.scales[:-1], encoder.scales[1:])):
+    for i, (start, end) in enumerate(
+        zip(encoder.scales[:-1], encoder.scales[1:], strict=True)
+    ):
         t_fold, hw_fold = end[0] // start[0], end[1] // start[1]
         if t_fold > 1 or hw_fold > 1:
             x = fold(x, t_fold, hw_fold)
@@ -162,7 +164,7 @@ class TestInklingMultimodalConfig:
         assert (default.audio_config.dmel_min_value) == (-7.0)
         assert (default.audio_config.audio_rms_norm_floor) == (0.01)
         # Transport placeholder IDs must remain valid unsigned token IDs.
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             InklingMMConfig(image_placeholder_token_id=-1)
 
     def test_mrope_is_noop_for_tml(self):

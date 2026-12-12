@@ -40,7 +40,7 @@ from tokenspeed_kernel.ops.communication.fabric import (
 from tokenspeed.runtime.models.engram_group_store import serve_engram_group_store
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=90,

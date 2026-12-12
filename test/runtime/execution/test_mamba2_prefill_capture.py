@@ -31,7 +31,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
@@ -223,24 +223,24 @@ def test_outer_graph_replays_mamba2_lengths_pages_and_states(batch_size):
         conv,
         states,
     )
-    kwargs = dict(
-        conv_weights=torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    kwargs = {
+        "conv_weights": torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
         * 0.1,
-        bias=None,
-        activation="silu",
-        key_dim=key_dim,
-        value_dim=value_dim,
-        attention_tp_size=1,
-        head_k_dim=D_STATE,
-        head_v_dim=HEAD_DIM,
-        a=torch.randn(bucket, HEADS, device="cuda", dtype=torch.bfloat16),
-        b=None,
-        D=torch.rand(HEADS, device="cuda"),
-        A_log=torch.log(torch.arange(1, HEADS + 1, device="cuda").float()),
-        dt_bias=torch.rand(HEADS, device="cuda") - 4,
-        layer_id=0,
-        seq_len=bucket,
-    )
+        "bias": None,
+        "activation": "silu",
+        "key_dim": key_dim,
+        "value_dim": value_dim,
+        "attention_tp_size": 1,
+        "head_k_dim": D_STATE,
+        "head_v_dim": HEAD_DIM,
+        "a": torch.randn(bucket, HEADS, device="cuda", dtype=torch.bfloat16),
+        "b": None,
+        "D": torch.rand(HEADS, device="cuda"),
+        "A_log": torch.log(torch.arange(1, HEADS + 1, device="cuda").float()),
+        "dt_bias": torch.rand(HEADS, device="cuda") - 4,
+        "layer_id": 0,
+        "seq_len": bucket,
+    }
 
     def forward():
         out = backend.forward_extend(
@@ -323,7 +323,7 @@ def test_outer_graph_replays_mamba2_lengths_pages_and_states(batch_size):
         "state_out": fixed.state_out_blocks_by_group["state"],
     }
     addresses = {name: tensor.data_ptr() for name, tensor in retained.items()}
-    tolerance = dict(rtol=0, atol=0)
+    tolerance = {"rtol": 0, "atol": 0}
     for index, (lengths, prefixes) in enumerate(cases * 2):
         tokens = sum(lengths)
         source = live(lengths, prefixes, 2 + index % 2)

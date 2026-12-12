@@ -35,13 +35,13 @@ MAX_FUSED = 2048
 
 
 def _manager(monkeypatch, quantization: str, **switches) -> CommManager:
-    settings = dict(
-        enable_allreduce_fusion=True,
-        comm_fusion_max_num_tokens=MAX_FUSED,
-        allreduce_quantization=quantization,
-        layer_boundary_norm="fused",
-        moe_combine_order="rank",
-    )
+    settings = {
+        "enable_allreduce_fusion": True,
+        "comm_fusion_max_num_tokens": MAX_FUSED,
+        "allreduce_quantization": quantization,
+        "layer_boundary_norm": "fused",
+        "moe_combine_order": "rank",
+    }
     settings.update(switches)
     for key, value in settings.items():
         monkeypatch.setitem(global_server_args_dict, key, value)
@@ -93,7 +93,7 @@ def test_vetoes_of_the_fusion_apply_to_quantized_rows(monkeypatch, switch):
     not current_platform().is_cdna4, reason="the option is accepted on gfx950"
 )
 def test_server_args_need_the_fusion():
-    tp4 = dict(model="x", world_size=4, attn_tp_size=4)
+    tp4 = {"model": "x", "world_size": 4, "attn_tp_size": 4}
     args = ServerArgs(**tp4, allreduce_quantization="int8")
     assert args.enable_allreduce_fusion
     assert args.allreduce_quantization == "int8"

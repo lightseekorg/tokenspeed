@@ -10,24 +10,17 @@ helper-level resolution and the AttentionBuild fields the real builder exports
 for L3 namespacing.
 """
 
-import os
-import sys
-
-import pytest
-
-# CI Registration (parsed via AST, runtime no-op)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
 import argparse
 import json
+import os
 import pickle
+import sys
 import tempfile
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest import mock
 
+import pytest
 import torch
 from tokenspeed_kernel.platform import current_platform
 
@@ -44,6 +37,12 @@ from tokenspeed.runtime.layers.attention.registry import (
     _get_default_backend_name,
 )
 from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
+
+# CI Registration (parsed via AST, runtime no-op)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 class TestAttentionBackendChoices:
@@ -555,7 +554,7 @@ class TestCacheBackendIdentity:
                     (f"msa:{target_dense or 'mha'}", f"msa:{draft_dense or 'mha'}")
                 )
 
-    _LLAMA_CONFIG = {
+    _LLAMA_CONFIG: ClassVar[dict[str, object]] = {
         "model_type": "llama",
         "architectures": ["LlamaForCausalLM"],
         "dtype": "bfloat16",
@@ -569,7 +568,7 @@ class TestCacheBackendIdentity:
         "max_position_embeddings": 512,
     }
 
-    _MINIMAX_M3_CONFIG = {
+    _MINIMAX_M3_CONFIG: ClassVar[dict[str, object]] = {
         "model_type": "minimax_m3_vl",
         "architectures": ["MiniMaxM3SparseForConditionalGeneration"],
         "dtype": "bfloat16",

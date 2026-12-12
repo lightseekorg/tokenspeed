@@ -37,7 +37,7 @@ def test_attention_declares_visibility_and_leaves_storage_to_the_plan():
     assert sliding.sliding_window_size == 63
     for layer in (full, sliding):
         try:
-            layer.group_id
+            _ = layer.group_id
         except RuntimeError as exc:
             assert "no cache group bound" in str(exc)
         else:

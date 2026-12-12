@@ -29,7 +29,7 @@ import sys
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(REPO_ROOT, "python"))
 
-from tokenspeed.cli._logo import (
+from tokenspeed.cli._logo import (  # noqa: E402
     _RESET,
     _SPEED_STYLE,
     _TOKEN_STYLE,
@@ -39,7 +39,7 @@ from tokenspeed.cli._logo import (
 
 
 class _TTYBuffer(io.StringIO):
-    def isatty(self) -> bool:  # noqa: D401 - trivial
+    def isatty(self) -> bool:
         return True
 
 

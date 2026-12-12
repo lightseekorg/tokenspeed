@@ -40,9 +40,9 @@ from dataclasses import dataclass
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-import pytest
-import torch
-from ci_system.ci_register import register_cuda_ci
+import pytest  # noqa: E402
+import torch  # noqa: E402
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 ts = pytest.importorskip("tokenspeed_engine.scheduler")
 
@@ -50,7 +50,7 @@ from test.runtime.conftest import (  # noqa: E402
     KIMI_STATE_GROUPS,
     requires_cuda,
 )
-from test.runtime.kda_torch_reference import kda_logical_conv
+from test.runtime.kda_torch_reference import kda_logical_conv  # noqa: E402
 from test.runtime.scheduler_driver import make_extend_result_event  # noqa: E402
 from test.runtime.test_kimi_k3_kda import (  # noqa: E402
     _LOWER_BOUND,
@@ -279,7 +279,7 @@ class _ScheduledKDA:
 
         outputs = {}
         states = {}
-        for layer, group in zip(_LAYERS, KIMI_STATE_GROUPS, strict=True):
+        for layer, _group in zip(_LAYERS, KIMI_STATE_GROUPS, strict=True):
             stream = streams[layer]
             inputs = (
                 layer,

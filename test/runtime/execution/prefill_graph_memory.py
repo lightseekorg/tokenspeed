@@ -38,7 +38,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from test.runtime.execution.breakable_graph_memory import (  # noqa: E402
+from test.runtime.execution.breakable_graph_memory import (
     EmptyPool,
     NoAttention,
     ToyModel,
@@ -47,17 +47,17 @@ from test.runtime.execution.breakable_graph_memory import (  # noqa: E402
     prefill_config,
 )
 
-from tokenspeed.runtime.execution.breakable_cuda_graph import (  # noqa: E402
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     active_forward,
     break_point,
 )
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
-from tokenspeed.runtime.execution.input_buffer import InputBuffers  # noqa: E402
-from tokenspeed.runtime.execution.memory_delta import (  # noqa: E402
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.input_buffer import InputBuffers
+from tokenspeed.runtime.execution.memory_delta import (
     NULL_MEMORY_DELTA_OBSERVER,
 )
-from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
     TorchMemorySaverAdapter,
 )
 
@@ -163,9 +163,9 @@ def eagle(saver, *, split):
         )
         prepare = capture.prepare_batch
 
-        def prepare_batch(tokens, bs):
+        def prepare_batch(tokens, bs, _prepare=prepare):
             with saver.named_region("attention_state"):
-                prepare(tokens, bs)
+                _prepare(tokens, bs)
 
         capture = replace(
             capture, memory_saver_adapter=saver, prepare_batch=prepare_batch
@@ -177,12 +177,12 @@ def eagle(saver, *, split):
             old_graphs.append(drafter._kv_tile.graph)
         old_graphs.extend(drafter._decode_steps_graphs.values())
 
-        def run(cycle):
+        def run(cycle, _width=width):
             with saver.named_region("attention_state"):
                 backend.cache.zero_()
                 model.fold.fill_(cycle + 1)
                 inputs = _inputs([5, 3], torch.Generator().manual_seed(10 + cycle))
-                hidden = torch.nn.functional.pad(inputs[2], (0, width - WIDTH))
+                hidden = torch.nn.functional.pad(inputs[2], (0, _width - WIDTH))
                 window, _ = _round(
                     drafter,
                     backend,

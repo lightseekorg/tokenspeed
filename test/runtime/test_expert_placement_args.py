@@ -41,12 +41,12 @@ from tokenspeed.runtime.utils.server_args import (
 
 def test_placement_is_requested_only_when_it_changes_routing():
     def args(**kw):
-        base = dict(
-            ep_num_redundant_experts=0,
-            init_expert_location="trivial",
-            expert_distribution_recorder_mode=None,
-            enable_eplb=False,
-        )
+        base = {
+            "ep_num_redundant_experts": 0,
+            "init_expert_location": "trivial",
+            "expert_distribution_recorder_mode": None,
+            "enable_eplb": False,
+        }
         base.update(kw)
         return SimpleNamespace(**base)
 
@@ -58,7 +58,7 @@ def test_placement_is_requested_only_when_it_changes_routing():
 
 
 def test_dispatch_algorithm_vocabulary_is_defined_once():
-    assert STATIC_EP_DISPATCH_ALGORITHMS <= set(EP_DISPATCH_ALGORITHMS)
+    assert set(EP_DISPATCH_ALGORITHMS) >= STATIC_EP_DISPATCH_ALGORITHMS
     assert has_zero_expert("static_with_zero_expert")
     assert has_zero_expert("dynamic_with_zero_expert")
     assert not has_zero_expert("static") and not has_zero_expert("fake")
@@ -73,7 +73,7 @@ class TestServerArgsPlacementValidation:
         assert not expert_placement_requested(args)
 
     def test_placement_requires_an_explicit_dispatch_algorithm(self):
-        ep = dict(attn_tp_size=2, ep_size=2)
+        ep = {"attn_tp_size": 2, "ep_size": 2}
         with pytest.raises(ValueError, match="--ep-dispatch-algorithm is required"):
             ServerArgs(model="x", ep_num_redundant_experts=8, **ep)
         with pytest.raises(ValueError, match="--ep-dispatch-algorithm is required"):
@@ -115,7 +115,7 @@ class TestServerArgsPlacementValidation:
             ServerArgs(model="x", ep_dispatch_algorithm="static")
 
     def test_online_rebalancing_validates_required_options_and_chunk_size(self):
-        ep = dict(attn_tp_size=2, ep_size=2)
+        ep = {"attn_tp_size": 2, "ep_size": 2}
         full = dict(
             enable_eplb=True,
             expert_distribution_recorder_mode="stat",
@@ -212,7 +212,7 @@ class TestServerArgsPlacementValidation:
         }
 
     def test_rl_bitwise_refuses_random_replica_choice(self):
-        ep = dict(attn_tp_size=2, ep_size=2)
+        ep = {"attn_tp_size": 2, "ep_size": 2}
         with pytest.raises(ValueError, match="deterministic expert placement"):
             ServerArgs(
                 model="x",

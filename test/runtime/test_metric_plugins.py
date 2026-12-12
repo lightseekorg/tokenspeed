@@ -29,7 +29,7 @@ from types import ModuleType
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -74,15 +74,16 @@ def test_registration_stores_callbacks_without_creating_resources(monkeypatch):
 def test_failed_plugin_removes_registration_and_restores_override(registry):
     from tokenspeed.runtime.plugins.registry import recording
 
-    original_validate = lambda config: config
+    def original_validate(config):
+        return config
+
     _register(registry, "existing", override=False, validate=original_validate)
     original = registry.get_metric_reporter("existing")
-    with pytest.raises(RuntimeError, match="plugin failed"):
-        with recording() as record:
-            _register(registry, "existing", override=True, validate=dict)
-            _register(registry, "new", override=False, validate=dict)
-            assert record.names == {"metric reporter": ["existing", "new"]}
-            raise RuntimeError("plugin failed")
+    with pytest.raises(RuntimeError, match="plugin failed"), recording() as record:
+        _register(registry, "existing", override=True, validate=dict)
+        _register(registry, "new", override=False, validate=dict)
+        assert record.names == {"metric reporter": ["existing", "new"]}
+        raise RuntimeError("plugin failed")
     assert registry.get_metric_reporter("existing") is original
     with pytest.raises(ValueError, match="Unknown metric reporter"):
         registry.get_metric_reporter("new")

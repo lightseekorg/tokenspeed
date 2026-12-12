@@ -41,7 +41,12 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 class TestKVOffloadArgsTest:
     def setup_method(self):
-        self.options = dict(layers=[1, 3], hot_tokens=4096, host_gb=1.5, overlap=True)
+        self.options = {
+            "layers": [1, 3],
+            "hot_tokens": 4096,
+            "host_gb": 1.5,
+            "overlap": True,
+        }
 
     def args(self, options, *, overrides="{}"):
         parser = argparse.ArgumentParser()
@@ -80,20 +85,22 @@ class TestKVOffloadArgsTest:
         self, subtests
     ):
         for override in (
-            dict(retraction_snapshot_host_gb=1),
-            dict(retraction_snapshot_ratio=0.5),
-            dict(retraction_snapshot_max_requests=2),
-            dict(debug_force_retraction_interval=1),
+            {"retraction_snapshot_host_gb": 1},
+            {"retraction_snapshot_ratio": 0.5},
+            {"retraction_snapshot_max_requests": 2},
+            {"debug_force_retraction_interval": 1},
         ):
-            with subtests.test(override=override):
-                with pytest.raises((ValueError), match=("KV offloading")):
-                    ServerArgs(
-                        model="x",
-                        disaggregation_mode="decode",
-                        enable_kvstore=False,
-                        kv_offload_config=self.options,
-                        **override,
-                    )
+            with (
+                subtests.test(override=override),
+                pytest.raises((ValueError), match=("KV offloading")),
+            ):
+                ServerArgs(
+                    model="x",
+                    disaggregation_mode="decode",
+                    enable_kvstore=False,
+                    kv_offload_config=self.options,
+                    **override,
+                )
 
         args = ServerArgs(
             model="x",
@@ -123,7 +130,7 @@ class TestKVOffloadArgsTest:
         }.items():
             invalid.extend(json.dumps(dict(self.options, **{field: v})) for v in values)
         for config in invalid:
-            with subtests.test(config=config), pytest.raises((ValueError)):
+            with subtests.test(config=config), pytest.raises(ValueError):
                 self.args(config)
 
     def test_legacy_source_never_overrides_runtime_configuration(self, subtests):

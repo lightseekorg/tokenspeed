@@ -49,17 +49,17 @@ def _plan_kwargs(monkeypatch, **layer_kwargs) -> dict:
     monkeypatch.setattr(expert_module, "create_layer_weights", lambda *a, **k: None)
     monkeypatch.setitem(global_server_args_dict, "moe_mxfp4_fp8_activation", False)
     monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
-    kwargs = dict(
-        top_k=2,
-        num_experts=8,
-        hidden_size=2880,
-        intermediate_size=128,
-        quant_config=Mxfp4Config(
+    kwargs = {
+        "top_k": 2,
+        "num_experts": 8,
+        "hidden_size": 2880,
+        "intermediate_size": 128,
+        "quant_config": Mxfp4Config(
             ignored_layers=[], is_checkpoint_mxfp4_serialized=True
         ),
-        layer_index=0,
-        prefix="model.layers.0.mlp",
-    )
+        "layer_index": 0,
+        "prefix": "model.layers.0.mlp",
+    }
     kwargs.update(layer_kwargs)
     MoELayer(**kwargs)
     assert len(plans) == 1
@@ -73,15 +73,18 @@ def test_hidden_width_is_a_plan_trait(monkeypatch):
 @pytest.mark.parametrize(
     "layer, form",
     [
-        (dict(activation="swiglu", swiglu_limit=10.0), "standard"),
-        (dict(activation="swiglu", activation_alpha=1.0, swiglu_beta=0.0), "standard"),
+        ({"activation": "swiglu", "swiglu_limit": 10.0}, "standard"),
+        (
+            {"activation": "swiglu", "activation_alpha": 1.0, "swiglu_beta": 0.0},
+            "standard",
+        ),
         # gpt-oss / MiniMax-M3: silu(alpha * gate) * (up + 1).
         (
-            dict(activation="swiglu", activation_alpha=1.702, swiglu_beta=1.0),
+            {"activation": "swiglu", "activation_alpha": 1.702, "swiglu_beta": 1.0},
             "generalized",
         ),
-        (dict(activation="swiglu", swiglu_beta=1.0), "generalized"),
-        (dict(activation="silu"), None),
+        ({"activation": "swiglu", "swiglu_beta": 1.0}, "generalized"),
+        ({"activation": "silu"}, None),
     ],
 )
 def test_swiglu_form_follows_alpha_and_beta(monkeypatch, layer, form):
@@ -98,9 +101,9 @@ def test_zero_experts_declare_repeated_expert_ids(monkeypatch):
 @pytest.mark.parametrize(
     "layer, clamped",
     [
-        (dict(activation="swiglu", swiglu_limit=10.0), True),
-        (dict(activation="swiglu"), False),
-        (dict(activation="silu"), False),
+        ({"activation": "swiglu", "swiglu_limit": 10.0}, True),
+        ({"activation": "swiglu"}, False),
+        ({"activation": "silu"}, False),
     ],
 )
 def test_activation_clamped_follows_the_swiglu_limit(monkeypatch, layer, clamped):

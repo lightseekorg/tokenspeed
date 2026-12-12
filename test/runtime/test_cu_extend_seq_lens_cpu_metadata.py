@@ -33,19 +33,20 @@ from __future__ import annotations
 import os
 import sys
 
-_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, _TEST_DIR)
-sys.path.insert(0, os.path.dirname(_TEST_DIR))
-
 import pytest
 import torch
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     _build_cu_extend_seq_lens_cpu,
 )
+
+_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _TEST_DIR)
+sys.path.insert(0, os.path.dirname(_TEST_DIR))
+
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 
 def test_prefix_sum_matches_query_start_loc_contents() -> None:

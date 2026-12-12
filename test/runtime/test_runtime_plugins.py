@@ -20,18 +20,12 @@
 
 """Runtime plugin discovery and the registries it opens."""
 
+import json
 import os
 import sys
-
-# CI Registration (parsed via AST, runtime no-op)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
-import json
 from importlib import util
 from types import ModuleType, SimpleNamespace
+from typing import ClassVar
 from unittest.mock import Mock
 
 import pytest
@@ -54,20 +48,26 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecip
 from tokenspeed.runtime.plugins import registry
 from tokenspeed.runtime.utils import hf_transformers_utils
 
+# CI Registration (parsed via AST, runtime no-op)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
 
 def _profile(**overrides) -> ModelProfile:
-    fields = dict(
-        configure_attention=configure_mla_attention,
-        create_attention_config=None,
-        cache_family="fixture_family",
-        linear_attention="fixture_linear",
-        default_attention_backend="mla",
-        request_token_history=True,
-        is_multimodal=False,
-        tokenizer_kwargs={"fix_mistral_regex": True},
-        attention_instances_per_layer=1,
-        numerics_envelopes=frozenset({"auto"}),
-    )
+    fields = {
+        "configure_attention": configure_mla_attention,
+        "create_attention_config": None,
+        "cache_family": "fixture_family",
+        "linear_attention": "fixture_linear",
+        "default_attention_backend": "mla",
+        "request_token_history": True,
+        "is_multimodal": False,
+        "tokenizer_kwargs": {"fix_mistral_regex": True},
+        "attention_instances_per_layer": 1,
+        "numerics_envelopes": frozenset({"auto"}),
+    }
     fields.update(overrides)
     return ModelProfile(**fields)
 
@@ -121,7 +121,7 @@ def test_plugin_multimodal_config_is_retained(isolated, tmp_path):
 
 
 class _Dist:
-    metadata = {"Name": "fixture-plugin"}
+    metadata: ClassVar[dict[str, str]] = {"Name": "fixture-plugin"}
     version = "1.2.3"
 
 
@@ -241,7 +241,7 @@ def test_model_numerics_use_the_registered_profile(
         with pytest.raises(
             ModuleNotFoundError, match="missing_model_execution_dependency_for_test"
         ):
-            registry.registered_model("FixtureForCausalLM").cls
+            _ = registry.registered_model("FixtureForCausalLM").cls
 
 
 def test_loader_registers_once_and_reports(monkeypatch, isolated) -> None:
@@ -600,10 +600,9 @@ def test_register_drafter_default_collides_with_in_tree() -> None:
 
 
 def test_drafter_registration_unwinds_with_the_recording() -> None:
-    with pytest.raises(RuntimeError, match="boom"):
-        with registry.recording():
-            registry.register_drafter("FIXTURE_SPEC", _FixtureDrafter)
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError, match="boom"), registry.recording():
+        registry.register_drafter("FIXTURE_SPEC", _FixtureDrafter)
+        raise RuntimeError("boom")
     assert "FIXTURE_SPEC" not in drafter.registered_drafter_algorithms()
 
 
@@ -627,15 +626,14 @@ def test_drafter_override_rollback_restores_the_prior_entry() -> None:
         "FIXTURE_SPEC", _FixtureDrafter, defaults_to_base_checkpoint=False
     )
     try:
-        with pytest.raises(RuntimeError, match="boom"):
-            with registry.recording():
-                registry.register_drafter(
-                    "FIXTURE_SPEC",
-                    _SecondDrafter,
-                    defaults_to_base_checkpoint=True,
-                    override=True,
-                )
-                raise RuntimeError("boom")
+        with pytest.raises(RuntimeError, match="boom"), registry.recording():
+            registry.register_drafter(
+                "FIXTURE_SPEC",
+                _SecondDrafter,
+                defaults_to_base_checkpoint=True,
+                override=True,
+            )
+            raise RuntimeError("boom")
         entries = drafter._PLUGIN_DRAFTERS["FIXTURE_SPEC"]
         assert entries.default is _FixtureDrafter
         assert entries.defaults_to_base_checkpoint is False
@@ -660,13 +658,12 @@ def test_register_config_rolls_back_the_autoconfig_mirror(isolated) -> None:
         model_type = "fixture_rollback_type"
 
     try:
-        with pytest.raises(RuntimeError, match="boom"):
-            with registry.recording():
-                registry.register_config(
-                    _RollbackConfig, model_type="fixture_rollback_type"
-                )
-                assert "fixture_rollback_type" in CONFIG_MAPPING._extra_content
-                raise RuntimeError("boom")
+        with pytest.raises(RuntimeError, match="boom"), registry.recording():
+            registry.register_config(
+                _RollbackConfig, model_type="fixture_rollback_type"
+            )
+            assert "fixture_rollback_type" in CONFIG_MAPPING._extra_content
+            raise RuntimeError("boom")
         assert "fixture_rollback_type" not in CONFIG_MAPPING._extra_content
     finally:
         CONFIG_MAPPING._extra_content.pop("fixture_rollback_type", None)
@@ -752,13 +749,10 @@ def test_autoconfig_mirror_honours_override_of_a_shipped_type(isolated) -> None:
         pass
 
     try:
-        with pytest.raises(RuntimeError, match="boom"):
-            with registry.recording():
-                registry.register_config(
-                    _LlamaOverride, model_type="llama", override=True
-                )
-                assert CONFIG_MAPPING["llama"] is _LlamaOverride
-                raise RuntimeError("boom")
+        with pytest.raises(RuntimeError, match="boom"), registry.recording():
+            registry.register_config(_LlamaOverride, model_type="llama", override=True)
+            assert CONFIG_MAPPING["llama"] is _LlamaOverride
+            raise RuntimeError("boom")
         assert CONFIG_MAPPING["llama"] is LlamaConfig
     finally:
         CONFIG_MAPPING._extra_content.pop("llama", None)
@@ -796,16 +790,16 @@ def test_profiled_linear_attention_without_linear_layers_is_rejected() -> None:
 
 
 def test_attention_instances_per_layer_has_no_fallback() -> None:
-    fields = dict(
-        configure_attention=configure_mla_attention,
-        create_attention_config=None,
-        cache_family="fixture_family",
-        linear_attention=None,
-        default_attention_backend=None,
-        request_token_history=False,
-        is_multimodal=False,
-        tokenizer_kwargs={},
-    )
+    fields = {
+        "configure_attention": configure_mla_attention,
+        "create_attention_config": None,
+        "cache_family": "fixture_family",
+        "linear_attention": None,
+        "default_attention_backend": None,
+        "request_token_history": False,
+        "is_multimodal": False,
+        "tokenizer_kwargs": {},
+    }
     with pytest.raises(TypeError, match="attention_instances_per_layer"):
         ModelProfile(**fields, numerics_envelopes=frozenset({"auto"}))
 
@@ -981,15 +975,17 @@ def test_named_trace_context_provider_and_registration_rollback():
     def generate_context(rid):
         return ("a" * 32, None) if rid == "ordinary-request" else None
 
-    with pytest.raises(RuntimeError, match="rollback provider"):
-        with registry.recording():
+    with (
+        pytest.raises(RuntimeError, match="rollback provider"),
+        registry.recording(),
+    ):
+        registry.register_trace_provider("test-root-trace", generate_context)
+        provider = registry.get_trace_provider("test-root-trace")
+        assert provider("ordinary-request") == ("a" * 32, None)
+        assert provider("other") is None
+        with pytest.raises(ValueError, match="already registered"):
             registry.register_trace_provider("test-root-trace", generate_context)
-            provider = registry.get_trace_provider("test-root-trace")
-            assert provider("ordinary-request") == ("a" * 32, None)
-            assert provider("other") is None
-            with pytest.raises(ValueError, match="already registered"):
-                registry.register_trace_provider("test-root-trace", generate_context)
-            raise RuntimeError("rollback provider")
+        raise RuntimeError("rollback provider")
     with pytest.raises(ValueError, match="Unknown trace provider"):
         registry.get_trace_provider("test-root-trace")
 
@@ -1016,31 +1012,33 @@ def test_post_model_init_hook_snapshot_order_and_rollback():
     calls = []
     before = registry.get_post_model_init_hooks()
 
-    with pytest.raises(RuntimeError, match="undo hooks"):
-        with registry.recording() as record:
-            registry.register_post_model_init_hook(
-                "test.z", lambda context: calls.append("z")
-            )
-            registry.register_post_model_init_hook(
-                "test.a", lambda context: calls.append("a")
-            )
-            snapshot = registry.get_post_model_init_hooks()
-            registry.register_post_model_init_hook(
-                "test.m", lambda context: calls.append("m")
-            )
-            for hook in snapshot:
-                if hook not in before:
-                    hook(None)
-            assert calls == ["a", "z"]
-            calls.clear()
-            for hook in registry.get_post_model_init_hooks():
-                if hook not in before:
-                    hook(None)
-            assert calls == ["a", "m", "z"]
-            assert record.names["post_model_init"] == ["test.z", "test.a", "test.m"]
-            with pytest.raises(ValueError, match="already registered"):
-                registry.register_post_model_init_hook("test.a", lambda context: None)
-            raise RuntimeError("undo hooks")
+    with (
+        pytest.raises(RuntimeError, match="undo hooks"),
+        registry.recording() as record,
+    ):
+        registry.register_post_model_init_hook(
+            "test.z", lambda context: calls.append("z")
+        )
+        registry.register_post_model_init_hook(
+            "test.a", lambda context: calls.append("a")
+        )
+        snapshot = registry.get_post_model_init_hooks()
+        registry.register_post_model_init_hook(
+            "test.m", lambda context: calls.append("m")
+        )
+        for hook in snapshot:
+            if hook not in before:
+                hook(None)
+        assert calls == ["a", "z"]
+        calls.clear()
+        for hook in registry.get_post_model_init_hooks():
+            if hook not in before:
+                hook(None)
+        assert calls == ["a", "m", "z"]
+        assert record.names["post_model_init"] == ["test.z", "test.a", "test.m"]
+        with pytest.raises(ValueError, match="already registered"):
+            registry.register_post_model_init_hook("test.a", lambda context: None)
+        raise RuntimeError("undo hooks")
     assert registry.get_post_model_init_hooks() == before
 
 

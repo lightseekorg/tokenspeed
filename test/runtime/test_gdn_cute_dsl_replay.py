@@ -36,7 +36,7 @@ from tokenspeed_kernel.registry import KernelRegistry
 _TEST_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_TEST_DIR))
 sys.path.insert(0, str(_TEST_DIR.parent))
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(
     est_time=45,
@@ -49,18 +49,22 @@ if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
     pytest.skip("CuTe GDN requires NVIDIA SM90+", allow_module_level=True)
 pytest.importorskip("cutlass")
 
-from test.runtime.cache_pool_test_utils import one_group
-from test.runtime.test_gdn_state_paging import _mamba_config_pair
-from test.runtime.test_qwen35_gdn_replay import _tree_verify_inputs
+from test.runtime.cache_pool_test_utils import one_group  # noqa: E402
+from test.runtime.test_gdn_state_paging import _mamba_config_pair  # noqa: E402
+from test.runtime.test_qwen35_gdn_replay import _tree_verify_inputs  # noqa: E402
 
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.layers.attention.backends.state.gdn import GdnAttnBackend
-from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
-from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
-from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.state.gdn import (  # noqa: E402
+    GdnAttnBackend,
+)
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (  # noqa: E402
+    LinearAttnConfig,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena  # noqa: E402
+from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (  # noqa: E402
     HybridMHATokenToKVPool,
 )
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (  # noqa: E402
     CacheFieldSpec,
     cache_dtype_name,
     pack,
@@ -128,23 +132,23 @@ class VerifyCase:
         )
 
     def _layer_inputs(self):
-        return dict(
-            mixed_qkv=self.inputs["mixed_qkv"].clone(),
-            conv_weights=self.inputs["conv_weights"],
-            bias=None,
-            activation="silu",
-            key_dim=_HEADS * self.head_dim,
-            value_dim=self.vheads * self.value_head_dim,
-            attention_tp_size=1,
-            head_k_dim=self.head_dim,
-            head_v_dim=self.value_head_dim,
-            a=self.inputs["a"],
-            b=self.inputs["b"],
-            A_log=self.inputs["A_log"],
-            dt_bias=self.inputs["dt_bias"],
-            layer_id=0,
-            seq_len=_BATCH * self.tokens,
-        )
+        return {
+            "mixed_qkv": self.inputs["mixed_qkv"].clone(),
+            "conv_weights": self.inputs["conv_weights"],
+            "bias": None,
+            "activation": "silu",
+            "key_dim": _HEADS * self.head_dim,
+            "value_dim": self.vheads * self.value_head_dim,
+            "attention_tp_size": 1,
+            "head_k_dim": self.head_dim,
+            "head_v_dim": self.value_head_dim,
+            "a": self.inputs["a"],
+            "b": self.inputs["b"],
+            "A_log": self.inputs["A_log"],
+            "dt_bias": self.inputs["dt_bias"],
+            "layer_id": 0,
+            "seq_len": _BATCH * self.tokens,
+        }
 
 
 def make_case(
@@ -201,14 +205,14 @@ def make_case(
     conv[0].zero_()
     state[0].zero_()
     with arena.memory_saver_adapter.named_region("attention_state"):
-        inputs = dict(
-            mixed_qkv=rand((_BATCH * tokens, width), torch.bfloat16),
-            a=rand((_BATCH * tokens, vheads), torch.bfloat16),
-            b=rand((_BATCH * tokens, vheads), torch.bfloat16),
-            conv_weights=rand((width, 4), torch.bfloat16) * 0.1,
-            A_log=rand((vheads,), torch.float32) * 0.1,
-            dt_bias=rand((vheads,), torch.float32) * 0.1,
-        )
+        inputs = {
+            "mixed_qkv": rand((_BATCH * tokens, width), torch.bfloat16),
+            "a": rand((_BATCH * tokens, vheads), torch.bfloat16),
+            "b": rand((_BATCH * tokens, vheads), torch.bfloat16),
+            "conv_weights": rand((width, 4), torch.bfloat16) * 0.1,
+            "A_log": rand((vheads,), torch.float32) * 0.1,
+            "dt_bias": rand((vheads,), torch.float32) * 0.1,
+        }
         execution_slots = (
             torch.full((_BATCH,), _BATCH + 1, dtype=torch.int64, device="cuda")
             if history_capacity is not None

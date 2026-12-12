@@ -29,7 +29,7 @@ from torch import nn
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -91,7 +91,7 @@ class _TextModel(nn.Module):
         self.layers = nn.ModuleList([layer])
 
 
-class _TinyQwen3_5Moe(Qwen3_5MoeForConditionalGeneration):
+class _TinyQwen35Moe(Qwen3_5MoeForConditionalGeneration):
     """The real loader over CPU stand-ins for the text and vision models."""
 
     def __init__(self) -> None:
@@ -128,7 +128,7 @@ def _value(seed: int) -> torch.Tensor:
 
 
 def test_text_and_vision_weights_reach_their_parameters():
-    model = _TinyQwen3_5Moe()
+    model = _TinyQwen35Moe()
     text = "model.language_model.layers.0"
     stream = [
         (f"{text}.self_attn.q_proj.weight", _value(1)),

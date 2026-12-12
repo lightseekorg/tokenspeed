@@ -107,15 +107,15 @@ def test_yarn_table_uses_resolved_target_context(
     from tokenspeed.runtime.utils.server_args import prepare_server_args
 
     # Keep the synthetic checkpoints small while exercising the 1M boundary.
-    model_fields = dict(
-        hidden_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=16,
-        intermediate_size=64,
-        vocab_size=128,
-    )
+    model_fields = {
+        "hidden_size": 32,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "intermediate_size": 64,
+        "vocab_size": 128,
+    }
     target_path = tmp_path / "target"
     target_path.mkdir()
     (target_path / "config.json").write_text(

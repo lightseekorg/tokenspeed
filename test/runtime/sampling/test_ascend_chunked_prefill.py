@@ -70,7 +70,7 @@ def test_chunked_prefill_commits_the_same_sample_and_history_as_one_chunk(
 
     def prepare(backend, rows, chunks):
         if chunks:
-            backend.set_prefill_chunks(*zip(*chunks))
+            backend.set_prefill_chunks(*zip(*chunks, strict=True))
         backend.prepare_step(
             [10 + i for i in rows],
             [slots[i] for i in rows],
@@ -95,7 +95,7 @@ def test_chunked_prefill_commits_the_same_sample_and_history_as_one_chunk(
             [(prefix + consumed, 8, prefix + 24), (prefix, 24, prefix + 24)],
         )
         whole_coins = prepare(whole, [1, 2], [(prefix, 24, prefix + 24)])
-        for a, b in zip(split_coins, whole_coins):
+        for a, b in zip(split_coins, whole_coins, strict=True):
             assert torch.equal(a[1:], b)
         a = sample(split, slice(0, 2), info[:2])
         single = SamplingBatchInfo(req_pool_indices=info.req_pool_indices[1:2])
@@ -106,7 +106,7 @@ def test_chunked_prefill_commits_the_same_sample_and_history_as_one_chunk(
     for chunks in ([(prefix + 16, 8, prefix + 24)], []):
         a = prepare(split, [0, 1, 2], chunks)
         b = prepare(whole, [0, 1, 2], [(prefix, 24, prefix + 24)] if chunks else [])
-        for left, right in zip(a, b):
+        for left, right in zip(a, b, strict=True):
             assert torch.equal(left, right)
         assert torch.equal(
             sample(split, slice(None), info), sample(whole, slice(None), info)

@@ -79,7 +79,7 @@ from tokenspeed.runtime.model_loader.weight_utils import get_quant_config
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=15,
@@ -89,7 +89,7 @@ register_cuda_ci(
 )
 
 FP8 = torch.float8_e4m3fn
-FP8_ARGS = dict(num_bits=8, type="float", symmetric=True)
+FP8_ARGS = {"num_bits": 8, "type": "float", "symmetric": True}
 
 
 def _config(weights, inputs, *, fmt="float-quantized", ignore=("lm_head",)):
@@ -186,11 +186,9 @@ def _fp8_checkpoint(rows, cols, *, scale_dtype=torch.bfloat16, per_tensor=False)
         (TENSOR_STATIC, "tensor", True),
         (
             _config(
-                **{
-                    "weights": FP8_DYNAMIC["weights"],
-                    "inputs": FP8_DYNAMIC["input_activations"],
-                    "fmt": "naive-quantized",
-                }
+                weights=FP8_DYNAMIC["weights"],
+                inputs=FP8_DYNAMIC["input_activations"],
+                fmt="naive-quantized",
             ),
             "channel",
             False,
@@ -372,7 +370,7 @@ def test_linear_target_names_every_linear_layer(platform):
 
 
 def test_float_weights_of_other_widths_are_not_fp8(platform):
-    four_bits = dict(num_bits=4, type="float", symmetric=True)
+    four_bits = {"num_bits": 4, "type": "float", "symmetric": True}
     raw = _config(
         QuantizationArgs(strategy="channel", dynamic=False, **four_bits),
         QuantizationArgs(strategy="token", dynamic=True, **four_bits),
@@ -583,14 +581,14 @@ def _stand_ins(monkeypatch, calls, op_scale_shape="M1"):
 
         def run(A, B, A_scales, B_scales, out_dtype, **extra):
             calls.append(
-                dict(
-                    kernel=kernel.name,
-                    A=A,
-                    B=B,
-                    A_scales=A_scales,
-                    B_scales=B_scales,
-                    out_dtype=out_dtype,
-                )
+                {
+                    "kernel": kernel.name,
+                    "A": A,
+                    "B": B,
+                    "A_scales": A_scales,
+                    "B_scales": B_scales,
+                    "out_dtype": out_dtype,
+                }
             )
             a = A_scales.reshape(-1, 1) if A_scales.dim() <= 1 else A_scales
             b = B_scales.reshape(-1, 1) if B_scales.dim() <= 1 else B_scales
@@ -687,7 +685,7 @@ def test_decode_rows_reach_the_small_m_gemm_quantized_by_triton(
         kernel = select(*args, **kwargs)
 
         def run(A, B, A_scales, B_scales, out_dtype, **extra):
-            calls.append(dict(kernel=kernel.name, A=A, A_scales=A_scales))
+            calls.append({"kernel": kernel.name, "A": A, "A_scales": A_scales})
             product = (A.double() * A_scales.double()) @ (
                 B.double() * B_scales.double().T
             )
@@ -774,7 +772,9 @@ def test_the_unscaled_linear_runs_a_vendor_gemm_with_unit_scales(
         kernel = select(*args, **kwargs)
 
         def run(A, B, A_scales, B_scales, out_dtype, **extra):
-            calls.append(dict(kernel=kernel.name, A_scales=A_scales, B_scales=B_scales))
+            calls.append(
+                {"kernel": kernel.name, "A_scales": A_scales, "B_scales": B_scales}
+            )
             return (A.double() @ B.double()).to(out_dtype)
 
         return SelectedKernel(kernel.name, run)

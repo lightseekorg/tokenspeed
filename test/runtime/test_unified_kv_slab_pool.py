@@ -482,7 +482,7 @@ class TestStateCacheGroupPageCountTest:
         pages = model.concurrent_group_pages(
             max_total_tokens=max_total_tokens, max_context_len=4096
         )
-        return dict(zip((spec.group_id for spec in specs), pages))
+        return dict(zip((spec.group_id for spec in specs), pages, strict=True))
 
     def test_state_count_positive_and_bounded_by_full_history(self):
         pages = self._pages()

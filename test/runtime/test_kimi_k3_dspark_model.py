@@ -18,11 +18,6 @@ from unittest import mock
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
-
 from tokenspeed.runtime.configs.kimi_k3_dspark_config import (
     K3_DSPARK_SKIPPED_WEIGHT_PREFIXES,
     KimiK3DSparkConfig,
@@ -39,26 +34,32 @@ from tokenspeed.runtime.models.kimi_k3_dspark import (
     K3DSparkModel,
 )
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
+
+
 # The published Inferact/Kimi-K3-DSpark config.json.
-INFERACT_CONFIG = dict(
-    hidden_size=7168,
-    intermediate_size=14336,
-    num_hidden_layers=5,
-    num_attention_heads=64,
-    num_key_value_heads=64,
-    q_lora_rank=1536,
-    kv_lora_rank=512,
-    qk_nope_head_dim=128,
-    qk_rope_head_dim=64,
-    v_head_dim=128,
-    mla_use_nope=False,
-    mla_use_output_gate=False,
-    vocab_size=163840,
-    draft_vocab_size=163840,
-    rms_norm_eps=1e-5,
-    max_position_embeddings=1048576,
-    rope_theta=50000.0,
-    rope_parameters={
+INFERACT_CONFIG = {
+    "hidden_size": 7168,
+    "intermediate_size": 14336,
+    "num_hidden_layers": 5,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 64,
+    "q_lora_rank": 1536,
+    "kv_lora_rank": 512,
+    "qk_nope_head_dim": 128,
+    "qk_rope_head_dim": 64,
+    "v_head_dim": 128,
+    "mla_use_nope": False,
+    "mla_use_output_gate": False,
+    "vocab_size": 163840,
+    "draft_vocab_size": 163840,
+    "rms_norm_eps": 1e-5,
+    "max_position_embeddings": 1048576,
+    "rope_theta": 50000.0,
+    "rope_parameters": {
         "rope_type": "yarn",
         "factor": 32.0,
         "original_max_position_embeddings": 32768,
@@ -68,16 +69,16 @@ INFERACT_CONFIG = dict(
         "mscale": 1.0,
         "mscale_all_dim": 1.0,
     },
-    num_target_layers=5,
-    target_hidden_size=7168,
-    target_num_hidden_layers=93,
-    target_layer_ids=[2, 23, 47, 71, 89],
-    mask_token_id=163837,
-    markov_rank=256,
-    markov_head_type="vanilla",
-    enable_confidence_head=True,
-    confidence_head_with_markov=True,
-)
+    "num_target_layers": 5,
+    "target_hidden_size": 7168,
+    "target_num_hidden_layers": 93,
+    "target_layer_ids": [2, 23, 47, 71, 89],
+    "mask_token_id": 163837,
+    "markov_rank": 256,
+    "markov_head_type": "vanilla",
+    "enable_confidence_head": True,
+    "confidence_head_with_markov": True,
+}
 
 
 def _per_layer_keys(layer: int) -> list[str]:
@@ -814,7 +815,9 @@ def test_context_kv_write_respects_dcp_ownership(seed):
             positions,
             slots,
             _LatentPool(actual, True),
-            attn_backend=SimpleNamespace(cache_placement=lambda layer: placement),
+            attn_backend=SimpleNamespace(
+                cache_placement=lambda layer, *, placement=placement: placement
+            ),
         )
         for got, want in zip(actual, expected, strict=True):
             got_bits = got.view(torch.int16)

@@ -36,7 +36,7 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -490,6 +490,7 @@ class TestAttnResTests:
                     *,
                     delta=None,
                     block_write_idx=-1,
+                    events=events,
                 ):
                     del proj, norm, out_norm
                     events.append(
@@ -504,16 +505,20 @@ class TestAttnResTests:
                 class SelfAttention:
                     o_proj = None
 
-                    def __call__(self, **kwargs):
-                        events.append(("attention", kwargs["hidden_states"]))
-                        return torch.full_like(hidden_states, 2)
+                    def __init__(self, recorded_events, expected_hidden):
+                        self._events = recorded_events
+                        self._hidden_states = expected_hidden
 
-                def reduce_attention(value, group):
+                    def __call__(self, **kwargs):
+                        self._events.append(("attention", kwargs["hidden_states"]))
+                        return torch.full_like(self._hidden_states, 2)
+
+                def reduce_attention(value, group, *, events=events, reduced=reduced):
                     del value, group
                     events.append(("all_reduce",))
                     return reduced
 
-                def mlp(value):
+                def mlp(value, *, events=events):
                     events.append(("mlp", value))
                     return torch.full_like(value, 5)
 
@@ -524,7 +529,7 @@ class TestAttnResTests:
                     self_attention_res_proj=object(),
                     self_attention_res_norm=object(),
                     input_layernorm=object(),
-                    self_attn=SelfAttention(),
+                    self_attn=SelfAttention(events, hidden_states),
                     comm_manager=object(),
                     mapping=SimpleNamespace(attn=SimpleNamespace(tp_group=object())),
                     mlp_res_proj=SimpleNamespace(weight=torch.empty(1, _HIDDEN)),
@@ -730,15 +735,15 @@ class TestAttnResTests:
                 assert (moe.call_args.args[0]) is (normalized)
                 assert (moe.call_args.args[1]) is (shard)
                 assert (moe.call_args.kwargs) == (
-                    dict(
-                        num_global_tokens=4096,
-                        max_num_tokens_per_gpu=4096,
-                        ctx=ctx,
-                        prefix_is_sharded=True,
-                        next_mix=None,
-                        attention_gather=None,
-                        live_rows=kimi_k3._decode_live_rows(ctx),
-                    )
+                    {
+                        "num_global_tokens": 4096,
+                        "max_num_tokens_per_gpu": 4096,
+                        "ctx": ctx,
+                        "prefix_is_sharded": True,
+                        "next_mix": None,
+                        "attention_gather": None,
+                        "live_rows": kimi_k3._decode_live_rows(ctx),
+                    }
                 )
                 # At 4096 rows the MoE projects its own rows while the rest gather.
                 assert comm.mix_for_moe.call_args.kwargs["defer_gather"] is True
@@ -1034,9 +1039,9 @@ class TestAttnResTests:
                 producer_direct=projection_out is not None,
             ):
 
-                def attention(**kwargs):
+                def attention(*, _takes=takes, **kwargs):
                     output_reduce = kwargs.get("output_reduce")
-                    if output_reduce is not None and takes:
+                    if output_reduce is not None and _takes:
                         output_reduce.result = fused
                         return fused[1]
                     return object()
@@ -1671,7 +1676,7 @@ class TestKimiKDAMergedProjTests:
                 [3 * pl, pl, head_dim, hl], dim=-1
             )
 
-            def ref(w, rows, rk=rank):
+            def ref(w, rows, rk=rank, *, x=x):
                 return x @ w[rk * rows : (rk + 1) * rows].t()
 
             torch.testing.assert_close(

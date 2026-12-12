@@ -218,7 +218,7 @@ def test_attnres_capture_runs_at_owner_entry_across_pipeline_boundaries(
             input_num_tokens=2,
             attn_backend=SimpleNamespace(
                 decode_window_locations=no_decode_window,
-                extend_span_locations=lambda: locations,
+                extend_span_locations=lambda *, locations=locations: locations,
             ),
         )
         output, aux = kimi_k3.KimiLinearModel.forward(

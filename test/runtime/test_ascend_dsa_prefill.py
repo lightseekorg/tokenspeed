@@ -102,7 +102,7 @@ class PrefillMetadata:
 def test_request_pages_and_query_causal_spans(degree, granularity, extends, prefixes):
     page = 128
     per_block = granularity // page
-    lengths = [p + n for p, n in zip(prefixes, extends)]
+    lengths = [p + n for p, n in zip(prefixes, extends, strict=True)]
     columns = max((n + page - 1) // page for n in lengths) + 2
     table = torch.full((len(extends), columns), 10000, dtype=torch.int32)
     # Requests share/reorder physical pages; invalid padding must be ignored.
@@ -164,7 +164,7 @@ def test_request_pages_and_query_causal_spans(degree, granularity, extends, pref
             gathered.view(-1)[offset] = caches[rank][physical][lane]
             offset += 1
     current_values = []
-    for request, (prefix, count) in enumerate(zip(prefixes, extends)):
+    for request, (prefix, count) in enumerate(zip(prefixes, extends, strict=True)):
         positions = torch.arange(prefix, prefix + count)
         current_values.extend(
             (
@@ -183,7 +183,9 @@ def test_request_pages_and_query_causal_spans(degree, granularity, extends, pref
         request for request, count in enumerate(extends) for _ in range(count)
     ]
     global_ends = [
-        prefix + i + 1 for prefix, count in zip(prefixes, extends) for i in range(count)
+        prefix + i + 1
+        for prefix, count in zip(prefixes, extends, strict=True)
+        for i in range(count)
     ]
     for plan in plans:
         active_requests = [
@@ -221,7 +223,7 @@ def test_request_pages_and_query_causal_spans(degree, granularity, extends, pref
             and sum(extends[: request + 1]) > plan.row_start
             and count
         ]
-        for request, qlen, klen in zip(active_requests, q_lens, k_lens):
+        for request, qlen, klen in zip(active_requests, q_lens, k_lens, strict=True):
             offset = sum(extends[:request])
             start = min(max(plan.row_start - offset, 0), extends[request])
             end = min(max(plan.row_end - offset, 0), extends[request])

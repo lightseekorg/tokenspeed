@@ -575,7 +575,7 @@ def _test_all_reduce(rank, world_size, device, group, ref_group):
     for tensor in expected:
         dist.all_reduce(tensor, group=ref_group)
     results = all_reduce(tuple(tensor.clone() for tensor in inputs), group)
-    for result, reference in zip(results, expected):
+    for result, reference in zip(results, expected, strict=True):
         torch.testing.assert_close(result, reference)
 
     from tokenspeed_kernel.platform import current_platform
@@ -593,12 +593,12 @@ def _test_all_reduce(rank, world_size, device, group, ref_group):
     global_server_args_dict["force_deterministic_rsag"] = False
     try:
         backend = get_global_backend().iris
-        capacities = dict(
-            staged_max_numel=512 * 1024,
-            producer_direct_max_numel=1024 * 1024,
-            dtype=torch.bfloat16,
-            backend=None,
-        )
+        capacities = {
+            "staged_max_numel": 512 * 1024,
+            "producer_direct_max_numel": 1024 * 1024,
+            "dtype": torch.bfloat16,
+            "backend": None,
+        }
         assert prepare_all_reduce_buffers(group, **capacities)
         staged = torch.full((128,), rank + 1, dtype=torch.bfloat16, device=device)
         torch.testing.assert_close(
@@ -819,7 +819,7 @@ def _check_lamport_all_to_all(rank, world_size, device, ref_group):
                 snapshots = [torch.empty_like(references[0]) for _ in sources]
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    for source, snapshot in zip(sources, snapshots):
+                    for source, snapshot in zip(sources, snapshots, strict=True):
                         x.copy_(source)
                         if rank == 1:
                             torch.cuda._sleep(10000)  # Deliberate peer skew.
@@ -827,7 +827,7 @@ def _check_lamport_all_to_all(rank, world_size, device, ref_group):
                 for _ in range(3):
                     graph.replay()
                 torch.cuda.synchronize(device)
-                for snapshot, expected in zip(snapshots, references):
+                for snapshot, expected in zip(snapshots, references, strict=True):
                     check_bits(snapshot, expected)
                 del graph, snapshots, sources, references
 

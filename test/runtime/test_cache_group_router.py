@@ -18,19 +18,6 @@ from unittest import mock
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from test.runtime.cache_pool_test_utils import (
-    assert_no_alias,
-    binding_state,
-    make_mha_pool_for_groups,
-    reachable_tensors,
-    storages_of,
-)
-
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
@@ -49,6 +36,20 @@ from tokenspeed.runtime.layers.attention.backends.paged.write_locations import (
     extend_write_locations,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from test.runtime.cache_pool_test_utils import (
+    assert_no_alias,
+    binding_state,
+    make_mha_pool_for_groups,
+    reachable_tensors,
+    storages_of,
+)
+
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
 
 FULL = "full_attention"
 SWA = "sliding_attention"
@@ -426,7 +427,7 @@ class TestGroupTableStacksTest:
                         *(locs[g].cpu() for g in (FULL, SWA)),
                     ]
                 )
-            for want, got in zip(*results):
+            for want, got in zip(*results, strict=True):
                 assert torch.equal(want, got)
 
         # Spans past max_extend_tokens (16) take a fresh tensor strided by the total.
@@ -1656,7 +1657,7 @@ class TestCacheGroupRouterRebindTest:
         router.set_cache_pool(original)
         first = dict(router.leaves)
 
-        with pytest.raises((RuntimeError)):
+        with pytest.raises(RuntimeError):
             router.set_cache_pool(_pool(_spec(FULL, granularity=8), _spec(SWA)))
 
         assert (len(built)) == (2)
@@ -1783,7 +1784,7 @@ class TestCacheGroupRouterRebindTest:
         router.set_cache_pool(_pool(*specs))
 
         with pytest.raises((RuntimeError), match=("init_cuda_graph_state must run")):
-            router.stacks
+            _ = router.stacks
 
     def test_rebound_leaves_are_as_unbound_as_fresh_ones(self):
         """Graph buffers and views only come back with init_cuda_graph_state."""
@@ -1919,7 +1920,7 @@ class TestPagedLeafRebindTest:
         )
 
     @pytest.mark.skipif(
-        not (torch.version.hip is None), reason=("FlashInfer wrappers are NVIDIA-only")
+        torch.version.hip is not None, reason=("FlashInfer wrappers are NVIDIA-only")
     )
     def test_flashmla_leaf_forgets_the_previous_forward(self):
         from tokenspeed.runtime.layers.attention.backends.paged.flashmla import (
@@ -1957,7 +1958,7 @@ class TestPagedLeafRebindTest:
         assert (leaf._verify_views_by_bs) == ({})
 
     @pytest.mark.skipif(
-        not (torch.version.hip is None), reason=("FlashInfer wrappers are NVIDIA-only")
+        torch.version.hip is not None, reason=("FlashInfer wrappers are NVIDIA-only")
     )
     def test_flashmla_leaf_forgets_the_tile_keepalives(self):
         from tokenspeed.runtime.layers.attention.backends.paged.flashmla import (

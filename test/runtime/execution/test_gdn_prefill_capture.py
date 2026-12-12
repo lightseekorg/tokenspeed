@@ -33,7 +33,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=120, suite="runtime-1gpu")
 
@@ -267,23 +267,23 @@ def test_outer_graph_replays_gdn_lengths_pages_and_states(batch_size):
         conv,
         states,
     )
-    kwargs = dict(
-        conv_weights=torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    kwargs = {
+        "conv_weights": torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
         * 0.1,
-        bias=None,
-        activation="silu",
-        key_dim=key_dim,
-        value_dim=value_dim,
-        attention_tp_size=1,
-        head_k_dim=HEAD_DIM,
-        head_v_dim=HEAD_DIM,
-        a=torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
-        b=torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
-        A_log=torch.log(torch.arange(1, V_HEADS + 1, device="cuda").float()),
-        dt_bias=torch.rand(V_HEADS, device="cuda") - 4,
-        layer_id=0,
-        seq_len=bucket,
-    )
+        "bias": None,
+        "activation": "silu",
+        "key_dim": key_dim,
+        "value_dim": value_dim,
+        "attention_tp_size": 1,
+        "head_k_dim": HEAD_DIM,
+        "head_v_dim": HEAD_DIM,
+        "a": torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
+        "b": torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
+        "A_log": torch.log(torch.arange(1, V_HEADS + 1, device="cuda").float()),
+        "dt_bias": torch.rand(V_HEADS, device="cuda") - 4,
+        "layer_id": 0,
+        "seq_len": bucket,
+    }
 
     def forward():
         out = backend.forward_extend(
@@ -380,7 +380,7 @@ class _StatePool:
                 group_specs=(SimpleNamespace(group_id="state", attn_kind="state"),),
             ),
         )
-        self.state_group_by_layer = {layer_id: "state" for layer_id in slabs}
+        self.state_group_by_layer = dict.fromkeys(slabs, "state")
         self._slabs = slabs
 
     def get_component(self, layer_id, name):
@@ -425,7 +425,10 @@ def _scheduler_metadata(backend, rows):
     offsets = torch.tensor([row[2] for row in rows], dtype=torch.int32)
     table = [[1 if row[1] else 0, row[3]] for row in rows]
     if bool(offsets.any()):
-        table = [entry + [row[4] if row[2] else -1] for entry, row in zip(table, rows)]
+        table = [
+            entry + [row[4] if row[2] else -1]
+            for entry, row in zip(table, rows, strict=True)
+        ]
     backend.init_forward_metadata(
         bs=len(rows),
         num_extends=len(rows),
@@ -485,23 +488,23 @@ def test_outer_graph_stores_in_forward_checkpoints_like_eager(batch_size, state_
     )
     backend.init_prefill_graph_state(bucket, batch_size)
     raw = torch.randn(bucket, channels, device="cuda", dtype=torch.bfloat16)
-    kwargs = dict(
-        conv_weights=torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    kwargs = {
+        "conv_weights": torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
         * 0.1,
-        bias=None,
-        activation="silu",
-        key_dim=key_dim,
-        value_dim=value_dim,
-        attention_tp_size=1,
-        head_k_dim=HEAD_DIM,
-        head_v_dim=HEAD_DIM,
-        a=torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
-        b=torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
-        A_log=torch.log(torch.arange(1, V_HEADS + 1, device="cuda").float()),
-        dt_bias=torch.rand(V_HEADS, device="cuda") - 4,
-        layer_id=0,
-        seq_len=bucket,
-    )
+        "bias": None,
+        "activation": "silu",
+        "key_dim": key_dim,
+        "value_dim": value_dim,
+        "attention_tp_size": 1,
+        "head_k_dim": HEAD_DIM,
+        "head_v_dim": HEAD_DIM,
+        "a": torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
+        "b": torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
+        "A_log": torch.log(torch.arange(1, V_HEADS + 1, device="cuda").float()),
+        "dt_bias": torch.rand(V_HEADS, device="cuda") - 4,
+        "layer_id": 0,
+        "seq_len": bucket,
+    }
 
     def forward():
         out = backend.forward_extend(
@@ -705,26 +708,28 @@ def test_qwen4_exp_composite_captures_gdn_inline_around_full_attention():
     root.set_cache_pool(_StatePool(slabs))
     root.init_prefill_graph_state(bucket, 1)
     inputs = {
-        layer: dict(
-            mixed_qkv=torch.randn(
+        layer: {
+            "mixed_qkv": torch.randn(
                 bucket, channels, device="cuda", dtype=torch.bfloat16
             ),
-            conv_weights=torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+            "conv_weights": torch.randn(
+                channels, 4, device="cuda", dtype=torch.bfloat16
+            )
             * 0.1,
-            bias=None,
-            activation="silu",
-            key_dim=key_dim,
-            value_dim=value_dim,
-            attention_tp_size=1,
-            head_k_dim=HEAD_DIM,
-            head_v_dim=HEAD_DIM,
-            a=torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
-            b=torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
-            A_log=torch.log(torch.arange(1, V_HEADS + 1, device="cuda").float()),
-            dt_bias=torch.rand(V_HEADS, device="cuda") - 4,
-            layer_id=layer,
-            seq_len=bucket,
-        )
+            "bias": None,
+            "activation": "silu",
+            "key_dim": key_dim,
+            "value_dim": value_dim,
+            "attention_tp_size": 1,
+            "head_k_dim": HEAD_DIM,
+            "head_v_dim": HEAD_DIM,
+            "a": torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
+            "b": torch.randn(bucket, V_HEADS, device="cuda", dtype=torch.bfloat16),
+            "A_log": torch.log(torch.arange(1, V_HEADS + 1, device="cuda").float()),
+            "dt_bias": torch.rand(V_HEADS, device="cuda") - 4,
+            "layer_id": layer,
+            "seq_len": bucket,
+        }
         for layer in (0, 2)
     }
     ctx = SimpleNamespace(forward_mode=ForwardMode.EXTEND, bs=1, num_extends=1)

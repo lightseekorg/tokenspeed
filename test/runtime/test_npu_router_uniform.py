@@ -51,7 +51,9 @@ class _LeafStub(CachePoolBinding):
     ) = set_request_slots = init_forward_metadata_capture_cuda_graph = (
         lambda self, *a, **kw: None
     )
-    decode_buffer_targets = lambda self, bs: None
+
+    def decode_buffer_targets(self, bs):
+        return None
 
 
 def _make_draft_router(rows: int, device: str) -> CacheGroupRouter:

@@ -125,10 +125,9 @@ def test_normalization_does_not_share_launch_state(parser):
 
 
 def test_failed_plugin_registration_removes_its_options():
-    with pytest.raises(RuntimeError, match="activation failed"):
-        with recording():
-            register_extra_server_args("failed_fixture", Options, validate=None)
-            raise RuntimeError("activation failed")
+    with pytest.raises(RuntimeError, match="activation failed"), recording():
+        register_extra_server_args("failed_fixture", Options, validate=None)
+        raise RuntimeError("activation failed")
     with pytest.raises(ValueError, match="Unknown extra server arguments"):
         normalize_extra_server_args({"implementation": "native"})
 
@@ -174,14 +173,13 @@ def test_plugin_sampling_backend_registration_rolls_back():
     from tokenspeed.runtime.sampling.registry import get_sampling_backend_class
     from tokenspeed.runtime.utils.server_args import prepare_server_args
 
-    with pytest.raises(RuntimeError, match="activation failed"):
-        with recording():
-            register_sampling_backend("fixture_sampler", GreedySamplingBackend)
-            args = prepare_server_args(
-                ["--model", "unused", "--sampling-backend", "fixture_sampler"]
-            )
-            assert get_sampling_backend_class(args) is GreedySamplingBackend
-            raise RuntimeError("activation failed")
+    with pytest.raises(RuntimeError, match="activation failed"), recording():
+        register_sampling_backend("fixture_sampler", GreedySamplingBackend)
+        args = prepare_server_args(
+            ["--model", "unused", "--sampling-backend", "fixture_sampler"]
+        )
+        assert get_sampling_backend_class(args) is GreedySamplingBackend
+        raise RuntimeError("activation failed")
     with pytest.raises(ValueError, match="Unknown sampling backend"):
         get_sampling_backend_class(args)
     with pytest.raises(ValueError, match="Unknown sampling backend"):
@@ -328,17 +326,17 @@ def test_model_constructor_owns_loading_inputs(parser, tmp_path, conflict):
 
     (tmp_path / "config.json").write_text(
         json.dumps(
-            dict(
-                model_type="llama",
-                architectures=["FixtureConstructorModel"],
-                hidden_size=16,
-                intermediate_size=32,
-                num_hidden_layers=1,
-                num_attention_heads=2,
-                num_key_value_heads=2,
-                vocab_size=64,
-                max_position_embeddings=128,
-            )
+            {
+                "model_type": "llama",
+                "architectures": ["FixtureConstructorModel"],
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "vocab_size": 64,
+                "max_position_embeddings": 128,
+            }
         )
     )
     with recording() as registrations:

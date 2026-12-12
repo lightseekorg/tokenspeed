@@ -72,11 +72,11 @@ def test_sink_graph_tables_cover_absolute_rows(
     ordinary = sliding_spec()
     sink = replace(ordinary, sink_tokens=16)
     context = 1024
-    kwargs = dict(
-        max_context_len=context,
-        max_tokens_per_req=verify_width,
-        overlap_schedule_depth=overlap_depth,
-    )
+    kwargs = {
+        "max_context_len": context,
+        "max_tokens_per_req": verify_width,
+        "overlap_schedule_depth": overlap_depth,
+    }
     assert compute_max_logical_pages_for_capture(ordinary, **kwargs) == window_columns
     assert compute_max_logical_pages_for_capture(sink, **kwargs) == absolute_columns
 

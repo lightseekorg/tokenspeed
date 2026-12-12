@@ -304,7 +304,9 @@ def _worker(
         retained = []
         # Check eager outputs on the stream used for graph warmup.
         with torch.cuda.stream(stream), helper.assert_no_cute_compile():
-            for case_index, (x, counts) in enumerate(zip(inputs, counts_list)):
+            for case_index, (x, counts) in enumerate(
+                zip(inputs, counts_list, strict=True)
+            ):
                 expected = reference(x, counts)
                 if skew_ranks:
                     torch.cuda._sleep(25000 * ((rank + case_index) % world_size))
@@ -327,7 +329,7 @@ def _worker(
                 torch.cuda.graph(graph, stream=stream),
             ):
                 for case_index, (x, counts, out) in enumerate(
-                    zip(inputs, counts_list, graph_outputs)
+                    zip(inputs, counts_list, graph_outputs, strict=True)
                 ):
                     if skew_ranks:
                         torch.cuda._sleep(25000 * ((rank + case_index) % world_size))
@@ -341,10 +343,12 @@ def _worker(
                     x.zero_()
                 else:
                     x.copy_(values(x.shape))
-            expected = [reference(x, c) for x, c in zip(inputs, counts_list)]
+            expected = [
+                reference(x, c) for x, c in zip(inputs, counts_list, strict=True)
+            ]
             torch.cuda._sleep(25000 * ((rank + replay) % world_size))
             graph.replay()
-            for actual, ref in zip(graph_outputs, expected):
+            for actual, ref in zip(graph_outputs, expected, strict=True):
                 torch.testing.assert_close(actual, ref, rtol=0, atol=0)
         graph.reset()
         workspace.close()
@@ -375,7 +379,7 @@ def _worker(
         )
         state.close()
         # Caller-owned outputs survive later calls and workspace replacement.
-        for actual, ref in retained + list(zip(graph_outputs, expected)):
+        for actual, ref in retained + list(zip(graph_outputs, expected, strict=True)):
             torch.testing.assert_close(actual, ref, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()

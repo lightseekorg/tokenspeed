@@ -435,7 +435,7 @@ class TestInklingActivationParity:
 
     def _compare(self, phase, got_states, ref_states, positions):
         report = []
-        for (name_g, got), (name_r, ref) in zip(got_states, ref_states):
+        for (name_g, got), (name_r, ref) in zip(got_states, ref_states, strict=True):
             assert (name_g) == (name_r)
             diff = (got.float() - ref.float()[positions]).abs().max().item()
             scale = ref.float().abs().max().item()
@@ -502,7 +502,7 @@ class TestInklingRebindTest:
         both = ("kvconv", "hiddenconv_0")
         backend.conv_columns = conv_columns_for_pool(pool(both, "latest_snapshot"))
         backend.set_cache_pool(pool(both, "latest_snapshot"))
-        stream = dict(layer_id=0, channel_offset=0, dim=4, group_id="kvconv")
+        stream = {"layer_id": 0, "channel_offset": 0, "dim": 4, "group_id": "kvconv"}
         backend.register_shortconv_checkpoint_stream(
             **stream, buffers=(torch.zeros(4),)
         )

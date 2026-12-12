@@ -18,7 +18,6 @@ gather / reduce-scatter of a shard's ids.
 """
 
 import socket
-from typing import List
 
 import pytest
 import torch
@@ -36,7 +35,7 @@ def get_open_port() -> int:
         return s.getsockname()[1]
 
 
-def build_scattered(dp_tokens: List[int], tp_size: int) -> List[int]:
+def build_scattered(dp_tokens: list[int], tp_size: int) -> list[int]:
     """Build per-rank scattered token counts from per-DP-rank token counts.
 
     For each DP rank, divides its tokens across tp_size ranks:
@@ -50,7 +49,7 @@ def build_scattered(dp_tokens: List[int], tp_size: int) -> List[int]:
     return scattered
 
 
-def make_batch(mapping, dp_tokens: List[int]) -> ForwardContext:
+def make_batch(mapping, dp_tokens: list[int]) -> ForwardContext:
     """The forward context CommManager sizes its collectives from: every
     rank's token count indexed by global rank (dp stride tp_size)."""
     global_num_tokens = [
@@ -78,7 +77,7 @@ def worker_fn(
 ):
     try:
         _worker_main(rank, world_size, port, attn_tp, dense_tp, dp_tokens, hidden_size)
-    except Exception as e:
+    except Exception:
         import traceback
 
         error_dict[rank] = traceback.format_exc()

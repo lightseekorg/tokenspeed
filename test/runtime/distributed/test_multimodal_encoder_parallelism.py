@@ -33,7 +33,7 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 

@@ -36,15 +36,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tokenspeed.runtime.layers.attention.backends.paged import mla as mla_module
+from tokenspeed.runtime.layers.attention.backends.paged.mla import MLAAttnBackend
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
-from tokenspeed.runtime.layers.attention.backends.paged import mla as mla_module
-from tokenspeed.runtime.layers.attention.backends.paged.mla import MLAAttnBackend
-from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
-from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the DCP metadata kernels need a GPU"

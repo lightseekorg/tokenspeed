@@ -30,6 +30,7 @@ import importlib
 import os
 import sys
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest import mock
 
 import pytest
@@ -56,7 +57,7 @@ HIDDEN = 16
 HIDDEN_SIZE = 7168
 
 
-class _FellThrough(Exception):
+class _FellThroughError(Exception):
     """The call left the chain for the ordinary MoE."""
 
 
@@ -73,7 +74,7 @@ def _moe(batches=(1, 8)):
             owner=SimpleNamespace(batches=batches),
             run=mock.Mock(return_value="chain"),
         ),
-        _routing_output_format=mock.Mock(side_effect=_FellThrough),
+        _routing_output_format=mock.Mock(side_effect=_FellThroughError),
     )
 
 
@@ -134,7 +135,7 @@ def test_decode_rows_of_a_compiled_batch_take_the_chain():
 )
 def test_other_calls_keep_the_ordinary_moe(mode, rows, sharded, ctx):
     moe = _moe()
-    with pytest.raises(_FellThrough):
+    with pytest.raises(_FellThroughError):
         _forward(moe, mode, rows, sharded=sharded, ctx=ctx)
     moe.decode_moe.run.assert_not_called()
 
@@ -142,13 +143,13 @@ def test_other_calls_keep_the_ordinary_moe(mode, rows, sharded, ctx):
 def test_an_unbound_layer_keeps_the_ordinary_moe():
     moe = _moe()
     moe.decode_moe = None
-    with pytest.raises(_FellThrough):
+    with pytest.raises(_FellThroughError):
         _forward(moe, ForwardMode.DECODE, 8)
 
 
 def _mapping(**overrides):
     group = object()
-    sizes = dict(dp=1, pp=1, attn_tp=8, moe_tp=8, ep=1, shared_group=True)
+    sizes = {"dp": 1, "pp": 1, "attn_tp": 8, "moe_tp": 8, "ep": 1, "shared_group": True}
     sizes.update(overrides)
     return SimpleNamespace(
         pp_size=sizes["pp"],
@@ -230,7 +231,7 @@ def test_decode_graph_rows_follow_the_executor_ladder(
 class _Owner:
     """Records the chain owner's arguments and each layer it binds."""
 
-    built: list[_Owner] = []
+    built: ClassVar[list[_Owner]] = []
 
     def __init__(self, **kwargs) -> None:
         self.kwargs, self.layers = kwargs, []
@@ -244,7 +245,7 @@ class _Owner:
 class _Attention:
     """Records the attention chain's arguments, its layers and its closing AttnRes."""
 
-    built: list[_Attention] = []
+    built: ClassVar[list[_Attention]] = []
 
     def __init__(self, **kwargs) -> None:
         self.kwargs, self.layers, self.closing = kwargs, [], None
@@ -387,42 +388,42 @@ def test_binding_hands_each_moe_layer_its_own_weights(monkeypatch):
     assert KimiLinearForCausalLM._prepare_decode_chain(model) is True
 
     (owner,) = _Owner.built
-    assert owner.kwargs == dict(
-        group=("device", model.mapping.moe.tp_ep_group),
-        batches=(1, 8, 12),
-        verify_width=1,
-        moe_layers=2,
-        beta=4.0,
-        linear_beta=25.0,
-    )
+    assert owner.kwargs == {
+        "group": ("device", model.mapping.moe.tp_ep_group),
+        "batches": (1, 8, 12),
+        "verify_width": 1,
+        "moe_layers": 2,
+        "beta": 4.0,
+        "linear_beta": 25.0,
+    }
     # The forward rejoins the owner's side streams.
     assert model.model.decode_chain is owner
     for ordinal, layer in enumerate(layers[1:]):
         tag = f"layer{layer.layer_id}"
-        assert layer.block_sparse_moe.decode_moe.bound == dict(
-            ordinal=ordinal,
-            layer_idx=layer.layer_id,
-            router=f"{tag}.router",
-            correction_bias=f"{tag}.bias",
-            routed_scaling_factor=2.5,
-            renormalize=True,
-            down_shard=f"{tag}.down",
-            shared_gate_up=f"{tag}.shared_gate_up.weight",
-            shared_down=f"{tag}.shared_down.weight",
-            w13=f"{tag}.w13",
-            w13_scale=f"{tag}.w13_scale",
-            w2=f"{tag}.w2",
-            w2_scale=f"{tag}.w2_scale",
-            norm_weight=f"{tag}.norm",
-            norm_eps=1e-5,
-            up_shard=f"{tag}.up",
+        assert layer.block_sparse_moe.decode_moe.bound == {
+            "ordinal": ordinal,
+            "layer_idx": layer.layer_id,
+            "router": f"{tag}.router",
+            "correction_bias": f"{tag}.bias",
+            "routed_scaling_factor": 2.5,
+            "renormalize": True,
+            "down_shard": f"{tag}.down",
+            "shared_gate_up": f"{tag}.shared_gate_up.weight",
+            "shared_down": f"{tag}.shared_down.weight",
+            "w13": f"{tag}.w13",
+            "w13_scale": f"{tag}.w13_scale",
+            "w2": f"{tag}.w2",
+            "w2_scale": f"{tag}.w2_scale",
+            "norm_weight": f"{tag}.norm",
+            "norm_eps": 1e-5,
+            "up_shard": f"{tag}.up",
             # Layer 1's experts prefetch layer 3's attention; the last one, none.
-            next_attention=(
+            "next_attention": (
                 ("layer3.qkvgb.weight", "layer3.f_b.weight", "layer3.o_proj.weight")
                 if ordinal == 0
                 else ()
             ),
-        )
+        }
 
 
 @pytest.mark.parametrize("moe_layers", [1, 4])
@@ -532,7 +533,7 @@ class _NoConfig:
     """A model config that marks the ordinary forward by failing on first use."""
 
     def __getattr__(self, name):
-        raise _FellThrough(name)
+        raise _FellThroughError(name)
 
 
 def _model(**overrides):
@@ -586,7 +587,7 @@ def test_decode_rows_of_a_compiled_batch_run_the_layer_chain(overrides, ctx_fiel
 )
 def test_other_forwards_keep_the_ordinary_layers(overrides, mode, rows):
     model = _model(**overrides)
-    with pytest.raises(_FellThrough):
+    with pytest.raises(_FellThroughError):
         _model_forward(model, mode, rows)
     model._forward_decode_chain.assert_not_called()
 
@@ -823,11 +824,11 @@ def test_binding_gives_every_layer_its_entry_and_exit(monkeypatch):
     assert KimiLinearForCausalLM._prepare_decode_chain(model) is True
 
     (attention,) = _Attention.built
-    assert attention.kwargs == dict(
-        group=("device", model.mapping.attn.tp_group),
-        batches=(1, 8, 12),
-        moe=_Owner.built[0],
-    )
+    assert attention.kwargs == {
+        "group": ("device", model.mapping.attn.tp_group),
+        "batches": (1, 8, 12),
+        "moe": _Owner.built[0],
+    }
     for i, (decoder, kwargs) in enumerate(attention.layers):
         mla = i == 2
         projection = (
@@ -836,21 +837,21 @@ def test_binding_gives_every_layer_its_entry_and_exit(monkeypatch):
             else decoder.self_attn.qkvgb_proj
         )
         assert decoder is layers[i]
-        assert kwargs == dict(
-            layer_idx=i,
-            mla=mla,
-            first=i == 0,
-            projection_weight=projection.weight,
+        assert kwargs == {
+            "layer_idx": i,
+            "mla": mla,
+            "first": i == 0,
+            "projection_weight": projection.weight,
             # The MoE layer whose weights the attention prefetches.
-            moe=decoder.block_sparse_moe.decode_moe if i > 0 else None,
-        )
+            "moe": decoder.block_sparse_moe.decode_moe if i > 0 else None,
+        }
         assert decoder.decode_attention.bound == kwargs
-    assert attention.closing == dict(
-        res_norm="final.res_norm",
-        res_proj="final.res_proj",
-        out_norm="final.norm",
-        num_blocks=2,
-    )
+    assert attention.closing == {
+        "res_norm": "final.res_norm",
+        "res_proj": "final.res_proj",
+        "out_norm": "final.norm",
+        "num_blocks": 2,
+    }
     assert model.model.decode_final == "closing"
     assert model.model.decode_batches == (1, 8, 12)
 
@@ -943,7 +944,7 @@ def test_a_dsa_layer_binds_its_projection_packed_with_the_index_keys(monkeypatch
         indexer.weights_proj.weight,
         indexer.wk_weights_proj_weight,
     )
-    for view, start in zip(views, (0, 3648, 3776, 3648)):
+    for view, start in zip(views, (0, 3648, 3776, 3648), strict=True):
         assert view.data_ptr() == packed[start].data_ptr()
     (attention,) = _Attention.built
     bound = [kwargs["projection_weight"] for _, kwargs in attention.layers]

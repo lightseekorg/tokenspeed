@@ -46,15 +46,24 @@ for rows, cols in [(1, 3), (8, 64), (64, 64), (2, 4096)]:
                 else None
             )
             endpoints = torch.empty_like(visible_n)
-            kwargs = dict(
-                page_size=64,
-                block_granularity=128,
-                virtual_block_count=32,
-                degree=degree,
-                rank=degree - 1,
-            )
+            kwargs = {
+                "page_size": 64,
+                "block_granularity": 128,
+                "virtual_block_count": 32,
+                "degree": degree,
+                "rank": degree - 1,
+            }
 
-            def run():
+            def run(
+                table_n=table_n,
+                lengths_n=lengths_n,
+                out=out,
+                local=local,
+                prefix=prefix,
+                kwargs=kwargs,
+                visible_n=visible_n,
+                endpoints=endpoints,
+            ):
                 compact_kvp_pages(
                     table_n,
                     lengths_n,

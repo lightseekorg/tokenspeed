@@ -34,7 +34,7 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 # This suite is CPU-only, but the runtime suite is consumed by AMD CI too.
 register_cuda_ci(est_time=5, suite="runtime-1gpu")

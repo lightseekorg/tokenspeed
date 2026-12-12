@@ -29,7 +29,7 @@ from tokenspeed.runtime.execution.query_shard import scatter_count
 from tokenspeed.runtime.layers.attention import prefill_head_exchange as exchange
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
@@ -173,15 +173,17 @@ def test_row_exchange_pads_every_rank_heads_and_hands_them_back(
 
     for rank in range(world):
 
-        def query_exchange(output, value, actual_group, **splits):
+        def query_exchange(output, value, actual_group, *, _rank=rank, **splits):
             assert actual_group == group
             assert splits == {
-                "output_split_sizes": [counts[rank]] * world,
+                "output_split_sizes": [counts[_rank]] * world,
                 "input_split_sizes": counts,
             }
-            assert torch.equal(bits(value).flatten(), bits(blocks[rank]).flatten())
+            assert torch.equal(bits(value).flatten(), bits(blocks[_rank]).flatten())
             output.copy_(
-                torch.cat([bits(own(blocks[i], rank)).flatten(1) for i in range(world)])
+                torch.cat(
+                    [bits(own(blocks[i], _rank)).flatten(1) for i in range(world)]
+                )
             )
 
         monkeypatch.setattr(exchange, "all_to_all_single", query_exchange)
@@ -192,21 +194,23 @@ def test_row_exchange_pads_every_rank_heads_and_hands_them_back(
         assert torch.equal(bits(query[:, : world * heads]), bits(own(full, rank)))
         assert not bits(query[:, world * heads :]).any()
 
-        def head_return(output, value, actual_group, **splits):
+        def head_return(output, value, actual_group, *, _rank=rank, **splits):
             assert actual_group == group
             assert splits == {
                 "output_split_sizes": counts,
-                "input_split_sizes": [counts[rank]] * world,
+                "input_split_sizes": [counts[_rank]] * world,
             }
-            sent = value.view(world, counts[rank], heads, 5)
+            sent = value.view(world, counts[_rank], heads, 5)
             for peer in range(world):
                 assert torch.equal(
-                    sent[peer], own(out, rank)[:, peer * heads : (peer + 1) * heads]
+                    sent[peer], own(out, _rank)[:, peer * heads : (peer + 1) * heads]
                 )
             output.copy_(
                 torch.cat(
                     [
-                        own(out, peer)[:, rank * heads : (rank + 1) * heads].flatten(1)
+                        own(out, peer)[:, _rank * heads : (_rank + 1) * heads].flatten(
+                            1
+                        )
                         for peer in range(world)
                     ]
                 )

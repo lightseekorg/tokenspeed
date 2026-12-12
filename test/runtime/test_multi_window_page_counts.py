@@ -87,12 +87,12 @@ def _spec(group_id, attn_kind, window=None, rows_per_page=PAGE):
 
 def _pages(specs, **kw):
     """Child pages per group (null page excluded), keyed by group id."""
-    defaults = dict(
-        max_live_requests=4,
-        max_scheduled_tokens=512,
-        max_total_tokens=4096,
-        max_context_len=4096,
-    )
+    defaults = {
+        "max_live_requests": 4,
+        "max_scheduled_tokens": 512,
+        "max_total_tokens": 4096,
+        "max_context_len": 4096,
+    }
     defaults.update(kw)
     model = capacity_model(
         specs,
@@ -113,7 +113,7 @@ def _pages(specs, **kw):
         max_total_tokens=defaults["max_total_tokens"],
         max_context_len=defaults["max_context_len"],
     )
-    return dict(zip((spec.group_id for spec in specs), pages))
+    return dict(zip((spec.group_id for spec in specs), pages, strict=True))
 
 
 class TestMultiWindowPageCountsTest:

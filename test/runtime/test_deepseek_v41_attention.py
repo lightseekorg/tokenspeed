@@ -72,7 +72,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=45, suite="runtime-1gpu")
 
@@ -338,7 +338,7 @@ def test_attention_shares_q_quantization_only_with_compatible_indexer(
         assert shared == (case in ("shared", "narrowed"))
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         for actual_index, reference_index in zip(
-            backend.calls[-1][3:5], expected_index
+            backend.calls[-1][3:5], expected_index, strict=True
         ):
             torch.testing.assert_close(actual_index, reference_index, rtol=0, atol=0)
         hook.remove()
@@ -401,7 +401,9 @@ def test_shared_q_decode_graph_replay_with_auxiliary_indexer(monkeypatch):
         graph.replay()
         expected = attention(positions, x, ctx, reduce_output=True)
         torch.testing.assert_close(captured, expected, rtol=0, atol=0)
-        for actual_index, expected_index in zip(captured_index, selected[-1]):
+        for actual_index, expected_index in zip(
+            captured_index, selected[-1], strict=True
+        ):
             torch.testing.assert_close(actual_index, expected_index, rtol=0, atol=0)
 
 
@@ -688,7 +690,7 @@ def test_compressor_query_shards_preserve_pairs_and_tails(
     _initialize(compressor)
     x = torch.randn(sum(lengths), config.hidden_size, dtype=torch.bfloat16)
     prefixes = [prefix] + [0] * (len(lengths) - 1)
-    prompts = [p + n for p, n in zip(prefixes, lengths)]
+    prompts = [p + n for p, n in zip(prefixes, lengths, strict=True)]
     reference = _backend("cpu", 2)
     meta = _extend(
         reference, _tables("cpu"), lengths, prefixes, [0] * len(lengths), prompts
@@ -728,7 +730,7 @@ def test_compressor_query_shards_preserve_pairs_and_tails(
         )
         calls = []
 
-        def gather(value, group, counts, backend=None):
+        def gather(value, group, counts, backend=None, *, calls=calls, plan=plan):
             # Only the unavailable process group is replaced: projection,
             # pair pooling and persistent tail updates execute real code.
             assert group == (0, 1, 2, 3)
@@ -754,7 +756,7 @@ def test_compressor_query_shards_preserve_pairs_and_tails(
             key_rows=QueryShardGather(plan, (0, 1, 2, 3)),
         )
         assert calls == [plan.local_rows]
-        for got, want in zip(actual, expected):
+        for got, want in zip(actual, expected, strict=True):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
         if ratio == 2:
             torch.testing.assert_close(
@@ -853,14 +855,14 @@ def test_attention_model_query_shards(monkeypatch, layer, lengths):
         ctx.query_shard = plan
         row_plan = v41._row_plan(layer, 20, ctx)
 
-        def gather_projection(payload, group, counts, backend=None):
+        def gather_projection(payload, group, counts, backend=None, *, plan=plan):
             assert payload.dtype == torch.bfloat16
             assert counts == list(plan.row_counts)
             actual = payload.view(projected.dtype)
             torch.testing.assert_close(actual, projected[plan.local_row_ids])
             return plan.to_gather_order(projected).view(torch.bfloat16)
 
-        def gather_swa(value, group, counts):
+        def gather_swa(value, group, counts, *, row_plan=row_plan):
             query_plan = row_plan.query_shard
             assert counts == list(query_plan.row_counts)
             torch.testing.assert_close(value, swa[query_plan.local_row_ids])

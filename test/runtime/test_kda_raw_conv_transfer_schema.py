@@ -41,7 +41,7 @@ class TextConfig:
 @dataclass(frozen=True)
 class ModelFacts:
     num_attention_layers: int = 1
-    hf_text_config: TextConfig = TextConfig(dict(num_heads=64, head_dim=128))
+    hf_text_config: TextConfig = TextConfig({"num_heads": 64, "head_dim": 128})
 
 
 def conv_field(axis):
@@ -70,7 +70,7 @@ def contract(tp, axis, *, padding=256):
         ),
         page_bytes=1 << 20,
     )
-    kwargs = dict(model_config=ModelFacts())
+    kwargs = {"model_config": ModelFacts()}
     schema = build_cache_transfer_schema(raw.plan, **kwargs)
     schema.validate(raw.plan)
     return replace(raw, transfer_schema=schema)

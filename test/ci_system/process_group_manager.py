@@ -16,13 +16,14 @@ mgr.terminate_all()
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import signal
 import subprocess
 import time
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable, Optional
 
 # Directory that survives across CI runs on the same host.
 # Must be writable by the runner user.
@@ -74,10 +75,8 @@ def _remove_pgid(runner_id: str) -> None:
 
 
 def _kill_pgid(pgid: int, sig: signal.Signals) -> None:
-    try:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
 
 
 class ProcessGroupManager:
@@ -141,10 +140,10 @@ class ProcessGroupManager:
         command: str,
         *,
         shell: bool = True,
-        cwd: Optional[Path] = None,
-        env: Optional[dict] = None,
+        cwd: Path | None = None,
+        env: dict | None = None,
         dry_run: bool = False,
-    ) -> Optional[subprocess.Popen]:
+    ) -> subprocess.Popen | None:
         """Launch command in a new process group (long-running server)."""
         print(f"[pgm] start: launching command for runner={self.runner_id}", flush=True)
         print(f"$ {command}", flush=True)
@@ -185,8 +184,8 @@ class ProcessGroupManager:
         command: str,
         *,
         shell: bool = True,
-        cwd: Optional[Path] = None,
-        env: Optional[dict] = None,
+        cwd: Path | None = None,
+        env: dict | None = None,
         dry_run: bool = False,
         check: bool = True,
     ) -> dict:

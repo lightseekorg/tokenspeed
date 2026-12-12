@@ -37,7 +37,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -192,7 +192,9 @@ def test_the_base_backend_admits_nothing_and_its_command_agrees() -> None:
     extend = ForwardMode.EXTEND
     assert AttentionBackend.admits_prefill_graph(object(), 8, 1, extend) is False
     for admits in (True, False):
-        stub = SimpleNamespace(admits_prefill_graph=lambda *_a, **_k: admits)
+        stub = SimpleNamespace(
+            admits_prefill_graph=lambda *_a, _admits=admits, **_k: _admits
+        )
         assert (
             AttentionBackend.prepare_prefill_metadata(stub, 8, 1, extend, capture=True)
             is admits
@@ -208,14 +210,14 @@ def test_the_hybrid_wrapper_needs_its_own_counter_and_the_inner_answer() -> None
     ):
         calls = []
 
-        def _inner_admits(*args, _inner=inner):
-            calls.append(("admits", *args))
+        def _inner_admits(*args, _inner=inner, _calls=calls):
+            _calls.append(("admits", *args))
             return _inner
 
         hybrid.step_counter = step_counter
         hybrid.linear_attn_backend = SimpleNamespace(
             admits_prefill_graph=_inner_admits,
-            prepare_prefill_metadata=lambda *args, capture: calls.append(
+            prepare_prefill_metadata=lambda *args, capture, _calls=calls: _calls.append(
                 ("prepare", *args, capture)
             )
             or True,

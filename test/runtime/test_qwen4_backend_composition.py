@@ -196,15 +196,15 @@ def test_verify_workspace_counts_each_consumer_once_and_checks_zero_budget(
         consumer("ple", 5) if has_ple else None,
         consumer("qsa", 7) if has_qsa else None,
     )
-    kwargs = dict(
-        verify_width=width,
-        config=config,
-        backend=root,
-        draft_backend=None,
-        uses_paged_state_verify=True,
-        is_inkling=False,
-        qsa_bf16_scratch=None,
-    )
+    kwargs = {
+        "verify_width": width,
+        "config": config,
+        "backend": root,
+        "draft_backend": None,
+        "uses_paged_state_verify": True,
+        "is_inkling": False,
+        "qsa_bf16_scratch": None,
+    }
     target_verify = width > 1 and not is_draft
     gdn_history = has_gdn and not is_draft
     verify_bytes = (5 * has_ple + 7 * has_qsa) if target_verify else 0

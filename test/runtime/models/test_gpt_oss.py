@@ -201,7 +201,7 @@ class TestGptOss:
         try:
             if not _wait_for_server(port):
                 _pytest_msg_1 = f"[{case.name}] Server did not start within {TIMEOUT}s"
-                assert False, _pytest_msg_1
+                raise AssertionError(_pytest_msg_1)
 
             for i, q in enumerate(QUALITY_CHECKS):
                 data = _chat(port, q["messages"], max_tokens=q["max_tokens"])

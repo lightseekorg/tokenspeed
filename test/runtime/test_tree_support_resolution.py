@@ -29,42 +29,42 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
-from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.cache_group_geometry import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.cache_group_geometry import (
     CacheGroupGeometry,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.mha import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.mha import (
     MHAAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.qsa import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.qsa import (
     QSAAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.router import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.router import (
     CacheGroupRouter,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.tokenspeed_mla import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.tokenspeed_mla import (
     CuteDSLMLABackend,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
     TRTLLMMHAAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (
     TRTLLMMLABackend,
 )
-from tokenspeed.runtime.layers.attention.backends.state.kda import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.state.kda import (
     KdaAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.state.mamba import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     MambaAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.state.mamba2 import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.state.mamba2 import (
     Mamba2AttnBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.support import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.support import (
     resolve_tree_support,
 )
 
@@ -102,9 +102,9 @@ def _router(*leaves, attn_kind="full_history", entry_stride=1):
     router = object.__new__(CacheGroupRouter)
     router.leaves = {str(gid): leaf for gid, leaf in enumerate(leaves)}
     router._geometry = CacheGroupGeometry(
-        attn_kinds={gid: attn_kind for gid in router.leaves},
-        row_geometry={gid: (64, entry_stride) for gid in router.leaves},
-        windows={gid: None for gid in router.leaves},
+        attn_kinds=dict.fromkeys(router.leaves, attn_kind),
+        row_geometry=dict.fromkeys(router.leaves, (64, entry_stride)),
+        windows=dict.fromkeys(router.leaves),
     )
     return router
 

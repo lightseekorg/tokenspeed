@@ -147,7 +147,7 @@ class TestGroupSpecsFromLayerTypesTest:
         )
 
     def test_sliding_subgroup_nondigit_suffix_raises(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             _specs(
                 layer_types=["full_attention", "sliding_attention_x"],
                 sliding_window_tokens=64,
@@ -155,7 +155,7 @@ class TestGroupSpecsFromLayerTypesTest:
             )
 
     def test_unknown_layer_type_raises(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             _specs(
                 layer_types=["full_attention", "banana_attention"],
                 sliding_window_tokens=None,
@@ -163,7 +163,7 @@ class TestGroupSpecsFromLayerTypesTest:
             )
 
     def test_sliding_without_window_raises(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             _specs(
                 layer_types=["sliding_attention"],
                 sliding_window_tokens=None,
@@ -185,9 +185,9 @@ class TestGroupSpecsFromLayerTypesTest:
         # State groups declare no rows and cover no token span.
         assert (state.rows_per_page) is None
         assert (state.entry_stride_tokens) is None
-        with pytest.raises((TypeError)):
+        with pytest.raises(TypeError):
             _ = state.block_granularity
-        with pytest.raises((TypeError)):
+        with pytest.raises(TypeError):
             _ = state.page_size
         full = by_id["full_attention"]
         assert (full.page_size) == (16)
@@ -273,7 +273,7 @@ class TestMultiWindowGroupSpecsTest:
             assert (s.rows_per_page) == (16)
 
     def test_window_sequence_length_mismatch_raises(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             _specs(
                 layer_types=["full_attention", "sliding_attention"],
                 sliding_window_tokens=[None, 4, 512],
@@ -281,7 +281,7 @@ class TestMultiWindowGroupSpecsTest:
             )
 
     def test_sliding_layer_without_window_in_sequence_raises(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             _specs(
                 layer_types=["full_attention", "sliding_attention"],
                 sliding_window_tokens=[None, None],
@@ -289,7 +289,7 @@ class TestMultiWindowGroupSpecsTest:
             )
 
     def test_full_layer_with_positive_window_in_sequence_raises(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             _specs(
                 layer_types=["full_attention", "sliding_attention"],
                 sliding_window_tokens=[64, 64],
@@ -297,7 +297,7 @@ class TestMultiWindowGroupSpecsTest:
             )
 
     def test_linear_layer_with_positive_window_in_sequence_raises(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             _specs(
                 layer_types=["linear_attention", "full_attention"],
                 sliding_window_tokens=[128, None],
@@ -393,7 +393,7 @@ class TestCacheGroupSpecShapeTest:
         assert (spec.block_granularity) == (64)
 
     def test_missing_row_geometry_raises(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             CacheGroupSpec(
                 group_id="kv",
                 attn_kind="full_history",

@@ -97,14 +97,14 @@ def test_router_keeps_correction_bias_and_float32_logits():
     )
 
 
-from test_dots3_note_cache import dots_runtime
-from test_dots3_note_config import checkpoint
+from test_dots3_note_cache import dots_runtime  # noqa: E402, F401
+from test_dots3_note_config import checkpoint  # noqa: E402, F401
 
 
 @pytest.mark.parametrize("layer_id", [0, 2])
 @torch.inference_mode()
 def test_attention_prefix_and_decode_match_cold_prefill(
-    dots_runtime, checkpoint, monkeypatch, layer_id
+    dots_runtime, checkpoint, monkeypatch, layer_id  # noqa: F811
 ):
     from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
     from tokenspeed.runtime.distributed import Mapping

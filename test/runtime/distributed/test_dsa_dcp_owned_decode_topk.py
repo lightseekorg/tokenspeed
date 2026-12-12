@@ -272,14 +272,14 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
             backend.iris.install_pull_exchange(group, exchange)
             if merge is not None:
                 backend.iris.install_topk_merge(group, merge)
-        kwargs = dict(
-            page_size=_PAGE,
-            topk=_TOPK,
-            softmax_scale=0.1,
-            initial_tokens=0,
-            local_tokens=0,
-            query_group_size=_Q_LEN,
-        )
+        kwargs = {
+            "page_size": _PAGE,
+            "topk": _TOPK,
+            "softmax_scale": 0.1,
+            "initial_tokens": 0,
+            "local_tokens": 0,
+            "query_group_size": _Q_LEN,
+        }
 
         def metadata_of(q, weights, plane, table, seq_lens, placement):
             requests, causal = _verify_rows(seq_lens)
@@ -400,7 +400,7 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
                     late.copy_(rider)
                 waits = []
 
-                def rider_ready():
+                def rider_ready(waits=waits, producer=producer):
                     waits.append(producer)
                     torch.cuda.current_stream().wait_stream(producer)
 

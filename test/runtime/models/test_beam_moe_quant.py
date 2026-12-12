@@ -67,15 +67,17 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from test.runtime.models.beam_fixture import tiny_config as base_tiny_config
-from test.runtime.models.beam_fixture import (
+from test.runtime.models.beam_fixture import (  # noqa: E402
+    tiny_config as base_tiny_config,
+)
+from test.runtime.models.beam_fixture import (  # noqa: E402
     tiny_weights,
     write_tiny_checkpoint,
 )
-from test.runtime.models.conftest import model_config as _model_config
-from test.runtime.models.conftest import server_args as _server_args
+from test.runtime.models.conftest import model_config as _model_config  # noqa: E402
+from test.runtime.models.conftest import server_args as _server_args  # noqa: E402
 
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(
     est_time=30, suite="runtime-1gpu", disabled_on_runners=["amd-*", "h100-*"]
@@ -230,13 +232,13 @@ def test_ranks_that_disagree_fail_startup(monkeypatch, peer):
 
 
 # ---------------------------------------------------------------- expert parallelism
-EP_GRID = dict(
-    num_experts=256,
-    n_group=8,
-    topk_group=4,
-    num_experts_per_tok=8,
-    num_key_value_heads=8,
-)
+EP_GRID = {
+    "num_experts": 256,
+    "n_group": 8,
+    "topk_group": 4,
+    "num_experts_per_tok": 8,
+    "num_key_value_heads": 8,
+}
 
 
 def _ep_mapping(rank, ep=8, **sizes):
@@ -836,19 +838,19 @@ def fp8_checkpoints(tmp_path_factory):
     return paths
 
 
-BEAM_GEOMETRY = dict(
-    hidden_size=5120,
-    moe_intermediate_size=2560,
-    num_experts=256,
-    num_experts_per_tok=8,
-    n_group=8,
-    topk_group=4,
-)
+BEAM_GEOMETRY = {
+    "hidden_size": 5120,
+    "moe_intermediate_size": 2560,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "n_group": 8,
+    "topk_group": 4,
+}
 # layout: (mapping, ispp planned and resident, local experts, EP size)
 LAYOUTS = {
-    "tp8": (dict(world_size=8), 320, 256, 1),
-    "tp4": (dict(world_size=4), 640, 256, 1),
-    "ep8": (dict(world_size=8, moe_ep_size=8), 2560, 32, 8),
+    "tp8": ({"world_size": 8}, 320, 256, 1),
+    "tp4": ({"world_size": 4}, 640, 256, 1),
+    "ep8": ({"world_size": 8, "moe_ep_size": 8}, 2560, 32, 8),
 }
 
 

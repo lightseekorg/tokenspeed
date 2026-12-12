@@ -23,11 +23,6 @@
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=1, suite="runtime-1gpu")
-
 import pytest
 
 from tokenspeed.runtime.configs.model_profile import (
@@ -35,20 +30,25 @@ from tokenspeed.runtime.configs.model_profile import (
     resolve_history_seed_lookback,
 )
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=1, suite="runtime-1gpu")
+
 
 def _profile(**overrides) -> ModelProfile:
-    fields = dict(
-        configure_attention=lambda model, args: None,
-        create_attention_config=None,
-        cache_family="test_history",
-        linear_attention=None,
-        default_attention_backend=None,
-        request_token_history=True,
-        is_multimodal=False,
-        tokenizer_kwargs={},
-        attention_instances_per_layer=1,
-        numerics_envelopes=frozenset({"auto"}),
-    )
+    fields = {
+        "configure_attention": lambda model, args: None,
+        "create_attention_config": None,
+        "cache_family": "test_history",
+        "linear_attention": None,
+        "default_attention_backend": None,
+        "request_token_history": True,
+        "is_multimodal": False,
+        "tokenizer_kwargs": {},
+        "attention_instances_per_layer": 1,
+        "numerics_envelopes": frozenset({"auto"}),
+    }
     fields.update(overrides)
     return ModelProfile(**fields)
 

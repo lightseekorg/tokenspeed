@@ -31,7 +31,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=90, suite="runtime-1gpu", disabled_on_runners=["amd-*"])
 
@@ -497,13 +497,13 @@ def test_dspark_logprobs_match_fullwidth_and_follow_grammar_csr(monkeypatch):
         backend, starts=[0, WIDTH, 2 * WIDTH, 3 * WIDTH]
     )
     vocab_mask = _grammar_rows(logits.shape[0])
-    common = dict(
-        slots=slots,
-        candidates=candidates,
-        draft_probs=draft,
-        frontiers=frontiers,
-        vocab_mask=vocab_mask,
-    )
+    common = {
+        "slots": slots,
+        "candidates": candidates,
+        "draft_probs": draft,
+        "frontiers": frontiers,
+        "vocab_mask": vocab_mask,
+    }
     fullwidth = _verify(
         backend,
         logits=logits.clone(),

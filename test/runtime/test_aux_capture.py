@@ -30,7 +30,7 @@ from torch import nn
 
 # CPU-only test scheduled in runtime-1gpu because it imports the full runtime.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -125,7 +125,7 @@ def test_aux_capture_is_the_reduced_layer_input(model_cls):
     )
 
     assert len(aux) == 2
-    for got, layer in zip(aux, (layers[1], layers[3])):
+    for got, layer in zip(aux, (layers[1], layers[3]), strict=True):
         torch.testing.assert_close(got, layer.input_stream, rtol=0, atol=0)
 
 

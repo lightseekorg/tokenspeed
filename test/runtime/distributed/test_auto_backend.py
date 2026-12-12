@@ -102,7 +102,9 @@ def test_iris_collection_fallback_reduces_each_tensor(monkeypatch):
     assert fallback.all_reduce.call_count == len(tensors)
     assert all(
         call.args[0] is tensor
-        for call, tensor in zip(fallback.all_reduce.call_args_list, tensors)
+        for call, tensor in zip(
+            fallback.all_reduce.call_args_list, tensors, strict=True
+        )
     )
 
 
@@ -201,9 +203,11 @@ def test_iris_preparation_keeps_requested_staging(monkeypatch):
         iris_module, "current_platform", lambda: SimpleNamespace(is_amd=True)
     )
     monkeypatch.setattr(backend, "_create", create)
-    capacities = dict(
-        staged_max_numel=512, producer_direct_max_numel=512, dtype=torch.bfloat16
-    )
+    capacities = {
+        "staged_max_numel": 512,
+        "producer_direct_max_numel": 512,
+        "dtype": torch.bfloat16,
+    }
     assert backend.prepare_all_reduce_buffers(group, **capacities)
     assert created == [(group, torch.bfloat16, 512, 512)]
     assert backend.prepare_all_reduce_buffers(group, **capacities)
@@ -307,9 +311,11 @@ def test_public_preparation_preserves_capacities(backend, monkeypatch):
     monkeypatch.setitem(global_server_args_dict, "mapping", None)
     backend._trtllm_ar.has_trtllm_ar.return_value = False
     backend._iris.prepare_all_reduce_buffers.return_value = True
-    capacities = dict(
-        staged_max_numel=0, producer_direct_max_numel=512 * 10752, dtype=torch.bfloat16
-    )
+    capacities = {
+        "staged_max_numel": 0,
+        "producer_direct_max_numel": 512 * 10752,
+        "dtype": torch.bfloat16,
+    }
     group = tuple(range(8))
     assert prepare_all_reduce_buffers(group, **capacities, backend=backend)
     backend._iris.prepare_all_reduce_buffers.assert_called_once_with(
@@ -410,7 +416,9 @@ def test_nccl_collection_uses_single_tensor_path():
 
     outputs = backend.all_reduce(tensors, (0,))
 
-    assert all(output is tensor for output, tensor in zip(outputs, tensors))
+    assert all(
+        output is tensor for output, tensor in zip(outputs, tensors, strict=True)
+    )
 
 
 def _bytes(tensor: torch.Tensor) -> torch.Tensor:
@@ -467,7 +475,9 @@ def test_trtllm_collection_uses_fallback_single_tensor_path():
 
     outputs = backend.all_reduce(tensors, (0, 1))
 
-    assert all(output is tensor for output, tensor in zip(outputs, tensors))
+    assert all(
+        output is tensor for output, tensor in zip(outputs, tensors, strict=True)
+    )
     assert fallback.all_reduce.call_count == len(tensors)
 
 

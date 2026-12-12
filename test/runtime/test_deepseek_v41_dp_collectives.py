@@ -26,6 +26,7 @@ or use ordinary pytest to launch the registered two-rank regression.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -82,7 +83,10 @@ class _GlooCommTransport:
         received = [torch.empty_like(padded) for _ in scattered_num_tokens]
         dist.all_gather(received, padded, group=dist.group.WORLD)
         result = torch.cat(
-            [part[:rows] for part, rows in zip(received, scattered_num_tokens)],
+            [
+                part[:rows]
+                for part, rows in zip(received, scattered_num_tokens, strict=True)
+            ],
             dim=0,
         )
         self.gathered.append(result.detach().clone())
@@ -213,22 +217,16 @@ def _stop_owned_process_tree(process, root, known_children):
 
     descendants = list(descendants.values())
     for child in reversed(descendants):
-        try:
+        with contextlib.suppress(psutil.NoSuchProcess):
             child.terminate()
-        except psutil.NoSuchProcess:
-            pass
     if root is not None:
-        try:
+        with contextlib.suppress(psutil.NoSuchProcess):
             root.terminate()
-        except psutil.NoSuchProcess:
-            pass
 
     _, alive = psutil.wait_procs(descendants, timeout=2)
     for child in alive:
-        try:
+        with contextlib.suppress(psutil.NoSuchProcess):
             child.kill()
-        except psutil.NoSuchProcess:
-            pass
     _, alive = psutil.wait_procs(alive, timeout=2)
     running = []
     for child in alive:
@@ -245,10 +243,8 @@ def _stop_owned_process_tree(process, root, known_children):
             process.wait(timeout=2)
         except subprocess.TimeoutExpired:
             if root is not None:
-                try:
+                with contextlib.suppress(psutil.NoSuchProcess):
                     root.kill()
-                except psutil.NoSuchProcess:
-                    pass
             process.wait(timeout=2)
     if tree_error is not None:
         raise TimeoutError("could not enumerate owned child processes") from tree_error
@@ -273,13 +269,11 @@ def _run_gloo_workers(command, timeout):
         try:
             while True:
                 if root is not None:
-                    try:
+                    with contextlib.suppress(psutil.NoSuchProcess):
                         known_children.update(
                             (child.pid, child)
                             for child in root.children(recursive=True)
                         )
-                    except psutil.NoSuchProcess:
-                        pass
                 remaining = max(0.0, deadline - time.monotonic())
                 try:
                     stdout, stderr = process.communicate(timeout=min(0.1, remaining))
@@ -437,7 +431,7 @@ def _run_round(model, reference_model, rank, name, round_index, transport):
         received = [torch.empty_like(padded) for _ in counts]
         dist.all_gather(received, padded, group=dist.group.WORLD)
         actual_output = torch.cat(
-            [part[:rows] for part, rows in zip(received, counts)], dim=0
+            [part[:rows] for part, rows in zip(received, counts, strict=True)], dim=0
         )
     else:
         actual_output = output.new_empty((0, output.shape[-1]))

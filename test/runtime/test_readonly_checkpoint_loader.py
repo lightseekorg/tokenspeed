@@ -29,14 +29,14 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from tokenspeed.runtime.configs.load_config import LoadConfig
+from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.model_loader.loader import DefaultModelLoader
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
-from tokenspeed.runtime.configs.load_config import LoadConfig
-from tokenspeed.runtime.distributed.mapping import Mapping
-from tokenspeed.runtime.model_loader.loader import DefaultModelLoader
 
 
 class _HostWeights(torch.nn.Module):

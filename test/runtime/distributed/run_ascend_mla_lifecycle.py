@@ -29,7 +29,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace as NS
+from types import SimpleNamespace
 
 import torch
 import torch_npu  # noqa: F401
@@ -57,7 +57,9 @@ world = int(os.environ["WORLD_SIZE"])
 assert world == 8
 torch.set_num_threads(1)
 torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
-pg.init_distributed(NS(world_size=world, rank=rank), backend="hccl", timeout=180)
+pg.init_distributed(
+    SimpleNamespace(world_size=world, rank=rank), backend="hccl", timeout=180
+)
 pg.init_process_group(tuple(range(world)), backend="hccl")
 
 global_server_args_dict.update(chunked_prefill_size=256, mla_chunk_multiplier=1)
@@ -101,7 +103,7 @@ def run(degree):
         scaling=192**-0.5,
         kv_cache_dim=576,
     )
-    config = NS(
+    config = SimpleNamespace(
         device="npu",
         dtype=torch.bfloat16,
         kv_cache_dtype=torch.bfloat16,
@@ -119,7 +121,7 @@ def run(degree):
         block_granularity=S, virtual_block_count=capacity, shard_count=degree
     )
     backend.init_cuda_graph_state(B)
-    layer = NS(
+    layer = SimpleNamespace(
         layer_id=0,
         scaling=192**-0.5,
         logit_cap=0,
@@ -133,7 +135,7 @@ def run(degree):
         :, rank * H : (rank + 1) * H
     ].contiguous()
     wn = weight.flatten(1).npu()
-    model = NS(
+    model = SimpleNamespace(
         num_local_heads=H,
         v_head_dim=128,
         qk_nope_head_dim=128,
@@ -141,7 +143,7 @@ def run(degree):
         kv_b_proj=lambda x: (x @ wn, None),
         attn_mha=layer,
     )
-    ctx = NS(attn_backend=backend, token_to_kv_pool=pool)
+    ctx = SimpleNamespace(attn_backend=backend, token_to_kv_pool=pool)
     for prefix, extend, label in [
         ([0, 0], [129, 257], "prefill"),
         ([129, 257], [5, 3], "cached_prefill"),
@@ -150,7 +152,7 @@ def run(degree):
         if label == "page_reuse":
             # Reassign the same physical pages to other requests without clearing.
             table = table.flip(0).contiguous()
-        lengths = [p + e for p, e in zip(prefix, extend)]
+        lengths = [p + e for p, e in zip(prefix, extend, strict=True)]
         rows = sum(extend)
         slots = torch.tensor(
             [

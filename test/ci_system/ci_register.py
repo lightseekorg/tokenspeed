@@ -18,13 +18,12 @@ import ast
 import warnings
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import List, Optional
 
 __all__ = [
-    "DeviceBackend",
     "CIRegistry",
-    "collect_tests",
+    "DeviceBackend",
     "auto_partition",
+    "collect_tests",
     "register_cuda_ci",
     "ut_parse_one_file",
 ]
@@ -54,29 +53,29 @@ class CIRegistry:
     suite: str
     nightly: bool = False
     # Globally disabled. None = enabled, string = disabled-everywhere reason.
-    disabled: Optional[str] = None
+    disabled: str | None = None
     # Per-runner skip: list of fnmatch patterns matched against the
     # CI_RUNNER_LABEL env var at run time. Examples: ["linux-mi35*"],
     # ["h100-1gpu", "b200-*"]. Empty / None => no per-runner restriction.
-    disabled_on_runners: Optional[List[str]] = None
-    disabled_on_runners_reason: Optional[str] = None
+    disabled_on_runners: list[str] | None = None
+    disabled_on_runners_reason: str | None = None
     # Why the file needs its GPUs to itself, e.g. it reads device-wide free
     # memory, starts an engine or asserts on timing. None = it may share them.
-    exclusive_gpu: Optional[str] = None
+    exclusive_gpu: str | None = None
     # Files naming the same group never run at the same time, though each may
     # run next to other files, e.g. tests that start multi-process groups.
-    exclusive_group: Optional[str] = None
+    exclusive_group: str | None = None
 
 
 def register_cuda_ci(
     est_time: float,
     suite: str,
     nightly: bool = False,
-    disabled: Optional[str] = None,
-    disabled_on_runners: Optional[List[str]] = None,
-    disabled_on_runners_reason: Optional[str] = None,
-    exclusive_gpu: Optional[str] = None,
-    exclusive_group: Optional[str] = None,
+    disabled: str | None = None,
+    disabled_on_runners: list[str] | None = None,
+    disabled_on_runners_reason: str | None = None,
+    exclusive_gpu: str | None = None,
+    exclusive_group: str | None = None,
 ):
     """Marker for CUDA CI registration (parsed via AST; runtime no-op)."""
     return None
@@ -111,13 +110,13 @@ class RegistryVisitor(ast.NodeVisitor):
         float,
         str,
         bool,
-        Optional[str],
-        Optional[List[str]],
-        Optional[str],
-        Optional[str],
-        Optional[str],
+        str | None,
+        list[str] | None,
+        str | None,
+        str | None,
+        str | None,
     ]:
-        args = {name: _UNSET for name in _PARAM_ORDER}
+        args = dict.fromkeys(_PARAM_ORDER, _UNSET)
         seen = set()
 
         if any(isinstance(arg, ast.Starred) for arg in func_call.args):
@@ -129,7 +128,7 @@ class RegistryVisitor(ast.NodeVisitor):
                 f"{self.filename}: too many positional arguments in {func_call.func.id}()"
             )
 
-        for name, arg in zip(_PARAM_ORDER, func_call.args):
+        for name, arg in zip(_PARAM_ORDER, func_call.args, strict=False):
             seen.add(name)
             args[name] = self._constant_value(arg)
 
@@ -183,7 +182,7 @@ class RegistryVisitor(ast.NodeVisitor):
 
         dor_value = args["disabled_on_runners"]
         if dor_value is _UNSET or dor_value is None:
-            disabled_on_runners: Optional[List[str]] = None
+            disabled_on_runners: list[str] | None = None
         elif isinstance(dor_value, list) and all(
             isinstance(item, str) and item for item in dor_value
         ):
@@ -197,7 +196,7 @@ class RegistryVisitor(ast.NodeVisitor):
 
         dor_reason_value = args["disabled_on_runners_reason"]
         if dor_reason_value is _UNSET:
-            disabled_on_runners_reason: Optional[str] = None
+            disabled_on_runners_reason: str | None = None
         elif dor_reason_value is None or isinstance(dor_reason_value, str):
             disabled_on_runners_reason = dor_reason_value
         else:
@@ -283,9 +282,9 @@ class RegistryVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def ut_parse_one_file(filename: str) -> List[CIRegistry]:
+def ut_parse_one_file(filename: str) -> list[CIRegistry]:
     """Parse a single test file and return all CI registrations found."""
-    with open(filename, "r") as f:
+    with open(filename) as f:
         file_content = f.read()
     tree = ast.parse(file_content, filename=filename)
     visitor = RegistryVisitor(filename=filename)
@@ -293,7 +292,7 @@ def ut_parse_one_file(filename: str) -> List[CIRegistry]:
     return visitor.registries
 
 
-def auto_partition(files: List[CIRegistry], rank: int, size: int) -> List[CIRegistry]:
+def auto_partition(files: list[CIRegistry], rank: int, size: int) -> list[CIRegistry]:
     """Partition files into `size` sublists with approximately equal sums of
     estimated times using a greedy algorithm (LPT heuristic), and return the
     partition for the specified rank.
@@ -305,7 +304,7 @@ def auto_partition(files: List[CIRegistry], rank: int, size: int) -> List[CIRegi
     # deterministic partitioning regardless of glob ordering.
     sorted_files = sorted(files, key=lambda f: (-f.est_time, f.filename))
 
-    partitions: List[List[CIRegistry]] = [[] for _ in range(size)]
+    partitions: list[list[CIRegistry]] = [[] for _ in range(size)]
     partition_sums = [0.0] * size
 
     # Greedily assign each file to the partition with the smallest current total time
@@ -319,7 +318,7 @@ def auto_partition(files: List[CIRegistry], rank: int, size: int) -> List[CIRegi
     return []
 
 
-def collect_tests(files: list[str], sanity_check: bool = True) -> List[CIRegistry]:
+def collect_tests(files: list[str], sanity_check: bool = True) -> list[CIRegistry]:
     """Collect CI registrations from a list of test files.
 
     Args:
@@ -335,7 +334,7 @@ def collect_tests(files: list[str], sanity_check: bool = True) -> List[CIRegistr
             if sanity_check:
                 raise ValueError(msg)
             else:
-                warnings.warn(msg)
+                warnings.warn(msg, stacklevel=2)
                 continue
 
         ci_tests.extend(registries)

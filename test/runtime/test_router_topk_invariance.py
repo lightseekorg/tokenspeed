@@ -25,6 +25,11 @@ from pathlib import Path
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.moe import plan_softmax_bias_topk, softmax_bias_topk
+from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import NoKernelFoundError
+
+from tokenspeed.runtime.layers.moe.topk import torch_router_topk
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci
@@ -36,11 +41,6 @@ register_cuda_ci(
     disabled_on_runners_reason="the batch-invariant torch router is registered for NVIDIA only",
 )
 
-from tokenspeed_kernel.ops.moe import plan_softmax_bias_topk, softmax_bias_topk
-from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.selection import NoKernelFoundError
-
-from tokenspeed.runtime.layers.moe.topk import torch_router_topk
 
 # torch_softmax_bias_topk declares batch invariance only on NVIDIA.
 pytestmark = pytest.mark.skipif(
@@ -112,10 +112,12 @@ def test_original_longcat_router_and_planned_router_are_bitwise(dtype, experts, 
                     frozen = original_router(
                         batch, bias, top_k, num_real, 2.5, index_dtype
                     )
-                    for actual, old, reference in zip(legacy, frozen, planned):
+                    for actual, old, reference in zip(
+                        legacy, frozen, planned, strict=True
+                    ):
                         bits(actual, old)  # LongCat behavior, same input batch
                         bits(reference, old)
-                    for actual, baseline in zip(planned, expected):
+                    for actual, baseline in zip(planned, expected, strict=True):
                         bits(actual[offset:], baseline)
                 for row in range(len(x)):
                     single = softmax_bias_topk(
@@ -127,7 +129,7 @@ def test_original_longcat_router_and_planned_router_are_bitwise(dtype, experts, 
                         indices_dtype=index_dtype,
                         plan=plan,
                     )
-                    for actual, baseline in zip(single, expected):
+                    for actual, baseline in zip(single, expected, strict=True):
                         bits(actual, baseline[row : row + 1])
                 order = torch.arange(len(x) - 1, -1, -1, device="cuda")
                 reordered = softmax_bias_topk(
@@ -139,7 +141,7 @@ def test_original_longcat_router_and_planned_router_are_bitwise(dtype, experts, 
                     indices_dtype=index_dtype,
                     plan=plan,
                 )
-                for actual, baseline in zip(reordered, expected):
+                for actual, baseline in zip(reordered, expected, strict=True):
                     bits(actual, baseline[order])
 
 
@@ -171,7 +173,7 @@ def test_tied_router_cuda_graph_updates_logits_and_bias():
         graph.replay()
         torch.cuda.synchronize()
         expected = original_router(x, bias, 12, 384, 6, torch.int32)
-        for a, b in zip(output, expected):
+        for a, b in zip(output, expected, strict=True):
             bits(a, b)
 
 

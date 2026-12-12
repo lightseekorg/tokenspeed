@@ -30,30 +30,32 @@ import torch
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
-import tokenspeed.runtime.layers.attention.qsa.indexer as qsa_indexer_module
-from tokenspeed.runtime.execution.breakable_cuda_graph import (
+import tokenspeed.runtime.layers.attention.qsa.indexer as qsa_indexer_module  # noqa: E402
+from tokenspeed.runtime.execution.breakable_cuda_graph import (  # noqa: E402
     BreakableCapture,
     active_forward,
 )
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
-from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
+    SparseTopKShare,
+)
+from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (  # noqa: E402
     Qwen4ExpBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp_ple import (
+from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp_ple import (  # noqa: E402
     PLEForwardMetadata,
 )
-from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (  # noqa: E402
     qwen4_exp_ple_context_field,
     qwen4_exp_ple_conv_field,
 )
-from tokenspeed.runtime.layers.attention.qsa.indexer import QSAIndexer
-from tokenspeed.runtime.layers.attention.qsa.metadata import QSASelection
-from tokenspeed.runtime.layers.qwen4_exp_ple import Qwen4ExpPLELayer
+from tokenspeed.runtime.layers.attention.qsa.indexer import QSAIndexer  # noqa: E402
+from tokenspeed.runtime.layers.attention.qsa.metadata import QSASelection  # noqa: E402
+from tokenspeed.runtime.layers.qwen4_exp_ple import Qwen4ExpPLELayer  # noqa: E402
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

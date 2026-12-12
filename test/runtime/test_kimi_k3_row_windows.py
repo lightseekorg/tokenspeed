@@ -49,7 +49,7 @@ import torch
 import torch.distributed as dist
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
@@ -351,7 +351,7 @@ def test_windowed_junction_keeps_the_bits_of_the_whole_partial(
         torch.cuda.synchronize()
         dist.barrier()
         for name, actual, expected_part in zip(
-            ("residual", "mix", "columns"), got, expected
+            ("residual", "mix", "columns"), got, expected, strict=True
         ):
             _agree(
                 actual is None or _same_bits(actual, expected_part),
@@ -373,7 +373,7 @@ def test_windowed_junction_keeps_the_bits_of_the_whole_partial(
         torch.cuda.synchronize()
         dist.barrier()
         for name, actual, expected_part in zip(
-            ("residual", "mix", "columns"), outputs, expected
+            ("residual", "mix", "columns"), outputs, expected, strict=True
         ):
             _agree(
                 actual is None or _same_bits(actual, expected_part),
@@ -395,7 +395,7 @@ def test_windows_whose_junction_never_ran_do_not_satisfy_the_next(group, kind):
     torch.cuda.synchronize()
     dist.barrier()
     for name, actual, expected_part in zip(
-        ("residual", "mix", "columns"), got, expected
+        ("residual", "mix", "columns"), got, expected, strict=True
     ):
         _agree(
             actual is None or _same_bits(actual, expected_part),
@@ -423,7 +423,7 @@ def test_the_launch_takes_the_windows_beside_the_producer_stream(group, kind):
     dist.barrier()
     _agree(bool(torch.isnan(junction.staged).all()), f"the spoiled {kind} partial")
     for name, actual, expected_part in zip(
-        ("residual", "mix", "columns"), got, expected
+        ("residual", "mix", "columns"), got, expected, strict=True
     ):
         _agree(
             actual is None or _same_bits(actual, expected_part),
@@ -453,7 +453,7 @@ def test_rounds_past_32_bits_and_past_a_wrap_wait_for_their_windows(
     dist.barrier()
     _agree(int(junction.ready[-1].item()) == next_round, f"the round after {seed}")
     for name, actual, expected_part in zip(
-        ("residual", "mix", "columns"), got, expected
+        ("residual", "mix", "columns"), got, expected, strict=True
     ):
         _agree(
             actual is None or _same_bits(actual, expected_part),
@@ -594,13 +594,15 @@ def _check_row_junction_survives_release() -> None:
         assert ordinary == 0, f"{ordinary} ordinary bytes after release {cycle}: {live}"
         saver.resume()
         assert [table.data_ptr() for table in tables] == pointers
-        assert all(torch.equal(t.cpu(), c) for t, c in zip(tables, contents))
-        for case, reference in zip(cases, expected):
+        assert all(
+            torch.equal(t.cpu(), c) for t, c in zip(tables, contents, strict=True)
+        )
+        for case, reference in zip(cases, expected, strict=True):
             got = case.snapshot(case.run(windowed=True, mixed=True))
             torch.cuda.synchronize()
             dist.barrier()
             for name, actual, expected_part in zip(
-                ("residual", "mix", "columns"), got, reference
+                ("residual", "mix", "columns"), got, reference, strict=True
             ):
                 _agree(
                     actual is None or _same_bits(actual, expected_part),

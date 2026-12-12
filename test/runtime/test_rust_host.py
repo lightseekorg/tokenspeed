@@ -43,7 +43,7 @@ import torch
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
@@ -983,13 +983,13 @@ def test_request_length_limits_reserve_the_first_decode_window():
 def test_prefill_kv_capacity_must_exceed_the_unchanged_prompt_limit(
     pages, max_input, valid
 ):
-    args = dict(
-        context_len=max_input + 1,
-        max_single_request_tokens=max_input + 32,
-        decode_input_tokens=1,
-        max_kv_page_num=pages,
-        prefix_granularity=128,
-    )
+    args = {
+        "context_len": max_input + 1,
+        "max_single_request_tokens": max_input + 32,
+        "decode_input_tokens": 1,
+        "max_kv_page_num": pages,
+        "prefix_granularity": 128,
+    }
     if valid:
         assert request_length_limits(**args) == (max_input + 1, max_input)
     else:
@@ -1120,7 +1120,7 @@ class _CpuExecutor:
         positions = (
             [
                 start + j
-                for start, count in zip(plan.position_starts, plan.counts)
+                for start, count in zip(plan.position_starts, plan.counts, strict=True)
                 for j in range(count)
             ]
             if plan is not None

@@ -56,25 +56,29 @@ register_cuda_ci(
 # M = Mamba2, * = attention, E = MoE.
 _PATTERN = "M*EMM*E"
 # GDN-only inputs the shared linear-attention seam takes, unused by Mamba2.
-_UNUSED = dict(
-    g_raw=None, f_a_out=None, f_b_weight=None, beta_raw=None, lower_bound=None
-)
+_UNUSED = {
+    "g_raw": None,
+    "f_a_out": None,
+    "f_b_weight": None,
+    "beta_raw": None,
+    "lower_bound": None,
+}
 
 
 def _config(**overrides) -> NemotronHConfig:
-    fields = dict(
-        hybrid_override_pattern=_PATTERN,
-        hidden_size=64,
-        mamba_num_heads=8,
-        mamba_head_dim=4,
-        n_groups=2,
-        ssm_state_size=16,
-        conv_kernel=4,
-        chunk_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=16,
-    )
+    fields = {
+        "hybrid_override_pattern": _PATTERN,
+        "hidden_size": 64,
+        "mamba_num_heads": 8,
+        "mamba_head_dim": 4,
+        "n_groups": 2,
+        "ssm_state_size": 16,
+        "conv_kernel": 4,
+        "chunk_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+    }
     fields.update(overrides)
     return NemotronHConfig(**fields)
 
@@ -363,7 +367,7 @@ def test_mamba2_seams_match_the_sequential_recurrence():
         **_UNUSED,
     )
     assert decoded.shape == (1, 3, heads, head_dim)
-    for row, (src, dst) in enumerate([(1, 3), (2, 2)]):
+    for row, (_src, dst) in enumerate([(1, 3), (2, 2)]):
         ref_y, ref_s = _ssd_oracle(
             step_x[row : row + 1],
             step_dt[row : row + 1],
@@ -609,7 +613,7 @@ def test_gated_norm_quantizes_for_a_static_fp8_out_proj():
     ref = gated * torch.rsqrt(gated.pow(2).mean(-1, keepdim=True) + eps)
     ref = ref.reshape(9, -1) * weight.float()
 
-    kwargs = dict(eps=eps, group_size=group, norm_before_gate=False)
+    kwargs = {"eps": eps, "group_size": group, "norm_before_gate": False}
     out = rmsnorm_fn(x, weight, z, **kwargs, weights_independent=True)
     out_fp8 = rmsnorm_fn(
         x, weight, z, **kwargs, weights_independent=True, fp8_scale=scale
@@ -962,7 +966,9 @@ def test_mamba2_decode_reads_the_projection_view_in_place():
     pools = [torch.zeros(4, heads, head_dim, d_state, device="cuda") for _ in range(2)]
     outputs = []
     for pool, (q, k, v) in zip(
-        pools, [(C, B, x), (C.contiguous(), B.contiguous(), x.contiguous())]
+        pools,
+        [(C, B, x), (C.contiguous(), B.contiguous(), x.contiguous())],
+        strict=True,
     ):
         outputs.append(
             backend._decode_scan(
@@ -1081,14 +1087,14 @@ def test_mamba2_replay_commit_matches_the_staged_verify_states(state_dtype, tree
     g = torch.Generator(device="cuda").manual_seed(5)
     conv = 0.02 * torch.randn(8, conv_dim, 3, generator=g, device="cuda")
     ssm = 0.02 * torch.randn(8, heads, head_dim, d_state, generator=g, device="cuda")
-    inputs = dict(
-        mixed_qkv=torch.randn(batch * steps, conv_dim, generator=g, device="cuda"),
-        conv_weights=0.1 * torch.randn(conv_dim, 4, generator=g, device="cuda"),
-        a=torch.randn(batch * steps, heads, generator=g, device="cuda"),
-        A_log=torch.log(torch.arange(1, heads + 1, device="cuda").float()),
-        dt_bias=torch.rand(heads, generator=g, device="cuda") - 4,
-        D=torch.rand(heads, generator=g, device="cuda"),
-    )
+    inputs = {
+        "mixed_qkv": torch.randn(batch * steps, conv_dim, generator=g, device="cuda"),
+        "conv_weights": 0.1 * torch.randn(conv_dim, 4, generator=g, device="cuda"),
+        "a": torch.randn(batch * steps, heads, generator=g, device="cuda"),
+        "A_log": torch.log(torch.arange(1, heads + 1, device="cuda").float()),
+        "dt_bias": torch.rand(heads, generator=g, device="cuda") - 4,
+        "D": torch.rand(heads, generator=g, device="cuda"),
+    }
     for name in ("mixed_qkv", "conv_weights", "a"):
         inputs[name] = inputs[name].bfloat16()
     tables = torch.tensor([[1, 5], [2, 6]], dtype=torch.int32, device="cuda")
@@ -1193,23 +1199,23 @@ def test_mamba2_prefill_conv_writing_qkv_matches_conv_then_split():
     g = torch.Generator(device="cuda").manual_seed(11)
     raw = torch.randn(total, conv_dim, generator=g, device="cuda").bfloat16()
     a = torch.randn(total, heads, generator=g, device="cuda").bfloat16()
-    common = dict(
-        conv_weights=(
+    common = {
+        "conv_weights": (
             0.1 * torch.randn(conv_dim, 4, generator=g, device="cuda")
         ).bfloat16(),
-        bias=None,
-        activation="silu",
-        key_dim=key_dim,
-        value_dim=value_dim,
-        attention_tp_size=1,
-        head_k_dim=d_state,
-        head_v_dim=head_dim,
-        b=None,
-        A_log=torch.log(torch.arange(1, heads + 1, device="cuda").float()),
-        dt_bias=torch.rand(heads, generator=g, device="cuda") - 4,
-        D=torch.rand(heads, generator=g, device="cuda"),
-        layer_id=0,
-    )
+        "bias": None,
+        "activation": "silu",
+        "key_dim": key_dim,
+        "value_dim": value_dim,
+        "attention_tp_size": 1,
+        "head_k_dim": d_state,
+        "head_v_dim": head_dim,
+        "b": None,
+        "A_log": torch.log(torch.arange(1, heads + 1, device="cuda").float()),
+        "dt_bias": torch.rand(heads, generator=g, device="cuda") - 4,
+        "D": torch.rand(heads, generator=g, device="cuda"),
+        "layer_id": 0,
+    }
 
     def run(direct):
         conv = torch.zeros(5, conv_dim, 3, device="cuda", dtype=torch.bfloat16)

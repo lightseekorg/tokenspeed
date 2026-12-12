@@ -29,15 +29,16 @@ import os
 import sys
 import time
 
+from tokenspeed.runtime.metrics.events import MetricEvent
+from tokenspeed.runtime.metrics.registry import register_metric_reporter
+from tokenspeed.runtime.metrics.service import MetricsService
+from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
-from tokenspeed.runtime.metrics.events import MetricEvent
-from tokenspeed.runtime.metrics.registry import register_metric_reporter
-from tokenspeed.runtime.metrics.service import MetricsService
-from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
 
 _REPORTER_NAME = "runtime_recording"
 

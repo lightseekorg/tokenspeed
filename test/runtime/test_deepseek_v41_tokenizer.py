@@ -41,7 +41,7 @@ from transformers import BatchEncoding, PreTrainedTokenizerFast
 from tokenspeed.runtime.utils import hf_transformers_utils as hf
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
@@ -281,7 +281,12 @@ def test_local_checkpoint_auto_selection(reference):
         local_files_only=True,
     )
     messages = [{"role": "user", "content": "hello"}]
-    options = dict(tools=None, tokenize=True, thinking=True, reasoning_effort="low")
+    options = {
+        "tools": None,
+        "tokenize": True,
+        "thinking": True,
+        "reasoning_effort": "low",
+    }
     assert tokenizer.apply_chat_template(
         messages, **options
     ) == wrapped.apply_chat_template(messages, **options)

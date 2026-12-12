@@ -30,10 +30,10 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
-from runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool  # noqa: E402
-from runtime.test_cache_group_router import FULL, _router_pool, _StubLeaf  # noqa: E402
-from runtime.test_tree_attention_cascade import (  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
+from runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool
+from runtime.test_cache_group_router import FULL, _router_pool, _StubLeaf
+from runtime.test_tree_attention_cascade import (
     ATOL,
     HKV,
     HQ,
@@ -41,7 +41,7 @@ from runtime.test_tree_attention_cascade import (  # noqa: E402
     PAGE,
     D,
 )
-from runtime.test_tree_attention_cascade import _backend as _trtllm_leaf  # noqa: E402
+from runtime.test_tree_attention_cascade import _backend as _trtllm_leaf
 
 register_cuda_ci(
     est_time=30,

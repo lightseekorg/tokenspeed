@@ -406,14 +406,14 @@ def test_up_proj_inject_ar_applies_the_next_mix_as_a_row_junction(
     partial = mix_rows.call_args.args[0]
     assert partial.data_ptr() == shared.data_ptr() and torch.all(partial[:, 4:6] == 7)
     assert mix_rows.call_args.args[1:] == (None, blocks, 3, weights)
-    assert mix_rows.call_args.kwargs == dict(
-        eps=1e-5,
-        out_norm_eps=1e-5,
-        block_write_idx=block_write_idx,
-        residual_is_sharded=False,
-        scatter_columns=False,
-        window_round=None,
-    )
+    assert mix_rows.call_args.kwargs == {
+        "eps": 1e-5,
+        "out_norm_eps": 1e-5,
+        "block_write_idx": block_write_idx,
+        "residual_is_sharded": False,
+        "scatter_columns": False,
+        "window_round": None,
+    }
     if served:
         assert output == (rows, hidden, None)
         multimem.assert_not_called()

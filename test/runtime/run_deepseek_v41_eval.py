@@ -35,6 +35,7 @@ malformed/incomplete reports and failed processes never produce a result.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import signal
@@ -322,16 +323,12 @@ def main():
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=10)
             for child in children:
-                try:
+                with contextlib.suppress(psutil.NoSuchProcess):
                     child.terminate()
-                except psutil.NoSuchProcess:
-                    pass
             _, alive = psutil.wait_procs(children, timeout=10)
             for child in alive:
-                try:
+                with contextlib.suppress(psutil.NoSuchProcess):
                     child.kill()
-                except psutil.NoSuchProcess:
-                    pass
 
 
 if __name__ == "__main__":

@@ -274,7 +274,9 @@ def test_k3_attn_res_boundary_blocks_agree():
         for block in (1, 3, 4, 7):
             for pp_size in (2, 3, 4):
                 windows = pp_stage_windows(num_layers, pp_size)
-                for (_, up_end), (down_start, _) in zip(windows, windows[1:]):
+                for (_, up_end), (down_start, _) in zip(
+                    windows, windows[1:], strict=False
+                ):
                     assert up_end == down_start
                     sent = ceil_div(up_end, block)
                     expected = ceil_div(down_start, block)

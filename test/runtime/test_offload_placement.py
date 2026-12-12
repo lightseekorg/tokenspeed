@@ -30,19 +30,6 @@ import pytest
 import torch
 from tokenspeed_kernel.platform import current_platform
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
-
-register_cuda_ci(
-    est_time=30,
-    suite="runtime-1gpu",
-    disabled_on_runners=["amd-*"],
-    disabled_on_runners_reason="sparse KV offload CuTe kernels require NVIDIA SM90+",
-)
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not current_platform().is_hopper_plus,
-    reason="sparse KV offload CuTe kernels require NVIDIA SM90+",
-)
 from tokenspeed.runtime.engine.scheduler_utils import _kv_pool_bytes
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadConfig
@@ -55,6 +42,20 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
     plan_cache_storage,
 )
 from tokenspeed.runtime.pd.cache_protocol import build_arena_cache_transfer_contract
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(
+    est_time=30,
+    suite="runtime-1gpu",
+    disabled_on_runners=["amd-*"],
+    disabled_on_runners_reason="sparse KV offload CuTe kernels require NVIDIA SM90+",
+)
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_hopper_plus,
+    reason="sparse KV offload CuTe kernels require NVIDIA SM90+",
+)
 
 
 def _mixed_arena(prefix_granularity):

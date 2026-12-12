@@ -34,35 +34,39 @@ import torch
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-from test.runtime.test_gdn_state_paging import _ContractPool
+from test.runtime.test_gdn_state_paging import _ContractPool  # noqa: E402
 
-from tokenspeed_kernel.ops.attention.gdn import (
+from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     gdn_replay_commit_supported,
 )
-from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
+from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (  # noqa: E402
     gdn_chain_verify_kernel,
 )
-from tokenspeed_kernel.ops.tuning import kernel_warmup
-from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.profiling import ShapeCapture, shape_capture
-from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import kernel_override
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
+from tokenspeed_kernel.platform import current_platform  # noqa: E402
+from tokenspeed_kernel.profiling import ShapeCapture, shape_capture  # noqa: E402
+from tokenspeed_kernel.registry import KernelRegistry  # noqa: E402
+from tokenspeed_kernel.selection import kernel_override  # noqa: E402
 
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.layers.attention.backends.state.gdn import GdnAttnBackend
-from tokenspeed.runtime.layers.attention.backends.state.mamba import (
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.state.gdn import (  # noqa: E402
+    GdnAttnBackend,
+)
+from tokenspeed.runtime.layers.attention.backends.state.mamba import (  # noqa: E402
     MambaAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
-from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
-from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig  # noqa: E402
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (  # noqa: E402
+    LinearAttnConfig,
+)
+from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E402
 
 pytestmark = [
     pytest.mark.skipif(
@@ -159,19 +163,19 @@ def _round_inputs(batch: int, width: int, seed: int):
     """Per layer, row-strided views of one ``[q | k | v | z | b | a]`` projection, and weights."""
     gen = torch.Generator(device=DEV).manual_seed(seed)
     return {
-        layer: dict(
-            projection=torch.randn(
+        layer: {
+            "projection": torch.randn(
                 batch * width,
                 CONV_DIM + VALUE_DIM + 2 * V_HEADS,
                 device=DEV,
                 generator=gen,
             ).bfloat16(),
-            conv_weights=(
+            "conv_weights": (
                 0.2 * torch.randn(CONV_DIM, CONV_WIDTH, device=DEV, generator=gen)
             ).bfloat16(),
-            A_log=0.1 * torch.randn(V_HEADS, device=DEV, generator=gen),
-            dt_bias=0.1 * torch.randn(V_HEADS, device=DEV, generator=gen),
-        )
+            "A_log": 0.1 * torch.randn(V_HEADS, device=DEV, generator=gen),
+            "dt_bias": 0.1 * torch.randn(V_HEADS, device=DEV, generator=gen),
+        }
         for layer in LAYERS
     }
 
@@ -306,11 +310,11 @@ def test_selected_chain_kernel_commits_like_the_mtp_verify(tmp_path, width, over
     torch.cuda.synchronize()
 
     for (reference_conv, reference_ssm), (chain_conv, chain_ssm) in zip(
-        _committed(reference_pool), _committed(chain_pool)
+        _committed(reference_pool), _committed(chain_pool), strict=True
     ):
         assert torch.equal(reference_conv, chain_conv)
         assert torch.equal(reference_ssm, chain_ssm)
-    for reference_layer, chain_layer in zip(reference_out, chain_out):
+    for reference_layer, chain_layer in zip(reference_out, chain_out, strict=True):
         torch.testing.assert_close(
             chain_layer.float(), reference_layer.float(), atol=1e-4, rtol=2**-7
         )
@@ -337,7 +341,7 @@ def test_warmed_selected_verify_compiles_nothing_while_serving(
         with kernel_warmup(enabled=True):
             _forward(backend, pool, 1, width, _round_inputs(1, width, seed=21))
         for (conv, state), (before_conv, before_state) in zip(
-            _committed(pool), committed
+            _committed(pool), committed, strict=True
         ):
             assert torch.equal(conv, before_conv)
             assert torch.equal(state, before_state)

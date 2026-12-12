@@ -33,7 +33,6 @@ import faulthandler
 import json
 import os
 import sys
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -47,7 +46,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
@@ -158,7 +157,7 @@ class Arena:
             group_specs=SPECS,
             cache_groups=[
                 cache_group_config(spec, total_pages=0, cache_blocks_per_lcm_block=n)
-                for spec, n in zip(SPECS, (4, 8))
+                for spec, n in zip(SPECS, (4, 8), strict=True)
             ],
             prefix_granularity=2,
         )
@@ -534,7 +533,7 @@ def test_the_layout_is_read_from_the_cache_pools():
     # The scheduler's groups, as the device build hands them over.
     cache_groups = [
         cache_group_config(spec, total_pages=0, cache_blocks_per_lcm_block=packing)
-        for spec, packing in zip(SPECS, (4, 8))
+        for spec, packing in zip(SPECS, (4, 8), strict=True)
     ]
 
     layout = build_shared_l2_layout(
@@ -936,9 +935,12 @@ def test_server_args_take_a_pool_in_place_of_the_host_l2():
     ],
 )
 def test_server_args_refuse_what_a_pool_does_not_support(settings, message):
-    fields = dict(
-        model="x", max_num_seqs=8, disable_kvstore=True, shared_l2_config=pool_config()
-    )
+    fields = {
+        "model": "x",
+        "max_num_seqs": 8,
+        "disable_kvstore": True,
+        "shared_l2_config": pool_config(),
+    }
     fields.update(settings)
     with pytest.raises(ValueError, match=message):
         ServerArgs(**fields)

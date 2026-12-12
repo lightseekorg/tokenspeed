@@ -33,8 +33,8 @@ import pytest
 import torch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
-from runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
+from runtime.cache_pool_test_utils import make_mha_pool_for_groups
 
 register_cuda_ci(
     est_time=10, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
@@ -86,7 +86,7 @@ def test_the_observer_brackets_each_window_on_the_device_it_was_given() -> None:
         synchronize=_on_gpu_2("sync"),
         empty_cache=lambda: order.append("empty"),
         mem_get_info=_on_gpu_2("read", lambda: (next(readings), 2000)),
-        memory_snapshot=lambda: [],
+        memory_snapshot=list,
     )
     observer = DriverMemoryDeltaObserver(device, 2)
     with mock.patch.object(memory_delta.gc, "collect", lambda: order.append("gc")):
@@ -120,9 +120,11 @@ def test_the_observer_tells_default_pool_blocks_from_graph_memory() -> None:
 
     # A capture's own pool is graph memory: the driver sees it, the default pool does not.
     graph = torch.cuda.CUDAGraph()
-    with observer.measure("graph"):
-        with torch.cuda.graph(graph, pool=torch.cuda.graph_pool_handle()):
-            torch.empty(64 * MIB, dtype=torch.uint8, device="cuda").fill_(1)
+    with (
+        observer.measure("graph"),
+        torch.cuda.graph(graph, pool=torch.cuda.graph_pool_handle()),
+    ):
+        torch.empty(64 * MIB, dtype=torch.uint8, device="cuda").fill_(1)
     assert observer.default_pool_samples["graph"] == [0]
     assert observer.samples["graph"][0] >= 64 * MIB
     graph.reset()
@@ -599,7 +601,7 @@ def test_memory_taken_between_captures_is_not_reserved() -> None:
         synchronize=lambda _gpu: None,
         empty_cache=lambda: None,
         mem_get_info=lambda _gpu: (next(script) * MIB, 0),
-        memory_snapshot=lambda: [],
+        memory_snapshot=list,
     )
 
     def capture(*, entries, observer):
@@ -838,13 +840,13 @@ def test_the_boot_step_measures_releases_rebuilds_then_publishes(monkeypatch) ->
         ("release",),
         (
             "build",
-            dict(
-                graph_reserve_bytes=4096,
-                probe_batch_rows=None,
-                profiled_cache_bytes=9000,
-                reuse_target_backend="target backend",
-                reuse_draft_backend="draft backend",
-            ),
+            {
+                "graph_reserve_bytes": 4096,
+                "probe_batch_rows": None,
+                "profiled_cache_bytes": 9000,
+                "reuse_target_backend": "target backend",
+                "reuse_draft_backend": "draft backend",
+            },
         ),
         ("adopt", rebuilt.token_to_kv_pool, "draft"),
     ]

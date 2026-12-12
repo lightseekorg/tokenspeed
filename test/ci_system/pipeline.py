@@ -17,8 +17,9 @@ import subprocess
 import sys
 import time
 import warnings
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
@@ -199,11 +200,11 @@ def should_run_nvidia_gpu_cleanup(runner: str) -> bool:
     return runner.startswith(NVIDIA_GPU_CLEANUP_RUNNER_PREFIXES)
 
 
-def should_run_perf_diagnostics(task: Dict[str, Any], runner: str) -> bool:
+def should_run_perf_diagnostics(task: dict[str, Any], runner: str) -> bool:
     return task["type"] == "perf" and runner in PERF_DIAGNOSTIC_RUNNERS
 
 
-def load_yaml(path: Path) -> Dict[str, Any]:
+def load_yaml(path: Path) -> dict[str, Any]:
     with path.open() as handle:
         data = yaml.safe_load(handle)
     if not isinstance(data, dict):
@@ -211,7 +212,7 @@ def load_yaml(path: Path) -> Dict[str, Any]:
     return data
 
 
-def validate_task(data: Dict[str, Any], path: Path) -> None:
+def validate_task(data: dict[str, Any], path: Path) -> None:
     required = {"api_version", "name", "type", "triggers", "runner"}
     missing = sorted(required - set(data))
     if missing:
@@ -431,7 +432,7 @@ def validate_task(data: Dict[str, Any], path: Path) -> None:
                 )
 
 
-def normalize_task(path: Path, repo_root: Path) -> Dict[str, Any]:
+def normalize_task(path: Path, repo_root: Path) -> dict[str, Any]:
     data = load_yaml(path)
     validate_task(data, path)
     # A renamed model module must not quietly stop selecting its tasks.
@@ -450,7 +451,7 @@ def get_b200_runner_label_override() -> str:
     return os.environ.get(B200_RUNNER_LABEL_ENV, "").strip()
 
 
-def get_excluded_runner_labels() -> List[str]:
+def get_excluded_runner_labels() -> list[str]:
     return [
         term.strip().lower()
         for term in os.environ.get(EXCLUDED_RUNNER_LABELS_ENV, "").split(",")
@@ -474,11 +475,11 @@ def resolve_runner_label(label: str) -> str:
     return f"{override.rstrip('-')}-{match.group(1)}"
 
 
-def resolve_runner_labels(labels: Iterable[str]) -> List[str]:
+def resolve_runner_labels(labels: Iterable[str]) -> list[str]:
     return [resolve_runner_label(label) for label in labels]
 
 
-def find_task_files(root: Path) -> List[Path]:
+def find_task_files(root: Path) -> list[Path]:
     return sorted(root.rglob("*.yaml"))
 
 
@@ -518,7 +519,7 @@ def build_matrix(
     runner_group: str = "all",
     workflow_stage: str | None = None,
     multi_node: str = "exclude",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     if multi_node not in SUPPORTED_MULTI_NODE_FILTERS:
         raise ValueError(f"unsupported multi-node filter: {multi_node!r}")
     include = []
@@ -575,11 +576,11 @@ def build_matrix(
 def shell_run(
     command: str,
     *,
-    env: Dict[str, str],
+    env: dict[str, str],
     cwd: Path,
     dry_run: bool,
     check: bool = True,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     print(f"$ {command}", flush=True)
     if dry_run:
         return {"command": command, "returncode": 0, "output": "", "dry_run": True}
@@ -593,7 +594,7 @@ def shell_run(
         text=True,
         errors="ignore",
     )
-    output_lines: List[str] = []
+    output_lines: list[str] = []
     assert process.stdout is not None
     for line in process.stdout:
         print(line, end="")
@@ -611,13 +612,13 @@ def shell_run(
     }
 
 
-def merge_env(task_env: Dict[str, Any]) -> Dict[str, str]:
+def merge_env(task_env: dict[str, Any]) -> dict[str, str]:
     env = os.environ.copy()
     env.update({key: str(value) for key, value in task_env.items()})
     return env
 
 
-def get_stage_command_env(stage_name: str, env: Dict[str, str]) -> Dict[str, str]:
+def get_stage_command_env(stage_name: str, env: dict[str, str]) -> dict[str, str]:
     """Route evaluation-tool installs to their dedicated package cache."""
     if stage_name not in {"eval.install", "perf.install"}:
         return env
@@ -629,14 +630,14 @@ def get_stage_command_env(stage_name: str, env: Dict[str, str]) -> Dict[str, str
     return stage_env
 
 
-def get_default_runner_env(runner: str) -> Dict[str, str]:
+def get_default_runner_env(runner: str) -> dict[str, str]:
     for prefixes, sm in RUNNER_SM_PREFIXES:
         if runner.startswith(prefixes):
             return {"SM": sm}
     return {}
 
 
-def get_runner_specific_env(task: Dict[str, Any], runner: str) -> Dict[str, str]:
+def get_runner_specific_env(task: dict[str, Any], runner: str) -> dict[str, str]:
     runner_env = task["runner"].get("env", {})
     if runner in runner_env:
         return dict(runner_env[runner])
@@ -719,7 +720,7 @@ def create_ci_jit_cache_root(runner_name: str | None = None) -> str:
     return "/tmp/ci-jit-cache-local"
 
 
-def get_jit_cache_env(env: Dict[str, str]) -> Dict[str, str]:
+def get_jit_cache_env(env: dict[str, str]) -> dict[str, str]:
     runner_name = (
         env.get("RUNNER_NAME") or env.get("CI_RUNNER_NAME") or env.get("HOSTNAME")
     )
@@ -731,7 +732,7 @@ def get_jit_cache_env(env: Dict[str, str]) -> Dict[str, str]:
     }
 
 
-def remove_stale_torch_extension_builds(env: Dict[str, str], dry_run: bool) -> None:
+def remove_stale_torch_extension_builds(env: dict[str, str], dry_run: bool) -> None:
     cache_root = env.get("TORCH_EXTENSIONS_DIR")
     if not cache_root:
         return
@@ -759,7 +760,7 @@ def remove_stale_torch_extension_builds(env: Dict[str, str], dry_run: bool) -> N
 def _pkill(
     pattern: str,
     signal_name: str,
-    env: Dict[str, str],
+    env: dict[str, str],
     cwd: Path,
     dry_run: bool,
 ) -> None:
@@ -773,7 +774,7 @@ def _pkill(
 
 
 def kill_stale_processes(
-    env: Dict[str, str],
+    env: dict[str, str],
     cwd: Path,
     dry_run: bool,
 ) -> None:
@@ -785,7 +786,7 @@ def kill_stale_processes(
         _pkill(pattern, "KILL", env, cwd, dry_run)
 
 
-def get_ready_port(ready: Dict[str, Any]) -> int | None:
+def get_ready_port(ready: dict[str, Any]) -> int | None:
     parsed = urlparse(str(ready["url"]))
     return parsed.port
 
@@ -800,7 +801,7 @@ def configure_slurm_server_command(command: str, timeout: int) -> str:
 
 def kill_port_listeners(
     port: int,
-    env: Dict[str, str],
+    env: dict[str, str],
     cwd: Path,
     dry_run: bool,
 ) -> None:
@@ -821,8 +822,8 @@ def kill_port_listeners(
 
 
 def kill_ready_port_listener(
-    ready: Dict[str, Any],
-    env: Dict[str, str],
+    ready: dict[str, Any],
+    env: dict[str, str],
     cwd: Path,
     dry_run: bool,
 ) -> None:
@@ -832,7 +833,7 @@ def kill_ready_port_listener(
     kill_port_listeners(port, env, cwd, dry_run)
 
 
-def ensure_ready_port_available(ready: Dict[str, Any], dry_run: bool) -> None:
+def ensure_ready_port_available(ready: dict[str, Any], dry_run: bool) -> None:
     """Fail without mutating the host when a task's readiness port is occupied."""
     port = get_ready_port(ready)
     if port is None:
@@ -855,14 +856,14 @@ def ensure_ready_port_available(ready: Dict[str, Any], dry_run: bool) -> None:
 
 def setup_runner(
     runner: str,
-    env: Dict[str, str],
+    env: dict[str, str],
     cwd: Path,
     dry_run: bool,
     reuse_state: bool = False,
     setup_mode: str = "ci",
-) -> tuple[Dict[str, str], Optional[ProcessGroupManager]]:
+) -> tuple[dict[str, str], ProcessGroupManager | None]:
     local_env = dict(env)
-    pgm: Optional[ProcessGroupManager] = None
+    pgm: ProcessGroupManager | None = None
 
     if setup_mode == "slurm":
         job_id = local_env.get("SLURM_JOB_ID")
@@ -1034,7 +1035,7 @@ def setup_runner(
 
 def run_perf_diagnostics(
     label: str,
-    env: Dict[str, str],
+    env: dict[str, str],
     cwd: Path,
     dry_run: bool,
 ) -> None:
@@ -1062,15 +1063,11 @@ def _extract_suite_name(command: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _find_registered_runtime_tests(repo_root: Path, suite: str) -> List[str]:
+def _find_registered_runtime_tests(repo_root: Path, suite: str) -> list[str]:
     base_dir = repo_root / "test" / "runtime"
-    matches: List[str] = []
+    matches: list[str] = []
     for name in glob.glob(str(base_dir / "**" / "*.py"), recursive=True):
-        if (
-            name.endswith("/conftest.py")
-            or name.endswith("/__init__.py")
-            or name.endswith("/run_ci_suite.py")
-        ):
+        if name.endswith(("/conftest.py", "/__init__.py", "/run_ci_suite.py")):
             continue
         path = Path(name)
         tree = _read_ast(path)
@@ -1094,9 +1091,9 @@ def _find_registered_runtime_tests(repo_root: Path, suite: str) -> List[str]:
     return sorted(matches)
 
 
-def _extract_ci_models_from_test_file(path: Path) -> List[str]:
+def _extract_ci_models_from_test_file(path: Path) -> list[str]:
     tree = _read_ast(path)
-    models: List[str] = []
+    models: list[str] = []
     for stmt in getattr(tree, "body", []):
         if not isinstance(stmt, ast.Assign):
             continue
@@ -1126,17 +1123,17 @@ def _extract_ci_models_from_test_file(path: Path) -> List[str]:
     return sorted(dict.fromkeys(models))
 
 
-def summarize_ut_targets(task: Dict[str, Any], repo_root: Path) -> Dict[str, Any]:
+def summarize_ut_targets(task: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     commands = task.get("ut", {}).get("commands", [])
-    summary: Dict[str, Any] = {
+    summary: dict[str, Any] = {
         "test_files": [],
         "models": [],
         "suites": [],
         "commands": commands,
     }
-    test_files: List[str] = []
-    model_names: List[str] = []
-    suites: List[str] = []
+    test_files: list[str] = []
+    model_names: list[str] = []
+    suites: list[str] = []
     for command in commands:
         suite = _extract_suite_name(command)
         if suite:
@@ -1155,14 +1152,14 @@ def summarize_ut_targets(task: Dict[str, Any], repo_root: Path) -> Dict[str, Any
     return summary
 
 
-def summarize_task_targets(task: Dict[str, Any], repo_root: Path) -> Dict[str, Any]:
+def summarize_task_targets(task: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     if task["type"] == "ut":
         return summarize_ut_targets(task, repo_root)
     return {}
 
 
-def summarize_command_output(command: str, output: str) -> Dict[str, Any]:
-    result: Dict[str, Any] = {}
+def summarize_command_output(command: str, output: str) -> dict[str, Any]:
+    result: dict[str, Any] = {}
 
     models_run = sorted(
         dict.fromkeys(re.findall(r"\[RTRunner\] model=([^\n]+)", output))
@@ -1220,7 +1217,7 @@ def summarize_command_output(command: str, output: str) -> Dict[str, Any]:
 _ACCEPT_RATE_RE = re.compile(r"\baccept_rate:\s*([0-9]+(?:\.[0-9]+)?)")
 
 
-def extract_accept_rates(output: str) -> List[float]:
+def extract_accept_rates(output: str) -> list[float]:
     return [float(value) for value in _ACCEPT_RATE_RE.findall(output)]
 
 
@@ -1285,15 +1282,15 @@ def extract_inspect_score(output: str) -> float | None:
 
 
 def summarize_eval_accept_rate(
-    task: Dict[str, Any],
-    command_results: List[Dict[str, Any]],
-    stages_run: List[str],
+    task: dict[str, Any],
+    command_results: list[dict[str, Any]],
+    stages_run: list[str],
     server_log_path: Path | None,
-) -> Dict[str, Any] | None:
+) -> dict[str, Any] | None:
     if task["type"] != "eval" or "eval" not in stages_run:
         return None
 
-    accept_rates: List[float] = []
+    accept_rates: list[float] = []
     for result in command_results:
         if result.get("stage") == "eval":
             accept_rates.extend(extract_accept_rates(str(result.get("output", ""))))
@@ -1342,11 +1339,11 @@ def format_eval_score_threshold(min_score: float, max_score: float | None) -> st
 
 
 def check_eval_score_threshold(
-    task: Dict[str, Any],
-    command_results: List[Dict[str, Any]],
-    stages_run: List[str],
+    task: dict[str, Any],
+    command_results: list[dict[str, Any]],
+    stages_run: list[str],
     runner: str,
-) -> Dict[str, Any] | None:
+) -> dict[str, Any] | None:
     threshold = task.get("score_threshold")
     if threshold is None:
         threshold = task.get("eval", {}).get("score_threshold")
@@ -1408,13 +1405,13 @@ PERF_CSV_HEADERS = tuple(
 )
 
 
-def extract_perf_summary_rows(output: str) -> List[Dict[str, str]] | None:
+def extract_perf_summary_rows(output: str) -> list[dict[str, str]] | None:
     positions = [output.find(header) for header in PERF_CSV_HEADERS]
     idx = min((position for position in positions if position >= 0), default=-1)
     if idx < 0:
         return None
     block = output[idx:]
-    lines: List[str] = []
+    lines: list[str] = []
     for raw in block.splitlines():
         line = clean_log_line(raw)
         if not line.strip():
@@ -1430,10 +1427,10 @@ def extract_perf_summary_rows(output: str) -> List[Dict[str, str]] | None:
 
 
 def check_perf_reference(
-    task: Dict[str, Any],
-    command_results: List[Dict[str, Any]],
-    stages_run: List[str],
-) -> Dict[str, Any] | None:
+    task: dict[str, Any],
+    command_results: list[dict[str, Any]],
+    stages_run: list[str],
+) -> dict[str, Any] | None:
     reference = task.get("perf_reference")
     if reference is None:
         print("[perf-ref] no perf_reference configured", flush=True)
@@ -1450,7 +1447,7 @@ def check_perf_reference(
 
     threshold = float(task.get("perf_threshold", 0.9))
 
-    rows: List[Dict[str, str]] | None = None
+    rows: list[dict[str, str]] | None = None
     for result in command_results:
         if "perf_summary_rows" in result:
             rows = result["perf_summary_rows"]
@@ -1460,8 +1457,8 @@ def check_perf_reference(
             "perf_reference is configured but no perf summary rows were found"
         )
 
-    failures: List[str] = []
-    checks: List[Dict[str, Any]] = []
+    failures: list[str] = []
+    checks: list[dict[str, Any]] = []
     for conc_key, ref_pair in reference.items():
         try:
             conc = int(conc_key)
@@ -1478,11 +1475,13 @@ def check_perf_reference(
         if match is None:
             failures.append(f"conc={conc}: no matching row in perf summary")
             continue
-        entry: Dict[str, Any] = {"conc": conc}
+        entry: dict[str, Any] = {"conc": conc}
         throughput_metric = next(
             metric for metric in PERF_THROUGHPUT_METRICS if metric in match
         )
-        for metric, ref in zip(("Latency (tps/user)", throughput_metric), ref_pair):
+        for metric, ref in zip(
+            ("Latency (tps/user)", throughput_metric), ref_pair, strict=True
+        ):
             ref_v = float(ref)
             actual = float(match[metric])
             floor = ref_v * threshold
@@ -1522,7 +1521,7 @@ def _ratio_pct(actual: float, ref: float) -> str:
     return f"{actual / ref * 100:.1f}%"
 
 
-def format_perf_reference_table(checks: List[Dict[str, Any]]) -> List[str]:
+def format_perf_reference_table(checks: list[dict[str, Any]]) -> list[str]:
     """Render the per-concurrency actual-vs-reference comparison as a
     monospace text table. Each metric shows four columns: ``actual``, the
     raw ``ref`` (un-thresholded), the ``floor`` (``ref * perf_threshold`` —
@@ -1560,7 +1559,7 @@ def format_perf_reference_table(checks: List[Dict[str, Any]]) -> List[str]:
     return lines
 
 
-def format_perf_reference_markdown_table(checks: List[Dict[str, Any]]) -> List[str]:
+def format_perf_reference_markdown_table(checks: list[dict[str, Any]]) -> list[str]:
     """Markdown-table variant of ``format_perf_reference_table`` for the
     GitHub Step Summary. Same four columns per metric: ``actual``, raw
     ``ref``, the threshold-adjusted ``floor``, and ``actual/ref`` (raw
@@ -1610,7 +1609,7 @@ def extract_evalscope_table(output: str, marker: str) -> str | None:
         return None
 
     lines = output[marker_index + len(marker) :].splitlines()
-    table_lines: List[str] = []
+    table_lines: list[str] = []
     for line in lines:
         line = clean_log_line(line)
         stripped = line.strip()
@@ -1627,7 +1626,7 @@ def extract_evalscope_table(output: str, marker: str) -> str | None:
     return "\n".join(table_lines)
 
 
-def build_step_summary_lines(result: Dict[str, Any]) -> List[str]:
+def build_step_summary_lines(result: dict[str, Any]) -> list[str]:
     lines = [
         f"## CI Task `{result['task']}`",
         "",
@@ -1722,7 +1721,7 @@ def build_step_summary_lines(result: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def write_detailed_step_summary(result: Dict[str, Any]) -> None:
+def write_detailed_step_summary(result: dict[str, Any]) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
@@ -1749,7 +1748,7 @@ def source_sha(repo_root: Path) -> str | None:
     return value if re.fullmatch(r"[0-9a-f]{40}", value) else None
 
 
-def write_result(path: str | None, payload: Dict[str, Any]) -> None:
+def write_result(path: str | None, payload: dict[str, Any]) -> None:
     if not path:
         return
     result_path = Path(path)
@@ -1772,7 +1771,7 @@ def server_exit_error(
 
 
 def poll_readiness(
-    ready: Dict[str, Any],
+    ready: dict[str, Any],
     dry_run: bool,
     process: subprocess.Popen[str] | None = None,
     log_path: Path | None = None,
@@ -1811,7 +1810,7 @@ def poll_readiness(
 
 
 def start_server(
-    command: str, env: Dict[str, str], cwd: Path, dry_run: bool
+    command: str, env: dict[str, str], cwd: Path, dry_run: bool
 ) -> subprocess.Popen[str] | None:
     print(f"$ {command}", flush=True)
     if dry_run:
@@ -1852,8 +1851,8 @@ def stop_server(process: subprocess.Popen[str] | None) -> None:
     process.wait(timeout=5)
 
 
-def get_stage_commands(task: Dict[str, Any]) -> List[tuple[str, Any]]:
-    stages: List[tuple[str, Any]] = []
+def get_stage_commands(task: dict[str, Any]) -> list[tuple[str, Any]]:
+    stages: list[tuple[str, Any]] = []
     install = task.get("install", [])
     if install:
         if not isinstance(install, list) or not all(
@@ -1892,11 +1891,11 @@ def get_stage_commands(task: Dict[str, Any]) -> List[tuple[str, Any]]:
 
 
 def filter_stage_commands(
-    stages: List[tuple[str, Any]],
+    stages: list[tuple[str, Any]],
     *,
     only_stages: set[str] | None,
     skip_stages: set[str],
-) -> List[tuple[str, Any]]:
+) -> list[tuple[str, Any]]:
     if only_stages is not None:
         stages = [(name, payload) for name, payload in stages if name in only_stages]
     if skip_stages:
@@ -1907,7 +1906,7 @@ def filter_stage_commands(
 
 
 def cleanup_runner(
-    env: Dict[str, str], cwd: Path, dry_run: bool, pgm: ProcessGroupManager = None
+    env: dict[str, str], cwd: Path, dry_run: bool, pgm: ProcessGroupManager = None
 ) -> None:
     if pgm is None:
         kill_stale_processes(env, cwd, dry_run)
@@ -1997,14 +1996,14 @@ def execute_task(
             Path(cache_dir).mkdir(parents=True, exist_ok=True)
 
     task_stages = get_stage_commands(task)
-    if serve_only or external_server:
-        if task["type"] not in {"eval", "perf"} or not any(
-            name == "server" for name, _ in task_stages
-        ):
-            raise ValueError(
-                "--serve-only and --external-server require an eval/perf task "
-                "with a server stage"
-            )
+    if (serve_only or external_server) and (
+        task["type"] not in {"eval", "perf"}
+        or not any(name == "server" for name, _ in task_stages)
+    ):
+        raise ValueError(
+            "--serve-only and --external-server require an eval/perf task "
+            "with a server stage"
+        )
     if serve_only:
         task_stages = [
             (name, payload)
@@ -2049,11 +2048,11 @@ def execute_task(
         setup_mode=setup_mode,
     )
     enable_perf_diagnostics = should_run_perf_diagnostics(task, runner)
-    stages_run: List[str] = []
-    command_results: List[Dict[str, Any]] = []
-    eval_score_check: Dict[str, Any] | None = None
-    eval_accept_rate: Dict[str, Any] | None = None
-    perf_reference_check: Dict[str, Any] | None = None
+    stages_run: list[str] = []
+    command_results: list[dict[str, Any]] = []
+    eval_score_check: dict[str, Any] | None = None
+    eval_accept_rate: dict[str, Any] | None = None
+    perf_reference_check: dict[str, Any] | None = None
     server_process = None
     server_log_path: Path | None = None
     error: str | None = None
@@ -2374,7 +2373,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def path_is_ignored(path: str, prefixes: List[str]) -> bool:
+def path_is_ignored(path: str, prefixes: list[str]) -> bool:
     """Return whether ``path`` is Markdown or lies under one of ``prefixes``."""
     return path.endswith(".md") or any(
         path == prefix or path.startswith(f"{prefix}/") for prefix in prefixes
@@ -2453,7 +2452,7 @@ def check_model_sources_closed(root: Path, repo_root: Path) -> None:
                 )
 
 
-def task_test_paths(text: str) -> List[str]:
+def task_test_paths(text: str) -> list[str]:
     """Return the test files and directories that a task definition names."""
     pattern = "|".join(re.escape(directory) for directory in TEST_DIRECTORIES)
     return [
@@ -2464,9 +2463,9 @@ def task_test_paths(text: str) -> List[str]:
 
 def path_is_ignored_for_model(
     path: str,
-    sources: List[str],
+    sources: list[str],
     model_specific: frozenset[str],
-    run_tests: Optional[List[str]],
+    run_tests: list[str] | None,
 ) -> bool:
     """Return whether a task serving ``sources`` can ignore ``path``.
 
@@ -2488,15 +2487,15 @@ def path_is_ignored_for_model(
 
 
 def drop_unaffected_tasks(
-    include: List[Dict[str, Any]], changed: List[str], repo_root: Path, root: Path
-) -> List[Dict[str, Any]]:
+    include: list[dict[str, Any]], changed: list[str], repo_root: Path, root: Path
+) -> list[dict[str, Any]]:
     """Drop the entries of tasks that can ignore every change.
 
     ``ignore_changes`` and ``model_sources`` say which changes a task ignores.
     """
-    tasks: Dict[str, Dict[str, Any]] = {}
-    model_specific: Optional[frozenset[str]] = None
-    kept: List[Dict[str, Any]] = []
+    tasks: dict[str, dict[str, Any]] = {}
+    model_specific: frozenset[str] | None = None
+    kept: list[dict[str, Any]] = []
     for entry in include:
         config = entry["config"]
         if config not in tasks:
@@ -2508,7 +2507,7 @@ def drop_unaffected_tasks(
             continue
         if sources is not None and model_specific is None:
             model_specific = model_specific_modules(root, repo_root)
-        run_tests: Optional[List[str]] = None
+        run_tests: list[str] | None = None
         if tasks[config].get("workflow_stage") not in ("model-test", "perf-test"):
             run_tests = task_test_paths(
                 (repo_root / config).read_text(encoding="utf-8")
@@ -2526,12 +2525,12 @@ def drop_unaffected_tasks(
 
 
 def attach_changed_paths(
-    include: List[Dict[str, Any]], changed: List[str], repo_root: Path
+    include: list[dict[str, Any]], changed: list[str], repo_root: Path
 ) -> None:
     """Give the entries of ``changed_paths`` tasks the pull request's changed
     paths, which the workflow exports as ``TOKENSPEED_CI_CHANGED_PATHS``."""
     paths = "\n".join(path.strip() for path in changed if path.strip())
-    opted_in: Dict[str, bool] = {}
+    opted_in: dict[str, bool] = {}
     for entry in include:
         config = entry["config"]
         if config not in opted_in:
@@ -2542,8 +2541,8 @@ def attach_changed_paths(
 
 
 def drop_tasks_without_tests(
-    include: List[Dict[str, Any]], repo_root: Path
-) -> List[Dict[str, Any]]:
+    include: list[dict[str, Any]], repo_root: Path
+) -> list[dict[str, Any]]:
     """Drop the entries whose runtime suites would run no test file.
 
     An entry qualifies when it carries the changed paths (``changed_paths``)
@@ -2553,10 +2552,10 @@ def drop_tasks_without_tests(
     names none. Any other command keeps the entry, since the scan cannot tell
     what it runs.
     """
-    invocations: Dict[str, List[Optional[argparse.Namespace]]] = {}
+    invocations: dict[str, list[argparse.Namespace | None]] = {}
     registered = None
-    reached_by_paths: Dict[str, Optional[set[str]]] = {}
-    kept: List[Dict[str, Any]] = []
+    reached_by_paths: dict[str, set[str] | None] = {}
+    kept: list[dict[str, Any]] = []
     for entry in include:
         if "changed_paths" not in entry:
             kept.append(entry)

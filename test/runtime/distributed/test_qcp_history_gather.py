@@ -70,7 +70,7 @@ from tokenspeed.runtime.layers.attention.page_table import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
@@ -119,7 +119,6 @@ def _placement(rank: int) -> CachePlacement:
 
 def _local_plane(rank: int) -> torch.Tensor:
     """This rank's physical plane: every virtual slot it owns at its local slot."""
-    placement = _placement(rank)
     local_pages = 1 + (VIRTUAL_BLOCKS - 1 + WORLD - 1) // WORLD
     plane = torch.full(
         (local_pages * GRANULARITY, DIM), float("nan"), dtype=torch.bfloat16

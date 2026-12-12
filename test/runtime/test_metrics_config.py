@@ -25,23 +25,23 @@ import json
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
 import pytest
 
 from tokenspeed.runtime.metrics.config import metrics_enabled, resolve_metrics_options
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
 
 def options(**changes):
-    values = dict(
-        enable_metrics=True,
-        metrics_reporters=None,
-        metrics_reporter_config=None,
-    )
+    values = {
+        "enable_metrics": True,
+        "metrics_reporters": None,
+        "metrics_reporter_config": None,
+    }
     values.update(changes)
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)

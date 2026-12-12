@@ -29,14 +29,14 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
+from tokenspeed.runtime.configs.load_config import LoadConfig
+from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.model_loader import loader
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
-from tokenspeed.runtime.configs.load_config import LoadConfig
-from tokenspeed.runtime.distributed.mapping import Mapping
-from tokenspeed.runtime.model_loader import loader
 
 
 def test_sharded_state_loads_only_its_rank_and_combines_parts(tmp_path, monkeypatch):

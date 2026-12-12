@@ -249,7 +249,7 @@ def plan(
         tests = full_tests or ci_path_filter.should_run(
             changed, runner_group, event_name, repo_root
         )
-        run_tests = {stage: tests for stage in stages}
+        run_tests = dict.fromkeys(stages, tests)
         run_tests["import-check"] = ci_path_filter.should_run_import_check(
             changed, runner_group, event_name, repo_root
         )

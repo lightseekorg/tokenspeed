@@ -320,10 +320,10 @@ def test_canonical_overlay_preserves_mixed_outputs(device, dtype, width):
             torch.where((selected == 1)[:, None], greedy[1], initial[1]),
             torch.where(selected == 1, greedy[2], initial[2]),
         ]
-        for a, b in zip(output, initial):
+        for a, b in zip(output, initial, strict=True):
             a.copy_(b)
         graph.replay() if graph is not None else run()
-        assert all(torch.equal(a, b) for a, b in zip(output, expected))
+        assert all(torch.equal(a, b) for a, b in zip(output, expected, strict=True))
 
 
 def test_masked_greedy_rejects_inconsistent_explicit_width():

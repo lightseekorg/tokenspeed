@@ -808,12 +808,12 @@ def _draft_sampler(monkeypatch, *, top_k_rows, temperatures, vocab_map=None):
         )
         assert local_ids.shape[0] == rows and local_scores.shape[0] == rows
         calls.append(
-            dict(
-                pool_indices=req_pool_indices.clone(),
-                offsets=offsets_pool.clone(),
-                seed=seed_pool,
-                temperature=temperature_pool,
-            )
+            {
+                "pool_indices": req_pool_indices.clone(),
+                "offsets": offsets_pool.clone(),
+                "seed": seed_pool,
+                "temperature": temperature_pool,
+            }
         )
         # A stand-in draw: the second-highest logit, so it differs from argmax.
         # Like the kernel, an all-NaN row resolves to the first masked column
@@ -1173,7 +1173,7 @@ def test_bind_refuses_greedy_drafters_and_arms_chain_drafters(monkeypatch):
         LogitsProcessorOutput(next_token_logits=torch.zeros(2, 3), next_token_ids=None),
         step=1,
     )
-    assert seen == dict(step=1, rows=2)
+    assert seen == {"step": 1, "rows": 2}
 
     mtp = Mtp.__new__(Mtp)
     BaseDrafter.__init__(
@@ -1193,7 +1193,7 @@ def test_bind_refuses_greedy_drafters_and_arms_chain_drafters(monkeypatch):
         ),
         step=1,
     )
-    assert seen == dict(step=1, rows=3)
+    assert seen == {"step": 1, "rows": 3}
 
 
 # --- Base DFLASH: sampled block drafting -------------------------------------

@@ -50,11 +50,11 @@ class MemorySaverScopeTests(unittest.TestCase):
             (True, "discard", None, False),
         ):
             with self.subTest(has_draft=has_draft, weight=weight, draft=draft):
-                args = dict(
-                    has_draft_weights=has_draft,
-                    weight_policy=weight,
-                    draft_policy=draft,
-                )
+                args = {
+                    "has_draft_weights": has_draft,
+                    "weight_policy": weight,
+                    "draft_policy": draft,
+                }
                 if valid:
                     validate_memory_saver_scope(**args)
                 else:

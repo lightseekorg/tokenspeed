@@ -19,9 +19,9 @@
 # SOFTWARE.
 
 
-from __future__ import annotations
-
 """Construction hooks and existing TP and fused-shard checkpoint loading."""
+
+from __future__ import annotations
 
 import pytest
 import torch
@@ -54,13 +54,13 @@ class _CustomMxfp8Config(Mxfp8Config):
 
 
 def _make_layer(kind, rank, config):
-    common = dict(
-        bias=False,
-        params_dtype=torch.bfloat16,
-        quant_config=config,
-        prefix="model.proj",
-    )
-    parallel = dict(tp_rank=rank, tp_size=2, tp_group=(0, 1))
+    common = {
+        "bias": False,
+        "params_dtype": torch.bfloat16,
+        "quant_config": config,
+        "prefix": "model.proj",
+    }
+    parallel = {"tp_rank": rank, "tp_size": 2, "tp_group": (0, 1)}
     if kind == "replicated":
         return ReplicatedLinear(128, 128, **common)
     if kind == "column":

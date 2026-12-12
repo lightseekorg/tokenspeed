@@ -507,7 +507,7 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
                     )
                 )
 
-        assert executions == Counter({path: 1 for path in files}), label
+        assert executions == Counter(dict.fromkeys(files, 1)), label
 
 
 def test_runtime_1gpu_tasks_run_every_partition_once_per_runner():
@@ -700,7 +700,7 @@ def test_plan_outputs_match_the_stage_jobs(monkeypatch, name):
         (
             None
             if arguments["selector"] == "path-filter"
-            else {stage: True for stage in stages}
+            else dict.fromkeys(stages, True)
         ),
         arguments["model_multi_node"],
     )
@@ -1689,7 +1689,7 @@ def test_mi450_installers_receive_shared_stack(tmp_path, task_name, case):
         f"{mi450_env_dump_command()} > deps-env.json\n"
     )
     env = merge_env(task["env"])
-    env.update({key: "stale-runner-value" for key in MI450_STACK_KEYS})
+    env.update(dict.fromkeys(MI450_STACK_KEYS, "stale-runner-value"))
     for command in task["install"]:
         result = shell_run(command, env=env, cwd=tmp_path, dry_run=False, check=False)
         if result["returncode"]:
@@ -1717,7 +1717,7 @@ def test_standalone_mi450_setup_loads_shared_stack(tmp_path):
     sudo = scripts / "sudo"
     sudo.write_text(f"#!/bin/sh\n{mi450_env_dump_command()}\nexit 73\n")
     sudo.chmod(0o755)
-    env = {**os.environ, **{key: "stale-runner-value" for key in MI450_STACK_KEYS}}
+    env = {**os.environ, **dict.fromkeys(MI450_STACK_KEYS, "stale-runner-value")}
     env["PATH"] = f"{scripts}:{env['PATH']}"
     result = subprocess.run(
         ["bash", str(scripts / "setup_mi450_sim.sh")],

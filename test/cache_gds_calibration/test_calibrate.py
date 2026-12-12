@@ -342,30 +342,34 @@ class ImportTest(unittest.TestCase):
             self.assertIn("bootstrap-to-dispatch", rejection["reason"])
 
     def test_cache_miss_rejected(self):
-        with tempfile.TemporaryDirectory() as name:
-            with self.assertRaisesRegex(ValueError, "invalid"):
-                self.run_import(
-                    Path(name),
-                    cache=0,
-                    preempt=0,
-                    source="plain-request-stats",
-                    native_queue_ms=None,
-                    arrival_timestamp=None,
-                    include_trace=False,
-                )
+        with (
+            tempfile.TemporaryDirectory() as name,
+            self.assertRaisesRegex(ValueError, "invalid"),
+        ):
+            self.run_import(
+                Path(name),
+                cache=0,
+                preempt=0,
+                source="plain-request-stats",
+                native_queue_ms=None,
+                arrival_timestamp=None,
+                include_trace=False,
+            )
 
     def test_preemption_rejected(self):
-        with tempfile.TemporaryDirectory() as name:
-            with self.assertRaisesRegex(ValueError, "invalid"):
-                self.run_import(
-                    Path(name),
-                    cache=8192,
-                    preempt=1,
-                    source="plain-request-stats",
-                    native_queue_ms=None,
-                    arrival_timestamp=None,
-                    include_trace=False,
-                )
+        with (
+            tempfile.TemporaryDirectory() as name,
+            self.assertRaisesRegex(ValueError, "invalid"),
+        ):
+            self.run_import(
+                Path(name),
+                cache=8192,
+                preempt=1,
+                source="plain-request-stats",
+                native_queue_ms=None,
+                arrival_timestamp=None,
+                include_trace=False,
+            )
 
     def test_native_queue_measured_from_acceptance(self):
         for timestamp in (
@@ -375,32 +379,36 @@ class ImportTest(unittest.TestCase):
             "1969-12-31T19:01:40.000000-05:00",
             "1970-01-01T05:31:40.000000+05:30",
         ):
-            with self.subTest(timestamp=timestamp):
-                with tempfile.TemporaryDirectory() as name:
-                    row = self.run_import(
-                        Path(name),
-                        cache=8192,
-                        preempt=0,
-                        source="plain-request-stats",
-                        native_queue_ms=3,
-                        arrival_timestamp=timestamp,
-                        include_trace=False,
-                    )
-                    self.assertAlmostEqual(row["queue_ms"], 3)
-                    self.assertEqual(row["seconds"], 0.12)
-
-    def test_native_zero_queue_stat_does_not_hide_admission_wait(self):
-        with tempfile.TemporaryDirectory() as name:
-            with self.assertRaisesRegex(ValueError, "invalid"):
-                self.run_import(
+            with (
+                self.subTest(timestamp=timestamp),
+                tempfile.TemporaryDirectory() as name,
+            ):
+                row = self.run_import(
                     Path(name),
                     cache=8192,
                     preempt=0,
                     source="plain-request-stats",
-                    native_queue_ms=25,
-                    arrival_timestamp="1970-01-01T00:01:40.000000Z",
+                    native_queue_ms=3,
+                    arrival_timestamp=timestamp,
                     include_trace=False,
                 )
+                self.assertAlmostEqual(row["queue_ms"], 3)
+                self.assertEqual(row["seconds"], 0.12)
+
+    def test_native_zero_queue_stat_does_not_hide_admission_wait(self):
+        with (
+            tempfile.TemporaryDirectory() as name,
+            self.assertRaisesRegex(ValueError, "invalid"),
+        ):
+            self.run_import(
+                Path(name),
+                cache=8192,
+                preempt=0,
+                source="plain-request-stats",
+                native_queue_ms=25,
+                arrival_timestamp="1970-01-01T00:01:40.000000Z",
+                include_trace=False,
+            )
 
     def test_arrival_without_timezone_reports_required_event(self):
         with tempfile.TemporaryDirectory() as name:
@@ -425,75 +433,77 @@ class ImportTest(unittest.TestCase):
             ("server-accepted", False, True, False),
             ("request-stats", True, False, False),
         ):
-            with self.subTest(
-                queue_source=queue_source, accepted=accepted, created=created
+            with (
+                self.subTest(
+                    queue_source=queue_source, accepted=accepted, created=created
+                ),
+                tempfile.TemporaryDirectory() as name,
             ):
-                with tempfile.TemporaryDirectory() as name:
-                    root = Path(name)
-                    dump(
-                        root / "requests",
-                        [
-                            {
-                                "rid": "r1",
-                                "warmup": False,
-                                "expected_a": 8192,
-                                "expected_b": 16384,
-                                "split": "train",
-                                "deployment": "synthetic-test",
-                            }
-                        ],
-                    )
-                    # Encoding and transport precede server acceptance. The same
-                    # request has 25 ms frontend delay but only 3 ms server wait.
-                    created_ts = 99.978 if created else 0.0
-                    arrival = (
-                        '1970-01-01T00:01:40.000000Z INFO event=ts_request_accepted rid="r1"\n'
-                        if accepted
-                        else ""
-                    )
-                    (root / "server.log").write_text(
-                        arrival + "Req: r1 Finish! RequestStats(status='finished', "
-                        "prompt_tokens=16384, cache_tokens=8192, output_tokens=1, "
-                        "queue_ms=25.0, prefill_ms=120.0, decode_wait_ms=0.0, "
-                        f"preempt_ms=0.0, preempt_count=0, recv_ts={created_ts}, commit_ts=100.003)\n"
-                    )
-                    args = parser().parse_args(
-                        [
-                            "import-prefill",
-                            "--requests",
-                            str(root / "requests"),
-                            "--server-logs",
-                            str(root / "server.log"),
-                            "--timing-source",
-                            "plain-request-stats",
-                            "--queue-source",
-                            queue_source,
-                            "--max-prefix-shortfall",
-                            "0",
-                            "--max-queue-ms",
-                            "20",
-                            "--output",
-                            str(root / "accepted"),
-                            "--rejected",
-                            str(root / "rejected"),
-                        ]
-                    )
-                    if expected:
+                root = Path(name)
+                dump(
+                    root / "requests",
+                    [
+                        {
+                            "rid": "r1",
+                            "warmup": False,
+                            "expected_a": 8192,
+                            "expected_b": 16384,
+                            "split": "train",
+                            "deployment": "synthetic-test",
+                        }
+                    ],
+                )
+                # Encoding and transport precede server acceptance. The same
+                # request has 25 ms frontend delay but only 3 ms server wait.
+                created_ts = 99.978 if created else 0.0
+                arrival = (
+                    '1970-01-01T00:01:40.000000Z INFO event=ts_request_accepted rid="r1"\n'
+                    if accepted
+                    else ""
+                )
+                (root / "server.log").write_text(
+                    arrival + "Req: r1 Finish! RequestStats(status='finished', "
+                    "prompt_tokens=16384, cache_tokens=8192, output_tokens=1, "
+                    "queue_ms=25.0, prefill_ms=120.0, decode_wait_ms=0.0, "
+                    f"preempt_ms=0.0, preempt_count=0, recv_ts={created_ts}, commit_ts=100.003)\n"
+                )
+                args = parser().parse_args(
+                    [
+                        "import-prefill",
+                        "--requests",
+                        str(root / "requests"),
+                        "--server-logs",
+                        str(root / "server.log"),
+                        "--timing-source",
+                        "plain-request-stats",
+                        "--queue-source",
+                        queue_source,
+                        "--max-prefix-shortfall",
+                        "0",
+                        "--max-queue-ms",
+                        "20",
+                        "--output",
+                        str(root / "accepted"),
+                        "--rejected",
+                        str(root / "rejected"),
+                    ]
+                )
+                if expected:
+                    import_prefill(args)
+                    row = json.loads((root / "accepted").read_text())
+                    self.assertAlmostEqual(row["queue_ms"], 3)
+                    self.assertEqual(row["seconds"], 0.12)
+                    self.assertEqual(row["queue_source"], "server-accepted")
+                else:
+                    with self.assertRaisesRegex(ValueError, "invalid"):
                         import_prefill(args)
-                        row = json.loads((root / "accepted").read_text())
-                        self.assertAlmostEqual(row["queue_ms"], 3)
-                        self.assertEqual(row["seconds"], 0.12)
-                        self.assertEqual(row["queue_source"], "server-accepted")
-                    else:
-                        with self.assertRaisesRegex(ValueError, "invalid"):
-                            import_prefill(args)
-                        self.assertEqual((root / "accepted").read_text(), "")
-                        if queue_source == "server-accepted" and not accepted:
-                            rejection = json.loads((root / "rejected").read_text())
-                            self.assertIn(
-                                "no ts_request_accepted arrival parsed",
-                                rejection["reason"],
-                            )
+                    self.assertEqual((root / "accepted").read_text(), "")
+                    if queue_source == "server-accepted" and not accepted:
+                        rejection = json.loads((root / "rejected").read_text())
+                        self.assertIn(
+                            "no ts_request_accepted arrival parsed",
+                            rejection["reason"],
+                        )
 
 
 class RequestTest(unittest.TestCase):
@@ -654,17 +664,21 @@ class SampleTest(unittest.TestCase):
             (0, 1.5, "train"),
             (0.0, 128, "train"),
         ]:
-            with self.subTest(
-                prefix_tokens=prefix_tokens, new_tokens=new_tokens, split=split
-            ), self.assertRaises(ValueError):
+            with (
+                self.subTest(
+                    prefix_tokens=prefix_tokens, new_tokens=new_tokens, split=split
+                ),
+                self.assertRaises(ValueError),
+            ):
                 PrefillCase(
                     prefix_tokens=prefix_tokens, new_tokens=new_tokens, split=split
                 )
 
     def test_duplicate_and_leaked_shapes_rejected(self):
         for split in ["train", "validation"]:
-            with self.subTest(split=split), self.assertRaisesRegex(
-                ValueError, "distinct"
+            with (
+                self.subTest(split=split),
+                self.assertRaisesRegex(ValueError, "distinct"),
             ):
                 list(
                     prefill_samples(

@@ -42,10 +42,10 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 
 VOCAB, POOL, BS, N = 512, 8, 3, 4
 PARAMS = {
-    "greedy": dict(temperature=0.0, top_k=-1, top_p=1.0),
-    "top_k_top_p": dict(temperature=0.8, top_k=40, top_p=0.95),
-    "top_p": dict(temperature=0.7, top_k=-1, top_p=0.9),
-    "temperature": dict(temperature=1.0, top_k=-1, top_p=1.0),
+    "greedy": {"temperature": 0.0, "top_k": -1, "top_p": 1.0},
+    "top_k_top_p": {"temperature": 0.8, "top_k": 40, "top_p": 0.95},
+    "top_p": {"temperature": 0.7, "top_k": -1, "top_p": 0.9},
+    "temperature": {"temperature": 1.0, "top_k": -1, "top_p": 1.0},
 }
 
 

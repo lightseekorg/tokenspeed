@@ -25,11 +25,6 @@ from dataclasses import replace
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=20, suite="runtime-1gpu")
-
 from tokenspeed.runtime.layers.attention.dcp.metadata import (
     CompactDCPLayout,
     CompactDCPMetadata,
@@ -44,6 +39,11 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
     owned_history_rows,
     resolve_cache_slots,
 )
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -63,7 +63,12 @@ def test_layouts_share_placement_and_preserve_partial_tail(device, degree, block
     )
     token_totals = torch.zeros_like(lengths)
     for rank in range(degree):
-        common = dict(virtual_block_count=10, degree=degree, rank=rank, previous=None)
+        common = {
+            "virtual_block_count": 10,
+            "degree": degree,
+            "rank": rank,
+            "previous": None,
+        }
         preserved = refresh_dcp_page_table_metadata(
             page_table=blocks, layout=PositionPreservingDCPLayout(), **common
         )
@@ -118,7 +123,7 @@ def test_refresh_row_views_and_graph_replay(compact, device):
             else PositionPreservingDCPLayout()
         )
 
-    common = dict(virtual_block_count=9, degree=2, rank=1)
+    common = {"virtual_block_count": 9, "degree": 2, "rank": 1}
     metadata = refresh_dcp_page_table_metadata(
         page_table=table, layout=layout(3), previous=None, **common
     )
@@ -163,9 +168,13 @@ def test_refresh_rejects_layout_topology_and_page_geometry_changes():
     table = torch.tensor([[2, 3]], dtype=torch.int32)
     lengths = torch.tensor([65], dtype=torch.int32)
     layout = CompactDCPLayout(lengths, 64, 128)
-    kwargs = dict(
-        page_table=table, virtual_block_count=10, degree=2, rank=0, layout=layout
-    )
+    kwargs = {
+        "page_table": table,
+        "virtual_block_count": 10,
+        "degree": 2,
+        "rank": 0,
+        "layout": layout,
+    }
     metadata = refresh_dcp_page_table_metadata(previous=None, **kwargs)
     for changes, message in [
         ({"layout": PositionPreservingDCPLayout()}, "layout changed"),
@@ -203,7 +212,7 @@ def test_query_visibility_reserve_pages_advance_and_reanchor(
     visible = torch.tensor([[62, 63, 64, 65]] * 2 + [[0] * 4], device=device).int()
     lengths = visible[:, -1].contiguous()
     for rank in range(degree):
-        common = dict(virtual_block_count=10, degree=degree, rank=rank)
+        common = {"virtual_block_count": 10, "degree": degree, "rank": rank}
         layout = CompactDCPLayout(lengths, 64, block_size, visible)
         metadata = refresh_dcp_page_table_metadata(
             page_table=table, layout=layout, previous=None, **common
@@ -217,7 +226,14 @@ def test_query_visibility_reserve_pages_advance_and_reanchor(
         pointers = [t.data_ptr() for t in buffers]
         compact_before = metadata.local_page_table.clone()
 
-        def check(endpoints):
+        def check(
+            endpoints,
+            *,
+            buffers=buffers,
+            metadata=metadata,
+            pointers=pointers,
+            rank=rank
+        ):
             expected = []
             for row, row_blocks in enumerate(blocks):
                 # Enumerate visible global tokens independently of prefix arithmetic.
@@ -287,9 +303,13 @@ def test_query_visibility_full_refresh_reuses_storage(device, queries):
     )
     lengths = torch.tensor([65], dtype=torch.int32, device=device)
     layout = CompactDCPLayout(lengths, 64, 64, visible)
-    common = dict(
-        page_table=table, layout=layout, virtual_block_count=10, degree=2, rank=0
-    )
+    common = {
+        "page_table": table,
+        "layout": layout,
+        "virtual_block_count": 10,
+        "degree": 2,
+        "rank": 0,
+    }
     metadata = refresh_dcp_page_table_metadata(previous=None, **common)
 
     def refresh():

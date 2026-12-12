@@ -103,12 +103,12 @@ def check_allocation(drafter, slots, history, expected):
     bs, width = history.shape
 
     def outputs(q):
-        return dict(
-            rows_out=torch.empty(q, dtype=torch.int64, device=device),
-            indptr_out=torch.empty(bs + 1, dtype=torch.int64, device=device),
-            counts_out=torch.empty(bs, dtype=torch.int64, device=device),
-            valid_out=torch.empty((), dtype=torch.bool, device=device),
-        )
+        return {
+            "rows_out": torch.empty(q, dtype=torch.int64, device=device),
+            "indptr_out": torch.empty(bs + 1, dtype=torch.int64, device=device),
+            "counts_out": torch.empty(bs, dtype=torch.int64, device=device),
+            "valid_out": torch.empty((), dtype=torch.bool, device=device),
+        }
 
     original = history.clone()
     for q in range(bs, bs * (width + 1) + 1):

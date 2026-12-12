@@ -18,9 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+"""Real MoELayer loading and forward with sharded storage; launch under torchrun."""
+
 from __future__ import annotations
 
-"""Real MoELayer loading and forward with sharded storage; launch under torchrun."""
 import os
 from datetime import timedelta
 

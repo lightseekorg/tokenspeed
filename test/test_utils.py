@@ -44,7 +44,7 @@ def lcs(x, y):
 def calculate_rouge_l(output_strs_list1, output_strs_list2):
     rouge_l_scores = []
 
-    for s1, s2 in zip(output_strs_list1, output_strs_list2):
+    for s1, s2 in zip(output_strs_list1, output_strs_list2, strict=True):
         lcs_len = lcs(s1, s2)
         precision = lcs_len / len(s1) if len(s1) > 0 else 0
         recall = lcs_len / len(s2) if len(s2) > 0 else 0

@@ -24,7 +24,7 @@ from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
@@ -407,17 +407,17 @@ def vendor_layer(monkeypatch):
         monkeypatch.setitem(
             expert_module.global_server_args_dict, "moe_combine_order", combine_order
         )
-        layer_kwargs = dict(
-            top_k=2,
-            num_experts=4,
-            hidden_size=128,
+        layer_kwargs = {
+            "top_k": 2,
+            "num_experts": 4,
+            "hidden_size": 128,
             # A multiple of both FlashInfer alignments (64 with the ISPP-64
             # launcher, 128 without), so no padding on any build.
-            intermediate_size=384,
-            quant_config=None,
-            layer_index=0,
-            activation="silu",
-        )
+            "intermediate_size": 384,
+            "quant_config": None,
+            "layer_index": 0,
+            "activation": "silu",
+        }
         layer_kwargs.update(kwargs)
         layer_kwargs["routing_config"] = dict(VENDOR_POLICY)
         original_dtype = torch.get_default_dtype()

@@ -42,7 +42,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 # Mostly CPU; the device tests need a GPU.
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
@@ -178,7 +178,7 @@ def _prepare(backend: tb.TritonSamplingBackend, device: str) -> torch.Tensor:
         SamplingParams(temperature=1.2),
     ]
     rids = [f"r{i}" for i in range(len(params))]
-    for rid, sp in zip(rids, params):
+    for rid, sp in zip(rids, params, strict=True):
         sp.resolve_seed(rid)
         sp.normalize(None)
     backend.prepare_step(
@@ -296,7 +296,7 @@ def test_verify_runs_the_block_verifier_over_the_recorded_q(monkeypatch):
     assert int(accept_length[1]) == matched + 1
 
 
-class _TargetOnly(Exception):
+class _TargetOnlyError(Exception):
     pass
 
 
@@ -320,11 +320,11 @@ def test_the_shard_warmup_runs_the_target_only_rule(monkeypatch):
     logits, _, candidates, valid_cache_lengths = _inputs("cpu")
 
     def target_only(*args, **kwargs):
-        raise _TargetOnly
+        raise _TargetOnlyError
 
     monkeypatch.setattr(backend, "_sample_verify_targets", target_only)
     monkeypatch.setattr(backend, "_vocab_shard_warmup", True)
-    with pytest.raises(_TargetOnly):
+    with pytest.raises(_TargetOnlyError):
         backend.verify(
             LogitsProcessorOutput(next_token_logits=logits),
             _info(req_pool_indices, valid_cache_lengths, None),

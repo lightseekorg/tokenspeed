@@ -196,22 +196,22 @@ class TestGdnStateCheckpointInForward:
         self.raw = torch.randn(PROMPT, channels, device="cuda", dtype=torch.bfloat16)
         self.a = torch.randn(PROMPT, h, device="cuda", dtype=torch.float32)
         self.b = torch.randn_like(self.a)
-        self.common = dict(
-            conv_weights=torch.randn(
+        self.common = {
+            "conv_weights": torch.randn(
                 channels, self.WIDTH, device="cuda", dtype=torch.bfloat16
             )
             * 0.1,
-            bias=torch.randn(channels, device="cuda", dtype=torch.bfloat16) * 0.1,
-            activation="silu",
-            key_dim=h * d,
-            value_dim=h * d,
-            attention_tp_size=1,
-            head_k_dim=d,
-            head_v_dim=d,
-            A_log=torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
-            dt_bias=torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
-            layer_id=0,
-        )
+            "bias": torch.randn(channels, device="cuda", dtype=torch.bfloat16) * 0.1,
+            "activation": "silu",
+            "key_dim": h * d,
+            "value_dim": h * d,
+            "attention_tp_size": 1,
+            "head_k_dim": d,
+            "head_v_dim": d,
+            "A_log": torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
+            "dt_bias": torch.randn(h, device="cuda", dtype=torch.float32) * 0.1,
+            "layer_id": 0,
+        }
 
     def _backend(
         self, state_dtype, *, writes_state_checkpoints_in_forward, spec_tokens=1
@@ -482,7 +482,7 @@ class TestGdnStateCheckpointInForward:
         op, row = self._plan(scheduler, backend)
         assert list(op.extend_state_checkpoint_lens) == [BOUNDARY - BUDGET]
         tokens = PROMPT - BUDGET
-        for buffer, tensor in zip(static, inputs):
+        for buffer, tensor in zip(static, inputs, strict=True):
             buffer[:tokens].copy_(tensor[BUDGET:])
             buffer[tokens:].zero_()
         capture.replay(valid_rows=tokens)
@@ -530,11 +530,11 @@ class TestGdnStateCheckpointInForward:
         def inputs(tokens):
             # Each round reads its own copy: a verify whose kernel takes the
             # projection by stride runs its conv update in place over it.
-            return dict(
-                mixed_qkv=raw.clone()[tokens],
-                a=a.clone()[tokens],
-                b=b.clone()[tokens],
-            )
+            return {
+                "mixed_qkv": raw.clone()[tokens],
+                "a": a.clone()[tokens],
+                "b": b.clone()[tokens],
+            }
 
         def forward(backend, bs, forward_mode, tokens):
             return backend.forward_extend(

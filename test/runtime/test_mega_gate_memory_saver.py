@@ -99,22 +99,24 @@ def _check_mega_gate_release() -> None:
         route(tokens, stream)
         expected[tokens] = outputs(tokens)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(stream):
-        with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
-            moe_topk(
-                None,
-                top_k,
-                "sqrt_softplus",
-                "topk",
-                True,
-                1.0,
-                correction_bias=bias,
-                hidden_states=x,
-                gate_weight=weight,
-                topk_indices_dtype=torch.int64,
-                out=(out_weights, out_ids),
-                override="deep_gemm_bf16_mega_gate",
-            )
+    with (
+        torch.cuda.stream(stream),
+        saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"),
+    ):
+        moe_topk(
+            None,
+            top_k,
+            "sqrt_softplus",
+            "topk",
+            True,
+            1.0,
+            correction_bias=bias,
+            hidden_states=x,
+            gate_weight=weight,
+            topk_indices_dtype=torch.int64,
+            out=(out_weights, out_ids),
+            override="deep_gemm_bf16_mega_gate",
+        )
 
     for cycle in range(2):
         torch.cuda.synchronize()

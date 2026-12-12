@@ -158,8 +158,10 @@ class TestHostRegistrationLock(unittest.TestCase):
             parent.close()
 
     def test_exception_releases_lock(self):
-        with self.assertRaisesRegex(RuntimeError, "registration failed"):
-            with _host_register_lock():
-                raise RuntimeError("registration failed")
+        with (
+            self.assertRaisesRegex(RuntimeError, "registration failed"),
+            _host_register_lock(),
+        ):
+            raise RuntimeError("registration failed")
         with self.lock.open("r+") as stream:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

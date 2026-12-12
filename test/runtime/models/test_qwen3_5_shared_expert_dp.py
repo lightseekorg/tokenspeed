@@ -12,7 +12,7 @@ import sys
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.layers.linear import (

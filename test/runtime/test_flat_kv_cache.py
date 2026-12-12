@@ -26,15 +26,6 @@ import sys
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=15, suite="runtime-1gpu")
-
-requires_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA"
-)
-
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableSpec,
@@ -55,6 +46,15 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=15, suite="runtime-1gpu")
+
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"
+)
 
 
 @pytest.mark.parametrize(
@@ -350,7 +350,7 @@ def test_flat_kv_gpu_store_reaches_original_field(dtype, kernel_page_size, graph
     def run():
         tables.fill(1, 1, {spec.group_id: raw})
         tables.compute_decode_locations(1, lengths, 1)
-        for layer, key, value in zip(layers, keys, values):
+        for layer, key, value in zip(layers, keys, values, strict=True):
             pool.set_kv_buffer(layer, locations, key, value)
 
     run()
@@ -1331,9 +1331,9 @@ def test_one_gdn_group_keeps_each_layers_input_and_output_states(state_layers):
         rank=0,
         field_layer_offset=0,
     )
-    assert pool.state_group_by_layer == {
-        layer: "linear_attention_0" for layer in range(state_layers)
-    }
+    assert pool.state_group_by_layer == dict.fromkeys(
+        range(state_layers), "linear_attention_0"
+    )
     # Every layer uses the same group block IDs, with distinct field offsets.
     # Read after all writes to catch aliasing between layers or input/output.
     for layer in range(state_layers):

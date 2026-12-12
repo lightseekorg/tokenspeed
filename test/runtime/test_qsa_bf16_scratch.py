@@ -227,8 +227,8 @@ def _recipe(
         if speculative
         else None
     )
-    recipe_args = dict(
-        server_args=SimpleNamespace(
+    recipe_args = {
+        "server_args": SimpleNamespace(
             kv_offload_config=None,
             block_size=64,
             max_total_tokens=None,
@@ -241,23 +241,23 @@ def _recipe(
             enable_qsa_prefill_bf16_scratch=enabled,
             chunked_prefill_size=chunk,
         ),
-        model_config=SimpleNamespace(
+        "model_config": SimpleNamespace(
             hf_config=SimpleNamespace(text_config=text_config),
             hf_text_config=text_config,
             num_attention_layers=len(layer_types),
         ),
-        attn_config=config,
-        draft_model_config=(
+        "attn_config": config,
+        "draft_model_config": (
             SimpleNamespace(num_attention_layers=1, hf_text_config=text_config)
             if speculative
             else None
         ),
-        draft_attn_config=draft_config,
-        cache_budget_bytes=budget,
-        probe_batch_rows=None,
-        decode_input_tokens=1,
-        overlap_schedule_depth=0,
-    )
+        "draft_attn_config": draft_config,
+        "cache_budget_bytes": budget,
+        "probe_batch_rows": None,
+        "decode_input_tokens": 1,
+        "overlap_schedule_depth": 0,
+    }
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "0")
         return recipe_class(**recipe_args)
@@ -371,7 +371,7 @@ def test_families_without_qsa_layers_refuse_the_scratch():
     # Startup reads the plan of every family's recipe; a Qwen3.5 GDN model
     # has no QSA layers.
     with pytest.raises(ValueError, match="serves QSA sparse-attention models"):
-        _recipe(enabled=True, recipe_class=QwenGDNRecipe).qsa_bf16_scratch_plan
+        _ = _recipe(enabled=True, recipe_class=QwenGDNRecipe).qsa_bf16_scratch_plan
     assert (
         _recipe(enabled=False, recipe_class=QwenGDNRecipe).qsa_bf16_scratch_plan is None
     )
@@ -584,17 +584,17 @@ def test_leaf_allocates_the_reserved_plan_once(kernels):
 def test_startup_checks_the_planned_bytes_against_the_allocation(kernels):
     root, _ = _root(_config())
     plan = _plan(reads_fp8_cache=False)
-    kwargs = dict(
-        verify_width=1,
-        config=SimpleNamespace(
+    kwargs = {
+        "verify_width": 1,
+        "config": SimpleNamespace(
             max_bs=4, max_resident_requests=4, qcp_size=1, kvp_size=1
         ),
-        backend=root,
-        draft_backend=None,
-        uses_paged_state_verify=False,
-        is_inkling=False,
-        qsa_bf16_scratch=plan,
-    )
+        "backend": root,
+        "draft_backend": None,
+        "uses_paged_state_verify": False,
+        "is_inkling": False,
+        "qsa_bf16_scratch": plan,
+    }
     attention_registry._prepare_fixed_workspaces(**kwargs, expected_bytes=plan.nbytes)
     with pytest.raises(RuntimeError, match="does not match allocated tensors"):
         attention_registry._prepare_fixed_workspaces(
@@ -686,7 +686,7 @@ class _Forward:
                 torch.arange(1, bs + 1, dtype=torch.int32),
                 self.seq_lens,
                 forward_mode=mode,
-                block_tables={group: blocks for group in _GROUPS},
+                block_tables=dict.fromkeys(_GROUPS, blocks),
                 num_extends=0,
                 for_graph_replay=False,
             )
@@ -700,7 +700,7 @@ class _Forward:
                 torch.arange(1, bs + 1, dtype=torch.int32),
                 self.seq_lens,
                 mode,
-                block_tables={group: blocks for group in _GROUPS},
+                block_tables=dict.fromkeys(_GROUPS, blocks),
                 extend_seq_lens=new_tokens[:extends],
                 extend_seq_lens_cpu=new_tokens[:extends],
                 extend_prefix_lens=prefix_lens[:extends],

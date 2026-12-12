@@ -24,11 +24,6 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=2, suite="runtime-1gpu")
-
 import pytest
 import torch
 from tokenspeed_kernel.import_ref import ImportRef
@@ -47,6 +42,11 @@ from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.models import deepseek_v41 as v41
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=2, suite="runtime-1gpu")
 
 
 @pytest.fixture
@@ -186,11 +186,13 @@ def test_v41_bf16_dequantized_linear_plans_after_loading(registry, monkeypatch):
 
 def test_dense_override_cannot_bypass_the_requirement(registry):
     _dense_provider(registry, False)
-    with kernel_override("gemm", "mm", "public_reference"):
-        with pytest.raises(NoKernelFoundError):
-            ParallelLMHead(
-                8, 4, params_dtype=torch.float32, tp_rank=0, tp_size=1, tp_group=(0,)
-            )
+    with (
+        kernel_override("gemm", "mm", "public_reference"),
+        pytest.raises(NoKernelFoundError),
+    ):
+        ParallelLMHead(
+            8, 4, params_dtype=torch.float32, tp_rank=0, tp_size=1, tp_group=(0,)
+        )
 
 
 def _expert_reference(*, x, w, topk_weights, topk_ids, **kwargs):

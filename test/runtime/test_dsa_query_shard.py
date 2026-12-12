@@ -65,7 +65,7 @@ from tokenspeed.runtime.layers.attention.page_table import (
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
@@ -78,7 +78,7 @@ WORLD = 4
 # 10-row span sharded [3, 2, 2, 3] over four ranks.
 EXTEND = [4, 1, 5]
 PREFIX = [2, 4, 0]
-HISTORY = [p + e for p, e in zip(PREFIX, EXTEND)]  # [6, 5, 5]
+HISTORY = [p + e for p, e in zip(PREFIX, EXTEND, strict=True)]  # [6, 5, 5]
 # The formats query context parallelism hands the top-k as workspace rows;
 # no top-k leaf takes mxfp4 rows.
 ROW_INDEX_K_FORMATS = ("fp8_scaled", "bf16")
@@ -231,7 +231,7 @@ def test_the_plan_groups_requests_and_slices_this_ranks_queries(rank):
     # Balanced history groups contain span rows 0-3 and 4-9; each rank's
     # zigzag rows remain ascending within their request groups.
     local = plan.local_row_ids.tolist()
-    for group, (lo, hi) in zip(meta.groups, ((0, 4), (4, 10))):
+    for group, (lo, hi) in zip(meta.groups, ((0, 4), (4, 10)), strict=True):
         expected = slice(sum(r < lo for r in local), sum(r < hi for r in local))
         assert group.local_query == expected
     # One owner (no KVP): the gather is local and holds every history row.
@@ -286,7 +286,7 @@ def test_balanced_group_bound_matches_all_contiguous_partitions():
             partitions = []
             for cuts in product((False, True), repeat=size - 1):
                 sums = [lengths[0]]
-                for cut, length in zip(cuts, lengths[1:]):
+                for cut, length in zip(cuts, lengths[1:], strict=True):
                     if cut:
                         sums.append(length)
                     else:
@@ -433,7 +433,7 @@ def test_the_sharded_arm_attends_gathered_groups_with_full_heads(
     attended = [g for g in meta.groups if g.local_query.stop > g.local_query.start]
     assert len(calls) == len(attended)
     assert out.shape == (local_rows, 2 * (KV_DIM - 2))
-    for call, group in zip(calls, attended):
+    for call, group in zip(calls, attended, strict=True):
         rows = group.local_query
         assert call["return_lse"] is False
         assert call["slot_order"] == slot_order
@@ -680,7 +680,7 @@ def test_the_history_arm_attends_gathered_groups_with_the_querys_heads(monkeypat
     )
     assert out.shape == (rows, KV_DIM - 2)
     assert len(calls) == len(groups) == 2
-    for index, (call, group) in enumerate(zip(calls, groups), start=1):
+    for index, (call, group) in enumerate(zip(calls, groups, strict=True), start=1):
         local = group.query
         assert call["q"].shape == (local.stop - local.start, 1, KV_DIM)
         # Every history row of the group sits at its slot in the gathered
@@ -1080,15 +1080,15 @@ def test_the_registry_allocates_the_workspace_once_and_the_draft_shares_it():
     max_model_len = 37
     config = _attn_config("fp8_scaled", qcp=True, context_len=max_model_len)
     planned = dsa_history_gather_workspace_bytes(config, max_model_len=max_model_len)
-    kwargs = dict(
-        verify_width=2,
-        config=config,
-        backend=target_router,
-        draft_backend=draft_router,
-        uses_paged_state_verify=False,
-        is_inkling=False,
-        qsa_bf16_scratch=None,
-    )
+    kwargs = {
+        "verify_width": 2,
+        "config": config,
+        "backend": target_router,
+        "draft_backend": draft_router,
+        "uses_paged_state_verify": False,
+        "is_inkling": False,
+        "qsa_bf16_scratch": None,
+    }
     _prepare_fixed_workspaces(**kwargs, expected_bytes=planned)
     workspace = target_router.history_gather_workspace()
     assert workspace is not None and workspace.nbytes == planned

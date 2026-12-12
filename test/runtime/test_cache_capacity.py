@@ -120,7 +120,7 @@ def test_pp_cost_precedes_budget_floor_and_keeps_null_parent():
 def test_draft_ownership_and_token_cap_survive_resident_sizing():
     recipe = mha_recipe(layers=4, draft_layers=1, token_limit=64 * 7)
     owners = pipeline_cache_ownership(4, 1, ((0, 2), (2, 4)))
-    for owner, expected_bytes in zip(owners, (2 * 65536, 3 * 65536)):
+    for owner, expected_bytes in zip(owners, (2 * 65536, 3 * 65536), strict=True):
         setup = recipe.setup_for_layers(
             resident_cache_window=owner.resident_cache_window,
             synchronize_capacity=local_cache_capacity,

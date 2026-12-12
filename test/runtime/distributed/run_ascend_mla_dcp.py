@@ -29,7 +29,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace as NS
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -53,7 +53,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 torch.set_num_threads(1)
 torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
 pg_manager.init_distributed(
-    NS(world_size=world, rank=rank), backend="hccl", timeout=180
+    SimpleNamespace(world_size=world, rank=rank), backend="hccl", timeout=180
 )
 pg_manager.init_process_group(tuple(range(world)), backend="hccl")
 
@@ -93,7 +93,7 @@ def run(B, W, L, G, degree, graph_test):
         scaling=192**-0.5,
         kv_cache_dim=576,
     )
-    config = NS(
+    config = SimpleNamespace(
         device="npu",
         dtype=torch.bfloat16,
         kv_cache_dtype=torch.bfloat16,
@@ -122,8 +122,10 @@ def run(B, W, L, G, degree, graph_test):
     q = global_q[:, rank * 4 : (rank + 1) * 4].contiguous().npu()
     t = table.npu()
     lens = lengths.npu()
-    pool = NS(get_key_buffer=lambda layer_id: cache)
-    layer = NS(layer_id=0, scaling=192**-0.5, logit_cap=0, sliding_window_size=-1)
+    pool = SimpleNamespace(get_key_buffer=lambda layer_id: cache)
+    layer = SimpleNamespace(
+        layer_id=0, scaling=192**-0.5, logit_cap=0, sliding_window_size=-1
+    )
     # Re-write live candidate rows through the same registered prologue as
     # model execution. Nonowners and null padding must preserve cache bytes.
     slots = []

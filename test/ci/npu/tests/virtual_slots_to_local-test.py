@@ -34,13 +34,9 @@ import statistics
 import sys
 import traceback
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from operator_cli import parse_mode, run_modes
-
-if TYPE_CHECKING:
-    import torch
 
 WARMUP = 10
 ITERS = 50

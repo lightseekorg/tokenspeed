@@ -87,14 +87,14 @@ def _precision():
     prefix = "model.llm.layers.0.mlp"
 
     def dense(dtype, names):
-        return dict(
-            compute_dtype=dtype,
-            output_dtype=dtype,
-            tensors=names,
-            weight_transform="cast",
-            weight_block_shape=[],
-            required_activation_quantization=None,
-        )
+        return {
+            "compute_dtype": dtype,
+            "output_dtype": dtype,
+            "tensors": names,
+            "weight_transform": "cast",
+            "weight_block_shape": [],
+            "required_activation_quantization": None,
+        }
 
     return Inkling2QuantConfig.from_config(
         {
@@ -103,25 +103,25 @@ def _precision():
                 "parameter_groups": [
                     dense("bfloat16", [prefix + ".gate.weight"]),
                     dense("float32", [prefix + ".gate.bias"]),
-                    dict(
-                        compute_dtype="nvfp4",
-                        output_dtype="uint8",
-                        tensors=[
+                    {
+                        "compute_dtype": "nvfp4",
+                        "output_dtype": "uint8",
+                        "tensors": [
                             prefix + ".experts.w13_weight",
                             prefix + ".experts.w2_weight",
                         ],
-                        weight_transform="nvfp4_nearest",
-                        weight_block_shape=[1, 16],
-                        weight_scale_format="amax_denominator",
-                        required_activation_quantization=dict(
-                            format="nvfp4_e2m1",
-                            block_size=16,
-                            scale_dtype="float8_e4m3fn",
-                            rounding="nearest",
-                            amax_type="per_token",
-                            scale_selection_rule="fouroversix_mae",
-                        ),
-                    ),
+                        "weight_transform": "nvfp4_nearest",
+                        "weight_block_shape": [1, 16],
+                        "weight_scale_format": "amax_denominator",
+                        "required_activation_quantization": {
+                            "format": "nvfp4_e2m1",
+                            "block_size": 16,
+                            "scale_dtype": "float8_e4m3fn",
+                            "rounding": "nearest",
+                            "amax_type": "per_token",
+                            "scale_selection_rule": "fouroversix_mae",
+                        },
+                    },
                 ]
             },
         }

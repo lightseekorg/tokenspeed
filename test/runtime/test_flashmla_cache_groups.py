@@ -38,26 +38,27 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, _TEST_DIR)
-sys.path.insert(0, os.path.dirname(_TEST_DIR))
-
-from test.runtime.conftest import MLA_KV_LORA_RANK as _KV_LORA_RANK
-from test.runtime.conftest import MLA_LATENT_DIM as _LATENT_DIM
-from test.runtime.conftest import MLA_QK_ROPE_DIM as _QK_ROPE_DIM
-from test.runtime.conftest import make_kimi_pool as _make_pool
-from test.runtime.conftest import requires_cuda
-
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
-
 from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableSpec,
     GroupTableStacks,
 )
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
+
+_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _TEST_DIR)
+sys.path.insert(0, os.path.dirname(_TEST_DIR))
+
+from test.runtime.conftest import MLA_KV_LORA_RANK as _KV_LORA_RANK  # noqa: E402
+from test.runtime.conftest import MLA_LATENT_DIM as _LATENT_DIM  # noqa: E402
+from test.runtime.conftest import MLA_QK_ROPE_DIM as _QK_ROPE_DIM  # noqa: E402
+from test.runtime.conftest import make_kimi_pool as _make_pool  # noqa: E402
+from test.runtime.conftest import requires_cuda  # noqa: E402
+
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=60, suite="runtime-1gpu")
+
 
 _KERNEL_PAGE = 64
 _FULL = "full_attention"

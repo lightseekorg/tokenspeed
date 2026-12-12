@@ -37,7 +37,7 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
-from tokenspeed.runtime.sampling.sampling_batch_info import (
+from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
     SamplingBatchInfo,
 )
 
@@ -215,8 +215,8 @@ def test_batch_slot_and_replay_invariance(backend, use_graph):
         info = SamplingBatchInfo(req_pool_indices=req, valid_cache_lengths=frontier)
         position_address = backend._sampling_offsets_pool.data_ptr()
 
-        def forward():
-            return draw(backend, logits, info, decode=True)
+        def forward(_logits=logits, _info=info):
+            return draw(backend, _logits, _info, decode=True)
 
         if use_graph:
             stream = torch.cuda.Stream()

@@ -46,8 +46,8 @@ def _drive(bs, topk, steps, nodes, vocab, seed):
     tree.seed(bs, *logprob_topk(logp, topk))
     for b in range(bs):
         sc, tk = torch.topk(logp[b].float(), topk)
-        record.append([((int(t),), float(s)) for t, s in zip(tk, sc)])
-        lane_paths[b] = [((int(t),), float(s)) for t, s in zip(tk, sc)]
+        record.append([((int(t),), float(s)) for t, s in zip(tk, sc, strict=True)])
+        lane_paths[b] = [((int(t),), float(s)) for t, s in zip(tk, sc, strict=True)]
     for step in range(1, steps):
         logp = torch.log_softmax(
             torch.randn(bs * topk, vocab, generator=gen) * 3, -1
@@ -58,7 +58,7 @@ def _drive(bs, topk, steps, nodes, vocab, seed):
             for lane in range(topk):
                 path, score = lane_paths[b][lane]
                 sc, tk = torch.topk(logp[b * topk + lane].float(), topk)
-                for t, s in zip(tk, sc):
+                for t, s in zip(tk, sc, strict=True):
                     cands.append((path + (int(t),), score + float(s)))
             record[b].extend(cands)
             best = sorted(range(len(cands)), key=lambda i: -cands[i][1])[:topk]
@@ -225,7 +225,7 @@ def test_draft_tree_structure(bs, topk, steps, nodes):
             assert int(mask[b, j]) & ((1 << 64) - 1) == anc  # bit 63 is the int64 sign
         # Kept nodes are the best N - 1 candidates, ties to the earlier candidate.
         ranked = sorted(record[b], key=lambda e: -e[1])
-        assert set(paths[j] for j in range(1, nodes)) == {
+        assert {paths[j] for j in range(1, nodes)} == {
             e[0] for e in ranked[: nodes - 1]
         }
         # Numbering is depth-first pre-order with children best first.
@@ -233,10 +233,10 @@ def test_draft_tree_structure(bs, topk, steps, nodes):
         kept = set(paths.values())
         order = []
 
-        def visit(path):
+        def visit(path, *, kept=kept, order=order, score=score):
             order.append(path)
             kids = [q for q in kept if len(q) == len(path) + 1 and q[:-1] == path]
-            for kid in sorted(kids, key=lambda q: -score[q]):
+            for kid in sorted(kids, key=lambda q, _score=score: -_score[q]):
                 visit(kid)
 
         visit(())

@@ -32,20 +32,20 @@ import torch
 if not torch.cuda.is_available():
     pytest.skip("the absorbing decode prologue needs a GPU", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.prologue.types import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.prologue.types import (
     LatentKVCache,
 )
-from tokenspeed_kernel.platform import current_platform  # noqa: E402
+from tokenspeed_kernel.platform import current_platform
 
 if not current_platform().is_cdna4:
     pytest.skip("the absorbing decode prologue is gfx950's", allow_module_level=True)
 
-from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.base import (
     SparseTopKShare,
 )
-from tokenspeed.runtime.layers.paged_attention import PagedAttention  # noqa: E402
-from tokenspeed.runtime.layers.rotary_embedding import get_rope  # noqa: E402
-from tokenspeed.runtime.models import glm5  # noqa: E402
+from tokenspeed.runtime.layers.paged_attention import PagedAttention
+from tokenspeed.runtime.layers.rotary_embedding import get_rope
+from tokenspeed.runtime.models import glm5
 
 _HEADS = 8
 _NOPE = 192

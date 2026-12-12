@@ -9,18 +9,19 @@ from unittest import mock
 
 import pytest
 
-# CI Registration (parsed via AST, runtime no-op)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
 from tokenspeed.runtime.configs.load_config import LoadConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.model_loader import weight_utils
 from tokenspeed.runtime.model_loader.loader import DefaultModelLoader
 from tokenspeed.runtime.model_loader.weight_utils import CheckpointPrefetcher
 from tokenspeed.runtime.utils.server_args import ServerArgs
+
+# CI Registration (parsed via AST, runtime no-op)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
 
 _POLL_TIMEOUT_S = 5.0
 
@@ -194,7 +195,7 @@ class TestWeightLoaderPrefetch:
             ranges.sort()
             assert (ranges[0][0]) == (0)
             assert (ranges[-1][1]) == (261)
-            for previous, following in zip(ranges, ranges[1:]):
+            for previous, following in zip(ranges, ranges[1:], strict=False):
                 assert (previous[1]) == (following[0])
 
     def test_local_readers_share_reads_without_expanding_the_window(self):

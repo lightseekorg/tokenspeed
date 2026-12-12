@@ -27,13 +27,13 @@ import httpx
 import pytest
 from huggingface_hub.utils import HfHubHTTPError
 
+from tokenspeed.runtime import hf_hub_retry
+from tokenspeed.runtime.hf_hub_retry import call_with_hf_rate_limit_retry
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
-from tokenspeed.runtime import hf_hub_retry
-from tokenspeed.runtime.hf_hub_retry import call_with_hf_rate_limit_retry
 
 
 def _hf_error(status: int, retry_after: str | None = None) -> HfHubHTTPError:

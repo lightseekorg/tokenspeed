@@ -14,15 +14,6 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-
-# CI Registration (parsed via AST, runtime no-op)
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
-from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
-
 import torch
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -40,6 +31,14 @@ from tokenspeed.runtime.layers.attention.backends.paged.write_locations import (
     window_write_locations,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+# CI Registration (parsed via AST, runtime no-op)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
 
 FULL = "full_attention"
 SWA = "sliding_attention"

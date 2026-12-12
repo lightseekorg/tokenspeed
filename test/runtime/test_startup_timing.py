@@ -45,10 +45,12 @@ def test_nested_failure_preserves_exception_and_metadata(monkeypatch):
     lines = []
     monkeypatch.setattr(timing.logger, "info", lines.append)
     failure = ValueError("original failure")
-    with pytest.raises(ValueError) as raised:
-        with timing.startup_phase("scheduler.init", rank=3, role="decode"):
-            with timing.startup_phase("weights.target"):
-                raise failure
+    with (
+        pytest.raises(ValueError) as raised,
+        timing.startup_phase("scheduler.init", rank=3, role="decode"),
+        timing.startup_phase("weights.target"),
+    ):
+        raise failure
     assert raised.value is failure
     assert timing._current.get() is None
     events = [json.loads(line.split("startup_timing ", 1)[1]) for line in lines]
@@ -102,8 +104,7 @@ def test_logging_failure_cannot_mask_startup_failure(monkeypatch):
 
     monkeypatch.setattr(timing.logger, "info", broken_handler)
     failure = RuntimeError("model failed")
-    with pytest.raises(RuntimeError) as raised:
-        with timing.startup_phase("load"):
-            raise failure
+    with pytest.raises(RuntimeError) as raised, timing.startup_phase("load"):
+        raise failure
     assert raised.value is failure
     assert timing._current.get() is None

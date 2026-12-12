@@ -10,16 +10,16 @@ import torch
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=120, suite="runtime-1gpu")
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-from test.runtime.conftest import KIMI_STATE_GROUPS as _STATE_GROUPS
-from test.runtime.conftest import block_tables_for as _tables_for
-from test.runtime.test_kimi_k3_kda_eager_commit import (
+from test.runtime.conftest import KIMI_STATE_GROUPS as _STATE_GROUPS  # noqa: E402
+from test.runtime.conftest import block_tables_for as _tables_for  # noqa: E402
+from test.runtime.test_kimi_k3_kda_eager_commit import (  # noqa: E402
     DEV,
     _Harness,
     _logical_conv,
@@ -27,7 +27,7 @@ from test.runtime.test_kimi_k3_kda_eager_commit import (
     _reference_round,
 )
 
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
 
 
 def _bits(tensor):
@@ -183,16 +183,16 @@ def test_acceptance_patterns_wrap_the_ring_like_a_reset_every_round(
         takes = [max(1, take) for take in accepted]
         turns = [
             turn + (head + take) // rows
-            for turn, head, take in zip(turns, heads, takes)
+            for turn, head, take in zip(turns, heads, takes, strict=True)
         ]
-        heads = [(head + take) % rows for head, take in zip(heads, takes)]
+        heads = [(head + take) % rows for head, take in zip(heads, takes, strict=True)]
         assert harness.backend._retained_slot_state[rpis, 1].tolist() == [
             h + 1 for h in heads
         ]
         _check_reference(
             harness, pages, rpis, outputs, expected_outputs, expected, raw_gate=raw_gate
         )
-        seq_lens = [length + take for length, take in zip(seq_lens, takes)]
+        seq_lens = [length + take for length, take in zip(seq_lens, takes, strict=True)]
     assert min(turns) >= 2
     _assert_conv_unchanged(harness, pages, untouched)
 
@@ -222,17 +222,21 @@ def test_records_overflow_folds_while_the_ring_keeps_its_window(history_capacity
         folds += sum(overflow)
         counts = [
             (0 if over else count) + take
-            for count, over, take in zip(counts, overflow, accepted)
+            for count, over, take in zip(counts, overflow, accepted, strict=True)
         ]
-        heads = [(head + take) % rows for head, take in zip(heads, accepted)]
+        heads = [
+            (head + take) % rows for head, take in zip(heads, accepted, strict=True)
+        ]
         assert harness.backend._retained_slot_state[rpis].tolist() == [
-            [count, head + 1] for count, head in zip(counts, heads)
+            [count, head + 1] for count, head in zip(counts, heads, strict=True)
         ]
         _check_reference(
             harness, pages, rpis, outputs, expected_outputs, expected, raw_gate=True
         )
         _assert_conv_unchanged(harness, pages, untouched)
-        seq_lens = [length + take for length, take in zip(seq_lens, accepted)]
+        seq_lens = [
+            length + take for length, take in zip(seq_lens, accepted, strict=True)
+        ]
     assert folds >= 4
 
 
@@ -360,7 +364,9 @@ def test_far_record_slots_address_rings_and_records_past_int32():
             far.backend._qkv_ring[far_slots], near.backend._qkv_ring[near_slots]
         )
         _assert_same_requests(far, near, pages, pages, (far_slots, near_slots))
-        seq_lens = [length + take for length, take in zip(seq_lens, accepted)]
+        seq_lens = [
+            length + take for length, take in zip(seq_lens, accepted, strict=True)
+        ]
     for harness, slots in ((far, far_slots), (near, near_slots)):
         harness.backend.fold_deferred_state(
             {

@@ -33,9 +33,9 @@ import torch.distributed as dist
 _TEST_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_TEST_DIR))  # ``ci_system``
 sys.path.insert(0, str(_TEST_DIR.parent))  # ``test.runtime.*``
-from test.runtime.rank_workers_test_utils import RankWorkers
+from test.runtime.rank_workers_test_utils import RankWorkers  # noqa: E402
 
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 

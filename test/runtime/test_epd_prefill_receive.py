@@ -40,7 +40,7 @@ import torch
 # CPU tests scheduled in runtime-1gpu because they import the full runtime;
 # the copy-event test needs the GPU.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -164,9 +164,9 @@ def test_slots_address_disjoint_bytes_of_their_pools():
     ]
     starts = [view.data_ptr() - pools.base for view in views]
     assert starts == [0, pools.slot_bytes, 2 * pools.slot_bytes, 3 * pools.slot_bytes]
-    for view, value in zip(views, range(4)):
+    for view, value in zip(views, range(4), strict=True):
         view.fill_(value)
-    for view, value in zip(views, range(4)):
+    for view, value in zip(views, range(4), strict=True):
         assert torch.all(view == value)
 
 
@@ -246,6 +246,7 @@ def test_a_shard_lands_at_its_rows_and_the_ranks_rebuild_the_rest(monkeypatch):
         for (tensor, src, group), owner in zip(
             calls,
             [item.encoded] * 2 + [item.encoded_deepstack] * 2,
+            strict=True,
         )
     ]
     # One deepstack level: its rows are as wide as the item's.

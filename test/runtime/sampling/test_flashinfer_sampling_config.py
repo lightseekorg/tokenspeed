@@ -35,17 +35,17 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu", disabled_on_runners=["amd-*"])
 
-from tokenspeed.runtime.layers.logits_processor import (
+from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
     LogitsProcessorOutput,
 )
-from tokenspeed.runtime.sampling.backends import flashinfer as fi
-from tokenspeed.runtime.sampling.backends.base import (
+from tokenspeed.runtime.sampling.backends import flashinfer as fi  # noqa: E402
+from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     SamplingBackendConfig,
 )
-from tokenspeed.runtime.sampling.sampling_batch_info import (
+from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
     SamplingBatchInfo,
 )
-from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
 
 def _config(

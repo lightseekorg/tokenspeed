@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -45,7 +44,7 @@ import torch
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
@@ -125,14 +124,14 @@ def _contract(layout, shard_counts):
             shard_count=shard,
             replayable=False,
         )
-        for group, shard in zip(layout.groups, shard_counts)
+        for group, shard in zip(layout.groups, shard_counts, strict=True)
     )
     return SimpleNamespace(
         group_specs=specs,
         virtual_block_counts={
             group.group_id: 1
             + layout.num_lcm_blocks * group.cache_blocks_per_lcm_block * shard
-            for group, shard in zip(layout.groups, shard_counts)
+            for group, shard in zip(layout.groups, shard_counts, strict=True)
         },
         num_lcm_blocks=layout.num_lcm_blocks,
         token_capacity=layout.num_lcm_blocks * 16,
@@ -410,8 +409,10 @@ def test_native_image_plan_preserves_transfer_rows_and_restore_identity(
         events = ts.ExecutionEvent()
         for batch in plan.cache:
             if isinstance(batch, ts.Cache.WriteBackOp):
-                for groups, destinations in zip(batch.group_ids, batch.dst_pages):
-                    stored_l2_rows.update(zip(groups, destinations))
+                for groups, destinations in zip(
+                    batch.group_ids, batch.dst_pages, strict=True
+                ):
+                    stored_l2_rows.update(zip(groups, destinations, strict=True))
                 done_type = ts.Cache.WriteBackDoneEvent
             else:
                 assert isinstance(batch, ts.Cache.SnapshotOp)
@@ -879,19 +880,23 @@ def test_restore_rows_need_their_tier_and_run_outside_capture():
     # Without an L2 tier a restore naming L2 rows is a configuration error.
     executor, _, _ = _build(layout=layout, shard_counts=[1], l2_tier=False)
     l2_row = _restore_op(1, 1, [(HostTier.L2, _transfer(0, 1, 2, key="h"))])
-    with patch.object(executor_module, "get_is_capture_mode", return_value=False):
-        with pytest.raises(RuntimeError, match="no L2 tier"):
-            executor.submit_load_backs(
-                [l2_row],
-                prerequisite_stream="s",
-            )
+    with (
+        patch.object(executor_module, "get_is_capture_mode", return_value=False),
+        pytest.raises(RuntimeError, match="no L2 tier"),
+    ):
+        executor.submit_load_backs(
+            [l2_row],
+            prerequisite_stream="s",
+        )
     pool_row = _restore_op(2, 1, [(HostTier.SNAPSHOT_POOL, _transfer(0, 1, 2))])
-    with patch.object(executor_module, "get_is_capture_mode", return_value=True):
-        with pytest.raises(RuntimeError, match="graph capture"):
-            executor.submit_load_backs(
-                [pool_row],
-                prerequisite_stream="s",
-            )
+    with (
+        patch.object(executor_module, "get_is_capture_mode", return_value=True),
+        pytest.raises(RuntimeError, match="graph capture"),
+    ):
+        executor.submit_load_backs(
+            [pool_row],
+            prerequisite_stream="s",
+        )
     # Without a pool, snapshot ops are refused outright.
     executor, _, _ = _build(layout=layout, shard_counts=[1], snapshot_host_gb=0)
     with pytest.raises(RuntimeError, match="retraction snapshot pool"):
@@ -1053,14 +1058,14 @@ def test_a_lane_completes_a_zero_row_copy_without_touching_the_transport(backend
     )
     stream = Mock(name="stream")
     events = []
-    launch = dict(
-        device_buffers=(SimpleNamespace(device="cuda"),),
-        host_buffer="host",
-        geometry=SimpleNamespace(num_field_rows=3),
-        stream=stream,
-        prerequisite_stream="prerequisite",
-        backend=backend,
-    )
+    launch = {
+        "device_buffers": (SimpleNamespace(device="cuda"),),
+        "host_buffer": "host",
+        "geometry": SimpleNamespace(num_field_rows=3),
+        "stream": stream,
+        "prerequisite_stream": "prerequisite",
+        "backend": backend,
+    }
     with (
         patch.object(
             lanes_module, "transfer_cache_blocks", side_effect=fake_transfer

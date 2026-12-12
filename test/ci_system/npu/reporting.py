@@ -526,9 +526,11 @@ def validate_performance(
             "Missing performance error type",
         )
         require(type(end.get("error")) is str, "Missing performance error message")
-        error = dict(
-            current_config=observed, error_type=end["error_type"], error=end["error"]
-        )
+        error = {
+            "current_config": observed,
+            "error_type": end["error_type"],
+            "error": end["error"],
+        }
     else:
         require(
             completed == len(planned), "Performance completed with unfinished configs"

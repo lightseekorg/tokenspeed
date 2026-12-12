@@ -118,7 +118,7 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=120, suite="runtime-1gpu", exclusive_group="process-groups")
 
@@ -139,7 +139,7 @@ def _bind_engram_tables(model, weights, tmp_path):
             json.dumps(
                 {
                     "metadata": {"total_size": 0},
-                    "weight_map": {name: "engram.safetensors" for name in embed},
+                    "weight_map": dict.fromkeys(embed, "engram.safetensors"),
                 }
             )
         )
@@ -1378,12 +1378,12 @@ def test_reference_linear_construction_preserves_checkpoint_loading(
         v41, "current_platform", lambda: SimpleNamespace(is_hopper=hopper)
     )
     quant = v41_mxfp8_config(_quant())
-    kwargs = dict(
-        input_size=128,
-        bias=False,
-        params_dtype=torch.bfloat16,
-        prefix="model.proj",
-    )
+    kwargs = {
+        "input_size": 128,
+        "bias": False,
+        "params_dtype": torch.bfloat16,
+        "prefix": "model.proj",
+    }
     if kind != "replicated":
         kwargs.update(tp_rank=rank, tp_size=4, tp_group=(0, 1, 2, 3))
     if kind == "merged":
@@ -2484,11 +2484,11 @@ def test_cross_layer_chain_preserves_engram_taps_and_stage_handoffs(
     ctx.capture_hidden_mode = CaptureHiddenMode.FULL
     args = (torch.tensor([0, 3, 4, 6, 3, 4]), positions, ctx, None, None)
     mask = torch.ones(6, dtype=torch.bool)
-    kwargs = dict(
-        engram_hash_ids=model.engram_hash(args[0], torch.full((6, 3), -1), mask),
-        engram_token_mask=mask,
-        image_mask=None,
-    )
+    kwargs = {
+        "engram_hash_ids": model.engram_hash(args[0], torch.full((6, 3), -1), mask),
+        "engram_token_mask": mask,
+        "image_mask": None,
+    }
     monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", lambda *args: None)
     expected, expected_taps = model(*args, **kwargs)
     attention_weights = {
@@ -2714,11 +2714,11 @@ def test_index_source_decode_writes_swa_rows_inside_its_fork(layer_id):
         assert args[2] is attended_positions is early.meta.positions
         assert args[3] is attended["request_indices"] is early.meta.request_indices
         assert args[4] is ForwardMode.DECODE
-        assert kwargs == dict(
-            swa_rope_cache=attended["swa_rope_cache"],
-            swa_norm_weight=attended["swa_norm_weight"],
-            swa_norm_eps=attended["swa_norm_eps"],
-        )
+        assert kwargs == {
+            "swa_rope_cache": attended["swa_rope_cache"],
+            "swa_norm_weight": attended["swa_norm_weight"],
+            "swa_norm_eps": attended["swa_norm_eps"],
+        }
     else:
         assert "swa_write" not in early_events and not early.swa_writes
         assert late_events == early_events
@@ -3687,7 +3687,7 @@ def test_cuda_swizzled_query_scales_match_canonical(monkeypatch, layer_id, rows)
             assert len(actual_inputs) == 6
         assert torch.equal(actual, expected)
         assert len(actual_inputs) == len(expected_inputs)
-        for got, want in zip(actual_inputs, expected_inputs):
+        for got, want in zip(actual_inputs, expected_inputs, strict=True):
             assert (got is None) == (want is None)
             if got is not None:
                 assert torch.equal(got, want)
@@ -5430,7 +5430,7 @@ def test_snapshot_full_text_manifest_and_wo_a_dtype(monkeypatch):
     assert len(index) == 96085
     for filename in {index[f"layers.{i}.attn.wo_a.weight"] for i in range(40)}:
         with safe_open(str(path / filename), framework="pt", device="cpu") as handle:
-            for name in handle.keys():
+            for name in handle:
                 if name in union and name.endswith(".attn.wo_a.weight"):
                     tensor = handle.get_slice(name)
                     assert tensor.get_dtype() == "F8_E4M3"
@@ -5520,8 +5520,10 @@ def test_model_qcp_ced_communication_and_outputs(
     from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 
     total = sum(lengths)
-    ends = [p + n for p, n in zip(prefixes, lengths)]
-    prompts = [end if done else end + 64 for end, done in zip(ends, complete)]
+    ends = [p + n for p, n in zip(prefixes, lengths, strict=True)]
+    prompts = [
+        end if done else end + 64 for end, done in zip(ends, complete, strict=True)
+    ]
     sample_encoder = torch.tensor(lengths).cumsum(0)[torch.tensor(complete)] - 1
     for rank in range(4):
         mapping = Mapping(
@@ -5593,7 +5595,17 @@ def test_model_qcp_ced_communication_and_outputs(
         counts = split.rows_per_rank
         gathered_samples = expected[torch.argsort(split.to_rows_order)]
 
-        def gather(payload, group, row_counts, backend=None):
+        def gather(
+            payload,
+            group,
+            row_counts,
+            backend=None,
+            *,
+            counts=counts,
+            gathered_samples=gathered_samples,
+            mapping=mapping,
+            rank=rank,
+        ):
             assert group == mapping.attn.qcp_group
             assert row_counts == list(counts)
             first = sum(counts[:rank])
@@ -5615,7 +5627,9 @@ def test_model_qcp_ced_communication_and_outputs(
         # Include empty owners and open chunks with no sampled output.
         taps = [full_hidden, full_hidden + 1]
 
-        def gather_taps(payload, group, row_counts):
+        def gather_taps(
+            payload, group, row_counts, *, local=local, mapping=mapping, taps=taps
+        ):
             assert group == mapping.attn.qcp_group
             assert row_counts == list(local.decoder_plan.row_counts)
             expected_taps = torch.cat(taps, dim=-1)
@@ -5664,15 +5678,15 @@ def test_distributed_model_qcp_four_way(monkeypatch, tmp_path):
         moe_tp_size=1,
         moe_ep_size=4,
     )
-    for key, value in dict(
-        mapping=mapping,
-        chunked_prefill_size=512,
-        max_prefill_tokens=512,
-        max_model_len=512,
-        max_num_seqs=4,
-        ep_num_redundant_experts=0,
-        speculative_algorithm=None,
-    ).items():
+    for key, value in {
+        "mapping": mapping,
+        "chunked_prefill_size": 512,
+        "max_prefill_tokens": 512,
+        "max_model_len": 512,
+        "max_num_seqs": 4,
+        "ep_num_redundant_experts": 0,
+        "speculative_algorithm": None,
+    }.items():
         monkeypatch.setitem(global_server_args_dict, key, value)
     pg_manager.init_distributed(
         mapping,
@@ -5885,7 +5899,9 @@ def test_mega_moe_takes_the_shared_expert_once(monkeypatch, caplog, case):
         shared.down_proj.weight,
         shared.down_proj.weight_scale_inv,
     )
-    assert all(t.data_ptr() == p.data_ptr() for t, p in zip(tensors, params))
+    assert all(
+        t.data_ptr() == p.data_ptr() for t, p in zip(tensors, params, strict=True)
+    )
 
 
 def _eplb_mapping(rank, size):
@@ -5911,7 +5927,9 @@ def test_v41_loads_every_placed_mxfp4_replica_and_its_scales(monkeypatch, tmp_pa
     for layer, (w13, s13, w2, s2) in model.routed_experts_weights_of_layer.items():
         prefix = f"layers.{layer}.ffn.experts.{rows[layer][0]}."
         for field, pair, down in (("weight", w13, w2), ("scale", s13, s2)):
-            for proj, slots in zip(("w1", "w3", "w2"), (*pair.chunk(2, dim=1), down)):
+            for proj, slots in zip(
+                ("w1", "w3", "w2"), (*pair.chunk(2, dim=1), down), strict=True
+            ):
                 raw = weights[f"{prefix}{proj}.{field}"].view(torch.uint8)
                 assert torch.equal(slots, raw.expand_as(slots))
 
@@ -5991,12 +6009,12 @@ def test_captured_target_and_draft_read_migrated_experts(monkeypatch):
         monkeypatch.setattr(pg_manager, "_process_groups", {})
         pg_manager.register_process_group("nccl", mapping.moe.ep_group, group)
         monkeypatch.setattr(moe_utils, "MOE_BACKEND", MoeBackend.MEGA_MOE)
-        for name, value in dict(
-            mapping=mapping,
-            ep_dispatch_algorithm="static",
-            enable_eplb=True,
-            deepseek_v4_mega_moe_max_num_tokens=32,
-        ).items():
+        for name, value in {
+            "mapping": mapping,
+            "ep_dispatch_algorithm": "static",
+            "enable_eplb": True,
+            "deepseek_v4_mega_moe_max_num_tokens": 32,
+        }.items():
             monkeypatch.setitem(global_server_args_dict, name, value)
         banks = [_native_eplb_layer(monkeypatch, mapping, n) for n in (8, 4)]
         assert all(
@@ -6007,14 +6025,14 @@ def test_captured_target_and_draft_read_migrated_experts(monkeypatch):
         with torch.cuda.graph(graph):
             actual = [forward() for forward, _, _ in banks]
         for (_, p, weights), slots in zip(
-            banks, ([7, 5, 6, 7, 4, 0, 1, 2, 3, 7], [2, 3, 3, 0, 1, 3])
+            banks, ([7, 5, 6, 7, 4, 0, 1, 2, 3, 7], [2, 3, 3, 0, 1, 3]), strict=True
         ):
             reference = [torch.cat(all_gather(w)).cpu() for w in weights]
             updater = _single_layer_updater(p, weights, group)
             new = torch.tensor([slots])
             updater.apply([0], new, _moves(p.physical_to_logical_map_cpu, new, p))
             local = p.local_slot_logical_experts(0, mapping.rank)
-            for w, ref in zip(weights, reference):
+            for w, ref in zip(weights, reference, strict=True):
                 assert torch.equal(w.cpu(), ref[local])
             for _, placement, _ in banks:
                 placement.reset_load()
@@ -6029,7 +6047,7 @@ def test_captured_target_and_draft_read_migrated_experts(monkeypatch):
             target.clear()
             assert draft.rows(16).all()
             for output, ref, (_, placement, _), rows in zip(
-                actual, expected, banks, (live[mapping.rank], draft_rows)
+                actual, expected, banks, (live[mapping.rank], draft_rows), strict=True
             ):
                 assert torch.equal(output, ref)
                 assert placement.snapshot_load().physical_count.sum() == 2 * rows
@@ -6213,12 +6231,15 @@ def test_monokernel_launch_hands_on_its_outputs_in_order(join):
         assert isinstance(pending, v41.V41HCJoined)
         got = (pending.pre, pending.post, pending.comb, pending.x)
         got += (pending.codes, pending.scales, pending.tap)
-        assert all(a is b for a, b in zip(got, outputs[6:13]))
+        assert all(a is b for a, b in zip(got, outputs[6:13], strict=True))
     else:
         assert residual is outputs[0]
         assert isinstance(pending, v41.V41HCPost)
         got = (pending.x, pending.post, pending.comb)
-        assert all(a is b for a, b in zip(got, (outputs[4], outputs[2], outputs[3])))
+        assert all(
+            a is b
+            for a, b in zip(got, (outputs[4], outputs[2], outputs[3]), strict=True)
+        )
 
 
 class _FakeCudaTensor(torch.Tensor):
@@ -6414,7 +6435,8 @@ def test_v41_mega_moe_stages_routing_only_without_placement(monkeypatch, placeme
     assert router_logits is None
     ((experts_kwargs),) = moe.experts.calls
     assert all(
-        a is b for a, b in zip(experts_kwargs["x_quantized"], staging.x_quantized)
+        a is b
+        for a, b in zip(experts_kwargs["x_quantized"], staging.x_quantized, strict=True)
     )
     topk = experts_kwargs["topk_output"]
     logical = torch.arange(rows * 2).view(rows, 2) % 4
@@ -6496,7 +6518,7 @@ def test_v41_hc_join_writes_mega_moe_staging_buffers(monkeypatch):
     assert kwargs["y_routed_sf_out"] is staging.x_sf
     assert kwargs["y_shared_sf_out"] is staging.shared_x_sf
     assert kwargs["shared_sf_block_m"] == staging.shared_block_m
-    assert all(a is b for a, b in zip(quantized, staging.x_quantized))
+    assert all(a is b for a, b in zip(quantized, staging.x_quantized, strict=True))
     assert mixes is not None
     torch.testing.assert_close(new_residual, residual + 1)
 

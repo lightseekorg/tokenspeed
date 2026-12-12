@@ -93,7 +93,7 @@ def test_linear_matches_canonical_scales(linear, m: int) -> None:
 
     method, layer = linear
     x = torch.randn(m, K, device="cuda", dtype=torch.bfloat16)
-    kwargs = dict(B_scales=layer.weight_scale_inv, block_size=[128, 128])
+    kwargs = {"B_scales": layer.weight_scale_inv, "block_size": [128, 128]}
     layout = mm_activation_scale_layout(x, layer.weight, **kwargs)
     a, canonical = quantize_fp8(x, granularity="token_group", group_size=128)
     scales = canonical.t().contiguous().t() if layout == "mn_major" else canonical

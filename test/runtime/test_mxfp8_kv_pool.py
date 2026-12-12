@@ -507,7 +507,7 @@ def test_extend_in_request_groups_matches_one_call(window_left, return_lse):
         layer_id=1, sliding_window_size=window_left, scaling=HEAD_DIM**-0.5
     )
     prefix_lens, query_lens = [300, 900, 37], [64, 100, 1]
-    seq_lens = [p + n for p, n in zip(prefix_lens, query_lens)]
+    seq_lens = [p + n for p, n in zip(prefix_lens, query_lens, strict=True)]
     width = 8
     page_table = (
         torch.randperm(pool.arena.size // 128, device="cuda")[: 3 * width]
@@ -556,7 +556,7 @@ def test_extend_in_request_groups_matches_one_call(window_left, return_lse):
 
     # The longest request spans 8 pages: one request per group, then one call.
     split, whole = extend(8 * 128), extend(3 * 8 * 128)
-    for got, want in zip(split, whole):
+    for got, want in zip(split, whole, strict=True):
         assert torch.equal(got[:real], want[:real])
         assert not got[real:].any()
 

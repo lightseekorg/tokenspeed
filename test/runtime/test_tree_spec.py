@@ -121,6 +121,7 @@ def test_reset_to_chain_undoes_a_loaded_tree():
     for got, want in zip(
         (spec.parent_buf, spec.draft_parent_buf, spec.depth_buf, spec.mask_buf),
         (fresh.parent_buf, fresh.draft_parent_buf, fresh.depth_buf, fresh.mask_buf),
+        strict=True,
     ):
         assert torch.equal(got, want)
     before = positions.clone()
@@ -170,7 +171,7 @@ def test_router_compacts_mla_latent_rows_once(dtype):
                     ]
         want.append(expected)
     router.compact_verify_window(path)
-    for rows, expected in zip(latent, want):
+    for rows, expected in zip(latent, want, strict=True):
         assert torch.equal(rows.view(torch.uint8), expected)
 
 
@@ -239,5 +240,5 @@ def test_router_compacts_each_group_at_its_window_and_follows_the_pool():
             for buf, groups in regions
         ]
         router.compact_verify_window(path)
-        for (got, _), expected in zip(regions, want):
+        for (got, _), expected in zip(regions, want, strict=True):
             assert torch.equal(got, expected)

@@ -73,7 +73,7 @@ class TestPagedAttentionStorageStateTest:
     def test_group_id_is_unbound_until_bound(self):
         layer = _layer(0, sliding_window_size=-1)
         with pytest.raises((RuntimeError), match=("no cache group bound")):
-            layer.group_id
+            _ = layer.group_id
         layer.bind_cache_group(FULL)
         assert (layer.group_id) == (FULL)
 

@@ -38,7 +38,7 @@ from tokenspeed_kernel.platform import current_platform
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
@@ -351,7 +351,7 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
             atol=0,
         )
         assert fused_qkv[3] is None
-        for actual, expected in zip(fused_qkv[:3], fused[:3]):
+        for actual, expected in zip(fused_qkv[:3], fused[:3], strict=True):
             torch.testing.assert_close(
                 actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
             )
@@ -482,13 +482,13 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
             reference,
             owned_heads,
             local_gate,
-        ) in zip(inputs, outputs):
+        ) in zip(inputs, outputs, strict=True):
             if owned_heads is not None:
                 check_owned_heads(heads, owned_heads)
             if local_gate is not None:
                 check_local_gate(output, fused, local_gate)
             if fused is not None:
-                for actual, expected in zip(fused, reference):
+                for actual, expected in zip(fused, reference, strict=True):
                     assert actual.is_contiguous() and bool(torch.isfinite(actual).all())
                     torch.testing.assert_close(
                         actual.view(torch.int16),
@@ -532,7 +532,7 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
             item = make_inputs(rows)
             output, _, _, fused, reference, owned_heads, local_gate = run(item)
             check_local_gate(output, fused, local_gate)
-            for actual, expected in zip(fused, reference):
+            for actual, expected in zip(fused, reference, strict=True):
                 torch.testing.assert_close(
                     actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
                 )
@@ -705,7 +705,7 @@ def _muse_tp_routes_worker(rank, world_size, device):
             )
         )
 
-        def update(step):
+        def update(step, *, indices=indices, routes=routes, canonical=canonical):
             partial = (
                 (indices[:, None] * 3 + dims * 5 + rank * 7 + step) % 9 - 4
             ).bfloat16() / 32
@@ -714,7 +714,9 @@ def _muse_tp_routes_worker(rank, world_size, device):
             )
             routes[:, width:].fill_(torch.nan)
 
-        def reference(step):
+        def reference(
+            step, *, tokens=tokens, owned=owned, indices=indices, weights=weights
+        ):
             local_rows = (tokens + world_size - 1) // world_size
             first = rank * local_rows if owned else 0
             count = min(local_rows, tokens - first) if owned else tokens
@@ -739,7 +741,15 @@ def _muse_tp_routes_worker(rank, world_size, device):
                 )
             return expected
 
-        def run():
+        def run(
+            *,
+            routes=routes,
+            tokens=tokens,
+            canonical=canonical,
+            mapping=mapping,
+            weights=weights,
+            owned=owned,
+        ):
             return moe._reduce_expert_routes(
                 routes.view(tokens, topk, width) if canonical else routes,
                 mapping,
@@ -844,32 +854,32 @@ def _muse_tp_owned_forward_worker(
     pgm.process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
     initialize_comm_backend()
     config = MuseSparkConfig(
-        text_config=dict(
-            vocab_size=256,
-            hidden_size=8192,
-            head_dim=64,
-            num_attention_heads=128,
-            num_key_value_heads=16,
-            num_hidden_layers=1,
-            max_position_embeddings=8192,
-            rms_norm_eps=1e-5,
-            post_norm_eps=1e-8,
-            final_logit_softcapping=20.0,
-            qk_scale_factor=5.47,
-            output_multiplier=0.125,
-            residual_gate_temperature=0.3,
-            moe_hidden_size=4096,
-            moe_intermediate_size=4096 if quantized else 256,
-            num_local_experts=256 if quantized else 8,
-            num_experts_per_tok=8,
-            num_shared_experts=0,
-            routed_scaling_factor=1.0,
-            layer_types=["full_attention"],
-            layer_rope_theta=[0.0],
-            mlp_layer_types=["sparse"],
-            sliding_window=128,
-            rope_parameters=dict(rope_theta=500000.0, rope_type="default"),
-        ),
+        text_config={
+            "vocab_size": 256,
+            "hidden_size": 8192,
+            "head_dim": 64,
+            "num_attention_heads": 128,
+            "num_key_value_heads": 16,
+            "num_hidden_layers": 1,
+            "max_position_embeddings": 8192,
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8,
+            "final_logit_softcapping": 20.0,
+            "qk_scale_factor": 5.47,
+            "output_multiplier": 0.125,
+            "residual_gate_temperature": 0.3,
+            "moe_hidden_size": 4096,
+            "moe_intermediate_size": 4096 if quantized else 256,
+            "num_local_experts": 256 if quantized else 8,
+            "num_experts_per_tok": 8,
+            "num_shared_experts": 0,
+            "routed_scaling_factor": 1.0,
+            "layer_types": ["full_attention"],
+            "layer_rope_theta": [0.0],
+            "mlp_layer_types": ["sparse"],
+            "sliding_window": 128,
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+        },
         vision_config={},
         audio_config={},
         image_token_id=200,
@@ -1299,18 +1309,20 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
         torch.manual_seed(rows + rank * 17)
         original = torch.randn(rows * 8, 4096, device=device, dtype=torch.bfloat16)
         local_rows = (rows + world_size - 1) // world_size
-        return dict(
-            rows=rows,
-            original=original,
-            routes=torch.empty_like(original),
-            index=torch.arange(rows * 8, device=device, dtype=torch.int32),
-            mapping=torch.empty(rows * 8, device=device, dtype=torch.int32),
-            weights=torch.full((rows, 8), 0.125, device=device),
-            packet=torch.empty(local_rows, 4096, device=device, dtype=torch.bfloat16),
-            ids=torch.zeros(local_rows, 8, device=device, dtype=torch.int32),
-            scores=torch.ones(local_rows, 8, device=device),
-            attention=torch.empty(rows, 8192, device=device, dtype=torch.bfloat16),
-        )
+        return {
+            "rows": rows,
+            "original": original,
+            "routes": torch.empty_like(original),
+            "index": torch.arange(rows * 8, device=device, dtype=torch.int32),
+            "mapping": torch.empty(rows * 8, device=device, dtype=torch.int32),
+            "weights": torch.full((rows, 8), 0.125, device=device),
+            "packet": torch.empty(
+                local_rows, 4096, device=device, dtype=torch.bfloat16
+            ),
+            "ids": torch.zeros(local_rows, 8, device=device, dtype=torch.int32),
+            "scores": torch.ones(local_rows, 8, device=device),
+            "attention": torch.empty(rows, 8192, device=device, dtype=torch.bfloat16),
+        }
 
     def update(case, step):
         owner = (case["index"] + step) % (world_size - 1 if step == 2 else world_size)
@@ -1401,7 +1413,7 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
         for case in cases:
             update(case, step)
         graph.replay()
-        for case, (expected, actual, packet, full) in zip(cases, saved):
+        for case, (expected, actual, packet, full) in zip(cases, saved, strict=True):
             torch.testing.assert_close(
                 actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
             )
@@ -1478,7 +1490,9 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
                 expected.view(torch.int16),
                 rtol=0,
                 atol=0,
-                msg=lambda m: f"int8-block16 rows {case['rows']} step {step}: {m}",
+                msg=lambda m, rows=case["rows"], step=step: (
+                    f"int8-block16 rows {rows} step {step}: {m}"
+                ),
             )
     torch.cuda.synchronize()
     dist.barrier()
@@ -1619,7 +1633,7 @@ def _muse_ordinary_all_reduce_worker(rank, world_size, device):
 
     def load(step_index):
         expected = []
-        for source, destination in zip(sources, reduced):
+        for source, destination in zip(sources, reduced, strict=True):
             values, total = operands(source.shape[0])
             source.copy_(values)
             destination.copy_(values)
@@ -1628,9 +1642,9 @@ def _muse_ordinary_all_reduce_worker(rank, world_size, device):
         return expected
 
     def check(expected, targets, step_index):
-        for actual, total in zip(reduced, expected):
+        for actual, total in zip(reduced, expected, strict=True):
             torch.testing.assert_close(actual, total, atol=0, rtol=0)
-        for actual, total in zip(copies, expected):
+        for actual, total in zip(copies, expected, strict=False):
             torch.testing.assert_close(actual, total, atol=0, rtol=0)
         for target in targets:
             torch.testing.assert_close(
@@ -1713,7 +1727,7 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
     dist.barrier()
     outputs = []
     with assert_no_triton_compile(iris_fused_lamport_allreduce_muse_attntail):
-        for base, stream in zip(bases, streams):
+        for base, stream in zip(bases, streams, strict=True):
             branch = state.all_reduce.acquire_outputs((tuple(base.shape),))[0]
             branch.copy_(contribution(base, rank))
             assert state.can_all_reduce_symmetric_boundary(
@@ -1733,7 +1747,7 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
                     pre_norm.weight_offset,
                 )
             )
-    for base, stream, actual in zip(bases, streams, outputs):
+    for base, stream, actual in zip(bases, streams, outputs, strict=True):
         reduced = sum(contribution(base, peer).float() for peer in range(world_size))
         expected = triton_post_norm_residual_pre_norm(
             stream,
@@ -1750,7 +1764,7 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
             None,
             1,
         )
-        for got, reference in zip(actual, expected):
+        for got, reference in zip(actual, expected, strict=True):
             torch.testing.assert_close(
                 got,
                 reference,

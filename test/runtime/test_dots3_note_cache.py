@@ -349,7 +349,7 @@ def test_pd_prefill_records_once_after_latent_and_index_writes():
 
     for leaf in router.leaves.values():
 
-        def prefill(*args):
+        def prefill(*args, leaf=leaf):
             events.append("cache_write")
             if leaf.step_counter is not None:
                 leaf.step_counter.record_cache()
@@ -597,15 +597,15 @@ def test_swa_leaf_prefix_chunks_require_and_use_query_offsets(swa_leaf):
     v = torch.ones(4, 8, 128, device="cuda", dtype=torch.bfloat16)
     cu_q = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
     cu_kv = torch.tensor([0, 4], device="cuda", dtype=torch.int32)
-    args = dict(
-        cum_seq_lens_q=cu_q,
-        cum_seq_lens_kv=cu_kv,
-        max_q_len=3,
-        max_kv_len=4,
-        seq_lens=cu_kv[1:],
-        batch_size=1,
-        causal=False,
-    )
+    args = {
+        "cum_seq_lens_q": cu_q,
+        "cum_seq_lens_kv": cu_kv,
+        "max_q_len": 3,
+        "max_kv_len": 4,
+        "seq_lens": cu_kv[1:],
+        "batch_size": 1,
+        "causal": False,
+    }
     with pytest.raises(ValueError, match="query_start_offsets"):
         leaf.forward_extend_chunked(q, k, v, 1 / 16, **args)
     out, lse = leaf.forward_extend_chunked(
@@ -710,7 +710,7 @@ def test_dsa_dense_paths_on_compact_fp8_cache(dots_runtime, mode):
         )
         expected = []
         q_start = kv_start = 0
-        for q_len, kv_len in zip(q_lens, lengths):
+        for q_len, kv_len in zip(q_lens, lengths, strict=True):
             qs = q[q_start : q_start + q_len].float().transpose(0, 1)
             ks = k[kv_start : kv_start + kv_len].float().transpose(0, 1)
             vs = v[kv_start : kv_start + kv_len].float().transpose(0, 1)

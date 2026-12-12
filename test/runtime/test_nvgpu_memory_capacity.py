@@ -36,13 +36,13 @@ class _FakeNVMLError(Exception):
     pass
 
 
-class _FakeNVMLErrorNotSupported(_FakeNVMLError):
+class _FakeNVMLNotSupportedError(_FakeNVMLError):
     pass
 
 
 class _FakePynvmlModule(types.ModuleType):
     NVMLError = _FakeNVMLError
-    NVMLError_NotSupported = _FakeNVMLErrorNotSupported
+    NVMLError_NotSupported = _FakeNVMLNotSupportedError
     NVML_DEVICE_MIG_DISABLE = 0
     NVML_DEVICE_MIG_ENABLE = 1
 
@@ -64,28 +64,28 @@ class _FakePynvmlModule(types.ModuleType):
         self.initialized = False
         self.shutdown_count = 0
 
-    def nvmlInit(self) -> None:
+    def nvmlInit(self) -> None:  # noqa: N802 (fake NVML API)
         if self._fail_init:
             raise self.NVMLError("NVML unavailable")
         self.initialized = True
 
-    def nvmlShutdown(self) -> None:
+    def nvmlShutdown(self) -> None:  # noqa: N802 (fake NVML API)
         self.initialized = False
         self.shutdown_count += 1
 
-    def nvmlDeviceGetCount(self) -> int:
+    def nvmlDeviceGetCount(self) -> int:  # noqa: N802 (fake NVML API)
         return len(self._totals_bytes)
 
-    def nvmlDeviceGetHandleByIndex(self, index: int) -> int:
+    def nvmlDeviceGetHandleByIndex(self, index: int) -> int:  # noqa: N802
         return index
 
-    def nvmlDeviceGetMigMode(self, handle: int) -> tuple[int, int]:
+    def nvmlDeviceGetMigMode(self, handle: int) -> tuple[int, int]:  # noqa: N802
         mode = self._mig_modes[handle]
         if mode is None:
             raise self.NVMLError_NotSupported("MIG not supported")
         return mode, mode
 
-    def nvmlDeviceGetMemoryInfo(self, handle: int) -> _FakeMemoryInfo:
+    def nvmlDeviceGetMemoryInfo(self, handle: int) -> _FakeMemoryInfo:  # noqa: N802
         return _FakeMemoryInfo(total=self._totals_bytes[handle])
 
 

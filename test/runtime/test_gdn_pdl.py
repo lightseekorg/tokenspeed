@@ -53,7 +53,7 @@ from tokenspeed.runtime.layers.attention.linear.layernorm_gated import rmsnorm_f
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(
     est_time=180,
@@ -118,7 +118,7 @@ def _graph_kernel_edges(graph):
     sources, targets, edges, _ = checked(cu.cuGraphGetEdges(raw, count))
     return names, [
         (names.get(int(source), ""), names.get(int(target), ""), int(edge.type))
-        for source, target, edge in zip(sources, targets, edges)
+        for source, target, edge in zip(sources, targets, edges, strict=True)
     ]
 
 
@@ -249,21 +249,21 @@ def test_gdn_chain_pdl_toggle(
                 fuse_l2norm=False,
                 replay=None,
             )
-        kwargs = dict(
-            q=q.view(batch, steps, heads, dim),
-            k=k.view(batch, steps, heads, dim),
-            v=v.view(batch, steps, value_heads, dim),
-            a=a.view(batch, steps, value_heads),
-            b=b.view(batch, steps, value_heads),
-            A_log=A_log,
-            dt_bias=dt_bias,
-            initial_state=state,
-            initial_state_indices=reads,
-            scale=dim**-0.5,
-            use_qk_l2norm=True,
-            solution=solution,
-            override=None,
-        )
+        kwargs = {
+            "q": q.view(batch, steps, heads, dim),
+            "k": k.view(batch, steps, heads, dim),
+            "v": v.view(batch, steps, value_heads, dim),
+            "a": a.view(batch, steps, value_heads),
+            "b": b.view(batch, steps, value_heads),
+            "A_log": A_log,
+            "dt_bias": dt_bias,
+            "initial_state": state,
+            "initial_state_indices": reads,
+            "scale": dim**-0.5,
+            "use_qk_l2norm": True,
+            "solution": solution,
+            "override": None,
+        }
         if steps == 1:
             out = gdn_decode_step(**kwargs, output_state_indices=writes[:, 0])
         else:

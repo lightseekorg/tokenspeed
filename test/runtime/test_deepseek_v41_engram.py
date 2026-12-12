@@ -47,6 +47,7 @@ from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 import torch
@@ -73,7 +74,7 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
 )
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
@@ -111,7 +112,7 @@ def build_engram_previous_tokens(
 
 
 class _Tokenizer:
-    texts = [
+    texts: ClassVar[list[str]] = [
         "<bos>",
         "<eos>",
         "<pad>",
@@ -342,10 +343,12 @@ def test_bounded_shard_loading_and_four_way_lookup(tmp_path, monkeypatch):
                 source = handle.get_slice(name)
 
                 class TrackedSlice:
-                    def get_shape(self):
+                    def get_shape(self, *, source=source):
                         return source.get_shape()
 
-                    def __getitem__(self, key):
+                    def __getitem__(
+                        self, key, *, embed=embed, name=name, source=source
+                    ):
                         start, end = key[0].start, key[0].stop
                         assert embed.row_start <= start < end <= embed.row_end
                         assert end - start <= 2
@@ -1060,14 +1063,14 @@ def test_distributed_four_way_lookup(monkeypatch):
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     torch.cuda.set_device(device)
     mapping = _mapping(rank, 4, 4)
-    for key, value in dict(
-        mapping=mapping,
-        chunked_prefill_size=16,
-        max_num_seqs=4,
-        max_prefill_tokens=16,
-        max_model_len=32,
-        speculative_algorithm=None,
-    ).items():
+    for key, value in {
+        "mapping": mapping,
+        "chunked_prefill_size": 16,
+        "max_num_seqs": 4,
+        "max_prefill_tokens": 16,
+        "max_model_len": 32,
+        "speculative_algorithm": None,
+    }.items():
         monkeypatch.setitem(global_server_args_dict, key, value)
     process_group_manager.init_distributed(
         mapping,
@@ -1320,18 +1323,18 @@ def test_ascend_engram_group_spans_engine_ranks(nodes, devices_per_node):
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
     world = nodes * devices_per_node
-    args = dict(
-        model="x",
-        device="npu",
-        disable_prefill_graph=True,
-        disable_pdl=True,
-        nnodes=nodes,
-        node_rank=0,
-        world_size=world,
-        nprocs_per_node=devices_per_node,
-        attn_tp_size=1,
-        data_parallel_size=world,
-    )
+    args = {
+        "model": "x",
+        "device": "npu",
+        "disable_prefill_graph": True,
+        "disable_pdl": True,
+        "nnodes": nodes,
+        "node_rank": 0,
+        "world_size": world,
+        "nprocs_per_node": devices_per_node,
+        "attn_tp_size": 1,
+        "data_parallel_size": world,
+    }
     full = ServerArgs(**args, engram_group_size=world)
     full.mapping.rank = world - 1
     assert full.mapping.world_group == tuple(range(world))
@@ -1746,12 +1749,12 @@ def test_query_sharded_embedding_matches_full_lookup(monkeypatch, counts):
             device="cpu",
         )
 
-        def gather(local, group, row_counts):
+        def gather(local, group, row_counts, *, plan=plan):
             torch.testing.assert_close(local, ids[plan.local_row_ids])
             assert tuple(row_counts) == plan.row_counts
             return plan.to_gather_order(ids)
 
-        def scatter(local, group, row_counts):
+        def scatter(local, group, row_counts, *, plan=plan, rank=rank):
             torch.testing.assert_close(
                 local, plan.to_gather_order(partials[rank]), rtol=0, atol=0
             )

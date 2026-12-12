@@ -114,7 +114,7 @@ class TestCacheArenaContractTest:
         arena = _arena()
 
         for invalid in (-1, True, arena.plan.group("history").page_count):
-            with subtests.test(invalid=invalid), pytest.raises((IndexError)):
+            with subtests.test(invalid=invalid), pytest.raises(IndexError):
                 arena.block_byte_segments("history", [invalid])
 
 
@@ -195,13 +195,13 @@ class TestCacheArenaCudaTest:
     def test_zero_blocks_rejects_out_of_range_block(self):
         arena = _arena("cuda")
 
-        with pytest.raises((IndexError)):
+        with pytest.raises(IndexError):
             arena.zero_blocks(
                 {"state": np.asarray([arena.plan.group("state").page_count])}
             )
         # Every group is validated before any block is touched.
         arena.buffer.fill_(7)
-        with pytest.raises((IndexError)):
+        with pytest.raises(IndexError):
             arena.zero_blocks({"history": np.asarray([1]), "state": np.asarray([-1])})
         torch.cuda.synchronize()
         assert bool((arena.buffer == 7).all())
@@ -240,7 +240,7 @@ class TestCacheArenaCudaTest:
             }
         )
         arena.zero_blocks({})
-        with pytest.raises((TypeError)):
+        with pytest.raises(TypeError):
             arena.zero_blocks({"history": [1]})
         torch.cuda.synchronize()
         torch.testing.assert_close(arena.buffer.cpu(), expected, rtol=0, atol=0)
@@ -279,7 +279,7 @@ class TestCacheArenaCudaTest:
         assert bool((history[4:8] == 0).all())
         assert bool((history[:4] == 7).all())
         # A fieldless group's ids are still validated.
-        with pytest.raises((IndexError)):
+        with pytest.raises(IndexError):
             stage0.zero_blocks({"state": np.asarray([state_pages])})
         # Nothing at all to zero on this stage is a plain no-op.
         stage0.zero_blocks({"state": np.asarray([1])})

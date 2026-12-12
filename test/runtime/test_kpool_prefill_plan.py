@@ -32,7 +32,7 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -52,15 +52,17 @@ _ROWS_PER_PAGE = 8
 def _inputs(device: str) -> dict:
     # Three requests: a prefix that ends mid-pool, a fresh prompt, and a
     # prefix on a pool boundary, so the plan has completed pools and tails.
-    return dict(
-        prefix_lens_cpu=torch.tensor([6, 0, 8]),
-        extend_lens_cpu=torch.tensor([11, 5, 9]),
-        index_block_table=torch.arange(3 * 4, dtype=torch.int32).view(3, 4).to(device),
-        request_slots=torch.tensor([2, 0, 1], dtype=torch.int32).to(device),
-        kpool=_KPOOL,
-        index_rows_per_page=_ROWS_PER_PAGE,
-        token_capacity=32,
-    )
+    return {
+        "prefix_lens_cpu": torch.tensor([6, 0, 8]),
+        "extend_lens_cpu": torch.tensor([11, 5, 9]),
+        "index_block_table": torch.arange(3 * 4, dtype=torch.int32)
+        .view(3, 4)
+        .to(device),
+        "request_slots": torch.tensor([2, 0, 1], dtype=torch.int32).to(device),
+        "kpool": _KPOOL,
+        "index_rows_per_page": _ROWS_PER_PAGE,
+        "token_capacity": 32,
+    }
 
 
 def _host(value):
@@ -156,21 +158,27 @@ def test_only_a_wide_enough_decode_round_splits_its_pages():
 
 def _reference_plan(starts, lengths, table, slots, kpool, rows_per_page, capacity):
     """The plan written out token by token and pool by pool."""
-    token = dict(positions=[], req_ids=[], causal_lens=[], row_starts=[], row_ends=[])
-    write = dict(
-        pool_req_ids=[],
-        pool_n_from_tail=[],
-        pool_chunk_src=[],
-        pool_tail_logical_base=[],
-        pool_write_slots=[],
-        tail_req_ids=[],
-        tail_chunk_src=[],
-        tail_dst_positions=[],
-        tail_write_counts=[],
-    )
+    token = {
+        "positions": [],
+        "req_ids": [],
+        "causal_lens": [],
+        "row_starts": [],
+        "row_ends": [],
+    }
+    write = {
+        "pool_req_ids": [],
+        "pool_n_from_tail": [],
+        "pool_chunk_src": [],
+        "pool_tail_logical_base": [],
+        "pool_write_slots": [],
+        "tail_req_ids": [],
+        "tail_chunk_src": [],
+        "tail_dst_positions": [],
+        "tail_write_counts": [],
+    }
     workspace_slots = []
     chunk_begin = workspace_start = 0
-    for req, (start, length) in enumerate(zip(starts, lengths)):
+    for req, (start, length) in enumerate(zip(starts, lengths, strict=True)):
         history_pools = (start + length) // kpool
         for pool in range(history_pools):
             page = int(table[req, pool // rows_per_page])

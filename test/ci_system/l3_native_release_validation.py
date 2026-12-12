@@ -62,6 +62,7 @@ docs/operations/l3-release-validation.md.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import importlib.metadata
 import json
@@ -75,10 +76,10 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import FrameType
-from typing import Callable
 
 REQUIRE_MASTER_ENV = "MOONCAKE_REQUIRE_MASTER"
 STORE_LIBRARY_ENV = "TS_MOONCAKE_STORE_LIBRARY"
@@ -280,7 +281,7 @@ ProcessExecutor = Callable[
 
 def utc_now() -> str:
     """Current UTC time as an ISO-8601 string."""
-    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+    return datetime.datetime.now(datetime.UTC).isoformat()
 
 
 def native_suite_argv() -> list[str]:
@@ -557,10 +558,8 @@ def iteration_rejections(
 
 
 def _signal_group(pgid: int, sig: signal.Signals) -> None:
-    try:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
 
 
 class _ExitWatch:
@@ -671,13 +670,11 @@ def _cleanup_group(
         # Sweep members that outlived the leader or ignored SIGTERM, then
         # reap the leader last.
         _signal_group(pgid, signal.SIGKILL)
-        try:
+        # SIGKILL cannot be ignored; an unreaped leader here means the
+        # OS has not delivered the status yet. Recorded through
+        # returncode=None.
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=terminate_timeout_seconds)
-        except subprocess.TimeoutExpired:
-            # SIGKILL cannot be ignored; an unreaped leader here means the
-            # OS has not delivered the status yet. Recorded through
-            # returncode=None.
-            pass
         _group_gone(pgid, time.monotonic() + terminate_timeout_seconds)
     finally:
         for sig, handler in previous_handlers.items():

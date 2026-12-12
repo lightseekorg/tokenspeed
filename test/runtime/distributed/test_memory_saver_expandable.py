@@ -89,10 +89,12 @@ def worker(configuration):
     assert_restored()
     before = torch.full((24 << 20,), 17, dtype=torch.uint8, device="cuda")
     # Even a failed load must restore settings and leave the next scope usable.
-    with pytest.raises(RuntimeError, match="load failed"):
-        with saver.region(tag="weights", enable_cpu_backup=True):
-            weights = torch.full((8 << 20,), 5, dtype=torch.float32, device="cuda")
-            raise RuntimeError("load failed")
+    with (
+        pytest.raises(RuntimeError, match="load failed"),
+        saver.region(tag="weights", enable_cpu_backup=True),
+    ):
+        weights = torch.full((8 << 20,), 5, dtype=torch.float32, device="cuda")
+        raise RuntimeError("load failed")
     assert_restored()
     communication = []
     with saver.region(tag="kv_cache", enable_cpu_backup=False):
@@ -104,9 +106,8 @@ def worker(configuration):
         )
     assert_restored()
     after = communication[0]
-    with saver.named_region("attention_state"):
-        with saver.named_region("workspace"):
-            constant = torch.full((1 << 20,), 11, dtype=torch.uint8, device="cuda")
+    with saver.named_region("attention_state"), saver.named_region("workspace"):
+        constant = torch.full((1 << 20,), 11, dtype=torch.uint8, device="cuda")
     assert_restored()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

@@ -68,7 +68,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
@@ -85,7 +85,7 @@ def _state(prompt, output):
 
 def _op(states, rids, slots, lengths, prefixes, replays, overrides):
     ids = []
-    for rid, length, prefix in zip(rids, lengths, prefixes):
+    for rid, length, prefix in zip(rids, lengths, prefixes, strict=True):
         state = states[rid]
         ids.extend(
             (state.prompt_input_ids + state.output_ids)[prefix : prefix + length]
@@ -126,7 +126,7 @@ def buffers(request, monkeypatch):
         def positions(extend_prefix_lens, extend_seq_lens, extend_seq_lens_sum, out):
             values = [
                 torch.arange(int(p), int(p + n))
-                for p, n in zip(extend_prefix_lens, extend_seq_lens)
+                for p, n in zip(extend_prefix_lens, extend_seq_lens, strict=True)
             ]
             out.copy_(torch.cat(values) if values else torch.empty(0))
             return out, None
@@ -765,7 +765,7 @@ def test_runtime_update_replay_shrink_idle_and_slot_reuse(buffers, record_update
         before_tail = runtime.ngram_accepted_tokens.clone()
         before_lengths = runtime.valid_cache_lengths.clone()
         if rids:
-            for slot, branch in zip(slots, branches):
+            for slot, branch in zip(slots, branches, strict=True):
                 runtime.future_input_map[slot] = torch.tensor(branch, device=ib.device)
             op = _op(states, rids, slots, [4] * len(rids), [], [], [-1] * len(rids))
             _fill(ib, runtime, op, _ngram_inputs(op, states, 3))
@@ -777,7 +777,9 @@ def test_runtime_update_replay_shrink_idle_and_slot_reuse(buffers, record_update
         else:
             run_update()
         expected_history = []
-        for slot, branch, count, prefix in zip(slots, branches, counts, prefixes):
+        for slot, branch, count, prefix in zip(
+            slots, branches, counts, prefixes, strict=True
+        ):
             expected_history.extend(
                 _expected(prefix + branch, range(len(prefix), len(prefix) + 4))
             )
@@ -804,11 +806,11 @@ def test_runtime_update_replay_shrink_idle_and_slot_reuse(buffers, record_update
 def test_executor_input_capacity_covers_decode_capture(
     monkeypatch, chunk_size, width, pp_size, depth
 ):
-    class BuffersReady(Exception):
+    class BuffersReadyError(Exception):
         pass
 
     def stop_before_model_setup(*args):
-        raise BuffersReady
+        raise BuffersReadyError
 
     monkeypatch.setattr(
         model_executor, "validate_scheduler_config", lambda **kwargs: None
@@ -863,7 +865,7 @@ def test_executor_input_capacity_covers_decode_capture(
         ),
     )
     unsupported = pp_size != 1 or depth > 1
-    with pytest.raises(NotImplementedError if unsupported else BuffersReady):
+    with pytest.raises(NotImplementedError if unsupported else BuffersReadyError):
         ModelExecutor.__init__(
             executor,
             config,
@@ -1300,13 +1302,13 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
 
     def get_tokenizer(path, **kwargs):
         assert path == "configured-tokenizer"
-        assert kwargs == dict(
-            tokenizer_mode="auto",
-            trust_remote_code=False,
-            revision="revision",
-            architectures=["DeepseekV41ForCausalLM"],
-            download_dir=None,
-        )
+        assert kwargs == {
+            "tokenizer_mode": "auto",
+            "trust_remote_code": False,
+            "revision": "revision",
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "download_dir": None,
+        }
         events.append("tokenizer")
         return tokenizer
 

@@ -27,15 +27,15 @@ import sys
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
-
 from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
     owned_prefix_chunk_rows,
 )
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 
 def _random_layout(
@@ -59,7 +59,9 @@ def _random_layout(
     columns = max(blocks_needed) * subpages + 3  # the mirror may be wider
     table = torch.zeros((len(prefix_lens), columns), dtype=torch.int32)
     slots = []
-    for request, (length, count) in enumerate(zip(prefix_lens, blocks_needed)):
+    for request, (length, count) in enumerate(
+        zip(prefix_lens, blocks_needed, strict=True)
+    ):
         mine, blocks = blocks[:count], blocks[count:]
         pages = [block * subpages + sub for block in mine for sub in range(subpages)]
         table[request, : len(pages)] = torch.tensor(pages, dtype=torch.int32)
@@ -84,10 +86,12 @@ def _chunk_slots(slots: list[list[int]], boundaries: torch.Tensor) -> list[list[
     return [
         [
             slot
-            for request, (start, end) in enumerate(zip(starts, ends))
+            for request, (start, end) in enumerate(zip(starts, ends, strict=True))
             for slot in slots[request][start:end]
         ]
-        for starts, ends in zip(boundaries[:-1].tolist(), boundaries[1:].tolist())
+        for starts, ends in zip(
+            boundaries[:-1].tolist(), boundaries[1:].tolist(), strict=True
+        )
     ]
 
 
@@ -219,7 +223,7 @@ def test_every_rank_reads_the_position_order_rows(
     ]
     every_slot = torch.cat(chunks).to(torch.int64)
     payload = every_slot.unsqueeze(1) * width + torch.arange(width, device="cuda")
-    for placement, cache in zip(placements, caches):
+    for placement, cache in zip(placements, caches, strict=True):
         local, owned = resolve_cache_slots(every_slot, placement)
         cache[local[owned]] = payload[owned].to(torch.int32)
 
@@ -242,7 +246,7 @@ def test_every_rank_reads_the_position_order_rows(
         table, bounds, page_size=page_size, placement=placements[0]
     ).tolist()
     loop = 0
-    for windows in zip(*plans):
+    for windows in zip(*plans, strict=True):
         send_rows = windows[0].send_rows
         owned = windows[0].owned_rows_per_rank
         taken = len(windows[0].loop_bounds) - 1
@@ -255,17 +259,20 @@ def test_every_rank_reads_the_position_order_rows(
             assert send_rows <= capacity
         if loop + taken < len(chunks):
             # The next loop would break a bound.
-            joined = max(mine + more for mine, more in zip(owned, counts[loop + taken]))
+            joined = max(
+                mine + more
+                for mine, more in zip(owned, counts[loop + taken], strict=True)
+            )
             overflows = max_send_rows is not None and joined > max_send_rows
             assert taken == max_loops or overflows
         gathered = torch.full(
             (degree * send_rows, width), -2, dtype=torch.int32, device="cuda"
         )
-        for rank, (window, cache) in enumerate(zip(windows, caches)):
+        for rank, (window, cache) in enumerate(zip(windows, caches, strict=True)):
             sent = cache.index_select(0, window.fetch_slots)
             gathered[rank * send_rows : rank * send_rows + sent.shape[0]] = sent
         bounds = windows[0].loop_bounds
-        for start, end in zip(bounds[:-1], bounds[1:]):
+        for start, end in zip(bounds[:-1], bounds[1:], strict=True):
             expected = chunks[loop].to(torch.int64).unsqueeze(1) * width + torch.arange(
                 width, device="cuda"
             )
@@ -310,17 +317,17 @@ def test_windows_pack_loops_by_their_busiest_owner():
             bounds,
         )
     ]
-    layout = dict(
-        page_table_cpu=torch.tensor([pages], dtype=torch.int32),
-        chunk_bounds_cpu=bounds,
-        page_size=page_size,
-        placement=CachePlacement(
+    layout = {
+        "page_table_cpu": torch.tensor([pages], dtype=torch.int32),
+        "chunk_bounds_cpu": bounds,
+        "page_size": page_size,
+        "placement": CachePlacement(
             block_granularity=rows,
             virtual_block_count=64,
             group=tuple(range(degree)),
             rank=0,
         ),
-    )
+    }
     fused = plan_prefix_history_gather(
         chunks, **layout, max_loops=None, max_send_rows=2 * rows
     )
@@ -491,7 +498,7 @@ def test_read_prefix_history_prefetches_one_window_ahead(reuse):
     ]
     for layer_id in latent_layers:
         assert len(outputs[layer_id]) == len(chunks)
-        for chunk, got in zip(chunks, outputs[layer_id]):
+        for chunk, got in zip(chunks, outputs[layer_id], strict=True):
             torch.testing.assert_close(got, payload(layer_id, chunk).unsqueeze(1))
 
 
@@ -978,9 +985,9 @@ def test_startup_keeps_nccl_where_a_fused_window_could_deadlock(
         monkeypatch.setattr(
             expert_mod,
             "kernel_moe_plan",
-            lambda weight_dtype, **kwargs: {
-                "solution": solution,
-                "a2a_backend": a2a_backend,
+            lambda weight_dtype, *, _solution=solution, _a2a_backend=a2a_backend, **kwargs: {
+                "solution": _solution,
+                "a2a_backend": _a2a_backend,
                 "apply_kernel_name": "fake",
             },
         )

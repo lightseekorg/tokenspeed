@@ -31,7 +31,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _TEST_DIR)
@@ -179,7 +179,7 @@ def test_radio_packs_images_of_any_size_like_one_at_a_time(final_norm: bool):
                 F.linear(image.to(model.dtype), model.embedder.weight)
                 + _reference_position(model, rows, cols).to(model.dtype),
             )
-            for image, (rows, cols) in zip(images, grids)
+            for image, (rows, cols) in zip(images, grids, strict=True)
         ]
     _assert_close_bf16(out, torch.cat(refs))
 
@@ -435,7 +435,7 @@ def test_image_feature_shuffles_each_image_on_its_own_grid():
     ]
     items = [
         SimpleNamespace(feature=p, image_grid_hw=torch.tensor(grid))
-        for p, grid in zip(patches, grids)
+        for p, grid in zip(patches, grids, strict=True)
     ]
     get_image_feature = nemotron_omni.NemotronH_Nano_Omni_Reasoning_V3.get_image_feature
     with torch.no_grad():
@@ -443,7 +443,9 @@ def test_image_feature_shuffles_each_image_on_its_own_grid():
         features = radio.embed_images(torch.cat(patches), grids)
         shuffled = [
             nemotron_omni.pixel_shuffle(f, rows, cols)
-            for f, (rows, cols) in zip(features.split([r * c for r, c in grids]), grids)
+            for f, (rows, cols) in zip(
+                features.split([r * c for r, c in grids]), grids, strict=True
+            )
         ]
         expected = projector(torch.cat(shuffled))
     assert torch.equal(out, expected)
@@ -534,20 +536,20 @@ def test_image_encoder_graph_serves_get_image_feature():
 
 
 def _parakeet_pair() -> tuple[ParakeetEncoder, HFParakeetEncoder]:
-    fields = dict(
-        hidden_size=64,
-        num_attention_heads=4,
-        num_hidden_layers=2,
-        intermediate_size=128,
-        attention_bias=False,
-        conv_kernel_size=9,
-        convolution_bias=False,
-        subsampling_conv_channels=16,
-        subsampling_conv_kernel_size=3,
-        subsampling_conv_stride=2,
-        subsampling_factor=8,
-        num_mel_bins=32,
-    )
+    fields = {
+        "hidden_size": 64,
+        "num_attention_heads": 4,
+        "num_hidden_layers": 2,
+        "intermediate_size": 128,
+        "attention_bias": False,
+        "conv_kernel_size": 9,
+        "convolution_bias": False,
+        "subsampling_conv_channels": 16,
+        "subsampling_conv_kernel_size": 3,
+        "subsampling_conv_stride": 2,
+        "subsampling_factor": 8,
+        "num_mel_bins": 32,
+    }
     torch.manual_seed(0)
     reference = HFParakeetEncoder(
         ParakeetEncoderConfig(**fields, scale_input=False)
@@ -610,13 +612,15 @@ def test_audio_feature_encodes_every_clip_of_every_item_in_order():
     mels = [torch.randn(sum(frames), 32, device=DEVICE) for frames in clip_frames]
     items = [
         SimpleNamespace(feature=mel, audio_clip_frames=torch.tensor(frames))
-        for mel, frames in zip(mels, clip_frames)
+        for mel, frames in zip(mels, clip_frames, strict=True)
     ]
     get_audio_feature = nemotron_omni.NemotronH_Nano_Omni_Reasoning_V3.get_audio_feature
     with torch.no_grad():
         out = get_audio_feature(model, items)
         clips = [
-            clip for mel, frames in zip(mels, clip_frames) for clip in mel.split(frames)
+            clip
+            for mel, frames in zip(mels, clip_frames, strict=True)
+            for clip in mel.split(frames)
         ]
         expected = projector(torch.cat(ours.encode_clips(clips)))
     # One row per 8 frames of each clip, rounded up.
@@ -626,23 +630,23 @@ def test_audio_feature_encodes_every_clip_of_every_item_in_order():
 
 def _mtp_omni_config() -> NemotronHOmniConfig:
     """A small Nemotron-H Omni config whose language model has one MTP layer."""
-    llm = dict(
-        hybrid_override_pattern="M*E",
-        hidden_size=256,
-        mamba_num_heads=8,
-        mamba_head_dim=4,
-        n_groups=2,
-        ssm_state_size=16,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=16,
-        num_nextn_predict_layers=1,
-        mtp_layers_block_type=["attention", "moe"],
-        n_routed_experts=8,
-        num_experts_per_tok=2,
-        moe_intermediate_size=256,
-        moe_shared_expert_intermediate_size=256,
-    )
+    llm = {
+        "hybrid_override_pattern": "M*E",
+        "hidden_size": 256,
+        "mamba_num_heads": 8,
+        "mamba_head_dim": 4,
+        "n_groups": 2,
+        "ssm_state_size": 16,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "num_nextn_predict_layers": 1,
+        "mtp_layers_block_type": ["attention", "moe"],
+        "n_routed_experts": 8,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 256,
+        "moe_shared_expert_intermediate_size": 256,
+    }
     return NemotronHOmniConfig(llm_config=llm)
 
 

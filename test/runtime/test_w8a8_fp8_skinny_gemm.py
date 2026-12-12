@@ -37,7 +37,7 @@ from tokenspeed.runtime.layers.quantization.w8a8_fp8 import W8A8Fp8Config
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -72,7 +72,7 @@ def test_w8a8_fp8_linear_takes_the_skinny_gemm_in_its_window(rows):
 
     # The operands the method passes to gemm.mm, and the kernel they select.
     codes, scales = quantize_fp8(x, granularity="token")
-    operands = dict(A_scales=scales, B_scales=layer.weight_scale)
+    operands = {"A_scales": scales, "B_scales": layer.weight_scale}
     selected = _mm_selected_kernel_name(
         codes,
         layer.weight,

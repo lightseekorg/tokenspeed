@@ -31,14 +31,14 @@ sys.path.insert(
     0,
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
 )
-from test.runtime.models.inkling_fixtures import (  # noqa: E402
+from test.runtime.models.inkling_fixtures import (
     INKLING_NVFP4,
     NUM_TEST_LAYERS,
     has_blackwell,
     load_inkling_config,
 )
 
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(
     est_time=40,
@@ -141,16 +141,16 @@ class TestInklingConfigRegistry:
         assert (draft.cache_layer_types) == (["full_attention"] * 4)
 
     def test_local_layer_ids_validation(self):
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             InklingModelConfig(num_hidden_layers=4, local_layer_ids=[0, 9])
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             InklingModelConfig(num_hidden_layers=4, local_layer_ids=[0, 0])
 
 
 def _reference_gate(x, weight, bias, n_routed, n_shared, top_k, route_scale):
     """Independent port of the reference InklingGate math (sigmoid path)."""
     import torch
-    import torch.nn.functional as F
+    import torch.nn.functional as F  # noqa: N812
 
     logits = (x.float() @ weight.t().float()).float()
     routed = logits[:, :n_routed]

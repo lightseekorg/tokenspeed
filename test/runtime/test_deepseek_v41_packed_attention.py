@@ -70,9 +70,11 @@ def test_packed_backend_addresses_match_uniform_prefixes(device):
     tables = _tables(device)
     seq = torch.tensor([12, 24], dtype=torch.int32, device=device)
     pools = torch.tensor([19, 7], dtype=torch.int64, device=device)
-    common = dict(
-        forward_mode=ForwardMode.DECODE, block_tables=tables, for_graph_replay=False
-    )
+    common = {
+        "forward_mode": ForwardMode.DECODE,
+        "block_tables": tables,
+        "for_graph_replay": False,
+    }
     backend.refresh_decode_metadata(2, 2, pools, seq, **common)
     uniform = backend.query_metadata(ForwardMode.DECODE)
     indices = torch.tensor([0, 4, 5, 6], device=device)
@@ -357,23 +359,22 @@ def test_startup_profile_restores_real_decode_metadata(fail_measurement):
         if fail_measurement
         else nullcontext()
     )
-    with failure:
-        with runner.decode_profile_metadata(
-            bs=2, variant=CUDA_GRAPH_VARIANT_DEFAULT, block_tables=tables
-        ) as prepare:
-            prepare(6)
-            assert source_rows.source_token_counts.tolist() == [6]
-            metadata = backend.query_metadata(ForwardMode.DECODE)
-            assert not torch.equal(metadata.swa_write_slots, capture_slots)
-            torch.testing.assert_close(metadata.positions, expected_positions)
-            metadata.positions.fill_(-777)
-            prepare(5)
-            assert source_rows.source_token_counts.tolist() == [5]
-            torch.testing.assert_close(
-                backend.query_metadata(ForwardMode.DECODE).positions, expected_positions
-            )
-            if fail_measurement:
-                raise RuntimeError("measurement failed")
+    with failure, runner.decode_profile_metadata(
+        bs=2, variant=CUDA_GRAPH_VARIANT_DEFAULT, block_tables=tables
+    ) as prepare:
+        prepare(6)
+        assert source_rows.source_token_counts.tolist() == [6]
+        metadata = backend.query_metadata(ForwardMode.DECODE)
+        assert not torch.equal(metadata.swa_write_slots, capture_slots)
+        torch.testing.assert_close(metadata.positions, expected_positions)
+        metadata.positions.fill_(-777)
+        prepare(5)
+        assert source_rows.source_token_counts.tolist() == [5]
+        torch.testing.assert_close(
+            backend.query_metadata(ForwardMode.DECODE).positions, expected_positions
+        )
+        if fail_measurement:
+            raise RuntimeError("measurement failed")
     torch.testing.assert_close(
         backend.query_metadata(ForwardMode.DECODE).swa_write_slots, capture_slots
     )

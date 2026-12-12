@@ -42,13 +42,6 @@ import torch
 import torch.multiprocessing as mp
 from tokenspeed_kernel.platform import current_platform
 
-sys.path.insert(
-    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
-
 from tokenspeed.runtime.configs.muse_spark_config import (
     FULL_ATTENTION,
     SLIDING_ATTENTION,
@@ -56,6 +49,13 @@ from tokenspeed.runtime.configs.muse_spark_config import (
 )
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
+
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
 WORLD_SIZE = 8
 HIDDEN = 4096
@@ -439,7 +439,9 @@ def _check_graph_replay(layers: dict, rank: int, device: torch.device) -> None:
             hidden.copy_(new_hidden)
             router_input.copy_(new_router_input)
         graph.replay()
-        for (quantized, moe), output, reference in zip(layers.items(), captured, eager):
+        for (quantized, moe), output, reference in zip(
+            layers.items(), captured, eager, strict=True
+        ):
             expected = _reference_output(moe, hidden, router_input, quantized)
             _assert_matches(output, expected, quantized)
             if step == 0:

@@ -23,7 +23,7 @@
 import math
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 import torch
@@ -58,7 +58,7 @@ def verified_amd_device():
         assert bytes(properties.uuid.bytes).decode("ascii") == expected_uuid
     print(
         f"Beam attention GPU test: pid={os.getpid()} "
-        f"start={datetime.now(timezone.utc).isoformat()} "
+        f"start={datetime.now(UTC).isoformat()} "
         f"pci={properties.pci_domain_id:04x}:{properties.pci_bus_id:02x}:"
         f"{properties.pci_device_id:02x}.0 uuid={properties.uuid}"
     )
@@ -136,7 +136,7 @@ def _runtime_mixed_round(width, *, larger, all_fresh, first_prefix):
         requests, queries = [7, 2, 9], [3, 65 if all_fresh else 17]
         prefixes = [first_prefix, 0 if all_fresh else 63]
         histories = [513]
-    lengths = [q + p for q, p in zip(queries, prefixes)]
+    lengths = [q + p for q, p in zip(queries, prefixes, strict=True)]
     lengths += [history + width for history in histories]
     return requests, queries, prefixes, lengths
 
@@ -194,7 +194,7 @@ class _RuntimeMixedAttention:
                 for index, group in enumerate(groups)
             ),
             prefix_granularity=16,
-            cache_blocks_per_lcm_block={gid: 1 for gid in self.groups},
+            cache_blocks_per_lcm_block=dict.fromkeys(self.groups, 1),
             max_padding_fraction=float("inf"),
         )
         arena = CacheArena(layout.bind(192), device, cache_group_specs=groups)
@@ -287,7 +287,7 @@ class _RuntimeMixedAttention:
                 for _ in range(2)
             )
             self.logical[gid] = logical
-            for storage, values in zip(self.buffers[index], logical):
+            for storage, values in zip(self.buffers[index], logical, strict=True):
                 storage.index_copy_(
                     0, slots.to(self.device), values.flatten(0, 1).to(self.device)
                 )
@@ -398,7 +398,10 @@ def test_beam_triton_runtime_mixed_matches_reference(width, window_left, history
         outputs, selected_groups=["full" if window_left < 0 else "sliding"]
     )
     for index, pair in harness.buffers.items():
-        assert all(torch.equal(t, original) for t, original in zip(pair, before[index]))
+        assert all(
+            torch.equal(t, original)
+            for t, original in zip(pair, before[index], strict=True)
+        )
     torch.testing.assert_close(harness.q, before_query, rtol=0, atol=0, equal_nan=True)
 
 

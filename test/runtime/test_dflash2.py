@@ -29,13 +29,6 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
-
-from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
-
 from tokenspeed.runtime.configs.model_config import _is_dflash2_mla
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
@@ -75,6 +68,13 @@ from tokenspeed.runtime.models.dflash2 import (
     _score_edges,
 )
 from tokenspeed.runtime.models.monokernel import MonokernelState
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
+
+from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
 
 _CUDA_ONLY = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required"

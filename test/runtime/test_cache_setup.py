@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
 
 from ci_system.ci_register import register_cuda_ci
-from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.gdn import (
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
 )
 
@@ -69,7 +69,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
 )
 from tokenspeed.runtime.layers.attention.registry import _prepare_fixed_workspaces
-from tokenspeed.runtime.pd.host_peer import build_host_peer  # noqa: E402
+from tokenspeed.runtime.pd.host_peer import build_host_peer
 
 register_cuda_ci(
     est_time=10,
@@ -164,15 +164,15 @@ def test_verify_preparation_calls_root_with_existing_budget_gate(
     backend.preallocate_verify_workspace.return_value = 128
     draft_backend = Mock(spec=AttentionBackend)
     draft_backend.preallocate_prefill_workspace.return_value = 0
-    kwargs = dict(
-        verify_width=3,
-        config=SimpleNamespace(max_bs=4, qcp_size=1, kvp_size=1),
-        backend=backend,
-        draft_backend=draft_backend,
-        uses_paged_state_verify=uses_paged_state_verify,
-        is_inkling=False,
-        qsa_bf16_scratch=None,
-    )
+    kwargs = {
+        "verify_width": 3,
+        "config": SimpleNamespace(max_bs=4, qcp_size=1, kvp_size=1),
+        "backend": backend,
+        "draft_backend": draft_backend,
+        "uses_paged_state_verify": uses_paged_state_verify,
+        "is_inkling": False,
+        "qsa_bf16_scratch": None,
+    }
     _prepare_fixed_workspaces(**kwargs, expected_bytes=expected_bytes)
     if uses_paged_state_verify and expected_bytes:
         backend.preallocate_verify_workspace.assert_called_once_with(4, 3)
@@ -183,16 +183,16 @@ def test_verify_preparation_calls_root_with_existing_budget_gate(
 
 def _model_wide_kwargs(**overrides) -> dict:
     """The AttnConfig (model-wide) tier the test configs share."""
-    kwargs = dict(
-        device="cpu",
-        dtype=torch.bfloat16,
-        kv_cache_dtype=torch.bfloat16,
-        kv_cache_quant_method="none",
-        kv_cache_mxfp8=False,
-        kernel_page_size=64,
-        context_len=1024,
-        max_bs=2,
-    )
+    kwargs = {
+        "device": "cpu",
+        "dtype": torch.bfloat16,
+        "kv_cache_dtype": torch.bfloat16,
+        "kv_cache_quant_method": "none",
+        "kv_cache_mxfp8": False,
+        "kernel_page_size": 64,
+        "context_len": 1024,
+        "max_bs": 2,
+    }
     kwargs.update(overrides)
     return {"max_resident_requests": kwargs["max_bs"], **kwargs}
 
@@ -1890,7 +1890,7 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
             built_draft.append(config)
         return config
 
-    class ReadyForAllocation(Exception):
+    class ReadyForAllocationError(Exception):
         pass
 
     def profile(**kwargs):
@@ -1899,7 +1899,7 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
         assert built_draft[0].component(SoftmaxAttnConfig).backend_name == (
             draft_backend or "tokenspeed_mla"
         )
-        raise ReadyForAllocation
+        raise ReadyForAllocationError
 
     monkeypatch.setattr(
         registry, "current_platform", lambda: SimpleNamespace(is_amd=False)
@@ -1927,7 +1927,7 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
     expected = (
         pytest.raises(ValueError, match=error)
         if error
-        else pytest.raises(ReadyForAllocation)
+        else pytest.raises(ReadyForAllocationError)
     )
     with expected:
         registry.create_attn_components(
@@ -1973,7 +1973,7 @@ def test_kimi_dspark_preserves_backend_with_kvp(degree):
     assert args.drafter_attention_backend == "tokenspeed_mla"
 
 
-class _Sized(Exception):
+class _SizedError(Exception):
     pass
 
 
@@ -2015,7 +2015,7 @@ def _fake_around_the_budget(monkeypatch, free):
     monkeypatch.setattr(registry, "_pin_fixed_kernel_page", lambda config, *a: config)
 
     def prepare(family, *, cache_budget_bytes, probe_batch_rows, **kwargs):
-        raise _Sized(cache_budget_bytes, probe_batch_rows)
+        raise _SizedError(cache_budget_bytes, probe_batch_rows)
 
     monkeypatch.setattr(registry, "cache_recipe", prepare)
     return registry
@@ -2078,7 +2078,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
         # Budget each rank locally; collective reductions are tested separately.
         mapping=Mapping(rank=0, world_size=1),
     )
-    with pytest.raises(_Sized) as sized:
+    with pytest.raises(_SizedError) as sized:
         device.build_device_side(
             server_args=server_args,
             model_config=SimpleNamespace(
@@ -2130,7 +2130,7 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
 
     def rank(index, free, pool):
         local.free = free
-        with pytest.raises(_Sized) as sized:
+        with pytest.raises(_SizedError) as sized:
             registry.create_attn_components(
                 args,
                 SimpleNamespace(),

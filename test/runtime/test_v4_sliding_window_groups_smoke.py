@@ -61,7 +61,7 @@ def compute_cache_group_pages(
     pages = model.concurrent_group_pages(
         max_total_tokens=max_total_tokens, max_context_len=max_context_len
     )
-    return dict(zip((spec.group_id for spec in specs), pages))
+    return dict(zip((spec.group_id for spec in specs), pages, strict=True))
 
 
 _PAGE_SHAPES = ((4, 1), (4, 2), (16, 4), (2, 128))
@@ -265,7 +265,7 @@ class TestV4SlidingWindowGroupsSmoke:
                             overlap_schedule_depth=overlap_depth,
                         )
                     ) == (STATE_TABLE_SLOTS)
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             compute_max_logical_pages_for_capture(
                 state, max_context_len=8, max_tokens_per_req=0
             )

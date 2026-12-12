@@ -157,10 +157,9 @@ def test_override_num_extends_restores_after_an_error(make_leaf, backend):
 
     leaf = make_leaf(backend, is_draft=False)
     _init(leaf, ForwardMode.MIXED)
-    with pytest.raises(KeyError):
-        with leaf.override_num_extends(0):
-            assert leaf.forward_decode_metadata.num_extends == 0
-            raise KeyError("draft step failed")
+    with pytest.raises(KeyError), leaf.override_num_extends(0):
+        assert leaf.forward_decode_metadata.num_extends == 0
+        raise KeyError("draft step failed")
     assert leaf.forward_decode_metadata.num_extends == 2
 
 

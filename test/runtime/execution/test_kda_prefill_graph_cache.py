@@ -536,24 +536,26 @@ def test_outer_graph_replays_lengths_pages_and_states(
         conv,
         states,
     )
-    kwargs = dict(
-        conv_weights=torch.randn(3 * channels, 4, device="cuda", dtype=torch.bfloat16)
+    kwargs = {
+        "conv_weights": torch.randn(
+            3 * channels, 4, device="cuda", dtype=torch.bfloat16
+        )
         * 0.1,
-        bias=None,
-        activation="silu",
-        key_dim=channels,
-        value_dim=channels,
-        attention_tp_size=1,
-        head_k_dim=dim,
-        head_v_dim=dim,
-        f_b_weight=torch.randn(channels, dim, device="cuda", dtype=torch.bfloat16)
+        "bias": None,
+        "activation": "silu",
+        "key_dim": channels,
+        "value_dim": channels,
+        "attention_tp_size": 1,
+        "head_k_dim": dim,
+        "head_v_dim": dim,
+        "f_b_weight": torch.randn(channels, dim, device="cuda", dtype=torch.bfloat16)
         * 0.1,
-        A_log=torch.zeros(heads, device="cuda"),
-        dt_bias=torch.zeros(channels, device="cuda"),
-        lower_bound=-5.0,
-        layer_id=0,
-        seq_len=bucket,
-    )
+        "A_log": torch.zeros(heads, device="cuda"),
+        "dt_bias": torch.zeros(channels, device="cuda"),
+        "lower_bound": -5.0,
+        "layer_id": 0,
+        "seq_len": bucket,
+    }
     # Layer 1 would be full attention; this forward has only the KDA layer 0.
     full = object.__new__(KdaAttnBackend)
     full.forward_metadata = None

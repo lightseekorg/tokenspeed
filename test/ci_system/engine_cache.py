@@ -21,6 +21,7 @@
 """Install the checkout's engine, reusing a wheel only for identical build inputs."""
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import importlib.metadata
@@ -238,10 +239,8 @@ def install_engine(workspace: Path, requirements: list[str]) -> None:
                 (wheel,) = destination.glob("*.whl")
                 install(wheel)
                 # Mark use so the retention window keeps actively hit wheels.
-                try:
+                with contextlib.suppress(OSError):
                     os.utime(destination, None)
-                except OSError:
-                    pass
             else:
                 print(f"Engine wheel cache miss: {key}", flush=True)
                 with tempfile.TemporaryDirectory(
@@ -262,10 +261,9 @@ def install_engine(workspace: Path, requirements: list[str]) -> None:
                     publish_wheel(directory, destination)
     print(f"Engine build/install elapsed: {time.monotonic() - start:.1f}s", flush=True)
     if root is not None:
-        try:
+        # Cleanup is best-effort and must never fail an install.
+        with contextlib.suppress(OSError):
             prune_wheel_cache(root)
-        except OSError:
-            pass  # Cleanup is best-effort and must never fail an install.
 
 
 def main() -> None:

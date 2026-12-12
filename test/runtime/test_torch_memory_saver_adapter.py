@@ -167,12 +167,12 @@ def test_multiple_preparations_finish_before_region_returns(memory):
 def test_failed_weight_load_does_not_initialize_communication(memory):
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     outputs = []
-    with pytest.raises(RuntimeError, match="load failed"):
-        with saver.region(tag="weights", enable_cpu_backup=False):
-            adapter.initialize_communication(
-                lambda: outputs.append(memory.allocate(13))
-            )
-            raise RuntimeError("load failed")
+    with (
+        pytest.raises(RuntimeError, match="load failed"),
+        saver.region(tag="weights", enable_cpu_backup=False),
+    ):
+        adapter.initialize_communication(lambda: outputs.append(memory.allocate(13)))
+        raise RuntimeError("load failed")
     assert outputs == []
     adapter.initialize_communication(lambda: outputs.append(memory.allocate(17)))
     assert outputs[0].item() == 17
@@ -185,9 +185,11 @@ def test_preparation_failure_fails_loading_after_managed_scope_exits(memory):
         assert not memory.active
         raise RuntimeError("native preparation failed")
 
-    with pytest.raises(RuntimeError, match="native preparation failed"):
-        with saver.region(tag="weights", enable_cpu_backup=False):
-            adapter.initialize_communication(fail)
+    with (
+        pytest.raises(RuntimeError, match="native preparation failed"),
+        saver.region(tag="weights", enable_cpu_backup=False),
+    ):
+        adapter.initialize_communication(fail)
     assert not memory.active
 
 
@@ -355,10 +357,12 @@ def test_named_buffers_preserve_contents_and_addresses_across_discard(
 
 def test_named_buffer_scope_is_restored_after_failure(memory, buffers):
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
-    with pytest.raises(RuntimeError, match="allocation failed"):
-        with saver.named_region("executor_inputs"):
-            with saver.named_region("workspace"):
-                raise RuntimeError("allocation failed")
+    with (
+        pytest.raises(RuntimeError, match="allocation failed"),
+        saver.named_region("executor_inputs"),
+        saver.named_region("workspace"),
+    ):
+        raise RuntimeError("allocation failed")
     with saver.named_region("runtime_states"):
         constant = buffers.allocate(13)
     saver.pause(tag="weights")
@@ -388,9 +392,11 @@ def test_disabled_named_region_leaves_allocations_resident(memory, buffers, name
 @pytest.mark.parametrize("enabled", [True, False])
 def test_unknown_named_region_is_rejected(memory, enabled):
     saver = adapter.TorchMemorySaverAdapter.create(enable=enabled, device="cuda")
-    with pytest.raises(KeyError, match="unknown_owner"):
-        with saver.named_region("unknown_owner"):
-            pytest.fail("unknown region entered its allocation scope")
+    with (
+        pytest.raises(KeyError, match="unknown_owner"),
+        saver.named_region("unknown_owner"),
+    ):
+        pytest.fail("unknown region entered its allocation scope")
 
 
 @pytest.mark.parametrize("nccl_suspendable", [False, True])
@@ -489,7 +495,7 @@ def test_host_transfer_lane_metadata_survives_sleep_and_later_growth(
             assert all(tensor.item() == 0 for tensor in tensors)
         buffers.resume(tag="weights")
         assert [tensor.data_ptr() for tensor in tensors] == pointers
-        for tensor, reference in zip(tensors, expected):
+        for tensor, reference in zip(tensors, expected, strict=True):
             torch.testing.assert_close(tensor, reference, rtol=0, atol=0)
 
 
@@ -657,7 +663,18 @@ def _check_managed_metadata_on_cuda():
             with saver.named_region("attention_state"):
                 plan = build_kda_prefill_plan(bounds, heads=heads, layers=2)
 
-            def forward():
+            def forward(
+                *,
+                beta=beta,
+                bias=bias,
+                bounds=bounds,
+                decay=decay,
+                gate=gate,
+                host_bounds=host_bounds,
+                packed=packed,
+                plan=plan,
+                state=state,
+            ):
                 refresh_kda_prefill_plan(bounds, plan)
                 results = [
                     kda_paged_prefill(
@@ -695,7 +712,9 @@ def _check_managed_metadata_on_cuda():
                 assert ordinary_bytes == 0, ordinary_bytes
                 saver.resume(tag="weights")
                 assert [packed.data_ptr(), plan.flags.data_ptr()] == pointers
-                for (out, final), (ref_out, ref_final) in zip(forward(), expected):
+                for (out, final), (ref_out, ref_final) in zip(
+                    forward(), expected, strict=True
+                ):
                     torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
                     torch.testing.assert_close(final, ref_final, rtol=0, atol=0)
 
@@ -785,7 +804,7 @@ def _check_fused_nvfp4_routing_on_cuda():
             for replay, actual, pointers, reference in graphs:
                 replay.replay()
                 assert [t.data_ptr() for t in actual] == pointers
-                for tensor, want in zip(actual, reference):
+                for tensor, want in zip(actual, reference, strict=True):
                     torch.testing.assert_close(tensor.cpu(), want, rtol=0, atol=0)
 
 
@@ -1324,7 +1343,7 @@ def _check_gdn_prefill_state_pages_on_cuda():
             offsets = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
             offsets.clamp_max_(live_rows).mul_(tokens // live_rows)
 
-        def scan():
+        def scan(*, destination=destination, offsets=offsets, source=source):
             pages, _ = prepare_prefill_state_inputs(
                 conv, states, source, destination, dtype=None
             )
@@ -1645,19 +1664,30 @@ def _check_fp4_qsa_workspace_on_cuda(*, inline_scales: bool, kernel_name: str):
                 backend._qsa_workspace,
                 seq_lens=seq_lens,
             )
-        kwargs = dict(
-            max_seqlen_q=1,
-            k_scale=k_sf,
-            v_scale=v_sf,
-            sparse_metadata=metadata,
-            override=None,
-            solution=None,
-        )
+        kwargs = {
+            "max_seqlen_q": 1,
+            "k_scale": k_sf,
+            "v_scale": v_sf,
+            "sparse_metadata": metadata,
+            "override": None,
+            "solution": None,
+        }
         kernel = select_qsa_sparse_attention_kernel(q, k, v, slots, **kwargs)
         assert kernel.name == kernel_name
         write_target = pool.kv_write_target(layer.layer_id, write_slots, None)
 
-        def forward():
+        def forward(
+            *,
+            ctx=ctx,
+            layout=layout,
+            projected_kv=projected_kv,
+            q=q,
+            rows=rows,
+            selection=selection,
+            slots=slots,
+            write_slots=write_slots,
+            write_target=write_target,
+        ):
             router.sparse_topk.qsa_selection = selection
             router.sparse_topk.qsa_metadata = layout
             prepared = gqa_prologue(
@@ -1940,7 +1970,16 @@ def _check_bf16_prims_qsa_workspace_on_cuda():
                 draft_narrowing=AcceptedPrefixPublisher(router, seq_lens),
             )
 
-        def forward():
+        def forward(
+            *,
+            ctx=ctx,
+            layout=layout,
+            q=q,
+            rows=rows,
+            selection=selection,
+            slots=slots,
+            write_slots=write_slots,
+        ):
             router.sparse_topk.qsa_selection = selection
             router.sparse_topk.qsa_metadata = layout
             return backend.forward_decode(
@@ -2275,11 +2314,12 @@ def _check_zeroed_kernel_state_on_cuda():
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        with workspace.capture_session(graph), saver.cuda_graph(
-            graph, pool=None, stream=stream, tag="cuda_graph"
-        ):
-            captured_state = launch()
+    with (
+        torch.cuda.stream(stream),
+        workspace.capture_session(graph),
+        saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"),
+    ):
+        captured_state = launch()
     torch.cuda.current_stream().wait_stream(stream)
     retained = [(t, t.data_ptr()) for t in (eager_state, captured_state)]
     for cycle in range(3):
@@ -3199,7 +3239,7 @@ def _check_deferred_qsa_slots_on_cuda():
             active,
             active,
             forward_mode=ForwardMode.DECODE,
-            block_tables={group: table for group in router.leaves},
+            block_tables=dict.fromkeys(router.leaves, table),
         )
 
     for rows, page in ((2048, 1), (2304, 2)):

@@ -64,18 +64,18 @@ import torch
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
-from tokenspeed.runtime.cache.l2.layerwise_load import (  # noqa: E402
+from tokenspeed.runtime.cache.l2.layerwise_load import (
     LayerwiseLoadTracker,
 )
-from tokenspeed.runtime.execution.breakable_cuda_graph import (  # noqa: E402
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     run_eager,
 )
-from tokenspeed.runtime.execution.drafter import eagle as eagle_module  # noqa: E402
-from tokenspeed.runtime.execution.drafter.eagle import Eagle  # noqa: E402
-from tokenspeed.runtime.execution.memory_delta import (  # noqa: E402
+from tokenspeed.runtime.execution.drafter import eagle as eagle_module
+from tokenspeed.runtime.execution.drafter.eagle import Eagle
+from tokenspeed.runtime.execution.memory_delta import (
     NULL_MEMORY_DELTA_OBSERVER,
 )
 

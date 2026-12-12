@@ -32,7 +32,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=1, suite="runtime-1gpu")
 
@@ -78,19 +78,19 @@ def _config(monkeypatch, device, backend_name, **overrides):
         index_k_format="bf16",
         indexer_logits_dtype=torch.float32,
     )
-    fields = dict(
-        device=device,
-        dtype=torch.bfloat16,
-        kv_cache_dtype=torch.bfloat16,
-        kv_cache_quant_method="none",
-        context_len=4096,
-        max_bs=4,
-        max_resident_requests=4,
-        kvp_size=8,
-        kvp_rank=0,
-        kvp_group=tuple(range(8)),
-        components=(spec,),
-    )
+    fields = {
+        "device": device,
+        "dtype": torch.bfloat16,
+        "kv_cache_dtype": torch.bfloat16,
+        "kv_cache_quant_method": "none",
+        "context_len": 4096,
+        "max_bs": 4,
+        "max_resident_requests": 4,
+        "kvp_size": 8,
+        "kvp_rank": 0,
+        "kvp_group": tuple(range(8)),
+        "components": (spec,),
+    }
     fields.update(overrides)
     return configs.AttnConfig(**fields), spec
 
@@ -201,34 +201,34 @@ def test_int8_cache_is_rejected_by_server_arguments():
 
 
 # A K3.1 DSA leaf as the sparse-leaf log sees it: kvp 1, BF16 KV, 8-token DSpark verify.
-_K31_SPARSE_LEAF = dict(
-    device="cpu",
-    kernel_page_size=64,
-    kvp_group=(0,),
-    kvp_rank=0,
-    qcp_group=(0,),
-    data_type=torch.bfloat16,
-    q_data_type=torch.bfloat16,
-    qk_nope_head_dim=128,
-    kv_lora_rank=512,
-    qk_rope_head_dim=64,
-    index_topk=2048,
-    index_n_heads=32,
-    index_head_dim=128,
-    index_k_format="fp8_scaled",
-    indexer_logits_dtype=torch.float32,
-    slot_order="selection",
-    spec_num_tokens=8,
-    kernel_solution=None,
-    prefill_kernel_plan=None,
-    decode_kernel_plan=None,
-    kpool_runtime=None,
-    kvp_prefill_query_layout=False,
-    _dcp_records_core=False,
-    _dcp_padded_query=False,
-    _dcp_decode_records_core=False,
-    _row_shard_prefill=False,
-)
+_K31_SPARSE_LEAF = {
+    "device": "cpu",
+    "kernel_page_size": 64,
+    "kvp_group": (0,),
+    "kvp_rank": 0,
+    "qcp_group": (0,),
+    "data_type": torch.bfloat16,
+    "q_data_type": torch.bfloat16,
+    "qk_nope_head_dim": 128,
+    "kv_lora_rank": 512,
+    "qk_rope_head_dim": 64,
+    "index_topk": 2048,
+    "index_n_heads": 32,
+    "index_head_dim": 128,
+    "index_k_format": "fp8_scaled",
+    "indexer_logits_dtype": torch.float32,
+    "slot_order": "selection",
+    "spec_num_tokens": 8,
+    "kernel_solution": None,
+    "prefill_kernel_plan": None,
+    "decode_kernel_plan": None,
+    "kpool_runtime": None,
+    "kvp_prefill_query_layout": False,
+    "_dcp_records_core": False,
+    "_dcp_padded_query": False,
+    "_dcp_decode_records_core": False,
+    "_row_shard_prefill": False,
+}
 
 
 def _sparse_leaf_backend(monkeypatch, **fields):
@@ -490,7 +490,7 @@ def test_dsa_sparse_leaf_log_never_fails_startup(monkeypatch, caplog):
     assert not calls
 
 
-class _SelectionProbe(Exception):
+class _SelectionProbeError(Exception):
     """Raised by the patched facade selection once it recorded its inputs."""
 
 
@@ -505,16 +505,16 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
     backend, _ = _sparse_leaf_backend(
         monkeypatch, data_type=kv_dtype, kvp_group=tuple(range(kvp))
     )
-    for name, value in dict(
-        is_draft=False,
-        max_context_len=4096,
-        num_local_heads=2,
-        num_attention_heads=2 * kvp,
-        kvp_block_granularity=128,
-        kvp_virtual_block_count=17,
-        query_shard_metadata=None,
-        step_counter=None,
-        _dense_backend=SimpleNamespace(
+    for name, value in {
+        "is_draft": False,
+        "max_context_len": 4096,
+        "num_local_heads": 2,
+        "num_attention_heads": 2 * kvp,
+        "kvp_block_granularity": 128,
+        "kvp_virtual_block_count": 17,
+        "query_shard_metadata": None,
+        "step_counter": None,
+        "_dense_backend": SimpleNamespace(
             forward_decode_metadata=SimpleNamespace(
                 num_extends=0,
                 seq_lens_k=torch.tensor([600], dtype=torch.int32),
@@ -522,14 +522,14 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
                 _dsa_kv_seq_lens=None,
             )
         ),
-    ).items():
+    }.items():
         setattr(backend, name, value)
     recorded = []
 
     def select(family, mode, signature, *, traits, solution, **kwargs):
         assert family == "attention"
         recorded.append((mode, signature, traits, solution))
-        raise _SelectionProbe
+        raise _SelectionProbeError
 
     def gather(q, group):
         return q.new_empty((q.shape[0], q.shape[1] * len(group), q.shape[2]))
@@ -554,7 +554,7 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
         slots[:, :4] = torch.tensor([128, 256, 384, 512])
         return slots
 
-    with pytest.raises(_SelectionProbe):
+    with pytest.raises(_SelectionProbeError):
         backend.forward_sparse_prefill(
             q=torch.zeros(2, 2, 576, dtype=torch.bfloat16),
             layer=layer,
@@ -565,7 +565,7 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
             max_seq_len=301,
         )
     for q_len in (1, backend.spec_num_tokens):
-        with pytest.raises(_SelectionProbe):
+        with pytest.raises(_SelectionProbeError):
             backend.forward_sparse_decode(
                 q=torch.zeros(q_len, 2, 576, dtype=torch.bfloat16),
                 layer=layer,
@@ -577,7 +577,7 @@ def test_dsa_sparse_leaf_probes_match_the_facade_selections(monkeypatch, kv_dtyp
     if kvp > 1:
         # The decode and prefill indexers' call, with model-dtype query and weights.
         rows = backend.spec_num_tokens
-        with pytest.raises(_SelectionProbe):
+        with pytest.raises(_SelectionProbeError):
             select_dsa_topk(
                 torch.zeros(rows, 32, 128, dtype=torch.bfloat16),
                 torch.zeros(rows, 32, dtype=torch.bfloat16),

@@ -34,12 +34,13 @@ from __future__ import annotations
 import os
 import sys
 
+import pytest
+import torch
+
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
-import pytest
-import torch
-from ci_system.ci_register import register_cuda_ci
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 ts = pytest.importorskip("tokenspeed_engine.scheduler")
 
@@ -100,12 +101,12 @@ def _layer_params(seed: int) -> dict[int, dict[str, torch.Tensor]]:
         return torch.randn(*shape, generator=generator, device="cuda", dtype=dtype)
 
     return {
-        layer: dict(
-            conv_weights=randn(3 * HEADS * DIM, WIDTH) * 0.1,
-            bias=randn(3 * HEADS * DIM) * 0.1,
-            A_log=randn(HEADS, dtype=torch.float32) * 0.1,
-            dt_bias=randn(HEADS * DIM, dtype=torch.float32) * 0.1,
-        )
+        layer: {
+            "conv_weights": randn(3 * HEADS * DIM, WIDTH) * 0.1,
+            "bias": randn(3 * HEADS * DIM) * 0.1,
+            "A_log": randn(HEADS, dtype=torch.float32) * 0.1,
+            "dt_bias": randn(HEADS * DIM, dtype=torch.float32) * 0.1,
+        }
         for layer in LAYERS
     }
 
@@ -119,11 +120,11 @@ def _token_streams(seed: int, tokens: int) -> dict[int, dict[str, torch.Tensor]]
         )
 
     return {
-        layer: dict(
-            mixed=randn(tokens, 3 * HEADS * DIM),
-            g_raw=randn(tokens, HEADS * DIM) * 0.5,
-            beta_raw=randn(tokens, HEADS),
-        )
+        layer: {
+            "mixed": randn(tokens, 3 * HEADS * DIM),
+            "g_raw": randn(tokens, HEADS * DIM) * 0.5,
+            "beta_raw": randn(tokens, HEADS),
+        }
         for layer in LAYERS
     }
 
@@ -431,7 +432,7 @@ def test_a_forward_stores_the_checkpoints_of_several_rows(eviction_policy):
     torch.cuda.synchronize()
 
     starts = [0, lengths[0]]
-    for row, (start, offset) in enumerate(zip(starts, offsets)):
+    for row, (start, offset) in enumerate(zip(starts, offsets, strict=True)):
         alone = _Server(params, in_forward=False, eviction_policy=eviction_policy)
         row_streams = {
             layer: {

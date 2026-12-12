@@ -193,7 +193,7 @@ class TestLinearAttnConfig:
             LinearAttnConfig,
         )
 
-        with pytest.raises((ValueError)):
+        with pytest.raises(ValueError):
             LinearAttnConfig.generate(
                 self._server_args(tp_size=5), self._model(KimiLinearConfig())
             )

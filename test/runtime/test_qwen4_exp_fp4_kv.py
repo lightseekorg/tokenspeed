@@ -28,13 +28,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
-
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
-
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableSpec,
@@ -60,6 +53,14 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     LINEAR_ATTENTION,
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
+
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
+
 
 HEAD_DIM = 64
 
@@ -428,7 +429,7 @@ def test_fp4_recipe_pool_stores_target_and_draft_bytes(flat_kv: bool) -> None:
             field_id = f"layer.{field_layer_id}.{name}"
             width = expected.shape[-1]
             for block, first_row, rows in zip(
-                block_ids, (grain - 2, 0), expected.split(2)
+                block_ids, (grain - 2, 0), expected.split(2), strict=True
             ):
                 start = (
                     arena.plan.field_page_byte_offset(field_id, block)

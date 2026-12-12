@@ -119,13 +119,13 @@ def build_native_drafter(
         disable_kvstore=True,
     )
     args.mapping.rank = 0
-    common = dict(
-        trust_remote_code=False,
-        model_override_args="{}",
-        dtype="bfloat16",
-        server_args=args,
-        context_length=context_length,
-    )
+    common = {
+        "trust_remote_code": False,
+        "model_override_args": "{}",
+        "dtype": "bfloat16",
+        "server_args": args,
+        "context_length": context_length,
+    }
     target_config = ModelConfig(str(target_path), **common)
     draft_config = ModelConfig(str(draft_path), is_draft_worker=True, **common)
     attention = MHAConfig.generate(args, draft_config, is_draft=True)
@@ -276,7 +276,7 @@ def test_recurrent_feature_uses_last_accepted_row_and_proposals_reset(
     )
     assert torch.equal(actual[:, 1:].long(), oracle.argmax(-1))
     assert torch.equal(actual[:, 0], blocks[:, 0])
-    assert 0 <= actual.min() and actual.max() < 60
+    assert actual.min() >= 0 and actual.max() < 60
     assert torch.equal(drafter._sample_block(hidden, blocks, output), actual)
     # Reorder requests and overwrite the batch scratch, rather than a slot table.
     drafter._prepare_proposal_features(

@@ -41,21 +41,21 @@ import torch
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
-from tokenspeed.runtime.execution.breakable_cuda_graph import (  # noqa: E402
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_forward_ctx,
 )
-from tokenspeed.runtime.execution.cudagraph_memory import (  # noqa: E402
+from tokenspeed.runtime.execution.cudagraph_memory import (
     ladder_from_plan,
 )
-from tokenspeed.runtime.execution.drafter import dflash  # noqa: E402
-from tokenspeed.runtime.execution.drafter.base import (  # noqa: E402
+from tokenspeed.runtime.execution.drafter import dflash
+from tokenspeed.runtime.execution.drafter.base import (
     EXTEND_DECODE_SERIES,
     DrafterExtendCapture,
 )
-from tokenspeed.runtime.execution.drafter.dspark import DSpark  # noqa: E402
-from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.execution.drafter.dspark import DSpark
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -159,8 +159,8 @@ def test_the_plan_takes_the_block_draft_at_every_request_count(attention_kind) -
 @pytest.mark.parametrize(
     "setup",
     [
-        dict(dp_size=2),
-        dict(pp_size=2),
+        {"dp_size": 2},
+        {"pp_size": 2},
     ],
 )
 def test_configurations_the_block_graphs_cannot_bake_record_nothing(setup) -> None:

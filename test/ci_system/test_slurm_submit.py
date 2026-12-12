@@ -532,9 +532,11 @@ def test_pr_worktree_rejects_shallow_checkout(tmp_path):
         check=True,
     )
 
-    with pytest.raises(ValueError, match="fetch-depth: 0"):
-        with pr_worktree(shallow, "794"):
-            pass
+    with (
+        pytest.raises(ValueError, match="fetch-depth: 0"),
+        pr_worktree(shallow, "794"),
+    ):
+        pass
 
 
 def test_render_script_contains_cluster_requirements():
@@ -586,10 +588,10 @@ def test_retained_bootstrap_retries_and_stops_before_evaluation(
     old_commands = [shlex.split(s) for s in re.findall(pattern, original, re.M | re.S)]
     commands = [shlex.split(s) for s in re.findall(pattern, script, re.M | re.S)]
     assert len(commands) == (1 if nodes == 1 else 2)
-    for old, new in zip(old_commands, commands):
+    for old, new in zip(old_commands, commands, strict=True):
         assert old[:2] + old[3:] == new[:2] + new[3:]
         assert new[2] == commands[0][2]
-    for before, after in zip(original.splitlines(), script.splitlines()):
+    for before, after in zip(original.splitlines(), script.splitlines(), strict=True):
         if "python3 -m pip install" not in before:
             assert before == after
     pip_log, sleep_log, pipeline_log = (

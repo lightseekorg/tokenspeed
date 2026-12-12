@@ -419,13 +419,13 @@ def test_mla_graph_updates_lengths_and_releases_scratch(batch, dtype):
         stream = torch.npu.Stream()
         stream.wait_stream(torch.npu.current_stream())
         with torch.npu.stream(stream):
-            for out, lse in zip(outputs, lses):
+            for out, lse in zip(outputs, lses, strict=True):
                 invoke(out, lse)
         stream.synchronize()
         before = torch.npu.memory_allocated()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=True):
-            for out, lse in zip(outputs, lses):
+            for out, lse in zip(outputs, lses, strict=True):
                 actual, actual_lse = invoke(out, lse)
                 assert actual.data_ptr() == out.data_ptr()
                 assert actual_lse.data_ptr() == lse.data_ptr()
@@ -447,7 +447,7 @@ def test_mla_graph_updates_lengths_and_releases_scratch(batch, dtype):
             graph.update(cpu_update_input=[{"actual_seq_lengths_kv": [1] * batch}])
             graph.replay()
             torch.npu.synchronize()
-            for out, lse in zip(outputs, lses):
+            for out, lse in zip(outputs, lses, strict=True):
                 torch.testing.assert_close(out, expected, atol=0, rtol=0)
                 torch.testing.assert_close(lse, expected_lse, atol=0, rtol=0)
             if step == 0:
@@ -715,7 +715,7 @@ def test_mla_backend_reuses_workspace_after_consumption(monkeypatch, tmp_path):
             ],
             shard_count=1,
         )
-        allocated_bytes = backend.preallocate_prefill_workspace(options)
+        backend.preallocate_prefill_workspace(options)
         backend.init_forward_metadata(
             bs=1,
             num_extends=1,

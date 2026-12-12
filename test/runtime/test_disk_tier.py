@@ -224,7 +224,10 @@ def _host_storage(monkeypatch) -> HostCacheStorage:
 
     monkeypatch.setattr(torch, "empty", empty)
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
-    field = lambda name, size: CacheField(name, 0, 0, size, size)
+
+    def field(name, size):
+        return CacheField(name, 0, 0, size, size)
+
     layout = CacheTransferLayout(
         num_lcm_blocks=2,
         groups=(

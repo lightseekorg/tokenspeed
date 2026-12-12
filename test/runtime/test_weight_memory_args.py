@@ -27,7 +27,7 @@ import pytest
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -38,15 +38,15 @@ from tokenspeed.runtime.utils.server_args import (  # noqa: E402
 
 
 def discard_args(**overrides):
-    args = dict(
-        model="test-model",
-        enable_memory_saver=True,
-        weight_memory_policy="discard",
-        model_update_config="{}",
-        model_update_sdk_module="test_sdk",
-        model_update_engine_type="fluent_llm",
-        model_update_draft_weights="retain",
-    )
+    args = {
+        "model": "test-model",
+        "enable_memory_saver": True,
+        "weight_memory_policy": "discard",
+        "model_update_config": "{}",
+        "model_update_sdk_module": "test_sdk",
+        "model_update_engine_type": "fluent_llm",
+        "model_update_draft_weights": "retain",
+    }
     args.update(overrides)
     return args
 
@@ -156,13 +156,13 @@ def test_discard_refuses_dense_fp8_weight_copies(dense_fp8_small_m):
 def test_model_updater_refuses_dense_fp8_weight_copies(dense_fp8_small_m):
     """Every weight update refuses to start while the FP8 weight copies exist,
     so a Model Updater config is refused with them at argument resolution."""
-    updater = dict(
-        model="test-model",
-        model_update_config="{}",
-        model_update_sdk_module="test_sdk",
-        model_update_engine_type="fluent_llm",
-        model_update_draft_weights="retain",
-    )
+    updater = {
+        "model": "test-model",
+        "model_update_config": "{}",
+        "model_update_sdk_module": "test_sdk",
+        "model_update_engine_type": "fluent_llm",
+        "model_update_draft_weights": "retain",
+    }
     with pytest.raises(
         ValueError,
         match=(

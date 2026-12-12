@@ -214,7 +214,7 @@ def test_block_set_partials_on_an_aux_stream_mix_like_inline_ones():
     aux = torch.cuda.Stream()
     actual = run(aux)
     torch.cuda.synchronize()
-    assert all(torch.equal(a, b) for a, b in zip(actual, expected))
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
     graph = torch.cuda.CUDAGraph()
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
@@ -225,7 +225,7 @@ def test_block_set_partials_on_an_aux_stream_mix_like_inline_ones():
         captured = run(aux)
     graph.replay()
     torch.cuda.synchronize()
-    assert all(torch.equal(a, b) for a, b in zip(captured, expected))
+    assert all(torch.equal(a, b) for a, b in zip(captured, expected, strict=True))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
@@ -238,6 +238,6 @@ def test_forwards_above_the_sweep_cap_mix_like_block_set_sweeps(monkeypatch):
     one_pass = run(torch.cuda.Stream())
     torch.cuda.synchronize()
     assert len(one_pass) == len(swept)
-    for a, b in zip(one_pass, swept):
+    for a, b in zip(one_pass, swept, strict=True):
         assert a.dtype == b.dtype == torch.bfloat16
         torch.testing.assert_close(a.float(), b.float(), rtol=8e-3, atol=0)

@@ -43,26 +43,26 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import cache_recipe
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 # The cache-relevant text config of the Inkling v1 checkpoints: every sixth
 # layer is a full-attention layer, the other 55 slide over 512 tokens.
-_INKLING_V1 = dict(
-    hidden_size=6144,
-    num_hidden_layers=66,
-    num_attention_heads=64,
-    num_key_value_heads=8,
-    head_dim=128,
-    swa_num_attention_heads=64,
-    swa_num_key_value_heads=16,
-    swa_head_dim=128,
-    local_layer_ids=[i for i in range(66) if i % 6 != 5],
-    sliding_window_size=512,
-    use_sconv=True,
-    sconv_kernel_size=4,
-)
+_INKLING_V1 = {
+    "hidden_size": 6144,
+    "num_hidden_layers": 66,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "swa_num_attention_heads": 64,
+    "swa_num_key_value_heads": 16,
+    "swa_head_dim": 128,
+    "local_layer_ids": [i for i in range(66) if i % 6 != 5],
+    "sliding_window_size": 512,
+    "use_sconv": True,
+    "sconv_kernel_size": 4,
+}
 _HIDDEN_STREAMS = ("attnconv", "mlpconv")
 
 

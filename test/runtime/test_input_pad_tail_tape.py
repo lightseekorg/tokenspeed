@@ -34,9 +34,9 @@ import torch
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.metadata import Reg  # noqa: E402
+from tokenspeed_kernel.ops.metadata import Reg
 
-from tokenspeed.runtime.execution.input_buffer import InputBuffers  # noqa: E402
+from tokenspeed.runtime.execution.input_buffer import InputBuffers
 
 MAX_BS, MAX_TOKENS, PAD_POOL = 8, 64, 5
 BUFS = (

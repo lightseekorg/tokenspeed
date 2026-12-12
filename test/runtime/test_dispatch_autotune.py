@@ -37,13 +37,13 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Literal
+from typing import ClassVar, Literal
 
 import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 # CPU-side policy tests; scheduled in runtime-1gpu because importing the real
 # runtime and kernel modules requires a detected device platform.
@@ -117,19 +117,19 @@ def _role_config(
     """Resolve real startup configuration without loading weights or devices."""
     (tmp_path / "config.json").write_text(
         json.dumps(
-            dict(
-                model_type="qwen3",
-                architectures=["Qwen3ForCausalLM"],
-                torch_dtype="bfloat16",
-                vocab_size=128,
-                hidden_size=256,
-                intermediate_size=512,
-                num_hidden_layers=2,
-                num_attention_heads=16,
-                num_key_value_heads=8,
-                head_dim=16,
-                max_position_embeddings=256,
-            )
+            {
+                "model_type": "qwen3",
+                "architectures": ["Qwen3ForCausalLM"],
+                "torch_dtype": "bfloat16",
+                "vocab_size": 128,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 16,
+                "max_position_embeddings": 256,
+            }
         )
     )
     dp_size = 16 // attention_tp_size
@@ -832,7 +832,7 @@ class _DecodeCaptureDouble:
 
 
 class _PrefillCaptureDouble:
-    capture_buckets = [16]
+    capture_buckets: ClassVar[list[int]] = [16]
     num_warmup = 1
 
     def __init__(self, *, disable, on_capture):
@@ -1044,7 +1044,7 @@ def test_capture_freezes_the_heap_once_around_every_capture(
         *([] if decode_disabled else ["decode"]),
         *([] if prefill_disabled else ["prefill", "draft"]),
     ]
-    assert frozen == {name: not enable_cudagraph_gc for name in captured}
+    assert frozen == dict.fromkeys(captured, not enable_cudagraph_gc)
     if not captured:
         assert calls == []
     elif enable_cudagraph_gc:
@@ -1420,7 +1420,7 @@ def test_moe_profiles_on_scratch_and_runs_normal_apply_once(
         assert isinstance(result, tuple) and len(result) == 3
         assert torch.all(result[0] == 30)
         assert torch.all(out == -1)
-    for tensor, original in zip(inputs, before):
+    for tensor, original in zip(inputs, before, strict=True):
         torch.testing.assert_close(tensor, original)
 
 

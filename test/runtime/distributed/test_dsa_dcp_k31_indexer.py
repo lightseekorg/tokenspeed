@@ -350,13 +350,13 @@ def _decode_topk_case(rank, columns):
     coordination = process_group_manager.get_process_group("gloo", group)
     graph = None
     try:
-        kwargs = dict(
-            page_size=_PAGE,
-            topk=_TOPK,
-            softmax_scale=0.1,
-            initial_tokens=0,
-            local_tokens=0,
-        )
+        kwargs = {
+            "page_size": _PAGE,
+            "topk": _TOPK,
+            "softmax_scale": 0.1,
+            "initial_tokens": 0,
+            "local_tokens": 0,
+        }
         # 15 rows/tile at 1M width, 8 at 512; at bs 64 the budget bounds exchanges too.
         budget = (64 << 20) if columns == _WIDE_COLUMNS else (1 << 20)
         for bs in (1, 7, 64):
@@ -543,16 +543,16 @@ def _owned_width_case(rank):
     device = torch.device("cuda", rank)
     group = tuple(range(degree))
     coordination = process_group_manager.get_process_group("gloo", group)
-    kwargs = dict(
-        page_size=_PAGE,
-        topk=_TOPK,
-        softmax_scale=0.1,
-        initial_tokens=0,
-        local_tokens=0,
-    )
+    kwargs = {
+        "page_size": _PAGE,
+        "topk": _TOPK,
+        "softmax_scale": 0.1,
+        "initial_tokens": 0,
+        "local_tokens": 0,
+    }
     # Prefixed and cold chunks; a small budget forces several tiles and exchanges.
     prefix_lens, extend_lens = [20000, 0], [1500, 700]
-    seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
+    seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens, strict=True)]
     budget = 64 << 20
     # Seeded, so a failure reproduces; rank 0's draws are broadcast.
     torch.manual_seed(5300 + degree)
@@ -589,7 +589,9 @@ def _owned_width_case(rank):
             dist.broadcast(tensor, 0)
         local = _plane(keys, virtual_blocks, sharded, device)
         del keys
-        requests, causal = _prefill_rows(tuple(zip(prefix_lens, extend_lens)), device)
+        requests, causal = _prefill_rows(
+            tuple(zip(prefix_lens, extend_lens, strict=True)), device
+        )
 
         full = select_dsa_topk(
             q,
@@ -652,7 +654,7 @@ def _owned_width_case(rank):
         _assert_same_sets(planned, full, causal)
         _assert_same_sets(per_tile, full, causal)
         # Owned-width tiles join row-owner exchanges, whose budget sizes them too.
-        for owned in (dict(metadata=metadata), dict(columns=columns)):
+        for owned in ({"metadata": metadata}, {"columns": columns}):
             owner = select_dsa_topk(
                 q,
                 weights,

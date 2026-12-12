@@ -35,7 +35,7 @@ import torch
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
@@ -140,7 +140,12 @@ def test_a_served_call_is_one_fused_launch(calls, tokens):
     assert torch.equal(args[0], x) and torch.equal(args[1], residual)
     assert _same(args[2], post.weight) and _same(args[3], norm.weight)
     assert args[4:] == (2, ("pg", GROUP))
-    assert kwargs == dict(eps=1e-5, x_scale=0.5, residual_scale=0.75, max_token_num=64)
+    assert kwargs == {
+        "eps": 1e-5,
+        "x_scale": 0.5,
+        "residual_scale": 0.75,
+        "max_token_num": 64,
+    }
 
 
 @pytest.mark.parametrize(
@@ -249,7 +254,12 @@ def test_token_fp8_out_reaches_the_fused_launch(calls):
     ((kind, _, kwargs),) = calls.log
     assert kind == "fused"
     assert kwargs.pop("token_fp8_out") is buffers
-    assert kwargs == dict(eps=1e-5, x_scale=0.5, residual_scale=0.75, max_token_num=64)
+    assert kwargs == {
+        "eps": 1e-5,
+        "x_scale": 0.5,
+        "residual_scale": 0.75,
+        "max_token_num": 64,
+    }
 
 
 @pytest.mark.parametrize("fusion", [True, False])

@@ -130,7 +130,7 @@ def test_decode_refresh(device, width, actual, full_atom_pages):
     torch.testing.assert_close(fused.tables, ref.tables, rtol=0, atol=0)
     torch.testing.assert_close(fused.decode_locs, ref.decode_locs, rtol=0, atol=0)
     for gid in dst:
-        for a, b in zip(dst[gid][:2], expected[gid][:2]):
+        for a, b in zip(dst[gid][:2], expected[gid][:2], strict=True):
             torch.testing.assert_close(a, b, rtol=0, atol=0)
     if device == "cuda":
         stream = torch.cuda.Stream()
@@ -146,5 +146,5 @@ def test_decode_refresh(device, width, actual, full_atom_pages):
         torch.testing.assert_close(fused.tables, ref.tables, rtol=0, atol=0)
         torch.testing.assert_close(fused.decode_locs, ref.decode_locs, rtol=0, atol=0)
         for gid in dst:
-            for a, b in zip(dst[gid][:2], expected[gid][:2]):
+            for a, b in zip(dst[gid][:2], expected[gid][:2], strict=True):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)

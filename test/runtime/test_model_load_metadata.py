@@ -33,11 +33,6 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=5, suite="runtime-1gpu", exclusive_group="process-groups")
-
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.distributed.process_group_manager import process_group_manager
 from tokenspeed.runtime.engine.io_struct import UpdateWeightFromDiskReqInput
@@ -46,6 +41,11 @@ from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.execution.weight_loader import WeightLoader
 from tokenspeed.runtime.model_loader import loader as loader_module
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 class _CheckpointLinear(torch.nn.Linear):
@@ -215,7 +215,7 @@ def test_disk_reload_keeps_shape_validation_after_initial_source_is_removed(
     assert not ok and "has shape" in message
     assert all(
         torch.equal(actual, expected)
-        for actual, expected in zip(runner.model.parameters(), before)
+        for actual, expected in zip(runner.model.parameters(), before, strict=True)
     )
 
     replacement = tmp_path / "replacement"

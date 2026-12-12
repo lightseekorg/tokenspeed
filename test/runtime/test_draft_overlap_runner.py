@@ -68,46 +68,46 @@ class Backend:
 
 
 def _config(**changes) -> ModelExecutorConfig:
-    fields = dict(
-        max_req_pool_size=5,
-        output_length=4,
-        enforce_eager=False,
-        prefix_granularity=128,
-        max_num_seqs=32,
-        chunked_prefill_size=4096,
-        input_vocab_size=32,
-        vocab_size=32,
-        context_len=4096,
-        physical_context_len=4096,
-        device="cuda",
-        gpu_id=0,
-        global_rank=0,
-        cudagraph_capture_sizes=[1, 2, 4],
-        disable_cuda_graph_padding=False,
-        spec_topk=1,
-        max_cudagraph_capture_size=4,
-        model_is_mrope=False,
-        autotune_cache_key=None,
-        prefill_only=False,
-        full_vocab_top_k=0,
-        input_logprob_chunk_tokens=1024,
-        decode_only_attention=False,
-        prefill_graph_capture_batch_sizes=None,
-        enable_speculative_sampling=False,
-        enable_dp_local_cuda_graph=False,
-        query_shard_size=1,
-        query_shard_rank=0,
-        enable_memory_saver=False,
-        data_parallel_size=1,
-        attention_tp_size=1,
-        moe_tp_ep_size=1,
-        world_size=1,
-        spec_algo="MTP",
-        spec_num_steps=3,
-        spec_num_tokens=4,
-        grammar_backend="none",
-        acl_graph_memory_policy="discard",
-    )
+    fields = {
+        "max_req_pool_size": 5,
+        "output_length": 4,
+        "enforce_eager": False,
+        "prefix_granularity": 128,
+        "max_num_seqs": 32,
+        "chunked_prefill_size": 4096,
+        "input_vocab_size": 32,
+        "vocab_size": 32,
+        "context_len": 4096,
+        "physical_context_len": 4096,
+        "device": "cuda",
+        "gpu_id": 0,
+        "global_rank": 0,
+        "cudagraph_capture_sizes": [1, 2, 4],
+        "disable_cuda_graph_padding": False,
+        "spec_topk": 1,
+        "max_cudagraph_capture_size": 4,
+        "model_is_mrope": False,
+        "autotune_cache_key": None,
+        "prefill_only": False,
+        "full_vocab_top_k": 0,
+        "input_logprob_chunk_tokens": 1024,
+        "decode_only_attention": False,
+        "prefill_graph_capture_batch_sizes": None,
+        "enable_speculative_sampling": False,
+        "enable_dp_local_cuda_graph": False,
+        "query_shard_size": 1,
+        "query_shard_rank": 0,
+        "enable_memory_saver": False,
+        "data_parallel_size": 1,
+        "attention_tp_size": 1,
+        "moe_tp_ep_size": 1,
+        "world_size": 1,
+        "spec_algo": "MTP",
+        "spec_num_steps": 3,
+        "spec_num_tokens": 4,
+        "grammar_backend": "none",
+        "acl_graph_memory_policy": "discard",
+    }
     fields.update(changes)
     return ModelExecutorConfig(**fields)
 
@@ -187,19 +187,19 @@ def test_zero_leaves_an_eligible_runner_without_overlap(monkeypatch):
 @pytest.mark.parametrize(
     ("kwargs", "reason"),
     [
-        (dict(shared_backend=True), "separate target/draft"),
-        (dict(draft_offset=0), "separate target/draft"),
-        (dict(supports=False), "does not declare support"),
-        (dict(config=dict(enforce_eager=True)), "NVIDIA decode graphs"),
-        (dict(config=dict(prefill_only=True)), "NVIDIA decode graphs"),
-        (dict(config=dict(grammar_backend="xgrammar")), "does not support grammar"),
+        ({"shared_backend": True}, "separate target/draft"),
+        ({"draft_offset": 0}, "separate target/draft"),
+        ({"supports": False}, "does not declare support"),
+        ({"config": {"enforce_eager": True}}, "NVIDIA decode graphs"),
+        ({"config": {"prefill_only": True}}, "NVIDIA decode graphs"),
+        ({"config": {"grammar_backend": "xgrammar"}}, "does not support grammar"),
     ],
 )
 def test_unset_ineligible_runner_runs_without_overlap_and_logs(
     overlap_log, kwargs, reason
 ):
     if "config" in kwargs:
-        kwargs = dict(config=_config(**kwargs["config"]))
+        kwargs = {"config": _config(**kwargs["config"])}
     runner = _runner(**kwargs)
     assert runner.draft_overlap is None
     assert _expected_log(reason) in overlap_log.text
@@ -208,8 +208,8 @@ def test_unset_ineligible_runner_runs_without_overlap_and_logs(
 @pytest.mark.parametrize(
     ("config", "reason"),
     [
-        (dict(data_parallel_size=2, world_size=2), "DP1/PP1"),
-        (dict(pp_size=2), "DP1/PP1"),
+        ({"data_parallel_size": 2, "world_size": 2}, "DP1/PP1"),
+        ({"pp_size": 2}, "DP1/PP1"),
     ],
 )
 def test_one_fails_on_dp_or_pp(monkeypatch, config, reason):

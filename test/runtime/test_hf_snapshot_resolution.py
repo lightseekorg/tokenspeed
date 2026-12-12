@@ -12,11 +12,6 @@ import huggingface_hub
 import pytest
 from transformers import PretrainedConfig
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
-
 from tokenspeed.runtime.utils.hf_transformers_utils import (
     _CONFIG_REGISTRY,
     _snapshot_commit_hash,
@@ -24,6 +19,11 @@ from tokenspeed.runtime.utils.hf_transformers_utils import (
     get_generation_config,
     get_tokenizer,
 )
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 class _SnapshotConfig(PretrainedConfig):

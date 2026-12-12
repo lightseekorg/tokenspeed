@@ -56,15 +56,15 @@ BASE = 10000
 
 
 def _get_rope(rope_scaling, **overrides):
-    kwargs = dict(
-        head_size=HEAD_SIZE,
-        rotary_dim=ROTARY_DIM,
-        max_position=MAX_POSITION,
-        base=BASE,
-        is_neox_style=True,
-        rope_scaling=rope_scaling,
-        dtype=torch.float32,
-    )
+    kwargs = {
+        "head_size": HEAD_SIZE,
+        "rotary_dim": ROTARY_DIM,
+        "max_position": MAX_POSITION,
+        "base": BASE,
+        "is_neox_style": True,
+        "rope_scaling": rope_scaling,
+        "dtype": torch.float32,
+    }
     kwargs.update(overrides)
     return get_rope(**kwargs)
 

@@ -34,7 +34,7 @@ from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
-DP8 = dict(model="x", world_size=8, attn_tp_size=1, data_parallel_size=8)
+DP8 = {"model": "x", "world_size": 8, "attn_tp_size": 1, "data_parallel_size": 8}
 
 
 class TestServerArgs:
@@ -511,13 +511,13 @@ class TestModuleRefusals:
         from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 
         def ctx(**overrides):
-            fields = dict(
-                num_extends=1,
-                bs=1,
-                input_num_tokens=3,
-                forward_mode=ForwardMode.EXTEND,
-                query_shard=None,
-            )
+            fields = {
+                "num_extends": 1,
+                "bs": 1,
+                "input_num_tokens": 3,
+                "forward_mode": ForwardMode.EXTEND,
+                "query_shard": None,
+            }
             fields.update(overrides)
             return SimpleNamespace(**fields)
 

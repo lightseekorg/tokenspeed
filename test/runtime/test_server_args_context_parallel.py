@@ -79,14 +79,14 @@ def test_off_by_default_everywhere():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        dict(kvp_size=1, dcp_size=1, qcp_size=1, disaggregation_mode="null"),
-        dict(kvp_size=1, dcp_size=1, qcp_size=1, disaggregation_mode="encode"),
+        {"kvp_size": 1, "dcp_size": 1, "qcp_size": 1, "disaggregation_mode": "null"},
+        {"kvp_size": 1, "dcp_size": 1, "qcp_size": 1, "disaggregation_mode": "encode"},
         # A prefill engine shards its pages with or without a query shard.
-        dict(kvp_size=4, dcp_size=1, qcp_size=1, disaggregation_mode="prefill"),
-        dict(kvp_size=4, dcp_size=1, qcp_size=4, disaggregation_mode="prefill"),
-        dict(kvp_size=1, dcp_size=1, qcp_size=4, disaggregation_mode="prefill"),
-        dict(kvp_size=4, dcp_size=4, qcp_size=1, disaggregation_mode="decode"),
-        dict(kvp_size=8, dcp_size=8, qcp_size=1, disaggregation_mode="null"),
+        {"kvp_size": 4, "dcp_size": 1, "qcp_size": 1, "disaggregation_mode": "prefill"},
+        {"kvp_size": 4, "dcp_size": 1, "qcp_size": 4, "disaggregation_mode": "prefill"},
+        {"kvp_size": 1, "dcp_size": 1, "qcp_size": 4, "disaggregation_mode": "prefill"},
+        {"kvp_size": 4, "dcp_size": 4, "qcp_size": 1, "disaggregation_mode": "decode"},
+        {"kvp_size": 8, "dcp_size": 8, "qcp_size": 1, "disaggregation_mode": "null"},
     ],
 )
 def test_the_roles_that_take_the_flags(kwargs):
@@ -98,49 +98,104 @@ def test_the_roles_that_take_the_flags(kwargs):
     [
         # Every engine serving decode must explicitly select DCP for sharded KV.
         (
-            dict(kvp_size=2, dcp_size=1, qcp_size=1, disaggregation_mode="null"),
+            {
+                "kvp_size": 2,
+                "dcp_size": 1,
+                "qcp_size": 1,
+                "disaggregation_mode": "null",
+            },
             "requires --decode-context-parallel-size 2",
         ),
         (
-            dict(kvp_size=2, dcp_size=1, qcp_size=1, disaggregation_mode="encode"),
+            {
+                "kvp_size": 2,
+                "dcp_size": 1,
+                "qcp_size": 1,
+                "disaggregation_mode": "encode",
+            },
             "--kv-parallel-size > 1 requires --disaggregation-mode null, prefill or decode",
         ),
         # The decode role names its compute explicitly.
         (
-            dict(kvp_size=2, dcp_size=1, qcp_size=1, disaggregation_mode="decode"),
+            {
+                "kvp_size": 2,
+                "dcp_size": 1,
+                "qcp_size": 1,
+                "disaggregation_mode": "decode",
+            },
             "requires --decode-context-parallel-size 2",
         ),
         (
-            dict(kvp_size=2, dcp_size=2, qcp_size=1, disaggregation_mode="prefill"),
+            {
+                "kvp_size": 2,
+                "dcp_size": 2,
+                "qcp_size": 1,
+                "disaggregation_mode": "prefill",
+            },
             "--decode-context-parallel-size > 1 requires --disaggregation-mode null or decode",
         ),
         (
-            dict(kvp_size=4, dcp_size=2, qcp_size=1, disaggregation_mode="decode"),
+            {
+                "kvp_size": 4,
+                "dcp_size": 2,
+                "qcp_size": 1,
+                "disaggregation_mode": "decode",
+            },
             "--decode-context-parallel-size must equal --kv-parallel-size",
         ),
         (
-            dict(kvp_size=1, dcp_size=2, qcp_size=1, disaggregation_mode="decode"),
+            {
+                "kvp_size": 1,
+                "dcp_size": 2,
+                "qcp_size": 1,
+                "disaggregation_mode": "decode",
+            },
             "--decode-context-parallel-size must equal --kv-parallel-size",
         ),
         (
-            dict(kvp_size=1, dcp_size=0, qcp_size=1, disaggregation_mode="decode"),
+            {
+                "kvp_size": 1,
+                "dcp_size": 0,
+                "qcp_size": 1,
+                "disaggregation_mode": "decode",
+            },
             "positive integer",
         ),
         (
-            dict(kvp_size=8, dcp_size=4, qcp_size=1, disaggregation_mode="null"),
+            {
+                "kvp_size": 8,
+                "dcp_size": 4,
+                "qcp_size": 1,
+                "disaggregation_mode": "null",
+            },
             "--decode-context-parallel-size must equal --kv-parallel-size",
         ),
         (
-            dict(kvp_size=1, dcp_size=2, qcp_size=1, disaggregation_mode="encode"),
+            {
+                "kvp_size": 1,
+                "dcp_size": 2,
+                "qcp_size": 1,
+                "disaggregation_mode": "encode",
+            },
             "--decode-context-parallel-size > 1 requires --disaggregation-mode null or decode",
         ),
         # The query shard is a prefill-role layout over sharded pages.
         (
-            dict(kvp_size=2, dcp_size=1, qcp_size=2, disaggregation_mode="decode"),
+            {
+                "kvp_size": 2,
+                "dcp_size": 1,
+                "qcp_size": 2,
+                "disaggregation_mode": "decode",
+            },
             "--query-context-parallel-size > 1 requires --disaggregation-mode prefill",
         ),
         (
-            dict(kvp_size=2, dcp_size=1, qcp_size=4, disaggregation_mode="prefill"),
+            {
+                "kvp_size": 2,
+                "dcp_size": 1,
+                "qcp_size": 4,
+                "disaggregation_mode": "prefill",
+            },
             "--query-context-parallel-size must equal --kv-parallel-size",
         ),
     ],
@@ -376,23 +431,23 @@ def _dsa_attn_config(**overrides):
         index_k_format="fp8_scaled",
         indexer_logits_dtype=torch.float32,
     )
-    kwargs = dict(
-        device="cuda",
-        dtype=torch.bfloat16,
-        kv_cache_dtype=torch.bfloat16,
-        kv_cache_quant_method="none",
-        kernel_page_size=64,
-        context_len=4096,
-        max_bs=4,
-        max_resident_requests=4,
-        kvp_size=2,
-        kvp_rank=0,
-        kvp_group=(0, 1),
-        qcp_size=2,
-        qcp_rank=0,
-        qcp_group=(0, 1),
-        components=(spec,),
-    )
+    kwargs = {
+        "device": "cuda",
+        "dtype": torch.bfloat16,
+        "kv_cache_dtype": torch.bfloat16,
+        "kv_cache_quant_method": "none",
+        "kernel_page_size": 64,
+        "context_len": 4096,
+        "max_bs": 4,
+        "max_resident_requests": 4,
+        "kvp_size": 2,
+        "kvp_rank": 0,
+        "kvp_group": (0, 1),
+        "qcp_size": 2,
+        "qcp_rank": 0,
+        "qcp_group": (0, 1),
+        "components": (spec,),
+    }
     kwargs.update(overrides)
     return AttnConfig(**kwargs)
 

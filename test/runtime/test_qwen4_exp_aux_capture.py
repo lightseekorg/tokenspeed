@@ -30,7 +30,7 @@ import torch.nn.functional as F
 from torch import nn
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -100,21 +100,21 @@ _DFLASH2_CONFIG = {
 
 
 def _text_config(num_layers: int, **overrides) -> Qwen4ExpTextConfig:
-    kwargs = dict(
-        vocab_size=64,
-        hidden_size=HIDDEN,
-        intermediate_size=2 * HIDDEN,
-        num_hidden_layers=num_layers,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=64,
-        layer_types=["linear_attention", "full_attention"] * (num_layers // 2),
-        ple_layer_ids=[],
-        hc_count=HC_COUNT,
-        hc_lowrank=LOWRANK,
-        rms_norm_eps=EPS,
-        num_experts=None,
-    )
+    kwargs = {
+        "vocab_size": 64,
+        "hidden_size": HIDDEN,
+        "intermediate_size": 2 * HIDDEN,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 64,
+        "layer_types": ["linear_attention", "full_attention"] * (num_layers // 2),
+        "ple_layer_ids": [],
+        "hc_count": HC_COUNT,
+        "hc_lowrank": LOWRANK,
+        "rms_norm_eps": EPS,
+        "num_experts": None,
+    }
     kwargs.update(overrides)
     return Qwen4ExpTextConfig(**kwargs)
 
@@ -338,7 +338,7 @@ def test_dflash_taps_are_the_next_layers_attention_input(with_sink: bool) -> Non
     assert hidden_states.shape == (5, HIDDEN)
     assert len(taps) == 3
     reference = _reference_attention_inputs(lm, embeds)
-    for tap, layer_id in zip(taps, (1, 4, 5)):
+    for tap, layer_id in zip(taps, (1, 4, 5), strict=True):
         assert tap.shape == (5, HIDDEN) and tap.dtype == DTYPE
         # Bit-identical to what the layer's mixer consumed ...
         assert torch.equal(tap, lm.model.layers[layer_id].mixer.inputs[-1])
@@ -349,7 +349,7 @@ def test_dflash_taps_are_the_next_layers_attention_input(with_sink: bool) -> Non
     if with_sink:
         # Handed over in ascending layer order, each as its layer produced it.
         assert [idx for idx, _ in sink.taps] == [0, 1, 2]
-        for (_, handed), tap in zip(sink.taps, taps):
+        for (_, handed), tap in zip(sink.taps, taps, strict=True):
             assert torch.equal(handed, tap)
 
 

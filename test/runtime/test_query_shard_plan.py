@@ -59,10 +59,14 @@ def test_row_payloads_survive_sharding_and_selected_row_gathers(size, lengths):
     # rows in rank order or span order.
     selected = torch.arange(total, dtype=torch.int64)[::2].flip(0)
     splits = [p.split_rows(selected) for p in plans]
-    selected_gather = torch.cat([x[s.local_ids] for x, s in zip(local, splits)])
+    selected_gather = torch.cat(
+        [x[s.local_ids] for x, s in zip(local, splits, strict=True)]
+    )
     sampled = torch.cumsum(torch.tensor(lengths, dtype=torch.int64), 0) - 1
-    sampled_gather = torch.cat([x[p.local_sampled_index] for x, p in zip(local, plans)])
-    for p, split in zip(plans, splits):
+    sampled_gather = torch.cat(
+        [x[p.local_sampled_index] for x, p in zip(local, plans, strict=True)]
+    )
+    for p, split in zip(plans, splits, strict=True):
         assert torch.equal(p.to_span_order(gathered), span)
         assert torch.equal(p.to_gather_order(span), gathered)
         assert torch.equal(selected_gather[split.to_rows_order], span[selected])
@@ -103,9 +107,12 @@ def test_successive_row_selections_keep_their_gather_order(size, device):
     ]
     # Keep the earlier results alive while the same plans split other rows.
     splits = [[p.split_rows(rows) for p in plans] for rows in selections]
-    for rows, selection_splits in zip(selections, splits):
+    for rows, selection_splits in zip(selections, splits, strict=True):
         gathered = torch.cat(
-            [shard[s.local_ids.to(device)] for shard, s in zip(local, selection_splits)]
+            [
+                shard[s.local_ids.to(device)]
+                for shard, s in zip(local, selection_splits, strict=True)
+            ]
         )
         for split in selection_splits:
             assert torch.equal(
@@ -120,7 +127,10 @@ def test_equal_segments_balance_causal_visible_key_work_per_request(size):
     lengths = [4 * size, 6 * size]
     prefix_lengths = [0, 101]
     costs = torch.cat(
-        [torch.arange(p + 1, p + n + 1) for p, n in zip(prefix_lengths, lengths)]
+        [
+            torch.arange(p + 1, p + n + 1)
+            for p, n in zip(prefix_lengths, lengths, strict=True)
+        ]
     )
     per_rank = []
     for rank in range(size):

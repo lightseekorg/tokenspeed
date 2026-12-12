@@ -34,18 +34,18 @@ _VOCAB = 64
 
 
 def _draft_config(**overrides) -> LlamaConfig:
-    values = dict(
-        vocab_size=_VOCAB,
-        hidden_size=_HIDDEN,
-        intermediate_size=_INTERMEDIATE,
-        num_hidden_layers=1,
-        num_attention_heads=4,
-        num_key_value_heads=4,
-        max_position_embeddings=256,
-        rms_norm_eps=1e-6,
-        tie_word_embeddings=False,
-        draft_vocab_size=_VOCAB,
-    )
+    values = {
+        "vocab_size": _VOCAB,
+        "hidden_size": _HIDDEN,
+        "intermediate_size": _INTERMEDIATE,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "max_position_embeddings": 256,
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": False,
+        "draft_vocab_size": _VOCAB,
+    }
     values.update(overrides)
     return LlamaConfig(**values)
 
@@ -135,7 +135,7 @@ def test_eagle3_attention_declares_full_visibility_and_no_storage(
     assert {layer.sliding_window_size for layer in paged_layers} == {-1}
     for layer in paged_layers:
         with pytest.raises(RuntimeError, match="no cache group bound"):
-            layer.group_id
+            _ = layer.group_id
 
 
 def test_sliding_window_draft_layer_rides_a_sliding_cache_group(
@@ -155,17 +155,17 @@ def test_sliding_window_draft_layer_rides_a_sliding_cache_group(
         cache_layer_types=("sliding_attention", "full_attention"),
         sliding_window_tokens=128,
     )
-    model_wide = dict(
-        device="cpu",
-        dtype=torch.bfloat16,
-        kv_cache_dtype=torch.bfloat16,
-        kv_cache_quant_method="none",
-        kv_cache_mxfp8=False,
-        kernel_page_size=64,
-        context_len=1024,
-        max_bs=2,
-        max_resident_requests=2,
-    )
+    model_wide = {
+        "device": "cpu",
+        "dtype": torch.bfloat16,
+        "kv_cache_dtype": torch.bfloat16,
+        "kv_cache_quant_method": "none",
+        "kv_cache_mxfp8": False,
+        "kernel_page_size": 64,
+        "context_len": 1024,
+        "max_bs": 2,
+        "max_resident_requests": 2,
+    }
     draft_attn_config = AttnConfig(
         components=(replace(target, cache_layer_types=("sliding_attention",)),),
         **model_wide,

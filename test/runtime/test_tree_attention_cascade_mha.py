@@ -32,23 +32,23 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
-from tokenspeed_kernel.ops.attention.tree import (  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
+from tokenspeed_kernel.ops.attention.tree import (
     tree_decode_query_dtype,
 )
 
-from tokenspeed.runtime.execution.drafter.eagle_harness.lanes import (  # noqa: E402
+from tokenspeed.runtime.execution.drafter.eagle_harness.lanes import (
     Eagle4TreeLanes,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.mha import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.mha import (
     MHAAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
     TreeDraftInputs,
     TreeVerifyInputs,
 )
-from tokenspeed.runtime.layers.attention.configs.base import AttnConfig  # noqa: E402
-from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E402
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 

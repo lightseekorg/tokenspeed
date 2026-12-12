@@ -100,16 +100,16 @@ def host_cache(request, io_backend):
             self.dst_pages = [[dst] * len(groups)]
 
     # Model-wide settings and scheduler limits shared by the families built here.
-    model_wide = dict(
-        device="cuda",
-        dtype=torch.bfloat16,
-        kv_cache_quant_method="none",
-        context_len=4096,
-        max_bs=2,
-        max_resident_requests=2,
-    )
-    recipe_args = dict(
-        server_args=SimpleNamespace(
+    model_wide = {
+        "device": "cuda",
+        "dtype": torch.bfloat16,
+        "kv_cache_quant_method": "none",
+        "context_len": 4096,
+        "max_bs": 2,
+        "max_resident_requests": 2,
+    }
+    recipe_args = {
+        "server_args": SimpleNamespace(
             kv_offload_config=None,
             max_total_tokens=None,
             chunked_prefill_size=1024,
@@ -118,11 +118,11 @@ def host_cache(request, io_backend):
             speculative_num_steps=0,
             speculative_num_draft_tokens=1,
         ),
-        cache_budget_bytes=0,
-        probe_batch_rows=None,
-        decode_input_tokens=1,
-        overlap_schedule_depth=0,
-    )
+        "cache_budget_bytes": 0,
+        "probe_batch_rows": None,
+        "decode_input_tokens": 1,
+        "overlap_schedule_depth": 0,
+    }
     family, group_id = request.param
     draft_family = None
     if family == "kimi_k3":
@@ -535,7 +535,7 @@ def test_a_gqa_draft_context_write_lands_after_its_tail_page_load(host_cache):
     torch.cuda.synchronize()
     assert [int(ack.op_id) for ack in cache.handle.poll_cache_results()] == [3]
     start = page * page_size
-    for rows, host, written in zip((k_rows, v_rows), host_rows, expected):
+    for rows, host, written in zip((k_rows, v_rows), host_rows, expected, strict=True):
         assert torch.equal(rows[start : start + hit].view(torch.uint8), host)
         assert torch.equal(rows[slots].view(torch.uint8), written)
 
@@ -743,7 +743,7 @@ def test_the_kv_short_conv_reads_its_checkpoint_after_the_load(host_cache):
     assert not cache.executor.load_stream.query()
     torch.cuda.synchronize()
     assert [int(ack.op_id) for ack in cache.handle.poll_cache_results()] == [3]
-    for rows, host in zip(seen, host_rows):
+    for rows, host in zip(seen, host_rows, strict=True):
         assert torch.equal(rows.view(torch.uint8), host)
 
 
@@ -787,7 +787,7 @@ def test_a_later_layer_reads_its_checkpoint_after_its_own_load(host_cache):
     seen = [buffer[page].clone() for buffer in pool.kvconv_checkpoint_buffers(layer)]
     assert not load_stream.query()
     torch.cuda.synchronize()
-    for rows, host in zip(seen, host_rows):
+    for rows, host in zip(seen, host_rows, strict=True):
         assert torch.equal(rows.view(torch.uint8), host)
 
 

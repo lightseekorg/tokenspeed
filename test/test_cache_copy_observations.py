@@ -438,7 +438,7 @@ def test_restore_observation_follows_owned_copies_and_slot_import(
     assert records[1]["l2_bytes"] == 12 and records[1]["pool_bytes"] == 16
     assert {
         k: records[0][k] for k in ("l2_rows", "l2_bytes", "pool_rows", "pool_bytes")
-    } == dict(l2_rows=1, l2_bytes=12, pool_rows=1, pool_bytes=16)
+    } == {"l2_rows": 1, "l2_bytes": 12, "pool_rows": 1, "pool_bytes": 16}
     assert (
         records[0]["slot_state_image_bytes"] == 16 and records[0]["admission_id"] == 17
     )

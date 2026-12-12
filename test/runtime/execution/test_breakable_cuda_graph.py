@@ -22,7 +22,7 @@ import pytest
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
@@ -42,7 +42,9 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (  # noqa: E402
     scrub_padding_tail,
     slice_to_real_tokens,
 )
-from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 
 @dataclasses.dataclass
@@ -198,11 +200,10 @@ class TestTupleBreakOutputs:
     @pytest.mark.parametrize("structure", ("tensor", "arity", "optional", "dtype"))
     def test_changed_tuple_output_contract_is_rejected(self, structure):
         cap, _, _ = self._capture(8, {}, None, False)
-        with active_forward(_TupleContext(8, 3.0, structure)):
-            with pytest.raises(
-                ValueError, match="Break output .*changed after capture"
-            ):
-                cap.replay(valid_rows=8)
+        with active_forward(_TupleContext(8, 3.0, structure)), pytest.raises(
+            ValueError, match="Break output .*changed after capture"
+        ):
+            cap.replay(valid_rows=8)
         torch.cuda.synchronize()
 
 
@@ -421,14 +422,10 @@ class TestBreakableCudaGraph:
     def test_nested_capture_rejected(self):
         with BreakableCapture(
             memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        ), pytest.raises(RuntimeError), BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
         ):
-            with pytest.raises((RuntimeError)):
-                with BreakableCapture(
-                    memory_saver_adapter=TorchMemorySaverAdapter.create(
-                        False, device="cuda"
-                    )
-                ):
-                    pass
+            pass
 
     def test_scrub_padding_tail(self):
         # Zeros [num_real:] in place across tensors; skips None; no-op when unpadded.
@@ -772,9 +769,8 @@ class TestBreakPointAndAmbientCtx:
         cap = BreakableCapture(
             memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
         )
-        with active_forward(dummy):
-            with cap:
-                captured = outer()
+        with active_forward(dummy), cap:
+            captured = outer()
         # 1 break => 2 graph segments + 1 eager break.
         assert (cap.num_segments) == (3)
 
@@ -819,9 +815,8 @@ class TestBreakPointAndAmbientCtx:
         cap = BreakableCapture(
             memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
         )
-        with active_forward(dummy):
-            with cap:
-                captured = outer()
+        with active_forward(dummy), cap:
+            captured = outer()
         new_x = torch.randn(8, self.d, device=self.dev, dtype=self.dtype)
         self.x_static.copy_(new_x)
         with active_forward(live):
@@ -862,9 +857,8 @@ class TestBreakPointAndAmbientCtx:
         cap = BreakableCapture(
             memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
         )
-        with active_forward(dummy):
-            with cap:
-                captured = outer()
+        with active_forward(dummy), cap:
+            captured = outer()
 
         new_x = torch.randn(8, self.d, device=self.dev, dtype=self.dtype)
         self.x_static.copy_(new_x)
@@ -928,7 +922,7 @@ class TestBreakPointAndAmbientCtx:
 
             @break_point
             def outer(self, x):  # broader override break
-                return self.inner(x) @ self_w1  # noqa: F821
+                return self.inner(x) @ self_w1
 
         self_w1 = self.w1
         m = M()
@@ -1023,13 +1017,17 @@ class TestEagerPaddedForward:
 
     def test_rejects_rows_outside_the_padding_and_nesting(self):
         for valid_rows in (0, 9):
-            with pytest.raises(ValueError, match="outside"):
-                with eager_padded_forward(valid_rows, 8):
-                    pass
+            with (
+                pytest.raises(ValueError, match="outside"),
+                eager_padded_forward(valid_rows, 8),
+            ):
+                pass
         with eager_padded_forward(4, 8):
-            with pytest.raises(RuntimeError, match="cannot nest"):
-                with eager_padded_forward(4, 8):
-                    pass
+            with (
+                pytest.raises(RuntimeError, match="cannot nest"),
+                eager_padded_forward(4, 8),
+            ):
+                pass
             assert current_valid_rows() == 4
 
     def test_a_failed_forward_leaves_breaks_direct_calls(self):
@@ -1041,9 +1039,11 @@ class TestEagerPaddedForward:
         def identity(x):
             return x
 
-        with pytest.raises(RuntimeError, match="break failed"):
-            with eager_padded_forward(2, 4):
-                failing(torch.zeros(4, 1))
+        with (
+            pytest.raises(RuntimeError, match="break failed"),
+            eager_padded_forward(2, 4),
+        ):
+            failing(torch.zeros(4, 1))
         assert current_valid_rows() is None
         x = torch.ones(3, 1)
         assert identity(x) is x
@@ -1057,12 +1057,12 @@ class TestPrefillTokenBuckets:
 
     @staticmethod
     def _cfg(**overrides):
-        base = dict(
-            prefill_graph_max_tokens=2048,
-            disable_prefill_graph=False,
-            chunked_prefill_size=2048,
-            prefill_graph_capture_sizes=None,
-        )
+        base = {
+            "prefill_graph_max_tokens": 2048,
+            "disable_prefill_graph": False,
+            "chunked_prefill_size": 2048,
+            "prefill_graph_capture_sizes": None,
+        }
         base.update(overrides)
         return SimpleNamespace(**base)
 
@@ -1104,8 +1104,8 @@ class TestPrefillTokenBuckets:
             )
             assert (buckets[-1]) == (max_tokens)
             assert (buckets) == (sorted(set(buckets)))
-            gaps = [b2 - b1 for b1, b2 in zip(buckets, buckets[1:])]
-            for b1, g in zip(buckets, gaps):
+            gaps = [b2 - b1 for b1, b2 in zip(buckets, buckets[1:], strict=False)]
+            for b1, g in zip(buckets, gaps, strict=False):
                 _pytest_a_10 = g
                 _pytest_b_11 = 512
                 _pytest_msg_12 = f"cap violated at {b1}"
@@ -1133,13 +1133,13 @@ class TestPrefillGraphMaxTokensResolution:
 
     @staticmethod
     def _args(**overrides):
-        base = dict(
-            disaggregation_mode="null",
-            prefill_graph_max_tokens=None,
-            chunked_prefill_size=8192,
-            max_total_tokens=None,
-            all2all_backend="none",
-        )
+        base = {
+            "disaggregation_mode": "null",
+            "prefill_graph_max_tokens": None,
+            "chunked_prefill_size": 8192,
+            "max_total_tokens": None,
+            "all2all_backend": "none",
+        }
         base.update(overrides)
         return SimpleNamespace(**base)
 

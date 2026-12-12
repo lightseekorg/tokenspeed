@@ -452,7 +452,9 @@ def prepare_extend(
     ib.extend_seq_lens_buf[:bs].copy_(torch.tensor(lengths, device=device))
     ib.extend_prefix_lens_buf[:bs].copy_(torch.tensor(prefixes, device=device))
     ib.seq_lens_buf[:bs].copy_(
-        torch.tensor([p + n for p, n in zip(prefixes, lengths)], device=device)
+        torch.tensor(
+            [p + n for p, n in zip(prefixes, lengths, strict=True)], device=device
+        )
     )
     ib.req_pool_indices_buf[:bs].copy_(torch.arange(bs, device=device))
     if ids is None:
