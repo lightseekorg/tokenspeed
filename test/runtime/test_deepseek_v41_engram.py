@@ -189,7 +189,7 @@ _SHARDED_MMAP = EngramHostAlloc("sharded", "mmap", "writer")
 def _graph_capture(
     graph: torch.cuda.CUDAGraph, stream: torch.cuda.Stream | None = None
 ):
-    # A dead host table's finalizer (cudaHostUnregister) would invalidate the capture.
+    """Collect first, so no finalizer (cudaHostUnregister) runs mid-capture."""
     gc.collect()
     with torch.cuda.graph(graph, stream=stream):
         yield
