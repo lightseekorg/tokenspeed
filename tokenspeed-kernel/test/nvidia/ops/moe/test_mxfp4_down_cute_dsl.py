@@ -167,7 +167,7 @@ def test_down_matches_trtllm_fc2_bitwise(
     routes = [_routes(n, n, num_experts=num_experts) for n in (9, 16, 40, 64)]
     with torch.no_grad():
         for route in routes:
-            names = _launched(lambda route=route: _apply(w, *route))
+            names = _launched(lambda: _apply(w, *route))
             assert any("Mxfp4DownKernel" in name for name in names), names
         down = []
         for route in routes:
@@ -235,7 +235,8 @@ def test_down_runs_kimi_k3_decode_rows(monkeypatch) -> None:
     # Its decode graph widths at an 8-token verify window, from 72 rows up.
     for rows in (72, 128, 192, 256, 384, 512):
         with torch.no_grad():
-            names = _launched(lambda route=routes(rows): _apply(w, *route))
+            route = routes(rows)
+            names = _launched(lambda: _apply(w, *route))
         assert any("Mxfp4DownKernel" in name for name in names), (rows, names)
 
 
@@ -542,9 +543,7 @@ def test_gemm_configs_follow_flashinfer_tactic(registry, monkeypatch) -> None:
         )
         # The fused call launches exactly the two configs the lookup names.
         with torch.no_grad():
-            names = _launched(
-                lambda x=x, ids=ids, weights=weights: _apply(w, x, ids, weights)
-            )
+            names = _launched(lambda: _apply(w, x, ids, weights))
         for config in (configs.fc1_config, configs.fc2_config):
             name = gemm_config_name(config, device)
             assert any(name in launched for launched in names), (name, names)
