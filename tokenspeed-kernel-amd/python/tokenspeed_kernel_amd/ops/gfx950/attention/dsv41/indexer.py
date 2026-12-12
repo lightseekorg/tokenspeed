@@ -2490,6 +2490,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     WINDOWED: gl.constexpr,  # only rows starting in the window (not SPLIT)
     PACKED: gl.constexpr,  # logits is a flat window, row q at its start / UNIT
     UNIT: gl.constexpr,
+    ORDERED: gl.constexpr,  # candidate blocks are listed in ascending order
 ):
     """:func:`select_program` for program ``gl.program_id(0)``.
 
@@ -2506,7 +2507,7 @@ def gluon_dsv41_index_topk_select_gfx950(
         if PACKED:
             row = logits + start // UNIT
     if run:
-        _select_entry(pid, row, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC)  # fmt: skip
+        _select_entry(pid, row, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC, ORDERED)  # fmt: skip
 
 
 @gluon.jit
@@ -2562,7 +2563,7 @@ def _select_regs_flags(key, threshold):
 
 
 @gluon.jit
-def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, NUM_WARPS: gl.constexpr):  # fmt: skip
+def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, NUM_WARPS: gl.constexpr, ORDERED: gl.constexpr):  # fmt: skip
     """:func:`select_program`'s selection for a row of at most
     NUM_WARPS * 64 * _REG_PER live columns, from registers.
 
@@ -2601,21 +2602,17 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
     # prefix is the take-th largest key; the first keep of its ties are picked.
     # Picks go in column order: lanes in order, a lane's columns in order. A
     # column's flags (1 above prefix, 1 << 16 a live tie) are kept as int32 and
-    # the key dropped; a lane's running sums of them (at most PER each) pack
-    # both counts, and the lanes' totals are scanned apart.
+    # the key dropped; running sums of them pack both counts.
     flags = _select_regs_flags(key, prefix)
     inclusive = gl.cumsum(gl.convert_layout(gl.reshape(flags, [LANES, PER]), L2), 1)
+    # A row's totals of both counts stay below 2**16 (at most 16,384 columns),
+    # so one scan over the lanes' packed totals serves both.
     lane_total = gl.convert_layout(gl.max(inclusive, 1), LB)
-    lane_above = lane_total & 0xFFFF
-    lane_ties = lane_total >> 16
-    above_lanes = gl.convert_layout(
-        gl.cumsum(lane_above, 0) - lane_above, gl.SliceLayout(1, L2)
-    )
-    ties_lanes = gl.convert_layout(
-        gl.cumsum(lane_ties, 0) - lane_ties, gl.SliceLayout(1, L2)
+    lanes_before = gl.convert_layout(
+        gl.cumsum(lane_total, 0) - lane_total, gl.SliceLayout(1, L2)
     )
     before = gl.convert_layout(
-        gl.reshape(inclusive + (above_lanes | (ties_lanes << 16))[:, None], [BLOCK]), L
+        gl.reshape(inclusive + lanes_before[:, None], [BLOCK]), L
     ) - flags  # fmt: skip
     ties_before = before >> 16
     slot = (before & 0xFFFF) + gl.minimum(ties_before, keep)
@@ -2631,7 +2628,12 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
     taken = i < count
     c = table.slice(0, TOPK).load(LI)
     out = row_out + pid * out_stride
-    if HAS_CANDIDATES:
+    if HAS_CANDIDATES and ORDERED:
+        # Ascending candidate blocks keep the ids in column order.
+        block = gl.load(candidates + pid * cand_stride + c // 8, mask=taken, other=-1)
+        ids = (block * 8 + c % 8).to(gl.int32)
+        gl.store(out + i, gl.where(taken, ids, -1), mask=i < topk)
+    elif HAS_CANDIDATES:
         block = gl.load(candidates + pid * cand_stride + c // 8, mask=taken, other=-1)
         ids = (block * 8 + c % 8).to(gl.int32)
         # Ids of candidate blocks listed out of order are sorted by rank: an id
@@ -2666,7 +2668,7 @@ def _select_regs(pid, row, width, take, candidates, cand_stride, row_out, out_st
 
 
 @gluon.jit
-def _select_entry(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_LIMITS: gl.constexpr, HAS_IDS: gl.constexpr, SPLIT: gl.constexpr, RADIX_BITS: gl.constexpr, NUM_WARPS: gl.constexpr, REGION: gl.constexpr, SEGMENT: gl.constexpr, VEC: gl.constexpr):  # fmt: skip
+def _select_entry(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK: gl.constexpr, HAS_CANDIDATES: gl.constexpr, HAS_LIMITS: gl.constexpr, HAS_IDS: gl.constexpr, SPLIT: gl.constexpr, RADIX_BITS: gl.constexpr, NUM_WARPS: gl.constexpr, REGION: gl.constexpr, SEGMENT: gl.constexpr, VEC: gl.constexpr, ORDERED: gl.constexpr):  # fmt: skip
     if HAS_IDS or SPLIT:
         _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC)  # fmt: skip
     else:
@@ -2676,7 +2678,7 @@ def _select_entry(pid, logits, candidates, row_limits, row_out, row_lens, logits
             live = gl.minimum(width.to(gl.int64), gl.maximum(limit, 0)).to(gl.int32)
         # A row that fits the lanes' registers is selected from them.
         if VEC & (NUM_WARPS == 16) & (live <= NUM_WARPS * 64 * _REG_PER):
-            _select_regs(pid, logits + pid * logits_stride, live, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, TOPK, HAS_CANDIDATES, NUM_WARPS)  # fmt: skip
+            _select_regs(pid, logits + pid * logits_stride, live, take, candidates, cand_stride, row_out, out_stride, row_lens, topk, TOPK, HAS_CANDIDATES, NUM_WARPS, ORDERED)  # fmt: skip
         else:
             _select_program_call(pid, logits, candidates, row_limits, row_out, row_lens, logits_stride, cand_stride, out_stride, row_limits_stride, width, topk, take, ids, ids_stride, chunk_width, row_chunks, TOPK, HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT, RADIX_BITS, NUM_WARPS, REGION, SEGMENT, VEC)  # fmt: skip
 
@@ -3143,6 +3145,7 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
     take=None,
     window=None,
     unit=1,
+    ordered=False,
 ):
     """Select CSA2 rows from scored logits, position-sorted.
 
@@ -3166,6 +3169,8 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
             row q's columns at its packed start / ``unit``, at most
             ``window.width // unit`` of them.
         unit: Packed elements a column stands for (8 for block maxima).
+        ordered: Whether each row's candidate blocks are in ascending order
+            (the ids then need no sort).
 
     Returns:
         None.
@@ -3208,7 +3213,7 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
     if chunks == 1:
         _launch_select(
             logits, candidates, live_widths, row_out, row_lens, topk, take, None, 1, 0,
-            width, window, unit,
+            width, window, unit, ordered,
         )  # fmt: skip
         return
     # Split: each chunk's top-take (chunk-local columns), then the top-take of
@@ -3285,6 +3290,7 @@ def _launch_select(
     width,
     window=None,
     unit=1,
+    ordered=False,
 ):
     queries = row_out.shape[0] // chunks
     # Candidate rows (16384 columns, already their own binary) and many rows
@@ -3329,6 +3335,7 @@ def _launch_select(
         WINDOWED=window is not None,
         PACKED=logits.dim() == 1,
         UNIT=unit,
+        ORDERED=ordered,
         num_warps=warps,
     )
 

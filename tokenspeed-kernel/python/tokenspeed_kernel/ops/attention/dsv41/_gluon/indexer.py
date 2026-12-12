@@ -392,6 +392,7 @@ def _score_select_packed(
                     PACKED=True,
                     num_warps=4,
                 )
+                # The block select lists the blocks in ascending order.
                 select_rows(
                     compact,
                     blocks,
@@ -400,6 +401,7 @@ def _score_select_packed(
                     row_out[start:end],
                     row_lens[start:end],
                     window=packed,
+                    ordered=True,
                 )
             else:
                 select_rows(
@@ -773,6 +775,8 @@ def run_dsv41_csa2_index_topk(
                         PACKED=False,
                         num_warps=4,
                     )
+                    # The block select lists the blocks in ascending order
+                    # (rows within blocks are gfx950 only).
                     select_rows(
                         compact,
                         blocks,
@@ -780,6 +784,7 @@ def run_dsv41_csa2_index_topk(
                         int(topk),
                         row_out[output_begin:output_end],
                         row_lens[output_begin:output_end],
+                        ordered=True,
                     )
     if slots is not None:
         # One pass over every selected row writes the caller's slots directly.
@@ -856,14 +861,28 @@ def launch_gfx1250_logits(
 
 
 def select_rows_gfx950(
-    logits, candidates, live_widths, topk, row_out, row_lens, window=None
+    logits,
+    candidates,
+    live_widths,
+    topk,
+    row_out,
+    row_lens,
+    window=None,
+    ordered=False,
 ):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_index_topk_select_gfx950,
     )
 
     launch_gluon_dsv41_index_topk_select_gfx950(
-        logits, candidates, live_widths, topk, row_out, row_lens, window=window
+        logits,
+        candidates,
+        live_widths,
+        topk,
+        row_out,
+        row_lens,
+        window=window,
+        ordered=ordered,
     )
 
 
