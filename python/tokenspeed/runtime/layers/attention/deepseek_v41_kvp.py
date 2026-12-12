@@ -20,6 +20,8 @@
 
 """Byte-preserving, request-bounded V4.1 KVP history materialization."""
 
+from collections import OrderedDict
+
 import torch
 
 from tokenspeed.runtime.distributed.comm_ops import all_reduce
@@ -127,3 +129,60 @@ def gather_decode_history(
     result = cache.new_zeros((table.numel() + 1, 64, cache.shape[-1]))
     result[1:].copy_(pages)
     return result
+
+
+def index_history_reuse_bytes(context_len: int, row_bytes: int) -> int:
+    """Bound retained packed history by one uncompressed maximum-length request."""
+    return ((context_len + 63) // 64 + 1) * 64 * row_bytes
+
+
+class PrefillIndexHistoryCache:
+    """Forward-scoped packed history, with rank-independent bounded eviction.
+
+    The caller clears on metadata changes, writes and forward boundaries.
+    Keys use canonical request history, never local query counts. Every rank
+    must visit the same sequence of distinct keys, including empty-query ranks;
+    consecutive repeats from local scoring windows are permitted.
+    """
+
+    def __init__(self, budget_bytes: int):
+        if budget_bytes <= 0:
+            raise ValueError("Indexer history budget must be positive")
+        self.budget_bytes = budget_bytes
+        self.retained_bytes = 0
+        self._entries: OrderedDict[tuple[int, int, int], torch.Tensor] = OrderedDict()
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self.retained_bytes = 0
+
+    def gather(
+        self,
+        cache: torch.Tensor,
+        table: torch.Tensor,
+        table_cpu: torch.Tensor,
+        *,
+        owner: int,
+        request: int,
+        rows: int,
+        placement: CachePlacement,
+    ) -> torch.Tensor:
+        key = (owner, request, rows)
+        if key in self._entries:
+            self._entries.move_to_end(key)
+            return self._entries[key]
+        size = index_history_reuse_bytes(rows, cache.shape[-1])
+        # A legal request always fits. Falling back on individual ranks could
+        # make repeated scoring windows issue unmatched collectives.
+        if size > self.budget_bytes:
+            raise ValueError("Indexer history exceeds the reserved workspace")
+        while self.retained_bytes + size > self.budget_bytes:
+            _, expired = self._entries.popitem(last=False)
+            self.retained_bytes -= expired.numel() * expired.element_size()
+            del expired
+        result = gather_paged_history(
+            cache, table, table_cpu, rows=rows, placement=placement
+        )
+        self._entries[key] = result
+        self.retained_bytes += size
+        return result

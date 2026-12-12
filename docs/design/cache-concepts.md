@@ -4193,3 +4193,26 @@ row counts and payload bytes. Unsupported timing devices report no duration.
 These observations do not alter admission or retention. Full planning-attempt,
 cleaning and dependency-mutation profile spans include failed attempts; the
 committed-plan time counter alone is not total cache or scheduler CPU time.
+
+### V4.1 prefill Indexer packed-history scratch
+
+KVP Indexer history materialization may retain its packed result within one
+model forward. This is disposable execution scratch, not a prefix-cache entry
+or request state: LCM pages remain authoritative and no scratch survives a
+forward boundary or retraction. The backend clears it on pool publication,
+metadata replacement, global writes, and forward begin/end. Standalone stages
+clear it before use as well.
+
+Reuse keys are canonical owner, request index and history row count. Query
+counts and scoring-window counts are deliberately absent: ranks with no local
+queries still visit the request and participate in its first gather. Repeated
+local scoring windows reuse the same packed bytes, including page-local scales
+and the zero null page. Reindex can reuse K but still computes its own scores.
+Decode keeps its existing fixed-shape materialization and local-index paths.
+
+Retention is bounded by the packed size of one maximum-context ratio-1 history,
+charged separately to prefill KVP workspace. Eviction uses the common sequence
+of canonical request keys, with consecutive duplicate visits permitted across
+ranks. Requests larger than the reservation fail rather than silently taking
+rank-dependent fallback collectives. This requires identical owner/request
+traversal and cache invalidation on all members of the KVP group.

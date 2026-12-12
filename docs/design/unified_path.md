@@ -2591,8 +2591,11 @@ chunk on every rank, the executor builds a `QueryShardPlan` from the request
 lengths (`execution/query_shard.py`) and puts it on
 `ForwardContext.query_shard`. The shard is zigzag per request: every
 request's new rows are cut into `2N` near-equal segments and rank `r` takes
-segments `r` and `2N - 1 - r` of every request, so every rank holds an early
-and a late part of sufficiently long requests — under causal attention the
+segments `s` and `2N - 1 - s`, where `s = (r - i) % N` for request
+`i`. Rotating the owners spreads retained CED tails across ranks without a
+boundary exchange. A single request retains the original ownership. Every rank
+still holds an early and a late part of sufficiently long requests — under
+causal attention the
 two approximately balance. Short requests can leave ranks empty; those ranks
 still join every history collective.
 A contiguous split of the chunk would hand whole requests to single ranks

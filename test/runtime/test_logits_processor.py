@@ -1713,8 +1713,8 @@ def test_a_sharded_forward_gathers_the_planned_rows_then_the_sampled_rows(
         ),
         "sampled": torch.cat([p.local_row_ids[p.local_sampled_index] for p in plans]),
     }
-    assert in_gather_order["planned"].tolist() == [0, 4, 5, 1, 6, 2, 7]
-    assert in_gather_order["sampled"].tolist() == [4, 3, 9]
+    assert in_gather_order["planned"].tolist() == [0, 7, 1, 4, 2, 5, 6]
+    assert in_gather_order["sampled"].tolist() == [4, 9, 3]
     # The unsharded chunk loop (two rows per chunk, plan order): CPU GEMMs
     # round by shape, so the reference runs the same chunks.
     reference = torch.cat(
@@ -1752,7 +1752,7 @@ def test_a_sharded_forward_gathers_the_planned_rows_then_the_sampled_rows(
         )
         proc = _sharded_processor(monkeypatch, 4, rank)
         split = plan.split_rows(plan_rows)
-        assert split.rows_per_rank == (3, 2, 2, 0)
+        assert split.rows_per_rank == (2, 2, 2, 1)
         md = LogitsMetadata(
             forward_mode=ForwardMode.EXTEND,
             capture_hidden_mode=CaptureHiddenMode.FULL,
@@ -1773,12 +1773,11 @@ def test_a_sharded_forward_gathers_the_planned_rows_then_the_sampled_rows(
             input_ids=None, hidden_states=shard, lm_head=lm_head, logits_metadata=md
         )
         assert out.hidden_states is shard  # FULL capture: the shard's own rows
-        # The planned rows leave before the sampled rows; rank 3 contributes
-        # no planned row and still joins.
+        # The planned rows leave before the sampled rows.
         assert [g[1] for g in gathers[2 * rank :]] == ["planned", "sampled"]
-        assert gathers[2 * rank][2] == [3, 2, 2, 0]
+        assert gathers[2 * rank][2] == [2, 2, 2, 1]
         assert gathers[2 * rank + 1][2] == list(plan.sampled_rows_per_rank)
-        assert list(plan.sampled_rows_per_rank) == [1, 0, 0, 2]
+        assert list(plan.sampled_rows_per_rank) == [0, 2, 0, 1]
         # Every rank ends with the whole plan's logprobs and the batch's logits.
         torch.testing.assert_close(out.input_token_logprobs, reference, rtol=0, atol=0)
         torch.testing.assert_close(
@@ -1800,8 +1799,8 @@ def test_a_last_capture_under_a_shard_is_the_gathered_sampled_rows(monkeypatch, 
     from tokenspeed.runtime.execution.forward_batch_info import CaptureHiddenMode
     from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 
-    # Rows 0..9, one per zigzag segment; sampled rows 3 and 9 on rank 3, 4 on
-    # rank 0.
+    # Rows 0..9, one per rotated zigzag segment; sampled rows 4 and 9 on
+    # rank 1, 3 on rank 3.
     lengths = [4, 1, 5]
     total = sum(lengths)
     gather_ids = torch.cumsum(torch.tensor(lengths), 0) - 1
@@ -1813,16 +1812,16 @@ def test_a_last_capture_under_a_shard_is_the_gathered_sampled_rows(monkeypatch, 
     current: dict[str, QueryShardPlan] = {}
 
     def fake_gather(tensor, group, counts):
-        assert group == (0, 1, 2, 3) and list(counts) == [1, 0, 0, 2]
+        assert group == (0, 1, 2, 3) and list(counts) == [0, 2, 0, 1]
         # The final rows are gathered first, then each tap in order; this
         # rank contributes its sampled rows of that source, and the collective
-        # hands back every rank's, rank by rank (rows 4, 3, 9).
+        # hands back every rank's, rank by rank (rows 4, 9, 3).
         source = (hidden, *aux)[len(gathered)]
         plan = current["plan"]
         local = source[plan.local_row_ids][plan.local_sampled_index]
         assert torch.equal(tensor, local)
         gathered.append(tensor)
-        return source[torch.tensor([4, 3, 9])]
+        return source[torch.tensor([4, 9, 3])]
 
     monkeypatch.setattr(comm_manager_module, "token_all_gather_rows", fake_gather)
 

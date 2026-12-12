@@ -49,6 +49,9 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     v41_layer_mapping,
     v41_table_widths,
 )
+from tokenspeed.runtime.layers.attention.deepseek_v41_kvp import (
+    index_history_reuse_bytes,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecipe
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheFieldSpec,
@@ -476,6 +479,10 @@ class DeepseekV41Recipe(CacheRecipe):
             kvp_history = history_rows * (
                 4 * max(rows.global_row_bytes, rows.index_row_bytes) + 64
             )
+            if prefills:
+                kvp_history += index_history_reuse_bytes(
+                    self.attn_config.context_len, rows.index_row_bytes
+                )
         return (
             kvp_history
             + metadata

@@ -134,9 +134,9 @@ def test_executor_stages_a_shards_rows_of_the_plan(monkeypatch):
     group."""
     from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 
-    # Two requests of 4 and 6 rows over four ranks, one row per zigzag
-    # segment: rank 0 holds rows 0, 4, rank 1 rows 1, 5, rank 2 rows 2, 6, 9,
-    # rank 3 rows 3, 7, 8. The plan wants rows 1..3 of the first request and
+    # Two requests of 4 and 6 rows over four ranks, rotated by request index:
+    # rank 0 holds rows 0, 7, 8, rank 1 rows 1, 4, rank 2 rows 2, 5,
+    # rank 3 rows 3, 6, 9. The plan wants rows 1..3 of the first request and
     # rows 4..7 of the second.
     shifted = list(range(100, 110))
     shifted[6] = 999  # out of vocab: flags slot 1 on every rank
@@ -152,18 +152,18 @@ def test_executor_stages_a_shards_rows_of_the_plan(monkeypatch):
         staged = executor._input_logprob_rows(plan, 2, 10, shard)
         plans[rank] = staged
         assert staged.rows_per_rank == (1, 2, 2, 2)
-        # The gather returns rows 4, 1, 5, 2, 6, 3, 7 (rank by rank).
-        assert staged.gathered_to_rows.tolist() == [1, 3, 5, 0, 2, 4, 6]
+        # The gather returns rows 7, 1, 4, 2, 5, 3, 6 (rank by rank).
+        assert staged.gathered_to_rows.tolist() == [1, 3, 5, 2, 4, 6, 0]
         assert staged.num_input_rows == shard.local_rows
         assert staged.num_result_rows == 7
         assert staged.slots.tolist() == [0, 0, 0, 1, 1, 1, 1]
         # The flagged row's target is clamped; every rank holds every target.
         assert staged.targets.tolist() == [101, 102, 103, 104, 105, 199, 107]
         assert executor.nan_guard.flags.tolist() == [0, 1, 0, 0]
-    assert plans[0].rows.tolist() == [1]  # row 4, rank 0's second row
-    assert plans[1].rows.tolist() == [0, 1]  # rows 1, 5
-    assert plans[2].rows.tolist() == [0, 1]  # rows 2, 6
-    assert plans[3].rows.tolist() == [0, 1]  # rows 3, 7
+    assert plans[0].rows.tolist() == [1]  # row 7, rank 0's second row
+    assert plans[1].rows.tolist() == [0, 1]  # rows 1, 4
+    assert plans[2].rows.tolist() == [0, 1]  # rows 2, 5
+    assert plans[3].rows.tolist() == [0, 1]  # rows 3, 6
 
 
 def test_nan_guard_flags_the_slot_of_a_non_finite_prompt_logprob():
