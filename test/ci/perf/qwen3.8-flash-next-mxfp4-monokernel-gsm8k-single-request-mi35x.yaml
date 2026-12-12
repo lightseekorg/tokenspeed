@@ -28,7 +28,7 @@ model_sources:
   - python/tokenspeed/runtime/models/qwen4_exp_monokernel.py
 runner:
   labels:
-    - amd-mi355-1gpu
+    - amd-mi35x-1gpu-test
 env:
   CI: "true"
 install:

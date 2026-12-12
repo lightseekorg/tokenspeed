@@ -13,7 +13,7 @@ model_sources:
   - python/tokenspeed/runtime/models/muse_spark_vision.py
 runner:
   labels:
-    - amd-mi35x-8gpu-test
+    - amd-mi355-8gpu
 env:
   CI: "true"
 install:
