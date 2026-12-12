@@ -2584,7 +2584,7 @@ def launch_gluon_mm_a16w16_column_shard_gfx950(
     return out
 
 
-_GROUPED_M_BUCKETS = (4, 8, 16, 32, 64, 128)
+_GROUPED_M_BUCKETS = (4, 8, 16, 32, 64, 128, 192, 256, 384, 512, 768)
 # Grouped decode GEMMs keyed by (groups, N, K), then M bucket; same tuple
 # layout as _DECODE_CONFIGS. Swept under graph replay on MI350X.
 _GROUPED_DECODE_CONFIGS: dict[
@@ -2598,6 +2598,13 @@ _GROUPED_DECODE_CONFIGS: dict[
         32: (32, 32, 512, 2, 2, 2, 4, 1),
         64: (32, 32, 512, 2, 2, 2, 2, 8),
         128: (32, 32, 64, 2, 2, 3, 4, 8),
+        # Decode verify rows of 22-128 requests; swept on MI355X with the
+        # quantizing epilogue against einsum + copy + quantize (21-33 us).
+        192: (32, 64, 64, 2, 2, 3, 4, 8),
+        256: (64, 64, 64, 2, 2, 3, 4, 8),
+        384: (64, 64, 64, 2, 2, 3, 4, 8),
+        512: (64, 64, 64, 2, 2, 3, 2, 1),
+        768: (64, 64, 64, 2, 2, 3, 2, 1),
     },
     # Absorbed MLA q_nope [M, 12, 128] against K-major w_kc: a 512-wide latent per head.
     (12, 512, 128): {

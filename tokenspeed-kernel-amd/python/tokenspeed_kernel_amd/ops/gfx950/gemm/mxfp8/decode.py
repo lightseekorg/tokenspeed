@@ -282,6 +282,15 @@ def _mma_tile(
     return acc
 
 
+@gluon.jit
+def _swiglu_weight_rows(n_tile, cols, BLOCK_N: gl.constexpr, INTER: gl.constexpr):
+    """Weight rows of a SwiGLU tile's columns: each 64 columns hold 32 gate
+    rows, then the matching 32 up rows (``INTER`` rows later)."""
+    w = cols % 64
+    act = n_tile * (BLOCK_N // 2) + (cols // 64) * 32 + w % 32
+    return act + INTER * (w // 32)
+
+
 # M follows the batch; without do_not_specialize its value-1 and
 # divisible-by-16 classes would each compile another binary.
 @gluon.jit(launch_metadata=_mxfp8_decode_launch_metadata, do_not_specialize=("M",))
@@ -313,6 +322,14 @@ def gluon_mm_mxfp8_decode_gfx950(
     NUM_XCDS: gl.constexpr,
     FP32_SCALES: gl.constexpr,
     ALIGNED_VALUES: gl.constexpr,
+    q_ptr,
+    qs_ptr,
+    stride_qm,
+    stride_qsm,
+    SWIGLU: gl.constexpr,
+    INTER: gl.constexpr,
+    HAS_LIMIT: gl.constexpr,
+    LIMIT: gl.constexpr,
 ):
     """Multi-buffered FP8 GEMM for decode-sized ``M``.
 
@@ -328,6 +345,13 @@ def gluon_mm_mxfp8_decode_gfx950(
     tile's arrival counter; the last arriving split sums all partials in split
     order (deterministic), writes C, and resets the counter for the next
     launch.
+
+    With ``SWIGLU`` the weight is ``[gate | up]`` (``2 INTER`` rows) and every
+    64 tile columns pair 32 gate rows with their up rows. The epilogue rounds
+    the products to BF16 as C, applies ``silu(gate) * up`` (gate at most
+    ``LIMIT``, up within it), rounds to BF16, and stores the group-32 E4M3
+    codes ``[M, INTER]`` and UE8M0 exponents ``[M, INTER / 32]`` instead of C,
+    as ``silu_and_mul_quantize_fp8_group32`` would.
     """
     gl.static_assert(NUM_BUFFERS >= 2)
     gl.static_assert(BLOCK_K % 128 == 0)
@@ -391,7 +415,10 @@ def gluon_mm_mxfp8_decode_gfx950(
 
     offs_bn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, gload_b))
     b_k_offs = gl.arange(0, BLOCK_K, gl.SliceLayout(1, gload_b))
-    b_rows = gl.minimum(pid_n * BLOCK_N + offs_bn, N - 1)
+    if SWIGLU:
+        b_rows = _swiglu_weight_rows(pid_n, offs_bn, BLOCK_N, INTER)
+    else:
+        b_rows = gl.minimum(pid_n * BLOCK_N + offs_bn, N - 1)
     b_offsets = b_rows[None, :] * stride_bn + (k_begin + b_k_offs)[:, None]
     if ALIGNED_VALUES:
         b_offsets = gl.max_contiguous(gl.multiple_of(b_offsets, [16, 1]), [16, 1])
@@ -400,7 +427,12 @@ def gluon_mm_mxfp8_decode_gfx950(
         b_k_offs = b_k_offs + k_begin
 
     as_rows = gl.minimum(pid_m * BLOCK_M + gl.arange(0, BLOCK_M, row_layout), M - 1)
-    bs_rows = gl.minimum(pid_n * BLOCK_N + gl.arange(0, BLOCK_N, col_layout), N - 1)
+    if SWIGLU:
+        bs_rows = _swiglu_weight_rows(
+            pid_n, gl.arange(0, BLOCK_N, col_layout), BLOCK_N, INTER
+        )
+    else:
+        bs_rows = gl.minimum(pid_n * BLOCK_N + gl.arange(0, BLOCK_N, col_layout), N - 1)
     # Scale-group columns for the UE8M0 scale offsets and K-tail masks.
     as_cols = 0
     bs_cols = 0
@@ -417,9 +449,18 @@ def gluon_mm_mxfp8_decode_gfx950(
         sa_rows = gl.minimum(
             pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, scale_a)), M - 1
         )
-        sb_rows = gl.minimum(
-            pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(1, scale_b)), N - 1
-        )
+        if SWIGLU:
+            sb_rows = _swiglu_weight_rows(
+                pid_n,
+                gl.arange(0, BLOCK_N, gl.SliceLayout(1, scale_b)),
+                BLOCK_N,
+                INTER,
+            )
+        else:
+            sb_rows = gl.minimum(
+                pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(1, scale_b)),
+                N - 1,
+            )
         as_cols = (
             k_begin // SCALE_GROUP
             + gl.arange(0, BLOCK_K // SCALE_GROUP, gl.SliceLayout(0, scale_a))[None, :]
@@ -570,14 +611,53 @@ def gluon_mm_mxfp8_decode_gfx950(
                 cache=".cv",
             )
         gl.store(counter_ptr + tile, 0)
-    c_offsets = cm[:, None] * stride_cm + cn[None, :]
-    c_mask = (cm[:, None] < M) & (cn[None, :] < N)
-    cdna4.buffer_store(
-        ptr=c_ptr,
-        offsets=c_offsets,
-        stored_value=acc.to(c_ptr.dtype.element_ty),
-        mask=c_mask,
-    )
+    if SWIGLU:
+        # Pair each 32 gate columns with their up columns through LDS.
+        gl.static_assert(BLOCK_N % 64 == 0)
+        smem_c = gl.allocate_shared_memory(
+            gl.bfloat16, [BLOCK_M, BLOCK_N], gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+        )
+        smem_c.store(acc.to(gl.bfloat16))
+        gl.barrier()
+        group_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [16, 4], [NUM_WARPS, 1], [1, 0]
+        )
+        q_rows = pid_m * BLOCK_M + gl.arange(
+            0, BLOCK_M, gl.SliceLayout(1, group_layout)
+        )
+        q_cols = gl.arange(0, 32, gl.SliceLayout(0, group_layout))
+        for j in gl.static_range(BLOCK_N // 64):
+            gate = smem_c.slice(64 * j, 32, 1).load(group_layout).to(gl.float32)
+            up = smem_c.slice(64 * j + 32, 32, 1).load(group_layout).to(gl.float32)
+            if HAS_LIMIT:
+                gate = gl.minimum(gate, LIMIT)
+                up = gl.minimum(gl.maximum(up, -LIMIT), LIMIT)
+            h = (gate * (1.0 / (1.0 + gl.exp(-gate))) * up).to(gl.bfloat16)
+            h = h.to(gl.float32)
+            amax = gl.maximum(gl.max(gl.abs(h), axis=1), 1.0e-4)
+            bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+            exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+            inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+            group = pid_n * (BLOCK_N // 64) + j
+            gl.store(
+                q_ptr + q_rows[:, None] * stride_qm + group * 32 + q_cols[None, :],
+                (h * inverse[:, None]).to(gl.float8e4nv),
+                mask=(q_rows < M)[:, None],
+            )
+            gl.store(
+                qs_ptr + q_rows * stride_qsm + group,
+                exponent.to(gl.uint8),
+                mask=q_rows < M,
+            )
+    else:
+        c_offsets = cm[:, None] * stride_cm + cn[None, :]
+        c_mask = (cm[:, None] < M) & (cn[None, :] < N)
+        cdna4.buffer_store(
+            ptr=c_ptr,
+            offsets=c_offsets,
+            stored_value=acc.to(c_ptr.dtype.element_ty),
+            mask=c_mask,
+        )
 
 
 def _get_partial_scratch(device: torch.device, numel: int) -> torch.Tensor:
@@ -589,7 +669,8 @@ def _get_partial_scratch(device: torch.device, numel: int) -> torch.Tensor:
     )
 
 
-def _launch(A, B, A_scales, B_scales, C, config, counters):
+def _launch(A, B, A_scales, B_scales, C, config, counters, swiglu=None):
+    """``swiglu`` is ``(codes, scales, limit)`` for the SwiGLU epilogue."""
     block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, num_xcds = config
     M, K = A.shape
     N = B.shape[0]
@@ -637,6 +718,14 @@ def _launch(A, B, A_scales, B_scales, C, config, counters):
         ALIGNED_VALUES=all(
             value.stride(0) % 16 == 0 and value.data_ptr() % 16 == 0 for value in (A, B)
         ),
+        q_ptr=C if swiglu is None else swiglu[0],
+        qs_ptr=C if swiglu is None else swiglu[1],
+        stride_qm=0 if swiglu is None else swiglu[0].stride(0),
+        stride_qsm=0 if swiglu is None else swiglu[1].stride(0),
+        SWIGLU=swiglu is not None,
+        INTER=N // 2,
+        HAS_LIMIT=swiglu is not None and swiglu[2] is not None,
+        LIMIT=0.0 if swiglu is None or swiglu[2] is None else float(swiglu[2]),
         num_warps=warps_m * warps_n,
         **extern_compile_options(),
     )
@@ -936,8 +1025,115 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
     return output
 
 
+# SwiGLU-epilogue configs keyed like _DECODE_CONFIGS: (N, K) = (2 * inter,
+# hidden), then M bucket. Tiles span a multiple of 64 columns (32 gate and 32
+# up rows each). Swept on MI355X under graph replay at M = 12, 24, 48, 96,
+# 192, 384.
+_SWIGLU_DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
+    # DeepSeek V4.1 shared expert at TP4 (inter 576, hidden 5120).
+    (1152, 5120): {
+        16: (16, 64, 128, 1, 2, 3, 5, 8),
+        32: (16, 64, 128, 1, 2, 4, 5, 8),
+        64: (16, 64, 128, 1, 2, 4, 4, 8),
+        128: (16, 64, 128, 1, 2, 3, 2, 8),
+        256: (32, 64, 128, 1, 2, 3, 2, 8),
+        512: (32, 64, 128, 1, 2, 4, 1, 8),
+    },
+}
+
+
+def _choose_swiglu_config(M: int, N: int, K: int) -> _Config | None:
+    if not 1 <= M <= MAX_M:
+        return None
+    bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
+    return _SWIGLU_DECODE_CONFIGS.get((N, K), {}).get(bucket)
+
+
+def supports_gluon_mm_mxfp8_decode_swiglu_gfx950(m: int, n: int, k: int) -> bool:
+    """Whether the SwiGLU-epilogue decode GEMM covers ``[m, k] x [n, k]``."""
+    config = _choose_swiglu_config(m, n, k)
+    return config is not None and (n // 2) % (config[1] // 2) == 0
+
+
+def gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950(m: int, n: int, k: int) -> int:
+    """Split-K arrival counters a SwiGLU-epilogue launch needs; 0 without split-K."""
+    block_m, block_n, *_, split_k, _ = _choose_swiglu_config(m, n, k)
+    if split_k == 1:
+        return 0
+    return triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
+
+
+def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scales: torch.Tensor,
+    B_scales: torch.Tensor,
+    limit: float | None,
+    counters: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Group-32 FP8 ``silu(gate) * up`` of a decode-sized MXFP8 gate/up GEMM.
+
+    Bit for bit ``silu_and_mul_quantize_fp8_group32`` of this GEMM's BF16
+    output, in one launch.
+
+    Args:
+        A: E4M3 activation ``[M, K]`` with unit inner stride and 16-byte rows.
+        B: E4M3 ``[gate | up]`` weight ``[2 I, K]``, same contract.
+        A_scales: uint8 UE8M0 ``[M, K/32]`` with unit inner stride.
+        B_scales: uint8 UE8M0 ``[2 I, K/32]`` with unit inner stride.
+        limit: Optional SwiGLU limit (gate at most ``limit``, up within it).
+        counters: Zeroed int32 split-K counters, at least
+            ``gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950`` of them; the
+            launch leaves them zeroed.
+
+    Returns:
+        E4M3 codes ``[M, I]`` and uint8 UE8M0 scales ``[M, I / 32]``.
+    """
+    M, K = A.shape
+    N = B.shape[0]
+    if (
+        A.dtype != torch.float8_e4m3fn
+        or B.dtype != torch.float8_e4m3fn
+        or B.shape[1] != K
+        or not supports_gluon_mm_mxfp8_decode_swiglu_gfx950(M, N, K)
+    ):
+        raise ValueError(
+            f"gfx950 SwiGLU decode GEMM does not cover M={M}, N={N}, K={K}"
+        )
+    for name, tensor in (("A", A), ("B", B)):
+        if (
+            tensor.stride(1) != 1
+            or tensor.stride(0) % 16 != 0
+            or tensor.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                f"gfx950 SwiGLU decode GEMM requires {name} with unit inner "
+                "stride and 16-byte-aligned rows"
+            )
+    _validate_scale("A_scales", A_scales, M, K)
+    _validate_scale("B_scales", B_scales, N, K)
+    codes = torch.empty((M, N // 2), dtype=torch.float8_e4m3fn, device=A.device)
+    scales = torch.empty(
+        (M, N // 2 // MXFP8_SCALE_GROUP), dtype=torch.uint8, device=A.device
+    )
+    _launch(
+        A,
+        B,
+        A_scales,
+        B_scales,
+        codes,
+        _choose_swiglu_config(M, N, K),
+        counters,
+        (codes, scales, limit),
+    )
+    return codes, scales
+
+
 __all__ = [
     "gluon_mm_mxfp8_decode_num_counters_gfx950",
+    "gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950",
     "launch_gluon_mm_mxfp8_decode_gfx950",
+    "launch_gluon_mm_mxfp8_decode_swiglu_gfx950",
     "supports_gluon_mm_mxfp8_decode_gfx950",
+    "supports_gluon_mm_mxfp8_decode_swiglu_gfx950",
 ]
