@@ -2499,21 +2499,29 @@ def _select_top_digit_pass(
     ones = gl.full([STEP], 1, gl.int32, layout=LU)
     lane = gl.arange(0, STEP, layout=LU)
     copy = (lane // (4 * _SELECT_UNROLL)) % COPIES
+    # The order key of -inf is 0x007FFFFF: digits below SINK hold only -inf
+    # and NaN keys.
+    SINK: gl.constexpr = (0x007FFFFF >> SHIFT) + 1
     # Keys are added unmasked: -inf (and NaN) keys, and those below the floor
     # as -inf, all land in digits below SINK, which are cleared before the
-    # pivot is chosen. Whole steps need no column bound; the last partial step
-    # reads -inf past the width.
+    # pivot is chosen. They go to the lane's slot of those digits' copies, so
+    # a row of mostly -inf does not pile its adds onto COPIES addresses.
+    # Whole steps need no column bound; the last partial step reads -inf past
+    # the width.
+    sunk = (lane // (4 * _SELECT_UNROLL)) % (SINK * COPIES)
     full = width // STEP * STEP
     for c0 in range(0, full, STEP):
         values = _select_load(row, c0 + lane, None, None, CACHE)
         key = _select_order_key(gl.where(values >= floor, values, -float("inf")))
+        digit = (key >> SHIFT).to(gl.int32)
         copies_smem.atomic_scatter_add(
-            ones, (key >> SHIFT).to(gl.int32) * COPIES + copy, axis=0
+            ones, gl.where(digit < SINK, sunk, digit * COPIES + copy), axis=0
         )
     # The tail, in single-vector steps: a short row does not pay a whole step.
     tail = gl.arange(0, BLOCK, layout=L)
     tail_ones = gl.full([BLOCK], 1, gl.int32, layout=L)
     tail_copy = (tail // 4) % COPIES
+    tail_sunk = (tail // 4) % (SINK * COPIES)
     for c0 in range(full, width, BLOCK):
         col = c0 + tail
         # Masking whole 4-column groups keeps the load vectorized when the row
@@ -2521,14 +2529,12 @@ def _select_top_digit_pass(
         group = (c0 + (tail // 4) * 4) if VEC else col
         values = _select_values(row, col, group < width, floor, CACHE)
         key = _select_order_key(values)
+        digit = (key >> SHIFT).to(gl.int32)
         copies_smem.atomic_scatter_add(
-            tail_ones, (key >> SHIFT).to(gl.int32) * COPIES + tail_copy, axis=0,
-            mask=col < width,
+            tail_ones, gl.where(digit < SINK, tail_sunk, digit * COPIES + tail_copy),
+            axis=0, mask=col < width,
         )  # fmt: skip
     gl.barrier()
-    # The order key of -inf is 0x007FFFFF: digits below SINK hold only -inf
-    # and NaN keys.
-    SINK: gl.constexpr = (0x007FFFFF >> SHIFT) + 1
     hist = gl.sum(gl.reshape(copies_smem.load(LC), [BINS, COPIES]), 1)
     hist = gl.where(d < SINK, 0, gl.convert_layout(hist, LBIN))
     remaining = gl.minimum(take, gl.sum(hist, 0))
