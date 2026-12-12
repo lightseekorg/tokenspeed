@@ -95,6 +95,35 @@ master before reaping the leader, and defers SIGINT and SIGTERM until cleanup
 finishes. Only the group the runner started is signalled; no other process is
 touched.
 
+### Evidence publication
+
+Evidence includes the following files:
+
+- The overall `report.json`.
+- An `iteration-NNN.log` raw-output file after the subprocess runner opens it.
+- Published `iteration-NNN.json` receipts, which `report.json` lists when
+  registered.
+
+The output directory must be absent or empty; earlier evidence is never
+overwritten.
+
+Each JSON file is written to a temporary sibling and published with an atomic
+rename. On interruption, `report.json` lists the iteration's receipt only if
+its final path was published; cancellation before publication preserves the
+raw log without a receipt entry. Cancellation after publication leaves a
+complete receipt on disk; another interruption can prevent its registration
+in the report. A failed receipt write is not listed. An iteration canceled
+before its log is created records `log_file: null` in its receipt.
+
+`iterations_completed` counts passing iterations acknowledged by the validation
+loop. An interrupted run can have a published passing receipt that the loop did
+not acknowledge; the overall status still remains `interrupted`.
+
+Atomic publication prevents partial JSON at final file paths. Forced
+termination or another signal during finalization can prevent a final report;
+inspect the raw logs and published receipts that remain. Atomic visibility
+does not by itself guarantee power-loss durability.
+
 ### Run locally
 
 1. From the repository root, install the pinned wheel and Rust toolchain, and
@@ -138,7 +167,7 @@ touched.
    | --- | --- | --- |
    | `0` | Passed | Continue with the evidence checks. |
    | `1` | Failed or timed out | Stop and inspect the report, receipts, and raw logs. |
-   | `130` | Interrupted | Stop and retain the `interrupted` report and available iteration evidence. |
+   | `130` | Interrupted | Stop and retain the available report, receipts, and raw logs. |
    | `2` | Usage error, including bounds violations or a non-empty output directory | Correct the arguments or choose an absent or empty output directory, and then rerun. |
 
    Do not bypass a prerequisite failure for the store library or master setup.
@@ -166,8 +195,10 @@ GitHub Actions workflow:
    receipts and logs on success or failure.
 
 The workflow step uses `exec` to start the runner, so job cancellation and
-the job timeout signal the runner itself. The runner writes an `interrupted`
-report before exiting, and the `always()` upload still has evidence.
+the job timeout signal the runner itself. Handled cancellation writes an
+`interrupted` report when finalization completes. Forced termination can
+prevent that report; the `always()` upload retains the evidence files
+available at that point.
 
 `report.json` records the source identity, the exact command and
 configuration, the resolved `tokenspeed-mooncake`, `cargo`, and `rustc`
