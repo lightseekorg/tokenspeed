@@ -436,6 +436,12 @@ def run_dsv41_csa2_index_topk(
             )
             tile_visible = visible[query_begin:query_end]
             logits = logits_buffer[: query_end - query_begin]
+            grouping = {}
+            if group_requests:
+                tile_requests = None
+                if request_ids is not None:
+                    tile_requests = request_ids[output_begin:output_end]
+                grouping["request_ids"] = tile_requests
             launch_logits(
                 values[output_begin:output_end],
                 scales[output_begin:output_end],
@@ -446,17 +452,7 @@ def run_dsv41_csa2_index_topk(
                 tile_candidates,
                 logits,
                 score_chunk_size,
-                **(
-                    {
-                        "request_ids": (
-                            None
-                            if request_ids is None
-                            else request_ids[output_begin:output_end]
-                        )
-                    }
-                    if group_requests
-                    else {}
-                ),
+                **grouping,
             )
             within = (
                 rows_within_blocks
