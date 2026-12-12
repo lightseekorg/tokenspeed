@@ -22,7 +22,7 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -164,7 +164,7 @@ def test_shortcut_rows_replace_nan_with_placeholders():
 
 
 def test_warmup_serves_an_index_less_device():
-    deep_select.warmup((512,), torch.device("cuda"))
+    deep_select.warmup((512,), torch.device("cuda"), enable_pdl=pdl_enabled())
     misses_after_warmup = deep_select.compiled_selector.cache_info().misses
     scores = _scores(1, 8192, "randn", torch.Generator(device="cuda").manual_seed(9))
     ends = torch.full((1,), 8192, dtype=torch.int32, device="cuda")
@@ -178,7 +178,7 @@ def test_replays_inside_a_cuda_graph():
     ends = torch.tensor([65536, 30000, 700, 65536], dtype=torch.int32, device="cuda")
     out = torch.empty((4, 512), dtype=torch.int32, device="cuda")
     values = torch.empty((4, 512), dtype=torch.float32, device="cuda")
-    deep_select.warmup((512,), scores.device)
+    deep_select.warmup((512,), scores.device, enable_pdl=pdl_enabled())
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         _select(scores, ends, 512, 4, indices=out, values=values)

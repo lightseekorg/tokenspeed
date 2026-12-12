@@ -72,6 +72,7 @@ from tokenspeed.runtime.configs import (
 )
 from tokenspeed.runtime.configs.beam_config import BeamConfig
 from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
+from tokenspeed.runtime.configs.ergo_config import ErgoConfig
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
 from tokenspeed.runtime.configs.nemotron_h_config import NemotronHConfig
 from tokenspeed.runtime.configs.nemotron_omni_config import NemotronHOmniConfig
@@ -91,6 +92,7 @@ logger = logging.getLogger(__name__)
 _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     BeamConfig.model_type: BeamConfig,
     Dots3NoteConfig.model_type: Dots3NoteConfig,
+    ErgoConfig.model_type: ErgoConfig,
     Qwen3Config.model_type: Qwen3Config,
     Qwen3MoeConfig.model_type: Qwen3MoeConfig,
     Qwen3ASRConfig.model_type: Qwen3ASRConfig,
@@ -403,6 +405,63 @@ def _convert_speculators_dspark_config(raw_config: dict) -> dict:
     return converted
 
 
+def _restore_legacy_dspark_mask(config: PretrainedConfig, raw_config: dict) -> None:
+    """Restore the bidirectional block mask of legacy DSpark checkpoints."""
+    if config.architectures != ["DSparkDraftModel"]:
+        return
+    draft = getattr(config, "dflash_config", None) or {}
+    if (
+        getattr(config, "is_causal", None) is not None
+        or draft.get("causal") is not None
+    ):
+        return
+    # The draft loader already renamed the legacy Qwen3DSparkModel alias.
+    architectures = raw_config.get("architectures") or []
+    original = raw_config.get("dflash_config") or {}
+    if any(arch.startswith("Qwen3DSparkModel") for arch in architectures) or (
+        architectures == ["DSparkDraftModel"]
+        and not (raw_config.get("auto_map") or {}).get("AutoModel")
+        and "projector_type" not in original
+        and "attention_mode" not in original
+    ):
+        config.dflash_config = {**draft, "causal": False}
+
+
+def normalize_ergo_dspark_mask(
+    target: PretrainedConfig, draft: PretrainedConfig
+) -> None:
+    """Declare the causal mask omitted by the released Ergo GQA drafter.
+
+    Args:
+        target: Resolved target config that identifies the model family and depth.
+        draft: Paired draft config. Its explicit mask takes precedence. For the
+            recognized Ergo export, fill the missing ``dflash_config.causal``
+            field before building the attention backend.
+    """
+    if not isinstance(target, ErgoConfig) or not isinstance(draft, Qwen3Config):
+        return
+    metadata = getattr(draft, "dflash_config", None) or {}
+    if (
+        getattr(draft, "is_causal", None) is not None
+        or metadata.get("causal") is not None
+    ):
+        return
+    if (
+        draft.architectures == ["DSparkDraftModel"]
+        and (getattr(draft, "auto_map", None) or {}).get("AutoModel")
+        == "dspark.DSparkDraftModel"
+        and getattr(draft, "num_target_layers", None) == target.num_hidden_layers
+        and metadata.get("projector_type") == "dspark"
+        and metadata.get("attention_mode") == "gqa"
+        and draft.use_sliding_window
+        and draft.sliding_window is not None
+        and draft.sliding_window > 0
+        and draft.num_hidden_layers > 0
+        and draft.layer_types == ["sliding_attention"] * draft.num_hidden_layers
+    ):
+        draft.dflash_config = {**metadata, "causal": True}
+
+
 def _restore_raw_dflash_fields(config: PretrainedConfig, raw_config: dict) -> None:
     """Re-assert a DFLASH/DSpark draft's sliding window.
 
@@ -649,6 +708,9 @@ def get_config(
 
     if model_override_args:
         text_config.update(model_override_args)
+
+    if is_draft_worker:
+        _restore_legacy_dspark_mask(text_config, raw_config)
 
     if resolve_architecture(config) in [
         "DeepseekV41ForCausalLM",

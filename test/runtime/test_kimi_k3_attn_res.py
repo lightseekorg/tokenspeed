@@ -677,6 +677,7 @@ class TestAttnResTests:
                 moe.native_latent_moe = None
                 comm = SimpleNamespace(
                     acquire_projection_output=mock.Mock(return_value=partial),
+                    row_windows=mock.Mock(return_value=None),
                     take_published=mock.Mock(return_value=None),
                     mix_for_moe=mock.Mock(return_value=(shard, normalized)),
                     reduce_for_attnres=mock.Mock(

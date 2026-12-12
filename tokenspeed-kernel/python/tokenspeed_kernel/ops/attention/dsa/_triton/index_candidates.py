@@ -22,7 +22,7 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 
 @triton.jit
@@ -40,7 +40,10 @@ def _compact(
     STRIDE,
     PAGE: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     # 64-bit row offsets: row * stride overflows int32 on a 1M-wide decode table.
     row = tl.program_id(0).to(tl.int64)
     req = tl.load(Requests + row)
@@ -75,7 +78,10 @@ def _compact_bounded(
     OUT_COLS,
     PAGE: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     # Keep only the first OUT_COLS valid pages: Lengths covers them, Overflow the rest.
     row = tl.program_id(0).to(tl.int64)
     req = tl.load(Requests + row)
@@ -157,7 +163,10 @@ def _mask_scores(
     LOCAL: tl.constexpr,
     MASK_TAIL: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     length = tl.load(Lengths + row)
     if MASK_TAIL:
@@ -219,6 +228,7 @@ def _launch_compact_bounded(
 ) -> None:
     """Compact each row's pages into ``pages`` / ``positions`` (``[rows,
     columns]``, zero-filled by the caller), at most ``columns`` per row."""
+    enable_pdl = pdl_enabled()
     _compact_bounded[(requests.numel(),)](
         table,
         requests,
@@ -233,6 +243,8 @@ def _launch_compact_bounded(
         pages.shape[1],
         page_size,
         _COMPACT_BLOCK,
+        ENABLE_PDL=enable_pdl,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
 
 
@@ -288,6 +300,7 @@ def compact_index_pages(
     pages = torch.zeros(shape, device=table.device, dtype=torch.int32)
     positions = torch.zeros_like(pages)
     lengths = torch.empty((requests.numel(), 1), device=table.device, dtype=torch.int32)
+    enable_pdl = pdl_enabled()
     _compact[(requests.numel(),)](
         table,
         requests,
@@ -300,6 +313,8 @@ def compact_index_pages(
         table.stride(0),
         page_size,
         triton.next_power_of_2(table.shape[1]),
+        ENABLE_PDL=enable_pdl,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
     return pages, positions, lengths
 
@@ -324,6 +339,7 @@ def _launch_mask_scores(
     num_warps: int = 4,
 ) -> None:
     """Launch ``programs`` mask programs per row, ``block`` scores at a time."""
+    enable_pdl = pdl_enabled()
     _mask_scores[(logits.shape[0], programs)](
         logits,
         positions,
@@ -338,7 +354,9 @@ def _launch_mask_scores(
         local_tokens,
         mask_tail,
         block,
+        ENABLE_PDL=enable_pdl,
         num_warps=num_warps,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
 
 
@@ -408,7 +426,10 @@ def _gather_candidates(
     SCORE_STRIDE,
     PAGE: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     offset = tl.load(Offsets + row * OFFSET_STRIDE + col, mask=col < TOPK, other=-1)
@@ -490,6 +511,7 @@ def gather_index_candidates(
         )
     else:
         records = torch.empty(offsets.shape, device=offsets.device, dtype=torch.int32)
+    enable_pdl = pdl_enabled()
     _gather_candidates[(offsets.shape[0], triton.cdiv(offsets.shape[1], 256))](
         offsets,
         logits,
@@ -508,6 +530,8 @@ def gather_index_candidates(
         0 if scores_out is None else scores_out.stride(0),
         page_size,
         256,
+        ENABLE_PDL=enable_pdl,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
     if scores_out is not None:
         return records, scores_out

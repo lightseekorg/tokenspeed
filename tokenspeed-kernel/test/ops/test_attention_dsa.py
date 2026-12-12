@@ -887,6 +887,7 @@ def test_dsa_fp8_logits_empty_tiles_graph_replay(device, explicit_rows, page_siz
             q_len_per_req=2,
             BLOCK_N=64,
             BLOCK_D=64,
+            ENABLE_PDL=False,
             num_warps=4,
             num_stages=1,
         )
