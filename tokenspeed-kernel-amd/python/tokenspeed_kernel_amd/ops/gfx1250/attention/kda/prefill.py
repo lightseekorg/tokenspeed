@@ -177,15 +177,6 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
     LOG2E: gl.constexpr = 1.4426950408889634
     chunk = gl.program_id(0)
     head = gl.program_id(1)
-    sequence = gl.load(chunk_indices + chunk * 2).to(gl.int32)
-    if PLANNED:
-        if sequence < 0:
-            return
-    local_chunk = gl.load(chunk_indices + chunk * 2 + 1).to(gl.int32)
-    begin = gl.load(cu_seqlens + sequence).to(gl.int32)
-    token0 = local_chunk * BT
-    rows_left = gl.load(cu_seqlens + sequence + 1).to(gl.int32) - begin - token0
-
     mb: gl.constexpr = _wmma_layout(NW, 0, 3)
     a3: gl.constexpr = gl.DotOperandLayout(0, mb, k_width=8)
     b3: gl.constexpr = gl.DotOperandLayout(1, mb, k_width=8)
@@ -197,6 +188,21 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
     b_op: gl.constexpr = gl.DotOperandLayout(1, mma, k_width=8)
     # [NB, D] per-band rows, with the bands in each thread.
     band_layout: gl.constexpr = gl.BlockedLayout([NB, 1], [1, 32], [1, NW], [1, 0])
+
+    sequence = gl.load(chunk_indices + chunk * 2).to(gl.int32)
+    if PLANNED:
+        if sequence < 0:
+            return
+    a_log_val = gl.load(a_log + head).to(gl.float32)
+    bias = gl.load(
+        dt_bias
+        + head * D
+        + gl.arange(0, D, layout=gl.SliceLayout(0, gl.SliceLayout(1, bf)))
+    ).to(gl.float32)[None, None, :]
+    local_chunk = gl.load(chunk_indices + chunk * 2 + 1).to(gl.int32)
+    begin = gl.load(cu_seqlens + sequence).to(gl.int32)
+    token0 = local_chunk * BT
+    rows_left = gl.load(cu_seqlens + sequence + 1).to(gl.int32) - begin - token0
 
     # Q, K, the raw gate and V arrive by TDM, which zero-fills rows past the
     # sequence. V stays in LDS as U's right-hand side.
@@ -240,12 +246,7 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
 
     # [NB, BC, D] tiles live in the FP32 WMMA result layout, a band per warp:
     # the in-band cumsum is a lower-triangular product, which yields it there.
-    bias = gl.load(
-        dt_bias
-        + head * D
-        + gl.arange(0, D, layout=gl.SliceLayout(0, gl.SliceLayout(1, bf)))
-    ).to(gl.float32)[None, None, :]
-    rate = gl.exp(gl.load(a_log + head).to(gl.float32))
+    rate = gl.exp(a_log_val)
     beta_row = (
         gl.arange(0, NB, layout=gl.SliceLayout(1, gl.SliceLayout(2, mf)))[:, None] * BC
         + gl.arange(0, BC, layout=gl.SliceLayout(0, gl.SliceLayout(2, mf)))[None, :]
@@ -370,9 +371,8 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
     )
     lifted = k_smem.reinterpret(gl.bfloat16)
     lifted.store(gl.reshape(k_cols.to(gl.bfloat16), [BT, D]))
-    # Later buffers and layout conversions may reuse the staging tile's LDS,
-    # so Kg's store has to leave it first.
-    cdna5.tdm.async_wait(0)
+    # out_stage stays live until w_stage reuses it below, so Kg's TDM store
+    # overlaps the J loop and matrix inversion instead of stalling here.
     gl.barrier()
 
     block_row = _band_index(NB, 0, mb) * BC + _band_index(BC, 1, mb)
@@ -467,23 +467,20 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
         inverse.slice(J * BC, BC, dim=1).store(
             gl.reshape(block.to(gl.bfloat16), [BT, BC])
         )
-    # A column slice at a time keeps the B operands small. W and U gather in
-    # LDS (dead tiles may hold them) and leave as one TDM store each; the
-    # program waits for both to leave its LDS.
+    # Wait for Kg's TDM store to leave out_stage before reusing it as w_stage,
+    # and issue W's TDM store before computing U so the store overlaps U's WMMA.
     cdna5.tdm.async_wait(0)
+    gl.barrier()
     inverse_a = inverse.load(a_op)
     BN: gl.constexpr = 32
     zero_flat = gl.zeros([BT, BN], gl.float32, mma)
-    w_stage = gl.allocate_shared_memory(w.dtype.element_ty, [BT, D], tile_layout)
+    w_stage = out_stage.reinterpret(w.dtype.element_ty)
     u_stage = gl.allocate_shared_memory(u.dtype.element_ty, [BT, D], tile_layout)
     for n in gl.static_range(D // BN):
         w_tile = cdna5.wmma(
             inverse_a, key_rhs.slice(n * BN, BN, dim=1).load(b_op), zero_flat
         )
         w_stage.slice(n * BN, BN, dim=1).store(w_tile.to(w.dtype.element_ty))
-        value = value_rhs.slice(n * BN, BN, dim=1).load(b_op).to(gl.bfloat16)
-        u_tile = cdna5.wmma(inverse_a, value, zero_flat)
-        u_stage.slice(n * BN, BN, dim=1).store(u_tile.to(u.dtype.element_ty))
     gl.barrier()
     cdna5.tdm.async_store(
         cdna5.tdm.make_tensor_descriptor(
@@ -492,6 +489,11 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
         [token0, 0],
         w_stage,
     )
+    for n in gl.static_range(D // BN):
+        value = value_rhs.slice(n * BN, BN, dim=1).load(b_op).to(gl.bfloat16)
+        u_tile = cdna5.wmma(inverse_a, value, zero_flat)
+        u_stage.slice(n * BN, BN, dim=1).store(u_tile.to(u.dtype.element_ty))
+    gl.barrier()
     cdna5.tdm.async_store(
         cdna5.tdm.make_tensor_descriptor(
             u + head_base, (length, D), (H * D, 1), (BT, D), tile_layout
@@ -616,6 +618,7 @@ def _walk_chunks(
     w_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, K], key_layout)
     kg_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, K], key_layout)
     u_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, BV], u_layout)
+    OUT_SLOTS: gl.constexpr = RING - 1
     if WRITE_OUTPUT:
         a_layout: gl.constexpr = _walk_ring_layout(BT, BT)
         q_desc = cdna5.tdm.make_tensor_descriptor(
@@ -626,18 +629,20 @@ def _walk_chunks(
         )
         q_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, K], key_layout)
         a_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, BT], a_layout)
+        out_ring = gl.allocate_shared_memory(
+            output.dtype.element_ty, [OUT_SLOTS, BT, BV], u_layout
+        )
     else:
         q_desc = w_desc
         a_desc = w_desc
         q_ring = w_ring
         a_ring = w_ring
+        out_ring = w_ring
 
     keys = gl.arange(0, K, layout=gl.SliceLayout(0, state_layout))
-    out_rows = gl.arange(0, BT, layout=gl.SliceLayout(1, out_layout))
-    out_cols = gl.arange(0, BV, layout=gl.SliceLayout(0, out_layout))
     decay_base = _decay_row(begin, sequence, head, H, K, BT)
 
-    LOADS: gl.constexpr = 3 + 2 * WRITE_OUTPUT
+    OPS_PER_CHUNK: gl.constexpr = 6 if WRITE_OUTPUT else 3
     for lead in gl.static_range(RING - 1):
         _walk_issue(
             w_desc,
@@ -656,13 +661,23 @@ def _walk_chunks(
             WRITE_OUTPUT,
             (chunk_lo + lead < chunk_hi).to(gl.int32),
         )
+        # Keep the TDM FIFO stride constant across iterations with a clipped
+        # zero-row store per lead past the first.
+        if WRITE_OUTPUT and lead > 0:
+            cdna5.tdm.async_store(
+                cdna5.tdm.make_tensor_descriptor(
+                    output + value_base, (length, V), (H * V, 1), (BT, BV), u_layout
+                ),
+                [length, value0],
+                out_ring.index(0),
+            )
     chunk_decay = cdna5.buffer_load(decay + decay_base, chunk_lo * (H * K) + keys)
     for local_chunk in range(chunk_lo, chunk_hi):
         token0 = local_chunk * BT
         slot = (local_chunk - chunk_lo) % RING
-        # Wait for this chunk's copies only, before issuing the one RING - 1
-        # ahead into the slot the previous chunk freed.
-        cdna5.tdm.async_wait((RING - 2) * LOADS)
+        # Wait for this chunk's copies (and the output store from OUT_SLOTS
+        # chunks ago) before reusing their slots.
+        cdna5.tdm.async_wait((RING - 2) * OPS_PER_CHUNK)
         ahead = local_chunk + RING - 1
         _walk_issue(
             w_desc,
@@ -705,17 +720,20 @@ def _walk_chunks(
                 gl.convert_layout(gl.permute(v, [1, 0]), out_b),
                 out,
             )
-            # Buffer stores still form an address on masked-off lanes.
-            out_token = gl.minimum(out_rows[:, None], length - token0 - 1) + token0
-            cdna5.buffer_store(
-                out.to(output.dtype.element_ty),
-                output + value_base,
-                out_token * (H * V) + value0 + out_cols[None, :],
-                mask=out_rows[:, None] < length - token0,
-            )
         kg_tile = kg_ring.index(slot).load(b_op)
         state = cdna5.wmma(v_a, kg_tile, state * chunk_decay[None, :])
         chunk_decay = next_decay
+        if WRITE_OUTPUT:
+            out_slot = (local_chunk - chunk_lo) % OUT_SLOTS
+            out_ring.index(out_slot).store(out.to(output.dtype.element_ty))
+            gl.barrier()
+            cdna5.tdm.async_store(
+                cdna5.tdm.make_tensor_descriptor(
+                    output + value_base, (length, V), (H * V, 1), (BT, BV), u_layout
+                ),
+                [token0, value0],
+                out_ring.index(out_slot),
+            )
     # The predicated-off copies past the walk are still counted.
     cdna5.tdm.async_wait(0)
     return state
@@ -797,15 +815,29 @@ def gluon_kda_paged_prefill_state_walk_gfx1250(
     begin = gl.load(cu_seqlens + sequence).to(gl.int32)
     length = gl.load(cu_seqlens + sequence + 1).to(gl.int32) - begin
     chunk_lo, chunk_hi = _walk_group_chunks(gl.cdiv(length, BT), num_groups, group)
-    offsets, mask, _, _ = _state_rows(value0, K, V, BV, NW)
     plane = sequence_head.to(gl.int64) * (V * K)
-    if FROM_GROUP_ENTRY:
+    if FROM_GROUP_ENTRY and group != 0:
         start = (
             group_entry + (group * gl.num_programs(1)).to(gl.int64) * (V * K) + plane
         )
     else:
         start = initial_state + plane
-    state = cdna5.buffer_load(start, offsets, mask=mask, other=0.0)
+    state_layout: gl.constexpr = _wmma_layout(NW, 0, 2)
+    state_smem_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[K, 4]], [BV, K], [1, 0]
+    )
+    init_smem = gl.allocate_shared_memory(gl.float32, [BV, K], state_smem_layout)
+    cdna5.tdm.async_load(
+        cdna5.tdm.make_tensor_descriptor(
+            start, (V, K), (K, 1), (BV, K), state_smem_layout
+        ),
+        [value0, 0],
+        init_smem,
+    )
+    cdna5.tdm.async_wait(0)
+    gl.barrier()
+    state = init_smem.load(state_layout)
+    gl.barrier()
     state = _walk_chunks(
         state,
         w,
@@ -832,7 +864,18 @@ def gluon_kda_paged_prefill_state_walk_gfx1250(
         RING,
     )
     if group == num_groups - 1:
-        cdna5.buffer_store(state, final_state + plane, offsets, mask=mask)
+        final_smem = gl.allocate_shared_memory(gl.float32, [BV, K], state_smem_layout)
+        gl.barrier()
+        final_smem.store(state)
+        gl.barrier()
+        cdna5.tdm.async_store(
+            cdna5.tdm.make_tensor_descriptor(
+                final_state + plane, (V, K), (K, 1), (BV, K), state_smem_layout
+            ),
+            [value0, 0],
+            final_smem,
+        )
+        cdna5.tdm.async_wait(0)
 
 
 @gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_groups",))
@@ -885,13 +928,27 @@ def gluon_kda_paged_prefill_group_summary_gfx1250(
     begin = gl.load(cu_seqlens + sequence).to(gl.int32)
     length = gl.load(cu_seqlens + sequence + 1).to(gl.int32) - begin
     chunk_lo, chunk_hi = _walk_group_chunks(gl.cdiv(length, BT), num_groups, group)
-    offsets, mask, rows, keys = _state_rows(value0, K, V, BV, NW)
+    _, _, rows, keys = _state_rows(value0, K, V, BV, NW)
     planes = gl.num_programs(1)
     plane = sequence_head.to(gl.int64) * (V * K)
     group_plane = (group * planes).to(gl.int64) * (V * K) + plane
+    state_layout: gl.constexpr = _wmma_layout(NW, 0, 2)
     if group == 0:
-        state = cdna5.buffer_load(initial_state + plane, offsets, mask=mask, other=0.0)
-        cdna5.buffer_store(state, group_entry + group_plane, offsets, mask=mask)
+        init_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[K, 4]], [BV, K], [1, 0]
+        )
+        init_smem = gl.allocate_shared_memory(gl.float32, [BV, K], init_layout)
+        cdna5.tdm.async_load(
+            cdna5.tdm.make_tensor_descriptor(
+                initial_state + plane, (V, K), (K, 1), (BV, K), init_layout
+            ),
+            [value0, 0],
+            init_smem,
+        )
+        cdna5.tdm.async_wait(0)
+        gl.barrier()
+        state = init_smem.load(state_layout)
+        gl.barrier()
     else:
         state = gl.where(rows[:, None] - V == keys[None, :], 1.0, 0.0)
     state = _walk_chunks(
@@ -923,14 +980,66 @@ def gluon_kda_paged_prefill_group_summary_gfx1250(
         dest = group_entry + planes.to(gl.int64) * (V * K) + group_plane
     else:
         dest = group_b + group_plane
-    cdna5.buffer_store(state, dest, offsets, mask=mask)
-    if group != 0:
-        cdna5.buffer_store(
-            state.to(group_m.dtype.element_ty),
-            group_m + (group * planes + sequence_head).to(gl.int64) * (K * K),
-            offsets - V * K,
-            mask=(rows[:, None] >= V) & (keys[None, :] < K),
+    if BV <= V:
+        if value0 < V:
+            f32_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+                [[K, 4]], [BV, K], [1, 0]
+            )
+            st_f32 = gl.allocate_shared_memory(gl.float32, [BV, K], f32_layout)
+            gl.barrier()
+            st_f32.store(state)
+            gl.barrier()
+            cdna5.tdm.async_store(
+                cdna5.tdm.make_tensor_descriptor(
+                    dest, (V, K), (K, 1), (BV, K), f32_layout
+                ),
+                [value0, 0],
+                st_f32,
+            )
+            cdna5.tdm.async_wait(0)
+        else:
+            bf16_layout: gl.constexpr = _walk_ring_layout(BV, K)
+            st_bf16 = gl.allocate_shared_memory(gl.bfloat16, [BV, K], bf16_layout)
+            gl.barrier()
+            st_bf16.store(state.to(group_m.dtype.element_ty))
+            gl.barrier()
+            m_ptr = group_m + (group * planes + sequence_head).to(gl.int64) * (K * K)
+            cdna5.tdm.async_store(
+                cdna5.tdm.make_tensor_descriptor(
+                    m_ptr, (K, K), (K, 1), (BV, K), bf16_layout
+                ),
+                [value0 - V, 0],
+                st_bf16,
+            )
+            cdna5.tdm.async_wait(0)
+    else:
+        state_v, state_m = gl.split(gl.permute(gl.reshape(state, [2, V, K]), [1, 2, 0]))
+        f32_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[K, 4]], [V, K], [1, 0]
         )
+        bf16_layout: gl.constexpr = _walk_ring_layout(K, K)
+        st_f32 = gl.allocate_shared_memory(gl.float32, [V, K], f32_layout)
+        st_bf16 = gl.allocate_shared_memory(gl.bfloat16, [K, K], bf16_layout)
+        gl.barrier()
+        st_f32.store(state_v)
+        if group != 0:
+            st_bf16.store(state_m.to(group_m.dtype.element_ty))
+        gl.barrier()
+        cdna5.tdm.async_store(
+            cdna5.tdm.make_tensor_descriptor(dest, (V, K), (K, 1), (V, K), f32_layout),
+            [0, 0],
+            st_f32,
+        )
+        if group != 0:
+            m_ptr = group_m + (group * planes + sequence_head).to(gl.int64) * (K * K)
+            cdna5.tdm.async_store(
+                cdna5.tdm.make_tensor_descriptor(
+                    m_ptr, (K, K), (K, 1), (K, K), bf16_layout
+                ),
+                [0, 0],
+                st_bf16,
+            )
+        cdna5.tdm.async_wait(0)
 
 
 @gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_groups",))
@@ -943,14 +1052,16 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
     K: gl.constexpr,
     V: gl.constexpr,
     BV: gl.constexpr,
+    NW: gl.constexpr,
     PLANNED: gl.constexpr = False,
     VARIANT: gl.constexpr = 0,
 ):
     """Chain group summaries into entry states: ``entry[g + 1] = entry[g] M_g + B_g``.
 
-    M and B arrive by TDM through an LDS ring a few groups ahead, since a
-    step is short next to a load. M's B-operand reads run down columns,
-    which global loads would split into 2-byte accesses.
+    M and B arrive by TDM through an LDS ring a few groups ahead, and each
+    produced entry state leaves by TDM through an output ring so the store
+    overlaps the next step. M's B-operand reads run down columns, which global
+    loads would split into 2-byte accesses.
 
     ``PLANNED``: as the walk's; two groups need no chain.
     """
@@ -960,8 +1071,8 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
         num_groups = gl.load(plan)
         if num_groups <= 2:
             return
-    NW: gl.constexpr = 4
     RING: gl.constexpr = 4
+    OUT_SLOTS: gl.constexpr = RING - 1
     layout: gl.constexpr = _wmma_layout(NW, 1, 2)
     a_op: gl.constexpr = gl.DotOperandLayout(0, layout, k_width=8)
     b_op: gl.constexpr = gl.DotOperandLayout(1, layout, k_width=8)
@@ -971,31 +1082,39 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
     )
     m_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, K, K], m_layout)
     b_ring = gl.allocate_shared_memory(gl.float32, [RING, BV, K], b_layout)
+    e_ring = gl.allocate_shared_memory(gl.float32, [OUT_SLOTS, BV, K], b_layout)
     value0 = gl.program_id(0) * BV
     sequence_head = gl.program_id(1)
     planes = gl.num_programs(1)
     # Prefetches past the last group read rows past the table, which TDM
-    # zero-fills.
+    # zero-fills; dummy stores target row ``total_rows`` so TDM clips them.
+    total_rows = num_groups * planes * V
     m_desc = cdna5.tdm.make_tensor_descriptor(
         group_m, (num_groups * planes * K, K), (K, 1), (K, K), m_layout
     )
     b_desc = cdna5.tdm.make_tensor_descriptor(
-        group_b, (num_groups * planes * V, K), (K, 1), (BV, K), b_layout
+        group_b, (total_rows, K), (K, 1), (BV, K), b_layout
     )
-    rows = value0 + gl.arange(0, BV, layout=gl.SliceLayout(1, layout))
-    keys = gl.arange(0, K, layout=gl.SliceLayout(0, layout))
-    state_offsets = rows[:, None] * K + keys[None, :]
-    state = cdna5.buffer_load(
-        group_entry + (planes + sequence_head).to(gl.int64) * (V * K), state_offsets
+    e_desc = cdna5.tdm.make_tensor_descriptor(
+        group_entry, (total_rows, K), (K, 1), (BV, K), b_layout
     )
+    cdna5.tdm.async_load(
+        e_desc, [(planes + sequence_head) * V + value0, 0], e_ring.index(0)
+    )
+    cdna5.tdm.async_wait(0)
+    gl.barrier()
+    state = e_ring.index(0).load(layout)
+    gl.barrier()
     for lead in gl.static_range(RING - 1):
         plane = (lead + 1) * planes + sequence_head
         cdna5.tdm.async_load(m_desc, [plane * K, 0], m_ring.index(lead))
         cdna5.tdm.async_load(b_desc, [plane * V + value0, 0], b_ring.index(lead))
+        if lead > 0:
+            cdna5.tdm.async_store(e_desc, [total_rows, 0], e_ring.index(0))
     for group in range(1, num_groups - 1):
         slot = (group - 1) % RING
-        # Wait for this group's pair only; later groups stay in flight.
-        cdna5.tdm.async_wait(2 * (RING - 2))
+        # Wait for this group's M, B pair and the entry store OUT_SLOTS ago.
+        cdna5.tdm.async_wait(3 * (RING - 2))
         ahead = (group + RING - 1) * planes + sequence_head
         cdna5.tdm.async_load(
             m_desc, [ahead * K, 0], m_ring.index((slot + RING - 1) % RING)
@@ -1008,8 +1127,14 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
             m_ring.index(slot).load(b_op),
             b_ring.index(slot).load(layout),
         )
-        next_plane = ((group + 1) * planes + sequence_head).to(gl.int64) * (V * K)
-        cdna5.buffer_store(state, group_entry + next_plane, state_offsets)
+        entry_slot = (group - 1) % OUT_SLOTS
+        e_ring.index(entry_slot).store(state)
+        gl.barrier()
+        next_plane = (group + 1) * planes + sequence_head
+        cdna5.tdm.async_store(
+            e_desc, [next_plane * V + value0, 0], e_ring.index(entry_slot)
+        )
+    cdna5.tdm.async_wait(0)
 
 
 def launch_gluon_kda_paged_prefill_gfx1250(
@@ -1159,6 +1284,7 @@ def launch_gluon_kda_paged_prefill_gfx1250(
         PLANNED=plan is not None,
         num_warps=_PREPARE_WARPS,
     )
+    initial_state = initial_state.contiguous()
     output = torch.empty_like(v)
     final_state = torch.empty_like(initial_state)
     _launch_state_walk(
@@ -1168,7 +1294,7 @@ def launch_gluon_kda_paged_prefill_gfx1250(
         qg=qg,
         aqk=aqk,
         decay=decay,
-        initial_state=initial_state.contiguous(),
+        initial_state=initial_state,
         output=output,
         final_state=final_state,
         cu_seqlens=cu_seqlens,
@@ -1259,8 +1385,12 @@ def _walk_ring(
 
     slot = 2 * tile(key_dim) + tile(block_value)
     if write_output:
+        out_tile = tile(block_value)
         slot += tile(key_dim) + tile(chunk_size)
-    return max(2, min(_WALK_RING_MAX, _WALK_RING_BYTES // slot))
+        # Include the (ring - 1)-slot output staging ring in the LDS budget.
+        slots = (_WALK_RING_BYTES + out_tile) // (slot + out_tile)
+        return max(2, min(_WALK_RING_MAX, slots))
+    return max(2, min(3, _WALK_RING_BYTES // slot))
 
 
 def _walk_plan(
@@ -1525,6 +1655,7 @@ def _launch_state_walk(
             **planned,
         )
         if groups > 2:
+            chain_warps = min(8, key_dim // 16)
             gluon_kda_paged_prefill_chain_groups_gfx1250[(value_dim // 16, planes)](
                 group_entry,
                 group_b,
@@ -1534,7 +1665,8 @@ def _launch_state_walk(
                 K=key_dim,
                 V=value_dim,
                 BV=16,
-                num_warps=4,
+                NW=chain_warps,
+                num_warps=chain_warps,
                 **planned,
             )
 
