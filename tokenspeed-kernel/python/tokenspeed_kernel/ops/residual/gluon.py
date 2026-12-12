@@ -368,6 +368,7 @@ if current_platform().is_amd:
         SHIFTED_MIN_TOKENS,
         launch_gluon_mhc_apply_pre_gfx950,
         launch_gluon_mhc_mixes_gfx950,
+        launch_gluon_mhc_post_apply_pre_gfx950,
         launch_gluon_mhc_post_gfx950,
         launch_gluon_mhc_shifted_post_pre_norm_gfx950,
         prepare_gluon_mhc_shifted_weight_gfx950,
@@ -494,6 +495,34 @@ if current_platform().is_amd:
         """Collapse four streams with RMSNorm and also emit group-32 E4M3 codes."""
         return launch_gluon_mhc_apply_pre_gfx950(
             residual, pre, norm_weight=norm_weight, norm_eps=norm_eps, quantize=True
+        )
+
+    @register_kernel(
+        "residual",
+        "mhc_post_apply_pre",
+        name="gluon_mhc_post_apply_pre_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=frozenset(
+            {
+                format_signature(
+                    residual=dense_tensor_format(torch.bfloat16),
+                    pre=dense_tensor_format(torch.float32),
+                )
+            }
+        ),
+        traits={
+            "buffer_offsets_fit_int32": frozenset({True}),
+            "hc_mult": frozenset({4}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_post_apply_pre_gfx950(
+        hidden_states, residual, post, comb, pre, norm_weight, norm_eps
+    ):
+        """The post-mapping, then the RMSNorm-ed collapse, without the streams."""
+        return launch_gluon_mhc_post_apply_pre_gfx950(
+            hidden_states, residual, post, comb, pre, norm_weight, norm_eps
         )
 
     # The prepared BF16 weight terms select these kernels; the FP32 weight

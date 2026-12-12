@@ -51,6 +51,7 @@ __all__ = [
     "SHIFTED_DECODE_MAX_TOKENS",
     "SHIFTED_MIN_TOKENS",
     "launch_gluon_mhc_apply_pre_gfx950",
+    "launch_gluon_mhc_post_apply_pre_gfx950",
     "launch_gluon_mhc_shifted_post_pre_norm_gfx950",
     "launch_gluon_mhc_mixes_gfx950",
     "launch_gluon_mhc_post_gfx950",
@@ -920,6 +921,127 @@ def launch_gluon_mhc_apply_pre_gfx950(
             enable_fp_fusion=norm,
         )
     return (out, codes, scales) if quantize else out
+
+
+@gluon.jit(do_not_specialize=("num_tokens",))
+def gluon_mhc_post_apply_pre_gfx950(
+    hidden_states,
+    residual,
+    post,
+    comb,
+    pre_mix,
+    norm_weight,
+    out,
+    num_tokens,
+    HIDDEN_SIZE: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    EPS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """The post-mapping, then the normalized collapse of its streams.
+
+    One token a CTA. Each new stream is rounded as gluon_mhc_post_gfx950
+    stores it and collapsed as gluon_mhc_apply_pre_gfx950 reads it back, so
+    the output is bit for bit the two launches'; the new streams themselves
+    are not stored.
+    """
+    token = gl.program_id(0)
+    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    hidden = gl.arange(0, BLOCK_H, layout=layout)
+    mask = hidden < HIDDEN_SIZE
+    x = cdna4.buffer_load(hidden_states, token * HIDDEN_SIZE + hidden, mask=mask).to(
+        gl.float32
+    )
+    base = token * (4 * HIDDEN_SIZE) + hidden
+    r0 = cdna4.buffer_load(residual, base, mask=mask).to(gl.float32)
+    r1 = cdna4.buffer_load(residual, base + HIDDEN_SIZE, mask=mask).to(gl.float32)
+    r2 = cdna4.buffer_load(residual, base + 2 * HIDDEN_SIZE, mask=mask).to(gl.float32)
+    r3 = cdna4.buffer_load(residual, base + 3 * HIDDEN_SIZE, mask=mask).to(gl.float32)
+    acc = gl.zeros([BLOCK_H], gl.float32, layout=layout)
+    for stream in gl.static_range(4):
+        # comb is indexed [input stream, output stream].
+        new = gl.load(post + token * 4 + stream) * x
+        new = gl.fma(gl.load(comb + token * 16 + stream), r0, new)
+        new = gl.fma(gl.load(comb + token * 16 + 4 + stream), r1, new)
+        new = gl.fma(gl.load(comb + token * 16 + 8 + stream), r2, new)
+        new = gl.fma(gl.load(comb + token * 16 + 12 + stream), r3, new)
+        acc += gl.load(pre_mix + token * 4 + stream) * new.to(gl.bfloat16).to(
+            gl.float32
+        )
+    normed = acc.to(gl.bfloat16).to(gl.float32)
+    variance = gl.sum(normed * normed, axis=0) / HIDDEN_SIZE
+    scale = gl.rsqrt(variance + EPS)
+    weight = cdna4.buffer_load(norm_weight, hidden, mask=mask).to(gl.float32)
+    cdna4.buffer_store(
+        (normed * scale * weight).to(gl.bfloat16),
+        out,
+        token * HIDDEN_SIZE + hidden,
+        mask=mask,
+    )
+
+
+def launch_gluon_mhc_post_apply_pre_gfx950(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+) -> torch.Tensor:
+    """The RMSNorm-ed collapse of a post-mapping's streams, in one launch.
+
+    Bit for bit ``launch_gluon_mhc_apply_pre_gfx950(launch_gluon_mhc_post_gfx950(
+    hidden_states, residual, post, comb), pre_mix, norm_weight, norm_eps)``
+    without storing the new streams.
+
+    Args:
+        hidden_states: Contiguous BF16 sublayer output ``[T, H]``.
+        residual: Contiguous BF16 residual streams ``[T, 4, H]``.
+        post: Contiguous FP32 post coefficients ``[T, 4]`` (or ``[T, 4, 1]``).
+        comb: Contiguous FP32 combination ``[T, 4, 4]`` indexed [input, output].
+        pre_mix: Contiguous FP32 collapse coefficients ``[T, 4]``.
+        norm_weight: Contiguous BF16 or FP32 RMSNorm weight ``[H]``.
+        norm_eps: RMSNorm epsilon.
+
+    Returns:
+        BF16 ``[T, H]``.
+    """
+    tokens, hc_mult, hidden_size = residual.shape
+    tensors = (hidden_states, residual, post, comb, pre_mix, norm_weight)
+    if (
+        hc_mult != 4
+        or hidden_states.shape != (tokens, hidden_size)
+        or post.numel() != 4 * tokens
+        or comb.shape != (tokens, 4, 4)
+        or pre_mix.shape != (tokens, 4)
+        or norm_weight.shape != (hidden_size,)
+        or not all(tensor.is_contiguous() for tensor in tensors)
+        or any(tensor.device != residual.device for tensor in tensors)
+        or residual.numel() >= 2**31
+    ):
+        raise ValueError("unsupported GFX950 mHC post + apply-pre inputs")
+    out = hidden_states.new_empty((tokens, hidden_size))
+    if tokens:
+        gluon_mhc_post_apply_pre_gfx950[(tokens,)](
+            hidden_states,
+            residual,
+            post,
+            comb,
+            pre_mix,
+            norm_weight,
+            out,
+            tokens,
+            HIDDEN_SIZE=hidden_size,
+            BLOCK_H=triton.next_power_of_2(hidden_size),
+            EPS=norm_eps,
+            NUM_WARPS=4,
+            num_warps=4,
+            # The collapse contracts to FMA as gluon_mhc_apply_pre_gfx950's
+            # normalized path does.
+            enable_fp_fusion=True,
+        )
+    return out
 
 
 # ===-----------------------------------------------------------------------===#

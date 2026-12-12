@@ -63,6 +63,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     _ReferenceFp8LinearMethod,
     _replicated,
     _use_ascend_fp32_vocab_projection,
+    _v41_hc_finish_input,
     _v41_hc_input,
     v41_hc_pre,
     v41_mxfp8_config,
@@ -660,6 +661,10 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 # The draft has no Engram layers.
                 engram_prefetch=None,
                 **({"gate_rows": gate_rows} if gate_rows is not None else {}),
+            )
+        if confidence_hidden_out is None and pending_post is not None:
+            return _v41_hc_finish_input(pending_post, h, pre_mix, self.norm).reshape(
+                batch, block_size, -1
             )
         if pending_post is not None:
             h = pending_post.finish(h)

@@ -123,6 +123,7 @@ from tokenspeed_kernel.ops.residual import (
     prepare_mhc_decode_weight,
     prepare_mhc_shifted_weight,
     try_mhc_decode_boundary,
+    try_mhc_post_apply_pre,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -884,6 +885,34 @@ def _v41_hc_input(x: torch.Tensor, pre: torch.Tensor, norm: RMSNorm) -> torch.Te
     return mhc_apply_pre(
         x, pre, norm_weight=norm.weight, norm_eps=norm.variance_epsilon
     )
+
+
+def _v41_hc_finish_input(
+    pending: V41HCPost, residual: torch.Tensor, pre: torch.Tensor, norm: RMSNorm
+) -> torch.Tensor:
+    """``_v41_hc_input(pending.finish(residual), pre, norm)``: one launch
+    where a kernel serves it, which does not store the finished streams."""
+    if (
+        isinstance(pending, V41HCPost)
+        and pending.reduce_group is None
+        and _uses_mhc_kernels(pending.x)
+        and all(
+            tensor.is_contiguous()
+            for tensor in (pending.x, residual, pending.post, pending.comb, pre)
+        )
+    ):
+        x = try_mhc_post_apply_pre(
+            pending.x,
+            residual,
+            pending.post,
+            pending.comb,
+            pre,
+            norm.weight,
+            norm.variance_epsilon,
+        )
+        if x is not None:
+            return x
+    return _v41_hc_input(pending.finish(residual), pre, norm)
 
 
 def _decode_all_reduce_rows() -> int:
@@ -5889,6 +5918,11 @@ class DeepseekV41Model(nn.Module):
                 if isinstance(pending_post, V41HCJoined):
                     # The last launch ended with the final norm.
                     return pending_post.x, captured
+                if pending_post is not None and h.shape[0]:
+                    return (
+                        _v41_hc_finish_input(pending_post, h, pre_mix, self.norm),
+                        captured,
+                    )
                 if pending_post is not None:
                     h = pending_post.finish(h)
         if h.shape[0] == 0:

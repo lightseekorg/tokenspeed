@@ -1116,6 +1116,53 @@ def mhc_apply_pre(
     return kernel(residual, pre, norm_weight=norm_weight, norm_eps=norm_eps)
 
 
+def try_mhc_post_apply_pre(
+    x: _torch.Tensor,
+    residual: _torch.Tensor,
+    post: _torch.Tensor,
+    comb: _torch.Tensor,
+    pre: _torch.Tensor,
+    norm_weight: _torch.Tensor,
+    norm_eps: float,
+) -> _torch.Tensor | None:
+    """The RMSNorm-ed collapse of an HC post-mapping's streams, when one
+    kernel serves it.
+
+    Args:
+        x: BF16 sublayer output ``[T, H]``, already reduced across ranks.
+        residual: BF16 residual streams before that sublayer ``[T, 4, H]``.
+        post: FP32 sublayer output mix ``[T, 4]``.
+        comb: FP32 residual mix ``[T, 4, 4]``, input then output HC axes.
+        pre: FP32 collapse coefficients ``[T, 4]``.
+        norm_weight: RMSNorm weight ``[H]``.
+        norm_eps: RMSNorm epsilon.
+
+    Returns:
+        BF16 ``[T, H]``, bit for bit ``mhc_apply_pre(mhc_post(x, residual,
+        post, comb), pre, norm_weight=..., norm_eps=...)``, without the new
+        streams; or None when no kernel serves the inputs. All tensors must
+        be contiguous and colocated.
+    """
+    try:
+        kernel = select_kernel(
+            "residual",
+            "mhc_post_apply_pre",
+            format_signature(
+                residual=dense_tensor_format(residual.dtype),
+                pre=dense_tensor_format(pre.dtype),
+            ),
+            traits={
+                "buffer_offsets_fit_int32": residual.numel() < 2**31,
+                "hc_mult": int(residual.shape[-2]),
+            },
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError:
+        return None
+    return kernel(x, residual, post, comb, pre, norm_weight, norm_eps)
+
+
 def prepare_mhc_shifted_weight(weight: _torch.Tensor) -> _torch.Tensor | None:
     """Prepare an mHC mixer for the shifted post/pre-norm join, when needed.
 
@@ -1613,6 +1660,7 @@ __all__ = [
     "try_gated_residual_prefill",
     "try_mhc_decode_boundary",
     "try_mhc_pre_quantize_fp8",
+    "try_mhc_post_apply_pre",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
 ]
