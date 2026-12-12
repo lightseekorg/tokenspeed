@@ -437,6 +437,25 @@ def test_longcat_unknown_tokens_are_not_reasoning_markers():
     assert grammar.markers is None
 
 
+def test_ergo_schema_follows_the_prompt_thinking_setting():
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(
+            WordLevel({"[UNK]": 0, "<ctrl1>": 1, "<ctrl2>": 2}, unk_token="[UNK]")
+        ),
+        unk_token="[UNK]",
+    )
+    grammar = reasoning_grammar("ergo", tokenizer)
+    assert grammar.markers == (1, 2)
+
+    opened = _host_tag(grammar, [1])
+    closed = _host_tag(grammar, [1, 2])
+    assert _accepts(opened, "thought<ctrl2>" + _ANSWER)
+    assert not _accepts(opened, _ANSWER)
+    assert not _accepts(opened, "thought<ctrl2>" + _WRONG_ANSWER)
+    assert _accepts(closed, _ANSWER)
+    assert not _accepts(closed, "<ctrl1>thought<ctrl2>" + _ANSWER)
+
+
 class _BlockTokenizer:
     """A tokenizer whose only block markers are ``opener`` (id 1) and
     ``closer`` (id 2)."""
@@ -477,6 +496,7 @@ _VOCAB = [
 ]
 _OPEN, _CLOSE, _GAP, _EOS = 1, 2, 12, len(_VOCAB) - 1
 _THINKING_PARSERS = [
+    ("ergo", "<ctrl1>", "<ctrl2>"),
     ("longcat_xml", "<longcat_think>", "</longcat_think>"),
     ("deepseek_r1", "<think>", "</think>"),
     ("deepseek_v31", "<think>", "</think>"),

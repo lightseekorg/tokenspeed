@@ -28,9 +28,12 @@ import torch.nn.functional as F
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter._dflash_fused_kv import forget_kv_buffer_ptrs
 from tokenspeed.runtime.execution.drafter.dflash import DFlash, _gqa_fused_kv_rows
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
 from tokenspeed.runtime.models.dflash import DFlashDraftModel
 
@@ -245,6 +248,31 @@ def test_borrow_residual_buffer_matches_default_zeroed_residual_across_rounds() 
     zeroed_round2 = model._zeroed_residual(embeds)
     assert zeroed_round2.data_ptr() == borrowed.data_ptr()
     assert torch.equal(zeroed_round2, torch.zeros_like(embeds))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU RMSNorm")
+def test_external_residual_uses_draft_precision_with_fp32_embeddings() -> None:
+    model = _draft_model(bias=False, num_layers=0).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=2,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 1, 2),
+    )
+    ids = torch.arange(2, device="cuda")
+    embeds = torch.full((2, HIDDEN_SIZE), 1.001, dtype=torch.float32, device="cuda")
+    # Only the BF16-rounded embedding cancels the supplied residual exactly.
+    residual = torch.full_like(embeds, -1, dtype=torch.bfloat16)
+    out = model(ctx, ids, ids, input_embeds=embeds, residual=residual)
+    torch.testing.assert_close(out.hidden_states, torch.zeros_like(residual))
+
+    with pytest.raises(ValueError, match="external residual"):
+        model(ctx, ids, ids, input_embeds=embeds, residual=torch.zeros_like(embeds))
 
 
 def test_npu_init_fused_kv_helper_rejects_unsupported_before_stacking(
