@@ -3543,7 +3543,19 @@ tile widths are capped to limit register pressure. A bounded CPU cache reuses
 configuration choices across calls. Split counts need not be powers of two;
 the final reduction masks unused partial-result slots.
 
-The gfx950 implementation uses CDNA4 buffer loads and 64-lane waves. The gfx1250
+On gfx950 each logit is read once, so the loads are non-temporal. For
+vocabularies with at least 180,000 columns and batches of 33 rows through 128
+rows, each row splits into 32,768-element tiles. Smaller batches split each
+row into narrower tiles, and larger batches use one program per row.
+The row count selects the kernel and its tile: during warmup
+(`is_warming_up()`) the operator compiles every kernel and tile that any row
+count and either output dtype select, so a new batch size compiles nothing
+while serving. The output stride is a compile-time value. Warmup compiles the
+stride of the warmed buffer and the unit stride.
+
+The gfx950 implementation uses CDNA4 buffer loads and 64-lane waves. Each
+program advances the logits pointer to its row in int64, so the 32-bit
+buffer-load offsets stay within one row at any row count. The gfx1250
 port uses 32-lane waves and buffer loads for split reductions and single tiles.
 Larger rows use double-buffered TDM loads, overlapping the next tile's transfer
 with per-lane candidate updates and reducing across lanes once per row. The
