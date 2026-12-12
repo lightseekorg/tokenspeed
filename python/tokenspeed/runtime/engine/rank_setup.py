@@ -321,9 +321,11 @@ def request_length_limits(
                 f"{kv_capacity_tokens} tokens"
             )
     logger.info(
-        f"Single-request token limit: cache={max_single_request_tokens!s} "
-        f"model={context_len!s} effective={max_model_len!s} "
-        f"max_input={max_req_input_len!s}",
+        "Single-request token limit: cache=%s model=%s effective=%s max_input=%s",
+        max_single_request_tokens,
+        context_len,
+        max_model_len,
+        max_req_input_len,
     )
     return max_model_len, max_req_input_len
 

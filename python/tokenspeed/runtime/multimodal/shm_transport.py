@@ -28,6 +28,7 @@ or device-transfer policy.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from collections.abc import Sequence
@@ -176,9 +177,11 @@ class ShmTensorHandle(msgspec.Struct, eq=False, dict=True):
             self._close_and_unlink()
         if LOG_MM_TIMING and started is not None:
             logger.info(
-                f"mm_timing shm_consume_ms name={self.shm_name!s} elapsed="
-                f"{(time.perf_counter() - started) * 1000:.3f} shape="
-                f"{list(self.shape)!s} dtype={self.dtype!s}",
+                "mm_timing shm_consume_ms name=%s elapsed=%.3f shape=%s dtype=%s",
+                self.shm_name,
+                (time.perf_counter() - started) * 1000,
+                list(self.shape),
+                self.dtype,
             )
         return dst
 
@@ -195,9 +198,11 @@ class ShmTensorHandle(msgspec.Struct, eq=False, dict=True):
             dst = self._copy_to_pinned()
         if LOG_MM_TIMING and started is not None:
             logger.info(
-                f"mm_timing shm_copy_to_pinned_ms name={self.shm_name!s} elapsed="
-                f"{(time.perf_counter() - started) * 1000:.3f} shape="
-                f"{list(self.shape)!s} dtype={self.dtype!s}",
+                "mm_timing shm_copy_to_pinned_ms name=%s elapsed=%.3f shape=%s dtype=%s",
+                self.shm_name,
+                (time.perf_counter() - started) * 1000,
+                list(self.shape),
+                self.dtype,
             )
         return dst
 
@@ -234,9 +239,11 @@ class ShmTensorHandle(msgspec.Struct, eq=False, dict=True):
             self._close_and_unlink()
         if LOG_MM_TIMING and started is not None:
             logger.info(
-                f"mm_timing shm_copy_into_ms name={self.shm_name!s} elapsed="
-                f"{(time.perf_counter() - started) * 1000:.3f} shape="
-                f"{list(self.shape)!s} dtype={self.dtype!s}",
+                "mm_timing shm_copy_into_ms name=%s elapsed=%.3f shape=%s dtype=%s",
+                self.shm_name,
+                (time.perf_counter() - started) * 1000,
+                list(self.shape),
+                self.dtype,
             )
 
     def _copy_to_pinned(self) -> torch.Tensor:
@@ -265,11 +272,9 @@ class ShmTensorHandle(msgspec.Struct, eq=False, dict=True):
             if segment is None:
                 segment = shared_memory.SharedMemory(name=self.shm_name)
             segment.close()
-            try:
+            # Another rank already won the unlink race; benign.
+            with contextlib.suppress(FileNotFoundError):
                 segment.unlink()
-            except FileNotFoundError:
-                # Another rank already won the unlink race; benign.
-                pass
         except FileNotFoundError:
             pass
 
@@ -279,9 +284,11 @@ class ShmTensorHandle(msgspec.Struct, eq=False, dict=True):
         self._close_and_unlink()
         if LOG_MM_TIMING and started is not None:
             logger.info(
-                f"mm_timing shm_release_ms name={self.shm_name!s} elapsed="
-                f"{(time.perf_counter() - started) * 1000:.3f} shape="
-                f"{list(self.shape)!s} dtype={self.dtype!s}",
+                "mm_timing shm_release_ms name=%s elapsed=%.3f shape=%s dtype=%s",
+                self.shm_name,
+                (time.perf_counter() - started) * 1000,
+                list(self.shape),
+                self.dtype,
             )
 
 
@@ -353,8 +360,11 @@ def prepare_shm_features(
     if LOG_MM_TIMING and started is not None:
         item_count = sum(len(mm.mm_items) for mm in pending)
         logger.info(
-            f"mm_timing shm_attach_ms requests={len(pending):d} items={item_count:d} "
-            f"elapsed={(time.perf_counter() - started) * 1000:.3f} "
-            f"cross_node_handles={cross_node_handles:d} cross_node_bytes="
-            f"{cross_node_bytes:d}",
+            "mm_timing shm_attach_ms requests=%d items=%d elapsed=%.3f "
+            "cross_node_handles=%d cross_node_bytes=%d",
+            len(pending),
+            item_count,
+            (time.perf_counter() - started) * 1000,
+            cross_node_handles,
+            cross_node_bytes,
         )

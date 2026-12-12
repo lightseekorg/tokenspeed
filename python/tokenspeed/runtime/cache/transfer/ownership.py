@@ -114,7 +114,7 @@ class BlockOwnerTranslation:
             ],
             host_virtual_counts=[
                 1 + num_host_lcm_blocks * packing * shard
-                for packing, shard in zip(host_group_packing, shard_counts)
+                for packing, shard in zip(host_group_packing, shard_counts, strict=True)
             ],
             rank=rank,
         )
@@ -155,7 +155,7 @@ class BlockOwnerTranslation:
             device_ids[group].append(device_block)
             host_ids[group].append(host_block)
         owned: list[tuple[int, tuple[int, int, int]]] = []
-        for group, shard in enumerate(self.shard_counts):
+        for group, _shard in enumerate(self.shard_counts):
             if not device_ids[group]:
                 continue
             device_owned, device_local, host_local = self._translate_group_pair(
@@ -163,13 +163,18 @@ class BlockOwnerTranslation:
             )
             owned_positions = [
                 position
-                for position, is_owned in zip(positions[group], device_owned.tolist())
+                for position, is_owned in zip(
+                    positions[group], device_owned.tolist(), strict=True
+                )
                 if is_owned
             ]
             owned.extend(
                 (position, (group, int(device_block), int(host_block)))
                 for position, device_block, host_block in zip(
-                    owned_positions, device_local.tolist(), host_local.tolist()
+                    owned_positions,
+                    device_local.tolist(),
+                    host_local.tolist(),
+                    strict=True,
                 )
             )
         return owned
@@ -313,12 +318,16 @@ class BlockOwnerTranslation:
             # ``host_local`` lists the owned pages only, in input order.
             owned_positions = [
                 position
-                for position, is_owned in zip(positions[group], host_owned.tolist())
+                for position, is_owned in zip(
+                    positions[group], host_owned.tolist(), strict=True
+                )
                 if is_owned
             ]
             owned.extend(
                 (position, (group, int(local)))
-                for position, local in zip(owned_positions, host_local.tolist())
+                for position, local in zip(
+                    owned_positions, host_local.tolist(), strict=True
+                )
             )
         owned.sort(key=lambda item: item[0])
         return owned

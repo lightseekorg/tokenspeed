@@ -517,8 +517,9 @@ def _check_received_keys(
         unused_keys = received_keys - required_keys
     if unused_keys:
         logger.warning(
-            f"Unrecognized keys in `rope_scaling` for 'rope_type'='{rope_type!s}': "
-            f"{unused_keys!s}",
+            "Unrecognized keys in `rope_scaling` for 'rope_type'='%s': %s",
+            rope_type,
+            unused_keys,
         )
 
 
@@ -552,7 +553,8 @@ def _validate_linear_scaling_rope_parameters(
     factor = rope_scaling["factor"]
     if factor is None or not isinstance(factor, float) or factor < 1.0:
         logger.warning(
-            f"`rope_scaling`'s factor field must be a float >= 1, got {factor!s}",
+            "`rope_scaling`'s factor field must be a float >= 1, got %s",
+            factor,
         )
 
 
@@ -573,7 +575,8 @@ def _validate_dynamic_scaling_rope_parameters(
     factor = rope_scaling["factor"]
     if factor is None or not isinstance(factor, float) or factor < 1.0:
         logger.warning(
-            f"`rope_scaling`'s factor field must be a float >= 1, got {factor!s}",
+            "`rope_scaling`'s factor field must be a float >= 1, got %s",
+            factor,
         )
 
 
@@ -599,7 +602,8 @@ def _validate_yarn_parameters(config: PretrainedConfig, ignore_keys: set | None 
     factor = rope_scaling["factor"]
     if factor is None or not isinstance(factor, float) or factor < 1.0:
         logger.warning(
-            f"`rope_scaling`'s factor field must be a float >= 1, got {factor!s}",
+            "`rope_scaling`'s factor field must be a float >= 1, got %s",
+            factor,
         )
 
     attention_factor = rope_scaling.get("attention_factor")
@@ -608,24 +612,29 @@ def _validate_yarn_parameters(config: PretrainedConfig, ignore_keys: set | None 
     ):
         logger.warning(
             "`rope_scaling`'s attention_factor field must be a float greater than 0, "
-            f"got {attention_factor!s}",
+            "got %s",
+            attention_factor,
         )
     beta_fast = rope_scaling.get("beta_fast")
     if beta_fast is not None and not isinstance(beta_fast, float):
         logger.warning(
-            f"`rope_scaling`'s beta_fast field must be a float, got {beta_fast!s}",
+            "`rope_scaling`'s beta_fast field must be a float, got %s",
+            beta_fast,
         )
     beta_slow = rope_scaling.get("beta_slow")
     if beta_slow is not None and not isinstance(beta_slow, float):
         logger.warning(
-            f"`rope_scaling`'s beta_slow field must be a float, got {beta_slow!s}",
+            "`rope_scaling`'s beta_slow field must be a float, got %s",
+            beta_slow,
         )
 
     if (beta_fast or 32) < (beta_slow or 1):
         logger.warning(
             "`rope_scaling`'s beta_fast field must be greater than beta_slow, got "
-            f"beta_fast={beta_fast!s} (defaults to 32 if None) and beta_slow="
-            f"{beta_slow!s} (defaults to 1 if None)",
+            "beta_fast=%s (defaults to 32 if None) and beta_slow=%s (defaults to 1 "
+            "if None)",
+            beta_fast,
+            beta_slow,
         )
 
 
@@ -658,13 +667,14 @@ def _validate_longrope_parameters(
         isinstance(x, (int, float)) for x in short_factor
     ):
         logger.warning(
-            "`rope_scaling`'s short_factor field must be a list of numbers, got "
-            f"{short_factor!s}",
+            "`rope_scaling`'s short_factor field must be a list of numbers, got %s",
+            short_factor,
         )
-    if not len(short_factor) == dim // 2:
+    if len(short_factor) != dim // 2:
         logger.warning(
-            f"`rope_scaling`'s short_factor field must have length {dim // 2!s}, got "
-            f"{len(short_factor)!s}",
+            "`rope_scaling`'s short_factor field must have length %s, got %s",
+            dim // 2,
+            len(short_factor),
         )
 
     long_factor = rope_scaling.get("long_factor")
@@ -672,13 +682,14 @@ def _validate_longrope_parameters(
         isinstance(x, (int, float)) for x in long_factor
     ):
         logger.warning(
-            "`rope_scaling`'s long_factor field must be a list of numbers, got "
-            f"{long_factor!s}",
+            "`rope_scaling`'s long_factor field must be a list of numbers, got %s",
+            long_factor,
         )
-    if not len(long_factor) == dim // 2:
+    if len(long_factor) != dim // 2:
         logger.warning(
-            f"`rope_scaling`'s long_factor field must have length {dim // 2!s}, got "
-            f"{len(long_factor)!s}",
+            "`rope_scaling`'s long_factor field must have length %s, got %s",
+            dim // 2,
+            len(long_factor),
         )
 
     # Handle Phi3 divergence: prefer the use of `attention_factor` and/or `factor` over
@@ -697,16 +708,19 @@ def _validate_longrope_parameters(
             logger.warning("Missing required keys in `rope_scaling`: 'factor'")
         elif not isinstance(factor, float) or factor < 1.0:
             logger.warning(
-                f"`rope_scaling`'s factor field must be a float >= 1, got {factor!s}",
+                "`rope_scaling`'s factor field must be a float >= 1, got %s",
+                factor,
             )
 
         attention_factor = rope_scaling.get("attention_factor")
-        if attention_factor is not None:
-            if not isinstance(attention_factor, float) or attention_factor < 0.0:
-                logger.warning(
-                    "`rope_scaling`'s attention_factor field must be a float greater "
-                    f"than 0, got {attention_factor!s}",
-                )
+        if attention_factor is not None and (
+            not isinstance(attention_factor, float) or attention_factor < 0.0
+        ):
+            logger.warning(
+                "`rope_scaling`'s attention_factor field must be a float greater "
+                "than 0, got %s",
+                attention_factor,
+            )
 
 
 def _validate_llama3_parameters(
@@ -731,26 +745,28 @@ def _validate_llama3_parameters(
     factor = rope_scaling["factor"]
     if factor is None or not isinstance(factor, float) or factor < 1.0:
         logger.warning(
-            f"`rope_scaling`'s factor field must be a float >= 1, got {factor!s}",
+            "`rope_scaling`'s factor field must be a float >= 1, got %s",
+            factor,
         )
 
     low_freq_factor = rope_scaling["low_freq_factor"]
     high_freq_factor = rope_scaling["high_freq_factor"]
     if low_freq_factor is None or not isinstance(low_freq_factor, float):
         logger.warning(
-            "`rope_scaling`'s low_freq_factor field must be a float, got "
-            f"{low_freq_factor!s}",
+            "`rope_scaling`'s low_freq_factor field must be a float, got %s",
+            low_freq_factor,
         )
     if high_freq_factor is None or not isinstance(high_freq_factor, float):
         logger.warning(
-            "`rope_scaling`'s high_freq_factor field must be a float, got "
-            f"{high_freq_factor!s}",
+            "`rope_scaling`'s high_freq_factor field must be a float, got %s",
+            high_freq_factor,
         )
     if high_freq_factor <= low_freq_factor:
         logger.warning(
             "`rope_scaling`'s high_freq_factor field must be greater than "
-            f"low_freq_factor, got high_freq_factor={high_freq_factor!s} and "
-            f"low_freq_factor={low_freq_factor!s}",
+            "low_freq_factor, got high_freq_factor=%s and low_freq_factor=%s",
+            high_freq_factor,
+            low_freq_factor,
         )
 
     original_max_position_embeddings = rope_scaling["original_max_position_embeddings"]
@@ -759,13 +775,15 @@ def _validate_llama3_parameters(
     ):
         logger.warning(
             "`rope_scaling`'s original_max_position_embeddings field must be an "
-            f"integer, got {original_max_position_embeddings!s}",
+            "integer, got %s",
+            original_max_position_embeddings,
         )
     if original_max_position_embeddings >= config.max_position_embeddings:
         logger.warning(
-            "`rope_scaling`'s original_max_position_embeddings field must be less than "
-            f"max_position_embeddings, got {original_max_position_embeddings!s} and "
-            f"max_position_embeddings={config.max_position_embeddings!s}",
+            "`rope_scaling`'s original_max_position_embeddings field must be less "
+            "than max_position_embeddings, got %s and max_position_embeddings=%s",
+            original_max_position_embeddings,
+            config.max_position_embeddings,
         )
 
 
@@ -798,5 +816,6 @@ def rope_config_validation(config: PretrainedConfig, ignore_keys: set | None = N
     else:
         logger.warning(
             "Missing validation function mapping in `ROPE_VALIDATION_FUNCTIONS` for "
-            f"'rope_type'='{rope_type!s}'",
+            "'rope_type'='%s'",
+            rope_type,
         )

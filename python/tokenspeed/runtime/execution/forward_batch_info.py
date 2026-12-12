@@ -59,7 +59,7 @@ class ForwardMode(IntEnum):
         return self == ForwardMode.DECODE or self == ForwardMode.IDLE
 
     @staticmethod
-    def from_num_extends(num_extends: int, batch_size: int) -> "ForwardMode":
+    def from_num_extends(num_extends: int, batch_size: int) -> ForwardMode:
         if batch_size <= 0:
             return ForwardMode.IDLE
         elif num_extends > 0:

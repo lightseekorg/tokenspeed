@@ -42,8 +42,8 @@ def get_model(
 
 
 __all__ = [
-    "get_model",
-    "get_model_loader",
     "BaseModelLoader",
+    "get_model",
     "get_model_architecture",
+    "get_model_loader",
 ]

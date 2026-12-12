@@ -114,10 +114,13 @@ class CacheTransferContract:
         )
 
 
+_DEFAULT_CACHE_TRANSFER_SCHEMA = CacheTransferSchema()
+
+
 def build_arena_cache_transfer_contract(
     arena: object,
     *,
-    transfer_schema: CacheTransferSchema = CacheTransferSchema(),
+    transfer_schema: CacheTransferSchema = _DEFAULT_CACHE_TRANSFER_SCHEMA,
 ) -> tuple[CacheTransferContract, int]:
     """Build the PD wire envelope from the cache arena it transfers."""
     if not arena.supports_disaggregation:
@@ -198,7 +201,7 @@ __all__ = [
     "CacheProducerSchedule",
     "CacheTransferContract",
     "CacheTransferSchema",
+    "build_arena_cache_transfer_contract",
     "build_cache_fields_by_producer_step",
     "build_cache_transfer_schema",
-    "build_arena_cache_transfer_contract",
 ]

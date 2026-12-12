@@ -185,8 +185,8 @@ class DistributedInitializer:
     ) -> float:
         torch.get_device_module(config.device).set_device(config.gpu_id)
         logger.info(
-            "Init torch distributed begin. Avail mem="
-            f"{get_available_gpu_memory(config.device, config.gpu_id):.4f} GB",
+            "Init torch distributed begin. Avail mem=%.4f GB",
+            get_available_gpu_memory(config.device, config.gpu_id),
         )
         if config.device == "cuda":
             maybe_set_numa_aware_cpu_affinity(config.gpu_id)
@@ -307,19 +307,22 @@ class DistributedInitializer:
                         hidden_dim=config.hidden_size,
                     )
                     logger.info(
-                        f"trtllm one-shot all-reduce for group {group!s}: "
-                        f"{('enabled' if ok else 'unavailable (NCCL fallback)')!s}",
+                        "trtllm one-shot all-reduce for group %s: %s",
+                        group,
+                        "enabled" if ok else "unavailable (NCCL fallback)",
                     )
 
         logger.info(
-            "Init comm buff end. Avail mem="
-            f"{get_available_gpu_memory(config.device, config.gpu_id):.4f} GB",
+            "Init comm buff end. Avail mem=%.4f GB",
+            get_available_gpu_memory(config.device, config.gpu_id),
         )
         mapping = config.mapping
         logger.info(
-            f"Current Process distributed state:  global rank: {mapping.rank!s}  "
-            f"attn_tp_rank: {mapping.attn.tp_rank!s}  attn_dp_rank: "
-            f"{mapping.attn.dp_rank!s}",
+            "Current Process distributed state:  global rank: %s  attn_tp_rank: %s  "
+            "attn_dp_rank: %s",
+            mapping.rank,
+            mapping.attn.tp_rank,
+            mapping.attn.dp_rank,
         )
 
         # Include startup-owned communication resources in the memory floor.

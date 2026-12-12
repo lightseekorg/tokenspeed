@@ -120,7 +120,9 @@ def assign_encoded_embeddings(
             f"{total} post-merge tokens; check the token-count / grid contract"
         )
     has_deepstack = getattr(model, "num_deepstack_embeddings", 0) > 0
-    for item, emb in zip(items, torch.split(output, per_item_tokens, dim=0)):
+    for item, emb in zip(
+        items, torch.split(output, per_item_tokens, dim=0), strict=True
+    ):
         if has_deepstack:
             main, deep = model.separate_deepstack_embeds(emb)
             item.encoded = main.contiguous()
@@ -146,13 +148,14 @@ def make_embedding_cache(l1_bytes: int, l2_bytes: int, device: str):
     """
     if l2_bytes > 0:
         logger.info(
-            f"EPD encode embedding cache: L1(VRAM)={l1_bytes >> 20:d} MiB, L2(host "
-            f"DRAM)={l2_bytes >> 20:d} MiB",
+            "EPD encode embedding cache: L1(VRAM)=%d MiB, L2(host DRAM)=%d MiB",
+            l1_bytes >> 20,
+            l2_bytes >> 20,
         )
         return TieredEmbeddingCache(l1_bytes, l2_bytes, device=device)
     logger.info(
-        f"EPD encode embedding cache: L1(VRAM)={l1_bytes >> 20:d} MiB (host-DRAM L2 "
-        "disabled)",
+        "EPD encode embedding cache: L1(VRAM)=%d MiB (host-DRAM L2 disabled)",
+        l1_bytes >> 20,
     )
     return EmbeddingCache(l1_bytes)
 
@@ -462,7 +465,7 @@ class EncodeDataPlane:
                 for modality, items in by_modality.items():
                     output = self._feature_fn(modality)(items)
                     assign_encoded_embeddings(items, output, self._model)
-        except Exception as error:  # noqa: BLE001 - fails this batch's rooms only
+        except Exception as error:
             logger.exception("an EPD encode batch failed")
             failure = f"the vision tower failed: {error}"
         outcomes = []
@@ -692,16 +695,16 @@ class EncodeBootstrap:
         metrics_options = None
         if server_args.enable_metrics and first:
             metrics_service.connect(port_args.metrics_producer_configs)
-            metrics_options = dict(
-                labels={
+            metrics_options = {
+                "labels": {
                     "model_name": server_args.served_model_name,
                     "app_key": server_args.app_key or "",
                     "dp_rank": "0",
                 },
-                enabled=True,
-                reporters=server_args.metrics_reporters or ["prometheus"],
-                event_sink=metrics_service.get_event_sink(),
-            )
+                "enabled": True,
+                "reporters": server_args.metrics_reporters or ["prometheus"],
+                "event_sink": metrics_service.get_event_sink(),
+            }
         #: The data plane the host's threads call.
         self.data_plane = EncodeDataPlane(
             model=model,

@@ -164,10 +164,10 @@ class ProcessGroupManager:
                 )
                 if self.single_rank_nccl_buffsize is not None:
                     logger.info(
-                        f"One-rank world: NCCL_BUFFSIZE={self.single_rank_nccl_buffsize} "
-                        "for this process. A multi-rank group joined later, such as "
-                        "the weight-update group, uses it too; set NCCL_BUFFSIZE to "
-                        "override."
+                        "One-rank world: NCCL_BUFFSIZE=%s for this process. A "
+                        "multi-rank group joined later, such as the weight-update "
+                        "group, uses it too; set NCCL_BUFFSIZE to override.",
+                        self.single_rank_nccl_buffsize,
                     )
 
             dist.init_process_group(

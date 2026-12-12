@@ -95,30 +95,30 @@ def register_drafter(
 
 
 __all__ = [
+    "ModelProfile",
+    "PeerHostRegionPlanner",
     "PostModelInitContext",
     "PostModelInitHook",
-    "register_post_model_init_hook",
-    "get_post_model_init_hooks",
-    "PeerHostRegionPlanner",
-    "register_peer_host_region_planner",
-    "get_peer_host_region_planner",
-    "register_trace_provider",
-    "get_trace_provider",
-    "TraceProvider",
-    "register_drafter",
-    "ModelProfile",
     "RegisteredModel",
+    "TraceProvider",
+    "get_extra_server_args",
+    "get_peer_host_region_planner",
+    "get_post_model_init_hooks",
+    "get_trace_provider",
     "register_attention_backend",
     "register_cache_pool",
     "register_cache_recipe",
     "register_config",
+    "register_drafter",
+    "register_extra_server_args",
     "register_linear_attention_backend",
     "register_model",
-    "register_numerics_envelope",
     "register_model_rl_numerics",
+    "register_numerics_envelope",
+    "register_peer_host_region_planner",
+    "register_post_model_init_hook",
     "register_sampling_backend",
-    "register_extra_server_args",
-    "get_extra_server_args",
+    "register_trace_provider",
     "registered_architectures",
     "registered_model",
     "resolve_model_profile",
@@ -209,7 +209,7 @@ def _put(table: dict, key: Any, value: Any, *, kind: str, override: bool) -> Non
                 f"{kind} {key!r} is already registered; pass override=True to "
                 "replace it"
             )
-        logger.warning(f"Plugin registration overrides {kind} {key!r}")
+        logger.warning("Plugin registration overrides %s %r", kind, key)
     table[key] = value
 
     def undo() -> None:
@@ -495,8 +495,9 @@ def _mirror_autoconfig(model_type: str, cls: type[PretrainedConfig], *, override
     extra = vars(CONFIG_MAPPING).get("_extra_content")
     if not isinstance(extra, dict):
         logger.warning(
-            f"Transformers' AutoConfig mapping has no extra-content table; "
-            f"not mirroring config model_type {model_type!r} into AutoConfig"
+            "Transformers' AutoConfig mapping has no extra-content table; not "
+            "mirroring config model_type %r into AutoConfig",
+            model_type,
         )
         return
     prior = extra.get(model_type, _MISSING)

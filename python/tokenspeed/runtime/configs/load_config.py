@@ -29,7 +29,7 @@ from tokenspeed.runtime.utils import get_colorful_logger
 logger = get_colorful_logger(__name__)
 
 
-class LoadFormat(str, enum.Enum):
+class LoadFormat(enum.StrEnum):
     AUTO = "auto"
     PT = "pt"
     SAFETENSORS = "safetensors"
@@ -105,8 +105,8 @@ class LoadConfig:
 
         if self.ignore_patterns is not None and len(self.ignore_patterns) > 0:
             logger.info(
-                "Ignoring the following patterns when downloading weights: "
-                f"{self.ignore_patterns!s}",
+                "Ignoring the following patterns when downloading weights: %s",
+                self.ignore_patterns,
             )
         else:
             self.ignore_patterns = ["original/**/*"]

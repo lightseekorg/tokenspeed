@@ -85,8 +85,10 @@ def get_bool_env_var(name: str, default: str = "false") -> bool:
     if (value not in truthy_values) and (value not in falsy_values):
         if value not in _warned_bool_env_var_keys:
             logger.warning(
-                f"get_bool_env_var({name!s}) see non-understandable value={value!s} and"
-                " treat as false",
+                "get_bool_env_var(%s) see non-understandable value=%s and treat as "
+                "false",
+                name,
+                value,
             )
         _warned_bool_env_var_keys.add(value)
 
@@ -135,8 +137,10 @@ def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
 
     proc.cpu_affinity(list(cpu_affinity))
     logger.info(
-        f"Worker process {proc.pid!s} pinned to {len(cpu_affinity)!s} NUMA-local CPUs "
-        f"for device {device_id!s}.",
+        "Worker process %s pinned to %s NUMA-local CPUs for device %s.",
+        proc.pid,
+        len(cpu_affinity),
+        device_id,
     )
 
 
@@ -155,9 +159,10 @@ def get_available_gpu_memory(
 
         if device_module.current_device() != gpu_id:
             logger.debug(
-                f"Current device is not {gpu_id!s}, but "
-                f"{device_module.current_device()!s}, which may cause useless "
-                "memory allocation for torch CUDA context.",
+                "Current device is not %s, but %s, which may cause useless memory "
+                "allocation for torch CUDA context.",
+                gpu_id,
+                device_module.current_device(),
             )
 
         if empty_cache:
@@ -246,7 +251,7 @@ def set_ulimit(target_soft_limit=65535):
         try:
             resource.setrlimit(resource_type, (target_soft_limit, current_hard))
         except ValueError as e:
-            logger.warning(f"Failed to set RLIMIT_NOFILE: {e!s}")
+            logger.warning("Failed to set RLIMIT_NOFILE: %s", e)
 
     # stack size
     resource_type = resource.RLIMIT_STACK
@@ -258,7 +263,7 @@ def set_ulimit(target_soft_limit=65535):
                 resource_type, (target_soft_limit_stack_size, current_hard)
             )
         except ValueError as e:
-            logger.warning(f"Failed to set RLIMIT_STACK: {e!s}")
+            logger.warning("Failed to set RLIMIT_STACK: %s", e)
 
 
 def prepare_model_and_tokenizer(model_path: str, tokenizer_path: str):
@@ -308,19 +313,19 @@ def configure_logger(server_args, prefix: str = ""):
 
     suppress_noisy_third_party_logs()
 
-    if TOKENSPEED_LOGGING_CONFIG_PATH := envs.TOKENSPEED_LOGGING_CONFIG_PATH.get():
+    if logging_config_path := envs.TOKENSPEED_LOGGING_CONFIG_PATH.get():
         if server_args.enable_async_logging:
             raise ValueError(
                 "--enable-async-logging cannot be combined with "
                 "TOKENSPEED_LOGGING_CONFIG_PATH; configure async handlers in "
                 "the custom file or use the default logging configuration"
             )
-        if not os.path.exists(TOKENSPEED_LOGGING_CONFIG_PATH):
+        if not os.path.exists(logging_config_path):
             raise FileNotFoundError(
                 "Setting TOKENSPEED_LOGGING_CONFIG_PATH from env with "
-                f"{TOKENSPEED_LOGGING_CONFIG_PATH} but it does not exist!"
+                f"{logging_config_path} but it does not exist!"
             )
-        with open(TOKENSPEED_LOGGING_CONFIG_PATH, encoding="utf-8") as file:
+        with open(logging_config_path, encoding="utf-8") as file:
             custom_config = json.loads(file.read())
         stop_async_logging()
         logging.config.dictConfig(custom_config)
@@ -389,9 +394,7 @@ def set_prometheus_multiproc_dir():
     else:
         prometheus_multiproc_dir = tempfile.TemporaryDirectory()
         os.environ["PROMETHEUS_MULTIPROC_DIR"] = prometheus_multiproc_dir.name
-    logger.debug(
-        f"PROMETHEUS_MULTIPROC_DIR: {os.environ['PROMETHEUS_MULTIPROC_DIR']!s}"
-    )
+    logger.debug("PROMETHEUS_MULTIPROC_DIR: %s", os.environ["PROMETHEUS_MULTIPROC_DIR"])
 
 
 def add_prometheus_middleware(app):
@@ -468,8 +471,9 @@ def _get_nvgpu_memory_capacity_nvml() -> float | None:
             pynvml.nvmlShutdown()
     except pynvml.NVMLError as e:
         logger.warning(
-            f"Failed to query GPU memory capacity via NVML ({e}); "
-            "falling back to nvidia-smi."
+            "Failed to query GPU memory capacity via NVML (%s); falling back to "
+            "nvidia-smi.",
+            e,
         )
         return None
 
@@ -502,7 +506,8 @@ def get_nvgpu_memory_capacity():
             # typically in NVIDIA MIG mode.
             if torch.cuda.is_available():
                 logger.warning(
-                    "Failed to get GPU memory capacity from nvidia-smi, falling back to torch.cuda.mem_get_info()."
+                    "Failed to get GPU memory capacity from nvidia-smi, falling back "
+                    "to torch.cuda.mem_get_info()."
                 )
                 return torch.cuda.mem_get_info()[1] // 1024 // 1024  # unit: MB
             raise ValueError("No GPU memory values found.")
@@ -510,10 +515,10 @@ def get_nvgpu_memory_capacity():
         # Return the minimum memory value
         return min(memory_values)
 
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         raise RuntimeError(
             "nvidia-smi not found. Ensure NVIDIA drivers are installed and accessible."
-        )
+        ) from exc
 
 
 def crash_on_warnings():
@@ -634,8 +639,7 @@ def launch_metrics_server(server_args: ServerArgs) -> uvicorn.Server | None:
         sock = config.bind_socket()
     except SystemExit:
         logger.error(
-            f"metrics server failed to bind {host!s}:{port!s}; "
-            "metrics endpoint disabled"
+            "metrics server failed to bind %s:%s; metrics endpoint disabled", host, port
         )
         return None
     server = uvicorn.Server(config)
@@ -643,11 +647,11 @@ def launch_metrics_server(server_args: ServerArgs) -> uvicorn.Server | None:
     def _serve():
         try:
             server.run(sockets=[sock])
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"metrics server stopped: {e!s}")
+        except Exception as e:
+            logger.error("metrics server stopped: %s", e)
 
     threading.Thread(target=_serve, daemon=True, name="engine-metrics-server").start()
-    logger.info(f"Prometheus metrics available at http://{host!s}:{port!s}/metrics")
+    logger.info("Prometheus metrics available at http://%s:%s/metrics", host, port)
     return server
 
 
@@ -713,7 +717,7 @@ def lru_cache_frozenset(maxsize=128):
         try:
             hash(o)
             return o
-        except TypeError:
+        except TypeError as exc:
             # Not hashable; convert based on type
             if isinstance(o, (dict)):
                 return frozenset(
@@ -726,7 +730,7 @@ def lru_cache_frozenset(maxsize=128):
             ):
                 return tuple(_to_hashable(v) for v in o)
             else:
-                raise TypeError(f"Cannot make hashable: {type(o)}")
+                raise TypeError(f"Cannot make hashable: {type(o)}") from exc
 
     def decorator(func):
         cache = OrderedDict()
@@ -849,7 +853,7 @@ def maybe_model_redirect(model: str) -> str:
         model_redirect_path
     )
     if redirect_model := redirect_dict.get(model):
-        logger.info(f"model redirect: [ {model!s} ] -> [ {redirect_model!s} ]")
+        logger.info("model redirect: [ %s ] -> [ %s ]", model, redirect_model)
         return redirect_model
 
     return model

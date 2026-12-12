@@ -277,7 +277,7 @@ class ProjectionWorkspace:
         # Projection retains these views until teardown. Keep their addresses
         # independent of the executor-managed global pool, which can be unfrozen
         # and grown during reconfiguration.
-        self.scratch_pool: "WorkspacePool | None" = scratch_pool
+        self.scratch_pool: WorkspacePool | None = scratch_pool
         self.send, self.received, gemm = scratch_pool.allocate(*spec.scratch_specs)
         self.gathered = gemm if spec.kind in ("column", "gather") else None
         self.partial = gemm if reduced else None
@@ -288,7 +288,7 @@ class ProjectionWorkspace:
         self.fused_column = None
         self.fused_row = None
         self.copy_engine: CopyEngineGather | None = None
-        self.gemm_reduce_scatter: "GemmReduceScatterState | None" = None
+        self.gemm_reduce_scatter: GemmReduceScatterState | None = None
         self.owner_rows: OwnerRowStores | None = None
 
     def close(self) -> None:
@@ -852,8 +852,10 @@ class ProjectionBackend:
             and dist.get_rank() == spec.group[0]
         ):
             logger.info(
-                f"Fused TP projection not prepared for group {spec.group}: "
-                f"{fused_disabled_reason}; using ordinary projection"
+                "Fused TP projection not prepared for group %s: %s; using ordinary "
+                "projection",
+                spec.group,
+                fused_disabled_reason,
             )
 
         _warmup_projection(workspace)

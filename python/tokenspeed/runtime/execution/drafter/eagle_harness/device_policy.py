@@ -412,7 +412,7 @@ def _check_cost_data(
             len(target.ratio) < len(index)
             or len(index) > _MAX_WIDTHS
             or not all(isinstance(w, int) and 0 <= w < _INT32_MAX for w in index)
-            or any(b <= a for a, b in zip(index, index[1:]))
+            or any(b <= a for a, b in zip(index, index[1:], strict=False))
         ):
             raise ValueError(
                 f"{where} interval {interval}: the device policy needs a ratio per "
@@ -553,7 +553,7 @@ def _build_tables(
     ids = {bs: i for i, bs in enumerate(dict.fromkeys(nearest))}
     costs = [cost_data[bs] for bs in ids]
     names = [f"EAGLE-Harness cost data bs_{bs}" for bs in ids]
-    for cost, name in zip(costs, names):
+    for cost, name in zip(costs, names, strict=True):
         _check_cost_data(
             cost, name, policy.chain, policy.exec_mode, policy.verify_num_limit
         )

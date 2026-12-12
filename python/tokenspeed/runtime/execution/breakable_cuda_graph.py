@@ -580,7 +580,9 @@ def _slot_layout(
     if strides is None:
         return None
     if shape and len(strides) == len(shape) and strides[0] == 1 and len(shape) >= 2:
-        tail_strides = [st for dim, st in zip(shape[1:], strides[1:]) if dim > 1]
+        tail_strides = [
+            st for dim, st in zip(shape[1:], strides[1:], strict=True) if dim > 1
+        ]
         if tail_strides:
             base = min(tail_strides)
             if (
@@ -596,7 +598,7 @@ def _strided_storage_numel(shape: tuple[int, ...], strides: tuple[int, ...]) -> 
     """Minimum flat element span backing ``(shape, strides)``."""
     if any(dim == 0 for dim in shape):
         return 0
-    return sum((dim - 1) * st for dim, st in zip(shape, strides)) + 1
+    return sum((dim - 1) * st for dim, st in zip(shape, strides, strict=True)) + 1
 
 
 def _handoff_view(cap: BreakableCapture, key: HandoffKey) -> torch.Tensor:

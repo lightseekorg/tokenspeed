@@ -61,7 +61,7 @@ def _close_resources(
         try:
             resource.close(timeout=max(0.0, deadline - time.monotonic()))
         except Exception:
-            logger.exception(f"Metric reporter {name!r} failed during close")
+            logger.exception("Metric reporter %r failed during close", name)
 
 
 class _ProtectedSink:
@@ -89,7 +89,7 @@ class _ProtectedSink:
                 except Exception:
                     self._disabled.add(name)
                     logger.exception(
-                        f"Metric reporter {name!r} disabled after an emit failure"
+                        "Metric reporter %r disabled after an emit failure", name
                     )
 
     def close(self, timeout: float) -> None:

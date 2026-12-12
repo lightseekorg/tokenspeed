@@ -158,7 +158,7 @@ class ExpertLocationUpdater:
                 continue
             if len(tensors) != len(reference) or any(
                 t.shape != r.shape or t.dtype != r.dtype or t.device != r.device
-                for t, r in zip(tensors, reference)
+                for t, r in zip(tensors, reference, strict=True)
             ):
                 raise ValueError(
                     f"layer {layer_id}'s slot tensors differ in layout from the "
@@ -236,17 +236,22 @@ class ExpertLocationUpdater:
                 repr((moves.recv, moves.send)).encode(), digest_size=4
             ).hexdigest()
             logger.info(
-                f"Expert rebalance layer {layer_id}: {len(moves.recv)} slots in, "
-                f"{len(moves.send)} slots out, {len(moves.local_copy)} same-GPU, "
-                f"{len(moves.free_rider)} free-riders (plan {digest})"
+                "Expert rebalance layer %s: %s slots in, %s slots out, %s same-GPU, "
+                "%s free-riders (plan %s)",
+                layer_id,
+                len(moves.recv),
+                len(moves.send),
+                len(moves.local_copy),
+                len(moves.free_rider),
+                digest,
             )
             for work in dist.batch_isend_irecv(ops):
                 work.wait()
         for dst_slot, src_slot in moves.local_copy:
-            for tensor, buffer in zip(tensors, staging):
+            for tensor, buffer in zip(tensors, staging, strict=True):
                 buffer[dst_slot].copy_(tensor[src_slot])
         for dst_slot, _ in (*moves.recv, *moves.local_copy):
-            for tensor, buffer in zip(tensors, staging):
+            for tensor, buffer in zip(tensors, staging, strict=True):
                 tensor[dst_slot].copy_(buffer[dst_slot])
         for dst_slot, src_slot in moves.free_rider:
             for tensor in tensors:
@@ -300,7 +305,9 @@ def build_expert_location_updater(
     )
     updater.prewarm()
     logger.info(
-        f"Expert rebalance: staging buffer of {updater.staging_bytes / 2**20:.1f} MiB "
-        f"reserved; P2P channels warmed over {len(mapping.moe.ep_group)} EP ranks"
+        "Expert rebalance: staging buffer of %.1f MiB reserved; P2P channels warmed "
+        "over %s EP ranks",
+        updater.staging_bytes / 2**20,
+        len(mapping.moe.ep_group),
     )
     return updater

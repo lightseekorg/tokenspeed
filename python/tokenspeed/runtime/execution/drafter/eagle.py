@@ -208,7 +208,6 @@ class Eagle(HiddenStateDrafter):
         input_buffers: InputBuffers | None = None,
         vocab_size: int | None = None,
     ) -> None:
-
         super().__init__(
             spec_num_tokens,
             spec_num_steps,
@@ -986,8 +985,9 @@ class Eagle(HiddenStateDrafter):
             if not self._extend_graph_engaged:
                 self._extend_graph_engaged = True
                 logger.info(
-                    "drafter prefill graph ENGAGED: split draft, the steps from "
-                    f"step 0 at {bs} requests"
+                    "drafter prefill graph ENGAGED: split draft, the steps from step "
+                    "0 at %s requests",
+                    bs,
                 )
             self._replay_decode_steps(bs)
         return next_tokens
@@ -1156,12 +1156,13 @@ class Eagle(HiddenStateDrafter):
         self, token_buckets: Sequence[int]
     ) -> dict[str, list[tuple[int, int]]]:
         plan = {}
-        if self._split_extend_supported():
-            # Its K/V writer goes with the steps, which every split round runs.
-            if self._decode_steps_graphs_supported() and token_buckets:
-                plan[EXTEND_KV_SERIES] = [
-                    (min(EXTEND_KV_TILE_ROWS, max(token_buckets)), 1)
-                ]
+        # Its K/V writer goes with the steps, which every split round runs.
+        if (
+            self._split_extend_supported()
+            and self._decode_steps_graphs_supported()
+            and token_buckets
+        ):
+            plan[EXTEND_KV_SERIES] = [(min(EXTEND_KV_TILE_ROWS, max(token_buckets)), 1)]
         if self._decode_steps_graphs_supported():
             # The steps bake their request count exactly.
             most = min(self.input_buffers.max_bs, EXTEND_DECODE_MAX_REQUESTS)
@@ -1239,10 +1240,11 @@ class Eagle(HiddenStateDrafter):
             else f", the draft K/V writer at {tile.ids.shape[0]} rows"
         )
         logger.info(
-            "drafter prefill graph: captured decode steps at requests "
-            f"{sorted(self._decode_steps_graphs)!s}{kv_writer} (eager attention "
-            f"breaks); static buffers {static_bytes / (1 << 20):.1f} MiB from the "
-            "utilization headroom"
+            "drafter prefill graph: captured decode steps at requests %s%s (eager "
+            "attention breaks); static buffers %.1f MiB from the utilization headroom",
+            sorted(self._decode_steps_graphs),
+            kv_writer,
+            static_bytes / (1 << 20),
         )
 
     def _allocate_extend_buffers(
@@ -1426,8 +1428,9 @@ class Eagle(HiddenStateDrafter):
         if not self._extend_graph_engaged:
             self._extend_graph_engaged = True
             logger.info(
-                "drafter prefill graph ENGAGED: decode steps at "
-                f"{draft_input.input_num_tokens} tokens, {bs} requests"
+                "drafter prefill graph ENGAGED: decode steps at %s tokens, %s requests",
+                draft_input.input_num_tokens,
+                bs,
             )
         return True
 

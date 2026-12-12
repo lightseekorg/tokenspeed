@@ -370,7 +370,7 @@ class RuntimeStates:
         if history is None:
             raise RuntimeError("request token history is not enabled")
         pool_size, capacity = history.shape
-        for slot, prefix_length in zip(seeds.slots, seeds.prefix_lengths):
+        for slot, prefix_length in zip(seeds.slots, seeds.prefix_lengths, strict=True):
             # The last row is graph padding and never belongs to a request.
             if not 0 <= slot < pool_size - 1:
                 raise ValueError(f"request token history slot {slot} is out of range")
@@ -391,7 +391,7 @@ class RuntimeStates:
         offset = 0
         draft = self.draft_request_token_history_ids
         for slot, prefix_length, tokens in zip(
-            seeds.slots, seeds.prefix_lengths, seeds.tokens
+            seeds.slots, seeds.prefix_lengths, seeds.tokens, strict=True
         ):
             start = prefix_length - len(tokens)
             history[slot, start:prefix_length].copy_(

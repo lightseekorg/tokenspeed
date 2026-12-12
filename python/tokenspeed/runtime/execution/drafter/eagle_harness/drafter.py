@@ -464,8 +464,8 @@ class EagleHarness(Eagle4):
 
         hidden_size = self.draft_model_runner.model.config.hidden_size
         dtype = self.draft_model_runner.model_config.dtype
-        int64 = dict(dtype=torch.int64, device=device)
-        float32 = dict(dtype=torch.float32, device=device)
+        int64 = {"dtype": torch.int64, "device": device}
+        float32 = {"dtype": torch.float32, "device": device}
         self._round = {
             # The frontier: its rows' tokens, path scores and input hidden rows.
             "tokens": torch.zeros((max_bs, topk), **int64),
@@ -707,7 +707,7 @@ class EagleHarness(Eagle4):
         )
         if measurement.complete():
             test_dir = measurement.write_model_records()
-            logger.info(f"EAGLE-Harness cost measurement: wrote {test_dir}")
+            logger.info("EAGLE-Harness cost measurement: wrote %s", test_dir)
 
     @override
     @maybe_inference_mode()

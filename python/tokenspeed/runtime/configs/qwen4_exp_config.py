@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import torch
 from transformers import PretrainedConfig
 
@@ -180,7 +182,7 @@ class Qwen4ExpConfig(Qwen3_5Config):
     """Top-level Qwen4-Exp configuration with text/vision sub-configs."""
 
     model_type = "qwen4_exp"
-    sub_configs = {
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
         "vision_config": Qwen4ExpVisionConfig,
         "text_config": Qwen4ExpTextConfig,
     }
@@ -294,7 +296,10 @@ class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
 
 class Qwen4MoeVisionConfig(Qwen3VLVisionConfig):
     model_type = "qwen4_moe_vision"
-    attribute_map = {"num_attention_heads": "num_heads", "num_hidden_layers": "depth"}
+    attribute_map: ClassVar[dict[str, str]] = {
+        "num_attention_heads": "num_heads",
+        "num_hidden_layers": "depth",
+    }
     default_rope_type = "axial"
 
     def __init__(
@@ -322,7 +327,7 @@ class Qwen4MoeVisionConfig(Qwen3VLVisionConfig):
 
 class Qwen4MoeConfig(Qwen4ExpConfig):
     model_type = "qwen4_moe"
-    sub_configs = {
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
         "vision_config": Qwen4MoeVisionConfig,
         "text_config": Qwen4MoeTextConfig,
     }

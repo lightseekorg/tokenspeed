@@ -127,7 +127,7 @@ def _activate_plugin(ep: importlib_metadata.EntryPoint) -> bool:
             ep.load()()
     except Exception as exc:
         warnings.warn(f"Failed to load plugin {ep.name!r}: {exc!r}", stacklevel=2)
-        logger.warning(f"Plugin {ep.name!r} failed to load", exc_info=exc)
+        logger.warning("Plugin %r failed to load", ep.name, exc_info=exc)
         return False
     package, version = _distribution(ep)
     info = PluginInfo(
@@ -140,7 +140,9 @@ def _activate_plugin(ep: importlib_metadata.EntryPoint) -> bool:
         entry_point=ep.value,
     )
     _loaded_plugins[ep.name, package, version, ep.value] = info
-    logger.info(f"Loaded plugin {ep.name!r} ({package} {version}): {info.describe()}")
+    logger.info(
+        "Loaded plugin %r (%s %s): %s", ep.name, package, version, info.describe()
+    )
     return True
 
 
@@ -177,7 +179,7 @@ def ensure_loaded() -> list[PluginInfo]:
         _discover_kernel_plugins()
         for ep in entry_points:
             if ep.name in disabled:
-                logger.info(f"Skipping disabled plugin {ep.name!r}")
+                logger.info("Skipping disabled plugin %r", ep.name)
                 continue
             _activate_plugin(ep)
     return list_plugins()

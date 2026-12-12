@@ -151,7 +151,8 @@ def tail_lcm_blocks_per_request(model, specs: Sequence, token_limit: int) -> int
             f"{len(specs)} specs"
         )
     tail_pages = [
-        pages if spec.replayable else 1 for spec, pages in zip(specs, worst_case)
+        pages if spec.replayable else 1
+        for spec, pages in zip(specs, worst_case, strict=True)
     ]
     return int(model.lcm_blocks_needed_for(tail_pages))
 

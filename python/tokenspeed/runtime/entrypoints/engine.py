@@ -99,14 +99,16 @@ def _set_socket_interface(server_args: ServerArgs):
     interface = interface_for_host(head)
     if interface is None:
         logger.warning(
-            f"cannot tell which interface reaches the head node {head}; set "
-            "GLOO_SOCKET_IFNAME and NCCL_SOCKET_IFNAME explicitly if cross-node setup fails"
+            "cannot tell which interface reaches the head node %s; set "
+            "GLOO_SOCKET_IFNAME and NCCL_SOCKET_IFNAME explicitly if cross-node "
+            "setup fails",
+            head,
         )
         return
 
     for name in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
         os.environ.setdefault(name, interface)
-    logger.info(f"socket interface reaching {head}: {interface}")
+    logger.info("socket interface reaching %s: %s", head, interface)
 
 
 def _force_env(owner: str, key: str, value: str) -> None:
@@ -115,7 +117,7 @@ def _force_env(owner: str, key: str, value: str) -> None:
     silently voiding it."""
     prior = os.environ.get(key)
     if prior is not None and prior != value:
-        logger.warning(f"{owner} replaces {key}={prior} with {value}")
+        logger.warning("%s replaces %s=%s with %s", owner, key, prior, value)
     os.environ[key] = value
 
 
@@ -147,10 +149,11 @@ def _set_envs_and_config(server_args: ServerArgs):
             server_args.resolve_numerics()
         if server_args._beam_checkpoint is None and not server_args.disable_tf32:
             logger.warning(
-                f"Cannot read the config.json of {server_args.model} before "
-                "launch, so TF32 stays at its default. For a Beam checkpoint, "
-                "pass its local directory as --model or pass --disable-tf32 so "
-                "that its FP32 router runs without TF32."
+                "Cannot read the config.json of %s before launch, so TF32 stays at "
+                "its default. For a Beam checkpoint, pass its local directory as "
+                "--model or pass --disable-tf32 so that its FP32 router runs without "
+                "TF32.",
+                server_args.model,
             )
     if not server_args.disable_tf32:
         # Force TF32 on for cuBLAS/cuDNN matmuls. setdefault so a user's
@@ -397,7 +400,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         # PortArgs is still derived (nccl_port drives torch.distributed); its
         # IPC names are unused in msgpack mode.
         port_args = PortArgs.init_new(server_args)
-        logger.info(f"headless server_args={server_args!r}")
+        logger.info("headless server_args=%r", server_args)
         server_args.model, server_args.tokenizer = prepare_model_and_tokenizer(
             server_args.model, server_args.tokenizer
         )
@@ -458,8 +461,8 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
                         "Scheduler initialization failed. See the error messages above."
                     )
             logger.info(
-                "headless scheduler(s) ready; SMG handshake endpoint="
-                f"{server_args.zmq_handshake_endpoint()!s}",
+                "headless scheduler(s) ready; SMG handshake endpoint=%s",
+                server_args.zmq_handshake_endpoint(),
             )
 
         failed = _supervise_schedulers(

@@ -153,8 +153,11 @@ class WeightLoader:
             return safetensors_tensor_shapes(files)
         except (OSError, ValueError, RuntimeError, LookupError, TypeError) as error:
             logger.warning(
-                f"Cannot read optional dummy checkpoint metadata from {source}: {error}; "
-                "later reloads will validate new shards without a held-source shape comparison"
+                "Cannot read optional dummy checkpoint metadata from %s: %s; later "
+                "reloads will validate new shards without a held-source shape "
+                "comparison",
+                source,
+                error,
             )
             return {}
 
@@ -213,8 +216,8 @@ class WeightLoader:
             require_unit_kv_scale_file(server_args.quantization_param_path)
 
         logger.info(
-            "Load weight begin. avail mem="
-            f"{get_available_gpu_memory(device, gpu_id):.2f} GB",
+            "Load weight begin. avail mem=%.2f GB",
+            get_available_gpu_memory(device, gpu_id),
         )
 
         # Reduce thread conflicts during weight loading
@@ -262,8 +265,10 @@ class WeightLoader:
         dtype = model_config.dtype
 
         logger.info(
-            f"Load weight end. type={type(model).__name__!s}, dtype={dtype!s}, avail "
-            f"mem={get_available_gpu_memory(device, gpu_id):.2f} GB",
+            "Load weight end. type=%s, dtype=%s, avail mem=%.2f GB",
+            type(model).__name__,
+            dtype,
+            get_available_gpu_memory(device, gpu_id),
         )
 
         if isinstance(loader, CheckpointShapeProvider):

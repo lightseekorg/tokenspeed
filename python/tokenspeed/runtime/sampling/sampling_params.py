@@ -158,7 +158,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                 "repetition_penalty must be in (0, 2], got "
                 f"{self.repetition_penalty}."
             )
-        if not 0 <= self.min_new_tokens:
+        if not self.min_new_tokens >= 0:
             raise ValueError(
                 f"min_new_tokens must be in (0, max_new_tokens], got "
                 f"{self.min_new_tokens}."

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Any
+from typing import Any, ClassVar
 
 from transformers.configuration_utils import PretrainedConfig
 
@@ -109,7 +109,7 @@ class BeamConfig(PretrainedConfig):
 
     model_type = "beam"
     constrained_decoding = "always"
-    keys_to_ignore_at_inference = ["past_key_values"]
+    keys_to_ignore_at_inference: ClassVar[list[str]] = ["past_key_values"]
     has_no_defaults_at_init = True
 
     # The shared DeepSeek-V3 MoE gate keeps its FP32 correction bias.
@@ -345,4 +345,4 @@ class BeamConfig(PretrainedConfig):
                 )
 
 
-__all__ = ["BEAM_REQUIRED_CONFIG_FIELDS", "BEAM_OBSOLETE_CONFIG_FIELDS", "BeamConfig"]
+__all__ = ["BEAM_OBSOLETE_CONFIG_FIELDS", "BEAM_REQUIRED_CONFIG_FIELDS", "BeamConfig"]

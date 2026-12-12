@@ -532,7 +532,7 @@ def build_epd_receive(
         torch.get_device_module(
             torch.device(facts.device).type
         ).current_stream().synchronize()
-        logger.info(f"EPD embedding row sharding over {attn_tp_size} attn-TP ranks")
+        logger.info("EPD embedding row sharding over %s attn-TP ranks", attn_tp_size)
     slots, slot_mb = recv_pool_geometry()
     slot_bytes = slot_mb << 20
     if http_rvq:
@@ -547,8 +547,11 @@ def build_epd_receive(
             http_rvq=http_rvq,
         )
         logger.info(
-            f"EPD receive pool: {slots} slots x {slot_bytes} B "
-            f"({pools.slot_bytes} B rows, {pools.deepstack_slot_bytes} B deepstack)"
+            "EPD receive pool: %s slots x %s B (%s B rows, %s B deepstack)",
+            slots,
+            slot_bytes,
+            pools.slot_bytes,
+            pools.deepstack_slot_bytes,
         )
     transport = None
     if server_args.disaggregation_mode == "null" and not http_rvq:

@@ -277,7 +277,7 @@ class DFlash(BaseDrafter):
         )
         # Legacy alias: callers that predate the verify/draft split.
         self.block_size = self.verify_width
-        self.hidden_size = int(getattr(cfg, "hidden_size"))
+        self.hidden_size = int(cfg.hidden_size)
         # A draft-owned mask row replaces the target's; wire_target binds it.
         self.mask_embedding_partial: torch.Tensor | None = None
         self._init_native_buffers()
@@ -544,8 +544,8 @@ class DFlash(BaseDrafter):
         self.mask_embedding_partial = None
         if own_row is not None:
             logger.info(
-                "Block draft uses its own embedding for mask token "
-                f"{self.mask_token_id}."
+                "Block draft uses its own embedding for mask token %s.",
+                self.mask_token_id,
             )
             # The row joins the first layer's input as _first_layer_embeds
             # hands it in: whole on every rank ("full"), else whole on the
@@ -625,7 +625,7 @@ class DFlash(BaseDrafter):
             raise ValueError("Shared drafting requires an unquantized target head")
         self._head_max_bs = int(self.input_buffers.max_bs) * processor.tp_size
         logger.info(
-            f"Block draft shares the target's {processor.tp_size}-way LM-head shards"
+            "Block draft shares the target's %s-way LM-head shards", processor.tp_size
         )
 
     def _replicate_head_over_attention_dp(self) -> None:
@@ -700,9 +700,10 @@ class DFlash(BaseDrafter):
             dp_lm_head_tp=False,
         )
         logger.info(
-            "DFLASH replicated the LM head for drafting: the target's "
-            f"{processor.tp_size}-way vocab shard spans attention-DP ranks, "
-            "whose collectives a single drafting rank cannot complete"
+            "DFLASH replicated the LM head for drafting: the target's %s-way vocab "
+            "shard spans attention-DP ranks, whose collectives a single drafting "
+            "rank cannot complete",
+            processor.tp_size,
         )
 
     @override
@@ -812,7 +813,7 @@ class DFlash(BaseDrafter):
         self,
         hidden_states: torch.Tensor,
         out: torch.Tensor | None = None,
-        bias_fn: "Callable[[int, int], torch.Tensor] | None" = None,
+        bias_fn: Callable[[int, int], torch.Tensor] | None = None,
         base_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Shared vocab-parallel greedy argmax primitive.
@@ -1347,14 +1348,16 @@ class DFlash(BaseDrafter):
             self._fused_kv_workspace_dtype = ws_dtype
 
             logger.info(
-                "DFLASH fused KV materialization enabled. "
-                f"n_layers={n_layers:d}, num_kv_heads={num_kv_heads:d}, head_dim="
-                f"{head_dim:d}",
+                "DFLASH fused KV materialization enabled. n_layers=%d, "
+                "num_kv_heads=%d, head_dim=%d",
+                n_layers,
+                num_kv_heads,
+                head_dim,
             )
         except Exception as e:
             logger.warning(
-                "DFLASH fused KV initialization failed, falling back to sequential: "
-                f"{e!s}",
+                "DFLASH fused KV initialization failed, falling back to sequential: %s",
+                e,
             )
             self._fused_kv_enabled = False
             self._fused_kv_is_mla = False
@@ -1371,7 +1374,7 @@ class DFlash(BaseDrafter):
         from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 
         def decline(reason: str) -> None:
-            logger.info(f"DFLASH fused MLA KV write disabled: {reason!s}")
+            logger.info("DFLASH fused MLA KV write disabled: %s", reason)
 
         pool = self.token_to_kv_pool
         if not isinstance(pool, MLATokenToKVPool):
@@ -1444,9 +1447,12 @@ class DFlash(BaseDrafter):
         self._fused_kv_is_mla = True
         self._fused_kv_enabled = True
         logger.info(
-            "DFLASH fused MLA KV write enabled. "
-            f"n_layers={n_layers:d}, kv_lora_rank={kv_lora_rank:d}, rope_dim="
-            f"{rope_dim:d}, cache_dtype={planes.dtype!s}",
+            "DFLASH fused MLA KV write enabled. n_layers=%d, kv_lora_rank=%d, "
+            "rope_dim=%d, cache_dtype=%s",
+            n_layers,
+            kv_lora_rank,
+            rope_dim,
+            planes.dtype,
         )
 
     def _write_native_cache_fused_mla(
@@ -1504,9 +1510,11 @@ class DFlash(BaseDrafter):
         tap_count = len(self.target_layer_ids)
         if model.context_in_features != tap_count * self.hidden_size:
             logger.warning(
-                "DFLASH capture sink disabled: the draft projects "
-                f"{model.context_in_features:d} features, not "
-                f"{tap_count:d} taps x {self.hidden_size:d}."
+                "DFLASH capture sink disabled: the draft projects %d features, not "
+                "%d taps x %d.",
+                model.context_in_features,
+                tap_count,
+                self.hidden_size,
             )
             return
         max_tokens = self.input_buffers.max_bs * (self.spec_num_tokens + 1)
@@ -2017,8 +2025,9 @@ class DFlash(BaseDrafter):
                 )
         if self._block_graphs:
             logger.info(
-                "drafter prefill graph: captured the block draft at requests "
-                f"{sorted(self._block_graphs)} (eager attention breaks)"
+                "drafter prefill graph: captured the block draft at requests %s "
+                "(eager attention breaks)",
+                sorted(self._block_graphs),
             )
 
     def _capture_block(
@@ -2090,8 +2099,9 @@ class DFlash(BaseDrafter):
         if not self._block_graph_engaged:
             self._block_graph_engaged = True
             logger.info(
-                "drafter prefill graph ENGAGED: block draft at "
-                f"{base_ctx.input_num_tokens} tokens, {bs} requests"
+                "drafter prefill graph ENGAGED: block draft at %s tokens, %s requests",
+                base_ctx.input_num_tokens,
+                bs,
             )
         return True
 

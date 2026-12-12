@@ -152,7 +152,7 @@ def override_model_config(model_config, ext_yaml):
             else:
                 new_v = v
             model_config.__setattr__(k, new_v)
-            logger.info(f"Override model config: {k!s}={new_v!r}")
+            logger.info("Override model config: %s=%r", k, new_v)
 
 
 def is_qwen4_exp(config: PretrainedConfig) -> bool:
@@ -390,13 +390,14 @@ def beam_default_attention_backend(server_args: ServerArgs) -> str | None:
             reason = f"MHA kernel override {', '.join(overrides)}"
     if reason:
         logger.info(
-            f"Beam default attention_backend={BEAM_DEFAULT_ATTENTION_BACKEND} "
-            f"not applied, left unset: {reason}",
+            "Beam default attention_backend=%s not applied, left unset: %s",
+            BEAM_DEFAULT_ATTENTION_BACKEND,
+            reason,
         )
         return None
     logger.info(
-        f"Beam default attention_backend={BEAM_DEFAULT_ATTENTION_BACKEND}; "
-        "pass --attention-backend to choose another.",
+        "Beam default attention_backend=%s; pass --attention-backend to choose another.",
+        BEAM_DEFAULT_ATTENTION_BACKEND,
     )
     return BEAM_DEFAULT_ATTENTION_BACKEND
 
@@ -462,13 +463,14 @@ def beam_default_moe_backend(
             )
     if reason:
         logger.info(
-            f"Beam default moe_backend={BEAM_DEFAULT_MOE_BACKEND} not applied, "
-            f"left auto: {reason}",
+            "Beam default moe_backend=%s not applied, left auto: %s",
+            BEAM_DEFAULT_MOE_BACKEND,
+            reason,
         )
         return None
     logger.info(
-        f"Beam default moe_backend={BEAM_DEFAULT_MOE_BACKEND}; "
-        "pass --moe-backend to choose another.",
+        "Beam default moe_backend=%s; pass --moe-backend to choose another.",
+        BEAM_DEFAULT_MOE_BACKEND,
     )
     return BEAM_DEFAULT_MOE_BACKEND
 
@@ -655,9 +657,11 @@ def _apply_block_spec_widths(
         trained_steps, _ = resolve_block_widths(algorithm, block_size)
         if num_steps > trained_steps:
             logger.warning(
-                f"{algorithm} drafts {num_steps} tokens per block, past the "
-                f"{trained_steps} its checkpoint was trained at; acceptance past "
-                "the trained block depends on the draft."
+                "%s drafts %s tokens per block, past the %s its checkpoint was "
+                "trained at; acceptance past the trained block depends on the draft.",
+                algorithm,
+                num_steps,
+                trained_steps,
             )
         return block_size
     num_steps, num_draft_tokens = resolve_block_widths(algorithm, block_size)
@@ -698,10 +702,12 @@ def _apply_attention_defaults(
             # drafter before any model is known, so the two cannot be told
             # apart here; say which one won.
             logger.info(
-                f"{name!s} draft default attention backend {default_backend!r} "
-                f"is superseded by {server_args.drafter_attention_backend!r} "
-                "(--drafter-attention-backend, or --attention-backend mirrored "
-                "to the drafter); pass --drafter-attention-backend to choose."
+                "%s draft default attention backend %r is superseded by %r "
+                "(--drafter-attention-backend, or --attention-backend mirrored to "
+                "the drafter); pass --drafter-attention-backend to choose.",
+                name,
+                default_backend,
+                server_args.drafter_attention_backend,
             )
     elif server_args.attention_backend is None:
         server_args.attention_backend = default_backend
@@ -954,9 +960,8 @@ class ModelConfig:
         if (
             not is_draft_worker
             and getattr(server_args, "mm_encoder_tp_mode", "weights") == "data"
-        ):
-            if not self.is_multimodal_active:
-                raise ValueError("item-DP requires an active multimodal encoder")
+        ) and not self.is_multimodal_active:
+            raise ValueError("item-DP requires an active multimodal encoder")
         # Vision-only role (EPD encode): the inverse axis of language_model_only.
         # Build the vision tower (is_multimodal_active stays True) but SKIP LM
         # construction + LM weight load so a full ViT fits at encode TP=1.
@@ -1021,11 +1026,11 @@ class ModelConfig:
             if context_length > derived_context_len:
                 if envs.TOKENSPEED_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN.get():
                     logger.warning(
-                        f"User-specified context_length ({context_length!s}) is greater"
-                        " than the derived "
-                        f"context_length ({derived_context_len!s}). This may lead to "
-                        "incorrect model outputs or "
-                        "CUDA errors.",
+                        "User-specified context_length (%s) is greater than the "
+                        "derived context_length (%s). This may lead to incorrect "
+                        "model outputs or CUDA errors.",
+                        context_length,
+                        derived_context_len,
                     )
                     self.context_len = context_length
                 else:
@@ -1240,8 +1245,9 @@ class ModelConfig:
                     )
                 except Exception as exc:
                     logger.debug(
-                        "Unable to resolve local quantization config for "
-                        f"{self.model_path!s}: {exc!s}",
+                        "Unable to resolve local quantization config for %s: %s",
+                        self.model_path,
+                        exc,
                     )
                     model_dir = None
             if model_dir is not None:
@@ -1296,18 +1302,17 @@ class ModelConfig:
             # Verify quantization configurations.
             if self.quantization is None:
                 self.quantization = quant_method
-            elif self.quantization != quant_method:
-                if (
-                    self.quantization not in compatible_quantization_methods
-                    or quant_method
-                    not in compatible_quantization_methods[self.quantization]
-                ):
-                    raise ValueError(
-                        "Quantization method specified in the model config "
-                        f"({quant_method}) does not match the quantization "
-                        f"method specified in the `quantization` argument "
-                        f"({self.quantization})."
-                    )
+            elif self.quantization != quant_method and (
+                self.quantization not in compatible_quantization_methods
+                or quant_method
+                not in compatible_quantization_methods[self.quantization]
+            ):
+                raise ValueError(
+                    "Quantization method specified in the model config "
+                    f"({quant_method}) does not match the quantization "
+                    f"method specified in the `quantization` argument "
+                    f"({self.quantization})."
+                )
 
         if self.quantization is not None:
             if self.quantization not in supported_quantization:
@@ -1318,9 +1323,9 @@ class ModelConfig:
 
             if self.quantization not in optimized_quantization_methods:
                 logger.warning(
-                    f"{self.quantization!s} quantization is not fully "
-                    "optimized yet. The speed can be slower than "
-                    "non-quantized models.",
+                    "%s quantization is not fully optimized yet. The speed can be "
+                    "slower than non-quantized models.",
+                    self.quantization,
                 )
 
     def get_hf_eos_token_id(self) -> set[int] | None:
@@ -1419,13 +1424,13 @@ def _get_and_verify_dtype(
     if torch_dtype != config_dtype:
         if torch_dtype == torch.float32:
             # Upcasting to float32 is allowed.
-            logger.info(f"Upcasting {config_dtype!s} to {torch_dtype!s}.")
+            logger.info("Upcasting %s to %s.", config_dtype, torch_dtype)
         elif config_dtype == torch.float32:
             # Downcasting from float32 to float16 or bfloat16 is allowed.
-            logger.info(f"Downcasting {config_dtype!s} to {torch_dtype!s}.")
+            logger.info("Downcasting %s to %s.", config_dtype, torch_dtype)
         else:
             # Casting between float16 and bfloat16 is allowed with a warning.
-            logger.warning(f"Casting {config_dtype!s} to {torch_dtype!s}.")
+            logger.warning("Casting %s to %s.", config_dtype, torch_dtype)
 
     return torch_dtype
 

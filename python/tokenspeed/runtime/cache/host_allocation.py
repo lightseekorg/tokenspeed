@@ -27,7 +27,7 @@ import mmap
 import os
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
@@ -148,10 +148,8 @@ def _host_register_lock():
     directory = (
         os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/tokenspeed-host-register-{uid}"
     )
-    try:
+    with suppress(FileExistsError):
         os.mkdir(directory, 0o700)
-    except FileExistsError:
-        pass
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(directory_fd)
@@ -227,9 +225,11 @@ class _RegisteredHostBuffer(mmap.mmap):
                 self._unregister()
                 raise
         logger.info(
-            f"Registered Host buffer: bytes={len(self)}, "
-            f"chunk_bytes={chunk_bytes}, chunks={len(self._registered)}, "
-            f"serialize={serialize}"
+            "Registered Host buffer: bytes=%s, chunk_bytes=%s, chunks=%s, serialize=%s",
+            len(self),
+            chunk_bytes,
+            len(self._registered),
+            serialize,
         )
 
     def _unregister(self) -> None:

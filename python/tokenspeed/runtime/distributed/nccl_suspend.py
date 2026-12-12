@@ -94,7 +94,7 @@ def suspend_nccl_communicators() -> int:
     backends = _nccl_backends()
     for backend in backends:
         backend.suspend()
-    logger.info(f"Suspended {len(backends)} NCCL process group(s)")
+    logger.info("Suspended %s NCCL process group(s)", len(backends))
     return len(backends)
 
 
@@ -103,5 +103,5 @@ def resume_nccl_communicators() -> int:
     backends = _nccl_backends()
     for backend in backends:
         backend.resume()
-    logger.info(f"Resumed {len(backends)} NCCL process group(s)")
+    logger.info("Resumed %s NCCL process group(s)", len(backends))
     return len(backends)

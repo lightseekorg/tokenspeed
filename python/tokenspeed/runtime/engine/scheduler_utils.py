@@ -449,12 +449,10 @@ def should_use_overlap_schedule(
 
     if disable_overlap_schedule:
         return False
-    if disaggregation_mode in ("prefill", "encode"):
-        # The prefill role never decodes locally, so it has no decode step to
-        # run ahead or reserve KV for; its chunks still run ahead of their
-        # commits (resolve_in_flight_depth). Encode has no LM loop.
-        return False
-    return True
+    # The prefill role never decodes locally, so it has no decode step to
+    # run ahead or reserve KV for; its chunks still run ahead of their
+    # commits (resolve_in_flight_depth). Encode has no LM loop.
+    return disaggregation_mode not in ("prefill", "encode")
 
 
 def resolve_in_flight_depth(
@@ -604,7 +602,7 @@ def _wire_transfers(
             page_offset=int(page_offset),
         )
         for group, source, destination, content_hash, page_offset in zip(
-            groups, sources, destinations, hashes, offsets
+            groups, sources, destinations, hashes, offsets, strict=True
         )
     )
 
@@ -1261,7 +1259,7 @@ def log_gpu_memory_summary(
     and driver views. Best-effort: never raises into startup.
     """
     try:
-        GB = 1024**3
+        bytes_per_gb = 1024**3
         device_type = torch.device(device).type
         device_module = torch.get_device_module(device_type)
         groups = {
@@ -1297,48 +1295,50 @@ def log_gpu_memory_summary(
         for n, b in model.named_buffers():
             _accumulate(n, b, groups)
 
-        weights_total = sum(groups.values()) / GB
+        weights_total = sum(groups.values()) / bytes_per_gb
 
         # Draft model (MTP / DSpark) weights, deduped against target: shared
         # tensors (e.g. embed/lm_head lent from the target) are already in
         # ``seen`` and won't be double-counted.
         draft_total = 0
         if draft_model is not None:
-            draft_sink = {k: 0 for k in groups}
+            draft_sink = dict.fromkeys(groups, 0)
             for n, p in draft_model.named_parameters():
                 _accumulate(n, p, draft_sink)
             for n, b in draft_model.named_buffers():
                 _accumulate(n, b, draft_sink)
             draft_total = sum(draft_sink.values())
-        draft_gb = draft_total / GB
+        draft_gb = draft_total / bytes_per_gb
 
         free_bytes, total_bytes = device_module.mem_get_info(gpu_id)
-        allocated = device_module.memory_allocated(gpu_id) / GB
-        reserved = device_module.memory_reserved(gpu_id) / GB
-        device_total = total_bytes / GB
-        device_free = free_bytes / GB
+        allocated = device_module.memory_allocated(gpu_id) / bytes_per_gb
+        reserved = device_module.memory_reserved(gpu_id) / bytes_per_gb
+        device_total = total_bytes / bytes_per_gb
+        device_free = free_bytes / bytes_per_gb
         device_used = device_total - device_free
         # KV pool bytes read straight from the pool buffers. Draft KV lives in
         # the target's merged arena (its pool is a view), so dedupe to count once.
-        kv_cache_gb = _kv_pool_bytes(kv_pool, draft_kv_pool) / GB
+        kv_cache_gb = _kv_pool_bytes(kv_pool, draft_kv_pool) / bytes_per_gb
         # Allocated beyond the classified target+draft weights and the KV pool is
         # activations + captured-graph private pools; non-torch is
         # context/NCCL/DeepEP.
-        vmm_gb = vmm_bytes / GB
+        vmm_gb = vmm_bytes / bytes_per_gb
         torch_weights = weights_total + draft_gb - vmm_gb
         activations_and_graphs = max(0.0, allocated - torch_weights - kv_cache_gb)
         non_torch = max(0.0, device_used - reserved - vmm_gb)
 
         rows = [
-            ("Attention weights", groups["attention_weights"] / GB),
-            ("MoE weights", groups["moe_weights"] / GB),
-            ("Dense/MLP weights", groups["dense_mlp_weights"] / GB),
-            ("Other weights (embed/head/norm)", groups["other_weights"] / GB),
+            ("Attention weights", groups["attention_weights"] / bytes_per_gb),
+            ("MoE weights", groups["moe_weights"] / bytes_per_gb),
+            ("Dense/MLP weights", groups["dense_mlp_weights"] / bytes_per_gb),
+            ("Other weights (embed/head/norm)", groups["other_weights"] / bytes_per_gb),
         ]
         # Engram tables are only listed when resident on the device; with
         # --engram-host-table they live in host memory and are not counted.
         if groups["engram_weights"]:
-            rows.append(("Engram weights (tables/wkv)", groups["engram_weights"] / GB))
+            rows.append(
+                ("Engram weights (tables/wkv)", groups["engram_weights"] / bytes_per_gb)
+            )
         if draft_model is not None:
             rows.append(("Draft model weights", draft_gb))
         rows += [

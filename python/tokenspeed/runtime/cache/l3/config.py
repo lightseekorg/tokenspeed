@@ -72,28 +72,28 @@ class StorageRuntimeConfig:
             raise ValueError("L3 async config must be an object")
         # Tuning values within the selected asynchronous backend, not switches
         # between schedulers or memory-safety implementations.
-        values = dict(
-            max_operations=32,
-            max_keys_per_operation=256,
-            max_host_blocks=max(1, min(256, host_blocks // 2)),
-            metadata_entries=max(1, host_blocks * 4),
-            max_prefetch_tokens=8192,
-            min_prefetch_tokens=prefix_granularity,
-            wait_timeout_ms=2000,
-            ready_timeout_ms=1000,
-            query_workers=2,
-            read_workers=2,
-            write_workers=1,
-            failure_threshold=1,
-            recovery_interval_ms=30000,
-            clear_cache_drain_timeout_ms=500,
-            queue_high_operations=8,
-            queue_low_operations=4,
-            queue_high_bytes=256 * 1024 * 1024,
-            queue_low_bytes=128 * 1024 * 1024,
-            operation_high_age_ms=500,
-            operation_low_age_ms=250,
-        )
+        values = {
+            "max_operations": 32,
+            "max_keys_per_operation": 256,
+            "max_host_blocks": max(1, min(256, host_blocks // 2)),
+            "metadata_entries": max(1, host_blocks * 4),
+            "max_prefetch_tokens": 8192,
+            "min_prefetch_tokens": prefix_granularity,
+            "wait_timeout_ms": 2000,
+            "ready_timeout_ms": 1000,
+            "query_workers": 2,
+            "read_workers": 2,
+            "write_workers": 1,
+            "failure_threshold": 1,
+            "recovery_interval_ms": 30000,
+            "clear_cache_drain_timeout_ms": 500,
+            "queue_high_operations": 8,
+            "queue_low_operations": 4,
+            "queue_high_bytes": 256 * 1024 * 1024,
+            "queue_low_bytes": 128 * 1024 * 1024,
+            "operation_high_age_ms": 500,
+            "operation_low_age_ms": 250,
+        }
         unknown = knobs.keys() - values.keys()
         if unknown:
             raise ValueError(f"Unsupported L3 async options: {sorted(unknown)}")

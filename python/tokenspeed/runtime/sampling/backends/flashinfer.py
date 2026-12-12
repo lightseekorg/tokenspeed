@@ -29,11 +29,7 @@ from tokenspeed_kernel.ops.sampling import chain_verify_coins
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 from tokenspeed_kernel.ops.sampling.cuda import (
     chain_speculative_sampling_target_only,
-)
-from tokenspeed_kernel.ops.sampling.cuda import (
-    fused_topk_topp_available as _FUSED_TOPK_TOPP_AVAILABLE,
-)
-from tokenspeed_kernel.ops.sampling.cuda import (
+    fused_topk_topp_available,
     fused_topk_topp_prepare,
     fused_topk_topp_renorm,
 )
@@ -95,6 +91,9 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
+
+
+_FUSED_TOPK_TOPP_AVAILABLE = fused_topk_topp_available
 
 
 # Greedy requests normalize to top_k=1 and ride the pool route, whose
@@ -643,7 +642,6 @@ class FlashInferSamplingBackend(SamplingBackend):
         logits_output: LogitsProcessorOutput,
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-
         logits = logits_output.next_token_logits
 
         if self._dspark_sampling:

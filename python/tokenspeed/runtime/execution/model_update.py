@@ -156,8 +156,10 @@ class ModelUpdateAdapter:
         self._weight_store = weight_store
         self._updater = updater
         logger.info(
-            f"model updater ready: module={self._sdk_module!s} "
-            f"engine_type={engine_type!s} reader_rank={self._reader_rank:d}"
+            "model updater ready: module=%s engine_type=%s reader_rank=%d",
+            self._sdk_module,
+            engine_type,
+            self._reader_rank,
         )
         return updater
 

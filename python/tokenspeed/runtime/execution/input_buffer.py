@@ -313,7 +313,9 @@ class InputBuffers:
             or runtime_states.ngram_request_ids[slot] != rid
             or (overrides is not None and overrides[i - num_extends] != -1)
             for i, (rid, slot) in enumerate(
-                zip(forward_op.request_ids, forward_op.request_pool_indices)
+                zip(
+                    forward_op.request_ids, forward_op.request_pool_indices, strict=True
+                )
             )
         ]
         # One fresh pinned allocation and one H2D. The GPU destination is stable;
@@ -336,7 +338,9 @@ class InputBuffers:
         slots = self.req_pool_indices_buf[:bs]
         lengths = forward_op.input_lengths
         uniform_length = lengths[0] if all(n == lengths[0] for n in lengths) else 0
-        for rid, slot in zip(forward_op.request_ids, forward_op.request_pool_indices):
+        for rid, slot in zip(
+            forward_op.request_ids, forward_op.request_pool_indices, strict=True
+        ):
             runtime_states.ngram_request_ids[slot] = rid
         prepare_ngram_inputs(
             tokens,
@@ -360,7 +364,7 @@ class InputBuffers:
         )
         self._ngram_active_tokens = total_tokens
 
-    def _record_pad_tape(self) -> "PrepTape | None":
+    def _record_pad_tape(self) -> PrepTape | None:
         """One launch for the whole padding-tail scrub.
 
         The fills below are independent and touch persistent buffers, so a

@@ -600,7 +600,7 @@ class PrefillGraph:
         if self._eager_row_tile is not None:
             tile, max_rows = self._eager_row_tile
             logger.info(
-                f"Eager extends pad to multiples of {tile:d} rows up to {max_rows:d}"
+                "Eager extends pad to multiples of %d rows up to %d", tile, max_rows
             )
 
         self.capture_buckets = get_prefill_token_buckets(config)
@@ -829,10 +829,11 @@ class PrefillGraph:
             if self._narrowing is not None:
                 sample = next(iter(self._encoders.values()), None)
                 logger.info(
-                    "prefill breakable graph: captured encoder buckets "
-                    f"{sorted(self._encoders)!s} (segments="
-                    f"{(sample.capture.num_segments if sample is not None else 0):d}"
-                    ", eager attention breaks; the narrowing stage runs eager)",
+                    "prefill breakable graph: captured encoder buckets %s "
+                    "(segments=%d, eager attention breaks; the narrowing stage runs "
+                    "eager)",
+                    sorted(self._encoders),
+                    sample.capture.num_segments if sample is not None else 0,
                 )
                 return
             ordinary = {
@@ -853,10 +854,11 @@ class PrefillGraph:
                 else 0
             )
             logger.info(
-                f"prefill breakable graph: captured buckets {sorted(ordinary)!s} "
-                f"(segments={(sample[0].num_segments if sample is not None else 0):d}, "
-                f"{waiting:d} behind per-layer Host-load waits, "
-                "eager attention breaks)",
+                "prefill breakable graph: captured buckets %s (segments=%d, %d "
+                "behind per-layer Host-load waits, eager attention breaks)",
+                sorted(ordinary),
+                sample[0].num_segments if sample is not None else 0,
+                waiting,
             )
             variants = {
                 key: value
@@ -865,11 +867,11 @@ class PrefillGraph:
             }
             if variants:
                 logger.info(
-                    "prefill inline attention: captured (tokens, requests) "
-                    f"{sorted(variants)!s} "
-                    "with fixed request slots "
-                    f"(segments={next(iter(variants.values()))[0].num_segments:d}, "
-                    "ordinary captures retained for fallback)",
+                    "prefill inline attention: captured (tokens, requests) %s with "
+                    "fixed request slots (segments=%d, ordinary captures retained "
+                    "for fallback)",
+                    sorted(variants),
+                    next(iter(variants.values()))[0].num_segments,
                 )
 
     def _capture_decoders(
@@ -926,7 +928,7 @@ class PrefillGraph:
                         )
                     encoded = self._run_encoder(rows)
 
-                    def rearm() -> None:
+                    def rearm(encoded=encoded, statics=statics) -> None:
                         self._narrowing.narrowing_forward(encoded, self._ctx).land_into(
                             statics
                         )
@@ -942,10 +944,10 @@ class PrefillGraph:
         if rank == 0:
             sample = next(iter(self._decoders.values()), None)
             logger.info(
-                "prefill breakable graph: captured decoder buckets "
-                f"{sorted(self._decoders)!s} (segments="
-                f"{(sample.capture.num_segments if sample is not None else 0):d}"
-                ", shared across token buckets)",
+                "prefill breakable graph: captured decoder buckets %s (segments=%d, "
+                "shared across token buckets)",
+                sorted(self._decoders),
+                sample.capture.num_segments if sample is not None else 0,
             )
 
     @property
@@ -1248,7 +1250,7 @@ class PrefillGraph:
         if num_tokens < bucket:
             self._input_embeds_buf[num_tokens:bucket].zero_()
 
-    def _dummy_group_tables(self, bs: int) -> dict[str, "torch.Tensor"]:
+    def _dummy_group_tables(self, bs: int) -> dict[str, torch.Tensor]:
         """Build the capture batch's group tables: one row per fabricated
         request, one width per group, and disjoint parents across groups.
 
@@ -1403,7 +1405,12 @@ class PrefillGraph:
             gather_ids = torch.cumsum(seq_lens_gpu.to(torch.int64), dim=0) - 1
         ib.input_ids_buf[:num_tokens].fill_(1)
         ib.positions_buf[:num_tokens].copy_(
-            torch.cat([torch.arange(l, device=self.config.device) for l in seq_lens])
+            torch.cat(
+                [
+                    torch.arange(seq_len, device=self.config.device)
+                    for seq_len in seq_lens
+                ]
+            )
         )
         ib.req_pool_indices_buf[:bs].copy_(
             torch.arange(bs, dtype=ib.req_pool_indices_buf.dtype)
@@ -1789,13 +1796,13 @@ class PrefillGraph:
         aggregated launch is meant to reach included."""
         counts = self._route_counts
         if route not in counts:
-            logger.info(f"prefill graph route first replayed: {route!s}")
+            logger.info("prefill graph route first replayed: %s", route)
         counts[route] = counts.get(route, 0) + 1
         if (
             sum(counts.values()) % PREFILL_ROUTE_LOG_INTERVAL == 0
             and self.config.global_rank == 0
         ):
-            logger.info(f"prefill graph routes: {dict(sorted(counts.items()))!s}")
+            logger.info("prefill graph routes: %s", dict(sorted(counts.items())))
 
     def _replay_narrowed(
         self,
@@ -1835,8 +1842,12 @@ class PrefillGraph:
         if route not in self._engaged_logged:
             self._engaged_logged.add(route)
             logger.info(
-                f"prefill breakable graph {route!s} ENGAGED: bucket={bucket!s} "
-                f"rows={rows:d} decoder_bucket={decoder_bucket!s}"
+                "prefill breakable graph %s ENGAGED: bucket=%s rows=%d "
+                "decoder_bucket=%s",
+                route,
+                bucket,
+                rows,
+                decoder_bucket,
             )
         ambient = (
             self._padded_to(ctx, bucket) if bucket is not None else active_forward(ctx)
@@ -2065,10 +2076,12 @@ class PrefillGraph:
         self._engaged_logged.add(kind)
         logger.info(
             # The replay mode actually taken (mirrors _select_bucket), a DP-debug anchor.
-            f"prefill breakable graph ENGAGED ({kind!s}): bucket={bucket:d} dp="
-            f"{self.dp_size > 1 and ctx.global_num_tokens is not None!s} mode="
-            f"{ctx.forward_mode!s} "
-            "(mixed prefill+decode batches supported)",
+            "prefill breakable graph ENGAGED (%s): bucket=%d dp=%s mode=%s (mixed "
+            "prefill+decode batches supported)",
+            kind,
+            bucket,
+            self.dp_size > 1 and ctx.global_num_tokens is not None,
+            ctx.forward_mode,
         )
 
 
@@ -2104,8 +2117,12 @@ def check_rank_uniform_prefill_plan(
         [int(enabled), entries, digest, int(mixing_off)], dtype=torch.int64
     )
     logger.info(
-        f"prefill graph plan: enabled={enabled!s} entries={entries:d} "
-        f"digest={digest:08x} indexer_prefill_max_logits_mb={max_logits_mb:d}"
+        "prefill graph plan: enabled=%s entries=%d digest=%08x "
+        "indexer_prefill_max_logits_mb=%d",
+        enabled,
+        entries,
+        digest,
+        max_logits_mb,
     )
     if server_args.mapping.world_size > 1:
         group = pg_manager.get_process_group("gloo", server_args.mapping.world_group)

@@ -37,7 +37,7 @@ def _resolve_parallelism_sizes(world_size: int, *sizes: int | None) -> tuple[int
     """
     assert all(x is None or x > 0 for x in sizes)
 
-    resolved = [x for x in sizes]
+    resolved = list(sizes)
     num_to_resolve = sum(x is None for x in sizes)
     if num_to_resolve > 0:
         provided_size = math.prod(x for x in sizes if x is not None)
@@ -102,7 +102,6 @@ def _make_parallelism_group(rank: int, size: int, stride: int = 1) -> Group:
 
 
 class MappingBase:
-
     def __init__(self, rank: int | None = None, world_size: int = 1):
         assert rank is None or rank >= 0
         self._rank = rank
@@ -134,7 +133,6 @@ class MappingBase:
 
 
 class DenseLayerMapping(MappingBase):
-
     def __init__(
         self,
         rank: int | None = None,
@@ -233,7 +231,6 @@ def _resolve_head_tp_size(
 
 
 class AttentionLayerMapping(MappingBase):
-
     def __init__(
         self,
         rank: int | None = None,
@@ -601,7 +598,6 @@ def _resolve_lm_head_tp_size(
 
 
 class Mapping(MappingBase):
-
     def __init__(
         self,
         rank: int | None = None,

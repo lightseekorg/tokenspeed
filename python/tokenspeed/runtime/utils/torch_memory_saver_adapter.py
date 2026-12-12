@@ -66,38 +66,38 @@ def memory_pool_observation(savers):
                 )
                 segments = pool.snapshot()
                 pools.append(
-                    dict(
-                        scope="owner" if key is None else "tag_policy",
-                        tag=tag,
-                        cpu_backup=backup,
-                        disk_backup=disk_backup,
-                        cpu_backup_backend=backend,
-                        device=(
+                    {
+                        "scope": "owner" if key is None else "tag_policy",
+                        "tag": tag,
+                        "cpu_backup": backup,
+                        "disk_backup": disk_backup,
+                        "cpu_backup_backend": backend,
+                        "device": (
                             str(device) if isinstance(device, torch.device) else device
                         ),
-                        pool_id=list(pool.id),
-                        segment_count=len(segments),
-                        segment_bytes=sum(s["total_size"] for s in segments),
-                        allocated_bytes=sum(s["allocated_size"] for s in segments),
-                        active_bytes=sum(s["active_size"] for s in segments),
-                    )
+                        "pool_id": list(pool.id),
+                        "segment_count": len(segments),
+                        "segment_bytes": sum(s["total_size"] for s in segments),
+                        "allocated_bytes": sum(s["allocated_size"] for s in segments),
+                        "active_bytes": sum(s["active_size"] for s in segments),
+                    }
                 )
-        owners.append(dict(owner=owner, initialized=impl is not None, pools=pools))
+        owners.append({"owner": owner, "initialized": impl is not None, "pools": pools})
     return owners
 
 
 def _trace_memory_pools(stage, tag):
     if os.environ.get("TOKENSPEED_MEMORY_SAVER_TRACE") != "1":
         return
-    row = dict(
-        event="memory_saver_pools",
-        stage=stage,
-        tag=tag,
-        pid=os.getpid(),
-        host=socket.gethostname(),
-        wall_time_ns=time.time_ns(),
-        torch_pinned_host_allocator=pinned_host_observation(),
-    )
+    row = {
+        "event": "memory_saver_pools",
+        "stage": stage,
+        "tag": tag,
+        "pid": os.getpid(),
+        "host": socket.gethostname(),
+        "wall_time_ns": time.time_ns(),
+        "torch_pinned_host_allocator": pinned_host_observation(),
+    }
     try:
         row["owners"] = memory_pool_observation(
             dict(primary=_primary_memory_saver, **_buffer_memory_savers)
@@ -256,7 +256,7 @@ def _defer_communication_initializers():
         operation()
 
 
-class TorchMemorySaverAdapter(ABC):
+class TorchMemorySaverAdapter(ABC):  # noqa: B024
     # Startup reads the selected class without constructing an allocator.
     requires_replica_memory_transitions: ClassVar[bool] = False
 

@@ -46,7 +46,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as F  # noqa: N812
 from tokenspeed_kernel.ops.gemm import mv_fp8_weight
 from tokenspeed_kernel.ops.sampling.triton import domino_merge_pool, domino_shard_pool
 from typing_extensions import override

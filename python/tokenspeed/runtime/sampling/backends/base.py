@@ -266,7 +266,6 @@ class SamplingBackend(ABC):
     token_derived_slot_state: tuple[str, ...] = ("_sampling_offsets_pool",)
 
     def __init__(self, config: SamplingBackendConfig) -> None:
-
         self.config = config
         self._prefill_state: PrefillSamplingState | None = None
         if (
@@ -574,7 +573,9 @@ class SamplingBackend(ABC):
         ``LogitsProcessorOutput.next_token_ids``."""
         return False
 
-    def configure_dp_sampling(self, runtime: DpSamplingRuntimeConfig) -> None:
+    def configure_dp_sampling(  # noqa: B027
+        self, runtime: DpSamplingRuntimeConfig
+    ) -> None:
         """Configure optional DP sampling state.
 
         Stateless or unsupported backends ignore this; DP-capable backends
@@ -667,7 +668,7 @@ class SamplingBackend(ABC):
         step_admission_ids = tuple(admission_ids)
         membership_changed = step_admission_ids != self._last_step_admission_ids
         for admission_id, pool_idx, sp in zip(
-            admission_ids, request_pool_indices, sampling_params_list
+            admission_ids, request_pool_indices, sampling_params_list, strict=True
         ):
             assert (
                 0 <= pool_idx < pool_rows
@@ -801,7 +802,7 @@ class SamplingBackend(ABC):
     def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
         return CUDA_GRAPH_VARIANT_DEFAULT
 
-    def _prepare_step_hook(
+    def _prepare_step_hook(  # noqa: B027
         self,
         num_tokens_per_req: int,
         bs: int,
@@ -817,7 +818,7 @@ class SamplingBackend(ABC):
         Called from prepare_step on flip. Stateful backends override."""
         raise NotImplementedError
 
-    def reset_capture_state(self) -> None:
+    def reset_capture_state(self) -> None:  # noqa: B027
         """Clear any per-pool state that warm-up iterations may have dirtied
         before CUDA graph capture. Warm-up runs sample()/verify() against
         pool row 0 (see ForwardStepRunner capture path); stateful backends

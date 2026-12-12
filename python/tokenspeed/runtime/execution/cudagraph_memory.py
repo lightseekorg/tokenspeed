@@ -187,7 +187,9 @@ def _estimate_series(
     anchors: dict[float, int] = {}
     if window > 1:
         anchors[sum(widths[1:window]) / (window - 1)] = rate
-    for reading, position in zip(marginals[window - 1 :], sampled[window:]):
+    for reading, position in zip(
+        marginals[window - 1 :], sampled[window:], strict=True
+    ):
         # Near the window a reading is a lump at its rate; above, its excess is priced.
         anchor = max(reading, 0) + granule
         if window > 1:
@@ -197,7 +199,7 @@ def _estimate_series(
     knots = sorted(anchors.items(), reverse=True)
 
     def price(width: int) -> float:
-        for (wide, at_wide), (narrow, at_narrow) in zip(knots, knots[1:]):
+        for (wide, at_wide), (narrow, at_narrow) in zip(knots, knots[1:], strict=False):
             if narrow <= width <= wide:
                 return at_narrow + (at_wide - at_narrow) * (width - narrow) / (
                     wide - narrow
@@ -375,9 +377,13 @@ def probe_cudagraph_memory(
         for name, ladder in sorted(ladders.items())
     )
     logger.info(
-        f"CUDA-graph memory reserve: {reserve} bytes (this rank: startup residue "
-        f"reserved {startup}, captured {estimate.measured_total}, unsampled "
-        f"entries {estimate.unsampled_total}; {per_series})"
+        "CUDA-graph memory reserve: %s bytes (this rank: startup residue reserved "
+        "%s, captured %s, unsampled entries %s; %s)",
+        reserve,
+        startup,
+        estimate.measured_total,
+        estimate.unsampled_total,
+        per_series,
     )
     # Per series: one ladder reading free is invisible in a non-zero total.
     for name, ladder in sorted(ladders.items()):
@@ -386,10 +392,12 @@ def probe_cudagraph_memory(
         unsampled = len(ladder.widths) - len(samples)
         if unsampled and not series.unsampled:
             logger.warning(
-                f"CUDA-graph memory reserve: {name} measured "
-                f"{series.measured} bytes and priced its {unsampled} unsampled "
-                "entries at nothing -- every sampled marginal was served from "
-                "slack; re-run with --disable-cudagraph-memory-reserve if the "
-                "boot then OOMs"
+                "CUDA-graph memory reserve: %s measured %s bytes and priced its %s "
+                "unsampled entries at nothing -- every sampled marginal was served "
+                "from slack; re-run with --disable-cudagraph-memory-reserve if the "
+                "boot then OOMs",
+                name,
+                series.measured,
+                unsampled,
             )
     return reserve

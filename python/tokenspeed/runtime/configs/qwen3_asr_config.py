@@ -28,7 +28,7 @@ Qwen3 text configuration.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 from transformers import PretrainedConfig
 
@@ -40,7 +40,7 @@ class Qwen3ASRAudioEncoderConfig(PretrainedConfig):
 
     model_type = "qwen3_asr_audio_encoder"
     base_config_key = "audio_config"
-    attribute_map = {
+    attribute_map: ClassVar[dict[str, str]] = {
         "num_hidden_layers": "encoder_layers",
         "hidden_size": "d_model",
         "num_attention_heads": "encoder_attention_heads",
@@ -94,8 +94,8 @@ class Qwen3ASRThinkerConfig(PretrainedConfig):
 
     model_type = "qwen3_asr_thinker"
     base_config_key = "thinker_config"
-    keys_to_ignore_at_inference = ["past_key_values"]
-    sub_configs = {
+    keys_to_ignore_at_inference: ClassVar[list[str]] = ["past_key_values"]
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
         "audio_config": Qwen3ASRAudioEncoderConfig,
         "text_config": Qwen3Config,
     }
@@ -150,8 +150,10 @@ class Qwen3ASRConfig(PretrainedConfig):
     """Outer config matching ``Qwen/Qwen3-ASR-*`` config.json files."""
 
     model_type = "qwen3_asr"
-    keys_to_ignore_at_inference = ["past_key_values"]
-    sub_configs = {"thinker_config": Qwen3ASRThinkerConfig}
+    keys_to_ignore_at_inference: ClassVar[list[str]] = ["past_key_values"]
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
+        "thinker_config": Qwen3ASRThinkerConfig
+    }
 
     def __init__(
         self,

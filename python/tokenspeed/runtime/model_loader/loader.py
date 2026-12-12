@@ -73,6 +73,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
 )
 from tokenspeed.runtime.models.extensible import ExtensibleLM
 from tokenspeed.runtime.utils import get_colorful_logger, is_pin_memory_available
+from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 
 @contextmanager
@@ -121,8 +122,6 @@ def device_loading_context(
                     p.data = p.data.to(original_device)
         # New parameters or parameters already on target device are untouched
 
-
-from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 logger = get_colorful_logger(__name__)
 
@@ -831,7 +830,8 @@ class DummyModelLoader(BaseModelLoader):
             )
 
     def download_model(self, model_config: ModelConfig) -> None:
-        pass  # Nothing to download
+        pass
+        # Nothing to download
 
     def load_model(
         self,
@@ -1039,8 +1039,11 @@ class ShardedStateLoader(BaseModelLoader):
                                 param_data = param_data.narrow(dim, 0, size)
                         if tensor.shape != param_shape:
                             logger.warning(
-                                f"loading tensor of shape {tensor.shape!s} into "
-                                f"parameter '{key!s}' of shape {param_shape!s}",
+                                "loading tensor of shape %s into parameter '%s' of "
+                                "shape %s",
+                                tensor.shape,
+                                key,
+                                param_shape,
                             )
                         param_data.copy_(tensor)
                         state_dict.pop(key)

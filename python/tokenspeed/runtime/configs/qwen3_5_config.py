@@ -20,6 +20,8 @@
 
 """Qwen 3.5 configuration wrappers."""
 
+from typing import ClassVar
+
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.qwen3_5_text_base_config import Qwen3_5BaseTextConfig
@@ -37,12 +39,12 @@ QWEN3_5_ARCHITECTURES = frozenset(
 )
 
 
-class Qwen3_5VisionConfig(Qwen3VLVisionConfig):
+class Qwen3_5VisionConfig(Qwen3VLVisionConfig):  # noqa: N801
     model_type = "qwen3_5"
     base_config_key = "vision_config"
 
 
-class Qwen3_5TextConfig(Qwen3_5BaseTextConfig):
+class Qwen3_5TextConfig(Qwen3_5BaseTextConfig):  # noqa: N801
     model_type = "qwen3_5_text"
     base_config_key = "text_config"
 
@@ -53,14 +55,14 @@ class Qwen3_5TextConfig(Qwen3_5BaseTextConfig):
         super().__init__(**kwargs)
 
 
-class Qwen3_5Config(PretrainedConfig):
+class Qwen3_5Config(PretrainedConfig):  # noqa: N801
     model_type = "qwen3_5"
-    sub_configs = {
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
         "vision_config": Qwen3_5VisionConfig,
         "text_config": Qwen3_5TextConfig,
     }
-    keys_to_ignore_at_inference = ["past_key_values"]
-    ignore_keys_at_rope_validation = {
+    keys_to_ignore_at_inference: ClassVar[list[str]] = ["past_key_values"]
+    ignore_keys_at_rope_validation: ClassVar[set[str]] = {
         "mrope_section",
         "mrope_interleaved",
     }
@@ -136,11 +138,11 @@ class Qwen3_5Config(PretrainedConfig):
             ) from exc
 
 
-class Qwen3_5MoeVisionConfig(Qwen3_5VisionConfig):
+class Qwen3_5MoeVisionConfig(Qwen3_5VisionConfig):  # noqa: N801
     model_type = "qwen3_5_moe"
 
 
-class Qwen3_5MoeTextConfig(Qwen3_5TextConfig):
+class Qwen3_5MoeTextConfig(Qwen3_5TextConfig):  # noqa: N801
     model_type = "qwen3_5_moe_text"
 
     def __init__(self, **kwargs):
@@ -149,9 +151,9 @@ class Qwen3_5MoeTextConfig(Qwen3_5TextConfig):
         super().__init__(**kwargs)
 
 
-class Qwen3_5MoeConfig(Qwen3_5Config):
+class Qwen3_5MoeConfig(Qwen3_5Config):  # noqa: N801
     model_type = "qwen3_5_moe"
-    sub_configs = {
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
         "vision_config": Qwen3_5MoeVisionConfig,
         "text_config": Qwen3_5MoeTextConfig,
     }

@@ -269,7 +269,9 @@ def combine_cache_transfer_layouts(
         and len(target.buffers) == len(draft.buffers)
         and all(
             target_buffer is draft_buffer
-            for target_buffer, draft_buffer in zip(target.buffers, draft.buffers)
+            for target_buffer, draft_buffer in zip(
+                target.buffers, draft.buffers, strict=True
+            )
         )
     ):
         return target

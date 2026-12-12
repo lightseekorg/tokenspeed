@@ -132,8 +132,10 @@ class WorkspacePool:
                     "first capture."
                 )
             logger.info(
-                f"workspace block: {block.numel() / (1 << 20):.2f} MB -> "
-                f"{total / (1 << 20):.2f} MB ({_caller()!s})",
+                "workspace block: %.2f MB -> %.2f MB (%s)",
+                block.numel() / (1 << 20),
+                total / (1 << 20),
+                _caller(),
             )
             # Point _block at an empty tensor first so the old block is
             # actually released, letting the caching allocator serve the new
@@ -145,7 +147,7 @@ class WorkspacePool:
 
         views = []
         offset = 0
-        for (shape, dtype), size in zip(specs, sizes):
+        for (shape, dtype), size in zip(specs, sizes, strict=True):
             end = offset + math.prod(shape) * dtype.itemsize
             views.append(block[offset:end].view(dtype).view(shape))
             offset += size
@@ -154,7 +156,7 @@ class WorkspacePool:
     def freeze(self) -> None:
         """Pin the block's address; growth now raises. Call before graph capture."""
         self._frozen = True
-        logger.info(f"workspace frozen: {self._block.numel() / (1 << 20):.2f} MB")
+        logger.info("workspace frozen: %.2f MB", self._block.numel() / (1 << 20))
 
     def unfreeze(self) -> None:
         """Allow growth again, for reconfiguration that re-runs cache sizing."""

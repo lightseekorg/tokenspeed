@@ -22,6 +22,8 @@
 Minimax M3 Model Configuration.
 """
 
+from typing import ClassVar
+
 from transformers.configuration_utils import PretrainedConfig
 from transformers.models.minimax_m3_vl.configuration_minimax_m3_vl import (
     MiniMaxM3VLTextConfig,
@@ -152,15 +154,15 @@ class MiniMaxM3Config(PretrainedConfig):
     model_type = "minimax_m3_vl"
     runtime_attention_arch = "MSA"
     runtime_attention_layer_type = "minimax_m3_sparse"
-    sub_configs = {
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
         "text_config": MiniMaxM3VLTextConfig,
         "vision_config": MiniMaxM3VisionConfig,
     }
-    attribute_map = {
+    attribute_map: ClassVar[dict[str, str]] = {
         "image_token_id": "image_token_index",
         "video_token_id": "video_token_index",
     }
-    keys_to_ignore_at_inference = ["past_key_values"]
+    keys_to_ignore_at_inference: ClassVar[list[str]] = ["past_key_values"]
 
     def __init__(
         self,

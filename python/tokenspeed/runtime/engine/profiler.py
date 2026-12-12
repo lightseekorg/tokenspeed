@@ -477,9 +477,11 @@ class Profiler:
         if activities:
             if activities != ["CUDA_PROFILER"]:
                 logger.info(
-                    f"Profiling starts{stage_str!s}. Traces will be saved to: "
-                    f"{self.profiler_output_dir!s} (with profile id: "
-                    f"{self.profile_id!s})",
+                    "Profiling starts%s. Traces will be saved to: %s (with profile "
+                    "id: %s)",
+                    stage_str,
+                    self.profiler_output_dir,
+                    self.profile_id,
                 )
             self.profile_in_progress = True
 
@@ -511,7 +513,7 @@ class Profiler:
         Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
 
         stage_suffix = f"-{stage.name}" if stage else ""
-        logger.info(f"Stop profiling{stage_suffix!s}...")
+        logger.info("Stop profiling%s...", stage_suffix)
 
         if self.torch_profiler is not None:
             self.torch_profiler.stop()
@@ -549,9 +551,11 @@ class Profiler:
             )
             record = self._device.dump_expert_load(record_path)
             logger.info(
-                f"Expert load: {int(record['physical_count'].sum())} routes counted "
-                f"on EP rank {record['ep_rank']} written to {record_path}; pass the "
-                "directory to --init-expert-location to merge every rank's record"
+                "Expert load: %s routes counted on EP rank %s written to %s; pass "
+                "the directory to --init-expert-location to merge every rank's record",
+                int(record["physical_count"].sum()),
+                record["ep_rank"],
+                record_path,
             )
 
         proton_error: Exception | None = None
@@ -574,7 +578,8 @@ class Profiler:
 
         if self.profiler_activities and self.profiler_activities != ["CUDA_PROFILER"]:
             logger.info(
-                f"Profiling done. Traces are saved to: {self.profiler_output_dir!s}",
+                "Profiling done. Traces are saved to: %s",
+                self.profiler_output_dir,
             )
 
         self.torch_profiler = None
@@ -600,18 +605,22 @@ class Profiler:
                 if self.profiler_prefill_ct == 0:
                     self.start_profile(forward_mode)
                 self.profiler_prefill_ct += 1
-                if self.profiler_prefill_ct > self.profiler_target_prefill_ct:
-                    if self.profile_in_progress:
-                        self.stop_profile(stage=ForwardMode.EXTEND)
+                if (
+                    self.profiler_prefill_ct > self.profiler_target_prefill_ct
+                    and self.profile_in_progress
+                ):
+                    self.stop_profile(stage=ForwardMode.EXTEND)
             elif forward_mode.is_decode():
                 if self.profiler_decode_ct == 0:
                     if self.profile_in_progress:
                         self.stop_profile(ForwardMode.EXTEND)
                     self.start_profile(forward_mode)
                 self.profiler_decode_ct += 1
-                if self.profiler_decode_ct > self.profiler_target_decode_ct:
-                    if self.profile_in_progress:
-                        self.stop_profile(stage=ForwardMode.DECODE)
+                if (
+                    self.profiler_decode_ct > self.profiler_target_decode_ct
+                    and self.profile_in_progress
+                ):
+                    self.stop_profile(stage=ForwardMode.DECODE)
             elif forward_mode.is_idle():
                 pass
         else:

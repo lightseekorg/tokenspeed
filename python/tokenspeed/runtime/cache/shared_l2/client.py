@@ -210,7 +210,10 @@ def wait_until_ready(
         lcm_block_bytes=int(reply["lcm_block_bytes"]),
     )
     logger.info(
-        f"shared L2 client {client} joined: {len(joined_pool.providers)} providers, "
-        f"{joined_pool.num_lcm_blocks} LCM blocks of {joined_pool.lcm_block_bytes} bytes"
+        "shared L2 client %s joined: %s providers, %s LCM blocks of %s bytes",
+        client,
+        len(joined_pool.providers),
+        joined_pool.num_lcm_blocks,
+        joined_pool.lcm_block_bytes,
     )
     return joined_pool

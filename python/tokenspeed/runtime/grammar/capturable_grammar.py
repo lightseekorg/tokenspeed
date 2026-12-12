@@ -117,7 +117,7 @@ def create_grammar_runtime(
     vocab_size: int,
     max_tokens_per_req: int,
     device: str,
-) -> "CapturableGrammarExecutor | EagerGrammarBuffers | None":
+) -> CapturableGrammarExecutor | EagerGrammarBuffers | None:
     """Build the per-executor grammar runtime, or ``None`` when disabled.
 
     CUDA gets :class:`CapturableGrammarExecutor` (cudaLaunchHostFunc on a side
@@ -154,6 +154,9 @@ def create_grammar_runtime(
     )
 
 
+_DEFAULT_CUDA_DEVICE = torch.device("cuda")
+
+
 class CapturableGrammarExecutor:
     """Buffers + host node for an in-graph grammar fill + apply."""
 
@@ -162,9 +165,8 @@ class CapturableGrammarExecutor:
         max_bs: int,
         vocab_size: int,
         max_tokens_per_req: int = 1,
-        device: torch.device = torch.device("cuda"),
+        device: torch.device = _DEFAULT_CUDA_DEVICE,
     ) -> None:
-
         self.max_bs = max_bs
         self.vocab_size = vocab_size
         self.max_tokens_per_req = max(1, max_tokens_per_req)
@@ -349,7 +351,6 @@ class EagerGrammarBuffers:
         max_tokens_per_req: int = 1,
         device: str = "cuda",
     ) -> None:
-
         self.max_bs = max_bs
         self.max_tokens_per_req = max(1, max_tokens_per_req)
         n = self.max_tokens_per_req

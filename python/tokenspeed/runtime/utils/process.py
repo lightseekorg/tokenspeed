@@ -29,7 +29,7 @@ import signal
 import sys
 import threading
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from multiprocessing import connection
 from multiprocessing.connection import Connection
 from typing import Any
@@ -71,7 +71,9 @@ def register_child_failure_signals():
     signal.signal(signal.SIGQUIT, signal_handler)
 
 
-def kill_process_tree(parent_pid, include_parent: bool = True, skip_pid: int = None):
+def kill_process_tree(
+    parent_pid, include_parent: bool = True, skip_pid: int | None = None
+):
     """Kill the target process and all of its child processes."""
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
@@ -89,10 +91,8 @@ def kill_process_tree(parent_pid, include_parent: bool = True, skip_pid: int = N
     for child in children:
         if child.pid == skip_pid:
             continue
-        try:
+        with suppress(psutil.NoSuchProcess):
             child.kill()
-        except psutil.NoSuchProcess:
-            pass
 
     if include_parent:
         try:

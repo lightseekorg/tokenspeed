@@ -213,8 +213,9 @@ class ModelRunner:
                 if isinstance(kv_algo, str) and kv_algo.upper() == "FP8":
                     server_args.kv_cache_dtype = "fp8_e4m3"
                     logger.info(
-                        "Auto-detected kv_cache_dtype=fp8_e4m3 from checkpoint "
-                        f"quant config (kv_cache_quant_algo={kv_algo!s})",
+                        "Auto-detected kv_cache_dtype=fp8_e4m3 from checkpoint quant "
+                        "config (kv_cache_quant_algo=%s)",
+                        kv_algo,
                     )
 
         global_server_args_dict_update(server_args)
@@ -296,8 +297,8 @@ class ModelRunner:
         )
         if self.encoder_graph_wrappers:
             logger.info(
-                "Multimodal encoder CUDA graphs installed for "
-                f"{sorted(self.encoder_graph_wrappers)!s}",
+                "Multimodal encoder CUDA graphs installed for %s",
+                sorted(self.encoder_graph_wrappers),
             )
 
         warmup_device = torch.device(self.device)
@@ -437,11 +438,12 @@ class ModelRunner:
             if backend == Backend.NCCL and pg_manager.single_rank_nccl_buffsize:
                 # NCCL fixed this process's staging-buffer size at world init.
                 logger.warning(
-                    f"Joining NCCL weight-update group {group_name!s} with the "
-                    f"one-rank NCCL_BUFFSIZE={pg_manager.single_rank_nccl_buffsize}: "
-                    "weight broadcasts stage through these small buffers. Set "
-                    "NCCL_BUFFSIZE when launching the server (e.g. 4194304, NCCL's "
-                    "default) for full weight-sync bandwidth."
+                    "Joining NCCL weight-update group %s with the one-rank "
+                    "NCCL_BUFFSIZE=%s: weight broadcasts stage through these small "
+                    "buffers. Set NCCL_BUFFSIZE when launching the server (e.g. "
+                    "4194304, NCCL's default) for full weight-sync bandwidth.",
+                    group_name,
+                    pg_manager.single_rank_nccl_buffsize,
                 )
             device = torch.device(f"cuda:{self.gpu_id}")
             torch.cuda.set_device(device)
@@ -479,11 +481,14 @@ class ModelRunner:
             self._weight_update_pg = pg
             self._weight_update_device = device
             logger.info(
-                f"weight-update group joined: rank={rank:d} world_size={world_size:d} "
-                f"device={device!s} group={group_name!s}",
+                "weight-update group joined: rank=%d world_size=%d device=%s group=%s",
+                rank,
+                world_size,
+                device,
+                group_name,
             )
             return True, "weight update group initialized"
-        except Exception as e:  # noqa: BLE001 - surface to the control plane
+        except Exception as e:
             logger.exception("init_weights_update_group failed")
             return False, str(e)
 
@@ -510,7 +515,9 @@ class ModelRunner:
                 # the trainer's send order (rank 0 is the trainer) and hand it to
                 # the model's loader (the same name->param mapping, including
                 # fused/stacked params, used by the initial load).
-                for name, dtype_name, shape in zip(names, dtype_names, shapes):
+                for name, dtype_name, shape in zip(
+                    names, dtype_names, shapes, strict=True
+                ):
                     buf = torch.empty(
                         shape, dtype=getattr(torch, dtype_name), device=device
                     )
@@ -534,7 +541,7 @@ class ModelRunner:
                     "resend the weights without KV-cache scales"
                 )
             return True, f"updated {len(names)} weights"
-        except Exception as e:  # noqa: BLE001 - surface to the control plane
+        except Exception as e:
             logger.exception("update_weights_from_distributed failed")
             return False, str(e)
 
@@ -543,19 +550,19 @@ class ModelRunner:
     ) -> torch.distributed.ProcessGroup | None:
         """Match the ranks that enter the Host weight operation together."""
         mapping = self.mapping
+        # Independent DP replicas reload separately. A mutable peer weight
+        # owner retains the world agreement used before its shards refresh.
         if (
             mapping.has_attn_dp
             and not mapping.requires_forward_coordination
             and self.server_args.kvstore_storage_backend is None
-        ):
-            # Independent DP replicas reload separately. A mutable peer weight
-            # owner retains the world agreement used before its shards refresh.
-            if not any(
+            and not any(
                 (owner := peer_weights_controller_for(model)) is not None
                 and owner.owned_updates_enabled
                 for model in models
-            ):
-                return None
+            )
+        ):
+            return None
         # A pipeline's replica includes all stages. Coupled attention-DP
         # workers (including workers sharing L3) enter the Host gate together.
         ranks = mapping.world_group
@@ -607,7 +614,7 @@ class ModelRunner:
                     device_module.synchronize(self.gpu_id)
             device_module.synchronize(self.gpu_id)
             return True, f"applied model version {version}: {result}"
-        except Exception as e:  # noqa: BLE001 - surface to the control plane
+        except Exception as e:
             update_failed = True
             logger.exception("update_weights_from_mooncake failed")
             return False, str(e)
@@ -805,7 +812,7 @@ class ModelRunner:
                     "tensors had reached the model)"
                 )
             device_module.synchronize(self.gpu_id)
-        except Exception as e:  # noqa: BLE001 - surface to the control plane
+        except Exception as e:
             logger.exception("update_weights_from_disk failed")
             if consumed == 0:
                 return False, str(e)
@@ -820,7 +827,7 @@ class ModelRunner:
         if remappable_peer:
             self.peer_checkpoint_id = peer_checkpoint_id
         self._disk_reload_shapes = shapes or {}
-        logger.info(f"weights reloaded from {model_path!s} ({consumed:d} tensors)")
+        logger.info("weights reloaded from %s (%d tensors)", model_path, consumed)
         return True, (
             f"Succeeded to update model weights from {model_path} "
             f"({consumed} checkpoint tensors read)"
@@ -915,7 +922,7 @@ class ModelRunner:
             # init() registered this group's rank map via the low-level helper;
             # drop it explicitly in case destroy_process_group left it behind.
             _world.pg_group_ranks.pop(pg, None)
-        except Exception as e:  # noqa: BLE001 - surface to the control plane
+        except Exception as e:
             logger.exception("destroy_weights_update_group failed")
             return False, str(e)
         self._weight_update_pg = None
