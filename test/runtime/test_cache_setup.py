@@ -1,4 +1,5 @@
 import functools
+import mmap
 import os
 import sys
 from dataclasses import replace
@@ -213,13 +214,16 @@ def _mha_config() -> AttnConfig:
 
 
 @pytest.mark.parametrize(
-    "probe_batch_rows,max_total_tokens,expected_parents",
-    [(None, 256, 4), (None, None, 15), (None, 1_000_000, 15), (2, 256, 2)],
+    "probe_batch_rows,max_total_tokens,expected_cap",
+    [(None, 256, 4), (None, None, None), (None, 1_000_000, None), (2, 256, 2)],
 )
 def test_recipe_sizes_an_all_independent_layout(
-    monkeypatch, probe_batch_rows, max_total_tokens, expected_parents
+    monkeypatch, probe_batch_rows, max_total_tokens, expected_cap
 ):
     from tokenspeed.runtime.layers.attention.kv_cache import offload as offload_mod
+
+    host_budget = 2 * mmap.PAGESIZE
+    expected_parents = host_budget // 512 - 1 if expected_cap is None else expected_cap
 
     class IndependentRecipe(OrdinaryRecipe):
         @property
@@ -234,7 +238,7 @@ def test_recipe_sizes_an_all_independent_layout(
                 reserved_tokens=4,
                 topk=16,
                 queries=1,
-                host_budget_bytes=8192,
+                host_budget_bytes=host_budget,
                 overlap=True,
                 cyclic_tokens=0,
                 selection_consumers=(),

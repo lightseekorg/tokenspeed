@@ -417,7 +417,7 @@ def independent_geometry():
         4,
         16,
         1,
-        4096 + 511,
+        mmap.PAGESIZE + 511,
         True,
         0,
         (),
@@ -428,8 +428,9 @@ def independent_geometry():
 
 def test_independent_host_budget_does_not_limit_device_parents():
     layout, groups, cfg = independent_geometry()
+    expected_pages = mmap.PAGESIZE // 512
     counts = independent_offload_page_counts(layout, cfg)
-    assert counts == {"history": 8}
+    assert counts == {"history": expected_pages}
     unit = layout.bind(1, independent_group_page_counts=counts)
     workspace = plan_cache_storage(unit, groups, offload=cfg).fixed_device_bytes
     parents, cfg = compute_offload_capacity(
@@ -445,7 +446,7 @@ def test_independent_host_budget_does_not_limit_device_parents():
     storage = plan_cache_storage(plan, groups, offload=cfg)
     assert plan.group("device").page_count == 17
     assert plan.lcm_block_bytes == 512
-    assert storage.host_bytes == 8 * 512
+    assert storage.host_bytes == expected_pages * 512
     assert storage.device_history_bytes == 17 * 512
     assert plan.arena_bytes == storage.host_bytes + storage.device_history_bytes
     with pytest.raises(ValueError, match="entire host-only group"):
@@ -473,14 +474,15 @@ def test_all_independent_offload_does_not_allocate_max_lcm_parents():
         4,
         16,
         1,
-        4096 + 511,
+        mmap.PAGESIZE + 511,
         True,
         0,
         (),
         independent_group_ids=("history",),
     ).bind(request_slots=8, device_rows=544)
+    expected_pages = mmap.PAGESIZE // 512
     counts = independent_offload_page_counts(layout, cfg)
-    assert counts == {"history": 8}
+    assert counts == {"history": expected_pages}
     parents, _ = compute_offload_capacity(
         layout,
         (history,),
@@ -490,8 +492,8 @@ def test_all_independent_offload_does_not_allocate_max_lcm_parents():
         probe_lcm_blocks=None,
         independent_group_page_counts=counts,
     )
-    # Bounded by usable independent pages (8 - 1 = 7), never 2**31 - 1.
-    assert parents == 7
+    # Bounded by usable independent pages (expected_pages - 1), never 2**31 - 1.
+    assert parents == expected_pages - 1
 
 
 def test_independent_page_count_caps_within_int32():
@@ -514,7 +516,7 @@ def test_independent_layout_visualization_has_no_negative_padding():
     rendered = format_cache_layout(plan)
     assert "padding=-" not in rendered
     assert "independent" in rendered
-    assert f"independent_total={8 * 512:,} B" in rendered
+    assert f"independent_total={counts['history'] * 512:,} B" in rendered
 
 
 def test_probe_clamps_independent_host_pool_and_validates_budget():
@@ -751,7 +753,7 @@ def test_independent_host_arena_binds_sparse_rows():
         pytest.skip("sparse KV offload CuTe kernels require NVIDIA SM90+")
 
     layout, groups, cfg = independent_geometry()
-    cfg = replace(cfg, host_budget_bytes=4096)
+    cfg = replace(cfg, host_budget_bytes=mmap.PAGESIZE)
     plan = layout.bind(2, independent_group_page_counts={"history": 5})
     storage = plan_cache_storage(plan, groups, offload=cfg, device="cuda:0")
     arena = CacheArena(
@@ -961,17 +963,18 @@ def test_coupled_memory_saver_rounds_host_budget_to_os_pages():
     # (9 parents) without saver, but OS-page rounding requires <= PAGESIZE
     # (8 pages -> 7 parents) when explicit registration is required.
     budget = mmap.PAGESIZE + 2 * 512
+    expected_parents = mmap.PAGESIZE // 512 - 1
     parents, actual = compute_offload_capacity(
         layout,
         groups,
         offload=replace(cfg, host_budget_bytes=budget, require_registered_host=True),
         device_budget_bytes=1 << 22,
-        max_lcm_blocks=100,
+        max_lcm_blocks=expected_parents + 16,
         probe_lcm_blocks=None,
     )
     storage = plan_cache_storage(layout.bind(parents), groups, offload=actual)
     assert storage.register_host is True
-    assert parents == mmap.PAGESIZE // 512 - 1
+    assert parents == expected_parents
     assert storage.host_bytes <= budget
 
 
@@ -998,7 +1001,7 @@ def test_all_independent_probe_caps_parents_to_usable_independent_pages():
         request_slots=3,
         topk=8,
         queries=1,
-        host_budget_bytes=4096,
+        host_budget_bytes=mmap.PAGESIZE,
         overlap=False,
         cyclic_tokens=0,
         selection_consumers=(),
