@@ -818,7 +818,9 @@ impl OutputProcessor {
                         .push((reason.clone(), landed - actual));
                     self.peer_local_reasons.push(reason);
                 }
-                self.peer_samples.push((usage.expected, actual, outcome));
+                let estimation_outcome = if actual > 0 { "used" } else { "missed" };
+                self.peer_samples
+                    .push((usage.expected, actual, estimation_outcome));
             }
             // Cache and prompt totals feed the derived cache metrics.
             self.prompt_tokens += state.prompt_len.max(0) as u64;
@@ -3908,6 +3910,7 @@ mod tests {
             } else {
                 assert!(drained.peer_unreused_tokens.is_empty());
             }
+            assert_eq!(drained.peer_usage, vec![(None, 0, "missed")]);
             assert!(p.take_request_metrics().peer_local_reasons.is_empty());
         }
     }

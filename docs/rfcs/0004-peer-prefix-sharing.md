@@ -516,22 +516,25 @@ is the intersection of the confirmed remote interval with the prefix skipped by
 the first committed prefill. Local prefix tokens and replayed tokens are excluded.
 If the router supplied `peer_expected_tokens`, the same request also contributes
 `expected - consumed` to `tokenspeed:peer_estimation_error_tokens`, labeled by
-outcome. An older hint with no estimate still contributes consumption.
+outcome (`used` when `consumed > 0`, `missed` when `consumed == 0`; detailed
+failure/miss causes live in `tokenspeed:peer_decisions_total` and
+`tokenspeed:peer_unreused_tokens_total`). An older hint with no estimate still
+contributes consumption.
 
 `tokenspeed:peer_stage_seconds_count` counts visits by stage and outcome.
-Inspect `lookup`, `admission`, `layout`, `pin`, `read_agreement`, `release`, and
-`quarantine` separately. The `lookup_to_ready` and `landing` timers span
-multiple stages. `hard_pin` uses the holder's clock, from PIN application until
-actual release or expiry. `tokenspeed:peer_hard_pin_remaining_seconds` measures
-deadline minus that time. `tokenspeed:peer_shard_seconds` measures device-fence
-wait, read queue delay, and transport service on each rank. Sum
-`tokenspeed:peer_outstanding_read_bytes` over reader ranks for bytes queued or
-executing against a holder; count distinct reader replicas with a positive sum
-to obtain concurrency at scrape time. Use `tokenspeed:peer_read_bytes_total`
-for successful physical payload; `tokenspeed:peer_read_source_bytes_total`
-splits it, and the Disk pages a holder pushed with it
-([RFC 0006](0006-disk-tier.md)), by the holder's `source_tier`: `device`,
-`host`, or `disk`. Scheduler gauges track leases, hard-pinned blocks, and
+Active stages are `lookup_to_ready` (lookup start through ready or fallback),
+`admission` (positive lookup reply through fetch dispatch), and `hard_pin`
+(holder-side hard-pin duration from PIN application until actual release or
+expiry); `lookup`, `landing`, and `ready_hold` are reserved for finer per-hop
+breakdown. `tokenspeed:peer_hard_pin_remaining_seconds` measures
+deadline minus that time. `tokenspeed:peer_shard_seconds` measures read queue
+delay and transport service time per holder, aggregated across reader members.
+Sum `tokenspeed:peer_outstanding_read_bytes` over reader ranks for bytes queued
+or executing against a holder; count distinct reader replicas with a positive
+sum to obtain concurrency at scrape time. `tokenspeed:peer_read_source_bytes_total`
+reports successful physical payload (and the Disk pages a holder pushed with it,
+[RFC 0006](0006-disk-tier.md)) per holder aggregated across reader members,
+split by the holder's `source_tier`: `device`, `host`, or `disk`. Scheduler gauges track leases, hard-pinned blocks, and
 requests looking or landing. A reader process that dies before terminal
 observation cannot report a completed sample; frontend failures and holder
 expiry remain independently observable.
@@ -648,25 +651,12 @@ under the same `reason` label (`landing_ready_hold_expired`,
 `landing_partial_unknown`). Incompatible lookup replies are classified
 when received, using their existing progress protocol and namespace identity.
 
-Each holder owner exports `tokenspeed:peer_holder_events_total` on its own
-replica. The outcomes are lookup hit or miss, PIN accepted or rejected, and
-RELEASE after a successful READ, cleanup, or rejection. A read release
-confirms that the holder accepted the reader's success indication. Only the
-reader observes how much KV its following forward uses. These metrics need
-no changes to the peer messages.
-
 At first prefill dispatch, the total prefix hit ratio includes the confirmed
 Device peer interval that the forward skips beyond the reader's local hit.
 `tokenspeed:prefix_peer_hit_tokens_total` counts these additional tokens.
 A peer landing on Host already contributes through the normal Host cache hit.
 A failed Device landing contributes only the local retry's hit and prompt.
 Decode's local admission ratio measures its own cache independently.
-
-On the independent reader, `lookup_reply_to_scheduler` times a positive reply
-from arrival to collection by the control loop. Device landings with complete
-timestamps also expose `grant_to_writable`, `writable_to_terminal`, and
-`terminal_to_scheduler` through the stage histogram. The writable-to-terminal
-interval includes the protocol work that follows the destination fence.
 
 ### Paired draft checkpoints
 
