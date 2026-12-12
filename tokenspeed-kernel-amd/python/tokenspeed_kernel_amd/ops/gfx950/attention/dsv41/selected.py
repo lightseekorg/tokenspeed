@@ -177,15 +177,35 @@ def _load_global_scales(rows, RAW_LAYOUT: gl.constexpr):
 
 
 @gluon.jit
-def _global_scale(low, high, CHUNK: gl.constexpr, RAW_LAYOUT: gl.constexpr):
-    """E4M3 scale bytes [TILE_K, 4, 4] of chunk CHUNK's words: word w takes byte 2 CHUNK + w // 2."""
-    words = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, RAW_LAYOUT)))
-    shift = 8 * ((2 * CHUNK + words // 2) % 4)
+def _global_scale(low, high, CHUNK: gl.constexpr):
+    """FP32 scales [TILE_K, 4] of chunk CHUNK as an int64 pair: the low half is
+    E4M3 byte 2 CHUNK (words 0-1), the high half byte 2 CHUNK + 1 (words 2-3).
+
+    One v_cvt_pk_f32_fp8 converts the two bytes (SDWA picks the high word).
+    """
     if CHUNK < 2:
         scales = low
     else:
         scales = high
-    return ((scales[:, :, None] >> shift[None, None, :]) & 0xFF).to(gl.uint8)
+    if CHUNK % 2 == 0:
+        pair = gl.inline_asm_elementwise(
+            "v_cvt_pk_f32_fp8 $0, $1",
+            "=v,v",
+            [scales],
+            dtype=gl.int64,
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        pair = gl.inline_asm_elementwise(
+            "v_cvt_pk_f32_fp8_sdwa $0, $1 src0_sel:WORD_1",
+            "=v,v",
+            [scales],
+            dtype=gl.int64,
+            is_pure=True,
+            pack=1,
+        )
+    return pair
 
 
 @gluon.jit
@@ -198,22 +218,25 @@ def _f32_pair(pair):
 
 @gluon.jit
 def _dequant_global_chunk(values, scales):
-    """E2M1 words (even dim in the low nibble) times E4M3 into BF16 [TILE_K, 4, 32].
+    """E2M1 words [TILE_K, 4, 4] (even dim in the low nibble) times their
+    _global_scale pair into BF16 [TILE_K, 4, 32].
 
     Both factors convert exactly to FP32, so their product is exact before the
     single BF16 rounding.
     """
-    scale = scales.to(tl.float8e4nv, bitcast=True).to(gl.float32)
-    # The scale sits in the low half of an int64 register pair, the operand
-    # shape of v_pk_mul_f32, whose op_sel_hi:[1,0] reads that low half for both
-    # products.
-    scale = scale.to(gl.int32, bitcast=True).to(gl.int64)
+    rows: gl.constexpr = values.shape[0]
+    # [rows, g, w // 2, w % 2] -> [rows, g, w % 2, w // 2]: split by scale.
+    first, second = values.reshape([rows, 4, 2, 2]).permute([0, 1, 3, 2]).split()
+    pair = gl.convert_layout(scales, gl.SliceLayout(2, first.type.layout))[:, :, None]
     # Each v_cvt_scalef32_pk_f32_fp4 turns one byte (op_sel picks it from the
     # word) into an FP32 pair at unit scale, and one v_pk_mul_f32 scales the
-    # pair; results return as int64. Inline asm because Gluon has no FP4 dtype
-    # and its scaled upcast yields only BF16/FP16, which would need unpacking
-    # to FP32 for the E4M3 multiply.
-    byte0, byte1, byte2, byte3 = gl.inline_asm_elementwise(
+    # pair by one half of the scale pair: op_sel_hi:[1,0] reads its low half
+    # for both products (words 0-1); with the pair as the first operand,
+    # op_sel:[1,0] reads its high half (words 2-3).
+    # Results return as int64. Inline asm because Gluon has no FP4 dtype and
+    # its scaled upcast yields only BF16/FP16, which would need unpacking to
+    # FP32 for the E4M3 multiply.
+    first0, first1, first2, first3 = gl.inline_asm_elementwise(
         "v_cvt_scalef32_pk_f32_fp4 $0, $4, 1.0\n"
         "v_cvt_scalef32_pk_f32_fp4 $1, $4, 1.0 op_sel:[1,0,0]\n"
         "v_cvt_scalef32_pk_f32_fp4 $2, $4, 1.0 op_sel:[0,1,0]\n"
@@ -223,11 +246,31 @@ def _dequant_global_chunk(values, scales):
         "v_pk_mul_f32 $2, $2, $5 op_sel_hi:[1,0]\n"
         "v_pk_mul_f32 $3, $3, $5 op_sel_hi:[1,0]",
         "=&v,=&v,=&v,=&v,v,v",
-        [values, scale],
+        [first, pair],
         dtype=(gl.int64, gl.int64, gl.int64, gl.int64),
         is_pure=True,
         pack=1,
     )
+    second0, second1, second2, second3 = gl.inline_asm_elementwise(
+        "v_cvt_scalef32_pk_f32_fp4 $0, $4, 1.0\n"
+        "v_cvt_scalef32_pk_f32_fp4 $1, $4, 1.0 op_sel:[1,0,0]\n"
+        "v_cvt_scalef32_pk_f32_fp4 $2, $4, 1.0 op_sel:[0,1,0]\n"
+        "v_cvt_scalef32_pk_f32_fp4 $3, $4, 1.0 op_sel:[1,1,0]\n"
+        "v_pk_mul_f32 $0, $5, $0 op_sel:[1,0]\n"
+        "v_pk_mul_f32 $1, $5, $1 op_sel:[1,0]\n"
+        "v_pk_mul_f32 $2, $5, $2 op_sel:[1,0]\n"
+        "v_pk_mul_f32 $3, $5, $3 op_sel:[1,0]",
+        "=&v,=&v,=&v,=&v,v,v",
+        [second, pair],
+        dtype=(gl.int64, gl.int64, gl.int64, gl.int64),
+        is_pure=True,
+        pack=1,
+    )
+    # Back to [rows, g, w] per byte.
+    byte0 = gl.join(first0, second0).permute([0, 1, 3, 2]).reshape([rows, 4, 4])
+    byte1 = gl.join(first1, second1).permute([0, 1, 3, 2]).reshape([rows, 4, 4])
+    byte2 = gl.join(first2, second2).permute([0, 1, 3, 2]).reshape([rows, 4, 4])
+    byte3 = gl.join(first3, second3).permute([0, 1, 3, 2]).reshape([rows, 4, 4])
     low0, high0 = _f32_pair(byte0)
     low1, high1 = _f32_pair(byte1)
     low2, high2 = _f32_pair(byte2)
@@ -306,7 +349,7 @@ def _softmax_pv(
         A tuple (next_max, partial_sum, acc0, acc1, acc2, acc3) of the running
         row max in the scaled base-2 domain, the updated per-lane partial sum,
         and the four output accumulators, one per 128-dim chunk i of the V tile (the
-        head dims of _rope_chunk), each rescaled by the change of the running
+        head dims of _chunk_rope), each rescaled by the change of the running
         max and then updated with this tile's P.V.
     """
     p_dot_layout: gl.constexpr = gl.DotOperandLayout(
@@ -334,21 +377,32 @@ def _softmax_pv(
 
 
 @gluon.jit
-def _rope_chunk(values, CHUNK: gl.constexpr, rope_row, ROPE_DIM: gl.constexpr):
-    """Inverse RoPE of a chunk tile [BLOCK_H, 128] (FP32).
+def _chunk_rope(
+    rope_row, CHUNK: gl.constexpr, ROPE_DIM: gl.constexpr, LAYOUT: gl.constexpr
+):
+    """Inverse cos/sin [64] of the column pairs of chunk CHUNK's [BLOCK_H, 128] tile.
 
-    Column n is head dim 128 (n // 32) + 32 CHUNK + n % 32, and a pair's
-    columns share a lane.
+    In LAYOUT, column n is head dim 128 (n // 32) + 32 CHUNK + n % 32, and
+    pair p is columns 2p, 2p + 1. Pairs below the RoPE tail get (1, 0); no
+    load is masked.
     """
-    rows: gl.constexpr = values.shape[0]
-    even, odd = values.reshape([rows, 64, 2]).split()
+    even, odd = (
+        gl.zeros([16, 128], gl.float32, layout=LAYOUT).reshape([16, 64, 2]).split()
+    )
     pairs = gl.arange(0, 64, layout=gl.SliceLayout(0, even.type.layout))
     dims = 128 * (pairs // 16) + 32 * CHUNK + 2 * (pairs % 16)
-    start: gl.constexpr = 512 - ROPE_DIM
-    rope = dims >= start
-    pair = gl.where(rope, (dims - start) // 2, 0)
-    cosine = gl.load(rope_row + pair, mask=rope, other=1.0)[None, :]
-    sine = gl.load(rope_row + ROPE_DIM // 2 + pair, mask=rope, other=0.0)[None, :]
+    cosine, sine = _rope_tables(rope_row, dims, ROPE_DIM)
+    rope = dims >= 512 - ROPE_DIM
+    return gl.where(rope, cosine, 1.0), gl.where(rope, sine, 0.0)
+
+
+@gluon.jit
+def _rope_chunk(values, cosine, sine):
+    """Inverse RoPE of a chunk tile [BLOCK_H, 128] (FP32) by its _chunk_rope tables."""
+    rows: gl.constexpr = values.shape[0]
+    even, odd = values.reshape([rows, 64, 2]).split()
+    cosine = cosine[None, :]
+    sine = sine[None, :]
     rotated = gl.join(even * cosine - odd * sine, odd * cosine + even * sine)
     return rotated.reshape([rows, 128])
 
@@ -359,39 +413,54 @@ def _store_chunk(
     scale,
     CHUNK: gl.constexpr,
     base,
+    row_offsets,
     mask,
-    rope_row,
+    cosine,
+    sine,
     ROPE_DIM: gl.constexpr,
     LAYOUT: gl.constexpr,
 ):
-    """Store a chunk tile [BLOCK_H, 128] times scale [BLOCK_H] at base + head dim as BF16.
+    """Store a chunk tile [BLOCK_H, 128] times scale [BLOCK_H] as BF16 at base +
+    row_offsets + head dim.
 
-    base is [BLOCK_H, 1] row pointers (output or split partials) and mask
-    [BLOCK_H] the stored heads; RoPE rotates the chunk if it holds rope dims.
+    base is the scalar base (output or split partials), row_offsets the
+    [BLOCK_H, 1] element offsets of the heads and mask [BLOCK_H] the stored
+    heads; a buffer store masks without a branch. RoPE rotates the chunk by
+    its _chunk_rope tables (cosine, sine) if it holds rope dims.
     """
     cols = gl.arange(0, 128, layout=gl.SliceLayout(0, LAYOUT))
     dims = 128 * (cols // 32) + 32 * CHUNK + cols % 32
     values = (values * scale[:, None]).to(gl.bfloat16)
     if ROPE_DIM > 0:
         if 3 * 128 + 32 * CHUNK + 31 >= 512 - ROPE_DIM:
-            values = _rope_chunk(values.to(gl.float32), CHUNK, rope_row, ROPE_DIM)
+            values = _rope_chunk(values.to(gl.float32), cosine, sine)
             values = gl.convert_layout(values.to(gl.bfloat16), LAYOUT)
-    gl.store(base + dims[None, :], values, mask=mask[:, None])
+    offsets = row_offsets + dims[None, :]
+    gl.amd.cdna4.buffer_store(
+        values, base, offsets, mask=gl.broadcast(mask[:, None], offsets)[0]
+    )
 
 
 @gluon.jit
-def _inverse_rope(values, dims, rows, rope_row, dim_base, ROPE_DIM: gl.constexpr):
+def _rope_tables(rope_row, dims, ROPE_DIM: gl.constexpr):
+    """Inverse cos/sin of head dims [n] from the token's table row rope_row.
+
+    Dims below the RoPE tail read pair 0, in bounds, so no load is masked;
+    _inverse_rope keeps them unrotated.
+    """
+    start: gl.constexpr = 512 - ROPE_DIM
+    pair = gl.where(dims >= start, (dims - start) // 2, 0)
+    return gl.load(rope_row + pair), gl.load(rope_row + ROPE_DIM // 2 + pair)
+
+
+@gluon.jit
+def _inverse_rope(values, dims, rows, cosine, sine, dim_base, ROPE_DIM: gl.constexpr):
     """Rotate the interleaved RoPE tail of BF16 [rows, dims] output tiles.
 
     dims are absolute head dims; dim_base localizes the gather to the tile.
-    Only the last ROPE_DIM of 512 rotate. rope_row points at the token's
-    inverse cos/sin table row.
+    Only the last ROPE_DIM of 512 rotate, by the _rope_tables of dims.
     """
-    start: gl.constexpr = 512 - ROPE_DIM
-    rope = dims >= start
-    pair = gl.where(rope, (dims - start) // 2, 0)
-    cosine = gl.load(rope_row + pair, mask=rope, other=1.0)
-    sine = gl.load(rope_row + ROPE_DIM // 2 + pair, mask=rope, other=0.0)
+    rope = dims >= 512 - ROPE_DIM
     value = values.to(gl.float32)
     partner = gl.gather(
         value, ((dims - dim_base) ^ 1)[None, :] + rows[:, None] * 0, axis=1
@@ -544,6 +613,10 @@ def gluon_dsv41_selected_attention_gfx950(
     global_stop = gl.minimum(
         gl.maximum(tile_end, swa_tiles) - swa_tiles, gl.cdiv(global_len, TILE_K)
     )
+    # Rows are valid below these limits: an empty segment and the tile after
+    # the split's last read the zero row, not another split's rows.
+    swa_limit = gl.minimum(swa_len, swa_stop * TILE_K)
+    global_limit = gl.minimum(global_len, global_stop * TILE_K)
 
     # The tile's four 128-dim chunks [TILE_K, 128].
     kv0 = gl.allocate_shared_memory(gl.bfloat16, [TILE_K, 128], layout=kv_shared_layout)
@@ -596,9 +669,31 @@ def gluon_dsv41_selected_attention_gfx950(
         )
         # Software pipeline: raw slots are fetched two tiles ahead and rows
         # one tile ahead of the tile being dequantized and attended. Both
-        # segments' first tiles are issued before the SWA loop. Loaded values
+        # segments' first tiles are issued before the SWA loop, SWA first, in
+        # the order the tiles run. Loaded values
         # are checked only where they are used, so no wait covers loads
         # issued after them.
+        s_ids = swa_first * TILE_K + swa_ids
+        s_slot = _load_slots(swa_slots, swa_row, s_ids, swa_width)
+        s_score = _load_slots(
+            swa_slots, swa_row, swa_first * TILE_K + score_ids, swa_width
+        )
+        s_rows, s_scale_rows = _swa_rows(
+            swa_cache,
+            zero_row,
+            s_slot,
+            _slot_valid(s_slot, s_ids, swa_limit, swa_capacity),
+            swa_page_stride,
+        )
+        sv0 = _load_swa_chunk(s_rows, 0, swa_raw_layout)
+        sv1 = _load_swa_chunk(s_rows, 1, swa_raw_layout)
+        sv2 = _load_swa_chunk(s_rows, 2, swa_raw_layout)
+        sv3 = _load_swa_chunk(s_rows, 3, swa_raw_layout)
+        s_scales = _load_swa_scales(s_scale_rows, swa_raw_layout)
+        s_next = _load_slots(swa_slots, swa_row, s_ids + TILE_K, swa_width)
+        s_next_score = _load_slots(
+            swa_slots, swa_row, (swa_first + 1) * TILE_K + score_ids, swa_width
+        )
         if HAS_GLOBAL:
             g_ids = global_first * TILE_K + global_ids
             g_slot = _load_slots(global_slots, global_row, g_ids, global_width)
@@ -612,7 +707,7 @@ def gluon_dsv41_selected_attention_gfx950(
                 global_cache,
                 zero_row,
                 g_slot,
-                _slot_valid(g_slot, g_ids, global_len, global_capacity),
+                _slot_valid(g_slot, g_ids, global_limit, global_capacity),
                 global_page_stride,
             )
             gv0 = _load_global_chunk(g_rows, 0, global_raw_layout)
@@ -627,27 +722,6 @@ def gluon_dsv41_selected_attention_gfx950(
                 (global_first + 1) * TILE_K + score_ids,
                 global_width,
             )
-        s_ids = swa_first * TILE_K + swa_ids
-        s_slot = _load_slots(swa_slots, swa_row, s_ids, swa_width)
-        s_score = _load_slots(
-            swa_slots, swa_row, swa_first * TILE_K + score_ids, swa_width
-        )
-        s_rows, s_scale_rows = _swa_rows(
-            swa_cache,
-            zero_row,
-            s_slot,
-            _slot_valid(s_slot, s_ids, swa_len, swa_capacity),
-            swa_page_stride,
-        )
-        sv0 = _load_swa_chunk(s_rows, 0, swa_raw_layout)
-        sv1 = _load_swa_chunk(s_rows, 1, swa_raw_layout)
-        sv2 = _load_swa_chunk(s_rows, 2, swa_raw_layout)
-        sv3 = _load_swa_chunk(s_rows, 3, swa_raw_layout)
-        s_scales = _load_swa_scales(s_scale_rows, swa_raw_layout)
-        s_next = _load_slots(swa_slots, swa_row, s_ids + TILE_K, swa_width)
-        s_next_score = _load_slots(
-            swa_slots, swa_row, (swa_first + 1) * TILE_K + score_ids, swa_width
-        )
         q0, q1, q2, q3 = _query_chunks(
             q_tile,
             kv0.reinterpret(gl.bfloat16, [BLOCK_H, HEAD_DIM], q_smem_layout),
@@ -666,7 +740,7 @@ def gluon_dsv41_selected_attention_gfx950(
                 zero_row,
                 s_next,
                 _slot_valid(
-                    s_next, (tile + 1) * TILE_K + swa_ids, swa_len, swa_capacity
+                    s_next, (tile + 1) * TILE_K + swa_ids, swa_limit, swa_capacity
                 ),
                 swa_page_stride,
             )
@@ -691,7 +765,7 @@ def gluon_dsv41_selected_attention_gfx950(
             sv3 = _load_swa_chunk(n_rows, 3, swa_raw_layout)
             scores = _chunk_scores(kv, kv3, q3, scores, k_dot_layout)
             score_valid = _slot_valid(
-                s_score, tile * TILE_K + score_ids, swa_len, swa_capacity
+                s_score, tile * TILE_K + score_ids, swa_limit, swa_capacity
             )
             max_value, partial_sum, acc0, acc1, acc2, acc3 = _softmax_pv(
                 scores,
@@ -733,15 +807,15 @@ def gluon_dsv41_selected_attention_gfx950(
                     _slot_valid(
                         g_next,
                         (tile + 1) * TILE_K + global_ids,
-                        global_len,
+                        global_limit,
                         global_capacity,
                     ),
                     global_page_stride,
                 )
-                gc0 = _global_scale(g_low, g_high, 0, global_raw_layout)
-                gc1 = _global_scale(g_low, g_high, 1, global_raw_layout)
-                gc2 = _global_scale(g_low, g_high, 2, global_raw_layout)
-                gc3 = _global_scale(g_low, g_high, 3, global_raw_layout)
+                gc0 = _global_scale(g_low, g_high, 0)
+                gc1 = _global_scale(g_low, g_high, 1)
+                gc2 = _global_scale(g_low, g_high, 2)
+                gc3 = _global_scale(g_low, g_high, 3)
                 g_low, g_high = _load_global_scales(n_scale_rows, global_raw_layout)
                 scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma)
                 kv = _dequant_global_chunk(gv0, gc0)
@@ -757,7 +831,7 @@ def gluon_dsv41_selected_attention_gfx950(
                 gv3 = _load_global_chunk(n_rows, 3, global_raw_layout)
                 scores = _chunk_scores(kv, kv3, q3, scores, k_dot_layout)
                 score_valid = _slot_valid(
-                    g_score, tile * TILE_K + score_ids, global_len, global_capacity
+                    g_score, tile * TILE_K + score_ids, global_limit, global_capacity
                 )
                 max_value, partial_sum, acc0, acc1, acc2, acc3 = _softmax_pv(
                     scores,
@@ -779,30 +853,95 @@ def gluon_dsv41_selected_attention_gfx950(
                 g_score, g_next_score = g_next_score, g_after_score
                 g_next = g_after
 
-        denominator = gl.sum(partial_sum, axis=1)
         if single:
+            # The RoPE tail is at most 64 dims, in chunks 2 and 3. Their tables
+            # load first, so the chunk 0 and 1 stores cover the latency.
+            rope_cos2 = sink
+            rope_sin2 = sink
+            rope_cos3 = sink
+            rope_sin3 = sink
+            if ROPE_DIM > 0:
+                rope_cos2, rope_sin2 = _chunk_rope(rope_row, 2, ROPE_DIM, mfma)
+                rope_cos3, rope_sin3 = _chunk_rope(rope_row, 3, ROPE_DIM, mfma)
+            denominator = gl.sum(partial_sum, axis=1)
             denominator += gl.exp2(sink * log2e - max_value)
             scale = gl.where(denominator > 0.0, 1.0 / denominator, 0.0)
-            rows = (
-                out
-                + token_idx.to(tl.int64) * stride_o_t
-                + score_heads[:, None].to(tl.int64) * stride_o_h
+            base = out + token_idx.to(tl.int64) * stride_o_t
+            row_offsets = (score_heads * stride_o_h).to(gl.int32)[:, None]
+            _store_chunk(
+                acc0,
+                scale,
+                0,
+                base,
+                row_offsets,
+                valid_heads,
+                None,
+                None,
+                ROPE_DIM,
+                mfma,
             )
-            _store_chunk(acc0, scale, 0, rows, valid_heads, rope_row, ROPE_DIM, mfma)
-            _store_chunk(acc1, scale, 1, rows, valid_heads, rope_row, ROPE_DIM, mfma)
-            _store_chunk(acc2, scale, 2, rows, valid_heads, rope_row, ROPE_DIM, mfma)
-            _store_chunk(acc3, scale, 3, rows, valid_heads, rope_row, ROPE_DIM, mfma)
+            _store_chunk(
+                acc1,
+                scale,
+                1,
+                base,
+                row_offsets,
+                valid_heads,
+                None,
+                None,
+                ROPE_DIM,
+                mfma,
+            )
+            _store_chunk(
+                acc2,
+                scale,
+                2,
+                base,
+                row_offsets,
+                valid_heads,
+                rope_cos2,
+                rope_sin2,
+                ROPE_DIM,
+                mfma,
+            )
+            _store_chunk(
+                acc3,
+                scale,
+                3,
+                base,
+                row_offsets,
+                valid_heads,
+                rope_cos3,
+                rope_sin3,
+                ROPE_DIM,
+                mfma,
+            )
         else:
-            # Partial maxima are stored in natural-log units.
-            stats = part_stats + (part_row * num_heads + score_heads) * 2
-            gl.store(stats, max_value / log2e, mask=valid_heads)
-            gl.store(stats + 1, denominator, mask=valid_heads)
+            denominator = gl.sum(partial_sum, axis=1)
+            # Partial maxima are stored in base-2 units.
+            part_base = part_row * num_heads
+            stats = part_stats + part_base * 2
+            gl.amd.cdna4.buffer_store(
+                max_value, stats, score_heads * 2, mask=valid_heads
+            )
+            gl.amd.cdna4.buffer_store(
+                denominator, stats, score_heads * 2 + 1, mask=valid_heads
+            )
             one = gl.full([BLOCK_H], 1.0, dtype=gl.float32, layout=head_layout)
-            rows = part_acc + (part_row * num_heads + score_heads[:, None]) * HEAD_DIM
-            _store_chunk(acc0, one, 0, rows, valid_heads, rope_row, 0, mfma)
-            _store_chunk(acc1, one, 1, rows, valid_heads, rope_row, 0, mfma)
-            _store_chunk(acc2, one, 2, rows, valid_heads, rope_row, 0, mfma)
-            _store_chunk(acc3, one, 3, rows, valid_heads, rope_row, 0, mfma)
+            base = part_acc + part_base * HEAD_DIM
+            row_offsets = score_heads[:, None] * HEAD_DIM
+            _store_chunk(
+                acc0, one, 0, base, row_offsets, valid_heads, None, None, 0, mfma
+            )
+            _store_chunk(
+                acc1, one, 1, base, row_offsets, valid_heads, None, None, 0, mfma
+            )
+            _store_chunk(
+                acc2, one, 2, base, row_offsets, valid_heads, None, None, 0, mfma
+            )
+            _store_chunk(
+                acc3, one, 3, base, row_offsets, valid_heads, None, None, 0, mfma
+            )
 
 
 @gluon.jit
@@ -820,14 +959,18 @@ def _merge_splits(
     WIDTH: gl.constexpr,
     LAYOUT: gl.constexpr,
 ):
-    """(total weight, weighted sum [BLOCK_H, DIM_BLOCK]) of up to WIDTH splits."""
+    """(total weight, weighted sum [BLOCK_H, DIM_BLOCK]) of up to WIDTH splits.
+
+    Maxima and the sink are in base-2 units. Splits past num_splits re-read
+    the last split with zero weight, so no load is masked (a masked load is a
+    branch per split).
+    """
     stat_layout: gl.constexpr = gl.SliceLayout(2, LAYOUT)
     splits = gl.arange(0, WIDTH, layout=gl.SliceLayout(1, stat_layout))
-    valid = (splits < num_splits)[:, None] & (heads < num_heads)[None, :]
-    rows = token_idx * num_splits + splits
+    rows = token_idx * num_splits + gl.minimum(splits, num_splits - 1)
     stats = part_stats + (rows[:, None].to(tl.int64) * num_heads + heads[None, :]) * 2
-    split_max = gl.load(stats, mask=valid, other=-float("inf"))
-    split_sum = gl.load(stats + 1, mask=valid, other=0.0)
+    split_max = gl.load(stats)
+    split_sum = gl.load(stats + 1)
     split_dims = dim_base + gl.arange(
         0, DIM_BLOCK, layout=gl.SliceLayout(0, gl.SliceLayout(1, LAYOUT))
     )
@@ -835,14 +978,13 @@ def _merge_splits(
         part_acc
         + (rows[:, None, None].to(tl.int64) * num_heads + heads[None, :, None])
         * HEAD_DIM
-        + split_dims[None, None, :],
-        mask=valid[:, :, None],
-        other=0.0,
+        + split_dims[None, None, :]
     ).to(gl.float32)
+    split_max = gl.where((splits < num_splits)[:, None], split_max, -float("inf"))
     frame = gl.maximum(gl.max(split_max, axis=0), sink)
     frame = gl.where(frame > -float("inf"), frame, 0.0)
-    weight = gl.exp(split_max - frame[None, :])
-    total = gl.exp(sink - frame) + gl.sum(split_sum * weight, axis=0)
+    weight = gl.exp2(split_max - frame[None, :])
+    total = gl.exp2(sink - frame) + gl.sum(split_sum * weight, axis=0)
     merged = gl.sum(values * weight[:, :, None], axis=0)
     return total, merged
 
@@ -870,8 +1012,9 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
     adding the sink once.
 
     All splits merge in one pass, so their loads are in flight together; the
-    pass is the narrowest of MAX_SPLITS, MAX_SPLITS / 2 and MAX_SPLITS / 4
-    splits that holds them, picked at run time (no per-batch constexpr).
+    pass is the narrowest of MAX_SPLITS, MAX_SPLITS / 2, MAX_SPLITS / 4 and
+    MAX_SPLITS / 8 splits that holds them, picked at run time (no per-batch
+    constexpr).
     """
     layout: gl.constexpr = gl.BlockedLayout(
         [1, 1, 4], [1, 64 // (DIM_BLOCK // 4), DIM_BLOCK // 4], [1, 4, 1], [2, 1, 0]
@@ -881,14 +1024,27 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
     token_idx = gl.program_id(axis=0)
     group_idx = gl.program_id(axis=1)
     dim_base = gl.program_id(axis=2) * DIM_BLOCK
-    heads = group_idx * BLOCK_H + gl.arange(
-        0, BLOCK_H, layout=gl.SliceLayout(0, stat_layout)
+    # Heads past num_heads read the last head; only the store is masked.
+    heads = gl.minimum(
+        group_idx * BLOCK_H
+        + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(0, stat_layout)),
+        num_heads - 1,
     )
-    sink = gl.load(attn_sink + heads, mask=heads < num_heads, other=0.0).to(gl.float32)
+    log2e: gl.constexpr = 1.4426950408889634
+    sink = gl.load(attn_sink + heads).to(gl.float32) * log2e
     out_heads = group_idx * BLOCK_H + gl.arange(
         0, BLOCK_H, layout=gl.SliceLayout(1, out_layout)
     )
     dims = dim_base + gl.arange(0, DIM_BLOCK, layout=gl.SliceLayout(0, out_layout))
+    if ROPE_DIM > 0:
+        # Issued before the partial loads, so the merge covers their latency.
+        cosine, sine = _rope_tables(
+            rope_cos_sin
+            + gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
+            * stride_rope,
+            dims,
+            ROPE_DIM,
+        )
     if num_splits > MAX_SPLITS // 2:
         total, merged = _merge_splits(
             part_stats,
@@ -919,7 +1075,7 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
             MAX_SPLITS // 2,
             layout,
         )
-    else:
+    elif num_splits > MAX_SPLITS // 8:
         total, merged = _merge_splits(
             part_stats,
             part_acc,
@@ -934,19 +1090,29 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
             MAX_SPLITS // 4,
             layout,
         )
+    else:
+        total, merged = _merge_splits(
+            part_stats,
+            part_acc,
+            token_idx,
+            num_splits,
+            heads,
+            num_heads,
+            sink,
+            dim_base,
+            HEAD_DIM,
+            DIM_BLOCK,
+            MAX_SPLITS // 8,
+            layout,
+        )
     scale = gl.convert_layout(
         gl.where(total > 0.0, 1.0 / total, 0.0), gl.SliceLayout(1, out_layout)
     )
     result = (merged * scale[:, None]).to(gl.bfloat16)
     if ROPE_DIM > 0:
         if dim_base + DIM_BLOCK > HEAD_DIM - ROPE_DIM:
-            rope_row = (
-                rope_cos_sin
-                + gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
-                * stride_rope
-            )
             result = _inverse_rope(
-                result, dims, out_heads, rope_row, dim_base, ROPE_DIM
+                result, dims, out_heads, cosine, sine, dim_base, ROPE_DIM
             )
     gl.store(
         out
@@ -1177,7 +1343,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         part_stats = sink
         part_acc = out
     # Invalid selected rows read these zeros instead of their slot.
-    zero_row = _scratch.stream_scratch(
+    zero_row = _scratch.device_constant(
         ("dsv41_zero_row",),
         q.device,
         lambda: torch.zeros(1024, dtype=torch.uint8, device=q.device),
