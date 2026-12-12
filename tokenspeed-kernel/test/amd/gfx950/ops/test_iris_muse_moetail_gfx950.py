@@ -32,12 +32,12 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (  # noqa: E402
+from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
     iris_muse_moetail_reduce,
     iris_muse_moetail_release,
     iris_muse_moetail_row_stages,
 )
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl, gluon
 
 _WORLD = 8
 _LOCAL = 1024

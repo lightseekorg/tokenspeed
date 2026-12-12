@@ -36,23 +36,23 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import fill, payloads  # noqa: E402
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+import muse_spark_standins as standins
+from monokernel_testing import fill, payloads
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     moe_tail,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Plan,
     launch_tag,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
 )
 
@@ -392,7 +392,7 @@ def test_ffn_words_past_8_rows_match_the_tagged_pairs(tmp_path):
             name = f"rank{rank}-launch{launch}.pt"
             pairs = torch.load(tmp_path / "pairs" / name)
             words = torch.load(tmp_path / "words" / name)
-            for got, want in zip(words, pairs):
+            for got, want in zip(words, pairs, strict=True):
                 assert torch.equal(got, torch.cat([want, want])), (rank, launch)
 
 
@@ -412,5 +412,5 @@ def test_ffn_words_past_8_rows_match_the_tagged_pairs_on_two_gpus(present, tmp_p
             name = f"rank{rank}-launch{launch}.pt"
             pairs = torch.load(tmp_path / "pairs" / name)
             words = torch.load(tmp_path / "words" / name)
-            for got, want in zip(words, pairs):
+            for got, want in zip(words, pairs, strict=True):
                 assert torch.equal(got, torch.cat([want, want])), (rank, launch)

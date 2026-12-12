@@ -36,16 +36,14 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("gfx950's union DSA prefill", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.dsa import dsa_prefill  # noqa: E402
-from tokenspeed_kernel.selection import select_kernel  # noqa: E402
-from tokenspeed_kernel.signature import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import dsa_prefill
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
-    attention as gfx950_dsa,
-)
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import attention as gfx950_dsa
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (
     union_prefill,
 )
 

@@ -33,7 +33,7 @@ if not is_cdna5():
     )
 
 
-from tokenspeed_kernel_amd.ops.gfx1250.attention.mha import prefill  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.attention.mha import prefill
 
 
 def _inputs(seqlens, n_q_heads, n_kv_heads, head_dim, device, dtype):
@@ -50,7 +50,7 @@ def _inputs(seqlens, n_q_heads, n_kv_heads, head_dim, device, dtype):
 
 def _reference(q, k, v, cu_cpu, n_q_heads, n_kv_heads, head_dim, window_left=-1):
     outs = []
-    for start, end in zip(cu_cpu[:-1], cu_cpu[1:]):
+    for start, end in zip(cu_cpu[:-1], cu_cpu[1:], strict=True):
         out, _ = torch_dense_attention(
             q[start:end],
             k[start:end],
@@ -301,14 +301,14 @@ def test_mha_prefill_tdm_warp_hint_remainder(n_q_heads, n_kv_heads):
     q, k, v, cu, cu_cpu, maximum = _inputs(
         [300, 513], n_q_heads, n_kv_heads, 128, "cuda", torch.bfloat16
     )
-    options = dict(
-        block_m=256,
-        num_warps=8,
-        window_left=-1,
-        packed_gqa=False,
-        tdm_warp_hint=False,
-        reverse_q_blocks=False,
-    )
+    options = {
+        "block_m": 256,
+        "num_warps": 8,
+        "window_left": -1,
+        "packed_gqa": False,
+        "tdm_warp_hint": False,
+        "reverse_q_blocks": False,
+    }
     control = _launch_tile(q, k, v, cu, cu_cpu, maximum, **options)
     out = _launch_tile(
         q, k, v, cu, cu_cpu, maximum, **(options | {"tdm_warp_hint": True})
@@ -324,14 +324,14 @@ def test_mha_prefill_reverse_q_blocks_ragged(n_q_heads, n_kv_heads):
     q, k, v, cu, cu_cpu, maximum = _inputs(
         [300, 513], n_q_heads, n_kv_heads, 128, "cuda", torch.bfloat16
     )
-    options = dict(
-        block_m=256,
-        num_warps=8,
-        window_left=-1,
-        packed_gqa=False,
-        tdm_warp_hint=False,
-        reverse_q_blocks=False,
-    )
+    options = {
+        "block_m": 256,
+        "num_warps": 8,
+        "window_left": -1,
+        "packed_gqa": False,
+        "tdm_warp_hint": False,
+        "reverse_q_blocks": False,
+    }
     control = _launch_tile(q, k, v, cu, cu_cpu, maximum, **options)
     out = _launch_tile(
         q, k, v, cu, cu_cpu, maximum, **(options | {"reverse_q_blocks": True})
@@ -366,7 +366,7 @@ def _check_sampled_fp64(out, q, k, v, cu_cpu, *, sinks=None, lse=None, window_le
     # quadratic FP64 score tensor for every query in a long prefill.
     assert torch.isfinite(out).all()
     tolerance = 2e-2 if q.dtype == torch.bfloat16 else 3e-3
-    for start, end in zip(cu_cpu[:-1], cu_cpu[1:]):
+    for start, end in zip(cu_cpu[:-1], cu_cpu[1:], strict=True):
         length = end - start
         if length == 0:
             continue
@@ -433,7 +433,7 @@ def test_mha_prefill_small_query_tails(dtype, n_q_heads, n_kv_heads, tails):
     # Retry decisions and the packed tail's head ownership must remain correct
     # when values change in the same capture, including a return to normal data.
     for scale in (1, 8, 1):
-        for tensor, original in zip((q, k, v), saved):
+        for tensor, original in zip((q, k, v), saved, strict=True):
             tensor.copy_(original)
         q.mul_(scale)
         k.mul_(scale)
@@ -604,7 +604,7 @@ def test_mha_prefill_fixed_shift_retry_graph(dtype, seqlen, head_dim):
         output = prefill.launch_gluon_mha_prefill_gfx1250(q, k, v, cu, cu_cpu, maximum)
 
     for case in ("normal", "sharp", "large_denominator", "zero_v", "normal"):
-        for tensor, saved in zip((q, k, v), original):
+        for tensor, saved in zip((q, k, v), original, strict=True):
             tensor.copy_(saved)
         if case == "sharp":
             q.mul_(8)
@@ -749,7 +749,7 @@ def test_mha_prefill_short_replay(dtype, seqlens, n_q_heads, n_kv_heads, head_di
     with torch.cuda.graph(graph):
         output = prefill.launch_gluon_mha_prefill_gfx1250(q, k, v, cu, cu_cpu, maximum)
     for scale in (1, 8, 1):
-        for tensor, original in zip((q, k, v), saved):
+        for tensor, original in zip((q, k, v), saved, strict=True):
             tensor.copy_(original)
         q.mul_(scale)
         k.mul_(scale)
@@ -927,7 +927,7 @@ def test_mha_prefill_short_queries_replay(dtype, batch, n_q_heads, n_kv_heads, l
                 q, k, v, cu, cu_cpu, maximum
             )
         for scale in (1, 8, 1):
-            for tensor, original in zip((q, k, v), saved):
+            for tensor, original in zip((q, k, v), saved, strict=True):
                 tensor.copy_(original)
             q.mul_(scale)
             k.mul_(scale)
@@ -989,7 +989,7 @@ def test_mha_prefill_partial_packed_tiles_replay_without_recompile(
                 q, k, v, cu, cu_cpu, maximum
             )
         for scale in (1, 8, 1):
-            for tensor, original in zip((q, k, v), saved):
+            for tensor, original in zip((q, k, v), saved, strict=True):
                 tensor.copy_(original)
             q.mul_(scale)
             k.mul_(scale)
@@ -1042,7 +1042,7 @@ def test_mha_prefill_sink_lse_replay(
         patterns.append("large_sink")
     patterns.append("normal")
     for pattern in patterns:
-        for tensor, original in zip((q, k, v), saved):
+        for tensor, original in zip((q, k, v), saved, strict=True):
             tensor.copy_(original)
         if sinks is not None:
             sinks.copy_(original_sinks)
@@ -1052,7 +1052,7 @@ def test_mha_prefill_sink_lse_replay(
         elif pattern == "late_large":
             q.fill_(1)
             k.zero_()
-            for start, end in zip(cu_cpu[:-1], cu_cpu[1:]):
+            for start, end in zip(cu_cpu[:-1], cu_cpu[1:], strict=True):
                 k[start + min(256, seqlen // 2) : end].fill_(16)
             if sinks is not None:
                 sinks.add_(96)
@@ -1075,7 +1075,7 @@ def test_mha_prefill_sink_lse_replay(
             k.zero_()
             v.zero_()
             sinks.zero_()
-            for start, end in zip(cu_cpu[:-1], cu_cpu[1:]):
+            for _start, end in zip(cu_cpu[:-1], cu_cpu[1:], strict=True):
                 k[end - 1].fill_(-80 / math.sqrt(head_dim))
                 v[end - 1].fill_(2.0**120)
         output.fill_(float("nan"))

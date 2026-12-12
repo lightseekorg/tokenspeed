@@ -451,7 +451,7 @@ def test_distributed_petit_reference(profile_name):
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
         ids, weights = _routing(count, rank, profile, ws, device)
 
-        def refresh(step):
+        def refresh(step, x=x, count=count, ids=ids, weights=weights):
             values = torch.arange(x.numel(), device=device).reshape(x.shape)
             # Clamped profiles need inputs large enough to cross the clamp.
             input_scale = (
@@ -472,7 +472,7 @@ def test_distributed_petit_reference(profile_name):
             ids.copy_(new_ids)
             weights.copy_(new_weights)
 
-        def run():
+        def run(x=x, count=count, weights=weights, ids=ids, counts=counts):
             return kernel_moe_apply(
                 plan,
                 x,
@@ -647,7 +647,7 @@ def test_distributed_petit_deferred_routes(profile_name):
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
         ids, weights = _routing(count, rank, profile, 8, device)
 
-        def refresh(step):
+        def refresh(step, x=x, count=count, ids=ids, weights=weights):
             values = torch.arange(x.numel(), device=device).reshape(x.shape)
             input_scale = 4.0 if profile.activation == "situ" else 1.0 / 32
             x.copy_(
@@ -662,7 +662,7 @@ def test_distributed_petit_deferred_routes(profile_name):
             ids.copy_(new_ids)
             weights.copy_(new_weights)
 
-        def run(do_finalize):
+        def run(do_finalize, x=x, count=count, weights=weights, ids=ids, counts=counts):
             return kernel_moe_apply(
                 plan,
                 x,

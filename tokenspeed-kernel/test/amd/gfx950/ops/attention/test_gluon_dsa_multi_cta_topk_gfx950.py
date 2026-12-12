@@ -130,7 +130,7 @@ class _Batch:
         self.logits = logits
         self.generator = generator
 
-    def fill(self, shape: str) -> "_Batch":
+    def fill(self, shape: str) -> _Batch:
         for row, row_len in enumerate(self.row_lens):
             self.logits[row, :row_len] = _distinct_row(row_len, shape, self.generator)
             self.logits[row, row_len:] = float("inf")

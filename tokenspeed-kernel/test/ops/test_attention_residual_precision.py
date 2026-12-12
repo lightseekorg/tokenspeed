@@ -315,13 +315,13 @@ def test_invalid_contracts_fail_before_execution_cpu():
     partials = attention_residual_partials(
         x.new_empty((0, 1, 4)), weights, normalize_values=True, eps=1e-6
     )
-    combine = dict(
-        candidate_out=None,
-        normalize_values=True,
-        eps=1e-6,
-        norm_weights=None,
-        norm_eps=1e-6,
-    )
+    combine = {
+        "candidate_out": None,
+        "normalize_values": True,
+        "eps": 1e-6,
+        "norm_weights": None,
+        "norm_eps": 1e-6,
+    }
     with pytest.raises(ValueError, match="one to three terms"):
         attention_residual_combine(
             (), weights, partials, output_dtype=torch.float32, **combine
@@ -478,7 +478,7 @@ def test_split_mix_matches_the_equation_with_fused_norm(device_name, candidate):
     expected_normed = torch.stack(
         [
             rmsnorm_precision(row, gain, 1e-6, torch.bfloat16, mean_by_reciprocal=False)
-            for row, gain in zip(mixed, gains)
+            for row, gain in zip(mixed, gains, strict=True)
         ]
     )
     torch.testing.assert_close(
@@ -496,7 +496,7 @@ def test_a_query_partial_does_not_depend_on_its_launch():
         alone = attention_residual_partials(
             blocks, weights[query : query + 1], normalize_values=True, eps=1e-6
         )
-        for x, y in zip(together, alone):
+        for x, y in zip(together, alone, strict=True):
             assert torch.equal(x[query], y[0])
 
 
@@ -588,13 +588,13 @@ def test_a_token_range_mixes_like_the_whole_batch(device_name):
     of the whole batch's mix; the other rows are not written."""
     device = _device(device_name)
     blocks, t0, t1, t2, weights, gains = _split_inputs(device, 11, 3, 3)
-    args = dict(
-        normalize_values=True,
-        eps=1e-6,
-        norm_weights=gains,
-        norm_eps=1e-6,
-        output_dtype=torch.bfloat16,
-    )
+    args = {
+        "normalize_values": True,
+        "eps": 1e-6,
+        "norm_weights": gains,
+        "norm_eps": 1e-6,
+        "output_dtype": torch.bfloat16,
+    }
     whole_candidate = torch.empty_like(t0)
     whole = attention_residual_mix(
         blocks,

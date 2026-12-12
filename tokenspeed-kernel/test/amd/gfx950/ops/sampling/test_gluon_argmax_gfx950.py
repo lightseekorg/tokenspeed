@@ -305,7 +305,7 @@ def test_argmax_concurrent_streams_use_independent_scratch():
     xs = [torch.randn(4, MODEL_VOCABS["dsv4"], device="cuda") for _ in streams]
     outputs = [torch.empty(4, dtype=torch.int64, device="cuda") for _ in streams]
     scratch_pointers = []
-    for stream, x, out in zip(streams, xs, outputs):
+    for stream, x, out in zip(streams, xs, outputs, strict=True):
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             _argmax(x, out=out)
@@ -321,12 +321,12 @@ def test_argmax_concurrent_streams_use_independent_scratch():
     # Check ownership directly even if short kernels happen to run serially.
     assert scratch_pointers[0].isdisjoint(scratch_pointers[1])
     for _ in range(20):
-        for stream, x, out in zip(streams, xs, outputs):
+        for stream, x, out in zip(streams, xs, outputs, strict=True):
             with torch.cuda.stream(stream):
                 _argmax(x, out=out)
     for stream in streams:
         stream.synchronize()
-    for x, out in zip(xs, outputs):
+    for x, out in zip(xs, outputs, strict=True):
         torch.testing.assert_close(out, torch.argmax(x, dim=-1), atol=0, rtol=0)
 
 

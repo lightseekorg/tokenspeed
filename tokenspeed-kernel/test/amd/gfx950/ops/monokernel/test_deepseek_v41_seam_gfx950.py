@@ -36,29 +36,29 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import words  # noqa: E402
-from test_deepseek_v41_shared_gfx950 import _e4m3, _regular_mm  # noqa: E402
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+from monokernel_testing import words
+from test_deepseek_v41_shared_gfx950 import _e4m3, _regular_mm
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel.ops.communication.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.communication.triton import (
     rank_ordered_fold,
 )
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (
     grouped_bf16_projection_quantize_fp8,
 )
-from tokenspeed_kernel.ops.residual import (  # noqa: E402
+from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre,
     mhc_mixes,
     mhc_post,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     head,
     layer,
     seam,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     FLASH_TP4,
 )
 

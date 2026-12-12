@@ -39,10 +39,8 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("gfx950's DSA attention", allow_module_level=True)
 
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
-    attention as gfx950_dsa,
-)
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import attention as gfx950_dsa
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (
     union_prefill,
 )
 
@@ -149,9 +147,13 @@ def test_far_rows_read_as_near_rows_in_the_union_prefill(far_pool, tokens: int) 
     pool, near = far_pool
     q, rows, lens = _selection(tokens, seed=200 + tokens)
     args = (_NOPE, _RANK, _ROPE, 1.0 / math.sqrt(_NOPE + _ROPE), 64)
-    kwargs = dict(
-        q_len_per_req=1, logit_cap=0.0, k_scale=1.0, return_lse=False, out=None
-    )
+    kwargs = {
+        "q_len_per_req": 1,
+        "logit_cap": 0.0,
+        "k_scale": 1.0,
+        "return_lse": False,
+        "out": None,
+    }
     launch = union_prefill.launch_gluon_dsa_prefill_union_gfx950
     expected = launch(q, near, None, rows, lens, _FAR_ROWS, *args, **kwargs)
     out = launch(q, pool, None, _far(rows, pool), lens, pool.shape[0], *args, **kwargs)

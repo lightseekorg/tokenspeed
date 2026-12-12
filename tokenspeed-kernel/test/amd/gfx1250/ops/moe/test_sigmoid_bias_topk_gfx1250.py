@@ -35,7 +35,7 @@ if not is_cdna5():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel_amd.ops.gfx1250.moe.sigmoid_bias_topk import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.moe.sigmoid_bias_topk import (
     gluon_sigmoid_bias_topk_route_gfx1250,
     launch_gluon_sigmoid_bias_topk_route_gfx1250,
 )

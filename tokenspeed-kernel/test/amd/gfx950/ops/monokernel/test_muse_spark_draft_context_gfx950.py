@@ -37,12 +37,12 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-import muse_spark_standins as standins  # noqa: E402
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+import muse_spark_standins as standins
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     draft_context,
 )
 
@@ -346,8 +346,8 @@ def test_one_binary_serves_every_step_position_and_slot():
         for step, start in ((4, 129), (5, 0), (6, 65530)):
             compile_launch(step, start, 1)
     # The guard is live: two requests' rows are a new plan and compile.
-    with pytest.raises(AssertionError, match="compiled 1 new"):
-        with assert_no_triton_compile(
-            draft_context.gluon_muse_spark_draft_context_gfx950
-        ):
-            compile_launch(7, 5000, 2)
+    with (
+        pytest.raises(AssertionError, match="compiled 1 new"),
+        assert_no_triton_compile(draft_context.gluon_muse_spark_draft_context_gfx950),
+    ):
+        compile_launch(7, 5000, 2)

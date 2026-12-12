@@ -23,8 +23,8 @@
 import pytest
 import torch
 
-torch_npu = pytest.importorskip("torch_npu")
-if not torch_npu.npu.is_available():
+pytest.importorskip("torch_npu")
+if not torch.npu.is_available():
     pytest.skip("NPU unavailable", allow_module_level=True)
 
 from tokenspeed_kernel.numerics.torch.metadata import torch_expand_block_table_rows

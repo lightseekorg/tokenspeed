@@ -40,17 +40,15 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (
     layer,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
-    plan as ip,
-)
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import plan as ip
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
 )
 
@@ -388,13 +386,13 @@ def _worker(
         p_out = full["blocks"][inputs["stored"]] if boundary else full["outputs"][0]
         assert torch.equal(p_out, total.bfloat16())
         names = ("P", "A", "M")
-        for name, a, b in zip(names, full["outputs"], sliced["outputs"]):
+        for name, a, b in zip(names, full["outputs"], sliced["outputs"], strict=True):
             assert torch.equal(a, b), f"rank {rank}: {name} differs"
             assert torch.isfinite(a.float()).all(), f"rank {rank}: {name} not finite"
         for key in ("k_cache", "v_cache", "ring", "blocks"):
             assert torch.equal(full[key], sliced[key]), f"rank {rank}: {key} differs"
         if boundary:
-            for a, b in zip(full["sweep"], sliced["sweep"]):
+            for a, b in zip(full["sweep"], sliced["sweep"], strict=True):
                 assert torch.equal(a, b), f"rank {rank}: set partials differ"
         # A and M are replicated: every rank computes the same bits.
         for t in full["outputs"][1:]:
@@ -593,11 +591,13 @@ def _requests_worker(
             torch.cuda.synchronize()
             dist.barrier()
             rows_q = slice(q * chain, (q + 1) * chain)
-            for name, a, b in zip(("P", "A", "M"), full["outputs"], out["outputs"]):
+            for name, a, b in zip(
+                ("P", "A", "M"), full["outputs"], out["outputs"], strict=True
+            ):
                 assert torch.equal(a[rows_q], b), f"rank {rank}: {name} of {q}"
             if boundary:
                 assert torch.equal(full["blocks"][:, rows_q], out["blocks"]), q
-                for a, b in zip(full["sweep"], out["sweep"]):
+                for a, b in zip(full["sweep"], out["sweep"], strict=True):
                     assert torch.equal(a[:, rows_q], b), f"rank {rank}: partials of {q}"
         # Padding writes only the null page and no ring slot.
         for key in ("k_cache", "v_cache"):
@@ -724,7 +724,9 @@ def _part_worker(rank, port, d, rows, chain, first, experts, full_splits, part):
         # The attention part writes A, the MoE part M, and nothing else of
         # the layer's terms.
         written = 1 if part == "attention" else 2
-        for i, (a, b) in enumerate(zip(full["outputs"], sliced["outputs"])):
+        for i, (a, b) in enumerate(
+            zip(full["outputs"], sliced["outputs"], strict=True)
+        ):
             assert torch.equal(a, b), f"rank {rank}: output {i} differs"
             if i == written:
                 assert torch.isfinite(a.float()).all() and a.abs().sum() > 0

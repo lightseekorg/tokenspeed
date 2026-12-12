@@ -63,8 +63,8 @@ def _parameters_with_defaults(args: ast.arguments) -> list:
     """Every parameter of one signature, paired with its default or None."""
     positional = list(args.posonlyargs) + list(args.args)
     padding = [None] * (len(positional) - len(args.defaults))
-    return list(zip(positional, padding + list(args.defaults))) + list(
-        zip(args.kwonlyargs, args.kw_defaults)
+    return list(zip(positional, padding + list(args.defaults), strict=True)) + list(
+        zip(args.kwonlyargs, args.kw_defaults, strict=True)
     )
 
 
@@ -467,8 +467,8 @@ def test_a_missing_map_raises_instead_of_gathering_from_dispatch() -> None:
             mock.patch.object(
                 fabric.torch.distributed, "get_world_size", return_value=8
             ),
+            pytest.raises(RuntimeError, match="never gathered"),
         ):
-            with pytest.raises(RuntimeError, match="never gathered"):
-                fabric.group_has_fabric([0, 1])
+            fabric.group_has_fabric([0, 1])
     finally:
         fabric._fabric_map = saved

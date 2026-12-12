@@ -228,7 +228,9 @@ def test_a_token_range_writes_its_rows_and_every_ring(
     cache_indices = torch.tensor([1, 2, 4, 6], dtype=torch.int32, device=device)
     has_initial_state = torch.tensor([True, False, True, True], device=device)
     seq_lens = torch.tensor(
-        [p + n for p, n in zip(pre_lens, lens)], dtype=torch.int32, device=device
+        [p + n for p, n in zip(pre_lens, lens, strict=True)],
+        dtype=torch.int32,
+        device=device,
     )
     table, ckpt = make_ckpt(len(lens), D, device)
     table[:, 1] = torch.tensor([4, 5, 6, 7], device=device)
@@ -283,7 +285,9 @@ def test_sconv_prefill_varlen(D: int, use_residual: bool, device: str) -> None:
     cache_indices = torch.tensor([2, 5, PAD_SLOT_ID], dtype=torch.int32, device=device)
     has_initial_state = torch.tensor([True, False, True], device=device)
     seq_lens = torch.tensor(
-        [p + n for p, n in zip(pre_lens, lens)], dtype=torch.int32, device=device
+        [p + n for p, n in zip(pre_lens, lens, strict=True)],
+        dtype=torch.int32,
+        device=device,
     )
     table, ckpt = make_ckpt(len(lens), D, device, num_pages=12)
     # req0 resumes from the checkpoint in page 3 and publishes into page 4;
@@ -361,7 +365,9 @@ def test_prefill_ring_write_gate(device: str) -> None:
     )
     has_initial_state = torch.tensor([True, True, True, False], device=device)
     seq_lens = torch.tensor(
-        [p + n for p, n in zip(pre_lens, lens)], dtype=torch.int32, device=device
+        [p + n for p, n in zip(pre_lens, lens, strict=True)],
+        dtype=torch.int32,
+        device=device,
     )
     table, ckpt = make_ckpt(len(lens), D, device)
     for i in range(3):
@@ -532,7 +538,9 @@ def test_prefill_checkpoint_taps_and_fp8(device: str) -> None:
     )
     has_initial_state = torch.tensor([True, True, False, True], device=device)
     seq_lens = torch.tensor(
-        [p + n for p, n in zip(pre_lens, lens)], dtype=torch.int32, device=device
+        [p + n for p, n in zip(pre_lens, lens, strict=True)],
+        dtype=torch.int32,
+        device=device,
     )
     table, ckpt = make_ckpt(len(lens), D, device, dtype=torch.float8_e5m2)
     table[0, 0] = 3  # req0: a real input checkpoint
@@ -577,7 +585,9 @@ def test_prefill_publishes_a_short_chunk_from_the_checkpoint(device: str) -> Non
     cache_indices = torch.tensor([1, 2], dtype=torch.int32, device=device)
     has_initial_state = torch.tensor([True, False], device=device)
     seq_lens = torch.tensor(
-        [p + n for p, n in zip(pre_lens, lens)], dtype=torch.int32, device=device
+        [p + n for p, n in zip(pre_lens, lens, strict=True)],
+        dtype=torch.int32,
+        device=device,
     )
     table, ckpt = make_ckpt(len(lens), D, device)
     table[0] = torch.tensor([3, 4], device=device)
@@ -874,7 +884,9 @@ def test_sconv_channel_sliced_cache_view(device: str) -> None:
     cache_indices = torch.tensor([0, 4], dtype=torch.int32, device=device)
     has_initial_state = torch.tensor([True, True], device=device)
     seq_lens = torch.tensor(
-        [p + n for p, n in zip(pre_lens, lens)], dtype=torch.int32, device=device
+        [p + n for p, n in zip(pre_lens, lens, strict=True)],
+        dtype=torch.int32,
+        device=device,
     )
     table, ckpt = make_ckpt(B, D, device)
     table[0, 0] = 5
@@ -1003,7 +1015,7 @@ def ref_ring_commit(ring, streams, live_pages, cache_indices, seq_lens, accepted
         window = state[slots.clamp_min(0).view(bs, 1), pos.remainder(state.shape[1])]
         window = torch.where((pos >= 0).unsqueeze(-1), window, torch.zeros_like(window))
         parts = window.split([field.shape[-1] for field in fields], dim=-1)
-        for field, values in zip(fields, parts):
+        for field, values in zip(fields, parts, strict=True):
             for b in range(bs):
                 if slots[b] >= 0 and pages[b] > 0:
                     field[pages[b]] = values[b].to(field.dtype)
@@ -1232,7 +1244,9 @@ def test_slot_rows_fold_in_slot_order(
     cache_indices = torch.arange(1, B + 1, dtype=torch.int32, device=device)
     has_initial_state = torch.tensor([p > 0 for p in pre_lens], device=device)
     seq_lens = torch.tensor(
-        [p + n for p, n in zip(pre_lens, lens)], dtype=torch.int32, device=device
+        [p + n for p, n in zip(pre_lens, lens, strict=True)],
+        dtype=torch.int32,
+        device=device,
     )
     table, ckpt = make_ckpt(B, D, device, num_pages=2 * B + 1)
     for b in range(B):

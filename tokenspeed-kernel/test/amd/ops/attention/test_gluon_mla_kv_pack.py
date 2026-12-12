@@ -30,11 +30,11 @@ if not (is_cdna4() or is_cdna5()):
     )
 
 if is_cdna4():
-    from tokenspeed_kernel_amd.ops.gfx950.attention.mla.kv_pack import (  # noqa: E402
+    from tokenspeed_kernel_amd.ops.gfx950.attention.mla.kv_pack import (
         gluon_mla_kv_pack_quantize_fp8_gfx950 as gluon_mla_kv_pack_quantize_fp8,
     )
 else:
-    from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.kv_pack import (  # noqa: E402
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.kv_pack import (
         gluon_mla_kv_pack_quantize_fp8_gfx1250 as gluon_mla_kv_pack_quantize_fp8,
     )
 

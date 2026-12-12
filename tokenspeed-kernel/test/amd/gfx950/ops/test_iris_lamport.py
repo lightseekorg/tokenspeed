@@ -135,7 +135,7 @@ def test_lamport_buffer_polling_codegen(rank, fused_moe, tmp_path):
         signature = {
             name: "*i32" if name == "epochs" else "*bf16" for name in fn.arg_names[:4]
         }
-        signature.update({name: "i64" for name in fn.arg_names[4:12]})
+        signature.update(dict.fromkeys(fn.arg_names[4:12], "i64"))
         signature["TOTAL_ELEMENTS"] = "i32"
     attrs = {}
     for index, name in enumerate(fn.arg_names):
@@ -440,7 +440,7 @@ def _check_lamport_state(rank, device):
         state.all_reduce.producer.data.data_ptr(),
     )
     for iteration in range(12):
-        for rows, graph, sources, outputs in captures:
+        for _rows, graph, sources, outputs in captures:
             scale = iteration + 1
             for index, source in enumerate(sources, start=1):
                 source.fill_(scale * index * (rank + 1))

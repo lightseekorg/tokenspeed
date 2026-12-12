@@ -34,8 +34,8 @@ if not is_cdna4():
     )
 
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
-from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
+from tokenspeed_kernel.profiling import ShapeCapture
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
     _mxfp8_launch_metadata,
     _mxfp8_num_splits,
     gluon_mm_mxfp8_gfx950,
@@ -43,8 +43,6 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
     launch_gluon_mm_mxfp8_gfx950,
     supports_mxfp8_gemm_shape,
 )
-
-# noqa: E402
 
 
 def _inputs(

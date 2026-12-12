@@ -27,7 +27,7 @@ import torch
 # The Iris heap ships only with AMD's communication stack.
 pytest.importorskip("iris")
 
-from tokenspeed_kernel.ops.communication import _iris  # noqa: E402
+from tokenspeed_kernel.ops.communication import _iris
 
 MiB = 1 << 20
 

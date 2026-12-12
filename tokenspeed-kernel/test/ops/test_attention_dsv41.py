@@ -1608,7 +1608,7 @@ def test_decode_rows_packed_request_bounds_padding_and_replay(target, width, bs)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             prepare(2, 0)
-        for step in range(3):
+        for _step in range(3):
             seq.add_(1)
             pools.add_(3)
             for tensor in storage:
@@ -1669,7 +1669,7 @@ def test_decode_window_ragged_addresses_and_replay(target):
             prepare()
         table = swa.cpu().tolist()
 
-        def slot(position, request):
+        def slot(position, request, table=table):
             if position < 0 or not 0 <= request < len(table):
                 return -1
             column, offset = divmod(position, 64)
@@ -1763,25 +1763,25 @@ def test_dspark_rows_matches_norm_rope_round_trip_and_scatter(device):
         values[:0], weight, eps, positions[:0], table, window, slots[:0], None
     )
     for bad in (
-        dict(norm_weight=None),
-        dict(norm_eps=None),
-        dict(positions=None),
-        dict(cos_sin_cache=None),
-        dict(slots=None),
-        dict(window=window[:, :, :256]),
-        dict(window=None, out=None),
-        dict(values=values.t()),
+        {"norm_weight": None},
+        {"norm_eps": None},
+        {"positions": None},
+        {"cos_sin_cache": None},
+        {"slots": None},
+        {"window": window[:, :, :256]},
+        {"window": None, "out": None},
+        {"values": values.t()},
     ):
-        kwargs = dict(
-            values=values,
-            norm_weight=weight,
-            norm_eps=eps,
-            positions=positions,
-            cos_sin_cache=table,
-            window=window,
-            slots=slots,
-            out=None,
-        )
+        kwargs = {
+            "values": values,
+            "norm_weight": weight,
+            "norm_eps": eps,
+            "positions": positions,
+            "cos_sin_cache": table,
+            "window": window,
+            "slots": slots,
+            "out": None,
+        }
         kwargs.update(bad)
         with pytest.raises(ValueError):
             dsv41.dspark_rows(**kwargs)
@@ -2018,7 +2018,7 @@ def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
     """
     from tokenspeed_kernel.ops.attention.dsv41 import deep_gemm as native
 
-    rows, width, pages, capacity = 3, 5, 9, 5 * 64
+    rows, _width, pages, capacity = 3, 5, 9, 5 * 64
     table = torch.tensor(
         [[1, -1, 2, 3, 99], [4, 5, 6, 7, 8], [-1, 0, 1, 2, 3]], dtype=torch.int32
     )

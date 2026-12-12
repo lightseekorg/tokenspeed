@@ -33,32 +33,30 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import fill, payloads  # noqa: E402
-from tokenspeed_kernel.ops.attention.prologue import gqa_prologue  # noqa: E402
-from tokenspeed_kernel.ops.attention.prologue.types import (  # noqa: E402
+from monokernel_testing import fill, payloads
+from tokenspeed_kernel.ops.attention.prologue import gqa_prologue
+from tokenspeed_kernel.ops.attention.prologue.types import (
     ConvBatch,
     ConvStream,
     HeadKVCache,
     KVShortConv,
     RelativeHeadNorm,
 )
-from tokenspeed_kernel.ops.residual.attention import (  # noqa: E402
+from tokenspeed_kernel.ops.residual.attention import (
     attention_residual_combine,
 )
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (
     conv,
     head,
     mix,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
-    plan as ip,
-)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import plan as ip
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag
 
 DIMS = ip.GEOMETRIES[0]  # Inkling 2 Small
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
 
 NUM_WARPS = 8
 STEP = 5
@@ -772,7 +770,7 @@ def test_full_head_prologue_is_the_regular_kernel(dims, rows, chain):
         )
         torch.cuda.synchronize()
 
-        def region(name, n):
+        def region(name, n, *, scratch=scratch):
             got = [
                 payloads(scratch, plan, name, n // 2, tag, row=r) for r in range(rows)
             ]

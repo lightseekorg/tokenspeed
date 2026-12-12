@@ -307,14 +307,14 @@ def test_fp4_entry_dispatch_and_rejections(inline_scales) -> None:
     )
     q = torch.randn(4, 12, head_dim, device="cuda").bfloat16()
     selected = _selected(4)
-    kwargs = dict(
-        scale=head_dim**-0.5,
-        max_seqlen_q=1,
-        metadata_capacity_rows=None,
-        override=None,
-        solution=None,
-        sparse_metadata=None,
-    )
+    kwargs = {
+        "scale": head_dim**-0.5,
+        "max_seqlen_q": 1,
+        "metadata_capacity_rows": None,
+        "override": None,
+        "solution": None,
+        "sparse_metadata": None,
+    }
     output = qsa_sparse_attention(
         q, k_payload, v_payload, selected, k_scale=k_sf, v_scale=v_sf, **kwargs
     )

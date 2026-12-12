@@ -475,5 +475,5 @@ def test_compact_window_rows_moves_every_buffer(nodes):
     )
     compact_window_rows(addresses, locs, path.cuda(), row_bytes=heads * dim * 2)
 
-    for got, want in zip(buffers, expected):
+    for got, want in zip(buffers, expected, strict=True):
         assert torch.equal(got.view(torch.uint8), want)

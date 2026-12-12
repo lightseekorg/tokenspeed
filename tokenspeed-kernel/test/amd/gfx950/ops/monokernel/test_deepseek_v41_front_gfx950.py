@@ -36,41 +36,41 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from test_deepseek_v41_shared_gfx950 import (  # noqa: E402
+from test_deepseek_v41_shared_gfx950 import (
     _assert_near,
     _e4m3,
     _regular_mm,
 )
-from tokenspeed_kernel.ops.attention import dsv41  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (  # noqa: E402
+from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
     _pack_index_q,
 )
-from tokenspeed_kernel.ops.attention.dsv41._inputs import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsv41._inputs import (
     PreparedIndexQuery,
     SelectionSlots,
 )
-from tokenspeed_kernel.ops.attention.mla._triton.page_table import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
     bounded_group_slots,
 )
-from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (  # noqa: E402
+from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
     CompressorWrite,
     IndexSelection,
 )
-from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (  # noqa: E402
+from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
     gluon as monokernel_gluon,
 )
-from tokenspeed_kernel.ops.quantization import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization import (
     rmsnorm_quantize_fp8_group32,
 )
-from tokenspeed_kernel.ops.residual import (  # noqa: E402
+from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
     mhc_mixes,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     front,
     layer,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     FLASH_TP4,
     Dims,
 )
@@ -305,7 +305,7 @@ def test_entered_front_matches_regular_entry(rows):
         res, pre_in, norm_w, layer.RMS_EPS
     )
     want_mixes = mhc_mixes(res, fn, scale, base, layer.RMS_EPS, layer.HC_EPS, 20)
-    for got, want in zip(outs[:3], want_mixes):
+    for got, want in zip(outs[:3], want_mixes, strict=True):
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(outs[3], want_x, rtol=2**-7, atol=0)
     _assert_near(f.x8s, want_s)
@@ -488,9 +488,15 @@ def test_index_front_matches_regular_selection(kind, rows, group):
         assert bool((select.rows_out[r, n:] == -1).all())
     # The slots of the rows both picked.
     got_slots = dict(
-        zip(select.rows_out.flatten().tolist(), select.slots_out.flatten().tolist())
+        zip(
+            select.rows_out.flatten().tolist(),
+            select.slots_out.flatten().tolist(),
+            strict=True,
+        )
     )
-    want_by_row = dict(zip(want[0].flatten().tolist(), want_slots.flatten().tolist()))
+    want_by_row = dict(
+        zip(want[0].flatten().tolist(), want_slots.flatten().tolist(), strict=True)
+    )
     assert all(want_by_row[k] == v for k, v in got_slots.items() if k >= 0)
     if kind == "produce":
         assert torch.equal(select.block_lens, want[3])
@@ -757,7 +763,13 @@ def test_kv_source_selection_reads_index_pages_past_2gib(spread):
         n = int(want[1][r])
         assert set(select.rows_out[r, :n].tolist()) == set(want[0][r, :n].tolist())
     got_slots = dict(
-        zip(select.rows_out.flatten().tolist(), select.slots_out.flatten().tolist())
+        zip(
+            select.rows_out.flatten().tolist(),
+            select.slots_out.flatten().tolist(),
+            strict=True,
+        )
     )
-    want_by_row = dict(zip(want[0].flatten().tolist(), want_slots.flatten().tolist()))
+    want_by_row = dict(
+        zip(want[0].flatten().tolist(), want_slots.flatten().tolist(), strict=True)
+    )
     assert all(want_by_row[k] == v for k, v in got_slots.items() if k >= 0)

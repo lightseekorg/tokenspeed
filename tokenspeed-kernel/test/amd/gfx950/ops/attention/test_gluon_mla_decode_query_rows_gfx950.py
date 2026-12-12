@@ -31,11 +31,11 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required for Gluon MLA tests", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.mla import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.mla import (
     mla_decode_query_rows,
     supports_mla_decode_query_rows,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.mla import decode  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.mla import decode
 
 _PAGE = 64
 _SCALE = 192**-0.5
@@ -51,7 +51,7 @@ _DTYPES = [
 def _out_tol(q_dtype):
     # FP8 queries also round the probabilities to FP8 before the PV product.
     tol = 5e-2 if q_dtype == _FP8 else 2e-2
-    return dict(atol=tol, rtol=tol)
+    return {"atol": tol, "rtol": tol}
 
 
 def _inputs(lengths, heads, q_dtype=torch.bfloat16, kv_dtype=_FP8, seed=0):

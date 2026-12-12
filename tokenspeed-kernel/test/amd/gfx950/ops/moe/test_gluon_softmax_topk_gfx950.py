@@ -28,8 +28,8 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.moe import moe_topk  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe import softmax_topk  # noqa: E402
+from tokenspeed_kernel.ops.moe import moe_topk
+from tokenspeed_kernel_amd.ops.gfx950.moe import softmax_topk
 
 
 def _check_against_reference(dtype, tokens, experts, topk, renormalize, ids_dtype):

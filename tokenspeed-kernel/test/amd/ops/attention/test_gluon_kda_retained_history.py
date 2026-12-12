@@ -46,13 +46,13 @@ if not (is_cdna4() or is_cdna5()):
     pytest.skip("requires gfx950 or gfx1250", allow_module_level=True)
 
 from tokenspeed_kernel.ops.attention.kda import gluon as api
+from tokenspeed_kernel.ops.attention.kda._triton import retained as prepared
+from tokenspeed_kernel_amd.ops import _kda_records as records
 
 ARCH = "gfx950" if is_cdna4() else "gfx1250"
 DECODE = importlib.import_module(
     f"tokenspeed_kernel_amd.ops.{ARCH}.attention.kda.decode"
 )
-from tokenspeed_kernel.ops.attention.kda._triton import retained as prepared
-from tokenspeed_kernel_amd.ops import _kda_records as records
 
 # The verify with the prepare ahead of it, then the commit's single launch.
 VERIFY_KERNELS = (
@@ -187,7 +187,7 @@ def _case(
         source[-1] = 0
     expected = [
         _reconstruct(state[page], history, slot, int(length[slot]))
-        for page, slot in zip(source.tolist(), slots.tolist())
+        for page, slot in zip(source.tolist(), slots.tolist(), strict=True)
     ]
     expected_conv = [conv[int(s)].clone() for s in source]
     weights = torch.randint(-3, 4, (3 * heads * dim, 4), device="cuda").float() * 0.125
@@ -239,25 +239,25 @@ def _case(
                 )
             else:
                 references.append(None)
-        kwargs = dict(
-            mixed_qkv=mixed,
-            qkv_ring=qkv_ring,
-            conv_weights=weights,
-            raw_g=None if projected else gate,
-            f_a_out=f_a if projected else None,
-            f_b_weight=f_b if projected else None,
-            beta_logits=beta,
-            A_log=a,
-            dt_bias=bias,
-            state_pool=state,
-            read_indices=source,
-            query_start_loc=starts,
-            retained_history=history,
-            num_heads=heads,
-            head_dim=dim,
-            draft_token_num=width,
-            lower_bound=lower_bound,
-        )
+        kwargs = {
+            "mixed_qkv": mixed,
+            "qkv_ring": qkv_ring,
+            "conv_weights": weights,
+            "raw_g": None if projected else gate,
+            "f_a_out": f_a if projected else None,
+            "f_b_weight": f_b if projected else None,
+            "beta_logits": beta,
+            "A_log": a,
+            "dt_bias": bias,
+            "state_pool": state,
+            "read_indices": source,
+            "query_start_loc": starts,
+            "retained_history": history,
+            "num_heads": heads,
+            "head_dim": dim,
+            "draft_token_num": width,
+            "lower_bound": lower_bound,
+        }
         norm = None
         if output_norm:
             norm = KdaOutputNorm(
@@ -266,7 +266,7 @@ def _case(
                 eps=1e-5,
             )
 
-            def verify_with_norm(**inputs):
+            def verify_with_norm(norm=norm, **inputs):
                 retained = KdaRetainedRecords(
                     qkv_ring=inputs.pop("qkv_ring"),
                     history=inputs.pop("retained_history"),
@@ -286,7 +286,7 @@ def _case(
         else:
             verified = VERIFY
 
-        def verify(**inputs):
+        def verify(verified=verified, **inputs):
             # Serving readies the history and the ring before every verify round.
             prepare_history(
                 inputs["state_pool"],
@@ -367,7 +367,7 @@ def _case(
                 atol=3e-3 if norm is not None else 2e-3,
                 rtol=1e-2 if norm is not None else 5e-3,
             )
-            for actual, target in zip((u, key, decay), ref[2:]):
+            for actual, target in zip((u, key, decay), ref[2:], strict=True):
                 torch.testing.assert_close(
                     actual[int(slots[r]), :, old : old + lengths[r]],
                     target.transpose(0, 1),
@@ -425,8 +425,8 @@ def _case(
             request_stopped[:slot_count] = True
             for r in ended:
                 request_stopped[slot_count + r] = True
-        commit_kwargs = dict(
-            descriptors=torch.tensor(
+        commit_kwargs = {
+            "descriptors": torch.tensor(
                 [
                     [
                         qkv_ring_buf.data_ptr(),
@@ -444,29 +444,29 @@ def _case(
                 device="cuda",
                 dtype=torch.uint64,
             ),
-            group_indices=torch.zeros(1, device="cuda", dtype=torch.int32),
-            read_indices=source[None],
-            write_indices=history.live_state_indices[None],
-            accepted_length=counts,
-            query_start_loc=starts,
-            record_slots=history.record_slots,
-            record_slot_count=history.length.shape[0],
+            "group_indices": torch.zeros(1, device="cuda", dtype=torch.int32),
+            "read_indices": source[None],
+            "write_indices": history.live_state_indices[None],
+            "accepted_length": counts,
+            "query_start_loc": starts,
+            "record_slots": history.record_slots,
+            "record_slot_count": history.length.shape[0],
             # One layer: the records gain a unit layer axis.
-            retained_correction=history.correction[:, None],
-            retained_key=history.key[:, None],
-            retained_decay=history.decay[:, None],
-            retained_slot_state=retained_slot_state(history),
-            prepared_round_state=snapshot(history, batch),
-            request_slots=request_slots,
-            request_stopped=request_stopped,
-            draft_token_num=width,
-            history_capacity=capacity,
-            num_heads=heads,
-            head_dim=dim,
-            conv_width=4,
-            conv_state_dtype=conv.dtype,
-            recurrent_state_dtype=state.dtype,
-        )
+            "retained_correction": history.correction[:, None],
+            "retained_key": history.key[:, None],
+            "retained_decay": history.decay[:, None],
+            "retained_slot_state": retained_slot_state(history),
+            "prepared_round_state": snapshot(history, batch),
+            "request_slots": request_slots,
+            "request_stopped": request_stopped,
+            "draft_token_num": width,
+            "history_capacity": capacity,
+            "num_heads": heads,
+            "head_dim": dim,
+            "conv_width": 4,
+            "conv_state_dtype": conv.dtype,
+            "recurrent_state_dtype": state.dtype,
+        }
         if guard:
             counts.fill_(1)
             commit(**commit_kwargs)
@@ -495,7 +495,7 @@ def _case(
         torch.testing.assert_close(
             state[unchanged], dense_before[unchanged], atol=0, rtol=0
         )
-        for actual, before_record in zip((u, key, decay), records_before):
+        for actual, before_record in zip((u, key, decay), records_before, strict=True):
             torch.testing.assert_close(actual, before_record, atol=0, rtol=0)
         for r, n in enumerate(lengths):
             if not n or references[r] is None:
@@ -905,63 +905,68 @@ def test_retained_gfx950_verify_waves(width, batch, warps, monkeypatch):
     "case",
     [
         pytest.param(
-            dict(capacity=32, width=6, initial_length=24, accepted_rounds=(3, 2)),
+            {
+                "capacity": 32,
+                "width": 6,
+                "initial_length": 24,
+                "accepted_rounds": (3, 2),
+            },
             id="replay_past_staged",
         ),
         pytest.param(
-            dict(
-                capacity=16,
-                width=5,
-                initial_length=9,
-                accepted_rounds=(2, 5),
-                lengths=[5, 2, 0, 5],
-                lower_bound=None,
-            ),
+            {
+                "capacity": 16,
+                "width": 5,
+                "initial_length": 9,
+                "accepted_rounds": (2, 5),
+                "lengths": [5, 2, 0, 5],
+                "lower_bound": None,
+            },
             id="partial_windows",
         ),
         pytest.param(
-            dict(
-                capacity=8,
-                width=8,
-                initial_length=2,
-                accepted_rounds=(8,),
-                lengths=[8, 3, 1],
-                cross_page=True,
-                null_row=True,
-                output_norm=True,
-            ),
+            {
+                "capacity": 8,
+                "width": 8,
+                "initial_length": 2,
+                "accepted_rounds": (8,),
+                "lengths": [8, 3, 1],
+                "cross_page": True,
+                "null_row": True,
+                "output_norm": True,
+            },
             id="null_row",
         ),
         pytest.param(
-            dict(
-                capacity=8,
-                width=7,
-                initial_length=1,
-                accepted_rounds=(7,),
-            ),
+            {
+                "capacity": 8,
+                "width": 7,
+                "initial_length": 1,
+                "accepted_rounds": (7,),
+            },
             id="seven_tokens",
         ),
         # The eager warmup and the replay each prepare, so an overflowed
         # count would fold its records into the page twice.
         pytest.param(
-            dict(
-                capacity=16,
-                width=6,
-                initial_length=2,
-                accepted_rounds=(1, 1),
-                graph=True,
-            ),
+            {
+                "capacity": 16,
+                "width": 6,
+                "initial_length": 2,
+                "accepted_rounds": (1, 1),
+                "graph": True,
+            },
             id="graph",
         ),
         pytest.param(
-            dict(
-                capacity=8,
-                width=6,
-                initial_length=2,
-                accepted_rounds=(2, 4),
-                state_dtype=torch.bfloat16,
-                output_norm=True,
-            ),
+            {
+                "capacity": 8,
+                "width": 6,
+                "initial_length": 2,
+                "accepted_rounds": (2, 4),
+                "state_dtype": torch.bfloat16,
+                "output_norm": True,
+            },
             id="bf16_state",
         ),
     ],
@@ -987,7 +992,12 @@ def test_retained_gfx950_head_verify(case, monkeypatch):
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
 def test_retained_gfx950_head_verify_does_not_recompile():
     # Batch, page counts, request strides and every retained arena stride change.
-    options = dict(cross_page=True, strided=True, projected=True, lower_bound=None)
+    options = {
+        "cross_page": True,
+        "strided": True,
+        "projected": True,
+        "lower_bound": None,
+    }
     _case(8, 6, 2, (1,), lengths=[6] * 4, arena_step=2, **options)
     with assert_no_triton_compile(DECODE.gluon_kda_retained_verify_head_gfx950):
         _case(8, 6, 2, (1,), lengths=[6] * 5, arena_step=3, **options)

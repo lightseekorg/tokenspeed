@@ -86,7 +86,7 @@ def test_partial_dual_matches_two_singles(T, KB):
     attnres_partial(blocks, wp_a, 1e-5, ra)
     attnres_partial(blocks, wp_b, 1e-5, rb)
     for got, ref in ((sa, ra), (sb, rb)):
-        for x, y in zip(got, ref):
+        for x, y in zip(got, ref, strict=True):
             torch.testing.assert_close(x, y, atol=1e-4, rtol=1e-4)
 
 
@@ -103,21 +103,21 @@ def test_partial_dual_probes_are_independent(T, KB):
     attnres_partial_dual(blocks, wp_a, wp_b, 1e-5, ab_a, ab_b)
     attnres_partial_dual(blocks, wp_b, wp_a, 1e-5, ba_a, ba_b)
     for got, ref, side in ((ba_b, ab_a, "A->B"), (ba_a, ab_b, "B->A")):
-        for x, y in zip(got, ref):
+        for x, y in zip(got, ref, strict=True):
             assert torch.equal(x, y), f"probe {side} changed when slots swapped"
 
 
 def _row_kernel_args(blocks, eps):
-    return dict(
-        n_blocks=blocks.shape[0],
-        n_cols=H,
-        stride_bk=blocks.stride(0),
-        stride_bt=blocks.stride(1),
-        eps=eps,
-        BLOCK=4096,
-        ENABLE_PDL=False,
-        num_warps=8,
-    )
+    return {
+        "n_blocks": blocks.shape[0],
+        "n_cols": H,
+        "stride_bk": blocks.stride(0),
+        "stride_bt": blocks.stride(1),
+        "eps": eps,
+        "BLOCK": 4096,
+        "ENABLE_PDL": False,
+        "num_warps": 8,
+    }
 
 
 @pytest.mark.skipif(not current_platform().is_amd, reason="64-lane waves only")
@@ -139,5 +139,5 @@ def test_pair_tiles_match_row_kernels_bitwise(T, KB):
     got_a, got_b, ref_a, ref_b = _scratch(T), _scratch(T), _scratch(T), _scratch(T)
     attnres_partial_dual(blocks, wp_a, wp_b, eps, got_a, got_b)
     _attnres_partial_dual_kernel[(T,)](blocks, wp_a, wp_b, *ref_a, *ref_b, **args)
-    for x, y in zip(got + got_a + got_b, ref + ref_a + ref_b):
+    for x, y in zip(got + got_a + got_b, ref + ref_a + ref_b, strict=True):
         assert torch.equal(x.view(torch.int32), y.view(torch.int32))

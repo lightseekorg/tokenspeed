@@ -160,10 +160,10 @@ def _pull_worker(rank: int, port: int) -> None:
 
     # Every decode size, through both kernels' one-subgroup and wider
     # programs; the slow rank makes peers wait for its producer.
-    for call, (rows, sizes) in enumerate(zip(ROWS, SIZES)):
+    for call, (rows, sizes) in enumerate(zip(ROWS, SIZES, strict=True)):
         inputs = [produce(nbytes, call) for nbytes in sizes]
         inputs.append(_records(rows, rank, device, rows))
-        for data, gather in zip(inputs, (True, False, None)):
+        for data, gather in zip(inputs, (True, False, None), strict=True):
             expected = reference(data, gather)
             torch.cuda.synchronize()
             dist.barrier()
@@ -185,7 +185,7 @@ def _pull_worker(rank: int, port: int) -> None:
                 produce(rows * 98688, 50 + rows),
                 _records(rows, rank, device, 50 + rows),
             )
-            for data, gather in zip(inputs, (True, False, None)):
+            for data, gather in zip(inputs, (True, False, None), strict=True):
                 expected = reference(data, gather)
                 assert matches(run(data, gather), expected, gather)
     torch.cuda.synchronize()
@@ -219,7 +219,7 @@ def _pull_worker(rank: int, port: int) -> None:
             torch.cuda._sleep(200_000)
         results.append(run(data, gather))
     torch.cuda.synchronize()
-    for result, (_, gather, expected) in zip(results, calls):
+    for result, (_, gather, expected) in zip(results, calls, strict=True):
         assert matches(result, expected, gather)
     dist.barrier()
 
@@ -235,19 +235,25 @@ def _pull_worker(rank: int, port: int) -> None:
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
         for _ in range(3):
-            outputs = [run(source, gather) for source, gather in zip(sources, kinds)]
+            outputs = [
+                run(source, gather)
+                for source, gather in zip(sources, kinds, strict=True)
+            ]
     for replay in range(3):
         for index, source in enumerate(sources[:2]):
             source.copy_(produce(source.numel(), 200 + 2 * replay + index))
         sources[2].copy_(_records(48, rank, device, 200 + replay))
-        expected = [reference(source, gather) for source, gather in zip(sources, kinds)]
+        expected = [
+            reference(source, gather)
+            for source, gather in zip(sources, kinds, strict=True)
+        ]
         torch.cuda.synchronize()
         dist.barrier()
         if rank == 3 and replay % 2:
             torch.cuda._sleep(2_000_000)
         graph.replay()
         torch.cuda.synchronize()
-        for output, wanted, gather in zip(outputs, expected, kinds):
+        for output, wanted, gather in zip(outputs, expected, kinds, strict=True):
             assert matches(output, wanted, gather)
     dist.barrier()
 

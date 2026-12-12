@@ -277,21 +277,32 @@ def _moe_shared_worker(rank: int, port: int) -> None:
         gen.manual_seed(77 + rows)
         prefix = bf16((local, 7168))
         blocks = bf16((8, rows, 7168))
-        mix = dict(
-            block_residual=blocks,
-            res_weight=res_weight,
-            rms_weight=rms_weight,
-            mix_eps=1e-6,
-            out_norm_weight=out_weight,
-            out_norm_eps=1e-5,
-            num_valid_blocks=3,
-            block_write_idx=-1,
-            next_weight=None,
-            gather_next_projection=False,
-        )
-        tail = dict(prefix_is_sharded=True, norm_weight=norm, eps=1e-6)
+        mix = {
+            "block_residual": blocks,
+            "res_weight": res_weight,
+            "rms_weight": rms_weight,
+            "mix_eps": 1e-6,
+            "out_norm_weight": out_weight,
+            "out_norm_eps": 1e-5,
+            "num_valid_blocks": 3,
+            "block_write_idx": -1,
+            "next_weight": None,
+            "gather_next_projection": False,
+        }
+        tail = {"prefix_is_sharded": True, "norm_weight": norm, "eps": 1e-6}
 
-        def run(with_mix, publish):
+        def run(
+            with_mix,
+            publish,
+            *,
+            rows=rows,
+            attention_input=attention_input,
+            shared_input=shared_input,
+            routed_source=routed_source,
+            prefix=prefix,
+            tail=tail,
+            mix=mix,
+        ):
             # An attention projection publishes first; both share the counters.
             partial = state.acquire_outputs(((rows, 7168),))[0]
             assert k3_state.project_attention(attention_input, o_weight, partial)

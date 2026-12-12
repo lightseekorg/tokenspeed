@@ -42,15 +42,14 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.activation import silu_and_mul  # noqa: E402
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.activation import silu_and_mul
+from tokenspeed_kernel.ops.gemm import (
     mxfp4_linear,
     prepare_mxfp4_linear,
 )
-from tokenspeed_kernel.ops.moe import moe_process_weights  # noqa: E402
-from tokenspeed_kernel.ops.moe import moe_apply, moe_plan  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import mxfp4_gemm  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (  # noqa: E402
+from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import mxfp4_gemm
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     preprocess_n16_mxfp4_weights,
     shuffle_shared_expert_scales,
 )

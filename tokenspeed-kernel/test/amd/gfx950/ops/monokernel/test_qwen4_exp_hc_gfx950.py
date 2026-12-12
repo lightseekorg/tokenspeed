@@ -29,25 +29,24 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import (  # noqa: E402
-    fill,
+from monokernel_testing import (
     mxfp4,
     payloads,
 )
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     mailbox,
     schedule,
     trace,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     launch_tag,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import hc  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.layer import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import hc
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.layer import (
     delta_plan,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.weights import (
     pack_mixer,
 )
 

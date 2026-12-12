@@ -158,7 +158,7 @@ def test_gqa_composite_runs_the_step_kernels(
         slots=rows,
         total=total,
     )
-    for a, b in zip(got, [q, ref_k, ref_v, k, v]):
+    for a, b in zip(got, [q, ref_k, ref_v, k, v], strict=True):
         assert bytes_equal(a, b)
 
 
@@ -267,7 +267,7 @@ def test_fused_norm_rope_is_batch_invariant(head_dim, dtype, return_kv):
             if reference is None:
                 reference = leading
             else:
-                for produced, expected in zip(leading, reference):
+                for produced, expected in zip(leading, reference, strict=True):
                     assert bytes_equal(produced, expected), (seed, tokens)
 
 
@@ -315,7 +315,7 @@ def test_required_norm_rounding_matches_bf16_norm_then_rope(solution, tokens):
         slots=locations,
         total=tokens + 5,
     )
-    for produced, reference in zip(actual, expected):
+    for produced, reference in zip(actual, expected, strict=True):
         assert bytes_equal(produced, reference)
 
 
@@ -364,17 +364,17 @@ def test_required_norm_rounding_solutions_agree_on_large_batches(
         None,
     )
     locations = slots(tokens, tokens + 5, seed=833)
-    args = dict(
-        norm=norm,
-        rotary=rotary,
-        fmt=KVCacheFormat.NATIVE,
-        return_kv=True,
-        slots=locations,
-        total=tokens + 5,
-    )
+    args = {
+        "norm": norm,
+        "rotary": rotary,
+        "fmt": KVCacheFormat.NATIVE,
+        "return_kv": True,
+        "slots": locations,
+        "total": tokens + 5,
+    }
     fused = run_gqa("triton", inputs, hq, hkv, head_dim, **args)
     composite = run_gqa("composite", inputs, hq, hkv, head_dim, **args)
-    for produced, reference in zip(fused, composite):
+    for produced, reference in zip(fused, composite, strict=True):
         assert bytes_equal(produced, reference)
 
 
@@ -411,7 +411,7 @@ def test_required_norm_rounding_replays_changed_inputs_and_slots():
         inputs.copy_(qkv(tokens, hq, hkv, dim, seed=seed))
         locations.copy_(locations.roll(1))
         graph.replay()
-        for produced, reference in zip(captured, run()):
+        for produced, reference in zip(captured, run(), strict=True):
             assert bytes_equal(produced, reference)
 
 
@@ -465,7 +465,7 @@ def test_mrope_zero_sections_are_plain_rope_by_the_t_row(solution, interleaved):
         )
         for positions, section in ((rows, mrope), (rows[0].contiguous(), None))
     ]
-    for a, b in zip(*runs):
+    for a, b in zip(*runs, strict=True):
         assert bytes_equal(a, b)
 
 
@@ -674,7 +674,7 @@ def test_triton_and_the_composite_agree_unnormed_on_a_native_cache(
         )
         for solution in ("triton", "composite")
     ]
-    for a, b in zip(*runs):
+    for a, b in zip(*runs, strict=True):
         assert_agree(a, b)
 
 
@@ -734,7 +734,7 @@ def test_gqa_composite_writes_mxfp8():
         override=None,
     )
     assert bytes_equal(out.q, ref_q)
-    for a, b in zip((kc, ks, vc, vs), (ref_kc, ref_ks, ref_vc, ref_vs)):
+    for a, b in zip((kc, ks, vc, vs), (ref_kc, ref_ks, ref_vc, ref_vs), strict=True):
         assert bytes_equal(a, b)
 
 
@@ -785,13 +785,13 @@ def test_mrope_text_rows_are_plain_rope(weight_offset, fmt):
     inputs = qkv(tokens, hq, hkv, dim, seed=8)
     positions = torch.arange(5, 5 + tokens, device="cuda")
     cos_sin = cos_sin_cache(dim)
-    args = dict(
-        norm=None if weight_offset is None else head_norm(dim, weight_offset, 9),
-        fmt=fmt,
-        return_kv=True,
-        slots=slots(tokens, total, seed=10),
-        total=total,
-    )
+    args = {
+        "norm": None if weight_offset is None else head_norm(dim, weight_offset, 9),
+        "fmt": fmt,
+        "return_kv": True,
+        "slots": slots(tokens, total, seed=10),
+        "total": total,
+    }
     plain = run_gqa(
         None,
         inputs,
@@ -804,7 +804,9 @@ def test_mrope_text_rows_are_plain_rope(weight_offset, fmt):
     for rows in (positions, positions.expand(3, -1).contiguous()):
         rotary = Rotary(cos_sin, rows, RopeStyle.NEOX, MRope((24, 20, 20), True))
         for a, b in zip(
-            run_gqa(None, inputs, hq, hkv, dim, rotary=rotary, **args), plain
+            run_gqa(None, inputs, hq, hkv, dim, rotary=rotary, **args),
+            plain,
+            strict=True,
         ):
             assert bytes_equal(a, b)
 
@@ -871,7 +873,7 @@ def test_gqa_scaled_fp8_cache_holds_rows_over_their_scale():
     scales = FP8TensorScales(k=0.0614, v=0.0513)
     unit, _, _ = _scaled_gqa(None, inputs, hq, hkv, dim, loc, total, None)
     out, k_rows, v_rows = _scaled_gqa(None, inputs, hq, hkv, dim, loc, total, scales)
-    for a, b in zip((out.q, out.k, out.v), (unit.q, unit.k, unit.v)):
+    for a, b in zip((out.q, out.k, out.v), (unit.q, unit.k, unit.v), strict=True):
         assert bytes_equal(a, b)
 
     def stored(x: torch.Tensor, scale: float) -> torch.Tensor:
@@ -1018,7 +1020,7 @@ def test_int32_indices_give_the_int64_bytes():
         )
         for dtype in (torch.int64, torch.int32)
     ]
-    for a, b in zip(*runs):
+    for a, b in zip(*runs, strict=True):
         assert bytes_equal(a, b)
     heads, rank, rope = 4, 512, 64
     q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=152)
@@ -1038,7 +1040,7 @@ def test_int32_indices_give_the_int64_bytes():
             override=None,
         )
         outs.append((out.query, cache))
-    for a, b in zip(*outs):
+    for a, b in zip(*outs, strict=True):
         assert bytes_equal(a, b)
 
 
@@ -1133,7 +1135,7 @@ def test_triton_mla_reads_int32_positions_past_two_to_the_25():
             override=None,
         )
         outs.append((out.query, cache))
-    for a, b in zip(*outs):
+    for a, b in zip(*outs, strict=True):
         assert bytes_equal(a, b)
     assert not bytes_equal(outs[0][0][..., rank:], q_pe)
 
@@ -1167,7 +1169,7 @@ def test_triton_reads_mrope_rows_past_int32_offsets():
         )
         for positions in (rows, wide)
     ]
-    for a, b in zip(*runs):
+    for a, b in zip(*runs, strict=True):
         assert bytes_equal(a, b)
 
 
@@ -1278,7 +1280,7 @@ def test_a_single_kv_head_cache_may_carry_any_head_stride():
             override=None,
         )
         caches.append((k_cache, v_cache))
-    for a, b in zip(*caches):
+    for a, b in zip(*caches, strict=True):
         assert bytes_equal(a, b)
 
 
@@ -1449,7 +1451,9 @@ def test_the_composite_writes_a_prefill_past_65535_tokens(fmt):
         return k_cache, v_cache, *planes
 
     for a, b in zip(
-        write([(0, tokens)]), write([(0, tokens // 2), (tokens // 2, tokens)])
+        write([(0, tokens)]),
+        write([(0, tokens // 2), (tokens // 2, tokens)]),
+        strict=True,
     ):
         assert bytes_equal(a, b)
 
@@ -1516,6 +1520,7 @@ def test_expanded_values_from_a_wider_head_buffer(fp8_cache):
     for a, b in zip(
         run(k_wide[:, :heads], v_wide[:, :heads]),
         run(k_wide[:, :heads].contiguous(), v_wide[:, :heads].contiguous()),
+        strict=True,
     ):
         assert bytes_equal(a, b)
 
@@ -1812,7 +1817,7 @@ def test_mla_triton_declines_what_it_does_not_cover(case):
             k_nope=torch.zeros(tokens, heads, 128, dtype=BF16, device="cuda"),
             value=torch.zeros(tokens, heads, 128, dtype=BF16, device="cuda"),
         )
-    kwargs = dict(expanded=expanded, rotary=None, cache=cache)
+    kwargs = {"expanded": expanded, "rotary": None, "cache": cache}
     with pytest.raises(NoKernelFoundError):
         mla_prologue(
             query,
@@ -1896,7 +1901,7 @@ def test_mla_triton_and_the_composite_agree_on_a_native_cache(style, dtype):
         )
         return out.query, cache
 
-    for a, b in zip(run("triton"), run("composite")):
+    for a, b in zip(run("triton"), run("composite"), strict=True):
         assert bytes_equal(a, b)
 
 
@@ -2126,28 +2131,28 @@ def _gqa_request(**change) -> dict:
     tokens, hq, hkv, dim = 4, 4, 2, 64
     q, k, v = split(qkv(tokens, hq, hkv, dim, seed=36), hq, hkv, dim)
     k_cache, v_cache = gqa_cache(8, hkv, dim, BF16)
-    request = dict(
-        q=q,
-        k=k,
-        v=v,
-        norm=head_norm(dim, 0.0, seed=37),
-        rotary=Rotary(
+    request = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "norm": head_norm(dim, 0.0, seed=37),
+        "rotary": Rotary(
             cos_sin_cache(dim),
             torch.arange(tokens, device="cuda"),
             RopeStyle.NEOX,
             None,
         ),
-        cache=HeadKVCache(
+        "cache": HeadKVCache(
             k_cache=k_cache,
             v_cache=v_cache,
             scales=None,
             slots=slots(tokens, 8, seed=38),
         ),
-        query_dtype=q.dtype,
-        return_kv=False,
-        solution=None,
-        override=None,
-    )
+        "query_dtype": q.dtype,
+        "return_kv": False,
+        "solution": None,
+        "override": None,
+    }
     return _changed(request, change)
 
 
@@ -2177,164 +2182,164 @@ def _mrope(rotary: Rotary, section: tuple[int, ...]) -> Rotary:
     "change,message",
     [
         # fp16 or bf16 activations, even through an override.
-        (dict(q=lambda r: r["q"].float()), "fp16 or bf16"),
-        (dict(q=lambda r: r["q"].double()), "fp16 or bf16"),
-        (dict(q=lambda r: r["q"].to(FP8)), "fp16 or bf16"),
-        (dict(q=lambda r: r["q"].to(torch.int16)), "fp16 or bf16"),
+        ({"q": lambda r: r["q"].float()}, "fp16 or bf16"),
+        ({"q": lambda r: r["q"].double()}, "fp16 or bf16"),
+        ({"q": lambda r: r["q"].to(FP8)}, "fp16 or bf16"),
+        ({"q": lambda r: r["q"].to(torch.int16)}, "fp16 or bf16"),
         (
-            dict(
-                q=lambda r: r["q"].float(),
-                override=lambda r: "triton_gqa_prologue",
-            ),
+            {
+                "q": lambda r: r["q"].float(),
+                "override": lambda r: "triton_gqa_prologue",
+            },
             "fp16 or bf16",
         ),
         # Query rank.
-        (dict(q=lambda r: r["q"].view(4, 4, 1, 64)), "is not \\[tokens"),
-        (dict(q=lambda r: r["q"][0, 0]), "is not \\[tokens"),
+        ({"q": lambda r: r["q"].view(4, 4, 1, 64)}, "is not \\[tokens"),
+        ({"q": lambda r: r["q"][0, 0]}, "is not \\[tokens"),
         # Caches: dense rows of packed heads, one geometry and dtype.
         (
-            dict(cache__k_cache=lambda c: c.k_cache.unsqueeze(1).unsqueeze(1)),
+            {"cache__k_cache": lambda c: c.k_cache.unsqueeze(1).unsqueeze(1)},
             "slots, heads",
         ),
-        (dict(cache__k_cache=lambda c: c.k_cache.flatten(1)), "slots, heads"),
-        (dict(cache__k_cache=lambda c: c.k_cache.unsqueeze(1)), "one geometry"),
-        (dict(cache__v_cache=lambda c: c.v_cache[..., :32]), "one geometry"),
-        (dict(cache__v_cache=lambda c: c.v_cache[:, :1].contiguous()), "one geometry"),
-        (dict(cache__v_cache=lambda c: c.v_cache[:2]), "one geometry"),
-        (dict(cache__v_cache=lambda c: torch.cat([c.v_cache] * 2)), "one geometry"),
-        (dict(cache__v_cache=lambda c: c.v_cache.view(16, 1, 64)), "one geometry"),
-        (dict(cache__v_cache=lambda c: c.v_cache.to(FP8)), "one geometry"),
+        ({"cache__k_cache": lambda c: c.k_cache.flatten(1)}, "slots, heads"),
+        ({"cache__k_cache": lambda c: c.k_cache.unsqueeze(1)}, "one geometry"),
+        ({"cache__v_cache": lambda c: c.v_cache[..., :32]}, "one geometry"),
+        ({"cache__v_cache": lambda c: c.v_cache[:, :1].contiguous()}, "one geometry"),
+        ({"cache__v_cache": lambda c: c.v_cache[:2]}, "one geometry"),
+        ({"cache__v_cache": lambda c: torch.cat([c.v_cache] * 2)}, "one geometry"),
+        ({"cache__v_cache": lambda c: c.v_cache.view(16, 1, 64)}, "one geometry"),
+        ({"cache__v_cache": lambda c: c.v_cache.to(FP8)}, "one geometry"),
         (
-            dict(cache__k_cache=lambda c: torch.cat([c.k_cache] * 2, -1)[..., :64]),
+            {"cache__k_cache": lambda c: torch.cat([c.k_cache] * 2, -1)[..., :64]},
             "one geometry",
         ),
-        (dict(cache__k_cache=lambda c: _strided(c.k_cache)), "one geometry"),
-        (dict(cache__v_cache=lambda c: _strided(c.v_cache)), "one geometry"),
-        (dict(cache__k_cache=lambda c: _strided(c.k_cache[:, :1])), "one geometry"),
+        ({"cache__k_cache": lambda c: _strided(c.k_cache)}, "one geometry"),
+        ({"cache__v_cache": lambda c: _strided(c.v_cache)}, "one geometry"),
+        ({"cache__k_cache": lambda c: _strided(c.k_cache[:, :1])}, "one geometry"),
         (
-            dict(
-                cache__k_cache=lambda c: _strided(c.k_cache[:, :1]),
-                cache__v_cache=lambda c: _strided(c.v_cache[:, :1]),
-            ),
+            {
+                "cache__k_cache": lambda c: _strided(c.k_cache[:, :1]),
+                "cache__v_cache": lambda c: _strided(c.v_cache[:, :1]),
+            },
             "one geometry",
         ),
         (
-            dict(cache__v_cache=lambda c: torch.cat([c.v_cache] * 2, -1)[..., :64]),
+            {"cache__v_cache": lambda c: torch.cat([c.v_cache] * 2, -1)[..., :64]},
             "one geometry",
         ),
         # Query: dense head_dim-wide heads in 2-D or 3-D rows.
-        (dict(q=lambda r: _strided(r["q"])), "wide heads"),
-        (dict(q=lambda r: r["q"][:, :200]), "wide heads"),
-        (dict(q=lambda r: r["q"].view(4, 2, 128)), "wide heads"),
+        ({"q": lambda r: _strided(r["q"])}, "wide heads"),
+        ({"q": lambda r: r["q"][:, :200]}, "wide heads"),
+        ({"q": lambda r: r["q"].view(4, 2, 128)}, "wide heads"),
         # Keys and values: dense 2-D rows of the cache heads.
-        (dict(k=lambda r: r["k"].unsqueeze(-1)), "cache heads"),
-        (dict(k=lambda r: r["k"][0, 0]), "cache heads"),
-        (dict(k=lambda r: r["k"][:, :64]), "cache heads"),
-        (dict(v=lambda r: r["v"][:, :64]), "cache heads"),
-        (dict(k=lambda r: _strided(r["k"])), "cache heads"),
-        (dict(v=lambda r: _strided(r["v"])), "cache heads"),
+        ({"k": lambda r: r["k"].unsqueeze(-1)}, "cache heads"),
+        ({"k": lambda r: r["k"][0, 0]}, "cache heads"),
+        ({"k": lambda r: r["k"][:, :64]}, "cache heads"),
+        ({"v": lambda r: r["v"][:, :64]}, "cache heads"),
+        ({"k": lambda r: _strided(r["k"])}, "cache heads"),
+        ({"v": lambda r: _strided(r["v"])}, "cache heads"),
         # One row count and one dtype.
-        (dict(k=lambda r: r["k"][:3]), "same number of rows"),
-        (dict(v=lambda r: r["v"][:3]), "same number of rows"),
-        (dict(k=lambda r: r["k"][:3], v=lambda r: r["v"][:3]), "same number of rows"),
-        (dict(k=lambda r: torch.cat([r["k"], r["k"][:1]])), "same number of rows"),
+        ({"k": lambda r: r["k"][:3]}, "same number of rows"),
+        ({"v": lambda r: r["v"][:3]}, "same number of rows"),
+        ({"k": lambda r: r["k"][:3], "v": lambda r: r["v"][:3]}, "same number of rows"),
+        ({"k": lambda r: torch.cat([r["k"], r["k"][:1]])}, "same number of rows"),
         (
-            dict(
-                k=lambda r: torch.cat([r["k"], r["k"][:1]]),
-                v=lambda r: torch.cat([r["v"], r["v"][:1]]),
-            ),
+            {
+                "k": lambda r: torch.cat([r["k"], r["k"][:1]]),
+                "v": lambda r: torch.cat([r["v"], r["v"][:1]]),
+            },
             "same number of rows",
         ),
-        (dict(k=lambda r: r["k"].half()), "share a dtype"),
-        (dict(v=lambda r: r["v"].half()), "share a dtype"),
-        (dict(k=lambda r: r["k"].half(), v=lambda r: r["v"].half()), "share a dtype"),
+        ({"k": lambda r: r["k"].half()}, "share a dtype"),
+        ({"v": lambda r: r["v"].half()}, "share a dtype"),
+        ({"k": lambda r: r["k"].half(), "v": lambda r: r["v"].half()}, "share a dtype"),
         # Nothing a solution may write holds two elements at one address.
-        (dict(k=lambda r: r["k"][:1].expand(4, -1)), "share addresses"),
-        (dict(v=lambda r: r["v"][:1].expand(4, -1)), "share addresses"),
-        (dict(q=lambda r: r["q"][:1].expand(4, -1)), "share addresses"),
+        ({"k": lambda r: r["k"][:1].expand(4, -1)}, "share addresses"),
+        ({"v": lambda r: r["v"][:1].expand(4, -1)}, "share addresses"),
+        ({"q": lambda r: r["q"][:1].expand(4, -1)}, "share addresses"),
         # Rows on 16-byte boundaries, which the CUDA kernels read in vectors.
-        (dict(k=lambda r: r["k"].new_zeros(4, 129)[:, 1:]), "16-byte"),
-        (dict(q=lambda r: r["q"].new_zeros(4, 4, 65)[..., 1:]), "16-byte"),
+        ({"k": lambda r: r["k"].new_zeros(4, 129)[:, 1:]}, "16-byte"),
+        ({"q": lambda r: r["q"].new_zeros(4, 4, 65)[..., 1:]}, "16-byte"),
         (
-            dict(cache__k_cache=lambda c: c.k_cache[:1].expand(8, -1, -1)),
+            {"cache__k_cache": lambda c: c.k_cache[:1].expand(8, -1, -1)},
             "share addresses",
         ),
         (
-            dict(cache__v_cache=lambda c: c.v_cache[:1].expand(8, -1, -1)),
+            {"cache__v_cache": lambda c: c.v_cache[:1].expand(8, -1, -1)},
             "share addresses",
         ),
         (
-            dict(
-                cache__k_cache=lambda c: c.k_cache.flatten().as_strided(
+            {
+                "cache__k_cache": lambda c: c.k_cache.flatten().as_strided(
                     (8, 2, 64), (64, 64, 1)
                 )
-            ),
+            },
             "share addresses",
         ),
         # Norm weights: dense [head_dim].
-        (dict(norm__q_weight=lambda n: n.q_weight[:32]), "norm weights"),
-        (dict(norm__q_weight=lambda n: n.q_weight.view(1, -1)), "norm weights"),
-        (dict(norm__k_weight=lambda n: _strided(n.k_weight)), "norm weights"),
+        ({"norm__q_weight": lambda n: n.q_weight[:32]}, "norm weights"),
+        ({"norm__q_weight": lambda n: n.q_weight.view(1, -1)}, "norm weights"),
+        ({"norm__k_weight": lambda n: _strided(n.k_weight)}, "norm weights"),
         # Positions, the cos/sin table and M-RoPE sections.
-        (dict(rotary__positions=lambda r: r.positions[:3]), "dense rows"),
+        ({"rotary__positions": lambda r: r.positions[:3]}, "dense rows"),
         (
-            dict(rotary__positions=lambda r: torch.cat([r.positions, r.positions[:1]])),
+            {"rotary__positions": lambda r: torch.cat([r.positions, r.positions[:1]])},
             "dense rows",
         ),
-        (dict(rotary__positions=lambda r: r.positions.repeat(2)[::2]), "dense rows"),
-        (dict(rotary__positions=lambda r: r.positions.view(1, 1, -1)), "dense rows"),
-        (dict(rotary__positions=lambda r: r.positions.float()), "dense rows"),
-        (dict(rotary__cos_sin_cache=lambda r: r.cos_sin_cache.to(BF16)), "fp32 rows"),
-        (dict(rotary__cos_sin_cache=lambda r: r.cos_sin_cache.double()), "fp32 rows"),
-        (dict(rotary__cos_sin_cache=lambda r: r.cos_sin_cache[None]), "fp32 rows"),
-        (dict(rotary__cos_sin_cache=lambda r: r.cos_sin_cache[0]), "fp32 rows"),
+        ({"rotary__positions": lambda r: r.positions.repeat(2)[::2]}, "dense rows"),
+        ({"rotary__positions": lambda r: r.positions.view(1, 1, -1)}, "dense rows"),
+        ({"rotary__positions": lambda r: r.positions.float()}, "dense rows"),
+        ({"rotary__cos_sin_cache": lambda r: r.cos_sin_cache.to(BF16)}, "fp32 rows"),
+        ({"rotary__cos_sin_cache": lambda r: r.cos_sin_cache.double()}, "fp32 rows"),
+        ({"rotary__cos_sin_cache": lambda r: r.cos_sin_cache[None]}, "fp32 rows"),
+        ({"rotary__cos_sin_cache": lambda r: r.cos_sin_cache[0]}, "fp32 rows"),
         (
-            dict(rotary__cos_sin_cache=lambda r: r.cos_sin_cache.T.contiguous().T),
+            {"rotary__cos_sin_cache": lambda r: r.cos_sin_cache.T.contiguous().T},
             "fp32 rows",
         ),
         (
-            dict(rotary__cos_sin_cache=lambda r: r.cos_sin_cache[:, :63].contiguous()),
+            {"rotary__cos_sin_cache": lambda r: r.cos_sin_cache[:, :63].contiguous()},
             "odd",
         ),
-        (dict(rotary__positions=lambda r: r.positions.expand(3, -1)), "T/H/W"),
+        ({"rotary__positions": lambda r: r.positions.expand(3, -1)}, "T/H/W"),
         (
-            dict(
-                rotary=lambda r: dataclasses.replace(
+            {
+                "rotary": lambda r: dataclasses.replace(
                     _mrope(r["rotary"], (16, 8, 8)),
                     positions=r["rotary"].positions.expand(2, -1).contiguous(),
                 )
-            ),
+            },
             "T/H/W",
         ),
-        (dict(rotary=lambda r: _mrope(r["rotary"], (16, 16))), "sections"),
-        (dict(rotary=lambda r: _mrope(r["rotary"], (8, 8, 8))), "sections"),
-        (dict(rotary=lambda r: _mrope(r["rotary"], (40, -4, -4))), "sections"),
-        (dict(rotary=lambda r: _mrope(r["rotary"], (20, 8, 8))), "sections"),
-        (dict(rotary=lambda r: _mrope(r["rotary"], (8, 8, 8, 8))), "sections"),
+        ({"rotary": lambda r: _mrope(r["rotary"], (16, 16))}, "sections"),
+        ({"rotary": lambda r: _mrope(r["rotary"], (8, 8, 8))}, "sections"),
+        ({"rotary": lambda r: _mrope(r["rotary"], (40, -4, -4))}, "sections"),
+        ({"rotary": lambda r: _mrope(r["rotary"], (20, 8, 8))}, "sections"),
+        ({"rotary": lambda r: _mrope(r["rotary"], (8, 8, 8, 8))}, "sections"),
         (
-            dict(
-                rotary=lambda r: dataclasses.replace(
+            {
+                "rotary": lambda r: dataclasses.replace(
                     _mrope(r["rotary"], (16, 8, 8)),
                     positions=r["rotary"].positions.expand(4, -1).contiguous(),
                 )
-            ),
+            },
             "T/H/W",
         ),
-        (dict(rotary__cos_sin_cache=lambda r: cos_sin_cache(128)), "exceeds"),
+        ({"rotary__cos_sin_cache": lambda r: cos_sin_cache(128)}, "exceeds"),
         # Write slots: a dense 1-D vector of at most one slot per token.
-        (dict(cache__slots=lambda c: _strided(c.slots)), "dense vector"),
+        ({"cache__slots": lambda c: _strided(c.slots)}, "dense vector"),
         (
-            dict(cache__slots=lambda c: torch.arange(4, device="cuda").view(2, 2).T),
+            {"cache__slots": lambda c: torch.arange(4, device="cuda").view(2, 2).T},
             "dense vector",
         ),
-        (dict(cache__slots=lambda c: torch.cat([c.slots, c.slots[:1]])), "cache slots"),
-        (dict(cache__slots=lambda c: c.slots.float()), "dense vector"),
+        ({"cache__slots": lambda c: torch.cat([c.slots, c.slots[:1]])}, "cache slots"),
+        ({"cache__slots": lambda c: c.slots.float()}, "dense vector"),
         # A native cache holds the activation dtype.
         (
-            dict(
-                cache__k_cache=lambda c: c.k_cache.half(),
-                cache__v_cache=lambda c: c.v_cache.half(),
-            ),
+            {
+                "cache__k_cache": lambda c: c.k_cache.half(),
+                "cache__v_cache": lambda c: c.v_cache.half(),
+            },
             "native cache",
         ),
     ],
@@ -2369,52 +2374,52 @@ def _mxfp8_request(
         planes[1] if v_plane is None else v_plane(planes[1]),
         page_tokens,
     )
-    return dict(
-        q=q,
-        k=k,
-        v=v,
-        norm=None,
-        rotary=None,
-        cache=HeadKVCache(k_cache, v_cache, scales, slots(tokens, rows, seed=4)),
-        query_dtype=q.dtype,
-        return_kv=False,
-        solution=None,
-        override=None,
-    )
+    return {
+        "q": q,
+        "k": k,
+        "v": v,
+        "norm": None,
+        "rotary": None,
+        "cache": HeadKVCache(k_cache, v_cache, scales, slots(tokens, rows, seed=4)),
+        "query_dtype": q.dtype,
+        "return_kv": False,
+        "solution": None,
+        "override": None,
+    }
 
 
 @pytest.mark.parametrize(
     "change,message",
     [
-        (dict(cache_dtype=BF16), "128-wide FP8"),
-        (dict(cache_dtype=torch.float8_e5m2), "128-wide FP8"),
-        (dict(dim=64), "128-wide FP8"),
-        (dict(dim=256), "128-wide FP8"),
-        (dict(page_tokens=64), "positive multiple of 128"),
-        (dict(page_tokens=-128), "positive multiple of 128"),
-        (dict(page_tokens=0), "positive multiple of 128"),
-        (dict(k_plane=lambda p: p.view(torch.uint8)), "scale planes"),
-        (dict(v_plane=lambda p: torch.zeros(p.numel(), device="cuda")), "scale planes"),
-        (dict(k_plane=lambda p: torch.stack([p, p], -1)[..., 0]), "scale planes"),
-        (dict(k_plane=lambda p: p[:1].clone()), "scale planes"),
-        (dict(v_plane=lambda p: p[:1].clone()), "scale planes"),
-        (dict(k_plane=lambda p: p.flatten()[:-1].clone()), "scale planes"),
-        (dict(v_plane=lambda p: p.flatten()[:-4].clone()), "scale planes"),
+        ({"cache_dtype": BF16}, "128-wide FP8"),
+        ({"cache_dtype": torch.float8_e5m2}, "128-wide FP8"),
+        ({"dim": 64}, "128-wide FP8"),
+        ({"dim": 256}, "128-wide FP8"),
+        ({"page_tokens": 64}, "positive multiple of 128"),
+        ({"page_tokens": -128}, "positive multiple of 128"),
+        ({"page_tokens": 0}, "positive multiple of 128"),
+        ({"k_plane": lambda p: p.view(torch.uint8)}, "scale planes"),
+        ({"v_plane": lambda p: torch.zeros(p.numel(), device="cuda")}, "scale planes"),
+        ({"k_plane": lambda p: torch.stack([p, p], -1)[..., 0]}, "scale planes"),
+        ({"k_plane": lambda p: p[:1].clone()}, "scale planes"),
+        ({"v_plane": lambda p: p[:1].clone()}, "scale planes"),
+        ({"k_plane": lambda p: p.flatten()[:-1].clone()}, "scale planes"),
+        ({"v_plane": lambda p: p.flatten()[:-4].clone()}, "scale planes"),
         (
-            dict(k_plane=lambda p: torch.cat([p.new_zeros(1), p.flatten()])[1:]),
+            {"k_plane": lambda p: torch.cat([p.new_zeros(1), p.flatten()])[1:]},
             "scale planes",
         ),
         (
-            dict(v_plane=lambda p: torch.cat([p.flatten(), p.new_zeros(1)])),
+            {"v_plane": lambda p: torch.cat([p.flatten(), p.new_zeros(1)])},
             "scale planes",
         ),
         # 200 rows span two pages; planes sized for the rows alone are short.
         (
-            dict(
-                rows=200,
-                k_plane=lambda p: p.flatten()[: 200 * 2 * 128 // 32].clone(),
-                v_plane=lambda p: p.flatten()[: 200 * 2 * 128 // 32].clone(),
-            ),
+            {
+                "rows": 200,
+                "k_plane": lambda p: p.flatten()[: 200 * 2 * 128 // 32].clone(),
+                "v_plane": lambda p: p.flatten()[: 200 * 2 * 128 // 32].clone(),
+            },
             "scale planes",
         ),
     ],
@@ -2431,34 +2436,34 @@ def test_the_mxfp8_request_builder_is_valid():
 def _mla_request(**change) -> dict:
     tokens, heads, rank, rope = 3, 4, 512, 64
     q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=39)
-    request = dict(
-        query=mla_query(q_nope, rope),
-        q_pe=q_pe,
-        latent_cache=latent,
-        expanded=None,
-        rotary=Rotary(
+    request = {
+        "query": mla_query(q_nope, rope),
+        "q_pe": q_pe,
+        "latent_cache": latent,
+        "expanded": None,
+        "rotary": Rotary(
             cos_sin_cache(rope),
             torch.arange(tokens, device="cuda"),
             RopeStyle.GPTJ,
             None,
         ),
-        cache=latent_target(
+        "cache": latent_target(
             poisoned_latent(8, rank + rope, BF16), slots(tokens, 8, seed=40)
         ),
-        solution=None,
-        override=None,
-    )
+        "solution": None,
+        "override": None,
+    }
     return _changed(request, change)
 
 
 def _expanded(k_nope, value) -> dict:
     """Non-absorbed attention with keys and values built from the query's first 128 channels."""
-    return dict(
-        expanded=lambda r: MLAExpandedKV(
+    return {
+        "expanded": lambda r: MLAExpandedKV(
             k_nope(r["query"][..., :128]), value(r["query"][..., :128])
         ),
-        query=lambda r: r["query"][..., 384:],
-    )
+        "query": lambda r: r["query"][..., 384:],
+    }
 
 
 def _plane_cache(latent_width: int, rope_width: int):
@@ -2482,174 +2487,178 @@ def _scale(dtype: torch.dtype, rows: int, width: int = 1):
     "change,message",
     [
         # Query, q_pe and latent: shapes, one dtype, dense channels, RoPE width.
-        (dict(query=lambda r: r["query"].flatten(1)), "tokens, heads"),
-        (dict(query=lambda r: r["query"].float()), "fp16, bf16"),
-        (dict(query=lambda r: r["query"].double()), "fp16, bf16"),
+        ({"query": lambda r: r["query"].flatten(1)}, "tokens, heads"),
+        ({"query": lambda r: r["query"].float()}, "fp16, bf16"),
+        ({"query": lambda r: r["query"].double()}, "fp16, bf16"),
         (
-            dict(query=lambda r: r["query"].to(FP8)),
+            {"query": lambda r: r["query"].to(FP8)},
             "absorbed NoPE attention with an FP8 cache",
         ),
-        (dict(query=lambda r: r["query"].to(torch.int16)), "fp16, bf16"),
+        ({"query": lambda r: r["query"].to(torch.int16)}, "fp16, bf16"),
         (
-            dict(
-                query=lambda r: r["query"].float(),
-                override=lambda r: "triton_mla_prologue",
-            ),
+            {
+                "query": lambda r: r["query"].float(),
+                "override": lambda r: "triton_mla_prologue",
+            },
             "fp16, bf16",
         ),
-        (dict(latent_cache=lambda r: r["latent_cache"][:, :64]), "latent_cache"),
-        (dict(latent_cache=lambda r: r["latent_cache"].unsqueeze(1)), "latent_cache"),
-        (dict(latent_cache=lambda r: r["latent_cache"][:2]), "latent_cache"),
+        ({"latent_cache": lambda r: r["latent_cache"][:, :64]}, "latent_cache"),
+        ({"latent_cache": lambda r: r["latent_cache"].unsqueeze(1)}, "latent_cache"),
+        ({"latent_cache": lambda r: r["latent_cache"][:2]}, "latent_cache"),
         (
-            dict(latent_cache=lambda r: torch.cat([r["latent_cache"]] * 2)),
+            {"latent_cache": lambda r: torch.cat([r["latent_cache"]] * 2)},
             "latent_cache",
         ),
-        (dict(q_pe=lambda r: r["q_pe"].flatten(1)), "q_pe"),
-        (dict(q_pe=lambda r: r["q_pe"][0, 0, 0]), "q_pe"),
-        (dict(latent_cache=lambda r: r["latent_cache"][0, 0]), "latent_cache"),
-        (dict(q_pe=lambda r: r["q_pe"][:2]), "q_pe"),
-        (dict(q_pe=lambda r: r["q_pe"][:, :1].contiguous()), "q_pe"),
-        (dict(q_pe=lambda r: r["q_pe"].half()), "share a dtype"),
-        (dict(latent_cache=lambda r: r["latent_cache"].half()), "share a dtype"),
-        (dict(query=lambda r: r["query"].half()), "share a dtype"),
-        (dict(q_pe=lambda r: _strided(r["q_pe"])), "dense channels"),
-        (dict(query=lambda r: _strided(r["query"])), "dense channels"),
-        (dict(latent_cache=lambda r: _strided(r["latent_cache"])), "dense channels"),
+        ({"q_pe": lambda r: r["q_pe"].flatten(1)}, "q_pe"),
+        ({"q_pe": lambda r: r["q_pe"][0, 0, 0]}, "q_pe"),
+        ({"latent_cache": lambda r: r["latent_cache"][0, 0]}, "latent_cache"),
+        ({"q_pe": lambda r: r["q_pe"][:2]}, "q_pe"),
+        ({"q_pe": lambda r: r["q_pe"][:, :1].contiguous()}, "q_pe"),
+        ({"q_pe": lambda r: r["q_pe"].half()}, "share a dtype"),
+        ({"latent_cache": lambda r: r["latent_cache"].half()}, "share a dtype"),
+        ({"query": lambda r: r["query"].half()}, "share a dtype"),
+        ({"q_pe": lambda r: _strided(r["q_pe"])}, "dense channels"),
+        ({"query": lambda r: _strided(r["query"])}, "dense channels"),
+        ({"latent_cache": lambda r: _strided(r["latent_cache"])}, "dense channels"),
         (
-            dict(query=lambda r: r["query"][:, :1].expand(-1, 4, -1)),
+            {"query": lambda r: r["query"][:, :1].expand(-1, 4, -1)},
             "share addresses",
         ),
-        (dict(q_pe=lambda r: r["q_pe"][:, :1].expand(-1, 4, -1)), "share addresses"),
+        ({"q_pe": lambda r: r["q_pe"][:, :1].expand(-1, 4, -1)}, "share addresses"),
         (
-            dict(
-                query=lambda r: r["query"][:3, :3],
-                q_pe=lambda r: r["query"][..., 512:].transpose(0, 1),
-            ),
+            {
+                "query": lambda r: r["query"][:3, :3],
+                "q_pe": lambda r: r["query"][..., 512:].transpose(0, 1),
+            },
             "must be that view",
         ),
-        (dict(q_pe=lambda r: r["q_pe"].new_zeros(3, 4, 65)[..., 1:]), "16-byte"),
+        ({"q_pe": lambda r: r["q_pe"].new_zeros(3, 4, 65)[..., 1:]}, "16-byte"),
         (
-            dict(latent_cache=lambda r: r["latent_cache"].new_zeros(3, 577)[:, 1:]),
+            {"latent_cache": lambda r: r["latent_cache"].new_zeros(3, 577)[:, 1:]},
             "16-byte",
         ),
         (
-            dict(latent_cache=lambda r: r["latent_cache"][:1].expand(3, -1)),
+            {"latent_cache": lambda r: r["latent_cache"][:1].expand(3, -1)},
             "share addresses",
         ),
         (
-            dict(
-                q_pe=lambda r: r["q_pe"][..., :32].contiguous(),
-                latent_cache=lambda r: r["latent_cache"][:, :544].contiguous(),
-                query=lambda r: r["query"][..., :544],
-                rotary=lambda r: None,
-            ),
+            {
+                "q_pe": lambda r: r["q_pe"][..., :32].contiguous(),
+                "latent_cache": lambda r: r["latent_cache"][:, :544].contiguous(),
+                "query": lambda r: r["query"][..., :544],
+                "rotary": lambda r: None,
+            },
             "RoPE is 64",
         ),
         # Write slots.
-        (dict(cache__slots=lambda c: _strided(c.slots)), "dense vector"),
-        (dict(cache__slots=lambda c: torch.cat([c.slots, c.slots[:1]])), "cache slots"),
-        (dict(cache__slots=lambda c: c.slots.float()), "dense vector"),
+        ({"cache__slots": lambda c: _strided(c.slots)}, "dense vector"),
+        ({"cache__slots": lambda c: torch.cat([c.slots, c.slots[:1]])}, "cache slots"),
+        ({"cache__slots": lambda c: c.slots.float()}, "dense vector"),
         # Cache rows and planes.
         (
-            dict(
-                cache=_plane_cache(512, 64), cache__kv_cache=_scale(torch.float, 8, 2)
-            ),
+            {
+                "cache": _plane_cache(512, 64),
+                "cache__kv_cache": _scale(torch.float, 8, 2),
+            },
             "1 scale",
         ),
         (
-            dict(
-                cache=_plane_cache(512, 64),
-                cache__kv_cache=lambda c: dataclasses.replace(
+            {
+                "cache": _plane_cache(512, 64),
+                "cache__kv_cache": lambda c: dataclasses.replace(
                     c.kv_cache, scale=torch.zeros(8, 2, 1, device="cuda")
                 ),
-            ),
+            },
             "1 scale",
         ),
-        (dict(cache__kv_cache=lambda c: _strided(c.kv_cache)), "latent cache rows"),
+        ({"cache__kv_cache": lambda c: _strided(c.kv_cache)}, "latent cache rows"),
         (
-            dict(cache__kv_cache=lambda c: c.kv_cache.expand(-1, 2, -1).contiguous()),
+            {"cache__kv_cache": lambda c: c.kv_cache.expand(-1, 2, -1).contiguous()},
             "latent cache rows",
         ),
-        (dict(cache__kv_cache=lambda c: c.kv_cache.squeeze(1)), "latent cache rows"),
+        ({"cache__kv_cache": lambda c: c.kv_cache.squeeze(1)}, "latent cache rows"),
         (
-            dict(cache__kv_cache=lambda c: c.kv_cache[:1].expand(8, -1, -1)),
+            {"cache__kv_cache": lambda c: c.kv_cache[:1].expand(8, -1, -1)},
             "latent cache rows",
         ),
         (
-            dict(cache__kv_cache=lambda c: c.kv_cache.unsqueeze(1).unsqueeze(1)),
+            {"cache__kv_cache": lambda c: c.kv_cache.unsqueeze(1).unsqueeze(1)},
             "latent cache rows",
         ),
-        (dict(cache__kv_cache=lambda c: c.kv_cache[..., :512]), "latent cache rows"),
+        ({"cache__kv_cache": lambda c: c.kv_cache[..., :512]}, "latent cache rows"),
         (
-            dict(cache__kv_cache=lambda c: torch.cat([c.kv_cache] * 2, -1)[..., :640]),
+            {"cache__kv_cache": lambda c: torch.cat([c.kv_cache] * 2, -1)[..., :640]},
             "latent cache rows",
         ),
-        (dict(cache=_plane_cache(448, 64)), "1 scale"),
-        (dict(cache=_plane_cache(512, 32)), "1 scale"),
+        ({"cache": _plane_cache(448, 64)}, "1 scale"),
+        ({"cache": _plane_cache(512, 32)}, "1 scale"),
         (
-            dict(
-                cache=_plane_cache(512, 64),
-                cache__kv_cache=lambda c: dataclasses.replace(
+            {
+                "cache": _plane_cache(512, 64),
+                "cache__kv_cache": lambda c: dataclasses.replace(
                     c.kv_cache, scale=c.kv_cache.scale.squeeze(1)
                 ),
-            ),
+            },
             "1 scale",
         ),
         (
-            dict(
-                cache=_plane_cache(512, 64),
-                cache__kv_cache=lambda c: dataclasses.replace(
+            {
+                "cache": _plane_cache(512, 64),
+                "cache__kv_cache": lambda c: dataclasses.replace(
                     c.kv_cache, rope=c.kv_cache.rope[0, 0, 0]
                 ),
-            ),
+            },
             "1 scale",
         ),
         (
-            dict(cache=_plane_cache(512, 64), cache__kv_cache=_scale(torch.half, 8)),
+            {"cache": _plane_cache(512, 64), "cache__kv_cache": _scale(torch.half, 8)},
             "per-token-head planes",
         ),
         (
-            dict(cache=_plane_cache(512, 64), cache__kv_cache=_scale(torch.float, 2)),
+            {"cache": _plane_cache(512, 64), "cache__kv_cache": _scale(torch.float, 2)},
             "per-token-head planes",
         ),
         (
-            dict(cache=_plane_cache(512, 64), cache__kv_cache=_scale(torch.float, 16)),
+            {
+                "cache": _plane_cache(512, 64),
+                "cache__kv_cache": _scale(torch.float, 16),
+            },
             "per-token-head planes",
         ),
         (
-            dict(
-                cache=_plane_cache(512, 64),
-                cache__kv_cache=lambda c: dataclasses.replace(
+            {
+                "cache": _plane_cache(512, 64),
+                "cache__kv_cache": lambda c: dataclasses.replace(
                     c.kv_cache, rope=c.kv_cache.rope[:2]
                 ),
-            ),
+            },
             "per-token-head planes",
         ),
         (
-            dict(
-                cache=_plane_cache(512, 64),
-                cache__kv_cache=lambda c: dataclasses.replace(
+            {
+                "cache": _plane_cache(512, 64),
+                "cache__kv_cache": lambda c: dataclasses.replace(
                     c.kv_cache, latent=c.kv_cache.latent[:2]
                 ),
-            ),
+            },
             "per-token-head planes",
         ),
-        (dict(cache__kv_cache=lambda c: c.kv_cache.half()), "native cache"),
+        ({"cache__kv_cache": lambda c: c.kv_cache.half()}, "native cache"),
         # Rotary: no M-RoPE, dense positions, an fp32 table as wide as the RoPE.
-        (dict(rotary__mrope=lambda _: MRope((16, 8, 8), False)), "multimodal"),
-        (dict(rotary__positions=lambda r: r.positions[:2]), "dense rows"),
+        ({"rotary__mrope": lambda _: MRope((16, 8, 8), False)}, "multimodal"),
+        ({"rotary__positions": lambda r: r.positions[:2]}, "dense rows"),
         (
-            dict(rotary__positions=lambda r: torch.cat([r.positions, r.positions[:1]])),
+            {"rotary__positions": lambda r: torch.cat([r.positions, r.positions[:1]])},
             "dense rows",
         ),
-        (dict(rotary__positions=lambda r: r.positions.float()), "dense rows"),
-        (dict(rotary__cos_sin_cache=lambda r: r.cos_sin_cache.to(BF16)), "fp32 rows"),
-        (dict(rotary__cos_sin_cache=lambda _: cos_sin_cache(32)), "RoPE channels"),
-        (dict(rotary__cos_sin_cache=lambda _: cos_sin_cache(128)), "RoPE channels"),
+        ({"rotary__positions": lambda r: r.positions.float()}, "dense rows"),
+        ({"rotary__cos_sin_cache": lambda r: r.cos_sin_cache.to(BF16)}, "fp32 rows"),
+        ({"rotary__cos_sin_cache": lambda _: cos_sin_cache(32)}, "RoPE channels"),
+        ({"rotary__cos_sin_cache": lambda _: cos_sin_cache(128)}, "RoPE channels"),
         # Absorbed query width, then expanded keys and values.
-        (dict(query=lambda r: r["query"][..., 256:]), "kv_lora_rank"),
+        ({"query": lambda r: r["query"][..., 256:]}, "kv_lora_rank"),
         (
-            dict(query=lambda r: torch.cat([r["query"], r["query"][..., :128]], -1)),
+            {"query": lambda r: torch.cat([r["query"], r["query"][..., :128]], -1)},
             "kv_lora_rank",
         ),
         (_expanded(lambda n: n[..., :64], _same), "expanded k_nope"),
@@ -3297,7 +3306,7 @@ def test_relative_head_steps_fuse_with_an_mxfp8_kv_write(tokens, value_norm, con
     (want, *want_planes), (got, *got_planes) = results["composite"], results["triton"]
     assert bytes_equal(got.q, want.q)
     assert bytes_equal(got.rel_logits, want.rel_logits)
-    assert all(bytes_equal(a, b) for a, b in zip(got_planes, want_planes))
+    assert all(bytes_equal(a, b) for a, b in zip(got_planes, want_planes, strict=True))
 
 
 def test_relative_head_steps_select_the_fused_kernel_for_native_caches():
@@ -3404,7 +3413,7 @@ def test_relative_head_steps_fuse_the_kv_convolution(
     (want, *want_state), (got, *got_state) = results["composite"], results["triton"]
     assert bytes_equal(got.q, want.q)
     assert bytes_equal(got.rel_logits, want.rel_logits)
-    assert all(bytes_equal(a, b) for a, b in zip(got_state, want_state))
+    assert all(bytes_equal(a, b) for a, b in zip(got_state, want_state, strict=True))
     before = _kv_conv(
         tokens,
         requests,

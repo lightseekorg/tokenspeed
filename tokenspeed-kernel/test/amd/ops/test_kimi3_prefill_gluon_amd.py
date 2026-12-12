@@ -36,21 +36,21 @@ if not (is_cdna4() or is_cdna5()):
     )
 
 
-import tokenspeed_kernel.ops.residual as residual_ops  # noqa: E402
-from tokenspeed_kernel.ops.residual import (  # noqa: E402
+import tokenspeed_kernel.ops.residual as residual_ops
+from tokenspeed_kernel.ops.residual import (
     attn_res_fwd,
     attn_res_fwd_available,
 )
 
 if is_cdna4():
-    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.attn_res import (  # noqa: E402
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.attn_res import (
         attn_res_rmsnorm_gfx950,
     )
 
     # Launched as serving does outside startup.
     attn_res_rmsnorm_amd = functools.partial(attn_res_rmsnorm_gfx950, warmup=False)
 else:
-    from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.attn_res import (  # noqa: E402
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.attn_res import (
         attn_res_rmsnorm_gfx1250 as attn_res_rmsnorm_amd,
     )
 

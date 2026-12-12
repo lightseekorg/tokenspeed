@@ -1067,7 +1067,7 @@ def test_compact_kvp_pages_table_width():
 def test_virtual_slots_to_local_slot_count():
     from tokenspeed_kernel.ops.kvcache import triton_cache_placement as placement
 
-    geometry = dict(rows_per_page=128, virtual_block_count=40, degree=4, rank=1)
+    geometry = {"rows_per_page": 128, "virtual_block_count": 40, "degree": 4, "rank": 1}
 
     def run(count):
         # Null and foreign blocks, a block past the capacity, and -1 holes.
@@ -1217,7 +1217,7 @@ def test_mhc_hc4_coefficients_split_count():
         pre = torch.empty(tokens, 4, device=DEVICE)
         post = torch.empty(tokens, 4, device=DEVICE)
         comb = torch.empty(tokens, 16, device=DEVICE)
-        common = dict(hidden_size=hidden, rms_eps=1e-6, hc_eps=1e-5)
+        common = {"hidden_size": hidden, "rms_eps": 1e-6, "hc_eps": 1e-5}
         common.update(n_splits=n_splits, num_tokens=tokens)
         residual.mhc_pre_only_hc4(gemm_mul, gemm_sqrsum, scale, base, pre, **common)
         residual.mhc_post_comb_hc4(

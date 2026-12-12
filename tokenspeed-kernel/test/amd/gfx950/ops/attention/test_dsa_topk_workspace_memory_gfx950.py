@@ -94,22 +94,22 @@ def _kpool_problem(seq_lens: list[int], generator: torch.Generator) -> dict:
         table[request, :count] = order[used : used + count].to(torch.int32)
         used += count
     rows = len(seq_lens) * _Q_LEN
-    return dict(
-        q=torch.randn(rows, _HEADS, _DIM, device="cuda", generator=generator).to(
+    return {
+        "q": torch.randn(rows, _HEADS, _DIM, device="cuda", generator=generator).to(
             torch.bfloat16
         ),
-        plane=plane.view(num_pages, _PAGE, _DIM + 4),
-        weights=torch.randn(rows, _HEADS, device="cuda", generator=generator).to(
+        "plane": plane.view(num_pages, _PAGE, _DIM + 4),
+        "weights": torch.randn(rows, _HEADS, device="cuda", generator=generator).to(
             torch.bfloat16
         ),
-        seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
-        table=table,
-        max_seq_len=width * _KV_PAGE,
-        out=torch.empty(
+        "seq_lens": torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
+        "table": table,
+        "max_seq_len": width * _KV_PAGE,
+        "out": torch.empty(
             rows, _TOPK_POOLS * _POOL + _POOL - 1, dtype=torch.int32, device="cuda"
         ),
-        lens_out=torch.empty(rows, dtype=torch.int32, device="cuda"),
-    )
+        "lens_out": torch.empty(rows, dtype=torch.int32, device="cuda"),
+    }
 
 
 def _check_topk_workspace_placement() -> None:
@@ -188,11 +188,12 @@ def _check_topk_workspace_placement() -> None:
     # graph's pool; the stream's later eager launches must not reuse it.
     first_stream = torch.cuda.Stream()
     first_stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(first_stream):
-        with workspace.capture_session(first_graph), torch.cuda.graph(
-            first_graph, stream=first_stream
-        ):
-            select(decode)
+    with (
+        torch.cuda.stream(first_stream),
+        workspace.capture_session(first_graph),
+        torch.cuda.graph(first_graph, stream=first_stream),
+    ):
+        select(decode)
     torch.cuda.current_stream().wait_stream(first_stream)
     decode["out"].zero_()
     first_graph.replay()

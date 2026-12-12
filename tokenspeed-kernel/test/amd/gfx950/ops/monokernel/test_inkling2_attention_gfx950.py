@@ -36,32 +36,30 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import fill, payloads, words  # noqa: E402
-from tokenspeed_kernel.ops.attention.rmha import (  # noqa: E402
+from monokernel_testing import fill, payloads, words
+from tokenspeed_kernel.ops.attention.rmha import (
     rel_mha_decode_with_kvcache,
 )
-from tokenspeed_kernel.ops.attention.rmha.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.rmha.triton import (
     _decode_split_count,
     _rel_mha_decode_fwd,
 )
-from tokenspeed_kernel.ops.moe._triton.block_scaled import (  # noqa: E402
+from tokenspeed_kernel.ops.moe._triton.block_scaled import (
     _routed_quantized_input,
     triton_block_scaled_topk,
 )
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (
     attention,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
-    plan as ip,
-)
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import plan as ip
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (
     quant,
     route,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Plan,
     Stage,
     launch_tag,
@@ -146,7 +144,10 @@ def _attention_reference(dims, q, keys, values, rel, gate, sink, L):
         :, None
     ]
     lse_all = top + torch.log(w.sum(0))
-    sg = lambda x: 1 / (1 + torch.exp(-x))  # noqa: E731
+
+    def sg(x):
+        return 1 / (1 + torch.exp(-x))
+
     gated = (out * sg(gate.view(hq, 128).double())) * sg(lse_all - sink.double())[
         :, None
     ]
@@ -672,21 +673,21 @@ def _full_case(dims, firsts, chain, seed):
         k_cache[launch, own % SERVED_PAGE] = kv[i * chain : (i + 1) * chain, 0]
         v_cache[launch, own % SERVED_PAGE] = kv[i * chain : (i + 1) * chain, 1]
     positions = [firsts[r // chain] + r % chain for r in range(rows)]
-    return dict(
-        rows=rows,
-        pages=pages,
-        table=table,
-        k_cache=k_cache,
-        v_cache=v_cache,
-        mk_k=mk_k,
-        mk_v=mk_v,
-        q=q,
-        rel=rel,
-        qkvr=qkvr,
-        kv=kv,
-        positions=positions,
-        totals=totals,
-    )
+    return {
+        "rows": rows,
+        "pages": pages,
+        "table": table,
+        "k_cache": k_cache,
+        "v_cache": v_cache,
+        "mk_k": mk_k,
+        "mk_v": mk_v,
+        "q": q,
+        "rel": rel,
+        "qkvr": qkvr,
+        "kv": kv,
+        "positions": positions,
+        "totals": totals,
+    }
 
 
 def _full_launch(case, chain, plan, scratch, tag, shared):

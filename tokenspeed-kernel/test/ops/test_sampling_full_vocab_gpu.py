@@ -363,13 +363,13 @@ def test_active_mask_handles_stops_padding_and_tree_aliases(tree, strided):
         # Unaccepted identity rows alias node 4, which is on the accepted path.
         local = torch.tensor([0, 4, 2, 3, 4, 5, 6, 7], device="cuda")
         path = (local + torch.arange(4, device="cuda")[:, None] * width).flatten()
-    kwargs = dict(
-        num_prefill_outputs=prefill,
-        num_extends=extends,
-        decode_width=width,
-        padding_index=99,
-        prediction_rows=path,
-    )
+    kwargs = {
+        "num_prefill_outputs": prefill,
+        "num_extends": extends,
+        "decode_width": width,
+        "padding_index": 99,
+        "prediction_rows": path,
+    }
     if strided:
         lengths = torch.stack((torch.zeros_like(lengths), lengths), dim=-1).flatten()[
             1::2

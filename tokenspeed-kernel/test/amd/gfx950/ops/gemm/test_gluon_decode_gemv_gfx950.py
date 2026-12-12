@@ -27,7 +27,7 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (
     _select_mv,
     _use_mv,
     mm,
@@ -35,15 +35,15 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     mv_weightless_rmsnorm_gated_sigmoid,
     mv_weightless_rmsnorm_gated_sigmoid_supported,
 )
-from tokenspeed_kernel.ops.layernorm import (  # noqa: E402
+from tokenspeed_kernel.ops.layernorm import (
     weightless_rmsnorm_gated_sigmoid,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.decode_gemv import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.decode_gemv import (
     _PREFERRED_SHAPES,
     _ROWS_CONFIGS,
     gluon_rowcta_bf16_gemv_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
     gluon_mm_a16w16_medium_gfx950,
 )
 

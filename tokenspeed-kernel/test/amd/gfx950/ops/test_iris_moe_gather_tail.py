@@ -442,9 +442,9 @@ def _check_gather_tail(
             if mix == "bank"
             else attention_mix(rows) if mix else None
         )
-        for rows, mix in zip(layer_rows, mixing)
+        for rows, mix in zip(layer_rows, mixing, strict=True)
     ]
-    for rows, mix in zip(layer_rows, layer_mixes):
+    for rows, mix in zip(layer_rows, layer_mixes, strict=True):
         routed, shared = reduce(rows, 200 + rows)
         gathered(routed, shared, torch.zeros_like(shared), mix)
     prefixes = [

@@ -42,15 +42,15 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel_amd.ops.gfx950.attention.mha.decode import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.mha.decode import (
     launch_gluon_mha_decode_balanced_gfx950,
     launch_gluon_mha_decode_gfx950,
     launch_gluon_mha_decode_schedule_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.mha.extend import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.mha.extend import (
     launch_gluon_mha_extend_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (
     launch_gluon_mha_prefill_gfx950,
 )
 

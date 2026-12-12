@@ -57,7 +57,7 @@ def _compile_allgather_columns(arch_name, world_size, input_published):
     subgroup_size = triton.backends.amd.compiler.HIPOptions(arch=arch_name).warp_size
     fn = ag.iris_pull_allgather_columns
     pointers = ("input_ptr", "input_sym_ptr", "output_ptr", "ready_flags")
-    signature = {name: "*bf16" for name in pointers[:3]}
+    signature = dict.fromkeys(pointers[:3], "*bf16")
     signature.update({"ready_flags": "*i32", "heaps": ("i64",) * 8})
     signature["LOCAL_WORDS"] = "i32"
     constexprs = {
@@ -72,7 +72,7 @@ def _compile_allgather_columns(arch_name, world_size, input_published):
         "PEER_PAYLOAD_LOAD_CACHE": policy.peer_payload_load,
         "PEER_SIGNAL_STORE_CACHE": policy.peer_signal_store,
     }
-    signature.update({name: "constexpr" for name in constexprs})
+    signature.update(dict.fromkeys(constexprs, "constexpr"))
     attrs = {
         (index,): [["tt.divisibility", 16]]
         for index, name in enumerate(fn.arg_names)
@@ -211,7 +211,7 @@ def test_iris_pull_twoshot_stores_reach_l2_before_release(exit_barrier):
     policy = iris_arch_policy(ArchVersion(9, 5))
     fn = iris_pull_twoshot
     pointers = ("input_sym_ptr", "scratch_sym_ptr", "output_ptr", "ready_flags")
-    signature = {name: "*bf16" for name in pointers[:3]}
+    signature = dict.fromkeys(pointers[:3], "*bf16")
     signature["ready_flags"] = "*i32"
     signature.update({f"heap_base_{peer}": "i64" for peer in range(8)})
     signature.update({"PARTITION_WORDS": "i32", "NUM_PROGRAMS": "i32"})
@@ -234,7 +234,7 @@ def test_iris_pull_twoshot_stores_reach_l2_before_release(exit_barrier):
         "HIDDEN_WORDS": 0,
         "HC_POST": False,
     }
-    signature.update({name: "constexpr" for name in constexprs})
+    signature.update(dict.fromkeys(constexprs, "constexpr"))
     attrs = {
         (index,): [["tt.divisibility", 16]]
         for index, name in enumerate(fn.arg_names)
@@ -279,7 +279,7 @@ def test_iris_allgather_rmsnorm_mxfp4_stores_reach_l2_before_release():
     from utils import vmcnt_zero_before_barrier
 
     pointers = ("local_input", "symmetric_input", "weight", "ready_flags")
-    signature = {name: "*bf16" for name in pointers[:3]}
+    signature = dict.fromkeys(pointers[:3], "*bf16")
     signature.update(packed_output="*u8", scale_output="*u8", ready_flags="*i32")
     signature.update(heaps=("i64",) * 4)
     signature.update(scale_stride_linear="i32", scale_stride_mblock="i32")
@@ -294,7 +294,7 @@ def test_iris_allgather_rmsnorm_mxfp4_stores_reach_l2_before_release():
         "num_warps": 8,
         "WAIT_STORES": iris_arch_policy(ArchVersion(9, 5)).wait_stores,
     }
-    signature.update({name: "constexpr" for name in constexprs})
+    signature.update(dict.fromkeys(constexprs, "constexpr"))
     signature = {name: signature[name] for name in fn.arg_names}
     attrs = {
         (index,): [["tt.divisibility", 16]]
@@ -332,7 +332,7 @@ def test_iris_lamport_codegen_gfx1250(world_size, tmp_path):
     signature = {
         name: "*i32" if name == "epochs" else "*bf16" for name in fn.arg_names[:4]
     }
-    signature.update({name: "i64" for name in fn.arg_names[4:12]})
+    signature.update(dict.fromkeys(fn.arg_names[4:12], "i64"))
     signature["TOTAL_ELEMENTS"] = "i32"
     source = gluon._runtime.GluonASTSource(
         fn,

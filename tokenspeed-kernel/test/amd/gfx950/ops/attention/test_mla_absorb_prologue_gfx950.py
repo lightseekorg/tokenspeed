@@ -32,20 +32,20 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("the absorbing MLA write is gfx950's", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.mla import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.mla import (
     mla_absorb_prologue,
     mla_absorb_prologue_folds,
 )
-from tokenspeed_kernel.ops.attention.mla._triton.absorb_prologue import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.mla._triton.absorb_prologue import (
     _mla_absorb_rope_set_kv_buffer_kernel,
 )
-from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg  # noqa: E402
-from tokenspeed_kernel.ops.embedding.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
+from tokenspeed_kernel.ops.embedding.triton import (
     _mla_rope_set_kv_buffer_kernel,
     apply_rope_mla_set_kv_buffer_triton,
     mla_rope_set_kv_buffer_args,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.heads import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.heads import (
     gluon_bmm_a16w16_heads_gfx950,
 )
 

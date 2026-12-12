@@ -30,7 +30,7 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (
     launch_gluon_mha_prefill_gfx950,
 )
 
@@ -52,7 +52,7 @@ def test_requests_past_one_round_of_batch_slots():
     poisoned[: requests + 1] = torch.tensor(cu, dtype=torch.int32)
     poisoned[requests + 1] = cu[9] + 1
     out = launch_gluon_mha_prefill_gfx950(q, k, v, poisoned[: requests + 1], cu, length)
-    for start, end in zip(cu, cu[1:]):
+    for start, end in zip(cu, cu[1:], strict=False):
         expected, _ = torch_dense_attention(
             q[start:end],
             k[start:end],

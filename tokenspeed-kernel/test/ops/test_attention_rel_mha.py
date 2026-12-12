@@ -193,7 +193,7 @@ def test_rel_mha_extend_with_kvcache(
         output_dtype=None,
     )
 
-    for i, (ql, _) in enumerate(zip(q_lens, kv_lens)):
+    for i, (ql, _) in enumerate(zip(q_lens, kv_lens, strict=True)):
         s = int(cu_q[i].item())
         ref = torch_rel_attention(
             q[s : s + ql],
@@ -296,14 +296,14 @@ def test_mha_ops_interface_has_no_rel_args(device: str, require) -> None:
         cu_cpu.append(cu_cpu[-1] + length)
     cu = torch.tensor(cu_cpu, device=device, dtype=torch.int32)
 
-    common = dict(
-        q=q,
-        k=k,
-        v=v,
-        cu_seqlens=cu,
-        cu_seqlens_cpu=cu_cpu,
-        max_seqlen=max(q_lens),
-    )
+    common = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "cu_seqlens": cu,
+        "cu_seqlens_cpu": cu_cpu,
+        "max_seqlen": max(q_lens),
+    }
     out = mha_prefill(**common)
     assert out.shape == q.shape
     assert not torch.isnan(out).any()
@@ -372,7 +372,7 @@ def test_triton_rel_mha_prefill_lse(
         solution="triton",
         output_dtype=None,
     )
-    for s, e in zip(cu.tolist()[:-1], cu.tolist()[1:]):
+    for s, e in zip(cu.tolist()[:-1], cu.tolist()[1:], strict=True):
         args = (q[s:e], k[s:e], rel_logits[s:e], rel_extent, window_left, scale)
         ref_lse = rel_attention_logits(*args).logsumexp(-1).transpose(0, 1)
         torch.testing.assert_close(lse[s:e], ref_lse, atol=1e-4, rtol=1e-4)
@@ -411,7 +411,7 @@ def test_triton_rel_mha_extend_lse_ignores_page_padding(device: str, require) ->
         solution="triton",
         output_dtype=None,
     )
-    for i, (s, e) in enumerate(zip(cu.tolist()[:-1], cu.tolist()[1:])):
+    for i, (s, e) in enumerate(zip(cu.tolist()[:-1], cu.tolist()[1:], strict=True)):
         args = (rel_logits[s:e], rel_extent, window_left, scale)
         ref_lse = (
             rel_attention_logits(q[s:e], ks[i], *args).logsumexp(-1).transpose(0, 1)
@@ -431,29 +431,29 @@ def test_triton_fp32_output_and_natural_lse(device: str, require, mode: str) -> 
     q = torch.randn(1, NUM_Q_HEADS, HEAD_DIM, dtype=DTYPE, device=device) * 0.5
     relative = torch.randn(1, NUM_Q_HEADS, 8, dtype=DTYPE, device=device) * 0.25
     cu = cu_seqlens([1], device)
-    options = dict(
-        window_left=-1,
-        softmax_scale=HEAD_DIM**-0.5,
-        output_dtype=torch.float32,
-        return_lse=True,
-        solution="triton",
-    )
+    options = {
+        "window_left": -1,
+        "softmax_scale": HEAD_DIM**-0.5,
+        "output_dtype": torch.float32,
+        "return_lse": True,
+        "solution": "triton",
+    }
     if mode == "prefill":
         k, v = keys[0][-1:], values[0][-1:]
         output, lse = rel_mha_prefill(q, k, v, relative, cu, [0, 1], 1, **options)
     else:
         k, v = keys[0], values[0]
-        cached = dict(
-            q=q,
-            k_cache=k_cache,
-            v_cache=v_cache,
-            page_table=table,
-            cache_seqlens=torch.tensor([9], device=device, dtype=torch.int32),
-            max_seqlen_k=9,
-            rel_logits=relative,
-            cu_seqlens_q=cu,
-            max_seqlen_q=1,
-        )
+        cached = {
+            "q": q,
+            "k_cache": k_cache,
+            "v_cache": v_cache,
+            "page_table": table,
+            "cache_seqlens": torch.tensor([9], device=device, dtype=torch.int32),
+            "max_seqlen_k": 9,
+            "rel_logits": relative,
+            "cu_seqlens_q": cu,
+            "max_seqlen_q": 1,
+        }
         if mode == "extend":
             output, lse = rel_mha_extend_with_kvcache(
                 **cached, cu_seqlens_kv=cu_seqlens([9], device), **options
@@ -615,7 +615,7 @@ def test_head_norms_match_the_separate_clips_and_norm_bitwise(
         ),
         triton_l2_clip(rel, 8.0, 1e-6, rel_scale, tau),
     )
-    for got, want in zip(actual, expected):
+    for got, want in zip(actual, expected, strict=True):
         assert torch.equal(got, want)
 
 
@@ -639,17 +639,17 @@ def test_head_norms_project_relative_heads_like_the_matmul(token_scale, tokens):
         if token_scale
         else None
     )
-    norms = dict(
-        q_scale=None,
-        k_scale=None,
-        rel_scale=rel_scale,
-        output_scale=tau,
-        q_threshold=22.6,
-        k_threshold=22.6,
-        rel_threshold=8.0,
-        clip_eps=1e-6,
-        value_norm_eps=1e-6,
-    )
+    norms = {
+        "q_scale": None,
+        "k_scale": None,
+        "rel_scale": rel_scale,
+        "output_scale": tau,
+        "q_threshold": 22.6,
+        "k_threshold": 22.6,
+        "rel_threshold": 8.0,
+        "clip_eps": 1e-6,
+        "value_norm_eps": 1e-6,
+    }
     q, kv = q.bfloat16(), kv.bfloat16()
     *heads, logits = rel_mha_head_norms(
         q, kv, kv, rel, rel_projection=projection, **norms
@@ -660,7 +660,7 @@ def test_head_norms_project_relative_heads_like_the_matmul(token_scale, tokens):
     assert torch.equal(clipped, triton_l2_clip(rel, 8.0, 1e-6, rel_scale, tau))
     assert logits.shape == (tokens, q_heads, extent)
     assert torch.equal(logits, torch.matmul(clipped, projection))
-    for got, want in zip(heads, plain_heads):
+    for got, want in zip(heads, plain_heads, strict=True):
         assert torch.equal(got, want)
 
 
@@ -672,7 +672,7 @@ def test_head_epilogues_do_not_recompile_across_token_counts():
         q = torch.randn((tokens, 12, 128), device="cuda").bfloat16()
         k = torch.randn((tokens, 2, 128), device="cuda").bfloat16()
         rel = torch.randn((tokens, 12, 16), device="cuda").bfloat16()
-        norms = dict(q_threshold=8.0, k_threshold=8.0, rel_threshold=8.0)
+        norms = {"q_threshold": 8.0, "k_threshold": 8.0, "rel_threshold": 8.0}
         rel_mha_head_norms(
             q,
             k,

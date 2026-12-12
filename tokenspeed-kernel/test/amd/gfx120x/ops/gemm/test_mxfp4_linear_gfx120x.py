@@ -27,25 +27,25 @@ from utils import assert_no_triton_compile, is_rdna4
 if not is_rdna4():
     pytest.skip("AMD RDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.numerics.torch.quantization import (  # noqa: E402
+from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_mxfp4,
 )
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (
     mxfp4_linear,
     mxfp4_swiglu_linear,
     prepare_mxfp4_linear,
 )
-from tokenspeed_kernel.ops.gemm._triton.mxfp4 import triton_mm_mxfp4  # noqa: E402
-from tokenspeed_kernel.ops.gemm.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm._triton.mxfp4 import triton_mm_mxfp4
+from tokenspeed_kernel.ops.gemm.triton import (
     triton_mxfp4_linear,
     triton_mxfp4_swiglu_linear,
 )
-from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize
+from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (
     gluon_mm_mxfp4_decode_gfx120x,
     gluon_mm_mxfp4_decode_quantize_gfx120x,
 )
-from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (
     launch_gluon_mm_mxfp4_decode_gfx120x as mxfp4_decode,
 )
 

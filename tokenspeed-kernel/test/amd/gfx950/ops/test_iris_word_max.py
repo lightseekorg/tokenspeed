@@ -141,7 +141,9 @@ def _check_word_max(rank, world_size, device):
     def check(outputs, step, in_place_expected):
         reduced_other = outputs.pop(len(rows_sequence))
         assert torch.all(reduced_other == world_size * (world_size + 1) / 2)
-        for got, want in zip(outputs, expected(step) + [in_place_expected]):
+        for got, want in zip(
+            outputs, expected(step) + [in_place_expected], strict=True
+        ):
             assert torch.equal(got, want)
 
     check(sequence(), 0, expected(0)[2])
@@ -152,7 +154,7 @@ def _check_word_max(rank, world_size, device):
     with torch.cuda.graph(graph):
         outputs = sequence()
     for step in range(1, 5):
-        for w, fresh in zip(words, inputs(step)):
+        for w, fresh in zip(words, inputs(step), strict=True):
             w.copy_(fresh)
         in_place.copy_(words[2])
         # A late rank finds its peers' pushes already waiting, and its own

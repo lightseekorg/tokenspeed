@@ -38,49 +38,49 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import words  # noqa: E402
-from tokenspeed_kernel.benchmark.muse_spark_monokernel_gluon import (  # noqa: E402
+from monokernel_testing import words
+from tokenspeed_kernel.benchmark.muse_spark_monokernel_gluon import (
     _MoEWeights,
 )
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel.ops.communication.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.communication.triton import (
     rank_ordered_fold,
 )
-from tokenspeed_kernel.ops.quantization import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization import (
     quantize_fp8,
     silu_and_mul_quantize_fp8_group32,
 )
-from tokenspeed_kernel.ops.residual import (  # noqa: E402
+from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre,
     mhc_mixes,
     mhc_post,
 )
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe import (
     launch_gluon_router_sqrt_softplus_topk_gemv_gfx950,
     launch_gluon_sqrt_softplus_topk_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
     gluon_mxfp_precomputed_mxfp4_fused_moe,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
     _extract_gluon_raw_s,
     _extract_gluon_raw_w,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (
     preprocess_gluon_mxfp4_gfx950_moe_weights,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     layer,
     moe_input,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     FLASH_TP4,
 )
 
@@ -89,7 +89,7 @@ STEP = 21
 LAUNCHES = 2
 EXPERTS = 384
 H = FLASH_TP4.hidden
-I = FLASH_TP4.inter
+INTER = FLASH_TP4.inter
 # (rows, chain, same, tail): with same, every row is row 0, so its experts take
 # more picks than one up unit holds; with tail, the launch ends with the next
 # layer's attention boundary instead of the MoE output.
@@ -110,11 +110,11 @@ def _experts(rank, device):
     """Rank ``rank``'s routed expert shards through the regular gfx950
     preprocessing (the module the regular MoE reads)."""
     g = torch.Generator(device).manual_seed(500 + rank)
-    kw = dict(dtype=torch.uint8, generator=g, device=device)
-    w13 = torch.randint(0, 256, (EXPERTS, 2 * I, H // 2), **kw)
-    s13 = torch.randint(120, 125, (EXPERTS, 2 * I, H // 32), **kw)
-    w2 = torch.randint(0, 256, (EXPERTS, H, I // 2), **kw)
-    s2 = torch.randint(118, 123, (EXPERTS, H, I // 32), **kw)
+    kw = {"dtype": torch.uint8, "generator": g, "device": device}
+    w13 = torch.randint(0, 256, (EXPERTS, 2 * INTER, H // 2), **kw)
+    s13 = torch.randint(120, 125, (EXPERTS, 2 * INTER, H // 32), **kw)
+    w2 = torch.randint(0, 256, (EXPERTS, H, INTER // 2), **kw)
+    s2 = torch.randint(118, 123, (EXPERTS, H, INTER // 32), **kw)
     module = _MoEWeights(w13, s13, w2, s2)
     preprocess_gluon_mxfp4_gfx950_moe_weights({}, module)
     return module
@@ -144,7 +144,7 @@ def _expert_ops(module, x_out):
 
 def _shared(rank, device):
     g = torch.Generator(device).manual_seed(900 + rank)
-    kw = dict(dtype=torch.uint8, generator=g, device=device)
+    kw = {"dtype": torch.uint8, "generator": g, "device": device}
 
     def e4m3(shape):
         codes = torch.randint(0, 126, shape, **kw) | (
@@ -153,7 +153,7 @@ def _shared(rank, device):
         scales = torch.randint(118, 124, (*shape[:-1], shape[-1] // 32), **kw)
         return codes.view(torch.float8_e4m3fn), scales
 
-    return (*e4m3((2 * I, H)), *e4m3((H, I)))
+    return (*e4m3((2 * INTER, H)), *e4m3((H, INTER)))
 
 
 def _rows(t, same):
@@ -610,7 +610,9 @@ def _engram_worker(rank, port, rows):
         hashes.copy_((hashes + 17) % total)
         _, off = launch(eplan, torch.zeros(rows, dtype=torch.bool, device=device))
         hashes.copy_(keep)
-        for got, want in zip(off[:1] + off[4:7], plain_tail[:1] + plain_tail[4:7]):
+        for got, want in zip(
+            off[:1] + off[4:7], plain_tail[:1] + plain_tail[4:7], strict=True
+        ):
             assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
         on = torch.ones(rows, dtype=torch.bool, device=device)
         on[rows // 2] = False
@@ -645,6 +647,7 @@ def _engram_worker(rank, port, rows):
             tail[1:4],
             mhc_mixes(res2, fn, scale, base, layer.RMS_EPS, layer.HC_EPS, 20),
             ((1e-5, 1e-6), (1e-5, 1e-6), (1e-4, 1e-5)),
+            strict=True,
         ):
             torch.testing.assert_close(got, want, rtol=tol[0], atol=tol[1])
         want_x = mhc_apply_pre(

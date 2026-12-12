@@ -112,7 +112,7 @@ def test_gluon_raw_visibility_matches_preclamped_inputs(
         raw = torch.empty(rows * 2, dtype=raw.dtype, device=raw.device)[::2].copy_(raw)
     expected = _run(fixture, raw.clamp(0, 128), reindex, make_blocks)
     actual = _run(fixture, raw, reindex, make_blocks)
-    for got, want in zip(actual, expected):
+    for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
@@ -157,7 +157,7 @@ def test_visibility_replay_refresh_and_no_capacity_specialization():
         visible.fill_(value)
         expected = _run(fixture, visible.clamp(0, 128), False, True)
         graph.replay()
-        for got, want in zip(actual, expected):
+        for got, want in zip(actual, expected, strict=True):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
     logits = torch.randn(12, 128, device="cuda")
     out = torch.empty(12, 4, dtype=torch.int32, device="cuda")

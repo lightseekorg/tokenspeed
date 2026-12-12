@@ -797,9 +797,13 @@ def test_planned_index_candidate_pages_reach_only_declaring_leaves(
             torch.zeros((rows,), dtype=torch.int32),
             torch.full((rows,), 100, dtype=torch.int32),
         )
-        kwargs = dict(
-            page_size=64, topk=4, softmax_scale=1.0, initial_tokens=0, local_tokens=0
-        )
+        kwargs = {
+            "page_size": 64,
+            "topk": 4,
+            "softmax_scale": 1.0,
+            "initial_tokens": 0,
+            "local_tokens": 0,
+        }
         plan = dsa_pkg.plan_dsa_index_candidates
         assert (
             plan(*inputs, page_size=64, solution="silent", logits_dtype=torch.float32)
@@ -866,7 +870,7 @@ def row_mirror_leaves(fresh_registry, h100_platform):
             if candidate_lens_cpu is None
             else starts + candidate_lens_cpu
         )
-        for token, (start, end) in enumerate(zip(starts, ends)):
+        for token, (start, end) in enumerate(zip(starts, ends, strict=True)):
             start, end = int(start), int(end)
             logits = (q[token] @ keys[start:end].T).relu()
             logits = (logits * kwargs["weights"][token, :, None]).sum(0)
@@ -964,7 +968,7 @@ def test_row_mirror_preserves_scoring(row_mirror_leaves, dispatch, empty, dtype)
     expected = _run_row_mirror(empty=empty, solution="without_mirror")
     actual = _run_row_mirror(empty=empty, row_starts_cpu=starts, **extra)
     assert row_mirror_leaves[-1][0] is starts
-    for result, reference in zip(actual, expected):
+    for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference)
     if not empty:
         assert actual[0].tolist() == [[2, 1], [6, 5]]

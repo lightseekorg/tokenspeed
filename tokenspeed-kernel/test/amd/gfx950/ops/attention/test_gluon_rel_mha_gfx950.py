@@ -36,7 +36,7 @@ from utils import is_cdna4, move_pages_past_int32
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.rmha import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.rmha import (
     rel_mha_decode_with_kvcache,
     rel_mha_extend_with_kvcache,
 )

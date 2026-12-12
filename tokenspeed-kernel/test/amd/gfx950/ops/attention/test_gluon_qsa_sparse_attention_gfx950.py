@@ -32,8 +32,8 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-import tokenspeed_kernel.ops.attention.qsa  # noqa: E402,F401
-from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (  # noqa: E402
+import tokenspeed_kernel.ops.attention.qsa  # noqa: F401
+from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (
     gluon_qsa_sparse_attention_gfx950,
     gluon_qsa_sparse_attention_merge_gfx950,
     launch_gluon_qsa_sparse_attention_gfx950,

@@ -130,7 +130,6 @@ def test_dot_path_matches_reduction_within_tiling_spread(rows) -> None:
 
 def test_dot_tiling_never_returns_a_tile_tl_dot_cannot_serve() -> None:
     """tl.dot needs 16 rows; the dot tiling must never propose fewer."""
-    device = torch.device("cuda")
     for rows in (16, 32, 64, 128, 512, 1024):
         block_t, block_k = _gate_tiling_dot(rows, HEAD_DIM)
         assert block_t >= 16, f"rows={rows} produced BT={block_t}"

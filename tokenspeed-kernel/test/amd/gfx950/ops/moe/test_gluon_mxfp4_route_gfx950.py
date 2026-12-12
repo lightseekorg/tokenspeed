@@ -27,7 +27,7 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import routing  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import routing
 
 DEVICE = "cuda"
 

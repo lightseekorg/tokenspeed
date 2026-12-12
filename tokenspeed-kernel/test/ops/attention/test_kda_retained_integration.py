@@ -169,6 +169,7 @@ def test_materialize_shared_source_and_reset_private_lengths(layout):
             ring,
         ),
         before,
+        strict=True,
     ):
         torch.testing.assert_close(value, original, atol=0, rtol=0)
     state = retained_slot_state(history)
@@ -267,7 +268,9 @@ def _launch_fold(
         group_starts=vector(group_starts),
         pages=vector(pages),
         record_slots=vector(record_slots),
-        max_group_rows=max(b - a for a, b in zip(group_starts, group_starts[1:])),
+        max_group_rows=max(
+            b - a for a, b in zip(group_starts, group_starts[1:], strict=False)
+        ),
         record_slot_count=slots,
         retained_correction=records[0],
         retained_key=records[1],
@@ -287,29 +290,31 @@ def _fold_page_args(
 ):
     """One-layer batched fold of history's slots into pages of a v-major state."""
     _, heads, capacity, dim = history.key.shape
-    return dict(
-        descriptors=_fold_descriptors(
+    return {
+        "descriptors": _fold_descriptors(
             [state],
             qkv_rings=None if qkv_ring is None else [qkv_ring],
             convs=None if conv is None else [conv],
         ),
-        group_indices=torch.zeros(1, dtype=torch.int32, device="cuda"),
-        group_starts=torch.tensor([0, pages.numel()], dtype=torch.int32, device="cuda"),
-        pages=pages,
-        record_slots=history.record_slots,
-        max_group_rows=pages.numel(),
-        record_slot_count=history.length.shape[0],
-        retained_correction=history.correction.unsqueeze(1),
-        retained_key=history.key.unsqueeze(1),
-        retained_decay=history.decay.unsqueeze(1),
-        retained_slot_state=retained_slot_state(history),
-        draft_token_num=draft_token_num,
-        history_capacity=capacity,
-        num_heads=heads,
-        head_dim=dim,
-        conv_state_dtype=torch.bfloat16 if conv is None else conv.dtype,
-        recurrent_state_dtype=state.dtype,
-    )
+        "group_indices": torch.zeros(1, dtype=torch.int32, device="cuda"),
+        "group_starts": torch.tensor(
+            [0, pages.numel()], dtype=torch.int32, device="cuda"
+        ),
+        "pages": pages,
+        "record_slots": history.record_slots,
+        "max_group_rows": pages.numel(),
+        "record_slot_count": history.length.shape[0],
+        "retained_correction": history.correction.unsqueeze(1),
+        "retained_key": history.key.unsqueeze(1),
+        "retained_decay": history.decay.unsqueeze(1),
+        "retained_slot_state": retained_slot_state(history),
+        "draft_token_num": draft_token_num,
+        "history_capacity": capacity,
+        "num_heads": heads,
+        "head_dim": dim,
+        "conv_state_dtype": torch.bfloat16 if conv is None else conv.dtype,
+        "recurrent_state_dtype": state.dtype,
+    }
 
 
 def test_materialize_private_pages_uses_request_slots_and_keeps_counts():
@@ -555,33 +560,33 @@ def _commit_case(
         states.append(state)
         expected_convs.append(expected_conv)
         expected_states.append(expected_state.to(state_dtype))
-    kwargs = dict(
-        descriptors=torch.tensor(descriptors, device="cuda", dtype=torch.uint64),
-        group_indices=groups,
-        read_indices=reads,
-        write_indices=writes,
-        accepted_length=accepted,
-        query_start_loc=starts,
-        record_slots=record_slots,
-        record_slot_count=4,
-        retained_correction=records[0],
-        retained_key=records[1],
-        retained_decay=records[2],
-        retained_slot_state=replay,
-        prepared_round_state=snapshot_rows,
+    kwargs = {
+        "descriptors": torch.tensor(descriptors, device="cuda", dtype=torch.uint64),
+        "group_indices": groups,
+        "read_indices": reads,
+        "write_indices": writes,
+        "accepted_length": accepted,
+        "query_start_loc": starts,
+        "record_slots": record_slots,
+        "record_slot_count": 4,
+        "retained_correction": records[0],
+        "retained_key": records[1],
+        "retained_decay": records[2],
+        "retained_slot_state": replay,
+        "prepared_round_state": snapshot_rows,
         # Serving passes the rows' request-pool rows, a contiguous INT32 vector.
-        request_slots=torch.tensor(
+        "request_slots": torch.tensor(
             request_slots, device="cuda", dtype=request_slot_dtype
         ),
-        request_stopped=request_stopped,
-        draft_token_num=window,
-        history_capacity=capacity,
-        num_heads=heads,
-        head_dim=dim,
-        conv_width=4,
-        conv_state_dtype=torch.float32,
-        recurrent_state_dtype=state_dtype,
-    )
+        "request_stopped": request_stopped,
+        "draft_token_num": window,
+        "history_capacity": capacity,
+        "num_heads": heads,
+        "head_dim": dim,
+        "conv_width": 4,
+        "conv_state_dtype": torch.float32,
+        "recurrent_state_dtype": state_dtype,
+    }
     expected = (expected_convs, expected_replay, expected_states)
     return kwargs, originals, (convs, replay, states), expected
 
@@ -673,7 +678,9 @@ def test_batched_retained_commit_packed_groups_and_padding(window, padded):
     _resolve_commit()(**args)
     # No request ended, so the rings keep every request's window and no layer
     # writes a page.
-    for value, expected_value, before in zip(actual[0], expected[0], convs_before):
+    for value, expected_value, before in zip(
+        actual[0], expected[0], convs_before, strict=True
+    ):
         torch.testing.assert_close(value, expected_value, atol=0, rtol=0)
         torch.testing.assert_close(value, before, atol=0, rtol=0)
     # One count per request: the records its verify read plus its acceptance,
@@ -682,7 +689,7 @@ def test_batched_retained_commit_packed_groups_and_padding(window, padded):
     torch.testing.assert_close(actual[1], expected[1], atol=0, rtol=0)
     assert actual[1][:, 0].tolist() == [2 + window, 3, 7, 2 + max(1, window - 1)]
     # Without an ended request the commit writes no dense state.
-    for state, before in zip(actual[2], states_before):
+    for state, before in zip(actual[2], states_before, strict=True):
         torch.testing.assert_close(state, before, atol=0, rtol=0)
 
 
@@ -722,15 +729,15 @@ def test_batched_retained_commit_folds_ended_requests(
     assert len(launched) == 1 and "retained_batched_commit" in launched[0]
     convs, length, states = actual
     expected_convs, expected_length, expected_states = expected
-    for conv, expected_conv in zip(convs, expected_convs):
+    for conv, expected_conv in zip(convs, expected_convs, strict=True):
         torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
     torch.testing.assert_close(length, expected_length, atol=0, rtol=0)
     tolerance = (
-        dict(atol=2e-6, rtol=2e-6)
+        {"atol": 2e-6, "rtol": 2e-6}
         if state_dtype == torch.float32
-        else dict(atol=1e-5, rtol=8e-3)
+        else {"atol": 1e-5, "rtol": 8e-3}
     )
-    for state, expected_state in zip(states, expected_states):
+    for state, expected_state in zip(states, expected_states, strict=True):
         torch.testing.assert_close(state, expected_state, **tolerance)
 
 
@@ -765,7 +772,7 @@ def test_batched_retained_commit_cutedsl_multichunk_groups_and_capacity(
     reads = torch.full((group_count, batch), -1, device="cuda", dtype=torch.int32)
     writes = torch.full((group_count, batch), -1, device="cuda", dtype=torch.int32)
     # _commit_case maps layers (0, 1, 2) to original groups (1, 0, 1).
-    for orig_g, new_g in zip((1, 0, 1), listed_groups):
+    for orig_g, new_g in zip((1, 0, 1), listed_groups, strict=True):
         for src_r, dst_r in ((0, row_c0), (1, row_c1_end)):
             reads[new_g, dst_r] = orig_reads[orig_g, src_r]
             writes[new_g, dst_r] = orig_writes[orig_g, src_r]
@@ -809,9 +816,9 @@ def test_batched_retained_commit_cutedsl_multichunk_groups_and_capacity(
     convs, length, states = actual
     expected_convs, expected_length, expected_states = expected
     torch.testing.assert_close(length, expected_length, atol=0, rtol=0)
-    for conv, expected_conv in zip(convs, expected_convs):
+    for conv, expected_conv in zip(convs, expected_convs, strict=True):
         torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
-    for state, expected_state in zip(states, expected_states):
+    for state, expected_state in zip(states, expected_states, strict=True):
         torch.testing.assert_close(state, expected_state, atol=1e-5, rtol=8e-3)
 
 
@@ -830,7 +837,7 @@ def test_batched_retained_commit_reads_stop_flags_by_request_slot(window, dtype)
     no layer carries the row. The request slots are a strided view.
     """
     far = 2**32 if dtype == torch.int64 else 2**31 - 1
-    tolerance = dict(atol=2e-6, rtol=2e-6)
+    tolerance = {"atol": 2e-6, "rtol": 2e-6}
     for outside in (-1, 5, far):
         args, keepalive, actual, expected = _commit_case(
             window,
@@ -845,11 +852,13 @@ def test_batched_retained_commit_reads_stop_flags_by_request_slot(window, dtype)
         _resolve_commit()(**args)
         convs, length, states = actual
         expected_convs, expected_length, expected_states = expected
-        for conv, expected_conv in zip(convs, expected_convs):
+        for conv, expected_conv in zip(convs, expected_convs, strict=True):
             torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
         torch.testing.assert_close(length, expected_length, atol=0, rtol=0)
         assert length[:, 0].tolist() == [2 + window, 3, 7, 0]
-        for layer, (state, expected_state) in enumerate(zip(states, expected_states)):
+        for layer, (state, expected_state) in enumerate(
+            zip(states, expected_states, strict=True)
+        ):
             torch.testing.assert_close(state, expected_state, **tolerance)
             group = int(args["group_indices"][layer])
             # Only row 1's live page changed.
@@ -896,7 +905,7 @@ def test_a_commit_applies_no_record_of_an_overflowing_count(count):
         assert int(replay[3, 0]) == (0 if stopped else take)
         # The ring's window after the acceptance becomes row 1's live page's
         # convolution state only when its request ended.
-        for conv, expected_conv in zip(convs, expected[0]):
+        for conv, expected_conv in zip(convs, expected[0], strict=True):
             torch.testing.assert_close(conv, expected_conv, atol=0, rtol=0)
         if stopped:
             for layer, state in enumerate(states):
@@ -1004,7 +1013,9 @@ def test_public_retained_verify_keeps_shared_source_and_materializes_endpoint(
     expected_u, expected_key, expected_decay = (
         torch.empty_like(expected_out) for _ in range(3)
     )
-    for row, (begin, end) in enumerate(zip(starts[:3].tolist(), starts[1:4].tolist())):
+    for row, (begin, end) in enumerate(
+        zip(starts[:3].tolist(), starts[1:4].tolist(), strict=True)
+    ):
         page = int(reads[row])
         slot = int(history.record_slots[row])
         running = _endpoint(state[page], history, slot, int(history.length[slot]))
@@ -1247,7 +1258,9 @@ def test_packed_verify_convolution_uses_request_boundaries():
             ring[int(slots[row]), (int(heads[row]) - 3 + i) % rows] = taps[row, :, i]
     before = ring.clone()
     expected = torch.empty_like(raw)
-    for row, (begin, end) in enumerate(zip(starts[:-1].tolist(), starts[1:].tolist())):
+    for row, (begin, end) in enumerate(
+        zip(starts[:-1].tolist(), starts[1:].tolist(), strict=True)
+    ):
         history = taps[row].float()
         for token in range(begin, end):
             joined = torch.cat([history, raw[token, :, None].float()], dim=-1)
@@ -1272,7 +1285,9 @@ def test_packed_verify_convolution_uses_request_boundaries():
     )
     torch.testing.assert_close(output, expected, atol=0.003, rtol=0.005)
     # Each window's raw rows follow the head, wrapping; nothing else changes.
-    for row, (begin, end) in enumerate(zip(starts[:-1].tolist(), starts[1:].tolist())):
+    for row, (begin, end) in enumerate(
+        zip(starts[:-1].tolist(), starts[1:].tolist(), strict=True)
+    ):
         for token in range(begin, end):
             before[int(slots[row]), (int(heads[row]) + token - begin) % rows] = raw[
                 token
@@ -1302,8 +1317,8 @@ def test_retained_commit_graph_refresh_and_layer_subset(contiguous_records):
     before_length = length.clone()
 
     def restore():
-        for values, saved in zip((convs, states), before):
-            for actual, initial in zip(values, saved):
+        for values, saved in zip((convs, states), before, strict=True):
+            for actual, initial in zip(values, saved, strict=True):
                 actual.copy_(initial)
         length.copy_(before_length)
 
@@ -1565,28 +1580,28 @@ def _prepare_case(window, *, state_dtype=torch.float32, contiguous_records=False
         expected_states.append(expected_state)
         rings.append(ring)
         expected_rings.append(expected_ring)
-    args = dict(
-        descriptors=torch.tensor(descriptors, device="cuda", dtype=torch.uint64),
-        group_indices=groups,
-        source_indices=sources,
-        live_indices=lives,
-        query_start_loc=starts,
-        record_slots=record_slots,
-        record_slot_count=slots,
-        retained_correction=records[0],
-        retained_key=records[1],
-        retained_decay=records[2],
-        retained_slot_state=replay,
-        prepared_round_state=torch.full(
+    args = {
+        "descriptors": torch.tensor(descriptors, device="cuda", dtype=torch.uint64),
+        "group_indices": groups,
+        "source_indices": sources,
+        "live_indices": lives,
+        "query_start_loc": starts,
+        "record_slots": record_slots,
+        "record_slot_count": slots,
+        "retained_correction": records[0],
+        "retained_key": records[1],
+        "retained_decay": records[2],
+        "retained_slot_state": replay,
+        "prepared_round_state": torch.full(
             (rows, 2), -9, device="cuda", dtype=torch.int32
         ),
-        history_capacity=capacity,
-        draft_token_num=window,
-        num_heads=heads,
-        head_dim=dim,
-        conv_state_dtype=torch.bfloat16,
-        recurrent_state_dtype=state_dtype,
-    )
+        "history_capacity": capacity,
+        "draft_token_num": window,
+        "num_heads": heads,
+        "head_dim": dim,
+        "conv_state_dtype": torch.bfloat16,
+        "recurrent_state_dtype": state_dtype,
+    }
     # The descriptors address the convolution pools and rings: keep them alive.
     seeding = (rings, expected_rings, expected_snapshot, convs)
     return args, states, expected_states, seeding
@@ -1621,20 +1636,20 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
     ):
         prepare(**args)
     if captured:
-        for value, before in zip(states, initial):
+        for value, before in zip(states, initial, strict=True):
             value.copy_(before)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             prepare(**args)
-        for value, before in zip(states, initial):
+        for value, before in zip(states, initial, strict=True):
             value.copy_(before)
         graph.replay()
     tolerance = (
-        dict(atol=2e-6, rtol=2e-5)
+        {"atol": 2e-6, "rtol": 2e-5}
         if state_dtype == torch.float32
-        else dict(atol=2e-3, rtol=4e-3)
+        else {"atol": 2e-3, "rtol": 4e-3}
     )
-    for state, expected, before in zip(states, expected_states, initial):
+    for state, expected, before in zip(states, expected_states, initial, strict=True):
         changed = (expected != before).flatten(1).any(1)
         torch.testing.assert_close(state[changed], expected[changed], **tolerance)
         torch.testing.assert_close(state[~changed], before[~changed], atol=0, rtol=0)
@@ -1648,10 +1663,10 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
         torch.testing.assert_close(states[layer][3], initial[layer][3], atol=0, rtol=0)
     # The commit writes the counts and ring states; a prepare only reads them.
     torch.testing.assert_close(args["retained_slot_state"], replay, atol=0, rtol=0)
-    for name, before in zip(fields, records):
+    for name, before in zip(fields, records, strict=True):
         torch.testing.assert_close(args[name], before, atol=0, rtol=0)
     # Unseeded rings of carried rows hold their source taps; others are kept.
-    for ring, expected_ring in zip(rings, expected_rings):
+    for ring, expected_ring in zip(rings, expected_rings, strict=True):
         torch.testing.assert_close(ring, expected_ring, atol=0, rtol=0)
     torch.testing.assert_close(
         args["prepared_round_state"], expected_snapshot, atol=0, rtol=0
@@ -1833,9 +1848,9 @@ def test_batched_materialize_multi_group_varied_victims_matches_reference(state_
     )
 
     tol = 2e-6 if state_dtype == torch.float32 else 1e-2
-    for actual, ref in zip(states, expected):
+    for actual, ref in zip(states, expected, strict=True):
         torch.testing.assert_close(actual, ref, atol=tol, rtol=tol)
-    for actual_c, ref_c in zip(convs, expected_convs):
+    for actual_c, ref_c in zip(convs, expected_convs, strict=True):
         torch.testing.assert_close(actual_c, ref_c, atol=0, rtol=0)
 
 
@@ -1965,7 +1980,7 @@ def test_batched_materialize_reuses_compilation_across_group_sizes():
                 pages=pages_t,
                 record_slots=slots_t,
                 max_group_rows=max(
-                    b - a for a, b in zip(group_starts, group_starts[1:])
+                    b - a for a, b in zip(group_starts, group_starts[1:], strict=False)
                 ),
                 record_slot_count=slots_n,
                 retained_correction=records[0],

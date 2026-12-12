@@ -360,23 +360,23 @@ def test_retained_round_reuses_kernels_for_different_batch_sizes():
         def address(tensor):
             return torch.tensor([tensor.data_ptr()], device="cuda", dtype=torch.uint64)
 
-        args = dict(
-            slot_state=slot_state,
-            slots=slots,
-            write_pages=write,
-            request_slots=reqs,
-            prepared_lengths=lengths,
-            prepared_heads=heads,
-            state_addresses=address(states),
-            state_strides=torch.tensor([states.stride(0)], device="cuda"),
-            conv_addresses=address(conv),
-            conv_strides=torch.tensor([conv.stride()], device="cuda"),
-            group_indices=torch.zeros(1, device="cuda", dtype=torch.int64),
-            geometry=(1, 1, dim, dim),
-            state_dtype=states.dtype,
-            verify_width=width,
-            taps=taps,
-        )
+        args = {
+            "slot_state": slot_state,
+            "slots": slots,
+            "write_pages": write,
+            "request_slots": reqs,
+            "prepared_lengths": lengths,
+            "prepared_heads": heads,
+            "state_addresses": address(states),
+            "state_strides": torch.tensor([states.stride(0)], device="cuda"),
+            "conv_addresses": address(conv),
+            "conv_strides": torch.tensor([conv.stride()], device="cuda"),
+            "group_indices": torch.zeros(1, device="cuda", dtype=torch.int64),
+            "geometry": (1, 1, dim, dim),
+            "state_dtype": states.dtype,
+            "verify_width": width,
+            "taps": taps,
+        }
         gdn_retained_round(
             records, ring, read_pages=read, stopped=None, accepted=None, **args
         )
@@ -1394,7 +1394,9 @@ def test_gdn_replay_commit_replays_disjoint_layer_pools_in_one_launch(
         selected_requests=None,
     )
 
-    for layer_pool, layer_write, layer_expected in zip(pools, writes, expected):
+    for layer_pool, layer_write, layer_expected in zip(
+        pools, writes, expected, strict=True
+    ):
         torch.testing.assert_close(
             layer_pool[layer_write.long()],
             layer_expected,
@@ -1509,20 +1511,20 @@ def test_selected_replay_skips_unselected_state_reads(
     read = torch.where(mask, read, 2**30)
     write = torch.where(mask, write, 2**30)
     parameters = torch.stack((A, bias))[None].repeat(layers, 1, 1)
-    args = dict(
-        state_row_strides=torch.tensor(
+    args = {
+        "state_row_strides": torch.tensor(
             [pool.stride(0)] * layers, device=device, dtype=torch.int64
         ),
-        read_indices=read[None].repeat(layers, 1),
-        write_indices=write[None].repeat(layers, 1),
-        accepted_length=accepted,
-        request_mask=None if precompacted else mask,
-        selected_requests=selection,
-        draft_token_num=4,
-        geometry=(k.shape[2], v.shape[2], 128, 128),
-        state_dtype=torch.bfloat16,
-        rows_aligned=rows_aligned,
-    )
+        "read_indices": read[None].repeat(layers, 1),
+        "write_indices": write[None].repeat(layers, 1),
+        "accepted_length": accepted,
+        "request_mask": None if precompacted else mask,
+        "selected_requests": selection,
+        "draft_token_num": 4,
+        "geometry": (k.shape[2], v.shape[2], 128, 128),
+        "state_dtype": torch.bfloat16,
+        "rows_aligned": rows_aligned,
+    }
     gdn_replay_commit(
         payload,
         parameters,

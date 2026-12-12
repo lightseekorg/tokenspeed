@@ -36,26 +36,26 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import payloads  # noqa: E402
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+import muse_spark_standins as standins
+from monokernel_testing import payloads
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     mailbox,
     schedule,
     trace,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     draft_mlp,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Plan,
     launch_tag,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
 )
 
@@ -175,13 +175,13 @@ def draft_mlp_kernel(
     d_task, d_rounds = schedule.stage_rounds(PLAN, "down")
     a_task, has_act = schedule.stage_task(PLAN, "act")
     H: gl.constexpr = draft_mlp.HIDDEN
-    I: gl.constexpr = draft_mlp.INTER
+    INTER: gl.constexpr = draft_mlp.INTER
     if has_act:
         tiles = draft_mlp.proj_issue(
-            d_task, down_w, H, I, draft_mlp.DOWN_ROWS, draft_mlp.DOWN_KS
+            d_task, down_w, H, INTER, draft_mlp.DOWN_ROWS, draft_mlp.DOWN_KS
         )
         draft_mlp.act_stage(mb, a_task, "act")
-        x = draft_mlp.proj_poll(mb, d_task, "act", I, draft_mlp.DOWN_KS, "down")
+        x = draft_mlp.proj_poll(mb, d_task, "act", INTER, draft_mlp.DOWN_KS, "down")
         draft_mlp.proj_compute(
             mb,
             d_task,
@@ -189,7 +189,7 @@ def draft_mlp_kernel(
             x,
             "dpart",
             H,
-            I,
+            INTER,
             draft_mlp.DOWN_ROWS,
             draft_mlp.DOWN_KS,
             "down",
@@ -202,7 +202,7 @@ def draft_mlp_kernel(
             "act",
             "dpart",
             H,
-            I,
+            INTER,
             draft_mlp.DOWN_ROWS,
             draft_mlp.DOWN_KS,
             "down",
@@ -316,7 +316,9 @@ def _worker(me: int, port: int, rows: int, present) -> None:
             torch.cuda.synchronize()
             tag = launch_tag(step, 0)
 
-            def words(name: str, width: int, copy: int = 0) -> torch.Tensor:
+            def words(
+                name: str, width: int, copy: int = 0, *, tag: int = tag
+            ) -> torch.Tensor:
                 return torch.stack(
                     [
                         payloads(

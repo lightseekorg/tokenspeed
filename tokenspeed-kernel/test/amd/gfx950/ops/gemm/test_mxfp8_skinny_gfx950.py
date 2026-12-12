@@ -36,7 +36,7 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import skinny  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import skinny
 
 
 def _inputs(m: int, n: int, k: int, seed: int = 0):

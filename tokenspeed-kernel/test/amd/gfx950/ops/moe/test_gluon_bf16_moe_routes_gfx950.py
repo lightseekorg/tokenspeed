@@ -30,16 +30,16 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.moe import (  # noqa: E402
+from tokenspeed_kernel.ops.moe import (
     _bf16_route_offsets_fit_int32,
     _select_bf16_routes_kernel,
     bf16_moe_routes,
     bf16_moe_routes_warmup,
 )
-from tokenspeed_kernel.ops.moe._triton import bf16 as triton_bf16  # noqa: E402
-from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel  # noqa: E402
-from tokenspeed_kernel.signature import dense_format_signature  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import (  # noqa: E402
+from tokenspeed_kernel.ops.moe._triton import bf16 as triton_bf16
+from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.signature import dense_format_signature
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import (
     routes_decode,
     routes_prefill,
 )

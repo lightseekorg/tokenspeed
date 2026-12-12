@@ -34,25 +34,25 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.moe import (  # noqa: E402
+from tokenspeed_kernel.ops.moe import (
     moe_sorted_down,
     moe_sorted_gate_up,
     prepare_moe_sorted_down_weight,
     warmup_moe_sorted_prefill,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import (
     moe_sorting,
     prefill_stage1,
     prefill_stage2,
     scale,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
     sorted_route_capacity,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
     empty_swizzled_cdna4_mxfp4_scale,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (
     preprocess_gluon_mxfp4_gfx950_moe_weights,
 )
 
@@ -183,9 +183,11 @@ def test_deterministic_sort_is_the_stable_expert_order(
     assert sorted_ids[: len(expected)].cpu().tolist() == expected
     assert expert_ids[: len(expected_blocks)].cpu().tolist() == expected_blocks
     actual_weights = sorted_weights[: len(expected)].cpu().tolist()
-    assert [a for a, e in zip(actual_weights, expected_weights) if e is not None] == [
-        e for e in expected_weights if e is not None
-    ]
+    assert [
+        a
+        for a, e in zip(actual_weights, expected_weights, strict=True)
+        if e is not None
+    ] == [e for e in expected_weights if e is not None]
     again = sort()[0]
     assert torch.equal(again[: len(expected)], sorted_ids[: len(expected)])
 

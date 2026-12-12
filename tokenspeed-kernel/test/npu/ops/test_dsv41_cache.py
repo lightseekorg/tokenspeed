@@ -300,7 +300,7 @@ def test_decode_head_index_selection_table(width):
     positions = torch.tensor([3, 0, 7, -1, 4, 1, 31], dtype=torch.int64)
     for ratio in (1, 2):
 
-        def select(device):
+        def select(device, ratio=ratio):
             t = source.to(device)[:, 1::2]
             return dsv41.selection_table(
                 positions.to(device), requests.to(device), t, ratio
@@ -332,20 +332,20 @@ def test_decode_head_strided_views_and_page_table_shrink():
     pos = torch.tensor([-1, 0, 1, 63, 64, 125, 129, 192], dtype=torch.int64)
     req = torch.tensor([0, 2, 3, 5, 7, 3, 6, 1], dtype=torch.int32)
     for dev in ("cpu", "npu"):
-        w, r, l = make(dev)
+        w, r, lengths = make(dev)
         dsv41.decode_window(
             pos.to(dev),
             req.to(dev),
             w[::2],
             r[:, 1:257:2],
-            l[1::2],
+            lengths[1::2],
             table.to(dev),
             74,
         )
         if dev == "cpu":
-            ref = (w, r, l)
+            ref = (w, r, lengths)
         else:
-            for got, want in zip((w, r, l), ref, strict=True):
+            for got, want in zip((w, r, lengths), ref, strict=True):
                 torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
 
 
@@ -662,7 +662,7 @@ def test_sorted_picks_compact_holes_across_query_tiles():
             logits[:n], ends[:n], table[:n], 1, k, 0, tuple(t[:n] for t in out)
         )
         for actual, count, end in zip(
-            out[0][:n].tolist(), out[1][:n].tolist(), ends[:n].tolist()
+            out[0][:n].tolist(), out[1][:n].tolist(), ends[:n].tolist(), strict=True
         ):
             ids = [i for i in (1, 4, 7) if i < end]
             assert count == len(ids)

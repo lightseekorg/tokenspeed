@@ -183,7 +183,7 @@ def test_bf16_kv_scratch_matches_reference(
     seq_lens = torch.tensor(
         [p + n for p, n in requests], dtype=length_dtype, device=device
     )
-    kwargs = dict(capacity=pool_pages, pool_pages=pool_pages)
+    kwargs = {"capacity": pool_pages, "pool_pages": pool_pages}
     k_scratch, v_scratch, out, pages = _run(
         qsa_bf16_kv_scratch_triton, k, v, selected, table, seq_lens, page_size, **kwargs
     )

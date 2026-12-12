@@ -35,8 +35,8 @@ if not is_amd():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel_amd._triton import gl  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import _common, fused  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl
+from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import _common, fused
 
 # ---------------------------------------------------------------------------
 # Index ownership: which warp holds which row

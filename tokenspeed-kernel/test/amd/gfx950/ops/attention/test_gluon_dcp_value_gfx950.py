@@ -106,7 +106,7 @@ def _reference(xs, lses, w_uv, gate, rank):
         .float()
         for x in xs
     ]
-    lse = torch.stack([l[:, heads] for l in lses])
+    lse = torch.stack([lse_item[:, heads] for lse_item in lses])
     lse = torch.where(lse == math.inf, -math.inf, lse)
     peak = lse.amax(0)
     peak = torch.where(peak == -math.inf, torch.zeros_like(peak), peak)
@@ -131,7 +131,9 @@ def _current(xs, lses, w_uv, gate, rank):
         combine_dcp_attention_partials,
     )
 
-    received = torch.stack([_records(x, l)[rank] for x, l in zip(xs, lses)])
+    received = torch.stack(
+        [_records(x, lse_item)[rank] for x, lse_item in zip(xs, lses, strict=True)]
+    )
     latent = combine_dcp_attention_partials(
         received,
         head_dim=LATENT,
@@ -200,7 +202,15 @@ def _worker(rank, port, errors):
                     device=device,
                 )
 
-                def call():
+                def call(
+                    layout=layout,
+                    records=records,
+                    xs=xs,
+                    lses=lses,
+                    weight=weight,
+                    gate=gate,
+                    out=out,
+                ):
                     if layout == "records":
                         tail.project_records(records, weight, gate, out)
                     else:
@@ -232,7 +242,7 @@ def _worker(rank, port, errors):
                     )
         dist.barrier()
         dist.destroy_process_group()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         errors[rank] = repr(exc)
 
 

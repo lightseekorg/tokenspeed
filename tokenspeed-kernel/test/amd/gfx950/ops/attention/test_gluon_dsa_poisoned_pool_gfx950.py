@@ -37,10 +37,8 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("gfx950's DSA attention", allow_module_level=True)
 
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
-    attention as gfx950_dsa,
-)
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import attention as gfx950_dsa
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (
     union_prefill,
 )
 

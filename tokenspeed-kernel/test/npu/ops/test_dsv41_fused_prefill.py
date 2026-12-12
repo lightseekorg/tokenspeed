@@ -681,23 +681,23 @@ def test_decode_planar_gathers_on_graph_replay(heads):
     extra = caches(256, 32, 48, 62)
     q = torch.randn(n, heads, 512, generator=gen).bfloat16().npu()
     angles = torch.randn(n, 32, generator=gen)
-    kwargs = dict(
-        q=q,
-        token_positions=torch.arange(n, device="npu", dtype=torch.int32),
-        cos_sin_cache=torch.cat((angles.cos(), angles.sin()), dim=1).npu(),
-        attn_sink=torch.randn(heads, generator=gen).npu(),
-        sm_scale=512**-0.5,
-        d_v=512,
-        enable_q_norm=False,
-        rms_norm_eps=0.0,
-        is_rope_neox_style=False,
-        rope_dim=64,
-        n_wv_group=heads // 8,
-        num_per_channels=32,
-        use_tma_aligned_col_major_sf=True,
-        round_sf=True,
-        use_packed_ue8m0=True,
-    )
+    kwargs = {
+        "q": q,
+        "token_positions": torch.arange(n, device="npu", dtype=torch.int32),
+        "cos_sin_cache": torch.cat((angles.cos(), angles.sin()), dim=1).npu(),
+        "attn_sink": torch.randn(heads, generator=gen).npu(),
+        "sm_scale": 512**-0.5,
+        "d_v": 512,
+        "enable_q_norm": False,
+        "rms_norm_eps": 0.0,
+        "is_rope_neox_style": False,
+        "rope_dim": 64,
+        "n_wv_group": heads // 8,
+        "num_per_channels": 32,
+        "use_tma_aligned_col_major_sf": True,
+        "round_sf": True,
+        "use_packed_ue8m0": True,
+    }
     swa_ids = torch.zeros(n, 128, dtype=torch.int32, device="npu")
     main_ids = torch.zeros(n, 512, dtype=torch.int32, device="npu")
     swa_lens = torch.full((n,), 128, dtype=torch.int32, device="npu")

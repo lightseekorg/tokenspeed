@@ -318,7 +318,7 @@ def _attention_worker(rank: int, port: int) -> None:
                     reference_mixed,
                     atol=1 / 512,
                     rtol=1 / 64,
-                    msg=lambda message: (
+                    msg=lambda message, m=m, valid_blocks=valid_blocks, prefix=prefix: (
                         f"M={m}, history={valid_blocks}, residual={prefix is not None}: {message}"
                     ),
                 )

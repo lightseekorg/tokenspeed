@@ -51,7 +51,7 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.mha.prefill import (
     launch_gluon_mha_prefill_gfx950,
 )
 

@@ -32,42 +32,39 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import fill, words  # noqa: E402
-from tokenspeed_kernel.ops.attention.prologue import gqa_prologue  # noqa: E402
-from tokenspeed_kernel.ops.attention.prologue.types import (  # noqa: E402
+from monokernel_testing import words
+from tokenspeed_kernel.ops.attention.prologue import gqa_prologue
+from tokenspeed_kernel.ops.attention.prologue.types import (
     ConvBatch,
     ConvStream,
     HeadKVCache,
     KVShortConv,
     RelativeHeadNorm,
 )
-from tokenspeed_kernel.ops.attention.rmha import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.rmha import (
     rel_mha_decode_with_kvcache,
 )
-from tokenspeed_kernel.ops.gemm import mm  # noqa: E402
-from tokenspeed_kernel.ops.model.inkling2.monokernel import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel.ops.model.inkling2.monokernel import (
     inkling2_full_layer_splits,
 )
-from tokenspeed_kernel.ops.residual.attention import (  # noqa: E402
+from tokenspeed_kernel.ops.residual.attention import (
     attention_residual_combine,
 )
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (
     attention,
     conv,
     head,
     mix,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
-    plan as ip,
-)
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import plan as ip
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (
     projection,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
 )
 
@@ -288,11 +285,9 @@ def test_full_attention_side_is_the_regular_path(dims, chain, terms, firsts):
     rows = requests * chain
     H = dims.hidden
     hq, hkv, kvd = dims.q_heads, dims.kv_heads, dims.kv_dim
-    taps = dims.kv_proj - kvd  # a source's conv tap rows
     splits = inkling2_full_layer_splits(MAX_CONTEXT)
     plan = ip.full_layer_plan(dims, rows, chain, "nvfp4", splits)
     plan = plan.only(_side(plan))
-    tag = launch_tag(STEP, 0)
     g = torch.Generator().manual_seed(rows + terms)
     dev = "cuda"
     pending = tuple(torch.randn(rows, H, generator=g).bfloat16() for _ in range(terms))

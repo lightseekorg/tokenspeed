@@ -35,7 +35,7 @@ pytest.importorskip(
     reason="tokenspeed-kernel-amd is required for packed FP8 MoE route tests",
 )
 
-from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import (
     moe_align_device,
     moe_align_fused,
 )

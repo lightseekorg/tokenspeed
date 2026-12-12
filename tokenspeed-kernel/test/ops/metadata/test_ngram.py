@@ -148,7 +148,7 @@ def test_ngram_preparation(bs, max_length, graph, device, uniform):
                 params,
                 bounded_ids=bounded,
             )
-        for target, source in zip(gpu, inputs):
+        for target, source in zip(gpu, inputs, strict=True):
             target.copy_(source)
         hashes.fill_(-1)
         prefix.fill_(-2)
@@ -228,7 +228,7 @@ def test_commit_ngram_independent_reference(graph, num_extends, device, repeat):
         )
         pos = 0
         for i, (slot, length, count) in enumerate(
-            zip(slots.tolist(), lengths.tolist(), accepted.tolist())
+            zip(slots.tolist(), lengths.tolist(), accepted.tolist(), strict=True)
         ):
             delta = length if i < num_extends else count
             if slot != pool - 1:
@@ -356,7 +356,7 @@ def test_exact_remainder_at_uint64_boundaries():
     run[(triton.cdiv(len(values), 128),)](
         inputs, primes, reciprocals, output, len(values)
     )
-    assert output.cpu().tolist() == [v % p for v, p in zip(values, moduli)]
+    assert output.cpu().tolist() == [v % p for v, p in zip(values, moduli, strict=True)]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")
@@ -428,16 +428,18 @@ def test_ngram_batch_shapes_reuse_compilation(capacity):
     # fixed tile. Request counts, uniform or ragged lengths and seed offsets
     # must not specialize.
     run(17, 1, 0, capacity, True)
-    with assert_no_triton_compile(ngram._prepare_ngram_hash):
-        with assert_no_triton_compile(ngram._commit_ngram):
-            for bs, width, num_extends, trim in (
-                (18, 3, 1, 1),
-                (24, 4, 16, 3),
-                (31, 5, 31, 5),
-                (32, 16, 0, 0),
-            ):
-                for uniform in (False, True):
-                    run(bs, width, num_extends, capacity - trim, uniform)
+    with (
+        assert_no_triton_compile(ngram._prepare_ngram_hash),
+        assert_no_triton_compile(ngram._commit_ngram),
+    ):
+        for bs, width, num_extends, trim in (
+            (18, 3, 1, 1),
+            (24, 4, 16, 3),
+            (31, 5, 31, 5),
+            (32, 16, 0, 0),
+        ):
+            for uniform in (False, True):
+                run(bs, width, num_extends, capacity - trim, uniform)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")

@@ -37,15 +37,15 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-import muse_spark_standins as standins  # noqa: E402
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+import muse_spark_standins as standins
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     draft_head,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (
     bf16_tiles,
 )
 
@@ -152,12 +152,14 @@ def _worker(me: int, port: int, seed: int, present) -> None:
             SCALE,
             SOFTCAP,
         )
-        outs = dict(
-            anchor=torch.empty(1, dtype=torch.int64, device=device),
-            cand_ids=torch.empty(STEPS, TOPK, dtype=torch.int64, device=device),
-            unary=torch.empty(STEPS, TOPK, dtype=torch.float32, device=device),
-            scores=torch.empty(STEPS, TOPK, TOPK, dtype=torch.float32, device=device),
-        )
+        outs = {
+            "anchor": torch.empty(1, dtype=torch.int64, device=device),
+            "cand_ids": torch.empty(STEPS, TOPK, dtype=torch.int64, device=device),
+            "unary": torch.empty(STEPS, TOPK, dtype=torch.float32, device=device),
+            "scores": torch.empty(
+                STEPS, TOPK, TOPK, dtype=torch.float32, device=device
+            ),
+        }
         for step in (5, 6):
             stand_ins(step, 1)
             # The second launch, at another step, runs the first one's binary.
@@ -199,14 +201,14 @@ def _worker(me: int, port: int, seed: int, present) -> None:
                 trace_buf=None,
                 compile_only=False,
             )
-        both = dict(
-            anchor=torch.empty(2, dtype=torch.int64, device=device),
-            cand_ids=torch.empty(2 * STEPS, TOPK, dtype=torch.int64, device=device),
-            unary=torch.empty(2 * STEPS, TOPK, dtype=torch.float32, device=device),
-            scores=torch.empty(
+        both = {
+            "anchor": torch.empty(2, dtype=torch.int64, device=device),
+            "cand_ids": torch.empty(2 * STEPS, TOPK, dtype=torch.int64, device=device),
+            "unary": torch.empty(2 * STEPS, TOPK, dtype=torch.float32, device=device),
+            "scores": torch.empty(
                 2 * STEPS, TOPK, TOPK, dtype=torch.float32, device=device
             ),
-        )
+        }
         stand_ins(9, 2)
         draft_head.launch_gluon_muse_spark_draft_head_gfx950(
             weights,
@@ -369,9 +371,11 @@ def test_one_binary_serves_every_step_and_block():
         for step in (6, 7, 1 << 20):
             compile_launch(step, 1, step)
     # The guard is live: two requests' steps are a new plan and compile.
-    with pytest.raises(AssertionError, match="compiled 1 new"):
-        with assert_no_triton_compile(draft_head.gluon_muse_spark_draft_head_gfx950):
-            compile_launch(8, 2, 8)
+    with (
+        pytest.raises(AssertionError, match="compiled 1 new"),
+        assert_no_triton_compile(draft_head.gluon_muse_spark_draft_head_gfx950),
+    ):
+        compile_launch(8, 2, 8)
 
 
 def test_the_lm_head_tiles_are_built_without_a_padded_copy():

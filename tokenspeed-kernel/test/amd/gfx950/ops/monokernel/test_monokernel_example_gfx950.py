@@ -39,13 +39,13 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
+from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     mailbox,
     schedule,
     trace,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Plan,
     Stage,
     placement,

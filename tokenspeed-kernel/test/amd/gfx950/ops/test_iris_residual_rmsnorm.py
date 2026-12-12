@@ -155,7 +155,7 @@ def _check_residual_rmsnorm(rank, world_size, device):
 
     def sequence():
         outputs = []
-        for index, (values, residual) in enumerate(zip(inputs, residuals)):
+        for index, (values, residual) in enumerate(zip(inputs, residuals, strict=True)):
             outputs.append(
                 iris_lamport_residual_rmsnorm(state, values, residual, weight, EPS)
             )
@@ -168,7 +168,9 @@ def _check_residual_rmsnorm(rank, world_size, device):
     def check(outputs, step):
         reduced_other = outputs.pop(3)
         assert torch.all(reduced_other == world_size * (world_size + 1) / 2)
-        for base, residual, (norm_out, residual_out) in zip(bases, residuals, outputs):
+        for base, residual, (norm_out, residual_out) in zip(
+            bases, residuals, outputs, strict=True
+        ):
             expected_norm, expected_residual = _unfused(
                 base, negative_zero, residual, weight, step, world_size
             )
@@ -184,7 +186,7 @@ def _check_residual_rmsnorm(rank, world_size, device):
     with torch.cuda.graph(graph):
         outputs = sequence()
     for step in range(1, 5):
-        for base, values in zip(bases, inputs):
+        for base, values in zip(bases, inputs, strict=True):
             values.copy_(_contribution(base, negative_zero, rank, step))
         # A late rank finds its peers' pushes already waiting, and its own
         # pushes reach peers still polling.
@@ -359,12 +361,14 @@ def _check_moe_combine_on_one_gpu(world_size):
             partials = [_moe_combine(*r) for r in routes]
             residual = torch.randn(rows, MOE_HIDDEN, device=device).bfloat16()
             fused = on_every_rank(
-                lambda rank: states[rank].run_moe_combine(
-                    *routes[rank], residual, weight, EPS
-                )
+                lambda rank, routes=routes, residual=residual: states[
+                    rank
+                ].run_moe_combine(*routes[rank], residual, weight, EPS)
             )
             unfused = on_every_rank(
-                lambda rank: states[rank].run(partials[rank], residual, weight, EPS)
+                lambda rank, partials=partials, residual=residual: states[rank].run(
+                    partials[rank], residual, weight, EPS
+                )
             )
             reduced = partials[0].float()
             for partial in partials[1:]:
@@ -572,11 +576,20 @@ def _check_fp8_outputs_on_one_gpu(world_size):
                     partial[-1] = 0
                 residual[-1] = 0
 
-            def plain(rank, start, end, **outputs):
-                states[rank].run(
-                    partials[rank][start:end],
-                    residual[start:end],
-                    weight,
+            def plain(
+                rank,
+                start,
+                end,
+                _states=states,
+                _partials=partials,
+                _residual=residual,
+                _weight=weight,
+                **outputs,
+            ):
+                _states[rank].run(
+                    _partials[rank][start:end],
+                    _residual[start:end],
+                    _weight,
                     EPS,
                     **outputs,
                 )
@@ -600,13 +613,20 @@ def _check_fp8_outputs_on_one_gpu(world_size):
             ]
             residual = torch.randn(rows, MOE_HIDDEN, device=device).bfloat16()
 
-            def moe(rank, start, end, **outputs):
-                route_outputs, route_weights, shared_outputs = rank_routes[rank]
+            def moe(
+                rank,
+                start,
+                end,
+                _rank_routes=rank_routes,
+                _residual=residual,
+                **outputs,
+            ):
+                route_outputs, route_weights, shared_outputs = _rank_routes[rank]
                 states[rank].run_moe_combine(
                     route_outputs[start * MOE_TOP_K : end * MOE_TOP_K],
                     route_weights[start:end],
                     None if shared_outputs is None else shared_outputs[start:end],
-                    residual[start:end],
+                    _residual[start:end],
                     weight,
                     EPS,
                     **outputs,

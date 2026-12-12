@@ -250,12 +250,12 @@ def test_dequant_gather_matches_round_trip(nheads, page_tokens, kernel_page):
         page_tokens=page_tokens,
     )
     base = 0
-    for b, n in enumerate(seq_lens):
-        f, l = int(first_page[b]), int(last_page[b])
-        expected = [base + i - f if f <= i < l else 0 for i in range(width)]
+    for b, _n in enumerate(seq_lens):
+        first, last = int(first_page[b]), int(last_page[b])
+        expected = [base + i - first if first <= i < last else 0 for i in range(width)]
         assert out_pt[b].tolist() == expected
-        base += l - f
-        for i in range(f, l):
+        base += last - first
+        for i in range(first, last):
             got_k = k_out.view(-1, kernel_page, nheads, 128)[expected[i]]
             got_v = v_out.view(-1, kernel_page, nheads, 128)[expected[i]]
             rows = slice(i * kernel_page, (i + 1) * kernel_page)

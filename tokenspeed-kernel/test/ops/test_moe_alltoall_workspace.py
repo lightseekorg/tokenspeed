@@ -40,14 +40,14 @@ def test_workspaces_are_shared_by_layers_but_separate_for_models(monkeypatch) ->
     monkeypatch.setattr(
         torch.distributed, "get_process_group_ranks", lambda group: [0, 1]
     )
-    kwargs = dict(
-        group=group,
-        max_tokens=8,
-        hidden_size=32,
-        top_k=2,
-        num_experts=8,
-        dtype=torch.bfloat16,
-    )
+    kwargs = {
+        "group": group,
+        "max_tokens": 8,
+        "hidden_size": 32,
+        "top_k": 2,
+        "num_experts": 8,
+        "dtype": torch.bfloat16,
+    }
     target = flashinfer.get_flashinfer_moe_alltoall(model_scope="target", **kwargs)
     assert target is flashinfer.get_flashinfer_moe_alltoall(
         model_scope="target", **kwargs

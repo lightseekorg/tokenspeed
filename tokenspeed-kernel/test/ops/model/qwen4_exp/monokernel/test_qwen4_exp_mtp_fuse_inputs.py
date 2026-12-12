@@ -46,15 +46,15 @@ def _operands(rows: int, seed: int):
     def randn(*shape, scale=1.0):
         return (torch.randn(*shape, generator=g) * scale).bfloat16().cuda()
 
-    return dict(
-        input_ids=torch.randint(0, VOCAB, (rows,), generator=g).int().cuda(),
-        embedding=randn(VOCAB, H),
-        hidden=randn(rows, 4 * H, scale=3.0),
-        norm_embedding=randn(H, scale=0.1),
-        norm_hidden=randn(4 * H, scale=0.1),
-        fc_embedding=randn(H, H, scale=0.02),
-        fc_hidden=randn(H, H, scale=0.02),
-    )
+    return {
+        "input_ids": torch.randint(0, VOCAB, (rows,), generator=g).int().cuda(),
+        "embedding": randn(VOCAB, H),
+        "hidden": randn(rows, 4 * H, scale=3.0),
+        "norm_embedding": randn(H, scale=0.1),
+        "norm_hidden": randn(4 * H, scale=0.1),
+        "fc_embedding": randn(H, H, scale=0.02),
+        "fc_hidden": randn(H, H, scale=0.02),
+    }
 
 
 def _norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:

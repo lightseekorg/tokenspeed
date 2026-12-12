@@ -131,7 +131,7 @@ def test_kda_prefill_matches_packed_recurrent_reference(
     expected_outputs = []
     expected_states = []
     for sequence, (begin, end) in enumerate(
-        zip(cu_seqlens.tolist(), cu_seqlens.tolist()[1:])
+        zip(cu_seqlens.tolist(), cu_seqlens.tolist()[1:], strict=False)
     ):
         output, state = _reference_sequence(
             q[0, begin:end],
@@ -242,7 +242,7 @@ def test_kda_prefill_applies_conv(lengths: list[int], dtype: torch.dtype) -> Non
     expected_rows = torch.empty_like(rows)
     expected_states = states.clone()
     bounds = cu_seqlens_cpu.tolist()
-    for sequence, (begin, end) in enumerate(zip(bounds, bounds[1:])):
+    for sequence, (begin, end) in enumerate(zip(bounds, bounds[1:], strict=False)):
         block = blocks[sequence].item()
         window = torch.zeros_like(states[0])
         if block >= 0 and has_history[sequence]:
@@ -361,18 +361,18 @@ def _inputs(lengths: list[int], heads: int, seed: int, slow_decay: bool):
         a_log = randn(heads, dtype=torch.float32) * 0.1 - 2.0
         dt_bias = randn(heads, dim, dtype=torch.float32)
     bounds = torch.tensor([0, *accumulate(lengths)], dtype=torch.int64)
-    return dict(
-        q=q,
-        k=randn(1, total_tokens, heads, dim),
-        v=randn(1, total_tokens, heads, dim),
-        g_raw=randn(1, total_tokens, heads, dim),
-        beta_logits=randn(1, total_tokens, heads),
-        A_log=a_log,
-        dt_bias=dt_bias,
-        initial_state=randn(len(lengths), heads, dim, dim, dtype=torch.float32),
-        cu_seqlens=bounds.cuda(),
-        cu_seqlens_cpu=bounds,
-    )
+    return {
+        "q": q,
+        "k": randn(1, total_tokens, heads, dim),
+        "v": randn(1, total_tokens, heads, dim),
+        "g_raw": randn(1, total_tokens, heads, dim),
+        "beta_logits": randn(1, total_tokens, heads),
+        "A_log": a_log,
+        "dt_bias": dt_bias,
+        "initial_state": randn(len(lengths), heads, dim, dim, dtype=torch.float32),
+        "cu_seqlens": bounds.cuda(),
+        "cu_seqlens_cpu": bounds,
+    }
 
 
 def _checkpoint_plan(lengths: list[int], every: int, heads: int, dtype, base: int = 0):
@@ -416,7 +416,7 @@ def test_kda_prefill_stores_state_checkpoints(lengths, every, slow_decay) -> Non
 
     bounds = inputs["cu_seqlens_cpu"].tolist()
     row = 0
-    for sequence, (begin, end) in enumerate(zip(bounds, bounds[1:])):
+    for sequence, (begin, end) in enumerate(zip(bounds, bounds[1:], strict=False)):
         for stop in range(begin + every, end + 1, every):
             # A forward ending at the checkpoint leaves this final state.
             prefix = {

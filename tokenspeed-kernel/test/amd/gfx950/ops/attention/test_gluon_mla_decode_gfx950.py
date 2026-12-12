@@ -31,7 +31,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required for Gluon MLA tests", allow_module_level=True)
 
 
-from tokenspeed_kernel_amd.ops.gfx950.attention.mla.decode import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.mla.decode import (
     gluon_mla_decode_fp8xfp8_gfx950,
 )
 
@@ -295,7 +295,9 @@ def _make_query_block_inputs(cache_lengths, heads, page, width):
         dtype=torch.int32,
     )
     offset = 0
-    for request, (length, pages) in enumerate(zip(cache_lengths, pages_per_request)):
+    for request, (length, pages) in enumerate(
+        zip(cache_lengths, pages_per_request, strict=True)
+    ):
         table[request, :pages] = permutation[offset : offset + pages]
         offset += pages
         if length % page:
@@ -469,12 +471,12 @@ def test_mla_decode_batches_reuse_split_bucket_binaries(dtype):
 
     if dtype == torch.float8_e4m3fn:
         launch = gluon_mla_decode_fp8xfp8_gfx950
-        out_tol, lse_tol = dict(rtol=0.12, atol=0.12), dict(rtol=0.08, atol=0.08)
+        out_tol, lse_tol = {"rtol": 0.12, "atol": 0.12}, {"rtol": 0.08, "atol": 0.08}
     else:
         launch = decode.launch_gluon_mla_decode_bf16xbf16_gfx950_bh16bn64
         # The output rounds once to BF16: at most 4.3e-5 on these outputs of
         # up to 0.011, and 2e-6 on the LSE (measured on MI350X).
-        out_tol, lse_tol = dict(rtol=2**-7, atol=1e-4), dict(rtol=1e-5, atol=1e-4)
+        out_tol, lse_tol = {"rtol": 2**-7, "atol": 1e-4}, {"rtol": 1e-5, "atol": 1e-4}
     seqlen = 16384
 
     def check(batch_size):

@@ -98,16 +98,16 @@ def _make_case(q_lens, prefix_lens, num_heads, q_dtype, kv_dtype, seed):
     cu_k = torch.tensor(
         [0, *torch.tensor(cache_lens).cumsum(0).tolist()], dtype=torch.int32
     )
-    return dict(
-        q=q.to(q_dtype),
-        kv_cache=kv,
-        page_table=page_table,
-        cache_seqlens=torch.tensor(cache_lens, dtype=torch.int32, device="cuda"),
-        cu_seqlens_q=cu_q.cuda(),
-        cu_seqlens_kv=cu_k.cuda(),
-        max_seqlen_q=max(q_lens),
-        max_seqlen_k=max(cache_lens),
-    )
+    return {
+        "q": q.to(q_dtype),
+        "kv_cache": kv,
+        "page_table": page_table,
+        "cache_seqlens": torch.tensor(cache_lens, dtype=torch.int32, device="cuda"),
+        "cu_seqlens_q": cu_q.cuda(),
+        "cu_seqlens_kv": cu_k.cuda(),
+        "max_seqlen_q": max(q_lens),
+        "max_seqlen_k": max(cache_lens),
+    }
 
 
 def _run(case, kernel, out=None):

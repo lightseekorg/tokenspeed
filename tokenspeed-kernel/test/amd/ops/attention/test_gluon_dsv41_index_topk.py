@@ -54,6 +54,7 @@ _OPS = Path(__file__).resolve().parents[3] / "ops"
 if str(_OPS) not in sys.path:
     sys.path.insert(0, str(_OPS))
 
+# Requires _OPS on sys.path before importing shared ops test helpers.
 from test_attention_dsv41_index_scan import (  # noqa: E402
     run_index_scan_graph_oracle,
     run_index_topk_full_and_reindex,
@@ -647,7 +648,7 @@ def test_index_query_planes_match_codec_and_padding(device, rows, heads, strided
     expected_weights = torch.nn.functional.pad(w.float(), (0, 32 - heads))
     actual = gluon_indexer._pack_index_q(q, w)
     for got, expected in zip(
-        actual, (expected_values, expected_scales, expected_weights)
+        actual, (expected_values, expected_scales, expected_weights), strict=True
     ):
         assert got.is_contiguous()
         torch.testing.assert_close(got, expected, rtol=0, atol=0)

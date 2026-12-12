@@ -88,23 +88,23 @@ def _sched_options():
 
 # The attention shapes of one TP8 rank: 16 query heads over 2 KV heads of 64,
 # FP8 pages of 64 tokens, 8 verify positions per request.
-_ATTENTION = dict(
-    Q_STRIDE_B=1024,
-    Q_STRIDE_H=64,
-    Q_STRIDE_D=1,
-    SM_SCALE=0.125 * 1.4426950408889634,
-    PAGE_TABLE_STRIDE=4096,
-    PAGE_SIZE=64,
-    MAX_SEQLEN_Q=8,
-    NUM_Q_HEADS=16,
-    NUM_KV_HEADS=2,
-    HEAD_DIM=64,
-    BLOCK_M=64,
-    BLOCK_N=64,
-    NUM_WARPS=4,
-    IS_FP8=True,
-    NUM_STAGES=2,
-)
+_ATTENTION = {
+    "Q_STRIDE_B": 1024,
+    "Q_STRIDE_H": 64,
+    "Q_STRIDE_D": 1,
+    "SM_SCALE": 0.125 * 1.4426950408889634,
+    "PAGE_TABLE_STRIDE": 4096,
+    "PAGE_SIZE": 64,
+    "MAX_SEQLEN_Q": 8,
+    "NUM_Q_HEADS": 16,
+    "NUM_KV_HEADS": 2,
+    "HEAD_DIM": 64,
+    "BLOCK_M": 64,
+    "BLOCK_N": 64,
+    "NUM_WARPS": 4,
+    "IS_FP8": True,
+    "NUM_STAGES": 2,
+}
 _ATTENTION_POINTERS = {
     "q_ptr": "*fp8e4nv",
     "k_cache_ptr": "*fp8e4nv",
@@ -236,22 +236,22 @@ def _attntail_lamport():
         "epochs": "*i32",
         "heaps": ("i64",) * 8,
     }
-    constexprs = dict(
-        RANK=5,
-        WORLD_SIZE=8,
-        WIDTH=8192,
-        MAX_ROWS=26,
-        POST_EPS=1e-6,
-        POST_WEIGHT_OFFSET=1.0,
-        PRE_EPS=1e-6,
-        PRE_WEIGHT_OFFSET=1.0,
-        POST_HAS_WEIGHT=True,
-        SENDERS=8,
-        ROTATE_PEERS=False,
-        ELEMENTS_PER_THREAD=8,
-        NUM_WARPS=16,
-        PEER_SIGNAL_STORE_CACHE=_peer_signal_store(),
-    )
+    constexprs = {
+        "RANK": 5,
+        "WORLD_SIZE": 8,
+        "WIDTH": 8192,
+        "MAX_ROWS": 26,
+        "POST_EPS": 1e-6,
+        "POST_WEIGHT_OFFSET": 1.0,
+        "PRE_EPS": 1e-6,
+        "PRE_WEIGHT_OFFSET": 1.0,
+        "POST_HAS_WEIGHT": True,
+        "SENDERS": 8,
+        "ROTATE_PEERS": False,
+        "ELEMENTS_PER_THREAD": 8,
+        "NUM_WARPS": 16,
+        "PEER_SIGNAL_STORE_CACHE": _peer_signal_store(),
+    }
     return _compile_gfx950(fn, types, constexprs, 16)
 
 
@@ -273,15 +273,15 @@ def _routed_lamport():
         "regions": ("i64",) * 8,
         "row_stride": "i32",
     }
-    constexprs = dict(
-        RANK=5,
-        WIDTH=4096,
-        EPS=1e-5,
-        MAX_ELEMENTS=43 * 4096,
-        PORTABLE_MATH=False,
-        PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
-        WAIT_STORES=policy.wait_stores,
-    )
+    constexprs = {
+        "RANK": 5,
+        "WIDTH": 4096,
+        "EPS": 1e-5,
+        "MAX_ELEMENTS": 43 * 4096,
+        "PORTABLE_MATH": False,
+        "PEER_SIGNAL_STORE_CACHE": policy.peer_signal_store,
+        "WAIT_STORES": policy.wait_stores,
+    }
     return _compile_gfx950(fn, types, constexprs, 1)
 
 
@@ -310,21 +310,21 @@ def _residual_rmsnorm(moe_combine_fp8: bool):
         "fp8_out_ptr": "*fp8e4nv" if moe_combine_fp8 else "*bf16",
         "fp8_scales_ptr": "*fp32" if moe_combine_fp8 else "*bf16",
     }
-    constexprs = dict(
-        RANK=5,
-        WIDTH=8192,
-        MAX_LOCAL_ROWS=16,
-        EPS=1e-6,
-        CHUNKS=8,
-        ELEMENTS_PER_THREAD=8,
-        NUM_WARPS=16,
-        PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
-        WAIT_STORES=policy.wait_stores,
-        MOE_COMBINE=moe_combine_fp8,
-        TOP_K=8 if moe_combine_fp8 else 1,
-        HAS_SHARED=moe_combine_fp8,
-        FP8_OUT=moe_combine_fp8,
-    )
+    constexprs = {
+        "RANK": 5,
+        "WIDTH": 8192,
+        "MAX_LOCAL_ROWS": 16,
+        "EPS": 1e-6,
+        "CHUNKS": 8,
+        "ELEMENTS_PER_THREAD": 8,
+        "NUM_WARPS": 16,
+        "PEER_SIGNAL_STORE_CACHE": policy.peer_signal_store,
+        "WAIT_STORES": policy.wait_stores,
+        "MOE_COMBINE": moe_combine_fp8,
+        "TOP_K": 8 if moe_combine_fp8 else 1,
+        "HAS_SHARED": moe_combine_fp8,
+        "FP8_OUT": moe_combine_fp8,
+    }
     return _compile_gfx950(fn, types, constexprs, 16, unspecialized=("rows",))
 
 
@@ -338,27 +338,27 @@ def _rows_gemv(rows):
     )
     types = {"x_ptr": "*bf16", "weight_ptr": "*bf16", "out_ptr": "*bf16"}
     types.update(M="i32", N="i32")
-    constexprs = dict(
-        K=8192,
-        BLOCK_M=rows,
-        BLOCK_K=block_k,
-        WAVES_PER_OUTPUT=waves,
-        OUTPUTS_PER_WAVE=outputs_per_wave,
-        NUM_WARPS=num_warps,
-    )
+    constexprs = {
+        "K": 8192,
+        "BLOCK_M": rows,
+        "BLOCK_K": block_k,
+        "WAVES_PER_OUTPUT": waves,
+        "OUTPUTS_PER_WAVE": outputs_per_wave,
+        "NUM_WARPS": num_warps,
+    }
     return _compile_gfx950(fn, types, constexprs, num_warps, ("M",), _sched_options())
 
 
-_MOETAIL = dict(
-    RANK=5,
-    WORLD_SIZE=8,
-    MAX_ELEMENTS=43 * 4096,
-    POST_EPS=1e-5,
-    POST_WEIGHT_OFFSET=1.0,
-    PRE_EPS=1e-5,
-    PRE_WEIGHT_OFFSET=1.0,
-    HAS_PRE=True,
-)
+_MOETAIL = {
+    "RANK": 5,
+    "WORLD_SIZE": 8,
+    "MAX_ELEMENTS": 43 * 4096,
+    "POST_EPS": 1e-5,
+    "POST_WEIGHT_OFFSET": 1.0,
+    "PRE_EPS": 1e-5,
+    "PRE_WEIGHT_OFFSET": 1.0,
+    "HAS_PRE": True,
+}
 _MOETAIL_POINTERS = {
     "region": "*bf16",
     "epochs": "*i32",
@@ -418,9 +418,9 @@ def _router_gemv():
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp32 import router_gemv
 
     types = {"x_ptr": "*fp32", "weight_ptr": "*fp32", "out_ptr": "*fp32", "M": "i32"}
-    constexprs = dict(
-        K=8192, N=256, BLOCK_M=8, VECTOR=router_gemv._VECTOR, MULTIPLIER=1.0
-    )  # fmt: skip
+    constexprs = {
+        "K": 8192, "N": 256, "BLOCK_M": 8, "VECTOR": router_gemv._VECTOR, "MULTIPLIER": 1.0
+    }  # fmt: skip
     return _compile_gfx950(
         router_gemv.gluon_fp32_router_gemv_gfx950,
         types,
@@ -445,10 +445,10 @@ def _router_splitk():
         "counter_ptr": "*i32",
         "M": "i32",
     }
-    constexprs = dict(
-        K=8192, N=256, BLOCK_M=block_m, BLOCK_N=block_n, SPLIT_K=split_k,
-        CHUNKS=chunks, MULTIPLIER=1.0,
-    )  # fmt: skip
+    constexprs = {
+        "K": 8192, "N": 256, "BLOCK_M": block_m, "BLOCK_N": block_n, "SPLIT_K": split_k,
+        "CHUNKS": chunks, "MULTIPLIER": 1.0,
+    }  # fmt: skip
     return _compile_gfx950(
         router_gemv.gluon_fp32_router_gemv_splitk_gfx950,
         types,
@@ -488,13 +488,13 @@ def _router_with_mm(rows):
         "stride_bn": "i32",
         "stride_cm": "i32",
     }
-    constexprs = dict(
-        K=8192, N=256, BLOCK_M=block_m, BLOCK_N=block_n, SPLIT_K=split_k,
-        CHUNKS=chunks, MULTIPLIER=1.0, ROUTER_PROGRAMS=router_programs,
-        MM_K=8192, MM_BLOCK_M=mm_block_m, MM_BLOCK_N=mm_block_n,
-        MM_BLOCK_K=mm_block_k, MM_WARPS_M=warps_m, MM_WARPS_N=warps_n,
-        MM_NUM_BUFFERS=buffers, MM_SPLIT_K=mm_split, MM_NUM_XCDS=xcds,
-    )  # fmt: skip
+    constexprs = {
+        "K": 8192, "N": 256, "BLOCK_M": block_m, "BLOCK_N": block_n, "SPLIT_K": split_k,
+        "CHUNKS": chunks, "MULTIPLIER": 1.0, "ROUTER_PROGRAMS": router_programs,
+        "MM_K": 8192, "MM_BLOCK_M": mm_block_m, "MM_BLOCK_N": mm_block_n,
+        "MM_BLOCK_K": mm_block_k, "MM_WARPS_M": warps_m, "MM_WARPS_N": warps_n,
+        "MM_NUM_BUFFERS": buffers, "MM_SPLIT_K": mm_split, "MM_NUM_XCDS": xcds,
+    }  # fmt: skip
     options = dict(_sched_options(), llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),))
     return _compile_gfx950(
         router_gemv.gluon_fp32_router_gemv_mm_a16w16_gfx950,
@@ -523,14 +523,14 @@ def _mha_extend_warp_pipelined():
         "cache_seqlens_ptr": "*i32",
         "num_seqs": "i32",
     }
-    constexprs = dict(
-        Q_STRIDE_T=1024, Q_STRIDE_H=64, Q_STRIDE_D=1,
-        SM_SCALE=0.125 * 1.4426950408889634, PAGE_TABLE_STRIDE=4096,
-        PAGE_SIZE=64, N_HEADS=16, N_KV_HEADS=2, HEAD_DIM=64, BLOCK_M=block_m,
-        BLOCK_Q=block_q, BLOCK_N=block_n, NUM_WARPS=num_warps, IS_CAUSAL=True,
-        HAS_SINK=False, HAS_LSE=False, WINDOW_LEFT=-1, IS_FP8=False,
-        RAGGED=False, NUM_STAGES=extend._EXTEND_STAGES,
-    )  # fmt: skip
+    constexprs = {
+        "Q_STRIDE_T": 1024, "Q_STRIDE_H": 64, "Q_STRIDE_D": 1,
+        "SM_SCALE": 0.125 * 1.4426950408889634, "PAGE_TABLE_STRIDE": 4096,
+        "PAGE_SIZE": 64, "N_HEADS": 16, "N_KV_HEADS": 2, "HEAD_DIM": 64, "BLOCK_M": block_m,
+        "BLOCK_Q": block_q, "BLOCK_N": block_n, "NUM_WARPS": num_warps, "IS_CAUSAL": True,
+        "HAS_SINK": False, "HAS_LSE": False, "WINDOW_LEFT": -1, "IS_FP8": False,
+        "RAGGED": False, "NUM_STAGES": extend._EXTEND_STAGES,
+    }  # fmt: skip
     return _compile_gfx950(
         extend.gluon_mha_extend_gfx950,
         types,
@@ -559,15 +559,15 @@ def _mla_prefill_8wave():
         "batch_size": "i32",
         "max_seqlen_q": "i32",
     }
-    constexprs = dict(
-        Q_STRIDE_T=16 * 192, Q_STRIDE_H=192, K_STRIDE_T=16 * 192, K_STRIDE_H=192,
-        V_STRIDE_T=16 * 128, V_STRIDE_H=128, O_STRIDE_T=16 * 128, O_STRIDE_H=128,
-        LSE_STRIDE_T=16, LSE_STRIDE_H=1, N_HEADS=config.n_heads,
-        N_KV_HEADS=config.n_kv_heads, HEAD_DIM=config.head_dim,
-        ROPE_DIM=config.rope_dim, SM_SCALE=0.0721, IS_CAUSAL=True,
-        HAS_LSE=False, BLOCK_M=config.block_m, BLOCK_N=config.block_n,
-        NUM_WARPS=config.num_warps, IS_FP8=False,
-    )  # fmt: skip
+    constexprs = {
+        "Q_STRIDE_T": 16 * 192, "Q_STRIDE_H": 192, "K_STRIDE_T": 16 * 192, "K_STRIDE_H": 192,
+        "V_STRIDE_T": 16 * 128, "V_STRIDE_H": 128, "O_STRIDE_T": 16 * 128, "O_STRIDE_H": 128,
+        "LSE_STRIDE_T": 16, "LSE_STRIDE_H": 1, "N_HEADS": config.n_heads,
+        "N_KV_HEADS": config.n_kv_heads, "HEAD_DIM": config.head_dim,
+        "ROPE_DIM": config.rope_dim, "SM_SCALE": 0.0721, "IS_CAUSAL": True,
+        "HAS_LSE": False, "BLOCK_M": config.block_m, "BLOCK_N": config.block_n,
+        "NUM_WARPS": config.num_warps, "IS_FP8": False,
+    }  # fmt: skip
     return _compile_gfx950(
         prefill_8wave.gluon_mla_prefill_8wave_gfx950,
         types,
@@ -598,10 +598,10 @@ def _dsa_persistent_topk():
         "block_table_cols": "i32",
         "groups_per_row": "i32",
     }
-    constexprs = dict(
-        out_stride=2048, page_size=64, q_len_per_req=1, IS_DECODE=True,
-        EMIT_POSITIONS=False, TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
-    )  # fmt: skip
+    constexprs = {
+        "out_stride": 2048, "page_size": 64, "q_len_per_req": 1, "IS_DECODE": True,
+        "EMIT_POSITIONS": False, "TOPK": 2048, "BLOCK_N": sparse_mla._PERSISTENT_BLOCK_N,
+    }  # fmt: skip
     return _compile_gfx950(
         sparse_mla._dsa_persistent_radix_topk_kernel,
         types,

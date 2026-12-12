@@ -34,13 +34,11 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.sampling import (  # noqa: E402
+from tokenspeed_kernel.ops.sampling import (
     eagle4_candidate_tail,
     eagle4_shard_topk,
 )
-from tokenspeed_kernel_amd.ops.gfx950.sampling import (  # noqa: E402
-    eagle4_candidate as gluon_impl,
-)
+from tokenspeed_kernel_amd.ops.gfx950.sampling import eagle4_candidate as gluon_impl
 
 
 def _scores(rows: int, cols: int, levels: int, seed: int, device: str) -> torch.Tensor:

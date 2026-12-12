@@ -31,7 +31,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd.ops.gfx950.attention.mha import decode
-from tokenspeed_kernel_amd.ops.gfx950.attention.mha.decode import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.mha.decode import (
     launch_gluon_mha_decode_gfx950 as gluon_mha_decode_gfx950,
 )
 
@@ -740,7 +740,7 @@ def test_sliding_split_stores_reach_l2_before_arrival(uniform_rows) -> None:
         "GATE_EPS": 1e-6,
         "HAS_GATE": True,
     }
-    signature = dict(pointers, **{name: "constexpr" for name in constexprs})
+    signature = dict(pointers, **dict.fromkeys(constexprs, "constexpr"))
     signature = {name: signature[name] for name in fn.arg_names}
     attrs = {
         (index,): [["tt.divisibility", 16]]
@@ -814,7 +814,7 @@ def test_balanced_rows_match_reference_and_replay(
     second = [max_seqlen_q, 700 * PAGE_SIZE + 9, max_seqlen_q, max_seqlen_q]
     second += [1200 * PAGE_SIZE + 61, max_seqlen_q]
     inputs = _verify_inputs(
-        [max(a, b) for a, b in zip(first, second)],
+        [max(a, b) for a, b in zip(first, second, strict=True)],
         max_seqlen_q,
         q_heads,
         kv_heads,
@@ -917,7 +917,11 @@ def test_public_ops_select_the_balanced_path_only_with_a_schedule(tmp_path) -> N
     plain = _verify_inputs(
         [900 * PAGE_SIZE + 3, 1, 1, 1], 1, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64, 37
     )
-    plain_call = dict(q=plain["q"], k_cache=plain["k_cache"], v_cache=plain["v_cache"])
+    plain_call = {
+        "q": plain["q"],
+        "k_cache": plain["k_cache"],
+        "v_cache": plain["v_cache"],
+    }
     assert not mha_decode_takes_schedule(
         max_seqlen_q=1, **plain_call, block_draft=False
     )
@@ -939,12 +943,12 @@ def test_public_ops_select_the_balanced_path_only_with_a_schedule(tmp_path) -> N
         64,
         37,
     )
-    call = dict(
-        q=inputs["q"],
-        k_cache=inputs["k_cache"],
-        v_cache=inputs["v_cache"],
-        max_seqlen_q=VERIFY_TOKENS,
-    )
+    call = {
+        "q": inputs["q"],
+        "k_cache": inputs["k_cache"],
+        "v_cache": inputs["v_cache"],
+        "max_seqlen_q": VERIFY_TOKENS,
+    }
     assert mha_decode_takes_schedule(**call, block_draft=False)
     assert not mha_decode_takes_schedule(window_left=511, **call, block_draft=False)
     assert (
@@ -1075,18 +1079,18 @@ def test_output_gate_is_bitwise_to_the_separate_gated_norm(
     gate = torch.randn(
         rows, 3 * Q_HEADS * HEAD_DIM, device="cuda", generator=generator
     ).bfloat16()[:, Q_HEADS * HEAD_DIM : 2 * Q_HEADS * HEAD_DIM]
-    common = dict(
-        q=inputs["q"],
-        k_cache=inputs["k_cache"],
-        v_cache=inputs["v_cache"],
-        page_table=inputs["page_table"],
-        cache_seqlens=inputs["cache_seqlens"],
-        max_seqlen_k=inputs["max_seqlen_k"],
-        max_seqlen_q=max_seqlen_q,
-        window_left=window_left,
-        block_draft=False,
-        batch_invariant=False,
-    )
+    common = {
+        "q": inputs["q"],
+        "k_cache": inputs["k_cache"],
+        "v_cache": inputs["v_cache"],
+        "page_table": inputs["page_table"],
+        "cache_seqlens": inputs["cache_seqlens"],
+        "max_seqlen_k": inputs["max_seqlen_k"],
+        "max_seqlen_q": max_seqlen_q,
+        "window_left": window_left,
+        "block_draft": False,
+        "batch_invariant": False,
+    }
     if schedule:
         common["schedule"] = mha_decode_schedule(
             inputs["q"],
@@ -1172,18 +1176,18 @@ def test_output_gate_matches_the_separate_gated_norm_at_every_head_count(
     gate = torch.randn(
         rows, q_heads * HEAD_DIM, device="cuda", generator=generator
     ).bfloat16()
-    common = dict(
-        q=inputs["q"],
-        k_cache=inputs["k_cache"],
-        v_cache=inputs["v_cache"],
-        page_table=inputs["page_table"],
-        cache_seqlens=inputs["cache_seqlens"],
-        max_seqlen_k=inputs["max_seqlen_k"],
-        max_seqlen_q=max_seqlen_q,
-        window_left=-1,
-        block_draft=False,
-        batch_invariant=False,
-    )
+    common = {
+        "q": inputs["q"],
+        "k_cache": inputs["k_cache"],
+        "v_cache": inputs["v_cache"],
+        "page_table": inputs["page_table"],
+        "cache_seqlens": inputs["cache_seqlens"],
+        "max_seqlen_k": inputs["max_seqlen_k"],
+        "max_seqlen_q": max_seqlen_q,
+        "window_left": -1,
+        "block_draft": False,
+        "batch_invariant": False,
+    }
     if schedule:
         common["schedule"] = mha_decode_schedule(
             inputs["q"],

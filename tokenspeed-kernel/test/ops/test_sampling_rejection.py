@@ -344,11 +344,11 @@ def _old_greedy_walk(candidate_ids, scores, anchors) -> list[list[int]]:
 
 
 # Greedy; top-k; no filter; top-p without top-k (falls back); top-k and top-p.
-_MIXED_WALK = dict(
-    temperature=[1.0, 0.8, 1.3, 0.9, 0.5, 1.0],
-    top_k=[1, 64, TOP_K_DISABLED, TOP_K_DISABLED, 20, 1],
-    top_p=[1.0, 1.0, 1.0, 0.9, 0.9, 1.0],
-)
+_MIXED_WALK = {
+    "temperature": [1.0, 0.8, 1.3, 0.9, 0.5, 1.0],
+    "top_k": [1, 64, TOP_K_DISABLED, TOP_K_DISABLED, 20, 1],
+    "top_p": [1.0, 1.0, 1.0, 0.9, 0.9, 1.0],
+}
 
 
 @pytest.mark.parametrize(("steps", "top_k"), ((1, 4), (7, 16), (5, 6)))
@@ -791,7 +791,7 @@ def test_rows_without_q_match_the_plain_path_bitwise(
     no_draft = torch.full((bs, 1), -1, dtype=torch.int32, device=device)
     drafts = torch.cat([batch.candidates[:, 1:], no_draft], dim=1).reshape(-1)
     assert torch.equal(row_accept != 0, draft_row & (target == drafts))
-    for got, want in zip(new, old):
+    for got, want in zip(new, old, strict=True):
         assert torch.equal(got, want)
     assert sorted(set(new[2].tolist())) == list(range(n))
 
@@ -950,7 +950,7 @@ def test_chain_row_decisions_reproduce_exact_match_verify(device: str) -> None:
                 write_rejected_targets=False,
             )
         batch_outputs.append((predicts, accept_index, accept_length))
-    for got, want in zip(*batch_outputs):
+    for got, want in zip(*batch_outputs, strict=True):
         assert torch.equal(got, want)
 
 
@@ -1048,16 +1048,16 @@ def test_rejection_verify_is_lossless(case: str, device: str) -> None:
             dim=1,
         )
         parts.append(
-            dict(
-                label=label,
-                count=count,
-                top_k=top_k,
-                top_p=top_p,
-                q=q.expand(count, -1, -1),
-                q_ids=q_ids.expand(count, -1, -1),
-                has_q=torch.full((count,), has_q),
-                lanes=lanes,
-            )
+            {
+                "label": label,
+                "count": count,
+                "top_k": top_k,
+                "top_p": top_p,
+                "q": q.expand(count, -1, -1),
+                "q_ids": q_ids.expand(count, -1, -1),
+                "has_q": torch.full((count,), has_q),
+                "lanes": lanes,
+            }
         )
     bs = sum(part["count"] for part in parts)
     batch = _VerifyBatch(

@@ -93,7 +93,7 @@ def test_dense_split_k_reduction_multiple_tiles():
 
 
 def test_dense_buffers_fit_k_and_shared_lds():
-    tile = dict(block_m=16, block_n=16, block_k=256)
+    tile = {"block_m": 16, "block_n": 16, "block_k": 256}
     # Two programs per CU still fit eight 16 x 16 stages.
     assert _dense_num_buffers(8, 28, 393, **tile) == 8
     assert _dense_num_buffers(8, 3, 224, **tile) == 3

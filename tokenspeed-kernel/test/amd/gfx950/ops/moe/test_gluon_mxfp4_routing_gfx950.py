@@ -35,10 +35,10 @@ if not is_cdna4():
     )
 
 
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
     _biased_grouped_topk_reference,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
     invoke_sigmoid_bias_topk_route_gluon,
     invoke_sigmoid_bias_topk_route_prefill_gluon,
 )

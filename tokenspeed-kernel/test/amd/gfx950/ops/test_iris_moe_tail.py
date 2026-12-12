@@ -67,9 +67,9 @@ def test_moe_gather_vector_codegen(rank, prefix_is_sharded, tmp_path):
         "PREFIX_IS_SHARDED": prefix_is_sharded,
         "WAIT_STORES": iris_arch_policy(ArchVersion(9, 5)).wait_stores,
     }
-    signature = {name: "*bf16" for name in fn.arg_names[:4]}
+    signature = dict.fromkeys(fn.arg_names[:4], "*bf16")
     signature["ready_flags"] = "*i32"
-    signature.update({name: "i64" for name in fn.arg_names[5:13]})
+    signature.update(dict.fromkeys(fn.arg_names[5:13], "i64"))
     signature.update(
         {name: "i32" for name in fn.arg_names[13:] if name not in constants}
     )

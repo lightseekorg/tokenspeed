@@ -93,7 +93,7 @@ def test_outputs_match_the_reference_on_both_devices(width, target_rows):
             lengths.to(device),
             *outputs,
         )
-        for actual, reference in zip(outputs, expected):
+        for actual, reference in zip(outputs, expected, strict=True):
             assert torch.equal(actual.cpu(), reference), device
 
 
@@ -116,7 +116,7 @@ def test_batch_sizes_and_lengths_reuse_one_kernel():
             reference = _expected(
                 candidates[:rows].cpu(), targets[:rows].cpu(), lengths[:rows].cpu()
             )
-            for actual, ref in zip(sliced, reference):
+            for actual, ref in zip(sliced, reference, strict=True):
                 assert torch.equal(actual.cpu(), ref)
 
 

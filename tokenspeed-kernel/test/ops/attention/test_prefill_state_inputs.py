@@ -198,9 +198,12 @@ def test_out_of_range_ids_leave_guard_pages(
         if 0 < source < ssm_blocks:
             expected_state[row] = ssm_before[1 + source]
             expected_history[row] = True
-        if 0 < source < conv_blocks and 0 < destination < conv_blocks:
-            if source != destination:
-                expected_conv[1 + destination] = conv_before[1 + source]
+        if (
+            0 < source < conv_blocks
+            and 0 < destination < conv_blocks
+            and source != destination
+        ):
+            expected_conv[1 + destination] = conv_before[1 + source]
     assert expected_history.any() and not expected_history.all()
 
     reference_conv = conv_before.clone()

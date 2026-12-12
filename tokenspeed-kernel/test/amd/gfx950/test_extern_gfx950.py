@@ -29,7 +29,7 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel_amd._extern import (  # noqa: E402
+from tokenspeed_kernel_amd._extern import (
     arithmetic_fence,
     extern_compile_options,
     release_wait_vmem,
@@ -41,7 +41,7 @@ from tokenspeed_kernel_amd._extern import (  # noqa: E402
     wave_popcount_i64,
     wave_uniform_i32,
 )
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl, gluon
 
 
 @gluon.jit

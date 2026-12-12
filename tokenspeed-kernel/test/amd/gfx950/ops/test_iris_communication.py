@@ -23,7 +23,6 @@ import math
 import os
 import time
 import traceback
-from typing import List, Tuple
 from unittest.mock import Mock
 
 import pytest
@@ -201,7 +200,7 @@ def test_discover_world_tells_hosts_apart_as_iris_does(hosts, spans_hosts, reaso
 # ---------------------------------------------------------------------------
 
 
-def _ar_shape_cases() -> List[Tuple[int, ...]]:
+def _ar_shape_cases() -> list[tuple[int, ...]]:
     """Shapes covering small, vector, and 2-D cases."""
     return [
         (8,),
@@ -210,11 +209,11 @@ def _ar_shape_cases() -> List[Tuple[int, ...]]:
     ]
 
 
-def _ar_graph_shape_cases() -> List[Tuple[int, ...]]:
+def _ar_graph_shape_cases() -> list[tuple[int, ...]]:
     return [(16, 4096), (64, 4096)]
 
 
-def _ar_output_shape_cases() -> List[Tuple[Tuple[int, ...], ...]]:
+def _ar_output_shape_cases() -> list[tuple[tuple[int, ...], ...]]:
     """Producer-direct collections spanning one, two, and three outputs."""
     return [
         ((16, 7168),),
@@ -661,7 +660,9 @@ def _check_all_reduce_symmetric_outputs(
     result_bytes = sum(output.numel() for output in outputs) * state.dtype.itemsize
     assert all(result.untyped_storage().nbytes() == result_bytes for result in results)
     expected_value = world_size * (world_size + 1) // 2
-    for index, (output, result) in enumerate(zip(outputs, results), start=1):
+    for index, (output, result) in enumerate(
+        zip(outputs, results, strict=True), start=1
+    ):
         torch.testing.assert_close(
             result,
             torch.full_like(output, index * expected_value),
@@ -677,7 +678,9 @@ def _check_all_reduce_symmetric_outputs(
         snapshots.append(results)
     torch.cuda.synchronize()
     for scale, results in enumerate(snapshots, start=1):
-        for index, (output, result) in enumerate(zip(outputs, results), start=1):
+        for index, (output, result) in enumerate(
+            zip(outputs, results, strict=True), start=1
+        ):
             torch.testing.assert_close(
                 result,
                 torch.full_like(output, scale * index * expected_value),
@@ -699,7 +702,9 @@ def _check_all_reduce_symmetric_outputs(
         eager_results.append(iris_all_reduce_symmetric(state, outputs))
         graph.replay()
     torch.cuda.synchronize()
-    for index, (output, result) in enumerate(zip(outputs, graph_results), start=1):
+    for index, (output, result) in enumerate(
+        zip(outputs, graph_results, strict=True), start=1
+    ):
         torch.testing.assert_close(
             result,
             torch.full_like(output, index * expected_value),
@@ -1065,7 +1070,18 @@ def _check_gated_projection_attnres(k3_state, rank: int, device) -> None:
         )
         partial = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=device)
 
-        def unfused():
+        def unfused(
+            *,
+            x=x,
+            gate=gate,
+            norm_weight=norm_weight,
+            weight=weight,
+            partial=partial,
+            residual=residual,
+            score_weight=score_weight,
+            output_weight=output_weight,
+            scratch=scratch,
+        ):
             launch_gluon_gated_norm_gemv_a16w16_gfx950(
                 x, gate, norm_weight, weight, partial, 1e-5
             )
@@ -1377,7 +1393,7 @@ def test_iris_all_reduce_on_gpus_past_the_rank_index(allocator_type):
 # the full ``max_token_num`` (8192) so we exercise both the small-M code
 # path and the path that walks the full symmetric heap buffer. Hidden=2880
 # is the gpt-oss-120b size we use elsewhere.
-_ARRMS_TOKEN_CASES: List[int] = [1, 64, 256, 1024, 8192]
+_ARRMS_TOKEN_CASES: list[int] = [1, 64, 256, 1024, 8192]
 _ARRMS_HIDDEN_DIM = 2880
 _ARRMS_EPS = 1e-6
 

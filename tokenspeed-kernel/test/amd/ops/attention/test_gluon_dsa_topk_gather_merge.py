@@ -421,7 +421,7 @@ def _ranks_worker(rank: int, port: int) -> None:
             torch.cuda._sleep(500_000)
         results.append(merged(*inputs, riders))
     torch.cuda.synchronize()
-    for result, (_, riders, expected) in zip(results, calls):
+    for result, (_, riders, expected) in zip(results, calls, strict=True):
         assert_same(result, expected, riders)
     dist.barrier()
     keys = merge.mailbox.view(2, max_rows, DEGREE, -1)

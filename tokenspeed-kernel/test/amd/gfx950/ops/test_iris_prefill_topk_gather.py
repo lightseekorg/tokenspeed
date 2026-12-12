@@ -141,7 +141,7 @@ def _topk_gather_worker(rank: int, port: int) -> None:
             torch.cuda._sleep(200_000)
         results.append(k3_state.gather_prefill_topk(selection, lens))
     torch.cuda.synchronize()
-    for result, (_, _, expected) in zip(results, calls):
+    for result, (_, _, expected) in zip(results, calls, strict=True):
         torch.testing.assert_close(result[0], expected[0], atol=0, rtol=0)
         torch.testing.assert_close(result[1], expected[1], atol=0, rtol=0)
     dist.barrier()

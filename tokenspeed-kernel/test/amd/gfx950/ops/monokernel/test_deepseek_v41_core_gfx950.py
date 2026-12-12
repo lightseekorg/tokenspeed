@@ -33,13 +33,13 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import words  # noqa: E402
-from tokenspeed_kernel.ops.attention import dsv41  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
+from monokernel_testing import words
+from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     core,
     layer,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (
     Dims,
 )
 

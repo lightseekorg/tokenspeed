@@ -37,13 +37,13 @@ if not is_amd() or torch.version.hip is None:
 
 # Loading goes through the hipblaslt.py entry point that serving uses;
 # tuning and the file stamp are the _hipblaslt implementation's.
-from tokenspeed_kernel.ops.gemm._hipblaslt.tuning import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm._hipblaslt.tuning import (
     TUNED_CONFIG_DIR,
     find_hipblaslt_tuned_file,
     hipblaslt_file_sections,
     tune_hipblaslt_solutions,
 )
-from tokenspeed_kernel.ops.gemm.hipblaslt import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm.hipblaslt import (
     load_hipblaslt_tuned_solutions,
 )
 
@@ -107,7 +107,8 @@ def test_unlisted_shape_keeps_default_solution(tuned_file):
 
 def test_rejects_file_from_another_stack(tuned_file, tmp_path):
     stale = tmp_path / "stale.csv"
-    lines = open(tuned_file).read().splitlines()
+    with open(tuned_file) as f:
+        lines = f.read().splitlines()
     stale.write_text(
         "\n".join(
             (
@@ -129,7 +130,8 @@ def test_rejects_file_from_another_stack(tuned_file, tmp_path):
 
 
 def _restamp(src: str, dst, key: str, value: str) -> None:
-    lines = open(src).read().splitlines()
+    with open(src) as f:
+        lines = f.read().splitlines()
     prefix = f"Validator,{key},"
     dst.write_text(
         "\n".join(prefix + value if line.startswith(prefix) else line for line in lines)
@@ -144,7 +146,8 @@ def _gemm_rows(path) -> set[str]:
 
 def test_tuning_extends_existing_file(tuned_file, tmp_path):
     path = tmp_path / "extended.csv"
-    path.write_bytes(open(tuned_file, "rb").read())
+    with open(tuned_file, "rb") as f:
+        path.write_bytes(f.read())
     before = _gemm_rows(path)
     count = tune_hipblaslt_solutions(
         shapes=[(N, K)],
@@ -285,7 +288,8 @@ def test_off_unless_loaded(tmp_path):
 
 
 def test_online_tuning_adds_unlisted_gemms_in_memory(tuned_file, tmp_path):
-    before = open(tuned_file, "rb").read()
+    with open(tuned_file, "rb") as f:
+        before = f.read()
     listed = next(
         line.split(",")[2] for line in before.decode().splitlines() if "tn_" in line
     )
@@ -309,7 +313,8 @@ def test_online_tuning_adds_unlisted_gemms_in_memory(tuned_file, tmp_path):
         f"assert list(results) == ['tn_{N}_{UNTUNED_M}_{K}_ld_{K}_{K}_{N}'], results\n",
         cwd=tmp_path,
     )
-    assert open(tuned_file, "rb").read() == before
+    with open(tuned_file, "rb") as f:
+        assert f.read() == before
     assert list(tmp_path.iterdir()) == []
 
 

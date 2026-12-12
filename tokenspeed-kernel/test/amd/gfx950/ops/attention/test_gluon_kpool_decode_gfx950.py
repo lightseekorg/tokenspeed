@@ -430,14 +430,14 @@ def _selection_inputs(seq_lens_list, q_len, seed, table_width):
     plane, keys = _plane(_num_pages(seq_lens_list), generator)
     table = _block_table(seq_lens_list, table_width, plane.shape[0], generator)
     tokens = len(seq_lens_list) * q_len
-    return dict(
-        plane=plane,
-        keys=keys,
-        table=table,
-        seq_lens=torch.tensor(seq_lens_list, device=_DEVICE, dtype=torch.int32),
-        q=_query(tokens, generator),
-        weights=_weights(tokens, generator),
-    )
+    return {
+        "plane": plane,
+        "keys": keys,
+        "table": table,
+        "seq_lens": torch.tensor(seq_lens_list, device=_DEVICE, dtype=torch.int32),
+        "q": _query(tokens, generator),
+        "weights": _weights(tokens, generator),
+    }
 
 
 def _select(inputs, q_len, max_seq_len):
@@ -605,16 +605,16 @@ def test_selection_matches_portable_path_on_other_geometries(
     weights = _weights(tokens, generator)
     seq_lens = torch.tensor(seq_lens_list, device=_DEVICE, dtype=torch.int32)
     cols = _TOPK * pool_size + (pool_size - 1 if append_tail else 0)
-    common = dict(
-        pool_size=pool_size,
-        page_size=page_size,
-        kv_page_size=kv_page,
-        topk_pools=_TOPK,
-        softmax_scale=_SCALE,
-        q_len_per_req=q_len,
-        append_tail=append_tail,
-        max_seq_len=width * kv_page,
-    )
+    common = {
+        "pool_size": pool_size,
+        "page_size": page_size,
+        "kv_page_size": kv_page,
+        "topk_pools": _TOPK,
+        "softmax_scale": _SCALE,
+        "q_len_per_req": q_len,
+        "append_tail": append_tail,
+        "max_seq_len": width * kv_page,
+    }
     actual = kpool_decode_topk(
         q,
         plane,

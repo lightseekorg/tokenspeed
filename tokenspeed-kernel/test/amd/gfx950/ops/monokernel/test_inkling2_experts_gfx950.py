@@ -40,35 +40,33 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import fill, fill_words, words  # noqa: E402
-from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+from monokernel_testing import fill, fill_words, words
+from tokenspeed_kernel.ops.communication._iris import (
     IrisGroup,
     get_or_create_context,
 )
-from tokenspeed_kernel.ops.communication.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.communication.triton import (
     rank_ordered_fold,
 )
-from tokenspeed_kernel.ops.conv import inkling_ring_sconv  # noqa: E402
-from tokenspeed_kernel.ops.moe._triton.block_scaled import (  # noqa: E402
+from tokenspeed_kernel.ops.conv import inkling_ring_sconv
+from tokenspeed_kernel.ops.moe._triton.block_scaled import (
     _fold_routes,
     _quantized_buffers,
     _swiglu_quantize_routes,
 )
-from tokenspeed_kernel.ops.moe._triton.common import _routing  # noqa: E402
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (  # noqa: E402
+from tokenspeed_kernel.ops.moe._triton.common import _routing
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
     gluon_block_scaled_moe_routes_mm_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (
     conv,
     experts,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
-    plan as ip,
-)
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import plan as ip
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag
 
 NUM_WARPS = 8
 STEP = 11

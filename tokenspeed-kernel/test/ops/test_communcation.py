@@ -20,7 +20,6 @@
 
 import socket
 import traceback
-from typing import List
 
 import pytest
 import torch
@@ -82,7 +81,7 @@ def test_alloc_symm_escapes_inference_mode(monkeypatch):
     tensor.copy_(torch.ones_like(tensor))
 
 
-def token_cases(world_size: int) -> List[List[int]]:
+def token_cases(world_size: int) -> list[list[int]]:
     cases = [
         [8] * world_size,
         [8 + rank for rank in range(world_size)],
@@ -137,7 +136,7 @@ def worker_main(rank: int, world_size: int, port: int, hidden_size: int) -> None
 
 
 def check_all_gather(
-    rsag, rank: int, world_size: int, tokens: List[int], hidden_size: int, device
+    rsag, rank: int, world_size: int, tokens: list[int], hidden_size: int, device
 ) -> None:
     local_tokens = tokens[rank]
     local = torch.full(
@@ -317,7 +316,7 @@ def check_allreduce_residual_rmsnorm(rank: int, world_size: int, device) -> None
 
 
 def check_reduce_scatter(
-    rsag, rank: int, world_size: int, tokens: List[int], hidden_size: int, device
+    rsag, rank: int, world_size: int, tokens: list[int], hidden_size: int, device
 ) -> None:
     full = torch.full(
         (sum(tokens), hidden_size),

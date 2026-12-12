@@ -30,11 +30,11 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
-from tokenspeed_kernel.ops.gemm import mm, mv_fp8_weight  # noqa: E402
-from tokenspeed_kernel.ops.gemm.native import torch_mv_fp8_weight  # noqa: E402
-from tokenspeed_kernel.ops.quantization import quantize_fp8  # noqa: E402
-from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
+from tokenspeed_kernel.ops.gemm import mm, mv_fp8_weight
+from tokenspeed_kernel.ops.gemm.native import torch_mv_fp8_weight
+from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
     gluon_gemv_a16w8_gfx950,
     launch_gluon_gemv_a16w8_gfx950,
     prefers_gluon_gemv_a16w8_gfx950,

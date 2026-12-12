@@ -35,18 +35,16 @@ from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 if not is_cdna4():
     pytest.skip("the projected DSA decode is gfx950's", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode,
     dsa_decode_projected_value,
     dsa_decode_projected_value_supported,
     dsa_prefill,
 )
-from tokenspeed_kernel.ops.quantization.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization.triton import (
     _fp8_token_group_quantize_kernel,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
-    attention as gfx950_dsa,
-)
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import attention as gfx950_dsa
 
 _KV_LORA_RANK = 512
 _ROPE = 64
@@ -296,7 +294,7 @@ def test_sorted_slot_order_reaches_the_gluon_cores(tokens: int) -> None:
                 **kwargs,
             ),
         )
-    for expected, got in zip(by_order["selection"], by_order["sorted"]):
+    for expected, got in zip(by_order["selection"], by_order["sorted"], strict=True):
         assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
 
 

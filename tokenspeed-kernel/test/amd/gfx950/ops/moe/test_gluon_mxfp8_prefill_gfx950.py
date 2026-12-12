@@ -35,20 +35,20 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from test_gluon_mxfp4_situ_gfx950 import _make_mxfp4_module  # noqa: E402
-from tokenspeed_kernel.ops.moe import (  # noqa: E402
+from test_gluon_mxfp4_situ_gfx950 import _make_mxfp4_module
+from tokenspeed_kernel.ops.moe import (
     latent_moe_decode_pipeline_available,
     latent_moe_expert_shared,
 )
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
-from tokenspeed_kernel_amd._triton import (  # noqa: E402
+from tokenspeed_kernel_amd._triton import (
     gl,
     gluon,
     triton,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.expert_mesh import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.expert_mesh import (
     _build_small_mesh,
     _clear_mesh,
     _count_mesh,
@@ -56,7 +56,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.expert_mesh import (  # noqa: E4
     _scatter_mesh,
     sort_expert_slots,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp8_gemm import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp8_gemm import (
     _A,
     _SHARED,
     _a_offsets,
@@ -69,25 +69,23 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp8_gemm import (  # noqa: E40
     _publish_a,
     _situ,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp8_quantize import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp8_quantize import (
     _quantize_mxfp8_kernel,
     _quantize_sorted_mxfp8,
     _sort_mxfp8_scales,
     quantize_mxfp8,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     n16_mxfp4_shape,
     preprocess_n16_mxfp4_weights,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_mxfp8 import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_mxfp8 import (
     mxfp8_situ_prefill,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.situ_decode import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.situ_decode import (
     _stage2_a16w4_warp_gemv_combine,
     gluon_a16w4_situ_warp_decode_ep_gfx950,
 )
-
-# noqa: E402
 
 _NAMES = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
 _RAW_NAMES = ("w13_weight", "w13_scale", "w2_weight", "w2_scale")

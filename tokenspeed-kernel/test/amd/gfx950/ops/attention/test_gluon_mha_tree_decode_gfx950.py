@@ -38,11 +38,11 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.attention.tree import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.tree import (
     tree_decode_attention,
     tree_decode_query_dtype,
 )
-from tokenspeed_kernel_amd.ops.gfx950.attention.mha.tree import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.attention.mha.tree import (
     launch_gluon_mha_tree_decode_gfx950,
 )
 

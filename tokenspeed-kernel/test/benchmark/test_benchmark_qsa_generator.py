@@ -59,7 +59,9 @@ def test_selected_slots_follow_each_rows_prefix() -> None:
     )
 
     assert slots.shape == (4, 6) and slots.dtype == torch.int32
-    for row, (position, request) in enumerate(zip(positions, request_index)):
+    for row, (position, request) in enumerate(
+        zip(positions, request_index, strict=True)
+    ):
         valid = slots[row][slots[row] >= 0]
         start = 2 + int(request) * 16
         assert valid.numel() == min(int(position), 6)

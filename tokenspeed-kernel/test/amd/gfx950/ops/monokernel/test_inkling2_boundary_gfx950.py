@@ -36,28 +36,26 @@ from utils import is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import fill, payloads  # noqa: E402
-from test_inkling2_head_gfx950 import (  # noqa: E402
+from monokernel_testing import fill, payloads
+from test_inkling2_head_gfx950 import (
     _assert_writes_only,
     _regular_mix,
     _words,
 )
-from tokenspeed_kernel.ops.layernorm.precision import (  # noqa: E402
+from tokenspeed_kernel.ops.layernorm.precision import (
     rmsnorm_precision,
 )
-from tokenspeed_kernel.ops.residual.attention import (  # noqa: E402
+from tokenspeed_kernel.ops.residual.attention import (
     attention_residual_partials,
 )
-from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
+from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (
     mix,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
-    plan as ip,
-)
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import plan as ip
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag
 
 NUM_WARPS = 8
 STEP = 17
@@ -67,7 +65,7 @@ Q = gl.constexpr(ip.SET_QUERIES)
 SWEEP_CASES = [
     pytest.param(rows, chain, stored, id=f"{rows}-{chain}-{stored}")
     for (rows, chain), stored in zip(
-        [(1, 1), (4, 4), (8, 8), (16, 8), (32, 8), (64, 8)], [1, 3, 7] * 2
+        [(1, 1), (4, 4), (8, 8), (16, 8), (32, 8), (64, 8)], [1, 3, 7] * 2, strict=True
     )
 ]
 # The MLP mix and the attention norm take a task a row, the same code at

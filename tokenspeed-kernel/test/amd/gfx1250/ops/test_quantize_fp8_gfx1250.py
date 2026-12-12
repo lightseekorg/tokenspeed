@@ -29,16 +29,16 @@ from utils import assert_no_triton_compile, is_cdna5
 if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
 
-from tokenspeed_kernel.ops.quantization import quantize_fp8  # noqa: E402
-from tokenspeed_kernel.ops.quantization.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.quantization.triton import (
     triton_quantize_fp8_group32_ue8m0,
 )
-from tokenspeed_kernel.selection import select_kernel  # noqa: E402
-from tokenspeed_kernel.signature import (  # noqa: E402
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
 )
-from tokenspeed_kernel_amd.ops.gfx1250.quantization import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx1250.quantization import (
     gluon_quantize_fp8_group32_ue8m0_gfx1250,
     launch_gluon_quantize_fp8_group32_ue8m0_gfx1250,
 )

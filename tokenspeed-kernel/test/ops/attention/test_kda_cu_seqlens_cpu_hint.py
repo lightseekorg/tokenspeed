@@ -184,14 +184,14 @@ def test_facade_requires_host_boundaries(monkeypatch):
     q, k, v, g, beta, a_log, dt_bias = _inputs()
     cu = torch.tensor([0, T], dtype=torch.int32)
     cu_cpu = torch.tensor([0, T], dtype=torch.int64)
-    common = dict(
-        capacity=None,
-        plan=None,
-        plan_layer=0,
-        initial_state=torch.zeros(1, HV, K, V),
-        cu_seqlens=cu,
-        lower_bound=-5.0,
-    )
+    common = {
+        "capacity": None,
+        "plan": None,
+        "plan_layer": 0,
+        "initial_state": torch.zeros(1, HV, K, V),
+        "cu_seqlens": cu,
+        "lower_bound": -5.0,
+    }
 
     with pytest.raises(TypeError):
         attn.kda_paged_prefill(q, k, v, g, beta, a_log, dt_bias, **common)
@@ -234,19 +234,19 @@ def test_solution_wrappers_forward_host_boundaries(monkeypatch):
 
     q, k, v, g, beta, a_log, dt_bias = _inputs()
     cu = torch.tensor([0, T], dtype=torch.int32)
-    kwargs = dict(
-        q=q,
-        k=k,
-        v=v,
-        g_raw=g,
-        beta_logits=beta,
-        A_log=a_log,
-        dt_bias=dt_bias,
-        initial_state=torch.zeros(1, HV, K, V),
-        cu_seqlens=cu,
-        lower_bound=-5.0,
-        cu_seqlens_cpu=torch.tensor([0, T], dtype=torch.int64),
-    )
+    kwargs = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "g_raw": g,
+        "beta_logits": beta,
+        "A_log": a_log,
+        "dt_bias": dt_bias,
+        "initial_state": torch.zeros(1, HV, K, V),
+        "cu_seqlens": cu,
+        "lower_bound": -5.0,
+        "cu_seqlens_cpu": torch.tensor([0, T], dtype=torch.int64),
+    }
 
     kd_triton.triton_nvidia_kda_paged_prefill(**dict(kwargs))
     assert received[-1]["cu_seqlens_cpu"] is kwargs["cu_seqlens_cpu"]

@@ -32,27 +32,25 @@ if not is_cdna4():
 
 from tokenspeed_kernel.ops.quantization import quantize_mxfp4 as kernel_quantize_mxfp4
 from tokenspeed_kernel.ops.quantization import quantize_mxfp8 as kernel_quantize_mxfp8
-from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._layouts import (  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._layouts import (
     _mxfp4_swiglu_reduce,
     _swiglu_reduce,
     get_mfma_layout,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
     _quantize_mxfp4_activation,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
     _mxfp4_quantize_tile,
     _mxfp4_quantize_tile_in_layout,
     _mxfp8_quantize_tile,
     quantize_mxfp8_sorted_routes,
     scaled_downcast_layout,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
     swizzle_cdna4_mxfp4_scale,
 )
-
-# noqa: E402
 
 
 def _unswizzle_cdna4_route_scales(

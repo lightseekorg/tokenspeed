@@ -247,20 +247,20 @@ def test_retained_benchmark_repetitions_restore_mutable_state(
 ):
     from tokenspeed_kernel.platform import current_platform
 
-    parameters = dict(
-        model_profile="kimi_k3_tp8",
-        heads=12,
-        key_dim=128,
-        value_dim=128,
-        dtype="bfloat16",
-        lower_bound=-5.0,
-        recurrent_layout="v_major",
-        batch=1,
-        draft_token_num=window,
-        conv_kernel_size=4,
-        state_pages=3,
-        state_page_bytes=884736,
-    )
+    parameters = {
+        "model_profile": "kimi_k3_tp8",
+        "heads": 12,
+        "key_dim": 128,
+        "value_dim": 128,
+        "dtype": "bfloat16",
+        "lower_bound": -5.0,
+        "recurrent_layout": "v_major",
+        "batch": 1,
+        "draft_token_num": window,
+        "conv_kernel_size": 4,
+        "state_pages": 3,
+        "state_page_bytes": 884736,
+    }
     if mode == "kda_retained_commit":
         parameters.update(accepted_length=window, layers=2, state_groups=1)
     else:
@@ -332,12 +332,12 @@ def test_retained_benchmark_repetitions_restore_mutable_state(
         if snapshots is None:
             snapshots = [value.clone() for value in current]
         else:
-            for value, saved in zip(current, snapshots):
+            for value, saved in zip(current, snapshots, strict=True):
                 torch.testing.assert_close(value, saved, atol=0, rtol=0)
     if mode == "kda_retained_commit":
         # No request ends: the ring keeps the convolution inputs, so the
         # commit writes no page and runs as a single launch.
-        for layer, (conv, state) in zip(layers, pages):
+        for layer, (conv, state) in zip(layers, pages, strict=True):
             torch.testing.assert_close(layer["conv"], conv, atol=0, rtol=0)
             torch.testing.assert_close(layer["state"], state, atol=0, rtol=0)
         from torch.autograd import DeviceType
@@ -369,21 +369,21 @@ def test_retained_verify_benchmark_keeps_the_raw_qkv_rows(monkeypatch, batch):
     request = BenchmarkRequest(
         family="attention",
         mode="kda_fused_paged_verify",
-        parameters=dict(
-            model_profile="kimi_k3_tp8",
-            heads=12,
-            key_dim=128,
-            value_dim=128,
-            dtype="bfloat16",
-            lower_bound=-5.0,
-            recurrent_layout="v_major",
-            batch=batch,
-            draft_token_num=4,
-            conv_kernel_size=4,
-            state_pages=batch + 2,
-            state_page_bytes=884736,
-            history_length=4,
-        ),
+        parameters={
+            "model_profile": "kimi_k3_tp8",
+            "heads": 12,
+            "key_dim": 128,
+            "value_dim": 128,
+            "dtype": "bfloat16",
+            "lower_bound": -5.0,
+            "recurrent_layout": "v_major",
+            "batch": batch,
+            "draft_token_num": 4,
+            "conv_kernel_size": 4,
+            "state_pages": batch + 2,
+            "state_page_bytes": 884736,
+            "history_length": 4,
+        },
         solution=None,
         registration=None,
         cold_cache=False,
