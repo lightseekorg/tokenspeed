@@ -52,12 +52,12 @@ def cdna5(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("value", [None, ""])
-def test_the_two_shot_is_on_from_one_mib_by_default(cdna5, monkeypatch, value) -> None:
+def test_the_two_shot_is_on_from_512_kib_by_default(cdna5, monkeypatch, value) -> None:
     if value is None:
         monkeypatch.delenv(TwoShot.MIN_BYTES_ENV, raising=False)
     else:
         monkeypatch.setenv(TwoShot.MIN_BYTES_ENV, value)
-    assert TwoShot.min_numel(8, torch.bfloat16) == (1 << 20) // 2
+    assert TwoShot.min_numel(8, torch.bfloat16) == (512 << 10) // 2
 
 
 def test_zero_turns_the_two_shot_off(cdna5, monkeypatch) -> None:
