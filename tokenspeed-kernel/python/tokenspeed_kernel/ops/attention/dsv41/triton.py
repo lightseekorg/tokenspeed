@@ -3214,8 +3214,14 @@ def _dspark_rows_stages_kernel(
     EPS: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
-    # Program (token, stage) writes stage's row of the token: values columns
-    # [512 stage, 512 stage + 512), the stage's norm weight and window.
+    """Write one token's context row of one draft stage to its window.
+
+    Program (token, stage) reads columns [512 stage, 512 stage + 512) of the
+    token's values, applies the stage's kv_norm weight (N0-N3), the RoPE of the
+    token's position and the SWA codec round trip, as _dspark_rows_kernel does,
+    and stores the row in the stage's window (WIN0-WIN3) at the token's slot.
+    Slots that are negative or past the last page write nothing.
+    """
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
@@ -3269,6 +3275,24 @@ def _dspark_rows_stages_kernel(
 def triton_dsv41_dspark_rows_stages(
     values, norm_weights, norm_eps, positions, cos_sin_cache, windows, slots
 ):
+    """Write the context rows of every draft stage in one launch.
+
+    Args:
+        values: BF16 [tokens, 512 * stages] rows with unit column stride.
+        norm_weights: One contiguous [512] kv_norm weight a stage.
+        norm_eps: kv_norm epsilon shared by the stages.
+        positions: Integer [tokens] positions into cos_sin_cache.
+        cos_sin_cache: FP32 [positions, rotary_dim] RoPE table shared by the
+            stages.
+        windows: One BF16 [pages, rows, 512] window a stage, 1-4 stages, all of
+            one shape and stride.
+        slots: Integer [tokens] window slots; negative or out-of-range slots
+            write nothing.
+
+    Returns:
+        None. Stage s's rows land in windows[s], bit for bit what dspark_rows
+        writes for values[:, 512 s : 512 s + 512].
+    """
     stages = len(windows)
     tokens = values.shape[0]
     if (

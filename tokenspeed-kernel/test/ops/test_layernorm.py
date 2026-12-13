@@ -14,6 +14,8 @@ from tokenspeed_kernel.ops.layernorm import (
     add_rmsnorm,
     gemma_rmsnorm,
     grouped_rmsnorm,
+    reference_rmsnorm,
+    reference_rmsnorm_fp8_group32,
 )
 from tokenspeed_kernel.ops.layernorm.triton import (
     _add_rmsnorm_kernel,
@@ -484,6 +486,62 @@ def test_reference_rmsnorm_matches_eager_cast_order(
         reference_rmsnorm(x.t(), weight, eps, None)
     with pytest.raises(ValueError):
         reference_rmsnorm(x, weight[:-1], eps, None)
+
+
+@pytest.mark.parametrize("hidden_size", [128, 4096, 5120])
+@pytest.mark.parametrize("rows", [1, 6, 160, 1024])
+def test_reference_rmsnorm_fp8_group32_matches_norm_then_quantize(
+    rows: int, hidden_size: int, device: str
+) -> None:
+    """One launch writes quantize_fp8's codes and scales of reference_rmsnorm."""
+    if not (platform.is_nvidia or platform.is_cdna4_plus):
+        pytest.skip("requires float8_e4m3fn")
+    torch.manual_seed(rows)
+    eps = 1e-6
+    x = (torch.randn(rows, hidden_size, device=device) * 3).to(torch.bfloat16)
+    x[0, :32] = 0
+    weight = (1 + 0.1 * torch.randn(hidden_size, device=device)).to(torch.bfloat16)
+    expected_codes, expected_scales = quantize_fp8(
+        reference_rmsnorm(x, weight, eps, None),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+        enable_pdl=False,
+        override=None,
+        solution=None,
+    )
+    codes, scales = reference_rmsnorm_fp8_group32(x, weight, eps)
+    assert codes.dtype == torch.float8_e4m3fn
+    assert torch.equal(codes.view(torch.uint8), expected_codes.view(torch.uint8))
+    assert torch.equal(scales.view(torch.uint8), expected_scales.view(torch.uint8))
+    # Column slices of a wider row are accepted.
+    wide = torch.zeros(rows, 2 * hidden_size, device=device, dtype=torch.bfloat16)
+    wide[:, hidden_size:] = x
+    sliced_codes, sliced_scales = reference_rmsnorm_fp8_group32(
+        wide[:, hidden_size:], weight, eps
+    )
+    assert torch.equal(sliced_codes.view(torch.uint8), codes.view(torch.uint8))
+    assert torch.equal(sliced_scales, scales)
+
+
+def test_reference_rmsnorm_fp8_group32_contract(device: str) -> None:
+    if not (platform.is_nvidia or platform.is_cdna4_plus):
+        pytest.skip("requires float8_e4m3fn")
+    x = torch.randn(4, 128, device=device, dtype=torch.bfloat16)
+    weight = torch.ones(128, device=device, dtype=torch.bfloat16)
+    codes, scales = reference_rmsnorm_fp8_group32(x[:0], weight, 1e-6)
+    assert codes.shape == (0, 128) and scales.shape == (0, 4)
+    codes, scales = reference_rmsnorm_fp8_group32(x[:, :0], weight[:0], 1e-6)
+    assert codes.shape == (4, 0) and scales.shape == (4, 0)
+    for bad_x, bad_weight in (
+        (x[:, :96].t(), weight[:4]),
+        (x[:, :120], weight[:120]),
+        (x[0], weight),
+        (x, weight[:96]),
+        (x, torch.ones(256, device=device, dtype=torch.bfloat16)[::2]),
+    ):
+        with pytest.raises(ValueError):
+            reference_rmsnorm_fp8_group32(bad_x, bad_weight, 1e-6)
 
 
 @pytest.mark.parametrize("hidden_size", [128, 2560, 4096, 5120])

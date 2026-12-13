@@ -348,6 +348,48 @@ def test_gluon_dsv41_dense_prefill_dspark_window_gfx950(requests: int) -> None:
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv41_dense_prefill gluon")
+@pytest.mark.parametrize("requests", [12, 128])
+def test_gluon_dsv41_selected_prefill_attention_rope_dspark_window_gfx950(
+    requests: int,
+) -> None:
+    """Width 133 rotates q and the output in the kernel, with no lengths."""
+    scale = 512**-0.5
+    q, kv, indices, lens, sink = _dspark_window_case(requests, 16, seed=11)
+    positions = torch.randint(0, 4096, (q.shape[0],), device=q.device)
+    inv_freq = 1.0 / (10000 ** (torch.arange(0, 64, 2, device=q.device).float() / 64))
+    angles = torch.arange(4096, device=q.device)[:, None].float() * inv_freq
+    table = torch.cat((angles.cos(), angles.sin()), -1).contiguous()
+    inverse = torch.cat((angles.cos(), -angles.sin()), -1).contiguous()
+    unrotated = q.clone()
+    actual = dsv41.selected_prefill_attention_rope(
+        q,
+        None,
+        None,
+        sink,
+        scale,
+        None,
+        256,
+        kv.view(-1, 1, 512),
+        indices,
+        positions,
+        table,
+        inverse,
+    )
+    # The fused kernel leaves q unrotated; the fallback rotates it in place.
+    assert torch.equal(q, unrotated)
+    expected = _dense_prefill(
+        dsv41.rope_inplace(q.clone(), positions, table, None),
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+    )
+    dsv41.rope_inplace(expected, positions, inverse, None)
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
+
+
 @pytest.mark.skipif(
     not (is_cdna4() or is_cdna5()), reason="AMD dsv41_dense_prefill gluon"
 )

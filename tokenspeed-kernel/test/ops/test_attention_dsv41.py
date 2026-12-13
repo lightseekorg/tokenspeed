@@ -1788,6 +1788,92 @@ def test_dspark_rows_matches_norm_rope_round_trip_and_scatter(device):
             dsv41.dspark_rows(**kwargs)
 
 
+def test_dspark_rows_stages_matches_per_stage_rows(device):
+    """One launch writes every stage's rows as one dspark_rows call a stage does."""
+    torch.manual_seed(5)
+    rows, eps = 15, 1e-6
+    table = _rope_table(device)
+    positions = torch.randint(0, 4000, (rows,), device=device)
+    slots = torch.randperm(8 * 64, device=device)[:rows].to(torch.int32)
+    slots[2], slots[7] = -1, 8 * 64 + 3
+    for stages in (1, 3, 4):
+        values = (
+            torch.randn(rows, stages * 512, device=device, dtype=torch.bfloat16) * 3
+        )
+        weights = tuple(
+            (torch.rand(512, device=device) + 0.5).to(torch.bfloat16)
+            for _ in range(stages)
+        )
+        expected = tuple(
+            torch.zeros(8, 64, 512, device=device, dtype=torch.bfloat16)
+            for _ in range(stages)
+        )
+        for stage, window in enumerate(expected):
+            dsv41.dspark_rows(
+                values[:, 512 * stage : 512 * (stage + 1)],
+                weights[stage],
+                eps,
+                positions,
+                table,
+                window,
+                slots,
+                None,
+            )
+        windows = tuple(torch.zeros_like(window) for window in expected)
+        dsv41.dspark_rows_stages(values, weights, eps, positions, table, windows, slots)
+        for got, want in zip(windows, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+    dsv41.dspark_rows_stages(
+        values[:0], weights, eps, positions[:0], table, windows, slots[:0]
+    )
+    window = windows[0]
+    for bad in (
+        dict(values=values[:, :512]),
+        dict(values=values.t()),
+        dict(norm_weights=weights[:3]),
+        dict(norm_weights=(weights[0][:256],) + weights[1:]),
+        dict(windows=windows[:3] + (window[:4],)),
+        dict(windows=windows[:3] + (window[:, :, :256],)),
+        dict(
+            values=torch.cat((values, values[:, :512]), 1),
+            norm_weights=weights + weights[:1],
+            windows=windows + windows[:1],
+        ),
+    ):
+        kwargs = dict(
+            values=values,
+            norm_weights=weights,
+            norm_eps=eps,
+            positions=positions,
+            cos_sin_cache=table,
+            windows=windows,
+            slots=slots,
+        )
+        kwargs.update(bad)
+        with pytest.raises(ValueError):
+            dsv41.dspark_rows_stages(**kwargs)
+
+    # Rows whose window offset passes 2**31 elements, in both launches.
+    pages = 2**31 // (64 * 512) + 1
+    far = torch.empty(pages, 64, 512, device=device, dtype=torch.bfloat16)
+    far_slots = torch.full((rows,), -1, device=device, dtype=torch.int32)
+    far_slots[0], far_slots[1] = pages * 64 - 1, pages * 64 - 2
+    expected = torch.empty(rows, 512, device=device, dtype=torch.bfloat16)
+    dsv41.dspark_rows(
+        values[:, :512], weights[0], eps, positions, table, None, None, expected
+    )
+    dsv41.dspark_rows_stages(
+        values[:, :512], weights[:1], eps, positions, table, (far,), far_slots
+    )
+    torch.testing.assert_close(far[-1, -1], expected[0], rtol=0, atol=0)
+    single_slots = far_slots.clone()
+    single_slots[0] = -1
+    dsv41.dspark_rows(
+        values[:, :512], weights[0], eps, positions, table, far, single_slots, None
+    )
+    torch.testing.assert_close(far[-1, -2], expected[1], rtol=0, atol=0)
+
+
 def test_dspark_anchors_pick_last_accepted_verify_rows(device):
     bs, extends, width, spec = 4, 1, 6, 6
     decodes = bs - extends

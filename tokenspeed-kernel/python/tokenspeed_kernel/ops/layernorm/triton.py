@@ -187,6 +187,12 @@ def _reference_rmsnorm_fp8_group32_kernel(
     EPS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    """RMSNorm one row, round it to X's dtype and quantize it to FP8.
+
+    Program r normalizes row r of X as _reference_rmsnorm_kernel does, then
+    writes N E4M3 codes to Q[r] and one UE8M0 scale exponent per 32 values to
+    S[r]: the codes and scales quantize_fp8 writes for the rounded row.
+    """
     row = tl.program_id(0).to(tl.int64)
     d = tl.arange(0, BLOCK)
     mask = d < N
@@ -230,7 +236,7 @@ def reference_rmsnorm_fp8_group32(
         raise ValueError(f"reference RMSNorm weight must be contiguous [{n}]")
     codes = torch.empty((m, n), dtype=torch.float8_e4m3fn, device=x.device)
     scales = torch.empty((m, n // 32), dtype=torch.uint8, device=x.device)
-    if m:
+    if m and n:
         # The reduction's layout matches _reference_rmsnorm_kernel's.
         _reference_rmsnorm_fp8_group32_kernel[(m,)](
             x,
