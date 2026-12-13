@@ -284,8 +284,11 @@ def _mma_tile(
 
 @gluon.jit
 def _swiglu_weight_rows(n_tile, cols, BLOCK_N: gl.constexpr, INTER: gl.constexpr):
-    """Weight rows of a SwiGLU tile's columns: each 64 columns hold 32 gate
-    rows, then the matching 32 up rows (``INTER`` rows later)."""
+    """Return the weight rows of a SwiGLU tile's columns.
+
+    Each 64 columns hold 32 gate rows, then the matching 32 up rows
+    (``INTER`` rows later).
+    """
     w = cols % 64
     act = n_tile * (BLOCK_N // 2) + (cols // 64) * 32 + w % 32
     return act + INTER * (w // 32)

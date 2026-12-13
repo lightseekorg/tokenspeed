@@ -1117,8 +1117,10 @@ def test_grouped_decode_gemm_splitk_writes_strided_out() -> None:
 
 
 def _quantize_group32_ue8m0(values: torch.Tensor):
-    """Group-32 E4M3 codes and UE8M0 exponents of BF16 rows, as the
-    quantizing epilogue computes them (amax floored at 1e-4)."""
+    """Return group-32 E4M3 codes and UE8M0 exponents of BF16 rows.
+
+    The quantizing epilogue computes them this way (amax floored at 1e-4).
+    """
     groups = values.float().view(values.shape[0], -1, 32)
     amax = groups.abs().amax(-1).clamp_min(1.0e-4)
     bits = (amax * torch.tensor(1.0 / 448.0)).view(torch.int32)

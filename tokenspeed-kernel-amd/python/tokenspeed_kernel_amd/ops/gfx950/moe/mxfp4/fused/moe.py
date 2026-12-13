@@ -2569,9 +2569,10 @@ def _package_prefill_gate_up(
     """Sort routes and run the gate/up GEMM into sorted block-scaled rows.
 
     ``b_layout`` names the W13 bank layout (``B_LAYOUT_*``). With
-    ``fuse_scale`` (``_package_fuses_activation_scale``) the sort runs as one
-    chunk and one launch quantizes the tokens into sorted-route scales; with
-    ``zero_out`` that launch also zeroes ``out``.
+    ``fuse_scale`` (``_package_fuses_activation_scale``) one launch quantizes
+    the tokens into sorted-route scales, and the sort runs as one chunk where
+    ``_package_single_chunk_sort`` selects it; with ``zero_out`` that launch
+    also zeroes ``out``.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
         gluon_moe_sorting,

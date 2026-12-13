@@ -593,8 +593,11 @@ class DeepseekV4MoE(nn.Module):
         comm_manager: CommManager | None = None,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | None:
-        """``x_quantized`` is the gate/up projection's input when the producer
-        quantized ``hidden_states`` (E4M3 codes and their block scales)."""
+        """Run the shared expert, from producer-quantized rows when supplied.
+
+        ``x_quantized`` is the gate/up projection's input when the producer
+        quantized ``hidden_states`` (E4M3 codes and their block scales).
+        """
         if self.shared_experts is None:
             return None
         if comm_manager is not None:
@@ -870,8 +873,11 @@ class DeepseekV4MoE(nn.Module):
         gate_rows: V41GateRows | None = None,
         shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """The MoE output; ``staging`` is ``forward_mega_moe``'s and
-        ``shared_x_quantized`` is ``forward_normal``'s."""
+        """Return the MoE output.
+
+        ``staging`` is ``forward_mega_moe``'s and ``shared_x_quantized`` is
+        ``forward_normal``'s.
+        """
         if self.use_mega_moe:
             if out is not None:
                 raise ValueError("DeepSeek V4 MegaMoE does not support out")

@@ -843,7 +843,17 @@ if platform.is_amd:
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Decode MXFP8 gate/up GEMM with the SwiGLU + group-32 FP8 epilogue.
 
-        Return None for row counts without a measured config.
+        Args:
+            x: E4M3 activation codes ``[M, K]``.
+            x_scales: uint8 UE8M0 activation scales ``[M, K / 32]``.
+            weight: E4M3 ``[gate | up]`` weight ``[2 I, K]``.
+            weight_scales: uint8 UE8M0 weight scales ``[2 I, K / 32]``.
+            swiglu_limit: Optional SwiGLU limit (gate at most it, up within it).
+
+        Returns:
+            E4M3 codes ``[M, I]`` and uint8 UE8M0 scales ``[M, I / 32]`` of
+            ``silu(gate) * up``, or None for row counts without a measured
+            config.
         """
         m, k = x.shape
         n = weight.shape[0]

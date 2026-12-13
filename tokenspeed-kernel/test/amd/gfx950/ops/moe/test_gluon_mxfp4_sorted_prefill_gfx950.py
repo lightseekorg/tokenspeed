@@ -314,9 +314,12 @@ def test_sorted_scale_quantize_writes_the_quantize_and_gather_bytes(
 
 
 def test_decode_sort_and_sorted_scale_quantize_reuse_their_compilations() -> None:
-    """Row counts and the zeroing choice are runtime values: after one call
-    per histogram tile, every row count of the one-chunk sort reuses the
-    compiled kernels."""
+    """Decode row counts reuse the sort and sorted-scale quantize binaries.
+
+    Row counts and the zeroing choice are runtime values: after one call per
+    histogram tile, every row count of the one-chunk sort reuses the compiled
+    kernels.
+    """
     hidden = 5120
     x = torch.randn(512, hidden, device="cuda").to(torch.bfloat16)
     out = torch.empty((512, hidden), device="cuda", dtype=torch.bfloat16)
