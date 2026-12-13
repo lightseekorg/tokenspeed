@@ -373,8 +373,9 @@ class _Backend:
         return True
 
     def write_decode_swa_with_q_norm(self, *args, **kwargs):
-        # The synthetic attention takes rotated queries: decline, so the layer
-        # normalizes the q latent and rotates the query itself.
+        """Decline the fused write: the synthetic attention takes rotated
+        queries, so the layer normalizes the q latent and rotates the query
+        itself."""
         return None
 
     def forward_v41(

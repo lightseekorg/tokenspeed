@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import libdevice, tl, triton
@@ -2393,6 +2395,19 @@ def _rope_pad_query_swa_insert(
         )
 
 
+class _DecodeSwaRows(NamedTuple):
+    """The cache view and row geometry that _decode_swa_rows checks."""
+
+    # The cache viewed as [pages, page bytes].
+    flat_cache: torch.Tensor
+    # The rows in a page.
+    page_size: int
+    # The quantization group size.
+    group: int
+    # The value bytes in a row.
+    value_bytes: int
+
+
 def _decode_swa_rows(
     swa,
     positions,
@@ -2409,10 +2424,8 @@ def _decode_swa_rows(
     The rows are for the in-launch writes of _swa_rope_insert_row.
 
     Returns:
-        A tuple (flat_cache, rows_per_page, group, value_bytes_per_row):
-        flat_cache is the cache viewed as [pages, page bytes], rows_per_page
-        the rows in a page, group the quantization group size, and
-        value_bytes_per_row the value bytes in a row.
+        A _DecodeSwaRows with the flat cache view, the rows in a page, the
+        quantization group size and the value bytes in a row.
     """
     if cache_format not in _PAGED_FORMATS["swa"].values():
         raise ValueError(f"{cache_format!r} is not a SWA row format")
@@ -2442,7 +2455,7 @@ def _decode_swa_rows(
     flat = cache.as_strided(
         (cache.shape[0], page_size * row_bytes), (cache.stride(0), 1)
     )
-    return flat, page_size, group, value_bytes
+    return _DecodeSwaRows(flat, page_size, group, value_bytes)
 
 
 @_register_rope("dsv41_rope_pad_query_swa_scatter")
@@ -2465,7 +2478,7 @@ def rope_pad_query_swa_scatter(
     if hp < h:
         raise ValueError(f"heads_out {hp} is below the query's {h} heads")
     output = torch.empty((n, hp, 512), dtype=values.dtype, device=values.device)
-    swa_cache, page_size, group, value_bytes = _decode_swa_rows(
+    swa_rows = _decode_swa_rows(
         swa,
         swa_positions,
         swa_cos_sin_cache,
@@ -2497,19 +2510,19 @@ def rope_pad_query_swa_scatter(
             norm_weight is not None,
             swa_positions,
             swa_cos_sin_cache,
-            swa_cache,
+            swa_rows.flat_cache,
             slots,
             swa.stride(0),
             swa.stride(1),
             swa_positions.stride(0),
             swa_cos_sin_cache.stride(0),
-            swa_cache.stride(0),
+            swa_rows.flat_cache.stride(0),
             slots.stride(0),
-            page_size,
-            swa_cache.shape[0],
+            swa_rows.page_size,
+            swa_rows.flat_cache.shape[0],
             swa_cos_sin_cache.shape[0],
-            group,
-            value_bytes,
+            swa_rows.group,
+            swa_rows.value_bytes,
             _scale_bytes(cache_format),
             num_warps=4,
             enable_fp_fusion=False,
@@ -2665,13 +2678,11 @@ def triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter(
         A tuple (normalized, codes, scales), as triton_rmsnorm_fp8_group32_ue8m0
         returns it, where normalized is the BF16 normalized rows or None.
     """
-    normalized, quantized, scales, rows, scale_stride = (
-        quantization_triton.rmsnorm_fp8_group32_buffers(
-            values, weight, eps, scale_layout, return_normalized
-        )
+    buffers = quantization_triton.rmsnorm_fp8_group32_buffers(
+        values, weight, eps, scale_layout, return_normalized
     )
     m, k = values.shape
-    swa_cache, page_size, group, value_bytes = _decode_swa_rows(
+    swa_rows = _decode_swa_rows(
         swa,
         swa_positions,
         swa_cos_sin_cache,
@@ -2683,15 +2694,15 @@ def triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter(
         m,
     )
     if m:
-        kernel_launcher(_rmsnorm_fp8_group32_swa_insert, (rows, 2))(
+        kernel_launcher(_rmsnorm_fp8_group32_swa_insert, (buffers.rows, 2))(
             values,
             weight,
-            normalized if normalized is not None else values,
-            quantized,
-            scales,
+            buffers.normalized if buffers.normalized is not None else values,
+            buffers.quantized,
+            buffers.scales,
             m,
             values.stride(0),
-            scale_stride,
+            buffers.scale_stride,
             k,
             eps,
             triton.next_power_of_2(k),
@@ -2704,25 +2715,25 @@ def triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter(
             norm_weight is not None,
             swa_positions,
             swa_cos_sin_cache,
-            swa_cache,
+            swa_rows.flat_cache,
             slots,
             swa.stride(0),
             swa.stride(1),
             swa_positions.stride(0),
             swa_cos_sin_cache.stride(0),
-            swa_cache.stride(0),
+            swa_rows.flat_cache.stride(0),
             slots.stride(0),
-            page_size,
-            swa_cache.shape[0],
+            swa_rows.page_size,
+            swa_rows.flat_cache.shape[0],
             swa_cos_sin_cache.shape[0],
-            group,
-            value_bytes,
+            swa_rows.group,
+            swa_rows.value_bytes,
             _scale_bytes(cache_format),
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
         )
-    return normalized, quantized, scales
+    return buffers.normalized, buffers.quantized, buffers.scales
 
 
 register_triton_warmup(

@@ -15,7 +15,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 import math
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
@@ -1827,13 +1827,28 @@ def triton_gated_fp8_quantize(
     return values, scales
 
 
+class RmsnormFp8Group32Buffers(NamedTuple):
+    """The outputs and launch geometry of _rmsnorm_fp8_group32_ue8m0."""
+
+    # The BF16 normalized rows, or None.
+    normalized: torch.Tensor | None
+    # The E4M3 codes.
+    quantized: torch.Tensor
+    # The group-32 scales in the requested layout.
+    scales: torch.Tensor
+    # The number of row programs to launch.
+    rows: int
+    # The scale row stride the kernel takes.
+    scale_stride: int
+
+
 def rmsnorm_fp8_group32_buffers(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
     scale_layout: str,
     return_normalized: bool,
-) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, int, int]:
+) -> RmsnormFp8Group32Buffers:
     """Check the inputs of ``triton_rmsnorm_fp8_group32_ue8m0`` and allocate its outputs.
 
     Args:
@@ -1848,11 +1863,9 @@ def rmsnorm_fp8_group32_buffers(
             False, the first element is None.
 
     Returns:
-        A tuple (normalized, quantized, scales, rows, scale_stride):
-        normalized is the BF16 normalized rows or None, quantized the E4M3
-        codes, scales the group-32 scales in scale_layout, rows the number of
-        row programs to launch, and scale_stride the scale row stride that
-        _rmsnorm_fp8_group32_ue8m0 takes.
+        A RmsnormFp8Group32Buffers with the normalized rows (or None), the
+        E4M3 codes, the scales in scale_layout, the number of row programs to
+        launch and the scale row stride.
     """
     if scale_layout not in ("canonical", "swizzled", "packed", "packed_int16"):
         raise ValueError(f"unsupported group-32 scale layout: {scale_layout!r}")
@@ -1903,7 +1916,7 @@ def rmsnorm_fp8_group32_buffers(
         ).as_strided((m, k // 128), (1, scale_stride))
     else:
         scales = torch.empty((m, k // 32), dtype=torch.uint8, device=x.device)
-    return normalized, quantized, scales, rows, scale_stride
+    return RmsnormFp8Group32Buffers(normalized, quantized, scales, rows, scale_stride)
 
 
 @register_kernel(
@@ -1939,7 +1952,7 @@ def triton_rmsnorm_fp8_group32_ue8m0(
     Returns:
         Tuple of normalized BF16 rows (or ``None``), E4M3 codes, and scales.
     """
-    normalized, quantized, scales, rows, scale_stride = rmsnorm_fp8_group32_buffers(
+    buffers = rmsnorm_fp8_group32_buffers(
         x, weight, eps, scale_layout, return_normalized
     )
     m, k = x.shape
@@ -1952,15 +1965,15 @@ def triton_rmsnorm_fp8_group32_ue8m0(
             else None
         )
         enable_pdl = pdl_enabled()
-        kernel_launcher(_rmsnorm_fp8_group32_ue8m0, (rows,))(
+        kernel_launcher(_rmsnorm_fp8_group32_ue8m0, (buffers.rows,))(
             x,
             weight,
-            normalized if normalized is not None else x,
-            quantized,
-            scales,
+            buffers.normalized if buffers.normalized is not None else x,
+            buffers.quantized,
+            buffers.scales,
             m,
             x.stride(0),
-            scale_stride,
+            buffers.scale_stride,
             k,
             eps,
             triton.next_power_of_2(k),
@@ -1973,7 +1986,7 @@ def triton_rmsnorm_fp8_group32_ue8m0(
             enable_fp_fusion=False,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
-    return normalized, quantized, scales
+    return buffers.normalized, buffers.quantized, buffers.scales
 
 
 register_triton_warmup(
