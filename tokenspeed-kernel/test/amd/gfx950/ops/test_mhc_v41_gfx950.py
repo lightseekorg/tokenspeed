@@ -25,7 +25,14 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
-from tokenspeed_kernel.ops.residual import mhc_apply_pre, mhc_mixes, mhc_post
+from tokenspeed_kernel.ops.residual import (
+    mhc_apply_pre,
+    mhc_mixes,
+    mhc_post,
+    prepare_mhc_shifted_weight,
+    try_mhc_shifted_post_pre_norm,
+    try_mhc_shifted_post_pre_norm_quantize_fp8,
+)
 from tokenspeed_kernel.ops.residual.triton import (
     triton_mhc_apply_pre,
     triton_mhc_mixes,
@@ -193,3 +200,124 @@ def test_gluon_mhc_streams_no_recompile_across_batches() -> None:
     ):
         for tokens in (2, 6, 16, 48, 129, 192, 300, 2048, 2050, 4100):
             run(tokens)
+
+
+def _shifted_args(tokens: int, seed: int, hidden: int = 5120) -> tuple:
+    hidden_states, residual, _, _ = _post_args(tokens, hidden, seed)
+    weight, scale, base = _mixes_args(1, hidden, seed)[1:4]
+    previous = torch.randn_like(residual)
+    pre, post, comb = (
+        t.contiguous()
+        for t in mhc.launch_gluon_mhc_mixes_gfx950(
+            previous, weight, scale, base, RMS_EPS, HC_EPS, SINKHORN_ITERS
+        )
+    )
+    norm_weight = torch.rand(hidden, device=DEVICE, dtype=torch.bfloat16) + 0.5
+    return (
+        hidden_states,
+        residual,
+        pre,
+        post,
+        comb,
+        weight,
+        scale,
+        base,
+        RMS_EPS,
+        HC_EPS,
+        SINKHORN_ITERS,
+        norm_weight,
+        RMS_EPS,
+    )
+
+
+def _within_ulps(actual, expected, ulps: int = 1) -> None:
+    bound = expected.float().abs() * (ulps * 2**-7) + 1e-6
+    excess = ~((actual.float() - expected.float()).abs() <= bound)
+    differing = (actual != expected).float().mean().item()
+    assert not excess.any(), (excess.sum().item(), differing)
+    assert differing < 1e-3, differing
+
+
+# Rows from the kernel's minimum, a tail of neither 32 nor 4, a split count
+# change, and a hidden size whose last finish pass is partial.
+@pytest.mark.parametrize(
+    "tokens,hidden",
+    [
+        (mhc.SHIFTED_MIN_TOKENS, 5120),
+        (4100, 5120),
+        (6001, 5120),
+        (4100, 1152),
+    ],
+)
+def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(
+    tokens: int, hidden: int
+) -> None:
+    args = _shifted_args(tokens, seed=tokens, hidden=hidden)
+    hidden_states, residual, pre, post, comb, weight, scale, base = args[:8]
+    norm_weight = args[11]
+    prepared = prepare_mhc_shifted_weight(weight)
+    assert prepared is not None
+    fused = (prepared, *args[6:])
+    plain = try_mhc_shifted_post_pre_norm(*args[:5], *fused)
+    quantized = try_mhc_shifted_post_pre_norm_quantize_fp8(*args[:5], *fused)
+    new_residual = mhc.launch_gluon_mhc_post_gfx950(
+        hidden_states, residual, post.unsqueeze(-1), comb
+    )
+    assert len(plain) == 5 and len(quantized) == 7
+    for outputs in (plain, quantized):
+        _within_ulps(outputs[0], new_residual)
+        # The rest follows the fused kernel's own residual, so a one-ulp
+        # difference of the residual does not carry into the references.
+        expected_mixes = mhc.launch_gluon_mhc_mixes_gfx950(
+            outputs[0], weight, scale, base, RMS_EPS, HC_EPS, SINKHORN_ITERS
+        )
+        expected_input, codes, scales = mhc.launch_gluon_mhc_apply_pre_gfx950(
+            outputs[0], pre, norm_weight, RMS_EPS, True
+        )
+        # A one-ulp difference of the BF16 collapse, from the order of the
+        # FP32 sum, can move the normalized input by two ulps.
+        _within_ulps(outputs[1], expected_input, ulps=2)
+        # Two BF16 weight terms keep 16 significant bits of the mixer; the
+        # coefficients differ from the FP32 mixer's by up to 5e-4.
+        for actual, expected in zip(outputs[2:5], expected_mixes, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
+        if len(outputs) == 7:
+            assert (
+                outputs[5].view(torch.uint8) != codes.view(torch.uint8)
+            ).float().mean() < 1e-3
+            assert (outputs[6] != scales).float().mean().item() < 1e-3
+
+
+def test_gluon_mhc_shifted_post_pre_norm_declines() -> None:
+    args = _shifted_args(64, seed=5)
+    prepared = prepare_mhc_shifted_weight(args[5])
+    # Below the kernel's batch size the unfused path serves the boundary.
+    assert try_mhc_shifted_post_pre_norm(*args[:5], prepared, *args[6:]) is None
+    assert (
+        try_mhc_shifted_post_pre_norm_quantize_fp8(*args[:5], prepared, *args[6:])
+        is None
+    )
+    # Mixers the kernels do not serve are not prepared.
+    assert prepare_mhc_shifted_weight(torch.zeros(24, 4 * 96, device=DEVICE)) is None
+    assert prepare_mhc_shifted_weight(torch.zeros(23, 4 * 5120, device=DEVICE)) is None
+
+
+def test_gluon_mhc_shifted_post_pre_norm_no_recompile_across_batches() -> None:
+    args = list(_shifted_args(8192, seed=9))
+    args[5] = prepare_mhc_shifted_weight(args[5])
+
+    def run(tokens: int, quantize: bool) -> None:
+        rows = [t[:tokens] for t in args[:5]]
+        mhc.launch_gluon_mhc_shifted_post_pre_norm_gfx950(*rows, *args[5:], quantize)
+
+    # Warm the cached and the streaming variants, with and without codes.
+    for quantize in (False, True):
+        run(2048, quantize)
+        run(4096, quantize)
+    with assert_no_triton_compile(
+        mhc.gluon_mhc_shifted_post_pre_norm_gfx950,
+        mhc.gluon_mhc_shifted_post_pre_norm_finish_gfx950,
+    ):
+        for tokens in (33, 640, 2047, 4097, 4100, 6001, 8192):
+            for quantize in (False, True):
+                run(tokens, quantize)

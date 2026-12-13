@@ -698,6 +698,18 @@ class AttentionBackend(CachePoolBinding, ABC):
     # Metadata (docs/design/unified_path.md)
     # ------------------------------------------------------------------
 
+    def decode_graph_capture_variants(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> tuple[str, ...]:
+        """Declare graph names, excluding query packing."""
+        return (variant,)
+
+    def decode_graph_replay_variant(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> str:
+        """Select a captured graph after refreshing this step's host metadata."""
+        return variant
+
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
         """Allocate the persistent decode buffers, sized by ``max_bs`` (the
         max decode bs, never the capture ladder). Runs unconditionally at

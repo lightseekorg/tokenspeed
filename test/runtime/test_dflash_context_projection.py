@@ -70,6 +70,39 @@ def _draft(mapping: Mapping, hidden: int, layers: int = 0) -> DFlashDraftModel:
     return DFlashDraftModel(config, mapping)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU RMSNorm")
+def test_block_draft_consumes_fp32_target_embedding_in_draft_precision():
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+
+    hidden = 128
+    mapping = Mapping(rank=0, world_size=1, attn_tp_size=1)
+    draft = _draft(mapping, hidden).to(device="cuda", dtype=torch.bfloat16)
+    embedding = VocabParallelEmbedding(128, hidden, params_dtype=torch.float32).cuda()
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    embedding.weight_loader(
+        embedding.weight, torch.randn(128, hidden, generator=generator, device="cuda")
+    )
+    ids = torch.tensor([67, 4], device="cuda")
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=2,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 1, 2),
+    )
+    out = draft(ctx, ids, torch.arange(2, device="cuda"), input_embeds=embedding(ids))
+    rounded = embedding.weight[ids].bfloat16()
+    expected = torch.nn.functional.rms_norm(rounded.float(), (hidden,), eps=1e-6)
+    torch.testing.assert_close(out.hidden_states, expected.bfloat16(), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("world_size", [1, 8])
 def test_each_rank_loads_and_projects_its_fc_output_columns(world_size):
     hidden = 16
@@ -303,6 +336,8 @@ def _check_projection(rank, world_size, port):
     pg_manager.init_process_group(mapping.attn.tp_group)
     global_server_args_dict["mapping"] = mapping
     global_server_args_dict["force_deterministic_rsag"] = False
+    # The normal rank setup sizes the RSAG workspace for the prefill chunk.
+    global_server_args_dict["chunked_prefill_size"] = ROWS
 
     hidden = 1024
     torch.manual_seed(11)

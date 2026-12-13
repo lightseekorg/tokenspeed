@@ -108,6 +108,7 @@ __all__ = [
     "scatter_attention_output_fp8",
     "prepare_fused_decode_weights",
     "selected_attention_rope",
+    "selected_prefill_attention_rope",
     "new_attention_schedule",
     "index_score",
     "index_topk",
@@ -906,6 +907,103 @@ def selected_attention_rope(
         positions,
         cos_sin_cache,
     )
+
+
+def selected_prefill_attention_rope(
+    q: torch.Tensor,
+    swa_cache: torch.Tensor,
+    global_cache: torch.Tensor | None,
+    attn_sink: torch.Tensor,
+    softmax_scale: float,
+    out: torch.Tensor | None,
+    query_chunk_size: int,
+    prefill_kv: torch.Tensor,
+    prefill_indices: torch.Tensor,
+    positions: torch.Tensor,
+    query_cos_sin: torch.Tensor | None,
+    out_cos_sin: torch.Tensor | None,
+) -> torch.Tensor:
+    """Prefill selected_attention between rope_inplace on q and on out.
+
+    A kernel that rotates q in its prologue and the output in its epilogue is
+    used when one serves the shape. Otherwise the fallback runs, back to back,
+    rope_inplace on q if query_cos_sin is given, selected_attention, and
+    rope_inplace on the output if out_cos_sin is given. With neither table it
+    is just selected_attention. The fallback rotates q's tail in place.
+
+    Args:
+        q: BF16 [T, H, 512] query. With query_cos_sin its RoPE tail is not yet
+            rotated; the fused kernel leaves q unchanged, the fallback rotates
+            it in place.
+        swa_cache: Paged SWA cache, as in selected_attention.
+        global_cache: Optional paged global cache, or None.
+        attn_sink: Attention sink logits, at least one per query head.
+        softmax_scale: Attention softmax scale factor.
+        out: Optional BF16 [T, H, 512] output buffer to fill, or None.
+        query_chunk_size: Query rows per attention chunk.
+        prefill_kv: BF16 [rows, 1, 512] workspace of the selected rows.
+        prefill_indices: Int32 [T, selected_width] rows into prefill_kv.
+        positions: Integer [T] token positions into the tables; -1 pads.
+        query_cos_sin: Optional FP32 [positions, 64] table that rotates q's
+            tail before the attention, or None.
+        out_cos_sin: Optional FP32 [positions, 64] table with inverse sine
+            signs that rotates the output's tail after the attention, or None.
+
+    Returns:
+        The BF16 [T, H, 512] output: out when given, otherwise a new tensor.
+    """
+    try:
+        kernel = select_kernel(
+            "attention",
+            "dsv41_selected_prefill_attention_rope",
+            dense_format_signature(("x",), (q.dtype,)),
+            features=None,
+            platform=None,
+            traits={},
+            solution=None,
+            override=None,
+        )
+    except NoKernelFoundError:
+        kernel = None
+    if kernel is not None:
+        result = kernel(
+            q,
+            swa_cache,
+            global_cache,
+            attn_sink,
+            softmax_scale,
+            out,
+            query_chunk_size,
+            prefill_kv,
+            prefill_indices,
+            positions,
+            query_cos_sin,
+            out_cos_sin,
+        )
+        if result is not None:
+            return result
+    if query_cos_sin is not None:
+        rope_inplace(q, positions, query_cos_sin, None)
+    result = selected_attention(
+        q,
+        swa_cache,
+        None,
+        None,
+        global_cache,
+        None,
+        None,
+        attn_sink,
+        softmax_scale,
+        out,
+        query_chunk_size,
+        None,
+        prefill_kv,
+        prefill_indices,
+        lse=None,
+    )
+    if out_cos_sin is not None:
+        rope_inplace(result, positions, out_cos_sin, None)
+    return result
 
 
 def index_score(
