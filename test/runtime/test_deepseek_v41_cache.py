@@ -7373,3 +7373,74 @@ def test_native_reindex_releases_forward_scratch_and_replays_after_resume():
             torch.testing.assert_close(host(result), expected, rtol=0, atol=0)
     finally:
         saver.resume()
+
+
+def test_refresh_decode_metadata_dirty_block_table_tracking():
+    """Incremental block-table copies keep everything outside the live region zero."""
+    backend = _backend("cpu", 4)
+
+    def make_tables(rows, r1_cols, r2_cols, swa_cols, fill):
+        return {
+            R1: torch.full((rows, r1_cols), fill, dtype=torch.int32),
+            R2: torch.full((rows, r2_cols), fill + 1, dtype=torch.int32),
+            SWA: torch.full((rows, swa_cols), fill + 2, dtype=torch.int32),
+            TAIL: torch.full((rows, swa_cols), fill + 3, dtype=torch.int32),
+        }
+
+    def check_tables(bs, actual_bs, tables):
+        meta = backend.query_metadata(ForwardMode.DECODE)
+        for group_id, src in tables.items():
+            dst = meta.block_tables[group_id]
+            assert dst.shape[0] == bs
+            src_cols = src.shape[1]
+            if actual_bs > 0 and src_cols > 0:
+                torch.testing.assert_close(
+                    dst[:actual_bs, :src_cols], src[:actual_bs], rtol=0, atol=0
+                )
+            if src_cols < dst.shape[1]:
+                assert (dst[:, src_cols:] == 0).all()
+            if actual_bs < dst.shape[0]:
+                assert (dst[actual_bs:, :] == 0).all()
+
+    steps = [
+        # Grow rows and columns.
+        (2, 2, (4, 3, 2), 11),
+        (4, 4, (6, 5, 3), 21),
+        # Shrink both rows and columns (stale tail rows and columns must clear).
+        (2, 1, (2, 1, 1), 31),
+        # Idle refresh (actual_bs == 0 must zero previously dirty rows/cols).
+        (2, 0, (1, 1, 1), 41),
+        # Grow again with narrower columns than step 2 (stale cols in rows 2..3 must clear).
+        (4, 3, (5, 4, 2), 51),
+    ]
+    for bs, actual, (c1, c2, c3), fill in steps:
+        tables = make_tables(max(actual, 1), c1, c2, c3, fill)
+        backend.refresh_decode_metadata(
+            bs,
+            actual,
+            torch.arange(bs, dtype=torch.int64),
+            torch.full((bs,), 64, dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=tables,
+            num_extends=0,
+            for_graph_replay=True,
+        )
+        check_tables(bs, actual, tables)
+
+    # Republishing the cache pool resets dirty tracking and reallocates clean buffers.
+    backend.set_cache_pool(_pool(_recipe("cpu"), "cpu"))
+    assert backend._block_table_dirty_cols == {}
+    assert backend._block_table_dirty_rows == {}
+    backend.init_cuda_graph_state(4, max_tokens_per_req=1, overlap_schedule_depth=1)
+    tables = make_tables(2, 3, 2, 1, 71)
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        torch.arange(2, dtype=torch.int64),
+        torch.full((2,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    check_tables(2, 2, tables)

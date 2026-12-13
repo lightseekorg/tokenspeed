@@ -419,6 +419,56 @@ def dspark_block_greedy_resolve(
     )
 
 
+def _dspark_block_greedy_ascend_weights_supported(
+    device: torch.device,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    local_vocab: int,
+    num_valid: int,
+    tp_size: int,
+) -> bool:
+    """Shared eligibility checks for Ascend 950 DeepGEMM greedy DSpark walks."""
+    return (
+        tp_size == 1
+        and device.type == "npu"
+        and current_platform().is_ascend_950
+        and has_optional_package("deep_gemm")
+        and local_vocab > 0
+        and local_vocab % 32 == 0
+        and embedding.ndim == 2
+        and projection.ndim == 2
+        and embedding.dtype == torch.bfloat16
+        and projection.dtype == torch.bfloat16
+        and embedding.is_contiguous()
+        and projection.is_contiguous()
+        and num_valid > 0
+        and num_valid <= local_vocab
+        and num_valid <= projection.shape[0]
+        and num_valid % 32 == 0
+        and embedding.shape[1] == projection.shape[1]
+        and embedding.shape[1] % 64 == 0
+    )
+
+
+def dspark_block_greedy_ascend_prefers_step_major(
+    device: torch.device,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    local_vocab: int,
+    num_valid: int,
+    tp_size: int,
+) -> bool:
+    """Whether callers should produce step-major logits for Ascend greedy walks.
+
+    Uses the exact same capability/weight checks as
+    :func:`dspark_block_greedy_ascend_supported` so step-major logits are only
+    materialized when the Ascend DeepGEMM path is guaranteed to accept them.
+    """
+    return _dspark_block_greedy_ascend_weights_supported(
+        device, embedding, projection, local_vocab, num_valid, tp_size
+    )
+
+
 def dspark_block_greedy_ascend_supported(
     base_logits: torch.Tensor,
     embedding: torch.Tensor,
@@ -428,26 +478,18 @@ def dspark_block_greedy_ascend_supported(
 ) -> bool:
     """Whether Ascend 950 DeepGEMM BF16 accumulation can run the greedy walk."""
     return (
-        tp_size == 1
-        and base_logits.device.type == "npu"
-        and current_platform().is_ascend_950
-        and has_optional_package("deep_gemm")
-        and base_logits.ndim == 3
+        base_logits.ndim == 3
         and base_logits.dtype == torch.float32
         and base_logits.stride(2) == 1
         and base_logits.stride(0) % 32 == 0
-        and embedding.ndim == 2
-        and projection.ndim == 2
-        and embedding.dtype == torch.bfloat16
-        and projection.dtype == torch.bfloat16
-        and embedding.is_contiguous()
-        and projection.is_contiguous()
-        and num_valid > 0
-        and num_valid <= base_logits.shape[2]
-        and num_valid <= projection.shape[0]
-        and num_valid % 32 == 0
-        and embedding.shape[1] == projection.shape[1]
-        and embedding.shape[1] % 64 == 0
+        and _dspark_block_greedy_ascend_weights_supported(
+            base_logits.device,
+            embedding,
+            projection,
+            base_logits.shape[2],
+            num_valid,
+            tp_size,
+        )
     )
 
 

@@ -50,6 +50,7 @@ from tokenspeed_kernel.ops.sampling.triton.draft_tree import (
 from tokenspeed_kernel.ops.sampling.triton.dspark_block import (
     dspark_block_candidate_tiles,
     dspark_block_greedy_ascend,
+    dspark_block_greedy_ascend_prefers_step_major,
     dspark_block_greedy_ascend_supported,
     dspark_block_greedy_resolve,
     dspark_block_greedy_step,
@@ -136,6 +137,7 @@ __all__ = [
     "domino_take_best",
     "dspark_block_candidate_tiles",
     "dspark_block_greedy_ascend",
+    "dspark_block_greedy_ascend_prefers_step_major",
     "dspark_block_greedy_ascend_supported",
     "dspark_block_greedy_resolve",
     "dspark_block_greedy_step",

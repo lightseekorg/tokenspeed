@@ -141,10 +141,13 @@ def _prepare_paged_mqa_inputs(
 
 
 def _paged_mqa_inputs(table, lengths, cache_pages, ordered_request_ids=None):
-    # DeepGEMM requires valid physical addresses on all active pages [0, cdiv(end, 64)).
-    # Keep the original table for excluding holes before logical selection.
+    # _prepare_paged_mqa_inputs validates active pages [0, cdiv(end, 64)) and
+    # replaces holes with page 0; zero-initializing safe_table keeps inactive
+    # tail columns and end == 0 rows at valid page 0 (cached once per step in
+    # index_metadata.paged). Keep the original table for excluding holes before
+    # logical selection.
     rows, pages = table.shape
-    safe_table = torch.empty((rows, pages), dtype=torch.int32, device=table.device)
+    safe_table = torch.zeros((rows, pages), dtype=torch.int32, device=table.device)
     ends = safe_table.new_empty(rows)
     requests = safe_table.new_empty(rows)
     row_has_hole = safe_table.new_empty(rows)

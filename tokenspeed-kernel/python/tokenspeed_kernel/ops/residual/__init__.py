@@ -1663,7 +1663,7 @@ def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps
         "residual",
         "normalized_dot_gate",
         format_signature(residual=dense_tensor_format(residual.dtype)),
-        traits=None,
+        traits={"hidden_size": int(dim)},
         override=None,
         solution=None,
     )

@@ -26,7 +26,6 @@ from weakref import WeakValueDictionary
 
 import deep_gemm
 import torch
-from tokenspeed_kernel_npu._triton import tl, triton
 
 WeightPair = tuple[torch.Tensor, torch.Tensor]
 
@@ -274,30 +273,6 @@ ascend_deep_gemm_mxfp4_mega_moe_apply._tokenspeed_prepare_input_buffers = (
 )
 
 
-@triton.jit(do_not_specialize=["num_routes", "ep_rank"])
-def _map_random_gate_ids(
-    ids,
-    replicas,
-    counts,
-    num_routes,
-    ep_rank,
-    TOP_K: tl.constexpr,
-    WIDTH: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    offset = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    logical = tl.load(ids + offset, offset < num_routes, other=-1)
-    live = logical >= 0
-    if WIDTH == 1:
-        address = logical
-    else:
-        count = tl.load(counts + logical, live, other=1)
-        replica = (offset // TOP_K * 23333 + ep_rank) % count
-        address = logical * WIDTH + replica
-    physical = tl.load(replicas + address, live, other=-1)
-    tl.store(ids + offset, physical, offset < num_routes)
-
-
 def ascend_bf16_mega_gate(
     x,
     weight,
@@ -326,6 +301,10 @@ def ascend_bf16_mega_gate(
         if prepared_routing.dispatch is not None:
             replica_map = prepared_routing.dispatch.replicas
             replica_counts = prepared_routing.dispatch.num_replicas
+    # When to_physical_map and logical_count are provided, DeepGEMM's
+    # bf16_mega_gate random path (kHasPhysicalMap in simd/mega_gate.hpp,
+    # deep_gemm >= 0.1.6) sums logical_count and samples uniform physical
+    # expert IDs directly without a logical-to-physical post-remap.
     ids, weights = deep_gemm.bf16_mega_gate(
         x.contiguous(),
         weight.contiguous(),
