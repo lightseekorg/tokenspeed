@@ -1248,19 +1248,10 @@ if platform.is_amd:
         gluon_mm_mxfp8_decode_num_counters_gfx950 as _mm_mxfp8_decode_counters,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
-        gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950 as _mxfp8_swiglu_counters,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         launch_gluon_mm_mxfp8_decode_gfx950 as _mm_mxfp8_decode_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
-        launch_gluon_mm_mxfp8_decode_swiglu_gfx950 as _mxfp8_swiglu_impl,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         supports_gluon_mm_mxfp8_decode_gfx950 as _supports_mxfp8_decode_problem,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
-        supports_gluon_mm_mxfp8_decode_swiglu_gfx950 as _supports_mxfp8_swiglu,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         is_fp32_blockscale_decode_problem as _is_fp32_blockscale_decode_problem,

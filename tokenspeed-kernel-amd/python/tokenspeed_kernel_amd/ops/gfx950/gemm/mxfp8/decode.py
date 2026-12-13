@@ -622,9 +622,12 @@ def gluon_mm_mxfp8_decode_gfx950(
         group_layout: gl.constexpr = gl.BlockedLayout(
             [1, 8], [16, 4], [NUM_WARPS, 1], [1, 0]
         )
-        q_rows = pid_m * BLOCK_M + gl.arange(
-            0, BLOCK_M, gl.SliceLayout(1, group_layout)
-        )
+        # Row bases in int64; offsets within the tile stay int32.
+        q_row0 = pid_m.to(gl.int64) * BLOCK_M
+        q_tile = q_ptr + q_row0 * stride_qm
+        qs_tile = qs_ptr + q_row0 * stride_qsm
+        local_rows = gl.arange(0, BLOCK_M, gl.SliceLayout(1, group_layout))
+        valid_rows = pid_m * BLOCK_M + local_rows < M
         q_cols = gl.arange(0, 32, gl.SliceLayout(0, group_layout))
         for j in gl.static_range(BLOCK_N // 64):
             gate = smem_c.slice(64 * j, 32, 1).load(group_layout).to(gl.float32)
@@ -640,14 +643,14 @@ def gluon_mm_mxfp8_decode_gfx950(
             inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
             group = pid_n * (BLOCK_N // 64) + j
             gl.store(
-                q_ptr + q_rows[:, None] * stride_qm + group * 32 + q_cols[None, :],
+                q_tile + local_rows[:, None] * stride_qm + group * 32 + q_cols[None, :],
                 (h * inverse[:, None]).to(gl.float8e4nv),
-                mask=(q_rows < M)[:, None],
+                mask=valid_rows[:, None],
             )
             gl.store(
-                qs_ptr + q_rows * stride_qsm + group,
+                qs_tile + local_rows * stride_qsm + group,
                 exponent.to(gl.uint8),
-                mask=q_rows < M,
+                mask=valid_rows,
             )
     else:
         c_offsets = cm[:, None] * stride_cm + cn[None, :]
@@ -669,8 +672,8 @@ def _get_partial_scratch(device: torch.device, numel: int) -> torch.Tensor:
     )
 
 
-def _launch(A, B, A_scales, B_scales, C, config, counters, swiglu=None):
-    """``swiglu`` is ``(codes, scales, limit)`` for the SwiGLU epilogue."""
+def _launch(A, B, A_scales, B_scales, C, config, counters, swiglu):
+    """``swiglu`` is ``(codes, scales, limit)`` for the SwiGLU epilogue, else None."""
     block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, num_xcds = config
     M, K = A.shape
     N = B.shape[0]
@@ -723,7 +726,8 @@ def _launch(A, B, A_scales, B_scales, C, config, counters, swiglu=None):
         stride_qm=0 if swiglu is None else swiglu[0].stride(0),
         stride_qsm=0 if swiglu is None else swiglu[1].stride(0),
         SWIGLU=swiglu is not None,
-        INTER=N // 2,
+        # Only the SwiGLU epilogue reads INTER; 0 keeps one plain binary per N.
+        INTER=0 if swiglu is None else N // 2,
         HAS_LIMIT=swiglu is not None and swiglu[2] is not None,
         LIMIT=0.0 if swiglu is None or swiglu[2] is None else float(swiglu[2]),
         num_warps=warps_m * warps_n,
@@ -1019,6 +1023,7 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
         output,
         _choose_config(M, N, K, fp32_scales),
         counters,
+        None,
     )
     if alpha is not None:
         output.mul_(alpha.to(device=output.device, dtype=output.dtype))
