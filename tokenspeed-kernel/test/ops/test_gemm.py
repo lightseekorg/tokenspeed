@@ -697,7 +697,11 @@ def test_linear_attnres_partials_gfx1250_multitoken_fallback_uses_gluon(
 ) -> None:
     import tokenspeed_kernel.ops.gemm as gemm_api
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        _LARGEM_MIN_M,
+        _LARGEM_SHAPES,
         use_gluon_largem_gfx1250,
+        use_gluon_mm_a16w16_gfx1250,
+        use_gluon_wmma_dense_gfx1250,
     )
 
     hidden, weight, blocks, scores, scratch = _kimi3_linear_attnres_inputs(
@@ -712,7 +716,15 @@ def test_linear_attnres_partials_gfx1250_multitoken_fallback_uses_gluon(
     )
 
     assert actual is out
-    if use_gluon_largem_gfx1250(tokens, 7168, output_size):
+    # Off mm(): the large-M shapes, and rows no Gluon decode/mid-M tile
+    # takes (past a large-M shape's own limit the vendor GEMM stays).
+    gluon_general = (
+        tokens > gemm_api._GLUON_MM_MIN_M_GFX1250
+        and not use_gluon_wmma_dense_gfx1250(tokens, 7168, output_size)
+        and use_gluon_mm_a16w16_gfx1250(tokens, 7168, output_size)
+        and not (tokens >= _LARGEM_MIN_M and (7168, output_size) in _LARGEM_SHAPES)
+    )
+    if use_gluon_largem_gfx1250(tokens, 7168, output_size) or gluon_general:
         projection.assert_not_called()
     else:
         projection.assert_called_once_with(hidden, weight, out=out)
