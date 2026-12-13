@@ -177,7 +177,7 @@ class BaseTransformerModel(nn.Module):
                 )
 
             if i < len(deepstack):
-                # The residual: under fused all-reduce, hidden_states is a partial sum.
+                # Add to the residual, since hidden_states may still be a partial sum.
                 residual = residual + deepstack[i]
 
         if not ctx.forward_mode.is_idle():
