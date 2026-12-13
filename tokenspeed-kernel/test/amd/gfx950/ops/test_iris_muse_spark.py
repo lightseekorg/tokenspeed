@@ -1215,7 +1215,8 @@ def test_routed_pull_stores_reach_l2_before_release():
 
 
 def _row_copy_kernels(world_size):
-    """The row-copy kernels at their Muse launch constexprs, for world_size."""
+    """Yield each row-copy kernel with its signature types and launch constexprs
+    for world_size."""
     from tokenspeed_kernel.ops.communication._iris.all_gather import (
         iris_pull_allgather_rows,
     )
@@ -1271,11 +1272,11 @@ def _row_copy_kernels(world_size):
 def test_row_copies_issue_every_peer_load_before_a_store(world_size):
     """Each row copy has all peer reads in flight before it stores any.
 
-    The copy loops store to the output right after reading each peer. The
-    compiler must assume a store may alias a later peer's buffer, so a
-    load-store pair per peer waits for every remote read in turn. Issuing the
-    WORLD_SIZE loads first keeps them in flight together: no store comes
-    before the last peer load of a tile.
+    Storing to the output right after each peer read would serialize the
+    remote reads: the compiler must assume a store may alias a later peer's
+    buffer, so a load-store pair per peer waits for every remote read in turn.
+    Issuing the WORLD_SIZE loads first keeps them in flight together: no store
+    comes before the last peer load of a tile.
     """
     for fn, types, constexprs in _row_copy_kernels(world_size):
         kernel = _compile_gfx950(

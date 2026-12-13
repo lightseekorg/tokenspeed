@@ -436,7 +436,8 @@ def iris_pull_allgather_rows(
     for tile in range(program, gl.cdiv(local_elements, BLOCK), gl.num_programs(0)):
         offsets = tile * BLOCK + lanes
         # Issue every peer load before the first store: the stores may alias the
-        # loads, so a load-store pair per peer would serialize four remote reads.
+        # loads, so a load-store pair per peer would serialize the WORLD_SIZE
+        # remote reads.
         loaded = ()
         for step in gl.static_range(WORLD_SIZE):
             destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
