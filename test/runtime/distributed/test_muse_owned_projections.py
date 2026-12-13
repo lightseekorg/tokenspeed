@@ -20,10 +20,10 @@
 
 """Muse Spark's owned-row projections on real process groups.
 
-Workers record rank/PID/phase logs and Python stack snapshots every five minutes.
-Failures retain these under .ci-artifacts for the existing upload. The suite
-timeout is unchanged. Like serving, workers bind the NCCL group to their CUDA
-device during initialization, before preparing symmetric-memory buffers.
+Workers use a fresh, node-local rendezvous file and record rank/PID/phase logs
+and Python stack snapshots every five minutes. Failures retain the logs under
+.ci-artifacts. Like serving, workers bind the NCCL group to their CUDA device
+during initialization, before preparing symmetric-memory buffers.
 
 Usage:
     python -m pytest test/runtime/distributed/test_muse_owned_projections.py -v
@@ -31,7 +31,6 @@ Usage:
 
 import gc
 import shutil
-import socket
 import sys
 import tempfile
 from collections.abc import Callable
@@ -75,7 +74,7 @@ def _project(x, weight):
 
 
 def _run_worker(
-    rank: int, port: int, world_size: int, phase: Callable[[str], None]
+    rank: int, world_size: int, rendezvous: Path, phase: Callable[[str], None]
 ) -> None:
     phase("imports")
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
@@ -93,7 +92,7 @@ def _run_worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=rendezvous.as_uri(),
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -224,20 +223,19 @@ def _run_worker(
         dist.destroy_process_group()
 
 
-def _worker(rank: int, port: int, world_size: int, diagnostics: str) -> None:
-    with worker_diagnostics(Path(diagnostics), rank, dump_after_seconds=300) as phase:
-        _run_worker(rank, port, world_size, phase)
+def _worker(rank: int, world_size: int, rendezvous: Path, diagnostics: Path) -> None:
+    with worker_diagnostics(diagnostics, rank, dump_after_seconds=300) as phase:
+        _run_worker(rank, world_size, rendezvous, phase)
         phase("complete")
 
 
-def _spawn(world_size: int) -> None:
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_owned_projections_match_gathered_rows(world_size: int, tmp_path: Path) -> None:
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires {world_size} GPUs")
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    # The existing CI failure upload retains this directory even if the suite's
-    # unchanged 1800-second file timeout kills this process and its workers.
+    # Slurm mounts .ci-artifacts on network storage. Keep FileStore locking
+    # on local scratch while preserving diagnostics if the workers time out.
+    rendezvous = tmp_path / "rendezvous"
     artifacts = Path(__file__).resolve().parents[3] / ".ci-artifacts"
     artifacts.mkdir(exist_ok=True)
     diagnostics = tempfile.mkdtemp(
@@ -245,11 +243,9 @@ def _spawn(world_size: int) -> None:
     )
     print(f"Worker phase/stack diagnostics: {diagnostics}", flush=True)
     mp.spawn(
-        _worker, args=(port, world_size, diagnostics), nprocs=world_size, join=True
+        _worker,
+        args=(world_size, rendezvous, Path(diagnostics)),
+        nprocs=world_size,
+        join=True,
     )
     shutil.rmtree(diagnostics)
-
-
-@pytest.mark.parametrize("world_size", [2, 4])
-def test_owned_projections_match_gathered_rows(world_size) -> None:
-    _spawn(world_size)

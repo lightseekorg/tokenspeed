@@ -37,13 +37,100 @@ use std::{
     io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::Duration,
 };
 
 /// The size `prometheus_client` gives a new file.
 const INITIAL_SIZE: u64 = 1 << 16;
 
 static NEXT_WRITER: AtomicU64 = AtomicU64::new(0);
+
+// Values are absolute totals (including each histogram bucket), or the latest gauge.
+type Batch = HashMap<(&'static str, Arc<str>), f64>;
+
+/// One pending value per sample, independent of the number of scheduler rounds.
+#[derive(Debug)]
+pub(crate) struct BatchWriter {
+    pending: Arc<Mutex<Batch>>,
+    stop: mpsc::Sender<()>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl BatchWriter {
+    pub(crate) fn start(directory: PathBuf, interval: Duration) -> io::Result<Self> {
+        let pending = Arc::new(Mutex::new(Batch::new()));
+        let queue = Arc::clone(&pending);
+        let (stop, shutdown) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("ts-prometheus".into())
+            .spawn(move || {
+                let mut files = PromFiles::new(directory);
+                let mut batch = Batch::new();
+                loop {
+                    let tick = shutdown.recv_timeout(interval);
+                    flush(&mut files, &queue, &mut batch);
+                    if !matches!(tick, Err(mpsc::RecvTimeoutError::Timeout)) {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            pending,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn record<'a>(
+        &self,
+        prefix: &'static str,
+        samples: impl Iterator<Item = (&'a Arc<str>, f64)>,
+    ) {
+        let mut pending = self.pending.lock().expect("pending metric samples");
+        for (key, value) in samples {
+            pending.insert((prefix, Arc::clone(key)), value);
+        }
+    }
+}
+
+fn flush(files: &mut PromFiles, pending: &Mutex<Batch>, batch: &mut Batch) {
+    {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(&mut *pending, batch);
+    }
+    // Keep filesystem operations outside the producer lock, including first use.
+    let mut failure = None;
+    for ((prefix, key), value) in batch.drain() {
+        if let Err(error) = files.write(prefix, &key, value) {
+            failure = Some(error);
+            // A producer may already have published a newer total for the next tick.
+            pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry((prefix, key))
+                .or_insert(value);
+        }
+    }
+    if let Some(error) = failure {
+        tracing::warn!(%error, "writing a Prometheus batch failed");
+    }
+}
+
+impl Drop for BatchWriter {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() {
+                tracing::warn!("Prometheus writer panicked");
+            }
+        }
+    }
+}
 
 /// A private initialization file must never be visible to the collector.
 struct PendingFile<'a>(&'a Path);
@@ -111,9 +198,9 @@ impl PromFile {
         entry.resize(entry.len() + padding, b' ');
         entry.extend_from_slice(&[0u8; 16]);
         self.file.write_all_at(&entry, self.used)?;
-        self.used += entry.len() as u64;
-        self.file
-            .write_all_at(&(self.used as i32).to_ne_bytes(), 0)?;
+        let used = self.used + entry.len() as u64;
+        self.file.write_all_at(&(used as i32).to_ne_bytes(), 0)?;
+        self.used = used;
         let position = self.used - 16;
         self.positions.insert(key.to_owned(), position);
         Ok(position)
@@ -327,6 +414,42 @@ mod tests {
             .map(|entry| entry.unwrap().path().join(&name))
             .filter(|path| path.exists())
             .collect()
+    }
+
+    #[test]
+    fn shutdown_publishes_the_last_snapshot_before_the_first_tick() {
+        let scratch = Scratch::new();
+        let writer = BatchWriter::start(scratch.0.clone(), Duration::from_secs(60)).unwrap();
+        let key = Arc::<str>::from("sample");
+        for value in 1..=100 {
+            writer.record("counter", std::iter::once((&key, f64::from(value))));
+        }
+        assert!(!scratch.0.join("rust").exists());
+        drop(writer);
+        assert_eq!(counter_value(&scratch.0), 100.0);
+    }
+
+    fn counter_value(root: &Path) -> f64 {
+        let bytes = fs::read(&process_files(root, "counter")[0]).unwrap();
+        let used = i32::from_ne_bytes(bytes[..4].try_into().unwrap()) as usize;
+        f64::from_ne_bytes(bytes[used - 16..used - 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_failed_flush_retries_the_latest_value_after_the_root_recovers() {
+        let scratch = Scratch::new();
+        let root = scratch.0.join("root");
+        fs::write(&root, b"blocked").unwrap();
+        let mut files = PromFiles::new(root.clone());
+        let key = ("counter", Arc::<str>::from("sample"));
+        let pending = Mutex::new(Batch::from([(key.clone(), 7.0)]));
+        let mut batch = Batch::new();
+        flush(&mut files, &pending, &mut batch);
+        assert_eq!(pending.lock().unwrap().get(&key), Some(&7.0));
+        pending.lock().unwrap().insert(key, 9.0);
+        fs::remove_file(&root).unwrap();
+        flush(&mut files, &pending, &mut batch);
+        assert_eq!(counter_value(&root), 9.0);
     }
 
     #[test]

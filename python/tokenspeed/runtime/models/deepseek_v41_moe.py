@@ -105,11 +105,22 @@ class V41GateRows:
     ) -> MaskedGateRouting:
         dispatch = None
         if placement is not None:
-            # Static EP dispatch has already chosen the nearest physical copy for
-            # this rank. Expose exactly one choice, including for redundant experts.
-            physical = placement.partial_logical_to_rank_dispatch_physical_map
-            assert physical is not None and self.single_replica_counts is not None
-            dispatch = ExpertDispatch(physical.unsqueeze(1), self.single_replica_counts)
+            if self.random_rank is not None:
+                # Native random MegaGate draws uniformly across [0, sum(num_valid)),
+                # so pass the full replica counts (sum == num_physical_experts) to
+                # balance load uniformly across all physical experts and EP ranks.
+                dispatch = ExpertDispatch(
+                    placement.partial_logical_to_all_physical_map,
+                    placement.partial_logical_to_all_physical_map_num_valid,
+                )
+            else:
+                # Static EP dispatch has already chosen the nearest physical copy for
+                # this rank. Expose exactly one choice, including for redundant experts.
+                physical = placement.partial_logical_to_rank_dispatch_physical_map
+                assert physical is not None and self.single_replica_counts is not None
+                dispatch = ExpertDispatch(
+                    physical.unsqueeze(1), self.single_replica_counts
+                )
         return MaskedGateRouting(self.valid, self.random_rank, dispatch)
 
 
@@ -706,12 +717,55 @@ class DeepseekV4MoE(nn.Module):
 
         The following all-reduce can read this memory in place.
         """
+        output, _ = self._forward_normal(
+            hidden_states,
+            input_ids,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            False,
+            out,
+        )
+        return output
+
+    def forward_normal_split(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """forward_normal's routed and shared outputs, unsummed.
+
+        For a reduction that adds them itself. The shared output is None for
+        a layer without a separate one.
+        """
+        return self._forward_normal(
+            hidden_states,
+            input_ids,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            True,
+            None,
+        )
+
+    def _forward_normal(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+        split_shared: bool,
+        out: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return (routed, shared) with ``split_shared``, else (sum, None)."""
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
-            return hidden_states if out is None else out.copy_(hidden_states)
+            return (hidden_states if out is None else out.copy_(hidden_states)), None
         with nvtx_range("moe_select_experts"):
             topk_output = self._compute_topk_output(hidden_states, input_ids)
+        # The deferred finalize adds the shared expert, which split_shared keeps apart.
         deferred_finalize = (
-            hidden_states.dtype == torch.bfloat16
+            not split_shared
+            and hidden_states.dtype == torch.bfloat16
             and self.experts.supports_deferred_cuda_finalize
         )
         shared = None
@@ -741,10 +795,10 @@ class DeepseekV4MoE(nn.Module):
                 enable_pdl=pdl_enabled(),
                 hidden_dim=hidden_states.shape[-1],
             )
-            return result if out is None else out.copy_(result)
-        if shared is None:
-            return routed if out is None else out.copy_(routed)
-        return torch.add(routed, shared, out=out)
+            return (result if out is None else out.copy_(result)), None
+        if shared is None or split_shared:
+            return (routed if out is None else out.copy_(routed)), shared
+        return torch.add(routed, shared, out=out), None
 
     def forward(
         self,
