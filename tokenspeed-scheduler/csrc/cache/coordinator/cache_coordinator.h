@@ -420,6 +420,13 @@ public:
     // completion. progress.completed_pages must be present.
     void CacheCompletedBlocks(std::span<BlockTable> tables, const RequestProgress& progress,
                               std::uint64_t access_epoch);
+    using PinnedStoreSources = std::unordered_map<CacheKey, CacheBlockRef, CacheKeyHash>;
+    // Pin the finishing request's Device blocks after its GPU work completes
+    // and before cache deduplication can replace them. Start at the earlier
+    // of first_new_prefix_page and first_store_page so locally cached pages
+    // still needed by Shared L2 can be written too.
+    PinnedStoreSources PinCompletedBlocksForStore(std::span<const BlockTable> tables, const RequestProgress& progress,
+                                                  std::int32_t first_store_page) const;
     // The first page of completed.prefix_hashes publishing `completed`
     // registers an entry under: the first new page, or a page below it --
     // the deepest one, where a State checkpoint lands when no page is new,

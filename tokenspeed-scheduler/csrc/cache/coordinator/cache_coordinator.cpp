@@ -1028,6 +1028,44 @@ void CacheCoordinator::validateCopyInBlocks(const RequestProgress& progress,
     }
 }
 
+CacheCoordinator::PinnedStoreSources CacheCoordinator::PinCompletedBlocksForStore(std::span<const BlockTable> tables,
+                                                                                  const RequestProgress& progress,
+                                                                                  std::int32_t first_store_page) const {
+    _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");
+    _assert(progress.completed_pages.has_value(), "completed sources require published pages");
+    store_.ValidateProgress(progress);
+    CompletedPages snapshot = *progress.completed_pages;
+    _assert(first_store_page >= 0 && first_store_page <= static_cast<std::int32_t>(snapshot.prefix_hashes.size()),
+            "first store page out of range for published prefix hashes");
+    snapshot.first_new_prefix_page = std::min(snapshot.first_new_prefix_page, first_store_page);
+    PinnedStoreSources sources;
+    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (store_.GroupIsReplayable(static_cast<std::int32_t>(i))) continue;
+        const std::span<const CacheBlockRef> blocks = tables[i].Blocks();
+        for (const CacheStore::PublishedRange& range : store_.CompletedBlockRanges(i, snapshot)) {
+            if (range.keys.empty()) continue;
+            _assert(range.first_cache_block >= 0, "published range starts at a negative block");
+            const auto first = static_cast<std::size_t>(range.first_cache_block);
+            for (std::size_t j = 0; j < range.keys.size(); ++j) {
+                const std::size_t slot = first + j;
+                if (slot < blocks.size() && blocks[slot]) {
+                    sources.try_emplace(range.keys[j], blocks[slot]);
+                }
+            }
+        }
+        if (GroupIsState(i) && snapshot.state_checkpoint_pages > 0 && i < snapshot.state_checkpoint_blocks.size() &&
+            snapshot.state_checkpoint_blocks[i]) {
+            const CacheKey key{
+                .group_id = store_.Groups()[i].Id(),
+                .content_hash =
+                    ContentHash{snapshot.prefix_hashes[static_cast<std::size_t>(snapshot.state_checkpoint_pages - 1)]},
+                .page_offset = 0};
+            sources.try_emplace(key, snapshot.state_checkpoint_blocks[i]);
+        }
+    }
+    return sources;
+}
+
 void CacheCoordinator::CacheCompletedBlocks(std::span<BlockTable> tables, const RequestProgress& progress,
                                             std::uint64_t access_epoch) {
     _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");

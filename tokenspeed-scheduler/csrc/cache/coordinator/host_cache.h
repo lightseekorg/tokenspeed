@@ -106,6 +106,19 @@ public:
     // them by default); the rest stay queued for a later drain. A candidate
     // of an ended session is dropped.
     std::vector<StoreCandidate> TakePendingStores(std::size_t max_candidates = std::numeric_limits<std::size_t>::max());
+    // Remove every selected candidate, even if consume skips a duplicate.
+    // Drop selected keys from ended sessions without calling consume.
+    // Unselected candidates keep their relative order.
+    template <class Select, class Consume>
+    void DrainPendingStoresIf(Select select, Consume consume) {
+        std::erase_if(pending_stores_, [&](const StoreCandidate& candidate) {
+            if (!select(candidate.key)) return false;
+            if (!belongsToEndedSession(candidate)) {
+                consume(candidate.key);
+            }
+            return true;
+        });
+    }
     bool HasPendingStores() const { return !pending_stores_.empty(); }
     // One Host block per (group, bucket), with free capacity assigned first
     // in input order. The shared eviction plan funds remaining rows globally;
@@ -277,6 +290,7 @@ private:
 
     HostAllocationBatch acquireGdsBlocks(std::span<const std::uint32_t> group_ids,
                                          std::span<const std::int32_t> buckets, bool allow_logical_loss, bool whole);
+    bool belongsToEndedSession(const StoreCandidate& candidate) const;
     void queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only);
 
     CacheStore& store_;
