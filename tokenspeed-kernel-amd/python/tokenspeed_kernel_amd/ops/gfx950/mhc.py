@@ -22,6 +22,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
+
 import torch
 from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
@@ -54,6 +57,7 @@ __all__ = [
     "launch_gluon_mhc_prefill_gfx950",
     "launch_gluon_mhc_prefill_project_gfx950",
     "prepare_gluon_mhc_shifted_weight_gfx950",
+    "set_mega_mhc_counters_region",
 ]
 
 
@@ -2296,6 +2300,7 @@ _MEGA_MHC_FP8_CONFIGS = (
 )
 _MEGA_MHC_MAX_TOKENS = 768
 _MEGA_MHC_COUNTERS: dict[torch.device, torch.Tensor] = {}
+_MEGA_MHC_COUNTERS_REGION: Callable[[], AbstractContextManager[object]] = nullcontext
 
 
 @gluon.jit
@@ -2935,15 +2940,35 @@ def _mega_mhc_config(
     return None
 
 
+def set_mega_mhc_counters_region(
+    region: Callable[[], AbstractContextManager[object]],
+) -> None:
+    """Allocate mega_mhc's arrival counters inside ``region()``.
+
+    The counters are process-wide and keep their values across launches, so a
+    runtime that releases memory passes a scope that preserves their storage,
+    before the first decode.
+
+    Args:
+        region: Zero-argument factory returning the context manager entered
+            when the counters are first allocated.
+    """
+    global _MEGA_MHC_COUNTERS_REGION
+    _MEGA_MHC_COUNTERS_REGION = region
+
+
 def _mega_mhc_counters(device: torch.device) -> torch.Tensor | None:
+    # Allocated at the first eager launch, inside the registered region; a
+    # capture before it takes the two-kernel join.
     counters = _MEGA_MHC_COUNTERS.get(device)
     if counters is None and not torch.cuda.is_current_stream_capturing():
         # A block's counter, 32 ints apart; every launch leaves them as found.
-        counters = torch.zeros(
-            (triton.cdiv(_MEGA_MHC_MAX_TOKENS, 16) * 32,),
-            dtype=torch.int32,
-            device=device,
-        )
+        with _MEGA_MHC_COUNTERS_REGION():
+            counters = torch.zeros(
+                (triton.cdiv(_MEGA_MHC_MAX_TOKENS, 16) * 32,),
+                dtype=torch.int32,
+                device=device,
+            )
         _MEGA_MHC_COUNTERS[device] = counters
     return counters
 
@@ -2978,8 +3003,6 @@ def prepare_gluon_mhc_shifted_weight_gfx950(weight: torch.Tensor) -> torch.Tenso
     hi = weight.to(torch.bfloat16)
     lo = (weight - hi.float()).to(torch.bfloat16)
     packed = _pack_mega_mhc_weight(weight).reshape(2, 24, weight.shape[1])
-    # mega_mhc's counters exist before any graph capture.
-    _mega_mhc_counters(weight.device)
     return torch.cat((torch.stack((hi, lo)), packed)).contiguous()
 
 

@@ -43,6 +43,7 @@ from tokenspeed_kernel.signature import (
     format_signature,
     format_signatures,
 )
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 try:
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.attn_res import (
@@ -370,7 +371,10 @@ if current_platform().is_amd:
         launch_gluon_mhc_post_gfx950,
         launch_gluon_mhc_shifted_post_pre_norm_gfx950,
         prepare_gluon_mhc_shifted_weight_gfx950,
+        set_mega_mhc_counters_region,
     )
+
+    add_state_region_setter(set_mega_mhc_counters_region)
 
     _GFX950 = CapabilityRequirement(
         min_arch_version=ArchVersion(9, 5),

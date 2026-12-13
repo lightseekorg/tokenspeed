@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel import workspace
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre,
@@ -326,3 +327,31 @@ def test_gluon_mhc_shifted_post_pre_norm_no_recompile_across_batches() -> None:
         for tokens in (33, 640, 1536, 2047, 4097, 4100, 6001, 8192):
             for quantize in (False, True):
                 run(tokens, quantize)
+
+
+def test_mega_mhc_counters_stay_in_the_registered_region() -> None:
+    # The counters persist across launches: they belong in the region a
+    # memory-releasing runtime registers, not in an ordinary segment.
+    device = torch.device("cuda", torch.cuda.current_device())
+    pool = torch.cuda.MemPool()
+    region = workspace._STATE_REGION
+    cached = mhc._MEGA_MHC_COUNTERS.pop(device, None)
+    workspace.set_zeroed_state_region(lambda: torch.cuda.use_mem_pool(pool))
+    try:
+        counters = mhc._mega_mhc_counters(device)
+        assert counters is not None
+        pointer = counters.data_ptr()
+        pools = {
+            tuple(segment["segment_pool_id"])
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == device.index
+            and segment["address"]
+            <= pointer
+            < segment["address"] + segment["total_size"]
+        }
+        assert pools == {tuple(pool.id)}
+    finally:
+        workspace.set_zeroed_state_region(region)
+        mhc._MEGA_MHC_COUNTERS.pop(device, None)
+        if cached is not None:
+            mhc._MEGA_MHC_COUNTERS[device] = cached
