@@ -338,6 +338,7 @@ def test_gluon_mhc_shifted_post_pre_norm_no_recompile_across_batches() -> None:
 
 
 def test_gluon_mega_mhc_replays_in_a_graph() -> None:
+    """Repeated graph replays of mega_mhc match eager and re-arm the counters."""
     args = list(_shifted_args(768, seed=13))
     args[5] = prepare_mhc_shifted_weight(args[5])
     for tokens in (6, 300, 768):
@@ -365,8 +366,7 @@ def test_gluon_mega_mhc_replays_in_a_graph() -> None:
 
 
 def test_mega_mhc_counters_stay_in_the_registered_region() -> None:
-    # The counters persist across launches: they belong in the region a
-    # memory-releasing runtime registers, not in an ordinary segment.
+    """mega_mhc's persistent counters are allocated in the registered region."""
     device = torch.device("cuda", torch.cuda.current_device())
     pool = torch.cuda.MemPool()
     region = workspace._STATE_REGION

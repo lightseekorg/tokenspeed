@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
+from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd import _extern
@@ -2058,8 +2059,9 @@ _SHIFTED_TOKEN_SPLITS_GL = gl.constexpr(_SHIFTED_TOKEN_SPLITS)
 
 @gluon.constexpr_function
 def _token_split_layout(num_warps):
-    # Splits over 8 registers, 4 lanes and the warps; the 4x4 coefficient
-    # block over 16 lanes, as gluon_mhc_pre_decode_gfx950 spreads them.
+    """Layout of a token's split partials: the splits over 8 registers, 4
+    lanes and the warps, and the 4x4 coefficient block over 16 lanes, as
+    gluon_mhc_pre_decode_gfx950 spreads them."""
     return gl.BlockedLayout(
         [_SHIFTED_TOKEN_SPLITS // 4 // num_warps, 1, 1],
         [4, 4, 4],
@@ -2163,11 +2165,12 @@ def _mhc_shifted_token_mixes(
 
 
 def _mhc_shifted_finish_decode_metadata(grid, kernel, args):
+    """Proton metadata of the decode finish: its name and the bytes it moves
+    (the split partials, the collapse read and written, codes and scales)."""
     tokens = args["num_tokens"]
     hidden = args["HIDDEN_SIZE"]
     return {
         "name": kernel.name,
-        # Split partials in; the collapse read and written; codes and scales.
         "bytes": tokens * (args["n_splits"] * 25 * 4 + 24 * 4 + hidden * 4)
         + (tokens * hidden * 33 // 32 if args["QUANT"] else 0),
     }
@@ -2305,9 +2308,11 @@ _MEGA_MHC_COUNTERS_REGION: Callable[[], AbstractContextManager[object]] = nullco
 
 @gluon.jit
 def _mega_mhc_poll(counter):
-    # A device-scope load (sc1) of the arrival counter. A volatile load would
-    # bypass the L2 where the arrivals land; a workgroup-scope one can keep
-    # reading a stale L1 line.
+    """Load the arrival counter at device scope (sc1).
+
+    A volatile load would bypass the L2 where the arrivals land; a
+    workgroup-scope one can keep reading a stale L1 line.
+    """
     return gl.inline_asm(
         "global_load_dword $0, $1, $2 sc1\ns_waitcnt vmcnt(0)",
         "=v,v,s",
@@ -2319,12 +2324,12 @@ def _mega_mhc_poll(counter):
 
 @gluon.jit
 def _quad_sum(x):
-    # The sum over a lane's quad (lanes 4 k .. 4 k + 3), in every lane.
+    """Sum x over a lane's quad (lanes 4 k .. 4 k + 3), in every lane."""
     return gl.inline_asm_elementwise(
         "s_nop 1\n"
-        "v_add_f32_dpp $0, $1, $1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n"
-        "s_nop 1\n"
-        "v_add_f32_dpp $0, $0, $0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf",
+        + "v_add_f32_dpp $0, $1, $1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n"
+        + "s_nop 1\n"
+        + "v_add_f32_dpp $0, $0, $0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf",
         "=&v,v",
         [x],
         dtype=gl.float32,
@@ -2335,12 +2340,13 @@ def _quad_sum(x):
 
 @gluon.jit
 def _stride4_sum(x):
-    # The sum over lanes l, l + 4, l + 8, l + 12 of a row of 16, in every lane.
+    """Sum x over lanes l, l + 4, l + 8, l + 12 of a row of 16, in every
+    lane."""
     return gl.inline_asm_elementwise(
         "s_nop 1\n"
-        "v_add_f32_dpp $0, $1, $1 row_ror:4 row_mask:0xf bank_mask:0xf\n"
-        "s_nop 1\n"
-        "v_add_f32_dpp $0, $0, $0 row_ror:8 row_mask:0xf bank_mask:0xf",
+        + "v_add_f32_dpp $0, $1, $1 row_ror:4 row_mask:0xf bank_mask:0xf\n"
+        + "s_nop 1\n"
+        + "v_add_f32_dpp $0, $0, $0 row_ror:8 row_mask:0xf bank_mask:0xf",
         "=&v,v",
         [x],
         dtype=gl.float32,
@@ -2351,6 +2357,8 @@ def _stride4_sum(x):
 
 @gluon.jit
 def _mega_mhc_store_residual(value, residual_out, offsets, mask, CACHE: gl.constexpr):
+    """Store new residual values with the configured cache policy: "nt" as a
+    nontemporal stream, else the given buffer-store cache modifier."""
     if CACHE == "nt":
         cdna4.buffer.store(
             value,
@@ -2364,6 +2372,9 @@ def _mega_mhc_store_residual(value, residual_out, offsets, mask, CACHE: gl.const
 
 
 def _mega_mhc_metadata(grid, kernel, args):
+    """Proton metadata of mega_mhc: its name and the bytes it moves (the
+    residual streams and sublayer output, every block's projection weight,
+    and the codes and scales)."""
     tokens = args["num_tokens"]
     hidden = args["HIDDEN_SIZE"]
     return {
@@ -2894,7 +2905,8 @@ def _mega_mhc_normalize(
     S3: gl.constexpr,
     QUANT: gl.constexpr,
 ):
-    # The RMSNorm of a split's collapse columns, and their FP8 codes.
+    """Store the RMSNorm of a split's collapse columns and, with QUANT, their
+    group-32 E4M3 codes and UE8M0 scales."""
     for it in gl.static_range(ITERS):
         out = values[it].to(gl.float32) * rstd * weights[it].to(gl.float32)
         out = out.to(gl.bfloat16)
@@ -2927,11 +2939,20 @@ def _mega_mhc_normalize(
             )
 
 
+class _MegaMhcConfig(NamedTuple):
+    split: int
+    groups: int
+    chunks: int
+    iters: int
+    cache: str
+    pair: bool
+
+
 def _mega_mhc_config(
     tokens: int, hidden_size: int, quantize: bool, device: torch.device
-) -> tuple | None:
-    """Return (SPLIT, G, NC, ITERS, residual store, PAIR) of a mega_mhc
-    launch, or None where the device or the shape has none."""
+) -> _MegaMhcConfig | None:
+    """Return the launch configuration of mega_mhc, or None where the device
+    or the shape has none."""
     if hidden_size != 5120 or tokens > _MEGA_MHC_MAX_TOKENS:
         return None
     # Eight XCDs of 32 CUs: a block's splits all resident on one XCD.
@@ -2941,7 +2962,7 @@ def _mega_mhc_config(
     for most, split, groups, chunks, cache, pair in configs:
         if tokens <= most:
             iters = hidden_size // (split * groups * chunks * 32)
-            return split, groups, chunks, iters, cache, pair
+            return _MegaMhcConfig(split, groups, chunks, iters, cache, pair)
     return None
 
 
@@ -2963,8 +2984,12 @@ def set_mega_mhc_counters_region(
 
 
 def _mega_mhc_counters(device: torch.device) -> torch.Tensor | None:
-    # Allocated at the first eager launch, inside the registered region; a
-    # capture before it takes the two-kernel join.
+    """Return the device's mega_mhc arrival counters, else None.
+
+    They are allocated once, at the first eager launch, inside the region
+    set_mega_mhc_counters_region registered; a capture before it gets None
+    and takes the two-kernel join.
+    """
     counters = _MEGA_MHC_COUNTERS.get(device)
     if counters is None and not torch.cuda.is_current_stream_capturing():
         # A block's counter, 32 ints apart; every launch leaves them as found.
@@ -2979,9 +3004,10 @@ def _mega_mhc_counters(device: torch.device) -> torch.Tensor | None:
 
 
 def _pack_mega_mhc_weight(weight: torch.Tensor) -> torch.Tensor:
-    # The two terms packed as MFMA operands, combination rows first: BF16
-    # [H / 32, stream, operand, lane, 8], operand 2 holding the pre and post
-    # rows' high and low halves; a lane's eight values are an MFMA A operand.
+    """Pack the two BF16 weight terms as MFMA operands, combination rows
+    first: [H / 32, stream, operand, lane, 8], operand 2 holding the pre and
+    post rows' high and low halves; a lane's eight values are an MFMA A
+    operand."""
     hidden = weight.shape[1] // 4
     weight = torch.cat([weight[8:], weight[:8]])
     hi = weight.to(torch.bfloat16)
@@ -3121,8 +3147,7 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
     config = _mega_mhc_config(tokens, hidden_size, quantize, device)
     counters = _mega_mhc_counters(device) if config is not None else None
     if counters is not None:
-        split, groups, chunks, iters, cache, pair = config
-        gluon_mega_mhc_gfx950[(8 * split * triton.cdiv(tokens, 128),)](
+        gluon_mega_mhc_gfx950[(8 * config.split * triton.cdiv(tokens, 128),)](
             tokens,
             residual,
             hidden_states,
@@ -3134,9 +3159,9 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
             x,
             codes,
             scales,
-            torch.empty((split, tokens, 32), device=device, dtype=torch.float32),
+            torch.empty((config.split, tokens, 32), device=device, dtype=torch.float32),
             torch.empty(
-                (split, triton.cdiv(tokens, 32) * 32),
+                (config.split, triton.cdiv(tokens, 32) * 32),
                 device=device,
                 dtype=torch.float32,
             ),
@@ -3148,18 +3173,18 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
             next_comb,
             norm_weight,
             HIDDEN_SIZE=hidden_size,
-            SPLIT=split,
-            G=groups,
-            NC=chunks,
-            ITERS=iters,
-            RESIDUAL_CACHE=cache,
-            PAIR=pair,
+            SPLIT=config.split,
+            G=config.groups,
+            NC=config.chunks,
+            ITERS=config.iters,
+            RESIDUAL_CACHE=config.cache,
+            PAIR=config.pair,
             RMS_EPS=rms_eps,
             HC_EPS=hc_eps,
             SINKHORN_ITERS=sinkhorn_iters,
             NORM_EPS=norm_eps,
             QUANT=quantize,
-            num_warps=4 * groups,
+            num_warps=4 * config.groups,
             **_extern.extern_compile_options(),
         )
         return outputs
