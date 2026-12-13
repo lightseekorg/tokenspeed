@@ -46,8 +46,6 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     reserve_flashinfer_trtllm_dsa_buffers,
     trtllm_sparse_mla_query_heads,
 )
-from tokenspeed_kernel.ops.attention.mla import mla_project_value
-from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
@@ -94,6 +92,7 @@ from tokenspeed.runtime.layers.attention.dcp.comm import (
     gather_query_heads,
     gather_query_heads_padded,
     gather_query_heads_rank_major,
+    project_values,
     token_major_query_heads,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import (
@@ -138,28 +137,11 @@ _ROW_SHARD_MIN_ROWS = 4096
 def _projected(
     latent: torch.Tensor, heads: int, projection: ValueProjection | None
 ) -> torch.Tensor:
-    """``latent`` rows, or their projection through ``projection`` when given."""
+    """``latent`` rows, or their projection through ``projection`` when given
+    (``project_values``: its FP8 group outputs filled too)."""
     if projection is None:
         return latent
-    out = mla_project_value(
-        latent.view(latent.shape[0], heads, -1),
-        projection.weight,
-        gate=projection.gate,
-        out=projection.out,
-    )
-    _quantize_projected_groups(projection)
-    return out
-
-
-def _quantize_projected_groups(projection: ValueProjection) -> None:
-    """Fill ``projection``'s FP8 group outputs, when it carries them, from its
-    projected ``out``: the routes that project without the projected decode
-    (whose launch emits them) run the standalone reciprocal token-group
-    quantizer it matches bit for bit."""
-    if projection.fp8_out is not None or projection.fp8_scales_out is not None:
-        fp8_group_quantize_into(
-            projection.out, projection.fp8_out, projection.fp8_scales_out
-        )
+    return project_values(latent.view(latent.shape[0], heads, -1), projection)
 
 
 def _priority_band(name: str) -> str:
@@ -2777,7 +2759,6 @@ class DSABackend(PagedAttentionBackend):
                     value_projection=value_projection,
                 )
                 if value_projection is not None:
-                    _quantize_projected_groups(value_projection)
                     return out
                 return _projected(
                     out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
@@ -2831,7 +2812,6 @@ class DSABackend(PagedAttentionBackend):
                     rank=self.kvp_rank,
                     projection=value_projection,
                 )
-                _quantize_projected_groups(value_projection)
                 return out
             out = combine_attention_partials(
                 local_output,

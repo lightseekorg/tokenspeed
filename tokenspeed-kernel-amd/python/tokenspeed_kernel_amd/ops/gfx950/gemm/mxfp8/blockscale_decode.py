@@ -33,7 +33,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import _get_partial_scratch
 from tokenspeed_kernel_amd.ops.gfx950.gemm.splitk import check_splitk_counters
 
@@ -574,6 +574,124 @@ def gluon_mm_fp8_blockscale_decode_num_counters_gfx950(
     return triton.cdiv(m, config.block_m) * triton.cdiv(n, config.block_n)
 
 
+def _issue(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scales: torch.Tensor | None,
+    B_scales: torch.Tensor,
+    out: torch.Tensor,
+    partial: torch.Tensor,
+    counters: torch.Tensor,
+    config: _Config,
+    bucket: int,
+    *,
+    compile_only: bool,
+) -> None:
+    """Launch ``config`` for rows of ``bucket``, or with ``compile_only``
+    only compile it."""
+    M, K = A.shape
+    N = B.shape[0]
+    quantize = A_scales is None
+    block_m, block_n, warps, warps_n, depth, split_k = config
+    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n) * split_k,)
+    # Without activation scales the kernel never reads that pointer.
+    a_scales = B_scales if quantize else A_scales
+    args = (
+        A,
+        B,
+        a_scales,
+        B_scales,
+        out,
+        M,
+        N,
+        K,
+        A.stride(0),
+        B.stride(0),
+        a_scales.stride(0),
+        a_scales.stride(1),
+        B_scales.stride(0),
+        B_scales.stride(1),
+        out.stride(0),
+        partial,
+        counters,
+    )
+    options = dict(
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        WARPS=warps,
+        WARPS_N=warps_n,
+        DEPTH=depth,
+        A_MODE=(_A_BF16 if quantize else _A_FP8).value,
+        STAGE_ROWS=_staged_row_count(bucket, block_m),
+        SPLIT_K=split_k,
+        num_warps=warps * warps_n,
+        **extern_compile_options(),
+    )
+    if compile_only:
+        compile_ahead(gluon_mm_fp8_blockscale_decode_gfx950, *args, **options)
+        return
+    gluon_mm_fp8_blockscale_decode_gfx950[grid](*args, **options)
+
+
+def warm_gluon_mm_fp8_blockscale_decode_gfx950(
+    B: torch.Tensor, B_scales: torch.Tensor
+) -> None:
+    """Compile, without launching, every binary the block-scale dispatch can
+    launch on this kernel for weight ``B``: each row bucket's configuration,
+    with E4M3 codes and scales where the caller quantizes first and BF16
+    rows where this kernel quantizes.
+
+    A bucket's rows share one binary, but a mixed batch, a short extend or
+    a draft step reaches buckets the startup's forwards and captured graphs
+    do not. The binaries are compiled for new contiguous activation and
+    output rows, the layout serving passes: rows 16-byte aligned, as every
+    launch requires.
+
+    Args:
+        B: E4M3 weight ``[N, K]`` with unit inner stride and 16-byte aligned
+            rows; ``K`` is a multiple of 128.
+        B_scales: Its FP32 ``[ceil(N/128), K/128]`` block scales.
+    """
+    N, K = B.shape
+    device = B.device
+    out = torch.empty((1, N), dtype=torch.bfloat16, device=device)
+    activations = {
+        # The caller's token-group quantization: codes and one scale per
+        # row and 128-column group.
+        False: (
+            torch.empty((1, K), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((1, K // GROUP_K), dtype=torch.float32, device=device),
+        ),
+        True: (torch.empty((1, K), dtype=torch.bfloat16, device=device), None),
+    }
+    for bucket in M_BUCKETS:
+        if not prefers_gluon_mm_fp8_blockscale_decode_gfx950(bucket, N, K):
+            continue
+        forms = [False]
+        if gluon_mm_fp8_blockscale_decode_quantizes_gfx950(bucket, N, K):
+            forms.append(True)
+        for quantize in forms:
+            config = _choose_config(bucket, N, K, quantize)
+            if config.split_k > 1:
+                partial = torch.empty(1, dtype=torch.float32, device=device)
+                counters = torch.empty(1, dtype=torch.int32, device=device)
+            else:
+                partial = counters = out
+            a, a_scales = activations[quantize]
+            _issue(
+                a,
+                B,
+                a_scales,
+                B_scales,
+                out,
+                partial,
+                counters,
+                config,
+                bucket,
+                compile_only=True,
+            )
+
+
 def launch_gluon_mm_fp8_blockscale_decode_gfx950(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -664,49 +782,28 @@ def launch_gluon_mm_fp8_blockscale_decode_gfx950(
             "gfx950 FP8 decode GEMM out must be a BF16 [M, N] with unit inner stride"
         )
     config = _choose_config(M, N, K, quantize)
-    block_m, block_n, warps, warps_n, depth, split_k = config
-    num_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
-    if split_k > 1:
+    num_tiles = triton.cdiv(M, config.block_m) * triton.cdiv(N, config.block_n)
+    if config.split_k > 1:
         check_splitk_counters(
             counters, num_tiles, A.device, "gfx950 FP8 block-scale decode GEMM"
         )
         partial = _get_partial_scratch(
-            A.device, split_k * num_tiles * block_m * block_n
+            A.device, config.split_k * num_tiles * config.block_m * config.block_n
         )
     else:
         # Neither is read without split-K.
         partial = counters = out
-    # Without activation scales the kernel never reads that pointer.
-    a_scales = B_scales if quantize else A_scales
-    bucket = _bucket(M)
-    gluon_mm_fp8_blockscale_decode_gfx950[(num_tiles * split_k,)](
+    _issue(
         A,
         B,
-        a_scales,
+        A_scales,
         B_scales,
         out,
-        M,
-        N,
-        K,
-        A.stride(0),
-        B.stride(0),
-        a_scales.stride(0),
-        a_scales.stride(1),
-        B_scales.stride(0),
-        B_scales.stride(1),
-        out.stride(0),
         partial,
         counters,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        WARPS=warps,
-        WARPS_N=warps_n,
-        DEPTH=depth,
-        A_MODE=(_A_BF16 if quantize else _A_FP8).value,
-        STAGE_ROWS=_staged_row_count(bucket, block_m),
-        SPLIT_K=split_k,
-        num_warps=warps * warps_n,
-        **extern_compile_options(),
+        config,
+        _bucket(M),
+        compile_only=False,
     )
     if alpha is not None:
         out.mul_(alpha.to(device=out.device, dtype=out.dtype))
@@ -715,6 +812,7 @@ def launch_gluon_mm_fp8_blockscale_decode_gfx950(
 
 __all__ = [
     "M_BUCKETS",
+    "warm_gluon_mm_fp8_blockscale_decode_gfx950",
     "gluon_mm_fp8_blockscale_decode_num_counters_gfx950",
     "gluon_mm_fp8_blockscale_decode_quantizes_gfx950",
     "launch_gluon_mm_fp8_blockscale_decode_gfx950",

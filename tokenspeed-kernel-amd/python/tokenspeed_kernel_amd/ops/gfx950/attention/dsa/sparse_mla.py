@@ -5820,6 +5820,7 @@ def gluon_dsa_logical_topk_gfx950(
     topk: int,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
+    warm_variants: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select the largest values from independent logical FP32 rows.
 
@@ -5835,6 +5836,9 @@ def gluon_dsa_logical_topk_gfx950(
         topk: Number of candidates to select per row.
         out: Optional contiguous CUDA int32 destination shaped ``[rows, topk]``.
         lens_out: Optional contiguous CUDA int32 destination shaped ``[rows]``.
+        warm_variants: Also compile, without launching, the selection kernels
+            other row and column counts pick (``_warm_prefill_topk``), for
+            startup warmup.
 
     Returns:
         Logical column indices padded with ``-1`` and valid counts per row.
@@ -5852,6 +5856,7 @@ def gluon_dsa_logical_topk_gfx950(
         topk=topk,
         out=out,
         lens_out=lens_out,
+        warm_variants=warm_variants,
     )
 
 
