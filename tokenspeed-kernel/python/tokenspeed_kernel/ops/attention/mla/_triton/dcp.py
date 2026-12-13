@@ -573,14 +573,13 @@ _ROW_BLOCK = 1024
 
 
 @triton.jit(
-    do_not_specialize=["tokens", "rank_stride"],
+    do_not_specialize=["rank_stride"],
     do_not_specialize_on_alignment=["src"],
 )
 def _token_major_rows_kernel(
     src,
     rank_stride,
     out,
-    tokens,
     WIDTH: tl.constexpr,
     RANKS: tl.constexpr,
     ROW: tl.constexpr,
@@ -609,15 +608,20 @@ def token_major_rows(src: torch.Tensor, row: int) -> torch.Tensor:
         A new contiguous ``[tokens, row]`` tensor of ``src``'s dtype: rank
         ``r``'s row ``t`` at ``[t, r * width : (r + 1) * width]``, zeros after
         ``ranks * width``.
+
+    Raises:
+        ValueError: If a rank's plane is not contiguous.
     """
     ranks, tokens, width = src.shape
+    # The kernel never reads a size-1 dimension's stride.
+    if (tokens > 1 and src.stride(1) != width) or (width > 1 and src.stride(2) != 1):
+        raise ValueError("token_major_rows needs contiguous rank planes")
     out = src.new_empty((tokens, row))
     if tokens:
         _token_major_rows_kernel[(tokens, triton.cdiv(row, _ROW_BLOCK))](
             src,
             src.stride(0),
             out,
-            tokens,
             WIDTH=width,
             RANKS=ranks,
             ROW=row,

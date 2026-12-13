@@ -81,3 +81,13 @@ def test_rows_compile_once_across_tokens_and_rank_strides():
     with assert_no_triton_compile(_token_major_rows_kernel):
         for tokens, gap in ((1, 0), (7, 5), (512, 2048 * 512), (1031, 1)):
             run(tokens, gap)
+
+
+def test_a_rank_plane_with_a_token_pitch_is_refused():
+    """The kernel reads each rank's rows at the width's pitch, so a plane
+    whose rows sit further apart is refused rather than read wrong."""
+    planes = torch.zeros((8, 4, 2 * 864), dtype=torch.int64, device="cuda")
+    with pytest.raises(ValueError, match="contiguous rank planes"):
+        token_major_rows(planes[:, :, :864], 9216)
+    with pytest.raises(ValueError, match="contiguous rank planes"):
+        token_major_rows(planes[:, :, ::2], 9216)

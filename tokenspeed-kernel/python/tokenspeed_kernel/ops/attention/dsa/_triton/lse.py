@@ -26,14 +26,13 @@ from tokenspeed_kernel._triton import tl, triton
 
 # A mixed round passes its decode rows' lengths as a slice at any offset.
 @triton.jit(
-    do_not_specialize=["rows", "row_stride"], do_not_specialize_on_alignment=["lengths"]
+    do_not_specialize=["row_stride"], do_not_specialize_on_alignment=["lengths"]
 )
 def _mask_empty_lse_rows(
     lse,
     row_stride,
     lengths,
     out,
-    rows,
     HEADS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -71,7 +70,6 @@ def mask_empty_lse_rows(
             lse.stride(0),
             lengths,
             out,
-            rows,
             HEADS=heads,
             BLOCK=triton.next_power_of_2(heads),
         )
