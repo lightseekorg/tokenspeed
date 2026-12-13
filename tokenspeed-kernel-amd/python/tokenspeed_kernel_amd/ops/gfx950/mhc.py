@@ -2374,7 +2374,7 @@ def _mega_mhc_metadata(grid, kernel, args):
     }
 
 
-@gluon.jit(launch_metadata=_mega_mhc_metadata)
+@gluon.jit(launch_metadata=_mega_mhc_metadata, do_not_specialize=("num_tokens",))
 def gluon_mega_mhc_gfx950(
     num_tokens,
     residual,

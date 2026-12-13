@@ -314,17 +314,19 @@ def test_gluon_mhc_shifted_post_pre_norm_no_recompile_across_batches() -> None:
         rows = [t[:tokens] for t in args[:5]]
         mhc.launch_gluon_mhc_shifted_post_pre_norm_gfx950(*rows, *args[5:], quantize)
 
-    # Warm the decode, cached and streaming variants, with and without codes.
+    # Warm each mega_mhc configuration and the decode, cached and streaming
+    # joins, with and without codes.
     for quantize in (False, True):
-        run(6, quantize)
-        run(2048, quantize)
-        run(4096, quantize)
+        for tokens in (6, 200, 384, 512, 768, 1536, 2048, 4096):
+            run(tokens, quantize)
     with assert_no_triton_compile(
+        mhc.gluon_mega_mhc_gfx950,
         mhc.gluon_mhc_shifted_post_pre_norm_gfx950,
         mhc.gluon_mhc_shifted_post_pre_norm_finish_gfx950,
         mhc.gluon_mhc_shifted_finish_decode_gfx950,
     ):
-        for tokens in (33, 640, 1536, 2047, 4097, 4100, 6001, 8192):
+        counts = (1, 16, 33, 144, 250, 320, 400, 640, 1000, 1535, 2047, 4097, 4100)
+        for tokens in (*counts, 6001, 8192):
             for quantize in (False, True):
                 run(tokens, quantize)
 
