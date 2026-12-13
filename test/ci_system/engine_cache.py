@@ -89,7 +89,7 @@ def environment_digest(workspace: Path, requirements: list[str]) -> str:
     """
     engine_dir = workspace / "tokenspeed-engine"
 
-    def output(command: list[str], cwd: Path | None = None) -> str:
+    def output(command: list[str], cwd: Path | None) -> str:
         return subprocess.check_output(command, cwd=cwd, text=True).strip()
 
     # Native wheels link the system's libpython, OpenSSL and C++ runtime. The

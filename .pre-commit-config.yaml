@@ -41,7 +41,7 @@ repos:
         entry: >-
           bash -c 'set -euo pipefail;
           [ "$#" -gt 0 ] || exit 0;
-          bin=$(command -v rustfmt);
+          bin=$(command -v rustfmt) || { echo "rustfmt not found on PATH" >&2; exit 1; };
           case "$bin" in */rustenv-*/bin/rustfmt)
             export CARGO_HOME="${bin%/bin/rustfmt}";
             export RUSTUP_HOME="$CARGO_HOME/rustup";
