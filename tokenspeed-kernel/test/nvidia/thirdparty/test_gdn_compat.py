@@ -45,6 +45,7 @@ def test_pinned_release_passes_rubin_source_check(operation):
 
 
 def test_pdl_adapter_refuses_code_without_a_pin():
+    pytest.importorskip("cutlass")
     from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
         _adapt_module,
         _clone_function,

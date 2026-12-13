@@ -692,6 +692,14 @@ though they compile once per tile, not per shape: their route was measured
 only inside captured graphs, so eager calls after the mark keep cuBLASLt
 (`tokenspeed-kernel/python/tokenspeed_kernel/ops/gemm/README.md`).
 
+Host allocator stalls can propagate across ranks too. On Linux, `khugepaged`
+can repeatedly rebuild large transparent huge pages in a mimalloc arena as
+the allocator releases and reuses parts of it. A page fault on the control
+or forward thread can then wait for the address space lock and delay the next
+round. PyTorch and the Rust host can each embed mimalloc, so the launcher
+[sets the rank's allocator policy](../configuration/scheduler-memory.md#host-transparent-huge-pages)
+before either library loads.
+
 A full garbage collection is a stall of the same kind, for every Python
 thread of the process at once. Startup leaves millions of long-lived Python
 objects behind (modules, parameters, captured graphs, kernel caches), and
