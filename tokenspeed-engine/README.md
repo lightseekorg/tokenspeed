@@ -45,7 +45,7 @@ PD/EPD control sockets use the project-owned
 with PUSH/PULL multipart framing, compatible with ZeroMQ peers. It validates
 frame headers and message budgets before reading bodies, and buffers only
 received bytes. The [event-loop design](../docs/design/event-loop.md) defines
-its failure isolation. Other engine sockets use the unmodified `zeromq`
+its failure isolation. Other engine sockets use the unmodified `omq-tokio`
 dependency; no third-party source fork is required.
 
 The native frontend's `abort(rid)` sends the engine's abort and ends the

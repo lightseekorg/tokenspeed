@@ -40,6 +40,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use pyo3::{prelude::*, types::PyDict};
 use ts_client::{
     ClientConfig, ClientListener, EngineClient, LoadBalance, OutputChunk, RequestStream, Routing,
@@ -90,7 +91,6 @@ use ts_wire::{
     ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineRequest, SamplingParams,
     TokenizedGenerateReqInput, Value,
 };
-use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
 // The EPD tests' CPU stand-in for the transfer engine, shared so the serving
 // binary compiles it once.
@@ -12157,10 +12157,10 @@ fn replay_kv_event_batches(replay_addr: &str) -> Vec<(u64, Vec<WireKvEvent>, i64
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut client = DealerSocket::new();
+        let client = Socket::new(SocketType::Dealer, Options::default());
         client.connect(replay_addr).await.unwrap();
-        let mut request = ZmqMessage::from(Bytes::new());
-        request.push_back(Bytes::copy_from_slice(&0u64.to_be_bytes()));
+        let request =
+            Message::multipart([Bytes::new(), Bytes::copy_from_slice(&0u64.to_be_bytes())]);
         client.send(request).await.unwrap();
         let mut batches = Vec::new();
         loop {
@@ -12168,7 +12168,8 @@ fn replay_kv_event_batches(replay_addr: &str) -> Vec<(u64, Vec<WireKvEvent>, i64
                 .await
                 .expect("timed out waiting for KV event replay frame")
                 .unwrap()
-                .into_vec();
+                .iter()
+                .collect::<Vec<Bytes>>();
             assert_eq!(frames.len(), 3, "[delimiter, seq, payload]");
             let seq = i64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
             if seq == -1 {

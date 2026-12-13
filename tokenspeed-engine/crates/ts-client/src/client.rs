@@ -31,6 +31,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use omq_tokio::{Message, MonitorEvent, MonitorRecvError, MonitorStream, Socket};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot, watch},
@@ -44,7 +45,6 @@ use ts_wire::{
     BatchTokenIDOutSlim, ControlOutput, ControlRequest, EncodeRequest, EngineOutput, EngineRequest,
     RequestOutput, StrOrList, TokenizedGenerateReqInput,
 };
-use zeromq::{PullSocket, RouterRecvHalf, RouterSendHalf, SocketRecv, SocketSend, ZmqMessage};
 
 use crate::{
     config::{ClientConfig, LoadBalance, Routing},
@@ -289,7 +289,7 @@ struct Shared {
     first_engine_index: u16,
     routing: Routing,
     send_timeout: Duration,
-    input: RouterSendHalf,
+    input: Socket,
     requests: Mutex<HashMap<String, Pending>>,
     /// The control operation in flight per reply tag: replies carry no
     /// engine or request id, so one operation of a kind is out at a time.
@@ -410,12 +410,10 @@ impl Shared {
     }
 
     async fn send(&self, engine: usize, frames: Vec<Bytes>) -> Result<()> {
-        let mut message = ZmqMessage::from(self.engines[engine].identity.clone());
-        for frame in frames {
-            message.push_back(frame);
-        }
-        let mut input = self.input.clone();
-        match timeout(self.send_timeout, input.send(message)).await {
+        let message = Message::multipart(
+            std::iter::once(self.engines[engine].identity.clone()).chain(frames),
+        );
+        match timeout(self.send_timeout, self.input.send(message)).await {
             Ok(sent) => Ok(sent?),
             Err(_) => Err(Error::SendTimeout {
                 engine_index: self.engines[engine].info.index,
@@ -599,7 +597,6 @@ impl ClientListener {
     pub async fn accept(self) -> Result<EngineClient> {
         let config = self.config;
         let connected = handshake::accept(self.bound, &config).await?;
-        let (input, input_recv) = connected.input.split();
         // One instant for the whole group: the no-report baseline is the
         // handshake's completion, not each map entry's own sampling.
         let connected_at = Instant::now();
@@ -620,7 +617,7 @@ impl ClientListener {
             first_engine_index: config.first_engine_index,
             routing: config.routing,
             send_timeout: config.send_timeout,
-            input,
+            input: connected.input.clone(),
             requests: Mutex::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
             control_turns: Mutex::new(HashMap::new()),
@@ -629,8 +626,12 @@ impl ClientListener {
             runtime: Handle::current(),
         });
         let tasks = vec![
-            tokio::spawn(receive_outputs(shared.clone(), connected.output)),
-            tokio::spawn(drain_input(input_recv)),
+            tokio::spawn(receive_outputs(
+                shared.clone(),
+                connected.output,
+                connected.output_events,
+            )),
+            tokio::spawn(drain_input(connected.input)),
         ];
         Ok(EngineClient { shared, tasks })
     }
@@ -679,11 +680,10 @@ impl EngineClient {
     /// and it is keyed by attention-DP rank (an engine index is
     /// `first_engine_index` plus that rank).
     ///
-    /// An ordinary peer EOF leaves no event: the output socket drops that
-    /// peer from its queue silently, so a rank whose process disappears may
-    /// close nothing in [`Self::wait_closed`], and its silence is the only
-    /// evidence. An abnormal peer read error or reset can still fail the
-    /// output socket and close the client.
+    /// A rank whose process exits closes its output connection, and that
+    /// closes the client (see [`Self::wait_closed`]). A rank that stops
+    /// without closing its connection, such as a hung process or an
+    /// unreachable host, leaves its silence as the only evidence.
     ///
     /// Only ages are judged: a report's for an engine that has reported, the
     /// completed handshake's for one that has not. An idle engine reports
@@ -702,7 +702,7 @@ impl EngineClient {
     /// engine, and after the client closes no reports arrive, so every engine
     /// eventually becomes stale. Routing keeps selecting a stale engine
     /// until the caller acts. An encode server publishes no load and is left
-    /// out, so a killed one is reported by neither this nor
+    /// out, so a hung one is reported by neither this nor
     /// [`Self::wait_closed`].
     pub fn stale_engines(&self, max_age: Duration) -> Vec<u16> {
         self.shared
@@ -728,8 +728,9 @@ impl EngineClient {
     /// A future that resolves when this client closes, with the reason.
     ///
     /// A client closes permanently the first time the engine group cannot
-    /// serve: an engine announced its shutdown, the output socket failed, or
-    /// the client was dropped. Every request submitted after that fails with
+    /// serve: an engine announced its shutdown, an engine's output
+    /// connection closed, the output socket failed, or the client was
+    /// dropped. Every request submitted after that fails with
     /// [`Error::Unavailable`]. A supervisor uses this to withdraw the worker
     /// as soon as the engines are gone, instead of waiting for the engine
     /// process to exit or for a request to discover the closure.
@@ -742,7 +743,7 @@ impl EngineClient {
     /// supervisor may drop its last handle and still observe the
     /// [`StreamError::ClientClosed`] that the drop publishes.
     ///
-    /// This misses a rank that disappears without announcing it; see
+    /// This misses a rank that stops without closing its connection; see
     /// [`Self::stale_engines`] for that case.
     pub fn wait_closed(&self) -> impl Future<Output = StreamError> + Send + 'static {
         let mut closed = self.shared.closed_tx.subscribe();
@@ -1096,54 +1097,102 @@ impl Drop for RequestStream {
     }
 }
 
-async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
+/// Outputs read once an engine's connection closed, before every stream
+/// ends. What the engine sent before it closed is queued by then.
+const OUTPUTS_AFTER_CLOSE: usize = 1024;
+
+async fn receive_outputs(shared: Arc<Shared>, output: Socket, mut events: MonitorStream) {
     loop {
-        let message = match output.recv().await {
-            Ok(message) => message,
-            Err(error) => {
-                // An ordinary peer EOF is not reported: a PULL socket drops
-                // that peer from its queue silently, so a rank that
-                // disappeared may show only as silence (see
-                // `EngineClient::stale_engines`). A peer read error does
-                // surface here and closes the client.
-                warn!(%error, "output socket failed");
-                shared.close(StreamError::Transport(error.to_string()));
+        let message = tokio::select! {
+            biased;
+            received = output.recv() => match received {
+                Ok(message) => message,
+                Err(error) => {
+                    warn!(%error, "output socket failed");
+                    shared.close(StreamError::Transport(error.to_string()));
+                    return;
+                }
+            },
+            () = engine_closed(&mut events) => {
+                // An engine that shut down sent its notice before closing;
+                // one that was killed closes without it.
+                for _ in 0..OUTPUTS_AFTER_CLOSE {
+                    let Ok(message) = output.try_recv() else {
+                        break;
+                    };
+                    if !deliver(&shared, &message) {
+                        return;
+                    }
+                }
+                warn!("an engine's output connection closed");
+                shared.close(StreamError::Transport(
+                    "an engine's output connection closed".to_owned(),
+                ));
                 return;
             }
         };
-        match EngineOutput::from_frames(&message.into_vec()) {
-            Ok(EngineOutput::Batch(batch)) => {
-                if let Err(error) = shared.dispatch(*batch) {
-                    warn!(%error, "invalid output batch closes the client");
-                    shared.close(StreamError::Protocol(error.to_string()));
-                    return;
-                }
-            }
-            Ok(EngineOutput::Control(output)) => shared.dispatch_control(*output),
-            // This client sends no control calls.
-            Ok(EngineOutput::ControlReply(reply)) => {
-                warn!(
-                    call_id = reply.call_id,
-                    "dropping a reply to a call this client never made"
-                )
-            }
-            Ok(EngineOutput::Dead) => {
-                warn!("an engine shut down");
-                shared.close(StreamError::EngineDead);
-                return;
-            }
-            Err(error) => {
-                warn!(%error, "invalid engine output; closing the client");
+        if !deliver(&shared, &message) {
+            return;
+        }
+    }
+}
+
+/// Hand an output message to its streams or control waiter; `false` once
+/// the client closed: an engine announced its shutdown or sent output this
+/// client cannot accept.
+fn deliver(shared: &Shared, message: &Message) -> bool {
+    let frames: Vec<Bytes> = message.iter().collect();
+    match EngineOutput::from_frames(&frames) {
+        Ok(EngineOutput::Batch(batch)) => {
+            if let Err(error) = shared.dispatch(*batch) {
+                warn!(%error, "invalid output batch closes the client");
                 shared.close(StreamError::Protocol(error.to_string()));
-                return;
+                return false;
             }
+        }
+        Ok(EngineOutput::Control(output)) => shared.dispatch_control(*output),
+        // This client sends no control calls.
+        Ok(EngineOutput::ControlReply(reply)) => {
+            warn!(
+                call_id = reply.call_id,
+                "dropping a reply to a call this client never made"
+            )
+        }
+        Ok(EngineOutput::Dead) => {
+            warn!("an engine shut down");
+            shared.close(StreamError::EngineDead);
+            return false;
+        }
+        Err(error) => {
+            warn!(%error, "invalid engine output; closing the client");
+            shared.close(StreamError::Protocol(error.to_string()));
+            return false;
+        }
+    }
+    true
+}
+
+/// Wait until an engine's connection to the output socket closes.
+async fn engine_closed(events: &mut MonitorStream) {
+    loop {
+        match events.recv().await {
+            Ok(MonitorEvent::Disconnected { .. }) => return,
+            Ok(_) => {}
+            Err(MonitorRecvError::Lagged(missed)) => {
+                warn!(
+                    missed,
+                    "output socket monitor lagged; an engine leaving may go unnoticed"
+                );
+            }
+            // The socket closed; its receive fails next.
+            Err(_) => std::future::pending().await,
         }
     }
 }
 
 /// Engines send nothing on the input socket after registering. Receiving
-/// keeps the socket's peer bookkeeping current.
-async fn drain_input(mut input: RouterRecvHalf) {
+/// drops what arrives anyway instead of letting it queue.
+async fn drain_input(input: Socket) {
     loop {
         match input.recv().await {
             Ok(message) => warn!(
@@ -1182,11 +1231,10 @@ mod tests {
     /// raced the earlier drain still learns the reason the client closed for.
     #[tokio::test]
     async fn a_later_close_ends_drained_streams_with_the_first_reason() {
+        use omq_tokio::{Options, SocketType};
         use ts_wire::EngineCoreReadyResponse;
-        use zeromq::{RouterSocket, Socket};
 
-        let socket = RouterSocket::new();
-        let (input, _input_recv) = socket.split();
+        let input = Socket::new(SocketType::Router, Options::default());
         let (closed_tx, _) = watch::channel(None);
         let shared = Shared {
             engines: vec![Engine {

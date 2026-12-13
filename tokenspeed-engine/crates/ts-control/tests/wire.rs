@@ -31,6 +31,7 @@ use std::{
 use ts_client::{ClientConfig, ClientListener, EngineClient, LoadBalance, Routing};
 use ts_control::{
     encode::Intake,
+    event_loop::Frontend,
     transport::{EncodeIntake, EngineTransport},
 };
 use ts_wire::{
@@ -100,15 +101,43 @@ async fn a_scheduler_registers_its_request_types_and_layouts() {
     thread::spawn(move || drop(transport)).join().unwrap();
 }
 
+/// A frontend that goes away does not come back at the same addresses: the
+/// engine stops instead of waiting for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduler_stops_once_its_frontend_is_gone() {
+    let listener = listener().await;
+    let handshake = listener.handshake_address().to_owned();
+    let engine = thread::spawn(move || {
+        let mut ready = ready();
+        ready.declare_scheduler();
+        EngineTransport::connect(&handshake, 0, ready, Duration::from_secs(20)).unwrap()
+    });
+    let client = listener.accept().await.unwrap();
+    let mut transport = engine.join().unwrap();
+    drop(client);
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !transport.closed() {
+            assert!(
+                Instant::now() < deadline,
+                "the engine noticed the frontend is gone"
+            );
+            assert!(transport
+                .receive(Some(Duration::from_millis(100)))
+                .is_empty());
+        }
+    })
+    .join()
+    .unwrap();
+}
+
 /// Each rank of an attention-DP group says the group's size in its HELLO,
 /// so a frontend that was not told how many engines dial it awaits them all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ranks_hello_says_how_many_engines_dial_with_it() {
-    use zeromq::{Socket, SocketRecv};
-
     let handshake_address = ipc("hello");
-    let mut handshake = zeromq::RouterSocket::new();
-    handshake.bind(&handshake_address).await.unwrap();
+    let handshake = omq_tokio::Socket::new(omq_tokio::SocketType::Router, Default::default());
+    handshake.bind(handshake_address.as_str()).await.unwrap();
     let engine = thread::spawn(move || {
         let mut ready = ready();
         ready.data_parallel_size = 4;
@@ -116,7 +145,7 @@ async fn a_ranks_hello_says_how_many_engines_dial_with_it() {
         // No INIT comes back: the transport gives up once the HELLO is out.
         EngineTransport::connect(&handshake_address, 1, ready, Duration::from_millis(500))
     });
-    let frames = handshake.recv().await.unwrap().into_vec();
+    let frames: Vec<bytes::Bytes> = handshake.recv().await.unwrap().iter().collect();
     let hello: ts_wire::ReadyMessage = ts_wire::decode_frames(&frames[1..]).unwrap();
     assert_eq!(
         hello.status.as_deref(),

@@ -29,7 +29,7 @@ ts-pd = { package = "tokenspeed-pd", version = "0.1.0", path = "../ts-pd" }
 ts-wire = { package = "tokenspeed-wire", version = "0.1.0", path = "../ts-wire" }
 
 [dev-dependencies]
-zeromq = { version = "0.6", default-features = false, features = ["tokio-runtime", "tcp-transport", "ipc-transport"] }
+omq-tokio.workspace = true
 
 [lints]
 workspace = true

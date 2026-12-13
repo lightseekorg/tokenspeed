@@ -25,12 +25,12 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use ts_control::kv_events::{
     encode_batch, encode_coalesced_batch, KvEventPublisher, KvEventsConfig,
     DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
 };
 use ts_scheduler::{KvEventBatch, KvEventView};
-use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, SubSocket, ZmqMessage};
 
 fn fixture_batch() -> Vec<KvEventView> {
     vec![
@@ -135,13 +135,14 @@ fn subscribers_receive_batches_and_replay_them() {
         .enable_all()
         .build()
         .unwrap();
-    let mut subscriber = SubSocket::new();
-    runtime.block_on(async {
+    let subscriber = runtime.block_on(async {
+        let subscriber = Socket::new(SocketType::Sub, Options::default());
         subscriber
-            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .connect(format!("tcp://127.0.0.1:{port}"))
             .await
             .unwrap();
         subscriber.subscribe("").await.unwrap();
+        subscriber
     });
     // A PUB socket drops batches until the subscription arrives: publish
     // until one lands.
@@ -152,7 +153,7 @@ fn subscribers_receive_batches_and_replay_them() {
             tokio::time::timeout(Duration::from_millis(200), subscriber.recv()).await
         });
         if let Ok(Ok(message)) = received {
-            break message.into_vec();
+            break message.iter().collect::<Vec<Bytes>>();
         }
     };
     assert_eq!(received.len(), 3);
@@ -161,17 +162,17 @@ fn subscribers_receive_batches_and_replay_them() {
 
     // Replay from that batch: it and every later one, then the end marker.
     let replayed = runtime.block_on(async {
-        let mut client = DealerSocket::new();
+        let client = Socket::new(SocketType::Dealer, Options::default());
         client
-            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .connect(format!("tcp://127.0.0.1:{replay_port}"))
             .await
             .unwrap();
-        let mut request = ZmqMessage::from(Bytes::new());
-        request.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
+        let request =
+            Message::multipart([Bytes::new(), Bytes::copy_from_slice(&seq.to_be_bytes())]);
         client.send(request).await.unwrap();
         let mut seqs = Vec::new();
         loop {
-            let frames = client.recv().await.unwrap().into_vec();
+            let frames: Vec<Bytes> = client.recv().await.unwrap().iter().collect();
             assert_eq!(frames.len(), 3, "[delimiter, seq, payload]");
             let replayed = i64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
             if replayed == -1 {
@@ -202,13 +203,14 @@ fn slow_replay_client_does_not_starve_live_pub_stream() {
         .enable_all()
         .build()
         .unwrap();
-    let mut subscriber = SubSocket::new();
-    runtime.block_on(async {
+    let subscriber = runtime.block_on(async {
+        let subscriber = Socket::new(SocketType::Sub, Options::default());
         subscriber
-            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .connect(format!("tcp://127.0.0.1:{port}"))
             .await
             .unwrap();
         subscriber.subscribe("").await.unwrap();
+        subscriber
     });
     // Establish live PUB delivery.
     let first_seq = loop {
@@ -216,7 +218,7 @@ fn slow_replay_client_does_not_starve_live_pub_stream() {
         if let Ok(Ok(msg)) = runtime.block_on(async {
             tokio::time::timeout(Duration::from_millis(200), subscriber.recv()).await
         }) {
-            let frames = msg.into_vec();
+            let frames: Vec<Bytes> = msg.iter().collect();
             break u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
         }
     };
@@ -246,7 +248,8 @@ fn slow_replay_client_does_not_starve_live_pub_stream() {
                     .expect("timed out draining large batches on live SUB")
                     .unwrap()
             })
-            .into_vec();
+            .iter()
+            .collect::<Vec<Bytes>>();
         latest_seq = u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
     }
 
@@ -254,19 +257,22 @@ fn slow_replay_client_does_not_starve_live_pub_stream() {
     // is actively streaming, then stop reading while keeping the peer connected
     // so the replay stream hits TCP backpressure.
     let _stalled_replay_client = runtime.block_on(async {
-        let mut client = DealerSocket::new();
+        let client = Socket::new(SocketType::Dealer, Options::default());
         client
-            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .connect(format!("tcp://127.0.0.1:{replay_port}"))
             .await
             .unwrap();
-        let mut request = ZmqMessage::from(Bytes::new());
-        request.push_back(Bytes::copy_from_slice(&first_seq.to_be_bytes()));
+        let request = Message::multipart([
+            Bytes::new(),
+            Bytes::copy_from_slice(&first_seq.to_be_bytes()),
+        ]);
         client.send(request).await.unwrap();
         let first_reply = tokio::time::timeout(Duration::from_secs(2), client.recv())
             .await
             .expect("replay worker did not start streaming")
             .unwrap()
-            .into_vec();
+            .iter()
+            .collect::<Vec<Bytes>>();
         assert_eq!(
             u64::from_be_bytes(first_reply[1].as_ref().try_into().unwrap()),
             first_seq
@@ -286,7 +292,8 @@ fn slow_replay_client_does_not_starve_live_pub_stream() {
                     .expect("live PUB stream stalled behind backpressured replay client")
                     .unwrap()
             })
-            .into_vec();
+            .iter()
+            .collect::<Vec<Bytes>>();
         let next_seq = u64::from_be_bytes(next_frames[1].as_ref().try_into().unwrap());
         assert_eq!(next_seq, latest_seq + step);
     }
@@ -310,13 +317,14 @@ fn replay_endpoint_with_zero_buffer_steps_replies_with_end_marker_only() {
         .enable_all()
         .build()
         .unwrap();
-    let mut subscriber = SubSocket::new();
-    runtime.block_on(async {
+    let subscriber = runtime.block_on(async {
+        let subscriber = Socket::new(SocketType::Sub, Options::default());
         subscriber
-            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .connect(format!("tcp://127.0.0.1:{port}"))
             .await
             .unwrap();
         subscriber.subscribe("").await.unwrap();
+        subscriber
     });
     // Publish and observe live delivery so next_seq > 0 while buffer_steps == 0.
     loop {
@@ -332,19 +340,20 @@ fn replay_endpoint_with_zero_buffer_steps_replies_with_end_marker_only() {
     }
 
     let first_reply = runtime.block_on(async {
-        let mut client = DealerSocket::new();
+        let client = Socket::new(SocketType::Dealer, Options::default());
         client
-            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .connect(format!("tcp://127.0.0.1:{replay_port}"))
             .await
             .unwrap();
-        let mut request = ZmqMessage::from(Bytes::new());
-        request.push_back(Bytes::copy_from_slice(&0u64.to_be_bytes()));
+        let request =
+            Message::multipart([Bytes::new(), Bytes::copy_from_slice(&0u64.to_be_bytes())]);
         client.send(request).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), client.recv())
             .await
             .expect("timed out waiting for END_SEQ from zero-buffer replay endpoint")
             .unwrap()
-            .into_vec()
+            .iter()
+            .collect::<Vec<Bytes>>()
     });
     assert_eq!(first_reply.len(), 3);
     assert_eq!(
@@ -356,7 +365,7 @@ fn replay_endpoint_with_zero_buffer_steps_replies_with_end_marker_only() {
 }
 
 #[test]
-fn stalled_live_subscriber_drop_cancels_pub_send_and_allows_immediate_rebind() {
+fn stalled_live_subscriber_does_not_stall_pub_and_allows_immediate_rebind() {
     let port = free_port();
     let config = KvEventsConfig {
         endpoint: format!("tcp://*:{port}"),
@@ -370,13 +379,14 @@ fn stalled_live_subscriber_drop_cancels_pub_send_and_allows_immediate_rebind() {
         .enable_all()
         .build()
         .unwrap();
-    let mut stalled_sub = SubSocket::new();
-    runtime.block_on(async {
+    let stalled_sub = runtime.block_on(async {
+        let stalled_sub = Socket::new(SocketType::Sub, Options::default());
         stalled_sub
-            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .connect(format!("tcp://127.0.0.1:{port}"))
             .await
             .unwrap();
         stalled_sub.subscribe("").await.unwrap();
+        stalled_sub
     });
     // Handshake so the server registers `stalled_sub`'s subscription.
     loop {
@@ -391,8 +401,9 @@ fn stalled_live_subscriber_drop_cancels_pub_send_and_allows_immediate_rebind() {
         }
     }
 
-    // Stop reading from `stalled_sub` and flood large (~160 KB) batches until
-    // the PUB worker visibly stalls on TCP send backpressure.
+    // Stop reading from `stalled_sub` and flood large (~160 KB) batches. PUB
+    // queues them for it and drops what does not fit, without holding up the
+    // PUB worker.
     let large_tokens: Vec<i32> = (100_000..132_768).collect();
     let large_batch_views = vec![KvEventView {
         stored: true,
@@ -404,25 +415,22 @@ fn stalled_live_subscriber_drop_cancels_pub_send_and_allows_immediate_rebind() {
         medium: 0,
     }];
     let progress = publisher.progress();
-    let mut stalled = false;
     for _ in 0..256 {
         publisher.publish(KvEventBatch::from_events(&large_batch_views));
-        if progress.snapshot().pending_batches >= 16 {
-            std::thread::sleep(Duration::from_millis(50));
-            if progress.snapshot().pending_batches >= 10 {
-                stalled = true;
-                break;
-            }
-        }
     }
-    assert!(
-        stalled,
-        "expected unread live subscriber to backpressure PUB worker"
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while progress.snapshot().pending_batches > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an unread live subscriber must not backpressure the PUB worker"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
-    // Dropping the publisher while `stalled_sub` remains alive must cancel the
-    // stalled PUB send, drop its socket and Tokio runtime inside the shutdown
-    // budget, and release the TCP listener so an immediate rebind succeeds.
+    // Dropping the publisher while `stalled_sub` remains alive with batches
+    // queued for it must drop its socket and Tokio runtime inside the
+    // shutdown budget, and release the TCP listener so an immediate rebind
+    // succeeds.
     let drop_start = std::time::Instant::now();
     drop(publisher);
     assert!(
@@ -435,13 +443,14 @@ fn stalled_live_subscriber_drop_cancels_pub_send_and_allows_immediate_rebind() {
         .expect("replacement publisher failed to immediately rebind same PUB address");
     drop(stalled_sub);
 
-    let mut fresh_sub = SubSocket::new();
-    runtime.block_on(async {
+    let fresh_sub = runtime.block_on(async {
+        let fresh_sub = Socket::new(SocketType::Sub, Options::default());
         fresh_sub
-            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .connect(format!("tcp://127.0.0.1:{port}"))
             .await
             .unwrap();
         fresh_sub.subscribe("").await.unwrap();
+        fresh_sub
     });
     let delivered = (0..20).any(|_| {
         replacement.publish(KvEventBatch::from_events(&fixture_batch()));
@@ -475,13 +484,14 @@ fn disconnected_backpressured_replay_client_does_not_deadlock_live_pub() {
         .enable_all()
         .build()
         .unwrap();
-    let mut subscriber = SubSocket::new();
-    runtime.block_on(async {
+    let subscriber = runtime.block_on(async {
+        let subscriber = Socket::new(SocketType::Sub, Options::default());
         subscriber
-            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .connect(format!("tcp://127.0.0.1:{port}"))
             .await
             .unwrap();
         subscriber.subscribe("").await.unwrap();
+        subscriber
     });
 
     // Establish live PUB delivery.
@@ -490,7 +500,7 @@ fn disconnected_backpressured_replay_client_does_not_deadlock_live_pub() {
         if let Ok(Ok(msg)) = runtime.block_on(async {
             tokio::time::timeout(Duration::from_millis(200), subscriber.recv()).await
         }) {
-            let frames = msg.into_vec();
+            let frames: Vec<Bytes> = msg.iter().collect();
             break u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
         }
     };
@@ -521,20 +531,23 @@ fn disconnected_backpressured_replay_client_does_not_deadlock_live_pub() {
                     .expect("timed out draining large batches on live SUB")
                     .unwrap()
             })
-            .into_vec();
+            .iter()
+            .collect::<Vec<Bytes>>();
         latest_seq = u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
     }
 
     // Request full replay from a client that never reads, wait briefly so the
     // replay stream hits TCP backpressure, then disconnect it mid-replay.
     runtime.block_on(async {
-        let mut unread_client = DealerSocket::new();
+        let unread_client = Socket::new(SocketType::Dealer, Options::default());
         unread_client
-            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .connect(format!("tcp://127.0.0.1:{replay_port}"))
             .await
             .unwrap();
-        let mut request = ZmqMessage::from(Bytes::new());
-        request.push_back(Bytes::copy_from_slice(&first_seq.to_be_bytes()));
+        let request = Message::multipart([
+            Bytes::new(),
+            Bytes::copy_from_slice(&first_seq.to_be_bytes()),
+        ]);
         unread_client.send(request).await.unwrap();
         tokio::time::sleep(Duration::from_millis(150)).await;
         drop(unread_client);
@@ -549,7 +562,8 @@ fn disconnected_backpressured_replay_client_does_not_deadlock_live_pub() {
                 .expect("live PUB deadlocked after backpressured replay client disconnected")
                 .unwrap()
         })
-        .into_vec();
+        .iter()
+        .collect::<Vec<Bytes>>();
     let next_seq = u64::from_be_bytes(next_frames[1].as_ref().try_into().unwrap());
     assert_eq!(next_seq, latest_seq + 1);
 
@@ -557,13 +571,15 @@ fn disconnected_backpressured_replay_client_does_not_deadlock_live_pub() {
     // requested tail + END_SEQ marker.
     let tail_start = latest_seq.saturating_sub(2);
     let replayed = runtime.block_on(async {
-        let mut client = DealerSocket::new();
+        let client = Socket::new(SocketType::Dealer, Options::default());
         client
-            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .connect(format!("tcp://127.0.0.1:{replay_port}"))
             .await
             .unwrap();
-        let mut request = ZmqMessage::from(Bytes::new());
-        request.push_back(Bytes::copy_from_slice(&tail_start.to_be_bytes()));
+        let request = Message::multipart([
+            Bytes::new(),
+            Bytes::copy_from_slice(&tail_start.to_be_bytes()),
+        ]);
         client.send(request).await.unwrap();
         let mut seqs = Vec::new();
         loop {
@@ -571,7 +587,8 @@ fn disconnected_backpressured_replay_client_does_not_deadlock_live_pub() {
                 .await
                 .expect("subsequent valid replay client stalled or deadlocked")
                 .unwrap()
-                .into_vec();
+                .iter()
+                .collect::<Vec<Bytes>>();
             assert_eq!(frames.len(), 3, "[delimiter, seq, payload]");
             let seq = i64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
             if seq == -1 {
@@ -602,13 +619,14 @@ fn burst_of_over_16_replay_clients_all_complete_without_drops() {
         .enable_all()
         .build()
         .unwrap();
-    let mut subscriber = SubSocket::new();
-    runtime.block_on(async {
+    let subscriber = runtime.block_on(async {
+        let subscriber = Socket::new(SocketType::Sub, Options::default());
         subscriber
-            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .connect(format!("tcp://127.0.0.1:{port}"))
             .await
             .unwrap();
         subscriber.subscribe("").await.unwrap();
+        subscriber
     });
 
     let first_seq = loop {
@@ -616,7 +634,7 @@ fn burst_of_over_16_replay_clients_all_complete_without_drops() {
         if let Ok(Ok(msg)) = runtime.block_on(async {
             tokio::time::timeout(Duration::from_millis(200), subscriber.recv()).await
         }) {
-            let frames = msg.into_vec();
+            let frames: Vec<Bytes> = msg.iter().collect();
             break u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
         }
     };
@@ -633,7 +651,8 @@ fn burst_of_over_16_replay_clients_all_complete_without_drops() {
                     .unwrap()
                     .unwrap()
             })
-            .into_vec();
+            .iter()
+            .collect::<Vec<Bytes>>();
         latest_seq = u64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
     }
     let expected: Vec<u64> = (first_seq..=latest_seq).collect();
@@ -644,25 +663,28 @@ fn burst_of_over_16_replay_clients_all_complete_without_drops() {
     let results = runtime.block_on(async {
         let mut clients = Vec::with_capacity(CLIENT_COUNT);
         for _ in 0..CLIENT_COUNT {
-            let mut client = DealerSocket::new();
+            let client = Socket::new(SocketType::Dealer, Options::default());
             client
-                .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+                .connect(format!("tcp://127.0.0.1:{replay_port}"))
                 .await
                 .unwrap();
-            let mut request = ZmqMessage::from(Bytes::new());
-            request.push_back(Bytes::copy_from_slice(&first_seq.to_be_bytes()));
+            let request = Message::multipart([
+                Bytes::new(),
+                Bytes::copy_from_slice(&first_seq.to_be_bytes()),
+            ]);
             client.send(request).await.unwrap();
             clients.push(client);
         }
         let mut all_seqs = Vec::with_capacity(CLIENT_COUNT);
-        for mut client in clients {
+        for client in clients {
             let mut seqs = Vec::new();
             loop {
                 let frames = tokio::time::timeout(Duration::from_secs(10), client.recv())
                     .await
                     .expect("queued replay client was dropped or timed out")
                     .unwrap()
-                    .into_vec();
+                    .iter()
+                    .collect::<Vec<Bytes>>();
                 assert_eq!(frames.len(), 3, "[delimiter, seq, payload]");
                 let seq = i64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
                 if seq == -1 {

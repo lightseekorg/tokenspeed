@@ -39,9 +39,9 @@ use std::{
 };
 
 use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use parking_lot::Mutex;
 use ts_scheduler::{profile, KvEvent, KvEventBatch, KvEventColumns, KvEventMedium};
-use zeromq::{PubSocket, RouterSocket, Socket, SocketRecv, SocketSend, ZmqError, ZmqMessage};
 
 mod stats;
 use stats::PendingBatch;
@@ -52,9 +52,13 @@ pub use stats::{KvEventProgress, KvEventStats};
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Portion of [`SHUTDOWN_TIMEOUT`] reserved for graceful queue draining before
-/// cancelling an in-flight stalled PUB send so socket/runtime teardown still
+/// cancelling the rest of the drain so socket/runtime teardown still
 /// completes inside the 1s shutdown budget.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// How long the PUB socket keeps sending queued batches once the queue
+/// closes, within [`SHUTDOWN_DRAIN_TIMEOUT`].
+const PUBLISH_LINGER: Duration = Duration::from_millis(500);
 
 /// Minimum grace window given to `ts-kv-replay` teardown during `Drop` even if
 /// a stalled PUB peer consumed the entire [`SHUTDOWN_TIMEOUT`] budget.
@@ -71,7 +75,7 @@ const REPLAY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// keep resetting the per-frame timeout and starve healthy replay clients.
 const REPLAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Initial backoff after a `RouterSocket::recv` error on `ts-kv-replay` so a
+/// Initial backoff after a replay socket `recv` error on `ts-kv-replay` so a
 /// persistently failing socket cannot spin at 100% CPU or flood logs.
 const REPLAY_RECV_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
 
@@ -83,7 +87,7 @@ const REPLAY_RECV_ERROR_BACKOFF_MAX: Duration = Duration::from_millis(200);
 pub enum KvEventsError {
     /// A socket failed to bind or connect.
     #[error("KV event publisher: {0}")]
-    Zmq(#[from] ZmqError),
+    Zmq(#[from] omq_tokio::Error),
     /// The publisher thread did not start.
     #[error("KV event publisher: {0}")]
     Io(#[from] std::io::Error),
@@ -913,15 +917,16 @@ impl KvEventPublisher {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let mut publisher = PubSocket::new();
         let binds =
             endpoint.contains('*') || endpoint.contains("::") || endpoint.starts_with("ipc://");
-        runtime.block_on(async {
+        let publisher = runtime.block_on(async {
+            let publisher = Socket::new(SocketType::Pub, Options::default().linger(PUBLISH_LINGER));
             if binds {
-                publisher.bind(&bind_address(&endpoint)).await.map(drop)
+                publisher.bind(bind_address(&endpoint)).await?;
             } else {
-                publisher.connect(&endpoint).await
+                publisher.connect(endpoint.as_str()).await?;
             }
+            Ok::<_, omq_tokio::Error>(publisher)
         })?;
         // Bind the optional replay ROUTER synchronously on its own runtime
         // before spawning either thread so bind errors propagate cleanly and
@@ -931,8 +936,10 @@ impl KvEventPublisher {
                 let replay_runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                let mut router = RouterSocket::new();
-                replay_runtime.block_on(router.bind(&bind_address(address)))?;
+                let router = replay_runtime.block_on(async {
+                    let router = Socket::new(SocketType::Router, replay_options());
+                    router.bind(bind_address(address)).await.map(|_| router)
+                })?;
                 let ring = Arc::new(Mutex::new(ReplayRing::new(config.buffer_steps)));
                 let publisher_ring = (config.buffer_steps > 0).then(|| Arc::clone(&ring));
                 (Some((replay_runtime, router, ring)), publisher_ring)
@@ -1110,8 +1117,14 @@ impl Drop for KvEventPublisher {
     }
 }
 
+/// Options for the replay ROUTER. A reply waits for room at a full peer
+/// instead of being dropped, and fails for a peer that is gone.
+fn replay_options() -> Options {
+    Options::default().router_mandatory(true)
+}
+
 struct PublisherState {
-    publisher: PubSocket,
+    publisher: Socket,
     replay_ring: Option<Arc<Mutex<ReplayRing>>>,
     topic: Bytes,
     dp_rank: i64,
@@ -1159,6 +1172,12 @@ impl PublisherState {
                 break;
             }
         }
+        // Let queued batches out, unless shutdown already cut the drain short.
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => {}
+            _ = self.publisher.close() => {}
+        }
     }
 
     async fn send(
@@ -1172,15 +1191,17 @@ impl PublisherState {
             compact_for_replay(&mut payload);
         }
         let payload = Bytes::from(payload);
-        let mut message = ZmqMessage::from(self.topic.clone());
-        message.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
         if let Some(replay_ring) = &self.replay_ring {
             // Commit to the replay ring before publishing on PUB so a fast
             // subscriber observing `seq` while PUB is still flushing to slower
             // peers can never race ahead of the replay buffer.
             replay_ring.lock().push(seq, payload.clone());
         }
-        message.push_back(payload);
+        let message = Message::multipart([
+            self.topic.clone(),
+            Bytes::copy_from_slice(&seq.to_be_bytes()),
+            payload,
+        ]);
         tokio::select! {
             biased;
             () = wait_shutdown(shutdown) => {
@@ -1226,13 +1247,11 @@ async fn wait_replay_recv_backoff(
     }
 }
 
-/// Serves replay requests sequentially on an unsplit `RouterSocket` inside its
-/// own single-threaded runtime. Keeping `recv()` and `send()` strictly
-/// sequential avoids `zeromq 0.6`'s `RouterSendHalf::send` / `peer_disconnected`
-/// lock inversion on disconnect during backpressure while keeping queued valid
-/// requests in ZMQ's receive buffer instead of dropping them.
+/// Serves replay requests one at a time on the ROUTER inside its own
+/// single-threaded runtime. Requests that arrive meanwhile wait in the
+/// socket's receive queue instead of being dropped.
 async fn run_replay(
-    mut router: RouterSocket,
+    router: Socket,
     replay_ring: Arc<Mutex<ReplayRing>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -1247,7 +1266,7 @@ async fn run_replay(
             Ok(request) => {
                 consecutive_errors = 0;
                 if handle_replay(
-                    &mut router,
+                    &router,
                     &replay_ring,
                     request,
                     &mut shutdown,
@@ -1280,30 +1299,27 @@ async fn run_replay(
     }
 }
 
-/// Drops a replay peer from `zeromq 0.6.0`'s router backend after a timed-out
-/// or failed `RouterSocket::send` (whose future has already been dropped).
-/// Cancelling `send` leaves any unflushed partial frame bytes in the peer's
-/// `asynchronous_codec::FramedWrite` write buffer; tearing down the peer closes
-/// its socket so a retrying client reconnects on a clean stream instead of
-/// receiving stale bytes ahead of its retry's replies.
-fn disconnect_replay_peer(router: &RouterSocket, client: &Bytes) {
-    if client.is_empty() {
+/// Drops a replay peer after a timed-out or failed reply, together with the
+/// replies still queued for it. A retrying client reconnects and receives
+/// only its retry's replies, not stale ones ahead of them.
+async fn disconnect_replay_peer(router: &Socket, client: &Bytes) {
+    let Ok(connections) = router.connections().await else {
         return;
-    }
-    if let Ok(peer_id) = zeromq::util::PeerIdentity::try_from(client.clone()) {
-        router.backend().peer_disconnected(&peer_id);
+    };
+    for connection in connections.iter().filter(|c| c.identity == *client) {
+        let _ = router.disconnect_peer(connection.connection_id).await;
     }
 }
 
 async fn handle_replay(
-    router: &mut RouterSocket,
+    router: &Socket,
     replay_ring: &Mutex<ReplayRing>,
-    request: ZmqMessage,
+    request: Message,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
     send_timeout: Duration,
     request_timeout: Duration,
 ) -> ControlFlow<()> {
-    let frames = request.into_vec();
+    let frames: Vec<Bytes> = request.iter().collect();
     let [client, _, start] = frames.as_slice() else {
         tracing::warn!(frames = frames.len(), "invalid KV event replay request");
         return ControlFlow::Continue(());
@@ -1317,18 +1333,14 @@ async fn handle_replay(
     let request_deadline = tokio::time::Instant::now() + request_timeout;
 
     let reply = |seq: Bytes, payload: Bytes| {
-        let mut message = ZmqMessage::from(client.clone());
-        message.push_back(Bytes::new());
-        message.push_back(seq);
-        message.push_back(payload);
-        message
+        Message::multipart([client.clone(), Bytes::new(), seq, payload])
     };
 
     for (seq, payload) in snapshot {
         let remaining = request_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             tracing::warn!("KV event replay request exceeded total duration budget");
-            disconnect_replay_peer(router, &client);
+            disconnect_replay_peer(router, &client).await;
             return ControlFlow::Continue(());
         }
         let frame_timeout = send_timeout.min(remaining);
@@ -1342,12 +1354,12 @@ async fn handle_replay(
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!(%error, "replaying KV event batches failed");
-                disconnect_replay_peer(router, &client);
+                disconnect_replay_peer(router, &client).await;
                 return ControlFlow::Continue(());
             }
             Err(_) => {
                 tracing::warn!("replaying KV event batches timed out");
-                disconnect_replay_peer(router, &client);
+                disconnect_replay_peer(router, &client).await;
                 return ControlFlow::Continue(());
             }
         }
@@ -1356,7 +1368,7 @@ async fn handle_replay(
     let remaining = request_deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
         tracing::warn!("KV event replay request exceeded total duration budget before end marker");
-        disconnect_replay_peer(router, &client);
+        disconnect_replay_peer(router, &client).await;
         return ControlFlow::Continue(());
     }
     let end_timeout = send_timeout.min(remaining);
@@ -1369,11 +1381,11 @@ async fn handle_replay(
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "sending KV event replay end marker failed");
-                    disconnect_replay_peer(router, &client);
+                    disconnect_replay_peer(router, &client).await;
                 }
                 Err(_) => {
                     tracing::warn!("sending KV event replay end marker timed out");
-                    disconnect_replay_peer(router, &client);
+                    disconnect_replay_peer(router, &client).await;
                 }
             }
         }
@@ -1846,7 +1858,7 @@ mod tests {
         runtime.block_on(async {
             let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
             let mut state = PublisherState {
-                publisher: PubSocket::new(),
+                publisher: Socket::new(SocketType::Pub, Options::default()),
                 replay_ring: None,
                 topic: Bytes::from_static(b"kv"),
                 dp_rank: 0,
@@ -1988,8 +2000,6 @@ mod tests {
 
     #[test]
     fn publisher_commits_seq_to_replay_ring_before_pub_send_completes() {
-        use zeromq::SubSocket;
-
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -2000,14 +2010,23 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut publisher = PubSocket::new();
+            // The publisher's PUB drops for a full subscriber; this one waits
+            // for it instead, so a send can stay pending. Small queues on both
+            // ends make it wait within a few sends.
+            let publisher = Socket::new(
+                SocketType::Pub,
+                Options {
+                    xpub_nodrop: true,
+                    ..Options::default().send_hwm(1)
+                },
+            );
             publisher
-                .bind(&format!("tcp://127.0.0.1:{port}"))
+                .bind(format!("tcp://127.0.0.1:{port}"))
                 .await
                 .unwrap();
-            let mut slow_sub = SubSocket::new();
+            let slow_sub = Socket::new(SocketType::Sub, Options::default().recv_hwm(1));
             slow_sub
-                .connect(&format!("tcp://127.0.0.1:{port}"))
+                .connect(format!("tcp://127.0.0.1:{port}"))
                 .await
                 .unwrap();
             slow_sub.subscribe("").await.unwrap();
@@ -2024,7 +2043,7 @@ mod tests {
             };
 
             let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-            // Wait for ZMQ subscription propagation before filling TCP buffers.
+            // Wait for the subscription to propagate before filling the queues.
             loop {
                 assert!(state
                     .send(b"handshake".to_vec(), &mut shutdown_rx)
@@ -2038,8 +2057,8 @@ mod tests {
                 }
             }
 
-            // Send large payloads without reading from `slow_sub` until PUB
-            // blocks on TCP backpressure. While `state.send()` is still pending,
+            // Send large payloads without reading from `slow_sub` until the PUB
+            // send waits on the full subscriber. While `state.send()` is pending,
             // the sequence number MUST already be visible in `replay_ring`.
             let chunk = vec![0xABu8; 256 * 1024];
             let mut observed_pending_in_ring = false;
@@ -2065,15 +2084,13 @@ mod tests {
             }
             assert!(
                 observed_pending_in_ring,
-                "expected slow_sub TCP buffer to backpressure PUB send"
+                "expected the slow subscriber to backpressure the PUB send"
             );
         });
     }
 
     #[test]
     fn replay_timeout_disconnects_stalled_peer_without_affecting_healthy_peers() {
-        use zeromq::DealerSocket;
-
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -2084,9 +2101,11 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut router = RouterSocket::new();
+            // Small queues make a peer that stops reading stall the replay
+            // after a few frames.
+            let router = Socket::new(SocketType::Router, replay_options().send_hwm(1));
             router
-                .bind(&format!("tcp://127.0.0.1:{port}"))
+                .bind(format!("tcp://127.0.0.1:{port}"))
                 .await
                 .unwrap();
 
@@ -2098,22 +2117,22 @@ mod tests {
             let ring = Mutex::new(ring);
             let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
-            let mut stalled_client = DealerSocket::new();
+            let stalled_client = Socket::new(SocketType::Dealer, Options::default().recv_hwm(1));
             stalled_client
-                .connect(&format!("tcp://127.0.0.1:{port}"))
+                .connect(format!("tcp://127.0.0.1:{port}"))
                 .await
                 .unwrap();
-            let mut req_msg = ZmqMessage::from(Bytes::new());
-            req_msg.push_back(Bytes::copy_from_slice(&0u64.to_be_bytes()));
+            let req_msg =
+                Message::multipart([Bytes::new(), Bytes::copy_from_slice(&0u64.to_be_bytes())]);
             stalled_client.send(req_msg).await.unwrap();
 
             let incoming = tokio::time::timeout(Duration::from_secs(2), router.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            let stalled_id = incoming.get(0).unwrap().clone();
+            let stalled_id = incoming.part_bytes(0).unwrap();
             let flow = handle_replay(
-                &mut router,
+                &router,
                 &ring,
                 incoming,
                 &mut shutdown_rx,
@@ -2123,25 +2142,23 @@ mod tests {
             .await;
             assert!(flow.is_continue());
 
-            // The timed-out peer must have been torn down from the router
-            // backend so its partial FramedWrite buffer cannot leak into later
-            // replies on the same connection.
-            let mut probe = ZmqMessage::from(stalled_id);
-            probe.push_back(Bytes::new());
+            // The timed-out peer must have been torn down from the router so
+            // its queued replies cannot reach it ahead of a retry's replies.
+            let probe = Message::multipart([stalled_id, Bytes::new()]);
             assert!(
                 router.send(probe).await.is_err(),
                 "timed-out replay peer should be disconnected from router backend"
             );
 
-            // A healthy peer on the same RouterSocket must still receive an
+            // A healthy peer on the same ROUTER must still receive an
             // uncorrupted replay stream + END_SEQ.
-            let mut healthy_client = DealerSocket::new();
+            let healthy_client = Socket::new(SocketType::Dealer, Options::default());
             healthy_client
-                .connect(&format!("tcp://127.0.0.1:{port}"))
+                .connect(format!("tcp://127.0.0.1:{port}"))
                 .await
                 .unwrap();
-            let mut healthy_req = ZmqMessage::from(Bytes::new());
-            healthy_req.push_back(Bytes::copy_from_slice(&118u64.to_be_bytes()));
+            let healthy_req =
+                Message::multipart([Bytes::new(), Bytes::copy_from_slice(&118u64.to_be_bytes())]);
             healthy_client.send(healthy_req).await.unwrap();
 
             let incoming2 = tokio::time::timeout(Duration::from_secs(2), router.recv())
@@ -2149,7 +2166,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let server_task = handle_replay(
-                &mut router,
+                &router,
                 &ring,
                 incoming2,
                 &mut shutdown_rx,
@@ -2159,12 +2176,13 @@ mod tests {
             let client_task = async {
                 let mut seqs = Vec::new();
                 loop {
-                    let frames =
+                    let frames: Vec<Bytes> =
                         tokio::time::timeout(Duration::from_secs(5), healthy_client.recv())
                             .await
                             .unwrap()
                             .unwrap()
-                            .into_vec();
+                            .iter()
+                            .collect();
                     assert_eq!(frames.len(), 3);
                     let seq = i64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
                     if seq == -1 {
@@ -2251,8 +2269,6 @@ mod tests {
 
     #[test]
     fn replay_request_deadline_disconnects_slow_draining_peer() {
-        use zeromq::DealerSocket;
-
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -2263,9 +2279,11 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut router = RouterSocket::new();
+            // Small queues make a peer that stops reading stall the replay
+            // after a few frames.
+            let router = Socket::new(SocketType::Router, replay_options().send_hwm(1));
             router
-                .bind(&format!("tcp://127.0.0.1:{port}"))
+                .bind(format!("tcp://127.0.0.1:{port}"))
                 .await
                 .unwrap();
 
@@ -2277,27 +2295,27 @@ mod tests {
             let ring = Mutex::new(ring);
             let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
-            let mut slow_client = DealerSocket::new();
+            let slow_client = Socket::new(SocketType::Dealer, Options::default().recv_hwm(1));
             slow_client
-                .connect(&format!("tcp://127.0.0.1:{port}"))
+                .connect(format!("tcp://127.0.0.1:{port}"))
                 .await
                 .unwrap();
-            let mut req_msg = ZmqMessage::from(Bytes::new());
-            req_msg.push_back(Bytes::copy_from_slice(&0u64.to_be_bytes()));
+            let req_msg =
+                Message::multipart([Bytes::new(), Bytes::copy_from_slice(&0u64.to_be_bytes())]);
             slow_client.send(req_msg).await.unwrap();
 
             let incoming = tokio::time::timeout(Duration::from_secs(2), router.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            let slow_id = incoming.get(0).unwrap().clone();
+            let slow_id = incoming.part_bytes(0).unwrap();
 
             // Per-frame timeout is generous (500ms), while total request budget
             // is tight (120ms). Slowly draining one frame every 30ms never trips
             // the per-frame timeout, so the total request deadline must bound it.
             let start = Instant::now();
             let server = handle_replay(
-                &mut router,
+                &router,
                 &ring,
                 incoming,
                 &mut shutdown_rx,
@@ -2318,8 +2336,7 @@ mod tests {
                 "slow-draining peer exceeded bounded replay request duration"
             );
 
-            let mut probe = ZmqMessage::from(slow_id);
-            probe.push_back(Bytes::new());
+            let probe = Message::multipart([slow_id, Bytes::new()]);
             assert!(
                 router.send(probe).await.is_err(),
                 "slow-draining peer exceeding total replay budget must be disconnected"
