@@ -909,6 +909,14 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
         rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
     drafter = rounds.drafter
     assert drafter._w0_from == 4
+    # W=0 rows past the largest batch the server runs: no W=0 rounds, and
+    # no one-row verify graphs.
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        f'{{"step": 1024, "caps": {{"{MAX_BS + 1}": [0]}}}}'
+    ):
+        above = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    assert above.drafter._w0_from == 0 and not above.drafter.root_verify_decodes
+    assert 1 not in above.drafter.decode_graph_query_capacities(1)
     rng = random.Random(11)
     for prefill_bs, w0 in ((1, False), (2, True), (1, False)):
         slots = rng.sample(range(POOL), 2 + prefill_bs)

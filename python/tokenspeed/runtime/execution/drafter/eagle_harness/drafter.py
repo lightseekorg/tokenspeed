@@ -617,6 +617,15 @@ class EagleHarness(Eagle4):
         w0_from = table.w0_from if table is not None else 0
         if w0_from <= 0:
             return 0
+        if w0_from > self.input_buffers.max_bs:
+            # No batch reaches the W=0 rows: capture no one-row graphs.
+            logger.info(
+                "EAGLE-Harness W=0 rounds from %d requests, above the %d the "
+                "server runs: none",
+                w0_from,
+                self.input_buffers.max_bs,
+            )
+            return 0
         if (
             not isinstance(self.policy, DevicePolicy)
             or self._verify_full_only()

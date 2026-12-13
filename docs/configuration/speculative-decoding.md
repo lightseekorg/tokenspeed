@@ -264,7 +264,8 @@ run directory that serving reads (`--speculative-data-path RUN`):
    is W=0 from 128 requests below 1k tokens of context, as a build from
    coding and math curves makes it (a build from chat curves makes it W=0
    from 96 below 3k; the narrower region serves coding and math 2-3.5%
-   faster at 128 requests and chat within 1.5%). W=0 loses 22-26% at 15k.
+   faster at 128 requests and chat within 1.5%). In the chat build W=0
+   loses 22-26% at 15k.
    The H32 table is W=0 from 192 requests below 8k tokens of context
    (192 and 256 requests measured to 8k; at 96 and 128 W=0 loses there).
 
@@ -277,9 +278,13 @@ Serving then reads, the first that applies:
   `RUN/w_table.json` (a table from before per-window files);
 - the table shipped for the (target, verify window, GPU) in
   `eagle_harness/verify_caps.py` (`MEASURED_W_TABLES`; Qwen3.8-27B +
-  EAGLE-4 on MI355X: `{"step": 1024, "caps": {"24": [8], "128": [0, 8]}}` at
-  window 16, `{"step": 1024, "caps": {"5": [16], "16": [8], "192": [0, 0, 0, 0,
-  0, 0, 0, 0, 8]}}` at window 32);
+  EAGLE-4 on MI355X, at window 16 and 32:
+
+  ```json
+  {"step": 1024, "caps": {"24": [8], "128": [0, 8]}}
+  {"step": 1024, "caps": {"5": [16], "16": [8], "192": [0, 0, 0, 0, 0, 0, 0, 0, 8]}}
+  ```
+
 - `RUN/w_table_h<W'>.json` of another window `W'` (the nearest wider one,
   else the widest narrower one);
 - none: tree rounds verify their full width, and the server warns that the
