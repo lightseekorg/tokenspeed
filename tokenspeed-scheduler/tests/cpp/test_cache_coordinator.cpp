@@ -5956,6 +5956,47 @@ TEST_P(HostSuffixHitTest, EachStateGroupMayComeFromEitherTier) {
     EXPECT_EQ(tables[3].Blocks()[0], result->load_pairs[1].destination);
 }
 
+TEST(HostSuffixHitSlidingWindowTest, LoweredSplitRequiresEveryHostOffsetInsideTheDevicePrefix) {
+    BlockPool device(32, {2, 1, 1});
+    BlockPool host(32, {2, 1, 1});
+    auto coordinator = MakeCoordinator(
+        std::vector<CacheGroupSpec>{
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+            {.attn_kind = AttnKind::kSlidingWindow,
+             .sliding_window = 8,
+             .cache_blocks_per_lcm_block = 1,
+             .block_granularity = 4},
+            {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0}},
+        4, device, false, &host, nullptr, nullptr, false, true, 0);
+    const auto hashes = ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}});
+    const auto put = [&](BlockPool& pool, std::size_t page, std::int32_t offset) {
+        CacheBlockRef block = pool.AcquireBlock(0);
+        coordinator.GroupPrefixIndex(0).Register(pool, block, Key(hashes[page], 0, offset), NextTestAccessEpoch(), -1,
+                                                 CacheBoundaryKind::kChunk, nullptr, nullptr);
+    };
+    for (std::size_t page = 0; page < hashes.size(); ++page) {
+        put(device, page, 0);
+        put(device, page, 1);
+    }
+    CacheForGroup(coordinator, device, hashes[2], 1);
+    CacheForGroup(coordinator, device, hashes[3], 1);
+    CacheForGroup(coordinator, host, hashes[1], 1);
+    CacheForGroup(coordinator, host, hashes[2], 1);
+    CacheForGroup(coordinator, host, hashes[2], 2);
+    put(host, 1, 0);
+    put(host, 2, 0);
+    put(host, 2, 1);
+    const auto& prober = coordinator.Prober();
+    const PromptPrefix prompt{
+        .prefix_hashes = hashes, .max_tokens = 16, .prepared_keys = prober.PreparePrefixKeys(hashes)};
+    EXPECT_EQ(prober.ProbePromptPrefix(prompt).host.num_common_tokens, 0);
+    put(host, 1, 1);
+    const PrefixProbe probe = prober.ProbePromptPrefix(prompt);
+    EXPECT_EQ(probe.device.full_page_tokens, 4);
+    EXPECT_EQ(probe.host.num_common_tokens, 12);
+    EXPECT_EQ(probe.host.per_group[0].hits, (std::vector<std::uint8_t>{1, 1, 1, 1}));
+}
+
 // Full + SWA (W = 8, two blocks of lookback) + State. The Device holds the
 // Full pages h0-h3 and the window blocks h2, h3 behind 16; the checkpoint at
 // 12 is on Host. (a) The window behind 12 needs block 1, which only the Host

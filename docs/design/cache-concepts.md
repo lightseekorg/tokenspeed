@@ -1511,6 +1511,10 @@ Its responsibilities:
   Without KV groups the Host-suffix split is zero: State-only hits claim
   the actual checkpoints, never an implicit Device prefix. This also lets
   an empty-Device shared L2 pool pin Host checkpoints through the same probe.
+  Recovery reuses the full-page ranges already checked by the closed
+  groups on each tier. If the window lowers the split, the newly required
+  Host blocks below the Device frontier still need a Host lookup, including
+  every offset within each page. Partial tails use the published tail key.
   The probe records the longest usable KV boundary even when its State is
   missing, since admission uses that reach for the junction cut; with a
   State group the reach is at least the prefix-closed groups' coverage (on
