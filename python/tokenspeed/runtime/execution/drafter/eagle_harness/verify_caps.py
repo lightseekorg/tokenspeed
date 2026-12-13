@@ -42,17 +42,25 @@ A drafter's table, the first that applies:
    else its window-free one (``w_table.json``, :data:`RUN_DIR_W_TABLE`).
 4. The shipped table of the (target, verify window, GPU)
    (:data:`MEASURED_W_TABLES`).
-5. None: every round verifies its full width (the drafter warns that the
+5. The run directory's table of another window (the nearest wider one,
+   else the widest narrower one).
+6. None: every round verifies its full width (the drafter warns that the
    run directory has no table).
 
-A table that names its verify window (``"window"``) runs only at that window.
+A table that names another verify window (``"window"``) than the server's
+runs with its caps limited to the narrower of the two windows: a server
+limited to window 16 runs a window-32 table with its 32s clamped to 16, and
+a server at window 32 runs a window-16 table at most at 16 (it scored no
+wider width). The server logs it.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
+import re
 
 import torch
 
@@ -68,6 +76,8 @@ __all__ = [
     "target_key",
     "w_table_caps",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -286,19 +296,41 @@ def gpu_arch(device: torch.device | str) -> str:
     return arch.split(":")[0] if arch else f"sm_{props.major}{props.minor}"
 
 
-def _at_window(table: WTable | None, window: int, where: str) -> WTable | None:
-    """``table`` when it runs at verify ``window`` (it names none or that one).
+def _fit_window(table: WTable | None, window: int, where: str) -> WTable | None:
+    """``table`` to run at verify ``window``: as it is when it names no
+    window or that one; else its caps limited to the narrower of its window
+    and ``window`` (a narrower server window clamps a wider table's caps,
+    and a table never scored widths past its own window), logged."""
+    if table is None or table.window in (None, window):
+        return table
+    limit = min(table.window, window)
+    rows = [(bs, tuple(min(w, limit) for w in widths)) for bs, widths in table.rows]
+    if table.window < window and rows[0][0] > 1:
+        rows.insert(0, (1, (limit,)))
+    # A narrower server window is the user's limit; a wider one leaves widths unscored.
+    log = logger.info if window < table.window else logger.warning
+    log(
+        "EAGLE-Harness verify width table (%s) was built for verify window %d, "
+        "the server verifies %d (--speculative-num-draft-tokens): rounds verify "
+        "at most %d",
+        where,
+        table.window,
+        window,
+        limit,
+    )
+    return WTable(step=table.step, rows=tuple(rows), window=window)
 
-    Raises:
-        ValueError: It names another window.
-    """
-    if table is not None and table.window not in (None, window):
-        raise ValueError(
-            f"verify width table ({where}): built for verify window "
-            f"{table.window}, the server verifies {window} "
-            "(--speculative-num-draft-tokens)"
-        )
-    return table
+
+def _other_window_tables(run_dir: str, window: int) -> list[tuple[int, str]]:
+    """The run directory's tables of other verify windows, the nearest wider
+    window first, then the narrower ones widest first."""
+    found = []
+    for name in os.listdir(run_dir):
+        match = re.fullmatch(r"w_table_h([1-9]\d*)\.json", name)
+        if match and int(match.group(1)) != window:
+            found.append((int(match.group(1)), os.path.join(run_dir, name)))
+    found.sort(key=lambda found: (found[0] < window, abs(found[0] - window)))
+    return found
 
 
 def resolve_verify_caps(
@@ -311,11 +343,16 @@ def resolve_verify_caps(
     ``window`` on ``arch`` with cost data in ``run_dir``: the environment's,
     else none while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates,
     else the run directory's (that window's, else the window-free one), else
-    the shipped one, else none.
+    the shipped one, else the run directory's of another window, else none.
+
+    A table of another verify window runs with its caps limited to the
+    narrower window (:func:`_fit_window`); the run directory's tables of
+    other windows (``w_table_h<W'>.json``) come after the shipped table.
 
     Raises:
-        ValueError: A table (the environment's or the run directory's) is
-            not one (:func:`parse_w_table`), or names another verify window.
+        ValueError: A table (the environment's or the run directory's,
+            also one of another window it falls back to) is not one
+            (:func:`parse_w_table`).
         OSError: The environment's table file does not read.
     """
     # Imported here: env imports server_args, which imports the config that
@@ -325,16 +362,22 @@ def resolve_verify_caps(
     table_env = envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE
     if table_env.is_set():
         table = parse_w_table(table_env.get())
-        return VerifyCaps(_at_window(table, window, "the environment's"), "env")
+        return VerifyCaps(_fit_window(table, window, "the environment's"), "env")
     if envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
         return VerifyCaps(None, "accept_stats")
     if run_dir:
         for name in (run_dir_w_table(window), RUN_DIR_W_TABLE):
             path = os.path.join(run_dir, name)
             if os.path.isfile(path):
-                table = _at_window(parse_w_table(path), window, path)
+                table = _fit_window(parse_w_table(path), window, path)
                 return VerifyCaps(table, "run_dir")
     measured = MEASURED_W_TABLES.get((*target, window, arch))
     if measured is not None:
         return VerifyCaps(measured, "measured")
+    if run_dir and os.path.isdir(run_dir):
+        for table_window, path in _other_window_tables(run_dir, window):
+            table = parse_w_table(path)
+            if table.window is None:
+                table = dataclasses.replace(table, window=table_window)
+            return VerifyCaps(_fit_window(table, window, path), "run_dir")
     return VerifyCaps(None, "none")

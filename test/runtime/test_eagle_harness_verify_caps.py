@@ -162,20 +162,60 @@ def test_run_dir_table_of_the_verify_window(tmp_path) -> None:
     assert parse_w_table(h32).window == 32 and parse_w_table(_TABLE).window is None
     assert parse_w_table(h32).to_json()["window"] == 32
     assert "window" not in parse_w_table(_TABLE).to_json()
-    # A table names another window: an error, not a silent fallback.
+    # A table names another window: its caps limited to the narrower window.
     (tmp_path / RUN_DIR_W_TABLE).write_text(h32)
-    with pytest.raises(ValueError, match="verify window 32"):
-        resolve_verify_caps(QWEN, 8, "gfx950", run)
+    caps = resolve_verify_caps(QWEN, 8, "gfx950", run)
+    assert caps.source == "run_dir"
+    assert caps.w_table == WTable(1024, ((4, (8,)), (24, (8,))), window=8)
 
 
-def test_environment_table_of_another_window_fails(monkeypatch) -> None:
+def test_wider_window_table_clamps_to_the_server_window(tmp_path) -> None:
+    """A window-32 table on a server limited to window 16 runs with its
+    width-32 caps clamped to 16 (and the run directory's table of another
+    window after the shipped one of the server's window)."""
+    run = str(tmp_path)
+    h32 = '{"step": 1024, "caps": {"1": [32, 16], "5": [16], "16": [8]}, "window": 32}'
+    (tmp_path / run_dir_w_table(32)).write_text(h32)
+    assert resolve_verify_caps(QWEN, 32, "gfx950", run).w_table == parse_w_table(h32)
+    # The shipped window-16 table comes before the run directory's window 32.
+    want = VerifyCaps(MEASURED_W_TABLES[(*QWEN, 16, "gfx950")], "measured")
+    assert resolve_verify_caps(QWEN, 16, "gfx950", run) == want
+    # An unshipped target runs the window-32 table, clamped.
+    caps = resolve_verify_caps(("llama", 1, 1), 16, "gfx950", run)
+    assert caps.source == "run_dir"
+    assert caps.w_table == WTable(
+        1024, ((1, (16, 16)), (5, (16,)), (16, (8,))), window=16
+    )
+    assert [caps.w_table.cap(bs, 0, 16) for bs in (1, 4, 5, 16)] == [16, 16, 16, 8]
+    # The nearest wider window first; then the widest narrower one.
+    (tmp_path / run_dir_w_table(64)).write_text('{"step": 1, "caps": {"1": [64]}}')
+    (tmp_path / run_dir_w_table(8)).write_text('{"step": 1, "caps": {"1": [4]}}')
+    caps = resolve_verify_caps(("llama", 1, 1), 16, "gfx950", run)
+    assert caps.w_table.rows[0] == (1, (16, 16))
+    caps = resolve_verify_caps(("llama", 1, 1), 128, "gfx950", run)
+    assert caps.w_table == WTable(1, ((1, (64,)),), window=128)
+
+
+def test_narrower_window_table_verifies_at_most_its_window(tmp_path) -> None:
+    """A window-16 table on a window-32 server never verifies past 16, also
+    below its first batch size."""
+    (tmp_path / run_dir_w_table(16)).write_text(
+        '{"step": 1024, "caps": {"24": [8]}, "window": 16}'
+    )
+    caps = resolve_verify_caps(("llama", 1, 1), 32, "gfx950", str(tmp_path))
+    assert caps.w_table == WTable(1024, ((1, (16,)), (24, (8,))), window=32)
+    assert [caps.w_table.cap(bs, 0, 32) for bs in (1, 23, 24)] == [16, 16, 8]
+
+
+def test_environment_table_of_another_window_clamps(monkeypatch) -> None:
     monkeypatch.setenv(
         "TOKENSPEED_EAGLE_HARNESS_W_TABLE",
-        '{"step": 1, "caps": {"1": [8]}, "window": 32}',
+        '{"step": 1, "caps": {"1": [32], "8": [8]}, "window": 32}',
     )
-    assert resolve_verify_caps(QWEN, 32, "gfx950").source == "env"
-    with pytest.raises(ValueError, match="verify window 32"):
-        resolve_verify_caps(QWEN, 16, "gfx950")
+    assert resolve_verify_caps(QWEN, 32, "gfx950").w_table.rows[0] == (1, (32,))
+    # The user limits the window to 16: the 32s clamp to 16, no error.
+    caps = resolve_verify_caps(QWEN, 16, "gfx950")
+    assert caps == VerifyCaps(WTable(1, ((1, (16,)), (8, (8,))), window=16), "env")
     monkeypatch.setenv(
         "TOKENSPEED_EAGLE_HARNESS_W_TABLE",
         '{"step": 1, "caps": {"1": [8]}, "window": 0}',
