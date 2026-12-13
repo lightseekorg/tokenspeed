@@ -27,12 +27,16 @@
 #include <deque>
 #include <functional>
 #include <list>
+#include <map>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <unordered_set>
+#include <vector>
 
 #include "cache/core/cache_types.h"
 #include "cache/core/fixed_slot_resource.h"
@@ -133,6 +137,32 @@ public:
     };
 
     class Hold;
+    class DeviceRegistration;
+
+    struct Node;
+    // All cached groups are prefix-closed. Without a reclaim, the first
+    // block of a boundary in eviction order decides its entire subtree.
+    // The rank fields common to all such blocks drop out of evictionKey.
+    using DeviceRank = std::tuple<std::uint64_t, std::int32_t, std::uint32_t, std::int32_t, std::int32_t>;
+    struct DeviceMember {
+        const CacheBlockRef* block;
+        const std::uint64_t* epoch;
+        std::int32_t logical_position;
+        std::uint32_t group_id;
+        std::int32_t page_offset;
+
+        DeviceRank Rank() const noexcept {
+            const auto location = (*block)->Location();
+            return std::tuple{*epoch, -std::max(logical_position, 0), group_id, location.lcm_block_id,
+                              location.slot_index};
+        }
+    };
+    using DeviceOrder = std::map<DeviceRank, const Node*>;
+
+    struct DeviceSegment {
+        std::vector<DeviceMember> members;
+        DeviceOrder::iterator position;
+    };
 
     struct Node {
         Node(const ContentHash& hash, BoundaryTree& tree) : hash{hash}, tree_{&tree} {}
@@ -201,6 +231,11 @@ public:
         std::int32_t PendingHostStores() const noexcept { return pending_stores_; }
         std::int32_t PendingCheckpointStores() const noexcept { return pending_checkpoint_stores_; }
 
+        std::span<const DeviceMember> DeviceMembers() const noexcept {
+            if (!device_segment_) return {};
+            return device_segment_->members;
+        }
+
         // The node's key in the tree's index, fixed for its lifetime.
         const ContentHash hash;
         // Null for page 0, and for a node started without a known parent until
@@ -245,6 +280,9 @@ public:
         friend class BoundaryTree;
         friend class Hold;
 
+        friend class DeviceRegistration;
+        std::unique_ptr<DeviceSegment> device_segment_;
+
         // What holds the node, written only through its holds: index entries
         // by tier, and those of State and of prefix-closed groups among them;
         // prefix-closed blocks indexed on both tiers; eviction write-backs, and
@@ -261,6 +299,74 @@ public:
         bool locally_dead_or_gap_{false};
         BoundaryTree* tree_;
     };
+
+    // The prefix index owns both this registration and the live block
+    // reference it borrows. Detach before the boundary hold goes away.
+    class DeviceRegistration {
+    public:
+        DeviceRegistration() = default;
+        DeviceRegistration(const DeviceRegistration&) = delete;
+        DeviceRegistration& operator=(const DeviceRegistration&) = delete;
+        ~DeviceRegistration() {
+            if (!node_) return;
+            auto& segment = *node_->device_segment_;
+            auto member = std::ranges::find(segment.members, block_, &DeviceMember::block);
+            FatalCheck(member != segment.members.end(), "a registered Device block has a boundary member");
+            const bool was_first = member->Rank() == segment.position->first;
+            segment.members.erase(member);
+            if (segment.members.empty()) {
+                node_->tree_->device_order_.erase(segment.position);
+                node_->device_segment_.reset();
+            } else if (was_first) {
+                Rekey();
+            }
+        }
+
+        void Attach(Node& node, DeviceMember member) {
+            auto& tree = *node.tree_;
+            if (!tree.RanksDeviceSegments()) return;
+            if (!node.device_segment_) {
+                auto segment = std::make_unique<DeviceSegment>();
+                segment->members.reserve(static_cast<std::size_t>(tree.config_.closed_blocks_per_page));
+                segment->members.push_back(member);
+                auto [it, inserted] = tree.device_order_.emplace(member.Rank(), &node);
+                FatalCheck(inserted, "a Device block ranks only one boundary");
+                segment->position = it;
+                node.device_segment_ = std::move(segment);
+            } else {
+                auto& members = node.device_segment_->members;
+                const auto key = [](const DeviceMember& m) { return std::pair{m.group_id, m.page_offset}; };
+                members.insert(std::ranges::lower_bound(members, key(member), {}, key), member);
+            }
+            node_ = &node;
+            block_ = member.block;
+            if (member.Rank() < node.device_segment_->position->first) Rekey();
+        }
+
+        void Rekey() noexcept {
+            if (!node_) return;
+            auto& segment = *node_->device_segment_;
+            const auto rank = std::ranges::min_element(segment.members, {}, &DeviceMember::Rank)->Rank();
+            if (rank == segment.position->first) return;
+            auto& order = node_->tree_->device_order_;
+            auto handle = order.extract(segment.position);
+            handle.key() = rank;
+            auto result = order.insert(std::move(handle));
+            FatalCheck(result.inserted, "a Device boundary has a unique eviction rank");
+            segment.position = result.position;
+        }
+
+    private:
+        Node* node_{nullptr};
+        const CacheBlockRef* block_{nullptr};
+    };
+
+    void EnableDeviceSegmentRanking() {
+        _assert(node_storage_.empty(), "Device ranking starts before publication");
+        ranks_device_segments_ = true;
+    }
+    bool RanksDeviceSegments() const noexcept { return ranks_device_segments_; }
+    const DeviceOrder& RankedDeviceSegments() const noexcept { return device_order_; }
 
     // One holder's claim on one node: while it lives the node stays, and what
     // it stands for -- an index entry, an eviction write-back on its way to the
@@ -1024,6 +1130,8 @@ private:
     }
 
     Config config_;
+    bool ranks_device_segments_{false};
+    DeviceOrder device_order_;
     CheckpointTree* checkpoints_;
     LowerTierEntriesObserver lower_tier_entries_observer_;
     bool invalidating_disk_entries_{false};

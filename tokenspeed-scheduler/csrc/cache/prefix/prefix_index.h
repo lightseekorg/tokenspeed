@@ -474,6 +474,12 @@ public:
             _assert(key.namespace_id == kDefaultCacheNamespaceId, "a tracked boundary lies in the default namespace");
             entry_it->boundary =
                 cache_index.boundary_tree->HoldEntry(key.content_hash, cache_index.boundary_entry_kind);
+            if (cache_index.boundary_entry_kind.tier == CacheTier::kDevice) {
+                entry.device_registration.Attach(
+                    entry.boundary.node(),
+                    BoundaryTree::DeviceMember{&entry.block_ref, &entry.last_access_epoch, entry.logical_block_index,
+                                               key.group_id, key.page_offset});
+            }
         }
         if (cache_index.boundary_tree && cache_index.boundary_entry_kind.state) {
             entry.checkpoints = cache_index.boundary_tree->GdsCheckpoints();
@@ -1440,6 +1446,7 @@ private:
         // Declared after `boundary` and `block_ref` so destruction disconnects
         // before either is torn down.
         CacheBlockUniqueObserver host_pin_observer;
+        BoundaryTree::DeviceRegistration device_registration;
         RecoveryIndex::Residency recovery_residency;
         std::shared_ptr<const CleaningRegistration> cleaning_registration;
     };
@@ -1637,6 +1644,7 @@ private:
     void reorderEntry(CacheEntryIterator entry_it) {
         const EvictionOrder key = evictionOrder(*entry_it);
         entry_it->available_order.Rekey(key);
+        entry_it->device_registration.Rekey();
         if (entry_it->common_order.Registered()) entry_it->common_order.Rekey(key);
         if (entry_it->disk_common_order.Registered()) entry_it->disk_common_order.Rekey(key);
     }
