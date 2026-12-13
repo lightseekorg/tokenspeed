@@ -304,6 +304,11 @@ class _DenseFFN(nn.Module):
         assert out is None and staging is None
         return F.linear(F.silu(x.float()).to(x.dtype), self.weight)
 
+    def forward_normal_split(
+        self, x, input_ids, num_global_tokens, max_num_tokens_per_gpu
+    ):
+        return F.linear(F.silu(x.float()).to(x.dtype), self.weight), None
+
     def mega_moe_staging_buffers(self, num_tokens):
         return None
 
@@ -689,11 +694,68 @@ def test_generation_token_blacklist_scatter_matches_index_fill_across_batches(
         torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
-def test_hc_post_rejects_unfinished_reduction():
+def test_hc_post_rejects_unfinished_reduction(monkeypatch):
+    # CUDA fuses a deferred reduction into the consumer's norm instead.
+    monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: False)
     x = torch.zeros(1, 4)
     pending = v41.V41HCPost(x, x, x, object())
     with pytest.raises(RuntimeError, match="deferred reduction"):
         pending.finish(x)
+
+
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("with_addend", [False, True])
+def test_hc_post_finishes_deferred_reduction_in_post(monkeypatch, fused, with_addend):
+    """AMD reduces a deferred partial (plus addend) inside the HC post."""
+    monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: True)
+    torch.manual_seed(7)
+    x = torch.randn(3, 128, dtype=torch.bfloat16)
+    addend = torch.randn(3, 128, dtype=torch.bfloat16) if with_addend else None
+    residual = torch.randn(3, 4, 128, dtype=torch.bfloat16)
+    post = torch.rand(3, 4)
+    comb = torch.rand(3, 4, 4)
+    group = (0, 1)
+    partial = x if addend is None else x + addend
+    expected = v41_hc_post(partial * 2, residual, post, comb)
+    events = []
+
+    def fuse(tensor, residual_in, post_in, comb_in, reduce_group, backend, addend_in):
+        assert tensor is x and addend_in is addend and backend is None
+        assert residual_in is residual and post_in is post and comb_in is comb
+        assert reduce_group == group
+        events.append("fusion")
+        return expected.clone() if fused else None
+
+    def reduce(tensor, *, group, backend, op):
+        assert backend is None and op == torch.distributed.ReduceOp.SUM
+        events.append("all_reduce")
+        return tensor * 2
+
+    monkeypatch.setattr(v41, "all_reduce_mhc_post", fuse)
+    monkeypatch.setattr(v41, "all_reduce", reduce)
+    pending = v41.V41HCPost(x, post, comb, group, addend)
+    actual = pending.finish(residual)
+    assert events == (["fusion"] if fused else ["fusion", "all_reduce"])
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    # The consumer's HC join finishes the deferred reduction the same way.
+    events.clear()
+    joined = v41._v41_hc_post_pre(
+        residual,
+        None,
+        pending,
+        hc_weights=None,
+        packed_weight=None,
+        norm=None,
+        hc_norm_eps=0.0,
+        hc_eps=0.0,
+        sinkhorn_iters=0,
+        prefer_overlap=False,
+        quantize_fp8=False,
+        fp8_staging=None,
+    )
+    assert events == (["fusion"] if fused else ["fusion", "all_reduce"])
+    torch.testing.assert_close(joined[0], expected, atol=0, rtol=0)
+    assert joined[1:] == (None, None, None)
 
 
 def test_decoder_layer_requires_explicit_forward_mode():
@@ -1475,6 +1537,7 @@ def test_attention_reduction_precedes_hc_join_unless_fusible(
 ):
     """Record the stream-join boundary while running real CPU layer arithmetic."""
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: False)
     torch.manual_seed(41)
     config = _config()
     mapping = _mapping(0, tp_size, tp_size)
@@ -2337,12 +2400,14 @@ def test_single_pass_two_layer_chain_and_comb_orientation(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("post_only", [False, True])
 @pytest.mark.parametrize("fusion", ["unavailable", "success", "error"])
 @pytest.mark.parametrize(
     "mode", [ForwardMode.EXTEND, ForwardMode.DECODE, ForwardMode.MIXED]
 )
-def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
+def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode, post_only):
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: post_only)
     torch.manual_seed(91)
     config = _config()
     layers = [
@@ -2403,6 +2468,18 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
         residual = v41_hc_post(x * 2, residual, post, comb)
         return residual, v41._v41_hc_input(residual, pre, consumer.attn_norm)
 
+    def supports_post(x, tp_group):
+        assert tp_group == group
+        return fusion != "unavailable"
+
+    def fuse_post(x, residual, post, comb, tp_group, backend, addend):
+        assert tp_group == group and backend is None
+        events.append("fusion")
+        if fusion == "error":
+            raise RuntimeError("mHC execution failed")
+        partial = x if addend is None else x + addend
+        return v41_hc_post(partial * 2, residual, post, comb)
+
     def shifted(*args):
         if args[5] is consumer.hc_attn_fn:
             events.append("local_hc")
@@ -2410,9 +2487,13 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
 
     monkeypatch.setattr(producer.hc_stream_fork, "scope", scope)
     monkeypatch.setattr(producer.comm_manager, "post_mlp_comm", reduce)
-    admission = Mock(side_effect=supports)
-    monkeypatch.setattr(v41, "supports_all_reduce_mhc_norm", admission)
-    monkeypatch.setattr(v41, "all_reduce_mhc_norm", fuse)
+    admission = Mock(side_effect=supports_post if post_only else supports)
+    if post_only:
+        monkeypatch.setattr(v41, "supports_all_reduce_mhc_post", admission)
+        monkeypatch.setattr(v41, "all_reduce_mhc_post", fuse_post)
+    else:
+        monkeypatch.setattr(v41, "supports_all_reduce_mhc_norm", admission)
+        monkeypatch.setattr(v41, "all_reduce_mhc_norm", fuse)
     monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", shifted)
     initial = torch.randn(3, 4, config.hidden_size, dtype=torch.bfloat16)
     initial_pre = torch.rand(3, 4)
@@ -2450,6 +2531,7 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
         else ["join", "reduce", "join", "local_hc"]
     )
     monkeypatch.setattr(v41, "supports_all_reduce_mhc_norm", lambda *args: False)
+    monkeypatch.setattr(v41, "supports_all_reduce_mhc_post", lambda *args: False)
     expected = run()
     for got, ref in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, ref, atol=0, rtol=0)

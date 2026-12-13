@@ -154,12 +154,20 @@ def iris_pull_allgather_moe_inputs(
         offsets = tile * BLOCK + lanes
         local_row = offsets // PACKET_BYTES
         field = offsets % PACKET_BYTES
+        # All peer loads first, then the stores (see iris_pull_allgather_rows).
+        loaded = ()
         for step in gl.static_range(WORLD_SIZE):
             row = ((RANK + step) % WORLD_SIZE) * local_rows + local_row
             valid = (offsets < local_bytes) & (row < rows)
-            values = gl.amd.cdna4.buffer_load(
-                peers[(RANK + step) % WORLD_SIZE], offsets, valid, 0, cache=".cg"
+            loaded += (
+                gl.amd.cdna4.buffer_load(
+                    peers[(RANK + step) % WORLD_SIZE], offsets, valid, 0, cache=".cg"
+                ),
             )
+        for step in gl.static_range(WORLD_SIZE):
+            row = ((RANK + step) % WORLD_SIZE) * local_rows + local_row
+            valid = (offsets < local_bytes) & (row < rows)
+            values = loaded[step]
             gl.amd.cdna4.buffer_store(
                 values, data, row * DATA_BYTES + field, valid & (field < DATA_BYTES)
             )
