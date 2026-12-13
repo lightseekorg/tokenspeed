@@ -38,7 +38,12 @@ _BLOCK = 128
 _ASCEND_MAX_PROGRAMS = 65535
 
 
-@triton.jit(do_not_specialize=["batch_size", "num_extends"])
+# The accepted lengths are a slice of the sampler's packed outputs, at an
+# offset that follows its buffer sizes; one binary serves every layout.
+@triton.jit(
+    do_not_specialize=["batch_size", "num_extends"],
+    do_not_specialize_on_alignment=["input_lengths_ptr", "accept_lengths_ptr"],
+)
 def _advance_accepted_frontier_kernel(
     req_pool_indices_ptr,
     input_lengths_ptr,
