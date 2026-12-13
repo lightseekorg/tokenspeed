@@ -1203,6 +1203,14 @@ class _KeyTile:
 
 
 @gluon.aggregate
+class _GroupSlot:
+    request: gl.tensor
+    vis: gl.tensor
+    valid: gl.tensor
+    base: gl.tensor
+
+
+@gluon.aggregate
 class _GroupRow:
     """A row of a 6-row group.
 
@@ -1249,12 +1257,12 @@ def _group_load(q, q_scales, weights, src, first_row, mfma: gl.constexpr, dot_a:
     s5 = _group_slot(first_row + 5, src, PACKED)
     last = src.rows - 1
     return (
-        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row, last), mfma, dot_a, a_half), s0[0], s0[1], s0[2], s0[3]),  # fmt: skip
-        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 1, last), mfma, dot_a, a_half), s1[0], s1[1], s1[2], s1[3]),  # fmt: skip
-        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 2, last), mfma, dot_a, a_half), s2[0], s2[1], s2[2], s2[3]),  # fmt: skip
-        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 3, last), mfma, dot_a, a_half), s3[0], s3[1], s3[2], s3[3]),  # fmt: skip
-        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 4, last), mfma, dot_a, a_half), s4[0], s4[1], s4[2], s4[3]),  # fmt: skip
-        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 5, last), mfma, dot_a, a_half), s5[0], s5[1], s5[2], s5[3]),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row, last), mfma, dot_a, a_half), s0.request, s0.vis, s0.valid, s0.base),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 1, last), mfma, dot_a, a_half), s1.request, s1.vis, s1.valid, s1.base),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 2, last), mfma, dot_a, a_half), s2.request, s2.vis, s2.valid, s2.base),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 3, last), mfma, dot_a, a_half), s3.request, s3.vis, s3.valid, s3.base),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 4, last), mfma, dot_a, a_half), s4.request, s4.vis, s4.valid, s4.base),  # fmt: skip
+        _GroupRow(_Query.load(q, q_scales, weights, gl.minimum(first_row + 5, last), mfma, dot_a, a_half), s5.request, s5.vis, s5.valid, s5.base),  # fmt: skip
     )
 
 
@@ -1407,7 +1415,7 @@ def _group_slot(row, src, PACKED: gl.constexpr):
     # A row that scores nothing gets a distinct negative id, so it cannot share
     # a run, or its page table, with a live row.
     request = gl.where(live, gl.load(src.request_ids + safe), -1 - row % _GROUP_ROWS)
-    return request, vis, live, base
+    return _GroupSlot(request, vis, live, base)
 
 
 @gluon.jit
@@ -3656,7 +3664,9 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
     )  # fmt: skip
 
 
-def select_parts_gfx950(queries: int, width: int, topk: int, device) -> int:
+def select_parts_gfx950(
+    queries: int, width: int, topk: int, device: torch.device
+) -> int:
     """Parts a row of the select splits into, for rows wider than one register
     select: as many as the CUs hold of each row's (two 8-warp parts a CU for at
     most 512 picks, else one 16-warp part), at most 16; one when fewer than 2
@@ -3664,15 +3674,10 @@ def select_parts_gfx950(queries: int, width: int, topk: int, device) -> int:
     then, and one more shortens the longest by more than it adds to the merge."""
     if width <= _REG_PER:
         return 1
-    parts = min(16, (2 if topk <= 512 else 1) * _cu_count(device.index) // queries)
+    parts = min(16, (2 if topk <= 512 else 1) * _cu_count(device) // queries)
     if topk <= 512 and parts < 6:
         parts += 1
     return parts if parts >= 2 else 1
-
-
-@functools.cache
-def _cu_count(index) -> int:
-    return torch.cuda.get_device_properties(index).multi_processor_count
 
 
 def _launch_select(

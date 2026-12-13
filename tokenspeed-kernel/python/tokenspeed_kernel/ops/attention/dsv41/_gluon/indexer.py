@@ -287,7 +287,7 @@ def _gather_row(row, blocks, visible, lens, out, live_widths, query, blocks_stri
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "width"])
 def _packed_row_starts(visible, starts, rows, width, BLOCK: tl.constexpr):
     """starts[r]: the sum of rows 0..r-1's visible counts (clamped to
     [0, width]), each rounded up to 64."""
@@ -710,20 +710,21 @@ def run_dsv41_csa2_index_topk(
             page_table,
             visible_lens,
             request_ids,
-            int(topk),
-            int(candidate_topk),
-            query_chunk_size,
-            width,
-            score_chunk_size,
-            *window,
-            out,
-            launch_logits,
-            select_rows,
-            select_blocks,
-            block_maxima,
-            gather_blocks,
-            None if packed_starts is None else packed_starts[1],
-            visible_total,
+            topk=int(topk),
+            candidate_topk=int(candidate_topk),
+            query_chunk_size=query_chunk_size,
+            width=width,
+            score_chunk_size=score_chunk_size,
+            window_elems=window[0],
+            buffer_elems=window[1],
+            out=out,
+            launch_logits=launch_logits,
+            select_rows=select_rows,
+            select_blocks=select_blocks,
+            block_maxima=block_maxima,
+            gather_blocks=gather_blocks,
+            row_starts=None if packed_starts is None else packed_starts[1],
+            visible_total=visible_total,
         )
     else:
         # Every tile has the same width, so one logits buffer serves them all; a
@@ -1018,9 +1019,12 @@ def select_rows_gfx950(
 
 
 def split_rows_gfx950(queries, width, topk, device):
+    """Parts each of queries rows of width columns splits into when the select
+    picks topk of them on device: select_parts_gfx950's count when it is at
+    least 5, else 1 (rows split into fewer parts select faster within their
+    best blocks)."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import select_parts_gfx950
 
-    # Rows split into fewer than 5 parts select faster within their best blocks.
     parts = select_parts_gfx950(queries, width, topk, device)
     return parts if parts >= 5 else 1
 
@@ -1055,6 +1059,10 @@ def select_blocks_gfx950(
 
 
 def block_maxima_gfx950(logits, visible, packed):
+    """Uninitialized (maxima, counts) buffers for the 8-row block maxima of
+    the logits rows with visible counts (logits is the flat buffer of the
+    PackedLogits window packed). The grouped scorer writes them, and the block
+    select reads them."""
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import new_block_maxima
 
     return new_block_maxima(logits, visible, packed)
