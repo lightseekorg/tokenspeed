@@ -84,6 +84,7 @@ from tokenspeed.runtime.layers.attention.dcp.indexer import (
     DCPIndexMetadata,
     build_dcp_index_metadata,
     owned_dsa_topk_fits,
+    owned_topm_score_bytes,
     select_dsa_topk,
     select_owned_dsa_topk,
 )
@@ -680,6 +681,16 @@ class GlmDsaSparseAttentionMixin:
             self.qk_rope_head_dim,
         )
         return max(query, candidates, partials, records)
+
+    def kvp_score_pull_bytes(self, max_rows: int) -> int:
+        """Bytes of candidate scores one rank lets its KVP peers read in place
+        for this layer's owned decode top-k of up to ``max_rows`` rows
+        (``prepare_decode_exchange``'s ``score_pull_bytes``). Zero without
+        KVP or an indexer."""
+        degree = self.mapping.attn.kvp_size
+        if self.indexer is None or degree <= 1:
+            return 0
+        return owned_topm_score_bytes(max_rows, topk=self.index_topk, ranks=degree)
 
     def _get_decode_topk_workspace(
         self,
