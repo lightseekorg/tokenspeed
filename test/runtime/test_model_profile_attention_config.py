@@ -245,7 +245,16 @@ def test_history_capacity_below_gdn_verify_window_is_refused(model_and_args):
         _create_attn_config(args, model)
 
 
-def _history_recipe(model_and_args, recipe_type, *, width, capacity, layer_types):
+def _history_recipe(
+    model_and_args,
+    recipe_type,
+    *,
+    width,
+    capacity,
+    layer_types,
+    speculative_algorithm="MTP",
+    enable_adaptive_verify=False,
+):
     model, base = model_and_args
     model.model_profile = _profile(_custom_attention, linear_attention="gdn")
     args = dataclasses.replace(
@@ -253,7 +262,8 @@ def _history_recipe(model_and_args, recipe_type, *, width, capacity, layer_types
         device="cuda",
         mamba_ssm_dtype="bfloat16",
         linear_attn_history_capacity=capacity,
-        speculative_algorithm="MTP" if width > 1 else None,
+        speculative_algorithm=speculative_algorithm if width > 1 else None,
+        enable_adaptive_verify=enable_adaptive_verify,
         speculative_num_steps=width - 1,
         speculative_num_draft_tokens=width,
     )
@@ -283,6 +293,29 @@ def _history_recipe(model_and_args, recipe_type, *, width, capacity, layer_types
         decode_input_tokens=width,
         overlap_schedule_depth=1,
     )
+
+
+@pytest.mark.parametrize(("adaptive", "capacity"), [(True, None), (False, 16)])
+def test_qwen35_dflash_history_default(model_and_args, monkeypatch, adaptive, capacity):
+    from tokenspeed_kernel.ops.attention import gdn
+
+    model, base = model_and_args
+    base = dataclasses.replace(base, enforce_eager=False, sampling_backend="triton")
+    if not gdn.gdn_retained_replay_supported(
+        torch.bfloat16, state_dtype=torch.bfloat16, verify_width=4
+    ):
+        # Exercise the default on hosts without a retained-history kernel.
+        monkeypatch.setattr(gdn, "gdn_retained_replay_supported", lambda *a, **kw: True)
+    recipe = _history_recipe(
+        (model, base),
+        QwenGDNRecipe,
+        width=4,
+        capacity=None,
+        layer_types=(FULL_ATTENTION, LINEAR_ATTENTION),
+        speculative_algorithm="DFLASH",
+        enable_adaptive_verify=adaptive,
+    )
+    assert recipe.attn_config.component(LinearAttnConfig).history_capacity == capacity
 
 
 @pytest.mark.parametrize("capacity", [None, 24])

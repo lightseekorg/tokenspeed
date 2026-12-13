@@ -557,6 +557,33 @@ def test_dflash_adaptive_rejects_both_simulated_acceptance_modes(
         prepare_server_args(argv)
 
 
+@pytest.mark.parametrize(
+    ("algorithm", "adaptive"),
+    [("DFLASH", True), ("DFLASH", False), ("DSPARK", True)],
+)
+def test_explicit_history_capacity_with_adaptive_verify(algorithm, adaptive):
+    argv = [
+        "--model",
+        "unused",
+        "--speculative-algorithm",
+        algorithm,
+        "--sampling-backend",
+        "triton" if algorithm == "DFLASH" else "greedy",
+        "--disable-prefill-graph",
+        "--linear-attn-history-capacity",
+        "16",
+    ]
+    if algorithm == "DFLASH":
+        argv += ["--speculative-draft-model-path", "draft"]
+    if adaptive:
+        argv.append("--enable-adaptive-verify")
+    if algorithm == "DFLASH" and adaptive:
+        with pytest.raises(ValueError, match="--linear-attn-history-capacity"):
+            prepare_server_args(argv)
+    else:
+        assert prepare_server_args(argv).linear_attn_history_capacity == 16
+
+
 @pytest.mark.parametrize("adaptive", [False, True])
 def test_dp_local_cuda_graph_accepts_sonic_with_adaptive_dspark(adaptive):
     """Verify DP-local CUDA graphs allow Sonic with or without adaptive mode."""

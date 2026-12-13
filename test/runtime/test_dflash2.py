@@ -1467,18 +1467,15 @@ def test_eager_round_does_not_reuse_prior_packed_layout():
 
 @pytest.mark.parametrize("width", [4, 8, 16])
 def test_packed_gdn_rejects_every_deferred_recurrent_width(width):
-    from tokenspeed.runtime.layers.attention.backends.state.gdn import GdnAttnBackend
+    from test.runtime.test_gdn_state_paging import _paged_gdn_backend
 
-    backend = GdnAttnBackend.__new__(GdnAttnBackend)
-    backend.state_paging_active = True
-    backend.is_draft = False
-    backend.draft_tree = None
-    backend.spec_num_tokens = width
-    backend.speculative_num_draft_tokens = width
-    backend._defer_recurrent_state = True
-    assert not backend.supports_packed_verify
-    backend._defer_recurrent_state = False
-    assert backend.supports_packed_verify
+    for defer_recurrent_state in (False, True):
+        backend = _paged_gdn_backend(
+            width=width,
+            history_capacity=None,
+            defer_recurrent_state=defer_recurrent_state,
+        )
+        assert backend.supports_packed_verify is (not defer_recurrent_state)
 
 
 def test_deferred_gdn_adaptive_flag_rejected_before_model_setup():

@@ -86,8 +86,11 @@ state page. The output-only Hopper+ GDN WY scan uses CSR starts and lengths
 with its native checkpoint tiles; the packed chain convolution writes live
 ReplaySSM payload rows directly into the fixed-width tape alongside the
 convolution endpoints. Inactive payload rows are never consumed. QSA and PLE
-side-state consumers retain uniform verify and do not yet admit CSR. Persistent
-storage belongs in memory-saver regions. Packed MHA length scratch is allocated
+side-state consumers retain uniform verify and do not yet admit CSR. Packed GDN
+verification uses ReplaySSM without retained history. Adaptive DFlash disables
+automatic GDN history selection and rejects an explicit
+`--linear-attn-history-capacity`. Persistent storage belongs in memory-saver
+regions. Packed MHA length scratch is allocated
 in the attention-state memory region during packed graph capture; fixed-width
 serving owns no packed scratch.
 

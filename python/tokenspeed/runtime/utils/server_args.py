@@ -1302,6 +1302,10 @@ class ServerArgs:
             ):
                 raise ValueError("adaptive verification requires real acceptance")
         if self.enable_adaptive_verify and self.speculative_algorithm == "DFLASH":
+            if self.linear_attn_history_capacity is not None:
+                raise ValueError(
+                    "adaptive DFlash does not support --linear-attn-history-capacity"
+                )
             if self.enable_deferred_gdn_state:
                 raise ValueError(
                     "adaptive verification does not support deferred GDN state"

@@ -120,6 +120,63 @@ def _mamba_config_pair(
     return config, spec
 
 
+def _paged_gdn_backend(*, width, history_capacity, defer_recurrent_state):
+    from dataclasses import replace
+    from test.runtime.cache_pool_test_utils import make_pool, one_group
+
+    import torch
+
+    from tokenspeed.runtime.layers.attention.backends.state.gdn import GdnAttnBackend
+    from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
+    from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
+        HybridMHATokenToKVPool,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+        CacheFieldSpec,
+        pack,
+    )
+
+    config, spec = _mamba_config_pair(
+        torch, heads=2, head_dim=128, spec_tokens=width, replay_ssm=True
+    )
+    linear = replace(
+        config.component(LinearAttnConfig), history_capacity=history_capacity
+    )
+    backend = GdnAttnBackend(
+        replace(config, components=(spec, linear)),
+        spec,
+        writes_state_checkpoints_in_forward=False,
+        defer_recurrent_state=defer_recurrent_state,
+    )
+    group = one_group(
+        "linear_attention",
+        CacheFieldSpec("layer.0.conv", "conv", (768, 3), "bfloat16"),
+        CacheFieldSpec("layer.0.ssm", "ssm", (2, 128, 128), "bfloat16"),
+        attn_kind="state",
+    )
+    _, pool = make_pool(
+        HybridMHATokenToKVPool,
+        pack((group,), prefix_granularity=64).bind(2),
+        cache_group_specs=(group[0],),
+        dtype=torch.bfloat16,
+        head_num=2,
+        head_dim=128,
+        layer_num=1,
+        rank=0,
+        layer_types=("linear_attention",),
+    )
+    backend.set_kv_pool(pool)
+    return backend
+
+
+@pytest.mark.parametrize("history_capacity", [None, 16])
+def test_gdn_packed_verify_requires_non_retained_state(history_capacity):
+    backend = _paged_gdn_backend(
+        width=4, history_capacity=history_capacity, defer_recurrent_state=False
+    )
+    assert backend.supports_packed_verify is (history_capacity is None)
+
+
 def _extend_kwargs(torch, extend_seq_lens_cpu, extend_prefix_lens_cpu, device):
     """The ``init_forward_metadata`` extend bundle from its host mirrors."""
     return dict(
