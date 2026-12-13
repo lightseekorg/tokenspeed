@@ -145,7 +145,9 @@ public:
     ReleaseCounts Released(std::uint32_t group_id) const noexcept { return placement(group_id).released; }
 
     explicit BlockPool(std::int32_t num_lcm_blocks, std::vector<std::int32_t> slots_per_group)
-        : lcm_blocks_(checkedLcmBlockCount(num_lcm_blocks)), group_availability_(slots_per_group.size()) {
+        : lcm_blocks_(checkedLcmBlockCount(num_lcm_blocks)),
+          bindings_(lcm_blocks_.size()),
+          group_availability_(slots_per_group.size()) {
         for (std::size_t group_id = 0; group_id < slots_per_group.size(); ++group_id) {
             const auto packing = slots_per_group[group_id];
             _assert(packing > 0, "slots_per_parent must be > 0");
@@ -292,7 +294,7 @@ public:
                 createBlockRef(group_id, packing, nextLocationInBucket(group, static_cast<std::size_t>(buckets[0]))));
             return out;
         }
-        AvailabilityBatch batch{group, lcm_blocks_};
+        AvailabilityBatch batch{group, *this};
         for (const std::int32_t bucket : buckets) {
             out.push_back(createBlockRef(group_id, packing,
                                          nextLocationInBucket(group, static_cast<std::size_t>(bucket), batch.Pending()),
@@ -309,7 +311,8 @@ public:
     // pick another parent or the block's own.
     CacheBlockRef AcquireBlockAt(std::uint32_t group_id, CacheBlockLocation location) {
         const LcmBlock& parent = lcmBlock(location.lcm_block_id);
-        _assert(parent.bound_group == group_id && location.slot_index >= 0 && location.slot_index < parent.slots &&
+        _assert(binding(location.lcm_block_id).bound_group == group_id && location.slot_index >= 0 &&
+                    location.slot_index < parent.slots &&
                     !parent.SlotOccupied(static_cast<std::size_t>(location.slot_index)),
                 "a placed block takes a free slot of a parent bound to its group");
         return createBlockRef(group_id, placement(group_id).packing, location);
@@ -346,10 +349,11 @@ public:
     }
 
     std::optional<std::uint32_t> BoundGroup(std::int32_t lcm_block_id) const {
-        return lcmBlock(lcm_block_id).bound_group;
+        const std::uint32_t group_id = binding(lcm_block_id).bound_group;
+        return group_id == kUnbound ? std::nullopt : std::optional<std::uint32_t>{group_id};
     }
     std::int32_t OccupiedCount(std::int32_t lcm_block_id) const {
-        return static_cast<std::int32_t>(lcmBlock(lcm_block_id).occupied_count);
+        return static_cast<std::int32_t>(binding(lcm_block_id).occupied_count);
     }
     bool IsOccupied(CacheBlockLocation location) const {
         const LcmBlock& lcm_block = lcmBlock(location.lcm_block_id);
@@ -358,15 +362,15 @@ public:
     }
     std::int32_t NumOccupiedSlots() const noexcept {
         std::int32_t count = 0;
-        for (const LcmBlock& block : lcm_blocks_) {
-            count += static_cast<std::int32_t>(block.occupied_count);
+        for (const ParentBinding& parent : bindings_) {
+            count += static_cast<std::int32_t>(parent.occupied_count);
         }
         return count;
     }
     std::vector<CacheBlockLocation> OccupiedLocations(std::int32_t lcm_block_id) const {
         const LcmBlock& lcm_block = lcmBlock(lcm_block_id);
         std::vector<CacheBlockLocation> locations;
-        locations.reserve(lcm_block.occupied_count);
+        locations.reserve(binding(lcm_block_id).occupied_count);
         for (std::int32_t slot = 0; slot < lcm_block.slots; ++slot) {
             if (lcm_block.SlotOccupied(static_cast<std::size_t>(slot))) {
                 locations.push_back(CacheBlockLocation{.lcm_block_id = lcm_block_id, .slot_index = slot});
@@ -380,25 +384,27 @@ public:
     void PrefetchRelease(CacheBlockLocation location) const noexcept {
         if (location.lcm_block_id <= 0 || static_cast<std::size_t>(location.lcm_block_id) > lcm_blocks_.size()) return;
         PrefetchObject(lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)]);
+        PrefetchObject(bindings_[static_cast<std::size_t>(location.lcm_block_id - 1)]);
     }
 
     void Release(CacheBlockLocation location) noexcept {
         FatalCheck(location.lcm_block_id > 0 && static_cast<std::size_t>(location.lcm_block_id) <= lcm_blocks_.size(),
                    "CacheBlock location has invalid LCM block id");
         LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
+        ParentBinding& bound = bindings_[static_cast<std::size_t>(location.lcm_block_id - 1)];
         FatalCheck(location.slot_index >= 0 && location.slot_index < parent.slots,
                    "CacheBlock location has invalid slot");
         const std::size_t slot = static_cast<std::size_t>(location.slot_index);
-        FatalCheck(parent.SlotOccupied(slot) && parent.occupied_count > 0, "CacheBlock location is not occupied");
-        FatalCheck(parent.bound_group.has_value(), "occupied LCM parent has no bound group");
-        GroupAvailability& group = placement(*parent.bound_group);
-        removeAvailability(group, parent, location.lcm_block_id);
+        FatalCheck(parent.SlotOccupied(slot) && bound.occupied_count > 0, "CacheBlock location is not occupied");
+        FatalCheck(bound.bound_group != kUnbound, "occupied LCM parent has no bound group");
+        GroupAvailability& group = placement(bound.bound_group);
+        removeAvailability(group, parent, bound, location.lcm_block_id);
         parent.SetSlotOccupied(slot, false);
-        --parent.occupied_count;
+        --bound.occupied_count;
         ++group.released.child_slots;
         const std::size_t buckets = group.parents_by_bucket.size();
         ++group.free_slots_by_bucket[slot % buckets];
-        if (parent.occupied_count == 0) {
+        if (bound.occupied_count == 0) {
             ++group.released.parents;
             // An unbound parent's slots leave the group: they belong to the
             // pool-wide empty FIFO again.
@@ -407,7 +413,7 @@ public:
                 FatalCheck(holes >= per_bucket, "group free-slot count underflow on unbind");
                 holes -= per_bucket;
             }
-            parent.bound_group.reset();
+            bound.bound_group = kUnbound;
             parent.slots = 0;  // its occupancy bits are all clear again
             parent.first_free_slots.clear();
             FatalCheck(free_parent_ids_.size() < lcm_blocks_.size(), "LCM free queue overflow");
@@ -415,7 +421,7 @@ public:
         } else {
             auto& first = parent.first_free_slots[slot % buckets];
             first = std::min(first, location.slot_index);
-            addAvailability(group, parent, location.lcm_block_id);
+            addAvailability(group, parent, bound, location.lcm_block_id);
         }
     }
 
@@ -439,9 +445,15 @@ private:
         }
     };
     static constexpr std::int32_t kInlineOccupancySlots = 64;
-    struct LcmBlock {
-        std::optional<std::uint32_t> bound_group;
+    static constexpr std::uint32_t kUnbound = std::numeric_limits<std::uint32_t>::max();
+    // A parent's binding, kept apart from LcmBlock in one dense array: a
+    // parent-fit scan reads it for every parent of the pool.
+    struct ParentBinding {
         std::uint32_t occupied_count{0};
+        // kUnbound while the parent is empty.
+        std::uint32_t bound_group{kUnbound};
+    };
+    struct LcmBlock {
         // The bound group's packing; 0 while the parent is empty.
         std::int32_t slots{0};
         // Bit s is set while child slot s is occupied, so an empty parent's
@@ -484,27 +496,29 @@ private:
         return group.FreeSlots() + free_parent_ids_.size() * static_cast<std::size_t>(packing);
     }
 
-    static void removeAvailability(GroupAvailability& group, const LcmBlock& parent, std::int32_t id) {
-        if (parent.occupied_count == static_cast<std::uint32_t>(parent.slots)) {
+    static void removeAvailability(GroupAvailability& group, const LcmBlock& parent, const ParentBinding& bound,
+                                   std::int32_t id) {
+        if (bound.occupied_count == static_cast<std::uint32_t>(parent.slots)) {
             return;
         }
         for (std::size_t bucket = 0; bucket < group.parents_by_bucket.size(); ++bucket) {
             if (parent.first_free_slots[bucket] < group.packing) {
                 const auto erased =
-                    group.parents_by_bucket[bucket].erase({-static_cast<std::int32_t>(parent.occupied_count), id});
+                    group.parents_by_bucket[bucket].erase({-static_cast<std::int32_t>(bound.occupied_count), id});
                 FatalCheck(erased == 1, "partial LCM parent missing from its bucket index");
             }
         }
     }
 
-    static void addAvailability(GroupAvailability& group, const LcmBlock& parent, std::int32_t id) {
-        if (parent.occupied_count == static_cast<std::uint32_t>(parent.slots)) {
+    static void addAvailability(GroupAvailability& group, const LcmBlock& parent, const ParentBinding& bound,
+                                std::int32_t id) {
+        if (bound.occupied_count == static_cast<std::uint32_t>(parent.slots)) {
             return;
         }
         for (std::size_t bucket = 0; bucket < group.parents_by_bucket.size(); ++bucket) {
             if (parent.first_free_slots[bucket] < group.packing) {
                 const auto [_, inserted] =
-                    group.parents_by_bucket[bucket].emplace(-static_cast<std::int32_t>(parent.occupied_count), id);
+                    group.parents_by_bucket[bucket].emplace(-static_cast<std::int32_t>(bound.occupied_count), id);
                 FatalCheck(inserted, "partial LCM parent already present in its bucket index");
             }
         }
@@ -523,8 +537,7 @@ private:
     // exception so bucket indices always remain consistent.
     class AvailabilityBatch {
     public:
-        AvailabilityBatch(GroupAvailability& group, std::vector<LcmBlock>& lcm_blocks) noexcept
-            : group_{group}, lcm_blocks_{lcm_blocks} {}
+        AvailabilityBatch(GroupAvailability& group, const BlockPool& pool) noexcept : group_{group}, pool_{pool} {}
         AvailabilityBatch(const AvailabilityBatch&) = delete;
         AvailabilityBatch& operator=(const AvailabilityBatch&) = delete;
         ~AvailabilityBatch() noexcept { flush(); }
@@ -536,9 +549,9 @@ private:
                 return;
             }
             flush();
-            LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(lcm_block_id - 1)];
-            if (parent.occupied_count > 0) {
-                removeAvailability(group_, parent, lcm_block_id);
+            const ParentBinding& bound = pool_.binding(lcm_block_id);
+            if (bound.occupied_count > 0) {
+                removeAvailability(group_, pool_.lcmBlock(lcm_block_id), bound, lcm_block_id);
             }
             pending_parent_id_ = lcm_block_id;
         }
@@ -546,14 +559,14 @@ private:
     private:
         void flush() noexcept {
             if (pending_parent_id_ != 0) {
-                addAvailability(group_, lcm_blocks_[static_cast<std::size_t>(pending_parent_id_ - 1)],
+                addAvailability(group_, pool_.lcmBlock(pending_parent_id_), pool_.binding(pending_parent_id_),
                                 pending_parent_id_);
                 pending_parent_id_ = 0;
             }
         }
 
         GroupAvailability& group_;
-        std::vector<LcmBlock>& lcm_blocks_;
+        const BlockPool& pool_;
         std::int32_t pending_parent_id_{0};
     };
 
@@ -562,7 +575,8 @@ private:
             return nullptr;
         }
         const LcmBlock& pending = lcmBlock(pending_parent_id);
-        return pending.occupied_count < static_cast<std::uint32_t>(pending.slots) ? &pending : nullptr;
+        return binding(pending_parent_id).occupied_count < static_cast<std::uint32_t>(pending.slots) ? &pending
+                                                                                                     : nullptr;
     }
 
     CacheBlockLocation nextLocation(const GroupAvailability& group, std::span<const std::int64_t> loads,
@@ -589,8 +603,8 @@ private:
                 consider(bucket, occupied, id, lcmBlock(id).first_free_slots[bucket]);
             }
             if (pending != nullptr && pending->first_free_slots[bucket] < group.packing) {
-                consider(bucket, -static_cast<std::int32_t>(pending->occupied_count), pending_parent_id,
-                         pending->first_free_slots[bucket]);
+                consider(bucket, -static_cast<std::int32_t>(binding(pending_parent_id).occupied_count),
+                         pending_parent_id, pending->first_free_slots[bucket]);
             }
         }
         if (best) {
@@ -616,7 +630,8 @@ private:
         }
         if (const LcmBlock* pending = partialPending(pending_parent_id);
             pending != nullptr && pending->first_free_slots[bucket] < group.packing) {
-            const ParentOrder candidate{-static_cast<std::int32_t>(pending->occupied_count), pending_parent_id};
+            const ParentOrder candidate{-static_cast<std::int32_t>(binding(pending_parent_id).occupied_count),
+                                        pending_parent_id};
             if (!best || candidate < *best) {
                 best = candidate;
                 slot = pending->first_free_slots[bucket];
@@ -646,7 +661,7 @@ private:
             out.push_back(createBlockRef(group_id, packing, nextLocation(group, loads)));
             return out;
         }
-        AvailabilityBatch batch{group, lcm_blocks_};
+        AvailabilityBatch batch{group, *this};
         for (std::int32_t i = 0; i < count; ++i) {
             const CacheBlockLocation location = nextLocation(group, loads, batch.Pending());
             out.push_back(createBlockRef(group_id, packing, location, &batch));
@@ -666,6 +681,11 @@ private:
         _assert(lcm_block_id > 0 && static_cast<std::size_t>(lcm_block_id) <= lcm_blocks_.size(),
                 "LCM block id out of range");
         return lcm_blocks_[static_cast<std::size_t>(lcm_block_id - 1)];
+    }
+    const ParentBinding& binding(std::int32_t lcm_block_id) const {
+        _assert(lcm_block_id > 0 && static_cast<std::size_t>(lcm_block_id) <= bindings_.size(),
+                "LCM block id out of range");
+        return bindings_[static_cast<std::size_t>(lcm_block_id - 1)];
     }
 
     CacheBlockRef createBlockRef(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location,
@@ -701,9 +721,10 @@ private:
     void occupy(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location,
                 bool update_index) noexcept {
         LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
+        ParentBinding& bound = bindings_[static_cast<std::size_t>(location.lcm_block_id - 1)];
         GroupAvailability& group = placement(group_id);
         const std::size_t buckets = group.parents_by_bucket.size();
-        if (parent.occupied_count == 0) {
+        if (bound.occupied_count == 0) {
             FatalCheck(!free_parent_ids_.empty() && free_parent_ids_.front() == location.lcm_block_id,
                        "empty LCM placement must consume the next free parent");
             FatalCheck(parent.slots == 0 && parent.occupancy == 0, "empty LCM parent must not retain child slots");
@@ -718,22 +739,22 @@ private:
                 }
             }
             free_parent_ids_.pop_front();
-            parent.bound_group = group_id;
+            bound.bound_group = group_id;
             // A newly bound parent gives every bucket its share of holes.
             const auto per_bucket = static_cast<std::int64_t>(static_cast<std::size_t>(slots_per_parent) / buckets);
             for (std::int64_t& holes : group.free_slots_by_bucket) {
                 holes += per_bucket;
             }
         } else if (update_index) {
-            removeAvailability(group, parent, location.lcm_block_id);
+            removeAvailability(group, parent, bound, location.lcm_block_id);
         }
-        FatalCheck(parent.bound_group == group_id && parent.slots == slots_per_parent,
+        FatalCheck(bound.bound_group == group_id && parent.slots == slots_per_parent,
                    "LCM parent binding changed while occupied");
         const std::size_t slot = static_cast<std::size_t>(location.slot_index);
         FatalCheck(slot < static_cast<std::size_t>(parent.slots), "LCM child slot is out of range");
         FatalCheck(!parent.SlotOccupied(slot), "LCM child slot already occupied");
         parent.SetSlotOccupied(slot, true);
-        ++parent.occupied_count;
+        ++bound.occupied_count;
         std::int64_t& bucket_holes = group.free_slots_by_bucket[slot % buckets];
         FatalCheck(bucket_holes > 0, "group free-slot count underflow on occupy");
         --bucket_holes;
@@ -751,7 +772,7 @@ private:
             }
         }
         if (update_index) {
-            addAvailability(group, parent, location.lcm_block_id);
+            addAvailability(group, parent, bound, location.lcm_block_id);
         }
     }
 
@@ -769,6 +790,8 @@ private:
     mutable FixedSlotResource control_memory_{SlotShape::Of<internal_cache_block_ref::CacheBlockControl>(), 256,
                                               std::pmr::new_delete_resource()};
     std::vector<LcmBlock> lcm_blocks_;
+    // Parallel to lcm_blocks_.
+    std::vector<ParentBinding> bindings_;
     // Scratch lent to parent-fit scans; empty while one holds it.
     mutable std::vector<EmptiableParent> emptiable_parent_buffer_;
     // Free parents are interchangeable: release appends and allocation consumes
