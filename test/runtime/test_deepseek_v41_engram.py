@@ -78,6 +78,17 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
+@pytest.fixture(autouse=True)
+def _finalize_dropped_host_tables():
+    """Unregister the previous tests' host tables before a test starts.
+
+    A collected host table calls cudaHostUnregister, which CUDA rejects on a
+    capturing stream. If the collector ran inside ``torch.cuda.graph``, that
+    error would invalidate the capture.
+    """
+    gc.collect()
+
+
 def build_engram_previous_tokens(
     token_histories: Sequence[Sequence[int]],
     request_indices: Sequence[int],
