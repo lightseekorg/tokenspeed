@@ -2630,7 +2630,7 @@ def _rmsnorm_fp8_group32_swa_insert(
     traits={},
     priority=Priority.PORTABLE,
 )
-def rmsnorm_quantize_fp8_group32_swa_scatter(
+def triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter(
     values,
     weight,
     eps,
