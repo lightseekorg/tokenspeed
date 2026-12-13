@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.residual import (
     mhc_mixes,
     mhc_post,
     prepare_mhc_shifted_weight,
+    try_mhc_post_apply_pre,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -201,6 +202,57 @@ def test_gluon_mhc_streams_no_recompile_across_batches() -> None:
     ):
         for tokens in (2, 6, 16, 48, 129, 192, 300, 2048, 2050, 4100):
             run(tokens)
+
+
+@pytest.mark.parametrize("tokens", [1, 12, 160, 768])
+@pytest.mark.parametrize("hidden", [4096, 5120])
+def test_gluon_mhc_post_apply_pre_matches_unfused_bitwise(
+    tokens: int, hidden: int
+) -> None:
+    hidden_states, residual, post, comb = _post_args(tokens, hidden, seed=tokens)
+    pre = torch.rand(tokens, 4, device=DEVICE)
+    weight = (torch.rand(hidden, device=DEVICE) + 0.5).to(torch.bfloat16)
+    expected = mhc_apply_pre(
+        mhc_post(hidden_states, residual, post, comb),
+        pre,
+        norm_weight=weight,
+        norm_eps=1e-6,
+    )
+    actual = try_mhc_post_apply_pre(
+        hidden_states, residual, post, comb, pre, weight, 1e-6
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_gluon_mhc_post_apply_pre_reads_streams_past_2gib() -> None:
+    hidden = 5120
+    tokens = 2**31 // (4 * hidden * 2) + 2
+    # Only the last tokens, whose streams start past 2 GiB, are compared.
+    hidden_states = torch.empty(tokens, hidden, device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.empty(tokens, 4, hidden, device=DEVICE, dtype=torch.bfloat16)
+    post = torch.empty(tokens, 4, 1, device=DEVICE)
+    comb = torch.empty(tokens, 4, 4, device=DEVICE)
+    pre = torch.empty(tokens, 4, device=DEVICE)
+    tail = slice(tokens - 3, tokens)
+    for target, value in zip(
+        (hidden_states, residual, post, comb), _post_args(3, hidden, seed=7)
+    ):
+        target[tail] = value
+    pre[tail] = torch.rand(3, 4, device=DEVICE)
+    weight = (torch.rand(hidden, device=DEVICE) + 0.5).to(torch.bfloat16)
+    actual = try_mhc_post_apply_pre(
+        hidden_states, residual, post, comb, pre, weight, 1e-6
+    )
+    expected = try_mhc_post_apply_pre(
+        hidden_states[tail],
+        residual[tail],
+        post[tail],
+        comb[tail],
+        pre[tail],
+        weight,
+        1e-6,
+    )
+    torch.testing.assert_close(actual[tail], expected, rtol=0, atol=0)
 
 
 def _shifted_args(tokens: int, seed: int, hidden: int = 5120) -> tuple:

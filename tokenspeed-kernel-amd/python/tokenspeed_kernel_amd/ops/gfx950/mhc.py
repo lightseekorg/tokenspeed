@@ -923,7 +923,20 @@ def launch_gluon_mhc_apply_pre_gfx950(
     return (out, codes, scales) if quantize else out
 
 
-@gluon.jit(do_not_specialize=("num_tokens",))
+def _mhc_post_apply_pre_metadata(grid, kernel, args):
+    tokens = args["num_tokens"]
+    hidden = args["HIDDEN_SIZE"]
+    return {
+        "name": kernel.name,
+        # Read the layer output and four streams, write the normalized row.
+        "bytes": tokens * hidden * (2 + 8 + 2) + tokens * 24 * 4 + hidden * 2,
+        "flops32": tokens * hidden * (4 * 11 + 4),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_mhc_post_apply_pre_metadata, do_not_specialize=("num_tokens",)
+)
 def gluon_mhc_post_apply_pre_gfx950(
     hidden_states,
     residual,
@@ -945,38 +958,38 @@ def gluon_mhc_post_apply_pre_gfx950(
     the output is bit for bit the two launches'; the new streams themselves
     are not stored.
     """
-    token = gl.program_id(0)
+    # The token's rows start from 64-bit pointers; the buffer offsets stay
+    # within one token.
+    token = gl.program_id(0).to(gl.int64)
+    hidden_states += token * HIDDEN_SIZE
+    residual += token * (4 * HIDDEN_SIZE)
+    out += token * HIDDEN_SIZE
+    post += token * 4
+    comb += token * 16
+    pre_mix += token * 4
     layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
     hidden = gl.arange(0, BLOCK_H, layout=layout)
     mask = hidden < HIDDEN_SIZE
-    x = cdna4.buffer_load(hidden_states, token * HIDDEN_SIZE + hidden, mask=mask).to(
-        gl.float32
-    )
-    base = token * (4 * HIDDEN_SIZE) + hidden
-    r0 = cdna4.buffer_load(residual, base, mask=mask).to(gl.float32)
-    r1 = cdna4.buffer_load(residual, base + HIDDEN_SIZE, mask=mask).to(gl.float32)
-    r2 = cdna4.buffer_load(residual, base + 2 * HIDDEN_SIZE, mask=mask).to(gl.float32)
-    r3 = cdna4.buffer_load(residual, base + 3 * HIDDEN_SIZE, mask=mask).to(gl.float32)
+    x = cdna4.buffer_load(hidden_states, hidden, mask=mask).to(gl.float32)
+    r0 = cdna4.buffer_load(residual, hidden, mask=mask).to(gl.float32)
+    r1 = cdna4.buffer_load(residual, hidden + HIDDEN_SIZE, mask=mask).to(gl.float32)
+    r2 = cdna4.buffer_load(residual, hidden + 2 * HIDDEN_SIZE, mask=mask).to(gl.float32)
+    r3 = cdna4.buffer_load(residual, hidden + 3 * HIDDEN_SIZE, mask=mask).to(gl.float32)
     acc = gl.zeros([BLOCK_H], gl.float32, layout=layout)
     for stream in gl.static_range(4):
         # comb is indexed [input stream, output stream].
-        new = gl.load(post + token * 4 + stream) * x
-        new = gl.fma(gl.load(comb + token * 16 + stream), r0, new)
-        new = gl.fma(gl.load(comb + token * 16 + 4 + stream), r1, new)
-        new = gl.fma(gl.load(comb + token * 16 + 8 + stream), r2, new)
-        new = gl.fma(gl.load(comb + token * 16 + 12 + stream), r3, new)
-        acc += gl.load(pre_mix + token * 4 + stream) * new.to(gl.bfloat16).to(
-            gl.float32
-        )
+        new = gl.load(post + stream) * x
+        new = gl.fma(gl.load(comb + stream), r0, new)
+        new = gl.fma(gl.load(comb + 4 + stream), r1, new)
+        new = gl.fma(gl.load(comb + 8 + stream), r2, new)
+        new = gl.fma(gl.load(comb + 12 + stream), r3, new)
+        acc += gl.load(pre_mix + stream) * new.to(gl.bfloat16).to(gl.float32)
     normed = acc.to(gl.bfloat16).to(gl.float32)
     variance = gl.sum(normed * normed, axis=0) / HIDDEN_SIZE
     scale = gl.rsqrt(variance + EPS)
     weight = cdna4.buffer_load(norm_weight, hidden, mask=mask).to(gl.float32)
     cdna4.buffer_store(
-        (normed * scale * weight).to(gl.bfloat16),
-        out,
-        token * HIDDEN_SIZE + hidden,
-        mask=mask,
+        (normed * scale * weight).to(gl.bfloat16), out, hidden, mask=mask
     )
 
 
@@ -1018,7 +1031,6 @@ def launch_gluon_mhc_post_apply_pre_gfx950(
         or norm_weight.shape != (hidden_size,)
         or not all(tensor.is_contiguous() for tensor in tensors)
         or any(tensor.device != residual.device for tensor in tensors)
-        or residual.numel() >= 2**31
     ):
         raise ValueError("unsupported GFX950 mHC post + apply-pre inputs")
     out = hidden_states.new_empty((tokens, hidden_size))

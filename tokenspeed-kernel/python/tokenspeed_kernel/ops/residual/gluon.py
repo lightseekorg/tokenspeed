@@ -511,10 +511,7 @@ if current_platform().is_amd:
                 )
             }
         ),
-        traits={
-            "buffer_offsets_fit_int32": frozenset({True}),
-            "hc_mult": frozenset({4}),
-        },
+        traits={"hc_mult": frozenset({4})},
         priority=Priority.SPECIALIZED,
     )
     def gluon_mhc_post_apply_pre_gfx950(

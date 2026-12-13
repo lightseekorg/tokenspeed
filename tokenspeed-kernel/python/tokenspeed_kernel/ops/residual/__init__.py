@@ -1151,10 +1151,7 @@ def try_mhc_post_apply_pre(
                 residual=dense_tensor_format(residual.dtype),
                 pre=dense_tensor_format(pre.dtype),
             ),
-            traits={
-                "buffer_offsets_fit_int32": residual.numel() < 2**31,
-                "hc_mult": int(residual.shape[-2]),
-            },
+            traits={"hc_mult": int(residual.shape[-2])},
             override=None,
             solution=None,
         )
