@@ -194,23 +194,26 @@ def _reference_rmsnorm_fp8_group32_kernel(
     S[r]: the codes and scales quantize_fp8 writes for the rounded row.
     """
     row = tl.program_id(0).to(tl.int64)
+    # The sum of squares reads its own 1-D copy of the row, so it keeps
+    # _reference_rmsnorm_kernel's layout and summation order; the group
+    # layout below would otherwise change it.
     d = tl.arange(0, BLOCK)
-    mask = d < N
-    x = tl.load(X + row * X0 + d, mask, 0.0).to(tl.float32)
-    weight = tl.load(W + d, mask, 0.0).to(tl.float32)
-    normalized = reference_rmsnorm_row(x, weight, EPS, N).to(X.dtype.element_ty)
+    x = tl.load(X + row * X0 + d, d < N, 0.0).to(tl.float32)
+    scale = tl.rsqrt(tl.sum(x * x, 0) * (1.0 / N) + EPS)
     # Group-32 E4M3 codes with UE8M0 scales of the rounded rows, as
     # quantize_fp8(granularity="token_group", group_size=32) writes them.
-    values = tl.reshape(normalized.to(tl.float32), (BLOCK // 32, 32))
+    groups = tl.arange(0, BLOCK // 32)
+    columns = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+    mask = columns < N
+    grouped = tl.load(X + row * X0 + columns, mask, 0.0).to(tl.float32)
+    weight = tl.load(W + columns, mask, 0.0).to(tl.float32)
+    # reference_rmsnorm_row's elementwise order, rounded once to X's dtype.
+    values = (weight * (grouped * scale)).to(X.dtype.element_ty).to(tl.float32)
     raw = tl.maximum(tl.max(tl.abs(values), 1), 1e-4) * (1.0 / 448.0)
     bits = raw.to(tl.int32, bitcast=True)
     exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
-    codes = tl.reshape(
-        values * (1.0 / (exponent << 23).to(tl.float32, bitcast=True))[:, None],
-        (BLOCK,),
-    ).to(tl.float8e4nv)
-    tl.store(Q + row * N + d, codes, mask)
-    groups = tl.arange(0, BLOCK // 32)
+    codes = values * (1.0 / (exponent << 23).to(tl.float32, bitcast=True))[:, None]
+    tl.store(Q + row * N + columns, codes.to(tl.float8e4nv), mask)
     tl.store(S + row * (N // 32) + groups, exponent.to(tl.uint8), groups < N // 32)
 
 
