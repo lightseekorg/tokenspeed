@@ -959,9 +959,10 @@ def test_metadata_count_limit_is_independent_of_physical_rows():
 
 def test_coupled_memory_saver_rounds_host_budget_to_os_pages():
     layout, groups, cfg = geometry()
-    # One page is 512 B; budget = PAGESIZE + 2 * 512 fits 10 logical pages
-    # (9 parents) without saver, but OS-page rounding requires <= PAGESIZE
-    # (8 pages -> 7 parents) when explicit registration is required.
+    # One page is 512 B; budget = PAGESIZE + 2 * 512 fits PAGESIZE // 512 + 2
+    # logical pages (one extra parent) without saver, but OS-page rounding
+    # trims the budget to PAGESIZE (PAGESIZE // 512 pages -> expected_parents)
+    # when explicit registration is required.
     budget = mmap.PAGESIZE + 2 * 512
     expected_parents = mmap.PAGESIZE // 512 - 1
     parents, actual = compute_offload_capacity(

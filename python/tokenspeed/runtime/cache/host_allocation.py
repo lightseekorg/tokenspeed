@@ -562,8 +562,8 @@ def restore_registered_host_buffers(
                 for _region_id, backing, spec in specs:
                     if spec[5]:
                         address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
-                        _prefault_mapping(address, len(backing), numa_node=numa_node)
                         prefaulted.append(backing)
+                        _prefault_mapping(address, len(backing), numa_node=numa_node)
             for region_id, backing, _spec in specs:
                 if backing.restore(prefaulted=True):
                     restored.append((region_id, backing))

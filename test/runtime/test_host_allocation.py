@@ -825,6 +825,7 @@ def test_prefault_mapping_parallelizes_large_slices_and_propagates_errors(monkey
 
         monkeypatch.setattr(host_allocation, "_PREFAULT_MIN_SLICE_BYTES", 2 * page)
         monkeypatch.setattr(host_allocation, "_PREFAULT_MAX_THREADS", 4)
+        monkeypatch.setattr(host_allocation.os, "cpu_count", lambda: 8)
         monkeypatch.setattr(host_allocation, "pages_on_node", record_pages_on_node)
         monkeypatch.setattr(host_allocation.ctypes, "memset", record_memset)
 
@@ -847,3 +848,57 @@ def test_prefault_mapping_parallelizes_large_slices_and_propagates_errors(monkey
             host_allocation._prefault_mapping(base, size, numa_node=1)
     finally:
         backing.close()
+
+
+def test_batch_restore_rolls_back_partially_prefaulted_region(
+    cuda_registration, monkeypatch
+):
+    from tokenspeed.runtime.cache import host_allocation
+
+    monkeypatch.setattr(host_allocation, "_cgroup_hard_memory_bytes", lambda: None)
+    chunk = mmap.PAGESIZE
+    buffers = host_allocation.allocate_registered_host_buffers(
+        [
+            ("r0", chunk, chunk, False, chunk, None),
+            ("r1", chunk, chunk, False, chunk, None),
+        ],
+        numa_node=None,
+        device="cuda",
+        prefault=True,
+    )
+    try:
+        for backing in buffers.values():
+            assert backing.release(synchronized=True) is True
+
+        madvise_regions: list[str] = []
+        for region_id, backing in buffers.items():
+            orig_madvise = backing.madvise
+
+            def record_madvise(option, *args, _rid=region_id, _orig=orig_madvise):
+                madvise_regions.append(_rid)
+                return _orig(option, *args)
+
+            monkeypatch.setattr(backing, "madvise", record_madvise)
+
+        calls = 0
+
+        def fail_during_second_prefault(address, size, *, numa_node):
+            nonlocal calls
+            calls += 1
+            ctypes.memset(address, 99, size)
+            if calls == 2:
+                raise OSError("partial prefault failure")
+
+        monkeypatch.setattr(
+            host_allocation, "_prefault_mapping", fail_during_second_prefault
+        )
+        with pytest.raises(OSError, match="partial prefault failure"):
+            host_allocation.restore_registered_host_buffers(
+                list(buffers.items()), numa_node=None
+            )
+        assert madvise_regions == ["r0", "r1"]
+        for backing in buffers.values():
+            assert backing[0] == 0
+    finally:
+        for backing in buffers.values():
+            backing.close()

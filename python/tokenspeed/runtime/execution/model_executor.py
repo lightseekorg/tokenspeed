@@ -3141,11 +3141,7 @@ class ModelExecutor:
                 rebound_slots = self.runtime_states.bind_stop_criteria(
                     admission_ids, forward_op.request_pool_indices, stop_criteria
                 )
-                if (
-                    rebound_slots is not None
-                    and rebound_slots.numel()
-                    and self.attn_backend is not None
-                ):
+                if rebound_slots is not None and rebound_slots.numel():
                     # A slot's new owner starts without its previous owner's
                     # backend working state or KV offload residency tags.
                     self.attn_backend.reset_request_workspace(
@@ -3204,11 +3200,7 @@ class ModelExecutor:
                     extend_slots, stream=self.execution_stream
                 )
                 self.runtime_states.record_stop_owners(changed, slots, admission_ids)
-                if (
-                    rebound_slots is not None
-                    and rebound_slots.numel()
-                    and self.attn_backend is not None
-                ):
+                if rebound_slots is not None and rebound_slots.numel():
                     self.attn_backend.reset_request_workspace(
                         rebound_slots, stream=self.execution_stream
                     )
