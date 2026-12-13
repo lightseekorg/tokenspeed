@@ -408,7 +408,9 @@ def _kv_needs_wide_offsets(kv: torch.Tensor) -> bool:
     return (last + 1) * kv.element_size() >= 2**32
 
 
-# The split count and LSE strides follow the batch; output strides stay 16-aligned.
+# The split count and LSE strides follow the batch; output strides stay
+# 16-aligned. A mixed batch's decode rows read their top-k rows from its
+# first decode row on, at any offset of the forward's workspace.
 @gluon.jit(
     do_not_specialize=(
         "stride_lse_t",
@@ -418,7 +420,8 @@ def _kv_needs_wide_offsets(kv: torch.Tensor) -> bool:
         "stride_o_r",
         "stride_lse_r",
         "split_tiles",
-    )
+    ),
+    do_not_specialize_on_alignment=("topk_indices", "topk_lens"),
 )
 def _dsa_dense_mfma_kv_kernel(
     q,
@@ -1540,6 +1543,8 @@ def _gather_selected(
     )
 
 
+# A mixed batch's decode rows read their top-k rows from its first decode
+# row on, at any offset of the forward's workspace.
 @gluon.jit(
     launch_metadata=_sparse_decode_launch_metadata,
     do_not_specialize=(
@@ -1548,6 +1553,7 @@ def _gather_selected(
         "stride_lse_s",
         "num_kv_splits",
     ),
+    do_not_specialize_on_alignment=("topk_indices", "topk_lens"),
 )
 def _dsa_sparse_decode_fp8_kernel(
     q,

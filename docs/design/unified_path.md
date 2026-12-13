@@ -736,6 +736,17 @@ an extend to its prefill kernel, also runs its cached-prefix extend kernel on
 the same rows during this traversal; that kernel compiles every variant a
 later batch can pick.
 
+The dummy extend commits every row and fills whole KPool pools, so on its own
+rows it also runs the partial-write MLA prologue, the KPool tail write and
+every KPool selection path. Work only live requests reach (cached-prefix
+planning, state paging, the post-verify commit) compiles in the backends'
+`warmup_prefill_kernels` and `warmup_decode_kernels` hooks, which the executor
+calls after the traversal and composites forward to their children; a hook
+leaves the cache and every request's state unchanged. A mixed batch runs its
+decode rows eagerly at their own request count, on slices from its first
+decode row, so those kernels do not specialize on the alignment of sliced
+pointers and compile every request-count plan under `kernel_warmup`.
+
 GVR warmup prepares prefill selection plans for serving batches without a
 decode plan. KPool prefill also prepares its dense-decode fallback during
 warmup. DSA prepares GVR plans only when startup reaches selection; a short

@@ -57,6 +57,7 @@ from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
 from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
 from tokenspeed_kernel.ops.metadata import expand_k_row_requests
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from torch import nn
@@ -2338,9 +2339,10 @@ class GlmDsaSparseAttentionMixin:
         """
         # A chunk that commits every row it runs takes the decode rounds'
         # absorbing prologue; a partial write keeps the separate launches.
+        writes_every_row = cache_num_tokens in (None, q.shape[0])
         Q = (
             self._absorbing_prologue(q, latent_cache, positions, ctx, out_cache_loc)
-            if cache_num_tokens in (None, q.shape[0])
+            if writes_every_row
             else None
         )
         if Q is None:
@@ -2351,6 +2353,19 @@ class GlmDsaSparseAttentionMixin:
                 ctx,
                 out_cache_loc,
                 cache_num_tokens=cache_num_tokens,
+            )
+        if writes_every_row and ctx.query_shard is None and is_warming_up():
+            # Startup's extends commit every row, while a padded or mixed
+            # prefill commits only its leading rows (a query shard never
+            # does); rewrite the same latent rows through that partial write
+            # so its launches compile now.
+            self.forward_absorb_qkv_proj(
+                q,
+                latent_cache,
+                positions,
+                ctx,
+                out_cache_loc,
+                cache_num_tokens=q.shape[0] - 1,
             )
         # The host's sparse core + value projection (``mla_project_value``
         # is this bmm on NVIDIA; the gluon kernel elsewhere).
