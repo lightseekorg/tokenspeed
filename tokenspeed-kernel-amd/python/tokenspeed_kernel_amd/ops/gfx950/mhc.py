@@ -2355,6 +2355,19 @@ def _stride4_sum(x):
     )
 
 
+@gluon.constexpr_function
+def _mega_mhc_split_pad(split):
+    """The split count padded to a power of two, at least 4."""
+    if split > 16:
+        return 32
+    elif split > 8:
+        return 16
+    elif split > 4:
+        return 8
+    else:
+        return 4
+
+
 @gluon.jit
 def _mega_mhc_store_residual(value, residual_out, offsets, mask, CACHE: gl.constexpr):
     """Store new residual values with the configured cache policy: "nt" as a
@@ -2437,9 +2450,7 @@ def gluon_mega_mhc_gfx950(
     HPG: gl.constexpr = ITERS * NC * 32
     gl.static_assert(H == SPLIT * G * HPG)
     NCP: gl.constexpr = 4 if NC <= 4 else 8
-    SPLIT_P: gl.constexpr = (
-        32 if SPLIT > 16 else (16 if SPLIT > 8 else (8 if SPLIT > 4 else 4))
-    )
+    SPLIT_P: gl.constexpr = _mega_mhc_split_pad(SPLIT)
     # PAIR: split s < GS runs the gates of tokens s, s + GS, ... and split
     # s + GS normalizes split s's columns besides its own. Else split s runs
     # the gates of tokens s, s + SPLIT, ... and normalizes its own columns.
@@ -2940,6 +2951,9 @@ def _mega_mhc_normalize(
 
 
 class _MegaMhcConfig(NamedTuple):
+    """A row range's mega_mhc launch: splits over H, wave groups, column
+    chunks a pass, passes, the residual store's cache policy, and PAIR."""
+
     split: int
     groups: int
     chunks: int

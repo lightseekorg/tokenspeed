@@ -374,19 +374,17 @@ def test_mega_mhc_counters_stay_in_the_registered_region() -> None:
     workspace.set_zeroed_state_region(lambda: torch.cuda.use_mem_pool(pool))
     try:
         counters = mhc._mega_mhc_counters(device)
-        assert counters is not None
-        pointer = counters.data_ptr()
-        pools = {
-            tuple(segment["segment_pool_id"])
-            for segment in torch.cuda.memory_snapshot()
-            if segment["device"] == device.index
-            and segment["address"]
-            <= pointer
-            < segment["address"] + segment["total_size"]
-        }
-        assert pools == {tuple(pool.id)}
     finally:
         workspace.set_zeroed_state_region(region)
         mhc._MEGA_MHC_COUNTERS.pop(device, None)
         if cached is not None:
             mhc._MEGA_MHC_COUNTERS[device] = cached
+    assert counters is not None
+    pointer = counters.data_ptr()
+    pools = {
+        tuple(segment["segment_pool_id"])
+        for segment in torch.cuda.memory_snapshot()
+        if segment["device"] == device.index
+        and segment["address"] <= pointer < segment["address"] + segment["total_size"]
+    }
+    assert pools == {tuple(pool.id)}
