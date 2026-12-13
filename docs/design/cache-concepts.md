@@ -1861,7 +1861,8 @@ Its responsibilities:
   alive. Merging and row deduplication can use these identities, including
   the group and page offset. Transfer batches validate all rows before
   moving hashes into the columns. When a store lands, the transfer manager
-  settles ready segments in drain order and compacts pending waits once.
+  settles ready segments in drain order, releases each segment's preservation
+  holds before settling the next, and compacts pending waits once.
   A superseded input (above) an admission or a restore evicts is dropped, as
   the reclaim of the request that superseded it.
   Write-through's publication and finish stores and L3 prefetches take Host

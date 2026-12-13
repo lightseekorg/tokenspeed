@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <memory_resource>
 #include <numeric>
 #include <unordered_set>
 #include <utility>
@@ -317,8 +318,9 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
             continue;
         }
         const std::size_t num_members = segment->segment.members.size();
+        // Release this segment's preservation holds before settling the next one.
         std::vector<HostPublication> settled =
-            coordinator_.Host().SettleEvictedSegment(std::move(segment->segment), /*placed_on_host=*/true);
+            coordinator_.Host().SettleEvictedSegment(std::exchange(segment->segment, {}), /*placed_on_host=*/true);
         eviction_stats.cancelled += num_members - settled.size();
         published.insert(published.end(), std::make_move_iterator(settled.begin()),
                          std::make_move_iterator(settled.end()));
