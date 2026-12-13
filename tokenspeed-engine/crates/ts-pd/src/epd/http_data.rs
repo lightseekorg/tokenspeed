@@ -382,6 +382,21 @@ mod tests {
     };
 
     #[test]
+    fn a_claim_releases_its_lease_from_a_poisoned_inbox() {
+        let inbox = Inbox::default();
+        inbox.expect(10, 2, 4);
+        let claim = inbox.claim((10, 2), 4).unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pending = inbox.0.lock().unwrap();
+            panic!("poison the inbox");
+        }));
+        assert!(poisoned.is_err() && inbox.0.is_poisoned());
+        drop(claim);
+        let pending = inbox.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!pending[&(10, 2)].receiving);
+    }
+
+    #[test]
     fn http_body_requires_a_live_lease_matching_receiver_and_length() {
         let server = Listener::start("127.0.0.1", "receiver").unwrap();
         let target = SocketAddr::from(([127, 0, 0, 1], server.port));
