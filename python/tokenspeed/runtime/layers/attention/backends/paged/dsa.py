@@ -135,6 +135,8 @@ _OWNED_INDEX_COLUMN_ALIGN = 16
 # Sparse prefills of at least this many rows attend every head on a row shard;
 # on GB300 at TP8 the exchanges cost less than the core saves above ~3k rows.
 _ROW_SHARD_MIN_ROWS = 4096
+# Measured crossover (short-extend A/B on K3.1): 128-512 rows on 32k-64k keep the sharded arm, 2000 on 64k does not.
+_ROW_SHARD_ROWS_PER_HISTORY_TOKEN = 48
 
 
 def _projected(
@@ -1542,9 +1544,7 @@ class DSABackend(PagedAttentionBackend):
                 extend_seq_lens_cpu=extend_seq_lens_cpu,
                 extend_prefix_lens_cpu=extend_prefix_lens_cpu,
             )
-            if not self._history_rows_sharded or self._history_fits_workspace(
-                histories
-            ):
+            if not self._history_rows_sharded or self._row_shards_kvp_extend(histories):
                 self.history_prefill = self._plan_history_prefill(histories)
         # Target mixed batches carry decode rows needing the per-token plan.
         # A draft's plan is rebuilt by the wrapper's refresh_decode_metadata
@@ -1624,10 +1624,23 @@ class DSABackend(PagedAttentionBackend):
         when the forward is not one."""
         return self.history_prefill
 
-    def _history_fits_workspace(self, histories: HistoryPageOwners) -> bool:
+    def _row_shards_kvp_extend(self, histories: HistoryPageOwners) -> bool:
         """Whether a pure KVP extend over ``histories`` takes the row-sharded
-        arm over gathered histories: every request's gather, which the
-        planner sizes at ``degree`` times its largest owner's page count,
+        arm over gathered histories rather than the sharded arm: its rows must
+        pay for gathering the history (``_ROW_SHARD_ROWS_PER_HISTORY_TOKEN``
+        history tokens per extend row at most), and every request's gather
+        must fit the workspace (:meth:`_history_fits_workspace`)."""
+        rows = sum(histories.extend_lens)
+        history_tokens = sum(histories.history_lens)
+        return (
+            rows * _ROW_SHARD_ROWS_PER_HISTORY_TOKEN >= history_tokens
+            and self._history_fits_workspace(histories)
+        )
+
+    def _history_fits_workspace(self, histories: HistoryPageOwners) -> bool:
+        """Whether every request's gather of a pure KVP extend over
+        ``histories`` fits the workspace: the planner sizes a gather at
+        ``degree`` times its largest owner's page count,
         must fit the gather workspace (``DSA_KVP_HISTORY_TOKENS``),
         since the planner groups requests but never splits one."""
         workspace = self._history_workspace

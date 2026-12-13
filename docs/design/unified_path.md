@@ -133,9 +133,11 @@ own heads. Where the registry's sparse prefill core declares `row_shard`
 `dsa_kvp_history_rows_sharded`), each rank instead scores and attends only
 its share of each group's rows with every rank's heads, and hands the heads
 back. That arm's workspace holds `min(context_len, 128k)` tokens, and a
-group's gather takes the group size times its busiest owner's page count, so
-an extend takes it only if every request's owner-padded gather fits
-(`_history_fits_workspace`); otherwise it keeps the sharded arm. No default values: the runner
+group's gather takes the group size times its busiest owner's page count. An
+extend takes it only if its rows pay for the gather (a measured bound on
+history tokens per extend row: a short extend on a long prefix keeps the
+sharded arm) and every request's owner-padded gather fits
+(`_row_shards_kvp_extend`); otherwise it keeps the sharded arm. No default values: the runner
 passes the `[:num_extends]` slices of its input buffers on every call (the
 idle replay passes the empty `[:0]` slices), so a node that reads a field
 can never see a silently-defaulted one. This is deliberate — a `= False`

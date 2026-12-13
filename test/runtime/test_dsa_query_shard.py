@@ -792,6 +792,44 @@ def test_the_row_sharded_arm_takes_every_extend_whose_gathers_fit_the_workspace(
         backend._history_fits_workspace(_owners([1]))
 
 
+def _batch(extend_lens: list[int], history_lens: list[int]) -> dsa.HistoryPageOwners:
+    """Requests of ``extend_lens`` new rows over ``history_lens`` history
+    rows whose gathers take one page each (always within the workspace)."""
+    count = len(extend_lens)
+    return dsa.HistoryPageOwners(
+        extend_lens=extend_lens,
+        history_lens=history_lens,
+        pages=[torch.zeros(0, dtype=torch.int64)] * count,
+        owners=[torch.zeros(0, dtype=torch.int64)] * count,
+        counts=[torch.tensor([1])] * count,
+        degree=1,
+    )
+
+
+def test_a_short_extend_on_a_long_prefix_keeps_the_sharded_arm():
+    """The row-sharded arm takes an extend while its rows pay for gathering
+    the history, at most ``_ROW_SHARD_ROWS_PER_HISTORY_TOKEN`` history tokens
+    per extend row over the batch, and only while every gather fits."""
+    backend = _history_backend(256)
+    backend._history_rows_sharded = True
+    backend.preallocate_history_gather_workspace(256)
+    per_row = dsa._ROW_SHARD_ROWS_PER_HISTORY_TOKEN
+    assert backend._row_shards_kvp_extend(_batch([10], [10 * per_row]))
+    assert backend._row_shards_kvp_extend(_batch([10], [10 * per_row - 1]))
+    assert not backend._row_shards_kvp_extend(_batch([10], [10 * per_row + 1]))
+    # The batch's rows and histories count together.
+    assert backend._row_shards_kvp_extend(_batch([4, 6], [5 * per_row, 5 * per_row]))
+    assert not backend._row_shards_kvp_extend(
+        _batch([4, 6], [5 * per_row, 5 * per_row + 1])
+    )
+    # A fresh prompt (rows equal to its history) passes the crossover; its
+    # gather must still fit.
+    capacity = backend.history_gather_workspace().rows // backend.kernel_page_size
+    fresh = _batch([64], [64])
+    fresh.counts[0] = torch.tensor([capacity + 1])
+    assert not backend._row_shards_kvp_extend(fresh)
+
+
 def test_the_history_arm_attends_gathered_groups_with_the_querys_heads(monkeypatch):
     backend = _history_backend(11)
     _init_history(backend)
