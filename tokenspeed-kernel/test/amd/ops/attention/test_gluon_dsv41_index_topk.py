@@ -123,7 +123,9 @@ def test_index_scan_graph_oracle_gluon(device, dtype, require, monkeypatch):
     )
 
 
-# Every pair of top-k, block selection (none or 17 blocks) and head count.
+# Every pair of top-k, block selection (none or 17 blocks) and head count, and
+# a top-k below the block count: on gfx950 the rows are then selected within the
+# selected blocks (24 blocks, 192 of the 256 columns).
 @pytest.mark.parametrize(
     ("topk", "candidate_topk", "heads"),
     [
@@ -131,6 +133,7 @@ def test_index_scan_graph_oracle_gluon(device, dtype, require, monkeypatch):
         pytest.param(65, 0, 8, id="65-0-8"),
         pytest.param(512, 0, 1, id="512-0-1"),
         pytest.param(512, 17, 8, id="512-17-8"),
+        pytest.param(16, 24, 8, id="16-24-8"),
     ],
 )
 def test_index_topk_full_and_reindex_gluon(
@@ -222,10 +225,30 @@ def test_index_topk_gluon_tiles_share_one_buffer_and_resolve_slots(
     launch = getattr(gluon_backend, name)
     tiles = []
 
-    def record(values, scales, w, cache_2d, table, visible, candidates, logits, chunk):
+    def record(
+        values,
+        scales,
+        w,
+        cache_2d,
+        table,
+        visible,
+        candidates,
+        logits,
+        chunk,
+        request_ids,
+    ):
         tiles.append((logits.data_ptr(), logits.shape))
         return launch(
-            values, scales, w, cache_2d, table, visible, candidates, logits, chunk
+            values,
+            scales,
+            w,
+            cache_2d,
+            table,
+            visible,
+            candidates,
+            logits,
+            chunk,
+            request_ids,
         )
 
     monkeypatch.setattr(gluon_backend, name, record)
@@ -308,7 +331,7 @@ def _check_index_logits(device, reindex, score_chunk, index_logits, init=-torch.
     )
     width = 40 if reindex else 256
     out = torch.full((2, width), init, device=device)
-    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights)
+    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights, None, None)
     index_logits(
         values,
         scales,
@@ -403,7 +426,7 @@ def test_gfx1250_page_tile_index_logits_match_reference(
     q = torch.randn(queries, 32, 128, device=device, generator=g).to(torch.bfloat16)
     q *= 0.1
     weights = torch.randn(queries, 32, device=device, generator=g)
-    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights)
+    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights, None, None)
     out = torch.full((queries, width), float("nan"), device=device)
     dsv41_index_logits_gfx1250(
         values,
@@ -443,7 +466,12 @@ def test_gfx950_index_logits_match_reference(device, reindex, score_chunk):
         dsv41_index_logits_gfx950,
     )
 
-    _check_index_logits(device, reindex, score_chunk, dsv41_index_logits_gfx950)
+    _check_index_logits(
+        device,
+        reindex,
+        score_chunk,
+        lambda *args: dsv41_index_logits_gfx950(*args, None),
+    )
 
 
 @pytest.mark.parametrize("solution", ["triton", "gluon"])
@@ -582,6 +610,7 @@ def test_index_topk_preserves_arena_page_stride(
         candidates,
         logits,
         score_chunk_size,
+        **extra,
     ):
         assert cache_2d.stride(1) == 1
         if byte_stride == 1 and not page_gap:
@@ -601,6 +630,7 @@ def test_index_topk_preserves_arena_page_stride(
             candidates,
             logits,
             score_chunk_size,
+            **extra,
         )
 
     monkeypatch.setattr(gluon_backend, name, check_page_view)
@@ -645,7 +675,7 @@ def test_index_query_planes_match_codec_and_padding(device, rows, heads, strided
         )
         expected_scales = torch.nn.functional.pad(expected_scales, (0, 32 - heads))
     expected_weights = torch.nn.functional.pad(w.float(), (0, 32 - heads))
-    actual = gluon_indexer._pack_index_q(q, w)
+    actual = gluon_indexer._pack_index_q(q, w, None, None)
     for got, expected in zip(
         actual, (expected_values, expected_scales, expected_weights)
     ):
@@ -665,8 +695,8 @@ def test_index_query_planes_large_inner_stride(device):
     q = storage.as_strided((1, 1, 128), (0, 0, stride), storage_offset=64 * stride)
     q.copy_(torch.arange(128, dtype=torch.bfloat16, device=device).view(1, 1, 128))
     w = torch.ones(1, 1, dtype=torch.bfloat16, device=device)
-    expected = gluon_indexer._pack_index_q(q.contiguous(), w)
-    actual = gluon_indexer._pack_index_q(q, w)
+    expected = gluon_indexer._pack_index_q(q.contiguous(), w, None, None)
+    actual = gluon_indexer._pack_index_q(q, w, None, None)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
@@ -674,15 +704,15 @@ def test_index_query_planes_large_inner_stride(device):
 def test_index_query_planes_do_not_specialize_on_rows_or_row_strides(device):
     q = torch.randn(257, 32, 128, dtype=torch.bfloat16, device=device)
     w = torch.randn(257, 32, dtype=torch.bfloat16, device=device)
-    gluon_indexer._pack_index_q(q[:6], w[:6])
+    gluon_indexer._pack_index_q(q[:6], w[:6], None, None)
     with assert_no_triton_compile(gluon_indexer._pack_index_queries_padded):
         for rows in (12, 24, 48, 96, 192, 257):
-            gluon_indexer._pack_index_q(q[:rows], w[:rows])
+            gluon_indexer._pack_index_q(q[:rows], w[:rows], None, None)
         for padding in (1, 7, 31):
             padded_q = torch.randn(12, 32 * 128 + padding, dtype=q.dtype, device=device)
             padded_w = torch.randn(12, 32 + padding, dtype=w.dtype, device=device)
             gluon_indexer._pack_index_q(
-                padded_q[:, : 32 * 128].view(12, 32, 128), padded_w[:, :32]
+                padded_q[:, : 32 * 128].view(12, 32, 128), padded_w[:, :32], None, None
             )
 
 
@@ -935,11 +965,12 @@ def test_gfx950_scorer_advertises_fused_query_inputs():
     )
     assert kernel.name == "gluon_dsv41_index_topk_gfx950"
     traits = KernelRegistry.get().get_by_name(kernel.name).traits
-    # The fused pack holds 32 local heads; index_topk rotates other counts.
-    assert traits["index_query_input_heads"] == frozenset({32})
+    # The pack rotates gathered queries of any head count; queries packed
+    # ahead must fill its 32-head planes.
+    assert traits["index_query_input_heads"] == frozenset(range(1, 33))
     assert traits["prepared_index_query_heads"] == frozenset({32})
-    assert dsv41._accepts_heads(kernel, "index_query_input_heads", 32)
-    assert not dsv41._accepts_heads(kernel, "index_query_input_heads", 16)
+    assert dsv41._accepts_heads(kernel, "index_query_input_heads", 16)
+    assert not dsv41._accepts_heads(kernel, "prepared_index_query_heads", 16)
 
 
 @pytest.mark.parametrize(
@@ -1054,8 +1085,8 @@ def test_index_topk_row_strided_prepared_query(candidate_topk):
 @pytest.mark.parametrize("candidate_topk", [0, 64])
 @_requires_gfx950
 def test_index_topk_deferred_query_graph_replay(candidate_topk):
-    # Decode captures index_topk; the deferred path launches rope_quant and
-    # zero_() inside it, so a replay must refresh both from the live inputs.
+    # Decode captures index_topk; the deferred path rotates in the query pack,
+    # so a replay must refresh it from the live inputs.
     tokens = 48
     q, weights, positions, table, scale = _fused_query(tokens)
     _, _, _, topk = _fused_topk_case(tokens, 6000, candidate_topk)

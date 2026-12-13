@@ -82,6 +82,12 @@ the end of the hyper-connection mix to the start of FC1:
 
 A 16k-token prefill chunk is unchanged.
 
+### Tune the 288-row GDN verify projection on SM107
+
+Single-GPU workers that capture a 72-request verify graph with four rows per
+request can use the read-only BF16 projection profile shipped in the kernel package.
+It applies to the merged projection with the matching Torch and cuBLASLt versions.
+
 ### GSM8K CI validation
 
 The GSM8K CI task serves the NVFP4 checkpoint on two B200 GPUs with MTP3 and

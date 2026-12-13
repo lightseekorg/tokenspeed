@@ -78,6 +78,17 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
+@pytest.fixture(autouse=True)
+def _finalize_dropped_host_tables():
+    """Unregister the previous tests' host tables before a test starts.
+
+    A collected host table calls cudaHostUnregister, which CUDA rejects on a
+    capturing stream. If the collector ran inside ``torch.cuda.graph``, that
+    error would invalidate the capture.
+    """
+    gc.collect()
+
+
 def build_engram_previous_tokens(
     token_histories: Sequence[Sequence[int]],
     request_indices: Sequence[int],
@@ -183,6 +194,16 @@ def _mapping(rank, tp_size, world_size):
 # Host tables in a registered mmap, as before host-NUMA cuMem memory existed.
 _SHARED_MMAP = EngramHostAlloc("shared", "mmap", "writer")
 _SHARDED_MMAP = EngramHostAlloc("sharded", "mmap", "writer")
+
+
+@contextlib.contextmanager
+def _graph_capture(
+    graph: torch.cuda.CUDAGraph, stream: torch.cuda.Stream | None = None
+):
+    """Collect first, so no finalizer (cudaHostUnregister) runs mid-capture."""
+    gc.collect()
+    with torch.cuda.graph(graph, stream=stream):
+        yield
 
 
 def _weights(rows, width):
@@ -555,7 +576,7 @@ def test_cuda_lookup_hash_and_graph_replay():
         expected = embed(state(ids, previous, mask)[:, 0], query_shard=None)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with _graph_capture(graph):
         actual = embed(state(ids, previous, mask)[:, 0], query_shard=None)
     previous.copy_(torch.tensor([[6, 7, 8], [6, -1, 9], [11, 12, 1]], device="cuda:0"))
     mask[1] = False
@@ -606,7 +627,7 @@ def test_cuda_quantized_projection_forward():
         model(hidden, ids, mask, query_shard=None)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with _graph_capture(graph):
         captured = model(hidden, ids, mask, query_shard=None)
     hidden.mul_(0.5)
     mask[1] = False
@@ -674,7 +695,7 @@ def test_cuda_host_table_feeds_wkv_its_mxfp8_rows(alloc):
     )
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with _graph_capture(graph):
         captured = host(hidden, ids, mask, query_shard=None)
     hashes.copy_(torch.randint(0, 72, (5, 2, 6), device="cuda:0"))
     graph.replay()
@@ -700,7 +721,7 @@ def test_cuda_host_table_feeds_wkv_its_mxfp8_rows(alloc):
         )
         torch.cuda.synchronize()
         canonical_graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(canonical_graph):
+        with _graph_capture(canonical_graph):
             canonical_captured = host(hidden, ids, mask, query_shard=None)
         hashes.copy_(torch.randint(0, 72, (5, 2, 6), device="cuda:0"))
         canonical_graph.replay()
@@ -862,7 +883,7 @@ def test_cuda_engram_rows_carry_the_scale_layout_wkv_reads():
 
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with _graph_capture(graph):
         captured = host(hidden, ids, mask, query_shard=None)
     hashes.copy_(torch.randint(0, 72, (5, 2, 6), device="cuda:0"))
     graph.replay()
@@ -1670,7 +1691,7 @@ def test_cuda_host_sharded_table_matches_device_shard_and_graph_replay(
             host_embed(ids, query_shard=None), expected, rtol=0, atol=0
         )
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with _graph_capture(graph):
             captured = host_embed(ids, query_shard=None)
         graph.replay()
         torch.cuda.synchronize()
