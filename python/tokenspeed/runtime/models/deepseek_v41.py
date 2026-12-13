@@ -140,8 +140,11 @@ from tokenspeed.runtime.distributed.comm_ops import (
     acquire_all_reduce_outputs,
     all_reduce,
     all_reduce_mhc_norm,
+    all_reduce_mhc_post,
     can_acquire_all_reduce_outputs,
+    defers_all_reduce_to_mhc_post,
     supports_all_reduce_mhc_norm,
+    supports_all_reduce_mhc_post,
     token_all_gather_rows,
 )
 from tokenspeed.runtime.distributed.pp_stage import PPStageState
@@ -1254,6 +1257,11 @@ def reserve_v41_all_reduce_heap(
         + IrisAllReduce.lamport_heap_bytes(
             staged_numel, producer_direct_numel, len(group), dtype
         )
+        + (
+            IrisAllReduce.lamport_two_shot_heap_bytes(producer_direct_numel, len(group))
+            if IrisAllReduce.lamport_two_shot_supported(len(group), dtype)
+            else 0
+        )
         for group, (staged_numel, producer_direct_numel) in capacities.items()
         if iris_backend.state(group, dtype) is None
     )
@@ -1290,7 +1298,11 @@ def prepare_v41_all_reduce_buffers(
 
     backend = get_global_backend()
     dtype = torch.bfloat16
-    if any(backend.iris.state(group, dtype) is None for group in capacities):
+    # Only these states have the two-shot's mailboxes in the heap reservation.
+    reserved = {
+        group for group in capacities if backend.iris.state(group, dtype) is None
+    }
+    if reserved:
         from tokenspeed_kernel.ops.communication.iris import create_iris_heap
 
         # At the minimum size plus the reservations, rather than sized for
@@ -1308,6 +1320,20 @@ def prepare_v41_all_reduce_buffers(
             )
             or prepared
         )
+    for group, (_, producer_direct_numel) in capacities.items():
+        state = backend.iris.state(group, dtype)
+        # The decode all-reduces and their fused mHC post take the Lamport
+        # two-shot (TP4 CDNA4): it beat the producer pull at every decode
+        # size. It sums in the two-shot pull's FP32 order, (r0 + r1) +
+        # (r2 + r3); the one-shot pull below 160 KiB summed in rank order.
+        # A state created before the reservation keeps its two-shot (the DSpark
+        # draft's call) or goes without one: the live heap cannot grow.
+        if (
+            state is not None
+            and state.lamport_two_shot_supported(len(group), dtype)
+            and (group in reserved or state.lamport_two_shot is not None)
+        ):
+            state.enable_lamport_two_shot(producer_direct_numel)
     if prepared:
         logger.info(
             "V4.1 Iris all-reduces prepared (staged, producer-direct elements): "
@@ -3700,13 +3726,47 @@ class V41HCPost:
     post: torch.Tensor
     comb: torch.Tensor
     reduce_group: Group | None
+    # With a deferred reduction on AMD, the partial's second term (the MoE's
+    # shared expert output), which the fused reduction adds itself.
+    addend: torch.Tensor | None = None
 
     def finish(self, residual: torch.Tensor) -> torch.Tensor:
-        """Materialize the HC stream at a stage end or before Engram."""
-        # These boundaries prohibit deferral before the producer is run.
-        if self.reduce_group is not None:
+        """Materialize the HC stream at a stage end or before Engram.
+
+        Where the backend defers a reduction to all_reduce_mhc_post
+        (defers_all_reduce_to_mhc_post), it runs here, fused with the post
+        (all_reduce_mhc_post, admitted by supports_all_reduce_mhc_post).
+        """
+        if self.reduce_group is None:
+            return v41_hc_post(self.x, residual, self.post, self.comb)
+        # all_reduce_mhc_norm boundaries prohibit deferral before the producer
+        # is run.
+        if not defers_all_reduce_to_mhc_post():
             raise RuntimeError("HC post with a deferred reduction cannot be finished")
-        return v41_hc_post(self.x, residual, self.post, self.comb)
+        reduced = all_reduce_mhc_post(
+            self.x,
+            residual,
+            self.post,
+            self.comb,
+            self.reduce_group,
+            None,
+            self.addend,
+        )
+        if reduced is not None:
+            return reduced
+        # Admission inspects shapes only; mixes in other layouts take the
+        # unfused route, the same collective on every rank.
+        return v41_hc_post(
+            all_reduce(
+                self.x if self.addend is None else self.x + self.addend,
+                group=self.reduce_group,
+                backend=None,
+                op=torch.distributed.ReduceOp.SUM,
+            ),
+            residual,
+            self.post,
+            self.comb,
+        )
 
 
 @dataclass(frozen=True)
@@ -3757,6 +3817,20 @@ def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) 
         residual.record_stream(fork.aux_stream)
 
 
+def _v41_supports_reduce_fusion(
+    x: torch.Tensor, norm_weight: torch.Tensor, group: Group
+) -> bool:
+    """Whether the consumer's HC join can take the producer's all-reduce.
+
+    The backend fuses the post and the next input norm (all_reduce_mhc_norm),
+    or the post alone (all_reduce_mhc_post) and the consumer computes its
+    input (defers_all_reduce_to_mhc_post).
+    """
+    if defers_all_reduce_to_mhc_post():
+        return supports_all_reduce_mhc_post(x, group)
+    return supports_all_reduce_mhc_norm(x, norm_weight, group)
+
+
 def _v41_hc_post_pre(
     residual,
     pre_mix,
@@ -3791,6 +3865,8 @@ def _v41_hc_post_pre(
         return residual, None, None, None
     if isinstance(pending, V41HCJoined):
         return residual, pending.x, (pending.pre, pending.post, pending.comb), None
+    if pending.reduce_group is not None and defers_all_reduce_to_mhc_post():
+        return pending.finish(residual), None, None, None
     if pending.reduce_group is not None:
         residual, x = all_reduce_mhc_norm(
             pending.x,
@@ -4218,7 +4294,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             # All V4.1 norms share storage metadata. Admission only inspects
             # the layout; execution uses the consumer's own weight and epsilon.
             # This topology preserves rows and produces contiguous BF16.
-            and supports_all_reduce_mhc_norm(
+            and _v41_supports_reduce_fusion(
                 x,
                 self.ffn_norm.weight,
                 self.comm_manager.mapping.moe.tp_ep_group,
@@ -4267,6 +4343,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             if prefetch:
                 for tensor in engram_rows:
                     tensor.record_stream(consumer)
+        x, addend = x if isinstance(x, tuple) else (x, None)
         return (
             residual,
             ffn_pre,
@@ -4275,6 +4352,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 post,
                 comb,
                 self.comm_manager.mapping.moe.tp_ep_group if defer_moe else None,
+                addend,
             ),
             captured,
             engram_rows,
@@ -4637,7 +4715,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             defer_attn = partial_output or (
                 decode_hc
                 and self.attn.mapping.attn.head_tp_size > 1
-                and supports_all_reduce_mhc_norm(
+                and _v41_supports_reduce_fusion(
                     x if x.shape[0] == attn_rows else x[:attn_rows],
                     self.ffn_norm.weight,
                     self.attn.mapping.attn.head_tp_group,
@@ -4681,12 +4759,18 @@ class DeepseekV41DecoderLayer(nn.Module):
         staging: MegaMoEStagingBuffers | None,
         x_quantized=None,
         gate_rows=None,
-    ):
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """MoE output after its communication.
 
         With defer_reduce, the pending plain all-reduce over the MoE TPxEP
         group is left to the caller; admission guarantees one is required.
         ``staging`` holds the MegaMoE inputs MegaMHC already wrote for ``x``.
+
+        Returns:
+            The MoE output. With a deferred reduction that fuses into the HC
+            post (defers_all_reduce_to_mhc_post), the unreduced
+            ``(routed, shared)`` instead (forward_normal_split), which that
+            reduction adds itself; ``shared`` is None without a shared expert.
         """
         ctx = self._ffn_context(ctx)
         # Fused EP returns this rank's rows, including an empty tensor on idle
@@ -4732,6 +4816,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             x = self.comm_manager.pre_mlp_comm(x, ctx)
         total, maximum = self.comm_manager.get_num_tokens(ctx)
         all_reduced = self.comm_manager.moe_output_all_reduced(ctx)
+        if defer_reduce and all_reduced and defers_all_reduce_to_mhc_post():
+            # The deferred fused reduction reads the routed and shared outputs
+            # from ordinary memory and adds them itself (V41HCPost.addend).
+            # Expert-owned communication (MegaMoE) returned above.
+            return self.ffn.forward_normal_split(x, image_mask, total, maximum)
         target = None
         if x.shape[0] and all_reduced:
             # The routed + shared sum lands where the all-reduce reads it.
