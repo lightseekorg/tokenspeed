@@ -2581,21 +2581,21 @@ def _select_top_digit_pass(
     remaining = gl.minimum(take, gl.sum(hist, 0))
     at_or_above = gl.cumsum(hist, 0, reverse=True)
     # The largest digit whose keys and those above reach remaining, packed with
-    # the keys above it and its own (each < 2**21: rows of at most 2**20
-    # columns): one reduction.
+    # the keys above it and its own (each < 2**26: the launcher bounds the
+    # width): one reduction.
     best = gl.max(
         gl.where(
             at_or_above >= remaining,
-            (d.to(gl.int64) << 42)
-            | ((at_or_above - hist).to(gl.int64) << 21)
+            (d.to(gl.int64) << 52)
+            | ((at_or_above - hist).to(gl.int64) << 26)
             | hist.to(gl.int64),
             0,
         ),
         0,
     )
-    pick = (best >> 42).to(gl.int32)
-    higher = ((best >> 21) & 0x1FFFFF).to(gl.int32)
-    pivot_size = (best & 0x1FFFFF).to(gl.int32)
+    pick = (best >> 52).to(gl.int32)
+    higher = ((best >> 26) & 0x3FFFFFF).to(gl.int32)
+    pivot_size = (best & 0x3FFFFFF).to(gl.int32)
     return pick.to(gl.uint32), higher, remaining - higher, pivot_size
 
 
@@ -3545,6 +3545,9 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         queries, width = logits.shape
     if not queries:
         return
+    # _select_top_digit_pass packs a row's key counts in 26-bit fields.
+    if width >= 1 << 26:
+        raise ValueError(f"select width must be below 2**26, got {width}")
     topk = int(topk)
     if not 1 <= topk <= 2048:
         raise ValueError(f"select topk must be in [1, 2048], got {topk}")
