@@ -1005,6 +1005,9 @@ class DFlash(BaseDrafter):
             **emb_args,
         }
 
+    def clear_mega_post_verify_state(self) -> None:
+        self._mega_post_verify_state = None
+
     def complete_mega_post_verify_prep(
         self,
         base_ctx: ForwardContext,
@@ -2232,14 +2235,17 @@ class DFlash(BaseDrafter):
             backend=backend,
         )
         gathered_ids = token_all_gather_rows(block_ids, group, counts, backend=backend)
+        start = sum(counts[: processor.tp_rank])
         gathered_tokens = next_tokens.new_empty((total, self.spec_num_tokens))
-        self._sample_block(
+        sampled = self._sample_block(
             gathered_hidden.view(total, positions, hidden),
             gathered_ids,
             gathered_tokens,
+            local_row_range=(start, rows),
+            local_next_tokens=next_tokens,
         )
-        start = sum(counts[: processor.tp_rank])
-        next_tokens.copy_(gathered_tokens[start : start + rows])
+        if sampled is not next_tokens:
+            next_tokens.copy_(gathered_tokens[start : start + rows])
         return next_tokens
 
     @override
@@ -2283,6 +2289,8 @@ class DFlash(BaseDrafter):
         next_tokens: torch.Tensor,
         *,
         base_logits: torch.Tensor | None = None,
+        local_row_range: tuple[int, int] | None = None,
+        local_next_tokens: torch.Tensor | None = None,
     ) -> bool:
         if (
             self.device.type != "npu"
@@ -2331,16 +2339,35 @@ class DFlash(BaseDrafter):
             local_packed,
             self.logits_processor.tp_group,
         )
+        total_rows = int(next_tokens.shape[0])
+        num_steps = chunk_len // max(total_rows, 1)
+        if local_row_range is not None:
+            slice_start, slice_rows = local_row_range
+            if slice_rows == 0:
+                return True
+            target_next = (
+                local_next_tokens
+                if local_next_tokens is not None
+                else next_tokens[slice_start : slice_start + slice_rows]
+            )
+            target_ids = block_ids[slice_start : slice_start + slice_rows]
+            packed_view = gathered_packed.view(tp_size, total_rows, num_steps)[
+                :, slice_start : slice_start + slice_rows, :
+            ].view(tp_size, slice_rows * num_steps)
+        else:
+            target_next = next_tokens
+            target_ids = block_ids
+            packed_view = gathered_packed.view(tp_size, chunk_len)
         publish_indices = self._publish_state_req_indices
         can_publish = (
             publish_indices is not None
             and self.runtime_states is not None
-            and int(publish_indices.shape[0]) == int(next_tokens.shape[0])
+            and int(publish_indices.shape[0]) == int(target_next.shape[0])
         )
         draft_reduce_and_publish_npu(
-            gathered_packed.view(tp_size, chunk_len),
-            block_ids,
-            next_tokens,
+            packed_view,
+            target_ids,
+            target_next,
             indices=publish_indices if can_publish else None,
             future_input_map=(
                 self.runtime_states.future_input_map if can_publish else None
@@ -2360,6 +2387,8 @@ class DFlash(BaseDrafter):
         next_tokens: torch.Tensor,
         *,
         block_logits: torch.Tensor | None = None,
+        local_row_range: tuple[int, int] | None = None,
+        local_next_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sample the block draft tokens from the draft hidden states."""
         if self.draft_sampler is None:
@@ -2392,8 +2421,14 @@ class DFlash(BaseDrafter):
                 block_ids,
                 next_tokens,
                 base_logits=projected,
+                local_row_range=local_row_range,
+                local_next_tokens=local_next_tokens,
             ):
-                return next_tokens
+                return (
+                    local_next_tokens
+                    if local_row_range is not None and local_next_tokens is not None
+                    else next_tokens
+                )
             next_tokens[:, 0] = block_ids[:, 0]
             self._greedy_sample_from_vocab_parallel_head(
                 proposal_hidden,
@@ -2401,10 +2436,24 @@ class DFlash(BaseDrafter):
                 base_logits=projected,
             )
             next_tokens.clamp_(min=0)
+            if local_row_range is not None:
+                slice_start, slice_rows = local_row_range
+                target_next = (
+                    local_next_tokens
+                    if local_next_tokens is not None
+                    else next_tokens[slice_start : slice_start + slice_rows]
+                )
+                if local_next_tokens is not None and slice_rows > 0:
+                    local_next_tokens.copy_(
+                        next_tokens[slice_start : slice_start + slice_rows]
+                    )
+            else:
+                target_next = next_tokens
             if (
                 self._publish_state_req_indices is not None
                 and self.runtime_states is not None
-                and int(self._publish_state_req_indices.shape[0]) == int(next_tokens.shape[0])
+                and int(target_next.shape[0]) > 0
+                and int(self._publish_state_req_indices.shape[0]) == int(target_next.shape[0])
                 and self.device.type == "npu"
                 and getattr(
                     _npu_dflash_ops, "has_write_spec_candidates_drafted_npu", lambda: False
@@ -2414,10 +2463,10 @@ class DFlash(BaseDrafter):
                     self.runtime_states.future_input_map,
                     self.runtime_states.spec_candidates_ready,
                     self._publish_state_req_indices,
-                    next_tokens,
+                    target_next,
                 )
                 self._published_in_draft = True
-            return next_tokens
+            return target_next
 
         self._sample_block_from_q(
             draft_hidden,
@@ -2473,13 +2522,16 @@ class DFlash(BaseDrafter):
                 and block_ids is not None
                 and self.runtime_states is not None
                 and int(publish_indices.shape[0]) == bs
-                and publish_indices.data_ptr()
-                == sampler._state_write_req_pool_indices_buf[:bs].data_ptr()
+            )
+            write_slots = (
+                publish_indices
+                if can_publish
+                else sampler._state_write_req_pool_indices_buf[:bs]
             )
             mega_draft_sample_q_npu(
                 block_logits,
                 sampler._req_pool_indices_buf[:bs],
-                sampler._state_write_req_pool_indices_buf[:bs],
+                write_slots,
                 sampler._pools.temperature,
                 sampler._pools.top_k,
                 sampler._pools.seed,
@@ -2695,6 +2747,7 @@ class DFlash(BaseDrafter):
                 )
             return self._draft_native(current_tokens, prepared=True, base_ctx=base_ctx)
 
+        self._mega_post_verify_state = None
         self._current_tokens_from_output(
             output_tokens,
             accept_lengths,

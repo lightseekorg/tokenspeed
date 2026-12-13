@@ -193,6 +193,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         logits_output: LogitsProcessorOutput,
         bs: int,
         width: int,
+        sampling_info: SamplingBatchInfo | None = None,
     ) -> bool:
         raw_logits = logits_output.next_token_logits
         expected_rows = int(bs) * int(width)
@@ -201,6 +202,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             and self._tp_pg is None
             and logits_output.logits_layout_plan is None
             and logits_output.input_token_logprobs is None
+            and (sampling_info is None or sampling_info.vocab_mask is None)
             and not self.config.enable_output_logprobs
             and not self.config.enable_output_cumulative_probs
             and expected_rows > 0
@@ -221,6 +223,10 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         *,
         post_args: dict[str, object],
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if sampling_info.vocab_mask is not None:
+            raise ValueError(
+                "AscendFullSamplingBackend.verify_and_post does not support vocab_mask"
+            )
         effective_bs = int(candidates.shape[0])
         num_tokens_per_req = int(candidates.shape[1])
         expected_rows = effective_bs * num_tokens_per_req

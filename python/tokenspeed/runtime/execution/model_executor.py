@@ -2064,6 +2064,8 @@ class ModelExecutor:
         drafter = self.drafter
         ib = self.input_buffers
         self._mega_post_verify_applied = False
+        if drafter is not None and hasattr(drafter, "clear_mega_post_verify_state"):
+            drafter.clear_mega_post_verify_state()
         if (
             drafter is not None
             and getattr(drafter, "supports_mega_post_verify_prep", False)
@@ -2087,7 +2089,10 @@ class ModelExecutor:
             if (
                 isinstance(self.sampling_backend, AscendFullSamplingBackend)
                 and self.sampling_backend.has_mega_verify_and_post_for(
-                    logits_output, ctx.bs, ctx.output_layout.decode_width
+                    logits_output,
+                    ctx.bs,
+                    ctx.output_layout.decode_width,
+                    sampling_info=sampling_info,
                 )
             ):
                 post_args = drafter.prepare_mega_post_verify_args(ctx)
@@ -2602,6 +2607,9 @@ class ModelExecutor:
                 if fuse_state_publish:
                     self.drafter.consume_published_in_draft()
                 raise
+            finally:
+                if hasattr(self.drafter, "clear_mega_post_verify_state"):
+                    self.drafter.clear_mega_post_verify_state()
             # _update_runtime_state skips future_input_map when drafter is
             # active — drafter writes the next-round inputs directly, and the
             # row's candidate columns are real from here on.

@@ -41,7 +41,10 @@ def _resolve_custom_op(name: str):
 
 
 def has_draft_local_argmax_pack() -> bool:
-    return _resolve_custom_op("npu_draft_local_argmax_pack") is not None
+    return (
+        _resolve_custom_op("npu_draft_local_argmax_pack") is not None
+        and _resolve_custom_op("npu_draft_local_argmax_pack_out") is not None
+    )
 
 
 def has_draft_reduce_and_publish() -> bool:
