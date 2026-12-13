@@ -882,10 +882,22 @@ class CacheGroupRouter(AttentionBackend):
             return None
 
         self._check_live_delivery(actual_bs, block_tables)
-        sources = tuple(
-            block_tables[gid] if actual_bs else self.stacks.tables[i]
-            for i, gid in enumerate(self.stacks.group_ids)
-        )
+        if actual_bs:
+            sources = tuple(block_tables[gid] for gid in self.stacks.group_ids)
+        else:
+            sources_list = []
+            ph = getattr(self, "_idle_source_placeholder", None)
+            for i, gid in enumerate(self.stacks.group_ids):
+                if block_tables and gid in block_tables:
+                    sources_list.append(block_tables[gid])
+                else:
+                    if ph is None or ph.device != self.stacks.tables[i].device:
+                        ph = torch.zeros(
+                            (1, 1), dtype=torch.int32, device=self.stacks.tables[i].device
+                        )
+                        self._idle_source_placeholder = ph
+                    sources_list.append(ph)
+            sources = tuple(sources_list)
         for source in sources:
             if (
                 source.ndim != 2

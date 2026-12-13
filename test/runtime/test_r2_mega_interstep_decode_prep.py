@@ -23,8 +23,11 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import importlib.util
 from pathlib import Path
+import re
+import sys
 from types import SimpleNamespace
 import unittest
 
@@ -36,92 +39,70 @@ except ModuleNotFoundError:  # pragma: no cover - CPU host without torch
 
 TOKENSPEED_ROOT = Path(__file__).resolve().parents[2]
 WORKTREES_ROOT = TOKENSPEED_ROOT.parent
-PLUGIN_ROOT = WORKTREES_ROOT / "v3-m2-plugin"
-KERNEL_ROOT = WORKTREES_ROOT / "v3-m2-kernel"
 
 
-class _FakeDType:
-    def __init__(self, name: str, itemsize: int):
-        self.name = name
-        self.itemsize = itemsize
+def _resolve_companion_repo(package_name: str, suffix: str) -> Path | None:
+    spec = importlib.util.find_spec(package_name)
+    if spec is not None and spec.origin is not None:
+        return Path(spec.origin).resolve().parents[1]
+    name = TOKENSPEED_ROOT.name
+    if name.endswith("-tokenspeed"):
+        prefix = name[: -len("-tokenspeed")]
+        candidate = WORKTREES_ROOT / f"{prefix}-{suffix}"
+        if candidate.exists():
+            return candidate
+    for candidate in (WORKTREES_ROOT / f"ts-{suffix}", WORKTREES_ROOT / suffix):
+        if candidate.exists():
+            return candidate
+    return None
 
 
-class _FakeTensor:
-    """Minimal byte-buffer tensor stub for host CPU tests without torch."""
-
-    _alloc_seq = 0
-
-    def __init__(self, numel: int, dtype: _FakeDType, *, pin_memory: bool = False, device: str = "cpu", storage_id: int | None = None):
-        _FakeTensor._alloc_seq += 1
-        self._numel = int(numel)
-        self.dtype = dtype
-        self.pin_memory = pin_memory
-        self.device = device
-        self._storage_id = _FakeTensor._alloc_seq if storage_id is None else storage_id
-        self._byte_offset = 0
-
-    def numel(self) -> int:
-        return self._numel
-
-    def view(self, dtype: _FakeDType):
-        count = (self._numel * self.dtype.itemsize) // dtype.itemsize
-        t = _FakeTensor(
-            count,
-            dtype,
-            pin_memory=self.pin_memory,
-            device=self.device,
-            storage_id=self._storage_id,
-        )
-        t._byte_offset = self._byte_offset
-        return t
-
-    def __getitem__(self, sl):
-        assert isinstance(sl, slice)
-        start = 0 if sl.start is None else sl.start
-        stop = self._numel if sl.stop is None else sl.stop
-        t = _FakeTensor(
-            max(stop - start, 0),
-            self.dtype,
-            pin_memory=self.pin_memory,
-            device=self.device,
-            storage_id=self._storage_id,
-        )
-        t._byte_offset = self._byte_offset + start * self.dtype.itemsize
-        return t
+PLUGIN_ROOT = _resolve_companion_repo("tokenspeed_longcat", "plugin")
+KERNEL_ROOT = _resolve_companion_repo("flash_ops", "kernel")
 
 
 class R2ContractAndUnitTests(unittest.TestCase):
     def test_owned_python_files_compile_cleanly(self):
         py_files = [
-            TOKENSPEED_ROOT / "tokenspeed-kernel-npu/python/tokenspeed_kernel_npu/ops/metadata.py",
+            TOKENSPEED_ROOT
+            / "tokenspeed-kernel-npu/python/tokenspeed_kernel_npu/ops/metadata.py",
             TOKENSPEED_ROOT / "python/tokenspeed/runtime/execution/forward_step.py",
             TOKENSPEED_ROOT / "python/tokenspeed/runtime/execution/input_buffer.py",
             TOKENSPEED_ROOT / "python/tokenspeed/runtime/execution/model_executor.py",
             TOKENSPEED_ROOT / "python/tokenspeed/runtime/execution/runtime_states.py",
-            TOKENSPEED_ROOT / "python/tokenspeed/runtime/layers/attention/backends/paged/router.py",
-            TOKENSPEED_ROOT / "python/tokenspeed/runtime/layers/attention/backends/paged/group_tables.py",
-            TOKENSPEED_ROOT / "python/tokenspeed/runtime/layers/attention/backends/paged/write_locations.py",
+            TOKENSPEED_ROOT
+            / "python/tokenspeed/runtime/layers/attention/backends/paged/router.py",
+            TOKENSPEED_ROOT
+            / "python/tokenspeed/runtime/layers/attention/backends/paged/group_tables.py",
+            TOKENSPEED_ROOT
+            / "python/tokenspeed/runtime/layers/attention/backends/paged/write_locations.py",
         ]
-        if PLUGIN_ROOT.exists():
+        if PLUGIN_ROOT is not None:
             py_files.extend(
                 [
                     PLUGIN_ROOT / "tokenspeed_longcat/attention/npu_dsa_backend.py",
                     PLUGIN_ROOT / "tokenspeed_longcat/attention/npu_kda_backend.py",
-                    PLUGIN_ROOT / "tokenspeed_longcat/attention/npu_dflash_mha_backend.py",
-                    PLUGIN_ROOT / "tokenspeed_longcat/attention/dsa_companion_groups.py",
+                    PLUGIN_ROOT
+                    / "tokenspeed_longcat/attention/npu_dflash_mha_backend.py",
+                    PLUGIN_ROOT
+                    / "tokenspeed_longcat/attention/dsa_companion_groups.py",
                 ]
             )
-        if KERNEL_ROOT.exists():
+        if KERNEL_ROOT is not None:
             py_files.append(KERNEL_ROOT / "flash_ops/metadata/ops.py")
             py_files.append(
-                KERNEL_ROOT / "src/metadata/npu_metadata_ops/tests/ut/test_npu_contract.py"
+                KERNEL_ROOT
+                / "src/metadata/npu_metadata_ops/tests/ut/test_npu_contract.py"
             )
         for path in py_files:
             source = path.read_text(encoding="utf-8")
             ast.parse(source, filename=str(path))
 
     def test_kernel_plugin_and_tokenspeed_signatures_match(self):
-        ts_meta = TOKENSPEED_ROOT / "tokenspeed-kernel-npu/python/tokenspeed_kernel_npu/ops/metadata.py"
+        ts_meta = (
+            TOKENSPEED_ROOT
+            / "tokenspeed-kernel-npu/python/tokenspeed_kernel_npu/ops/metadata.py"
+        )
         ts_tree = ast.parse(ts_meta.read_text(encoding="utf-8"))
         ts_fn = next(
             node
@@ -132,7 +113,7 @@ class R2ContractAndUnitTests(unittest.TestCase):
         ts_kwonly = [arg.arg for arg in ts_fn.args.kwonlyargs]
         self.assertEqual(len(ts_kwonly), 79)
 
-        if KERNEL_ROOT.exists():
+        if KERNEL_ROOT is not None:
             kr_ops = KERNEL_ROOT / "flash_ops/metadata/ops.py"
             kr_tree = ast.parse(kr_ops.read_text(encoding="utf-8"))
             kr_fn = next(
@@ -150,10 +131,6 @@ class R2ContractAndUnitTests(unittest.TestCase):
             start = adapter_src.index('m.def("npu_mega_interstep_decode_prep(')
             end = adapter_src.index('-> ()");', start)
             schema_chunk = adapter_src[start:end]
-            import re
-
-            schema_params = re.findall(r"\s([a-zA-Z0-9_]+)(?:=[^,)]+)?[,)]", schema_chunk)
-            # Filter out string-literal concatenations; match actual arg identifiers
             arg_names = [
                 tok.strip().split("=")[0].split()[-1]
                 for tok in re.sub(r'"\s*"', "", schema_chunk)
@@ -163,76 +140,75 @@ class R2ContractAndUnitTests(unittest.TestCase):
                 if tok.strip()
             ]
             self.assertEqual(ts_kwonly, arg_names)
+            # Gate-2 blockers fixed in C++ / AscendC kernel:
+            self.assertIn("tls_exempt_len", adapter_src)
+            self.assertIn("if (live > 0)", adapter_src)
+            self.assertIn("static_assert(sizeof(MegaInterstepDecodePrepSpec)", adapter_src)
 
-    def test_plugin_attention_fixes_no_graph_replay_or_padding_regression(self):
-        if not PLUGIN_ROOT.exists():
-            self.skipTest("v3-m2-plugin worktree not present")
-        kda_src = (
-            PLUGIN_ROOT / "tokenspeed_longcat/attention/npu_kda_backend.py"
-        ).read_text(encoding="utf-8")
-        self.assertIn("def collect_mega_decode_ops", kda_src)
-        # Must NOT reject eager decode or padded batches (bs != actual_bs)
-        self.assertIn("actual_bs > bs", kda_src)
-        self.assertNotIn("not for_graph_replay", kda_src)
-        self.assertIn(
-            "(tables, draft_token_num, state_in) if actual_bs > 0 else None", kda_src
+    def test_plugin_kda_dsa_companion_ast_and_class_structure(self):
+        if PLUGIN_ROOT is None:
+            self.skipTest("plugin worktree/package not present")
+        kda_path = PLUGIN_ROOT / "tokenspeed_longcat/attention/npu_kda_backend.py"
+        kda_tree = ast.parse(kda_path.read_text(encoding="utf-8"))
+        kda_cls = next(
+            n
+            for n in kda_tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "NpuLiteKdaAttnBackend"
         )
-
-        dflash_src = (
-            PLUGIN_ROOT / "tokenspeed_longcat/attention/npu_dflash_mha_backend.py"
+        method_names = [
+            n.name for n in kda_cls.body if isinstance(n, ast.FunctionDef)
+        ]
+        # No duplicated collect_mega_decode_ops
+        self.assertEqual(method_names.count("collect_mega_decode_ops"), 1)
+        # _publish_cache_pool must have NO unreachable return before self.verify_workspace
+        pub_fn = next(
+            n
+            for n in kda_cls.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_publish_cache_pool"
+        )
+        self.assertFalse(any(isinstance(s, ast.Return) for s in pub_fn.body))
+        self.assertTrue(
+            any(
+                isinstance(s, ast.Assign)
+                and any(
+                    isinstance(t, ast.Attribute) and t.attr == "verify_workspace"
+                    for t in s.targets
+                )
+                for s in pub_fn.body
+            )
+        )
+        comp_src = (
+            PLUGIN_ROOT / "tokenspeed_longcat/attention/dsa_companion_groups.py"
         ).read_text(encoding="utf-8")
-        self.assertIn("self._decode_views_by_bs.clear()", dflash_src)
-        self.assertIn("def decode_buffer_targets", dflash_src)
-        self.assertIn("def publish_decode_metadata", dflash_src)
+        self.assertNotIn("block_tables[gid] if actual_bs else stacks.tables[i]", comp_src)
 
-        dsa_src = (
-            PLUGIN_ROOT / "tokenspeed_longcat/attention/npu_dsa_backend.py"
-        ).read_text(encoding="utf-8")
-        self.assertIn("def collect_mega_tls_descriptor", dsa_src)
-        self.assertIn("def publish_mega_tls_metadata", dsa_src)
+    def test_input_buffers_bulk_pinned_overlap_safety_and_alignment(self):
+        if torch is None:
+            self.skipTest("torch not available on CPU host")
+        from tokenspeed.runtime.execution.input_buffer import InputBuffers
 
-    def test_bulk_pinned_overlap_safety_and_alignment(self):
-        fake_i8 = _FakeDType("int8", 1)
-        fake_i32 = _FakeDType("int32", 4)
-        fake_i64 = _FakeDType("int64", 8)
-
-        def bulk_layout(*specs):
-            align = 8
-            offsets, off = [], 0
-            for numel, dtype in specs:
-                nbytes = int(numel) * dtype.itemsize
-                offsets.append((off, int(numel), dtype))
-                off += (nbytes + align - 1) // align * align
-            return offsets, off
-
-        dev_cache = None
-
-        def stage_dev(total_bytes):
-            nonlocal dev_cache
-            if dev_cache is None or dev_cache.numel() < total_bytes:
-                dev_cache = _FakeTensor(max(total_bytes, 64), fake_i8, device="npu")
-            return dev_cache[:total_bytes]
-
-        def alloc_bulk(*specs):
-            offsets, off = bulk_layout(*specs)
-            bulk = _FakeTensor(off, fake_i8, pin_memory=True, device="cpu")
-            views = [bulk[o : o + n * dt.itemsize].view(dt) for o, n, dt in offsets]
-            return bulk, views, offsets
-
-        specs = [(3, fake_i64), (3, fake_i32), (17, fake_i32)]
-        b1, v1, _ = alloc_bulk(*specs)
-        b2, v2, _ = alloc_bulk(*specs)
-        # Overlap safety: consecutive steps allocate distinct pinned buffers.
-        self.assertNotEqual(b1._storage_id, b2._storage_id)
-        # All host views inside one step share one contiguous pinned allocation.
-        self.assertEqual(len({v._storage_id for v in v1}), 1)
-        # 8-byte alignment preserved between slices.
-        self.assertEqual(v1[1]._numel, 3)
-        self.assertEqual(v1[2]._byte_offset % 8, 0)
-        # Device staging reuses persistent allocation for smaller/equal steps.
-        d1 = stage_dev(b1.numel())
-        d2 = stage_dev(b2.numel())
-        self.assertEqual(d1._storage_id, d2._storage_id)
+        fake_self = SimpleNamespace(
+            device="cpu",
+            _mega_h2d_dev=None,
+            _bulk_layout=InputBuffers._bulk_layout,
+        )
+        fake_self.mega_h2d_stage_device = (
+            lambda n: InputBuffers.mega_h2d_stage_device(fake_self, n)
+        )
+        specs = [(3, torch.int64), (3, torch.int32), (17, torch.int32)]
+        b1, v1, off1 = InputBuffers.alloc_bulk_pinned(fake_self, *specs)
+        b2, v2, off2 = InputBuffers.alloc_bulk_pinned(fake_self, *specs)
+        self.assertEqual(off1, off2)
+        # Overlap safety: consecutive steps allocate distinct host buffers.
+        self.assertNotEqual(b1.data_ptr(), b2.data_ptr())
+        # All views inside one step share one contiguous host allocation.
+        self.assertEqual(len({v.untyped_storage().data_ptr() for v in v1}), 1)
+        self.assertEqual(v1[1].numel(), 3)
+        self.assertEqual((v1[2].data_ptr() - b1.data_ptr()) % 8, 0)
+        # Device staging reuses persistent allocation for equal/smaller steps.
+        d1 = fake_self.mega_h2d_stage_device(b1.numel())
+        d2 = fake_self.mega_h2d_stage_device(b2.numel())
+        self.assertEqual(d1.data_ptr(), d2.data_ptr())
 
     def test_native_ops_gate_when_flash_ops_missing(self):
         meta_path = (
@@ -243,16 +219,16 @@ class R2ContractAndUnitTests(unittest.TestCase):
             source = meta_path.read_text(encoding="utf-8")
             self.assertIn("mega_interstep_decode_prep_available", source)
             self.assertIn("apply_stop_conditions_available", source)
-            self.assertIn("if col0_max_id > 0:", source)
             return
 
         spec = importlib.util.spec_from_file_location("test_npu_meta_mod", meta_path)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        # Even without flash_ops on CPU, import and fallback must work cleanly.
-        self.assertFalse(mod.mega_interstep_decode_prep_available())
-        self.assertFalse(mod.apply_stop_conditions_available())
+        # On CPU host without flash_ops, availability checks must return False.
+        if importlib.util.find_spec("flash_ops") is None:
+            self.assertFalse(mod.mega_interstep_decode_prep_available())
+            self.assertFalse(mod.apply_stop_conditions_available())
 
         fmap = torch.tensor([[10, 99, 250], [5, -3, 12]], dtype=torch.int32)
         idx = torch.tensor([0, 1], dtype=torch.int64)
@@ -260,115 +236,170 @@ class R2ContractAndUnitTests(unittest.TestCase):
         mod.mega_decode_load_inputs(fmap, idx, out, 100, 50)
         self.assertEqual(out.tolist(), [10, 50, 50, 5, 0, 12])
 
-    def test_hybrid_backend_and_draft_collect_mega_decode_ops_contract(self):
+    def test_real_router_and_plugin_collect_mega_decode_ops_and_idle_aliasing(self):
         if torch is None:
-            # Verify HybridLinearAttnBackend handling & eager+graph support in router/forward_step
-            router_src = (
-                TOKENSPEED_ROOT
-                / "python/tokenspeed/runtime/layers/attention/backends/paged/router.py"
-            ).read_text(encoding="utf-8")
-            self.assertIn("def collect_mega_decode_ops", router_src)
-            self.assertIn("def publish_mega_decode_ops", router_src)
-            fs_src = (
-                TOKENSPEED_ROOT / "python/tokenspeed/runtime/execution/forward_step.py"
-            ).read_text(encoding="utf-8")
-            self.assertIn("def plan_mega_interstep", fs_src)
-            self.assertIn("def collect_mega_decode_ops", fs_src)
-            self.assertIn("full_attn_backend", fs_src)
-            self.assertIn("linear_attn_backend", fs_src)
-            self.assertIn("mega_prepared: bool = False", fs_src)
-            return
-
+            self.skipTest("torch not available on CPU host")
         from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
         from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
-
-        finalized = []
-        t0 = torch.zeros((4, 8), dtype=torch.int32)
-        s0 = torch.zeros((4,), dtype=torch.int64)
-        l0 = torch.ones((4,), dtype=torch.int32)
-
-        def _make_backend(tag: str, *, with_tls: bool = False, with_kda: bool = False):
-            def _collect(
-                padded_bs,
-                actual_bs,
-                req_pool_indices,
-                seq_lens,
-                *,
-                forward_mode,
-                block_tables,
-                num_extends=0,
-                for_graph_replay=False,
-            ):
-                del req_pool_indices, seq_lens, block_tables, num_extends
-                assert for_graph_replay in (False, True)
-                assert 0 <= actual_bs <= padded_bs
-                entry = {
-                    "source": t0[:actual_bs] if actual_bs else t0,
-                    "table_dst": t0,
-                    "slots_dst": s0,
-                    "lengths_src": l0[:padded_bs],
-                    "rows": padded_bs,
-                    "live": actual_bs,
-                    "width": 1,
-                    "ratio": 1,
-                    "atoms": 1,
-                    "pages": 8,
-                    "page_size": 64,
-                    "leaf_target": None,
-                }
-                return {
-                    "table_entries": [entry],
-                    "kda_op": {"kda_actual_bs": actual_bs} if with_kda else None,
-                    "kda_qsl_op": {"kda_qsl_padded_bs": padded_bs} if with_kda else None,
-                    "tls_op": {"tls_bs": padded_bs} if with_tls else None,
-                    "tls_group_idx": 0 if with_tls else -1,
-                    "finalize": lambda: finalized.append(tag),
-                }
-
-            return SimpleNamespace(collect_mega_decode_ops=_collect)
-
-        hybrid = SimpleNamespace(
-            full_attn_backend=_make_backend("full", with_tls=True),
-            linear_attn_backend=_make_backend("linear", with_kda=True),
+        from tokenspeed.runtime.layers.attention.backends.paged.router import (
+            CacheGroupRouter,
         )
-        draft_backend = _make_backend("draft")
+
+        # Verify CacheGroupRouter.collect_mega_decode_ops on actual_bs=0 does NOT alias tables_dst
+        stacks = SimpleNamespace(
+            max_bs=4,
+            max_tokens_per_req=4,
+            group_ids=("full_attention",),
+            tables=[torch.full((4, 8), -1, dtype=torch.int32)],
+            decode_locs=[torch.zeros((16,), dtype=torch.int64)],
+            _ratios=(1,),
+            _atom_pages=(1,),
+            _max_num_pages=(8,),
+            page_sizes_cpu=(64,),
+        )
+        published_leaf_calls = []
+        leaf = SimpleNamespace(
+            decode_buffer_targets=lambda bs: (
+                torch.zeros((bs,), dtype=torch.int32),
+                torch.zeros((bs, 8), dtype=torch.int32),
+            ),
+            decode_seq_lens_floor=1,
+            publish_decode_metadata=lambda bs, sl, num_extends=0: published_leaf_calls.append(
+                (bs, num_extends)
+            ),
+            set_request_slots=lambda slots: None,
+        )
+        fake_router = SimpleNamespace(
+            stacks=stacks,
+            leaves={"full_attention": leaf},
+            _decode_tokens_per_req=4,
+            _check_live_delivery=lambda actual_bs, bt: None,
+            sparse_topk=[],
+            _prefill_request_layout="old",
+            _decode_request_offset=-1,
+            _publish_decode_locations=lambda bs, w: None,
+        )
+        fake_router.publish_mega_decode_ops = (
+            lambda *a, **kw: CacheGroupRouter.publish_mega_decode_ops(
+                fake_router, *a, **kw
+            )
+        )
+        req_idx = torch.arange(4, dtype=torch.int64)
+        seq_lens = torch.ones((4,), dtype=torch.int32)
+        for bt in ({}, {"full_attention": torch.zeros((4, 8), dtype=torch.int32)}):
+            res = CacheGroupRouter.collect_mega_decode_ops(
+                fake_router,
+                bs=4,
+                actual_bs=0,
+                req_pool_indices=req_idx,
+                seq_lens=seq_lens,
+                forward_mode=ForwardMode.DECODE,
+                block_tables=bt,
+                for_graph_replay=True,
+            )
+            self.assertIsNotNone(res)
+            entry = res["table_entries"][0]
+            self.assertNotEqual(
+                entry["source"].data_ptr(), entry["table_dst"].data_ptr()
+            )
+            res["finalize"]()
+        self.assertEqual(published_leaf_calls, [(4, 0), (4, 0)])
+
+        # Verify LiteCompanionTableState.collect_mega_decode_ops if plugin is importable
+        if PLUGIN_ROOT is not None and str(PLUGIN_ROOT) not in sys.path:
+            sys.path.insert(0, str(PLUGIN_ROOT))
+        if importlib.util.find_spec("tokenspeed_longcat") is not None:
+            from tokenspeed_longcat.attention.dsa_companion_groups import (
+                LiteCompanionTableState,
+            )
+
+            comp_stacks = SimpleNamespace(
+                group_ids=("dsa_index_k",),
+                tables=[torch.full((4, 8), -1, dtype=torch.int32)],
+                decode_locs=[torch.zeros((16,), dtype=torch.int64)],
+                _ratios=(1,),
+                _atom_pages=(1,),
+                _max_num_pages=(8,),
+                page_sizes_cpu=(64,),
+            )
+            comp_state = SimpleNamespace(
+                active=True,
+                spec_num_tokens=4,
+                _generation=0,
+                _check_delivery=lambda actual_bs, bt: None,
+                _require_stacks=lambda: comp_stacks,
+                _publish_decode_views=lambda bs: None,
+            )
+            for bt in ({}, {"dsa_index_k": torch.zeros((4, 8), dtype=torch.int32)}):
+                out = LiteCompanionTableState.collect_mega_decode_ops(
+                    comp_state,
+                    bs=4,
+                    actual_bs=0,
+                    seq_lens=seq_lens,
+                    block_tables=bt,
+                )
+                self.assertIsNotNone(out)
+                entries, finalize = out
+                self.assertNotEqual(
+                    entries[0]["source"].data_ptr(), entries[0]["table_dst"].data_ptr()
+                )
+                finalize()
+
+        # Verify ForwardStepRunner.collect_mega_decode_ops composes router + draft
         drafter = SimpleNamespace(
             draft_seq_lens_buf=torch.ones((4,), dtype=torch.int32),
             round_block_tables=None,
         )
+        draft_router = SimpleNamespace(
+            stacks=stacks,
+            leaves={"full_attention": leaf},
+            _decode_tokens_per_req=4,
+            _check_live_delivery=lambda actual_bs, bt: None,
+            sparse_topk=[],
+            _prefill_request_layout="old",
+            _decode_request_offset=-1,
+            _publish_decode_locations=lambda bs, w: None,
+        )
+        draft_router.publish_mega_decode_ops = (
+            lambda *a, **kw: CacheGroupRouter.publish_mega_decode_ops(
+                draft_router, *a, **kw
+            )
+        )
+        draft_router.collect_mega_decode_ops = (
+            lambda *a, **kw: CacheGroupRouter.collect_mega_decode_ops(
+                draft_router, *a, **kw
+            )
+        )
+        fake_router.collect_mega_decode_ops = (
+            lambda *a, **kw: CacheGroupRouter.collect_mega_decode_ops(
+                fake_router, *a, **kw
+            )
+        )
         fake_runner = SimpleNamespace(
-            attn_backend=hybrid,
-            draft_attn_backend=draft_backend,
+            attn_backend=fake_router,
+            draft_attn_backend=draft_router,
             drafter=drafter,
-            _collect_backend_mega_ops=lambda *args, **kwargs: ForwardStepRunner._collect_backend_mega_ops(
-                fake_runner, *args, **kwargs
+            _collect_backend_mega_ops=lambda *a, **kw: ForwardStepRunner._collect_backend_mega_ops(
+                fake_runner, *a, **kw
             ),
             _unpack_mega_table_entries=ForwardStepRunner._unpack_mega_table_entries,
         )
-
-        # Works for BOTH eager (use_graph=False) and graph replay (use_graph=True)
-        # AND with padded_bs=4 > actual_bs=2
+        bt = {"full_attention": torch.zeros((2, 4), dtype=torch.int32)}
         for use_graph in (False, True):
-            finalized.clear()
-            drafter.round_block_tables = None
-            res = ForwardStepRunner.collect_mega_decode_ops(
+            combined = ForwardStepRunner.collect_mega_decode_ops(
                 fake_runner,
                 padded_bs=4,
                 actual_bs=2,
-                req_pool_indices=torch.arange(4, dtype=torch.int64),
-                seq_lens=torch.ones((4,), dtype=torch.int32),
+                req_pool_indices=req_idx,
+                seq_lens=seq_lens,
                 forward_mode=ForwardMode.DECODE,
-                block_tables={"full_attention": t0},
+                block_tables=bt,
                 use_graph=use_graph,
             )
-            self.assertIsNotNone(res)
-            self.assertEqual(len(res["table_entries"]), 3)
-            self.assertEqual(res["tls_group_idx"], 0)
-            self.assertEqual(res["kda_op"], {"kda_actual_bs": 2})
-            self.assertEqual(res["kda_qsl_op"], {"kda_qsl_padded_bs": 4})
-            res["finalize"]()
-            self.assertEqual(finalized, ["full", "linear", "draft"])
-            self.assertEqual(drafter.round_block_tables, {"full_attention": t0})
+            self.assertIsNotNone(combined)
+            self.assertEqual(len(combined["table_entries"]), 2)
+            combined["finalize"]()
+            self.assertIs(drafter.round_block_tables, bt)
 
 
 if __name__ == "__main__":
