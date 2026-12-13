@@ -3593,18 +3593,26 @@ def _try_gluon_largem_gfx1250(
                 or not out.is_contiguous()
             )
         )
-        or not use_gluon_largem_gfx1250(
-            int(activation.shape[0]),
-            int(activation.shape[1]),
-            int(weight.shape[0]),
-        )
     ):
         return None
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         gluon_mm_a16w16_largem_gfx1250,
+        gluon_mm_a16w16_prefill_gfx1250,
+        use_gluon_prefill_tiles_gfx1250,
     )
 
-    return gluon_mm_a16w16_largem_gfx1250(activation, weight, out=out)
+    m, k, n = (
+        int(activation.shape[0]),
+        int(activation.shape[1]),
+        int(weight.shape[0]),
+    )
+    if use_gluon_largem_gfx1250(m, k, n):
+        return gluon_mm_a16w16_largem_gfx1250(activation, weight, out=out)
+    # K3.1 projections outside the large-M shapes take their measured prefill
+    # kernel where it beats the generic mm() (fp16/mm.py _PREFILL_TILES).
+    if use_gluon_prefill_tiles_gfx1250(m, k, n):
+        return gluon_mm_a16w16_prefill_gfx1250(activation, weight, out=out)
+    return None
 
 
 def _validate_fallback_projection(

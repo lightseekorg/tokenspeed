@@ -698,6 +698,7 @@ def test_linear_attnres_partials_gfx1250_multitoken_fallback_uses_gluon(
     import tokenspeed_kernel.ops.gemm as gemm_api
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         use_gluon_largem_gfx1250,
+        use_gluon_prefill_tiles_gfx1250,
     )
 
     hidden, weight, blocks, scores, scratch = _kimi3_linear_attnres_inputs(
@@ -712,7 +713,9 @@ def test_linear_attnres_partials_gfx1250_multitoken_fallback_uses_gluon(
     )
 
     assert actual is out
-    if use_gluon_largem_gfx1250(tokens, 7168, output_size):
+    if use_gluon_largem_gfx1250(
+        tokens, 7168, output_size
+    ) or use_gluon_prefill_tiles_gfx1250(tokens, 7168, output_size):
         projection.assert_not_called()
     else:
         projection.assert_called_once_with(hidden, weight, out=out)

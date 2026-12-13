@@ -261,6 +261,291 @@ _LARGEM_DENSE_MIN_K = 1024
 _MLA_QKV_GATE_PACKED_SHAPE = (7168, 3648)
 _MLA_QKV_GATE_PACKED_ROWS = ((512, 3072), (4096, 4352), (5889, 7168))
 _MLA_QKV_GATE_PACKED_DENSE_MAX_M = 1024
+# K3.1 TP8 BF16 projections at prefill and mixed-batch rows: per weight (N, K),
+# the measured row counts and the fastest Gluon kernel there (cold weights over
+# a 2 GB ring, CUDA graphs, MI455X, Dec 14 sweep), or None where none beat the
+# previous path by 3%. A call takes the entry whose row count is nearest in log
+# scale. Kernels: "gluon_mm" (gluon_mm_a16w16_gfx1250's rule), "largem"
+# (_launch_largem), "wp{cm}x{cn}" (the warp pipeline kernel on cm x cn
+# clusters), "dn128x{bn}w{warps}p1b{buffers}" (partitioned dense tiles,
+# XCD-ordered) and "lt128x128w4g8b2" (the large-M kernel's 128 x 128 tiles).
+# Only the kernel and its tiles change, so sums change only in their order.
+_PREFILL_MIN_M = 384
+_PREFILL_TILES = {
+    (1536, 7168): (
+        (384, None),
+        (448, None),
+        (512, 'gluon_mm'),
+        (640, 'gluon_mm'),
+        (768, 'dn128x64w8p1b4'),
+        (896, 'dn128x64w8p1b4'),
+        (1024, 'dn128x64w8p1b4'),
+        (1280, 'dn128x64w8p1b4'),
+        (1536, None),
+        (1792, None),
+        (2048, None),
+        (2560, None),
+        (3072, None),
+        (3584, None),
+        (4096, 'lt128x128w4g8b2'),
+        (5120, 'lt128x128w4g8b2'),
+        (6144, None),
+        (7168, None),
+        (8192, None),
+    ),
+    (2112, 7168): (
+        (384, None),
+        (448, None),
+        (512, 'dn128x64w8p1b4'),
+        (640, 'dn128x64w8p1b4'),
+        (768, 'dn128x64w8p1b4'),
+        (896, 'dn128x64w8p1b4'),
+        (1024, None),
+        (1280, None),
+        (1536, None),
+        (1792, None),
+        (2048, None),
+        (2560, None),
+        (3072, None),
+        (3584, None),
+        (4096, None),
+        (5120, None),
+        (6144, None),
+        (7168, 'wp2x1'),
+        (8192, None),
+    ),
+    (2304, 1536): (
+        (384, None),
+        (448, None),
+        (512, None),
+        (640, None),
+        (768, None),
+        (896, None),
+        (1024, None),
+        (1280, None),
+        (1536, None),
+        (1792, None),
+        (2048, None),
+        (2560, None),
+        (3072, None),
+        (3584, 'wp2x1'),
+        (4096, None),
+        (5120, None),
+        (6144, None),
+        (7168, 'wp2x1'),
+        (8192, None),
+    ),
+    (3072, 512): (
+        (384, None),
+        (448, None),
+        (512, 'dn128x128w4p1b4'),
+        (640, 'dn128x128w4p1b4'),
+        (768, 'dn128x128w4p1b4'),
+        (896, 'dn128x128w4p1b4'),
+        (1024, 'dn128x128w4p1b4'),
+        (1280, 'dn128x128w4p1b4'),
+        (1536, 'wp1x2'),
+        (1792, 'wp1x2'),
+        (2048, 'wp2x2'),
+        (2560, 'wp2x2'),
+        (3072, None),
+        (3584, None),
+        (4096, None),
+        (5120, 'gluon_mm'),
+        (6144, None),
+        (7168, None),
+        (8192, None),
+    ),
+    (3584, 7168): (
+        (384, None),
+        (448, None),
+        (512, 'dn128x64w8p1b4'),
+        (640, None),
+        (768, None),
+        (896, None),
+        (1024, None),
+        (1280, None),
+        (1536, None),
+        (1792, None),
+        (2048, None),
+        (2560, None),
+        (3072, None),
+        (3584, None),
+        (4096, None),
+        (5120, None),
+        (6144, None),
+        (7168, None),
+        (8192, None),
+    ),
+    (3648, 7168): (
+        (384, None),
+        (448, None),
+        (512, 'dn128x64w8p1b4'),
+        (640, None),
+        (768, None),
+        (896, None),
+        (1024, None),
+        (1280, None),
+        (1536, None),
+        (1792, None),
+        (2048, None),
+        (2560, None),
+        (3072, None),
+        (3584, None),
+        (4096, None),
+        (5120, None),
+        (6144, None),
+        (7168, None),
+        (8192, None),
+    ),
+    (3808, 7168): (
+        (384, None),
+        (448, None),
+        (512, 'dn128x64w8p1b4'),
+        (640, 'largem'),
+        (768, 'gluon_mm'),
+        (896, 'largem'),
+        (1024, 'gluon_mm'),
+        (1280, 'largem'),
+        (1536, 'lt128x128w4g8b2'),
+        (1792, 'largem'),
+        (2048, 'lt128x128w4g8b2'),
+        (2560, None),
+        (3072, 'wp2x1'),
+        (3584, None),
+        (4096, 'largem'),
+        (5120, 'largem'),
+        (6144, 'wp2x2'),
+        (7168, None),
+        (8192, 'largem'),
+    ),
+    (6016, 7168): (
+        (384, 'gluon_mm'),
+        (448, None),
+        (512, 'dn128x128w4p1b4'),
+        (640, 'gluon_mm'),
+        (768, 'largem'),
+        (896, 'largem'),
+        (1024, 'lt128x128w4g8b2'),
+        (1280, 'lt128x128w4g8b2'),
+        (1536, 'wp2x1'),
+        (1792, 'wp2x1'),
+        (2048, 'wp2x1'),
+        (2560, 'largem'),
+        (3072, 'wp1x2'),
+        (3584, 'wp2x1'),
+        (4096, 'wp2x1'),
+        (5120, 'gluon_mm'),
+        (6144, 'largem'),
+        (7168, 'gluon_mm'),
+        (8192, 'gluon_mm'),
+    ),
+    (6288, 7168): (
+        (384, None),
+        (448, None),
+        (512, None),
+        (640, None),
+        (768, None),
+        (896, None),
+        (1024, None),
+        (1280, None),
+        (1536, None),
+        (1792, None),
+        (2048, None),
+        (2560, None),
+        (3072, None),
+        (3584, None),
+        (4096, None),
+        (5120, 'wp1x1'),
+        (6144, None),
+        (7168, None),
+        (8192, None),
+    ),
+    (6400, 1536): (
+        (384, None),
+        (448, None),
+        (512, 'largem'),
+        (640, 'gluon_mm'),
+        (768, None),
+        (896, 'lt128x128w4g8b2'),
+        (1024, 'lt128x128w4g8b2'),
+        (1280, 'wp2x1'),
+        (1536, 'wp2x2'),
+        (1792, 'wp2x1'),
+        (2048, 'wp2x1'),
+        (2560, 'wp2x1'),
+        (3072, 'wp2x1'),
+        (3584, 'wp1x2'),
+        (4096, 'gluon_mm'),
+        (5120, 'wp2x1'),
+        (6144, 'wp1x2'),
+        (7168, 'wp1x2'),
+        (8192, 'largem'),
+    ),
+    (7168, 768): (
+        (384, None),
+        (448, None),
+        (512, None),
+        (640, None),
+        (768, None),
+        (896, None),
+        (1024, 'wp2x1'),
+        (1280, None),
+        (1536, None),
+        (1792, None),
+        (2048, None),
+        (2560, None),
+        (3072, None),
+        (3584, None),
+        (4096, None),
+        (5120, None),
+        (6144, None),
+        (7168, None),
+        (8192, None),
+    ),
+    (7168, 4224): (
+        (384, None),
+        (448, None),
+        (512, None),
+        (640, None),
+        (768, None),
+        (896, None),
+        (1024, 'wp2x1'),
+        (1280, None),
+        (1536, None),
+        (1792, None),
+        (2048, None),
+        (2560, None),
+        (3072, None),
+        (3584, None),
+        (4096, None),
+        (5120, None),
+        (6144, None),
+        (7168, None),
+        (8192, None),
+    ),
+    (8448, 7168): (
+        (384, 'largem'),
+        (448, 'largem'),
+        (512, None),
+        (640, None),
+        (768, None),
+        (896, None),
+        (1024, None),
+        (1280, None),
+        (1536, None),
+        (1792, None),
+        (2048, None),
+        (2560, None),
+        (3072, None),
+        (3584, None),
+        (4096, None),
+        (5120, None),
+        (6144, 'gluon_mm'),
+        (7168, 'gluon_mm'),
+        (8192, 'gluon_mm'),
+    ),
+}
 
 
 def use_gluon_largem_gfx1250(m: int, k: int, n: int) -> bool:
@@ -3597,6 +3882,147 @@ def _wmma_tdm_dense_largem_warp_pipeline_kernel(
     gl.amd.cdna5.tdm.async_wait(0)
 
 
+def _prefill_tiles(m: int, k: int, n: int) -> str | None:
+    """Return the ``_PREFILL_TILES`` kernel for an ``[m, k] x [n, k]`` GEMM, or None."""
+    entries = _PREFILL_TILES.get((n, k))
+    if entries is None or m < _PREFILL_MIN_M:
+        return None
+    if (k, n) in _LARGEM_SHAPES:
+        # The entries were measured against the path these rows take without
+        # the table: generic mm() below _LARGEM_MIN_M, the large-M kernels from
+        # it. Keep to entries on the same side.
+        side = [e for e in entries if (e[0] >= _LARGEM_MIN_M) == (m >= _LARGEM_MIN_M)]
+        entries = side or entries
+    return min(entries, key=lambda e: abs(math.log(e[0] / m)))[1]
+
+
+def use_gluon_prefill_tiles_gfx1250(m: int, k: int, n: int) -> bool:
+    """Return whether ``_PREFILL_TILES`` picks a kernel for this K3.1 projection."""
+    return _prefill_tiles(m, k, n) is not None
+
+
+def _launch_prefill_tiles(
+    A: torch.Tensor, B: torch.Tensor, out: torch.Tensor, kernel: str
+) -> None:
+    """Launch a ``_PREFILL_TILES`` kernel on contiguous BF16 operands."""
+    m, k = A.shape
+    n = B.shape[0]
+    if kernel == "gluon_mm":
+        _launch_mm_a16w16(A, B, out)
+    elif kernel == "largem":
+        _launch_largem(A, B, out)
+    elif kernel.startswith("wp"):
+        cta_m, cta_n = (int(v) for v in kernel[2:].split("x"))
+        # Ragged edges are clipped by the TDM descriptors; whole clusters past
+        # the edge still run the loop so every cluster barrier completes.
+        grid = triton.cdiv(m, 256 * cta_m) * triton.cdiv(n, 256 * cta_n)
+        _wmma_tdm_dense_largem_warp_pipeline_kernel[(grid,)](
+            A,
+            B,
+            out,
+            A.stride(0),
+            B.stride(0),
+            out.stride(0),
+            m,
+            n,
+            k,
+            CTA_M=cta_m,
+            CTA_N=cta_n,
+            BLOCK_K=_LARGEM_BLOCK_K,
+            GROUP_M=_LARGEM_WARP_PIPELINE_GROUP_M,
+            NUM_XCDS=_LARGEM_NUM_XCDS,
+            num_warps=8,
+            waves_per_eu=2,
+            num_ctas=cta_m * cta_n,
+        )
+    elif kernel.startswith("dn128x"):
+        block_n = int(kernel[6:].split("w")[0])
+        warps = kernel.split("w")[1].split("p")[0]
+        buffers = int(kernel.split("b")[-1])
+        _launch_wmma_tdm_dense_tiles(
+            A,
+            B,
+            out,
+            block_m=128,
+            block_n=block_n,
+            block_k=128,
+            warp_bases={"4": _WARP_BASES_4, "8": _WARP_BASES_8}[warps],
+            split_k=1,
+            num_buffers=buffers,
+            num_xcds=_LARGEM_NUM_XCDS,
+            partitioned=True,
+        )
+    elif kernel == "lt128x128w4g8b2":
+        grid = triton.cdiv(m, 128) * triton.cdiv(n, 128)
+        _wmma_tdm_dense_largem_kernel[(grid,)](
+            A,
+            B,
+            out,
+            A.stride(0),
+            A.stride(1),
+            B.stride(0),
+            B.stride(1),
+            out.stride(0),
+            out.stride(1),
+            m,
+            n,
+            k,
+            BLOCK_M=128,
+            BLOCK_N=128,
+            BLOCK_K=128,
+            GROUP_M=8,
+            NUM_BUFFERS=2,
+            WARP_BASES=_WARP_BASES_4,
+            num_warps=4,
+            num_stages=1,
+        )
+    else:
+        raise ValueError(f"unknown prefill kernel {kernel!r}")
+
+
+def gluon_mm_a16w16_prefill_gfx1250(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run a K3.1 BF16 projection on its ``_PREFILL_TILES`` kernel.
+
+    Requires ``use_gluon_prefill_tiles_gfx1250``, contiguous GPU BF16
+    ``A [M, K]`` and ``B [N, K]``, and a contiguous BF16 ``out`` when given.
+    """
+    if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
+        raise ValueError("gfx1250 prefill projection expects A [M,K], B [N,K]")
+    m, k = map(int, A.shape)
+    n = int(B.shape[0])
+    kernel = _prefill_tiles(m, k, n)
+    if kernel is None:
+        raise ValueError(f"no gfx1250 prefill kernel for M={m} N={n} K={k}")
+    if (
+        A.dtype != torch.bfloat16
+        or B.dtype != torch.bfloat16
+        or not A.is_cuda
+        or A.device != B.device
+        or not A.is_contiguous()
+        or not B.is_contiguous()
+    ):
+        raise ValueError("gfx1250 prefill projection requires contiguous GPU BF16 inputs")
+    if out is None:
+        out = A.new_empty((m, n))
+    elif (
+        out.shape != (m, n)
+        or out.dtype != A.dtype
+        or out.device != A.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "gfx1250 prefill output must be contiguous BF16 with shape "
+            f"{(m, n)} on {A.device}"
+        )
+    _launch_prefill_tiles(A, B, out, kernel)
+    return out
+
+
 def gluon_mm_a16w16_largem_gfx1250(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -3651,6 +4077,10 @@ def gluon_mm_a16w16_largem_gfx1250(
             "gfx1250 large-M output must be contiguous BF16 with shape "
             f"{(m, n)} on {A.device}"
         )
+    kernel = _prefill_tiles(m, k, n)
+    if kernel is not None:
+        _launch_prefill_tiles(A, B, out, kernel)
+        return out
     tiles = _mm_a16w16_tiles(m, n, k) if k >= _LARGEM_DENSE_MIN_K else None
     if tiles is None:
         _launch_largem(A, B, out)
@@ -4059,10 +4489,18 @@ def gluon_mm_a16w16_gfx1250(
             f"out must be GPU {out_dtype} ({m}, {n}) with unit column stride"
         )
 
+    _launch_mm_a16w16(A, B, out)
+    return out
+
+
+def _launch_mm_a16w16(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
+    """gluon_mm_a16w16_gfx1250's kernel choice for validated operands."""
+    m, k = A.shape
+    n = B.shape[0]
     tiles = _mm_a16w16_wide_tiles(m, n) or _mm_a16w16_tiles(m, n, k)
     if tiles is None:
         _launch_largem(A, B, out)
-        return out
+        return
     block_m, block_n, block_k, num_buffers, warp_bases, split_k = tiles
     _launch_wmma_tdm_dense_tiles(
         A,
@@ -4075,7 +4513,6 @@ def gluon_mm_a16w16_gfx1250(
         warp_bases=warp_bases,
         split_k=split_k,
     )
-    return out
 
 
 def _mm_a16w16_fp8_tiles(
@@ -4200,6 +4637,8 @@ def gluon_grouped_mm_a16w16_gfx1250(
 
 
 __all__ = [
+    "gluon_mm_a16w16_prefill_gfx1250",
+    "use_gluon_prefill_tiles_gfx1250",
     "use_gluon_largem_gfx1250",
     "use_gluon_mla_qkv_gate_packed_gfx1250",
     "use_gluon_mm_a16w16_gfx1250",

@@ -85,6 +85,8 @@ def test_largem_narrow_output_runs_dense_tiles(monkeypatch, m, n, k):
 
 
 def test_largem_short_k_keeps_largem_tiles(monkeypatch):
+    # The rule under the measured prefill table.
+    monkeypatch.setattr(mm_mod, "_PREFILL_TILES", {})
     launches = []
     launch = mm_mod._launch_largem
     monkeypatch.setattr(
@@ -136,6 +138,7 @@ def test_largem_past_one_dense_wave_keeps_largem_tiles(monkeypatch):
             return kernel[grid]
 
     m, n, k = 1024, 7168, 768
+    monkeypatch.setattr(mm_mod, "_PREFILL_TILES", {})
     assert mm_mod._largem_warp_pipeline_cluster(m, n) is None
     monkeypatch.setattr(mm_mod, "_wmma_tdm_dense_largem_kernel", Recorder())
     torch.manual_seed(m + n + k)
@@ -338,3 +341,42 @@ def test_largem_warp_pipeline_fp32_output_row_strided_a():
     assert actual.dtype == torch.float32
     expected = a.double() @ b.double().T
     torch.testing.assert_close(actual.double(), expected, atol=2e-4, rtol=2e-4)
+
+
+def test_prefill_tiles_lookup_rules(monkeypatch):
+    table = {
+        (6288, 7168): ((384, "dn128x64w8p1b4"), (512, None), (1024, "wp2x1")),
+        (100, 7168): ((512, "largem"),),
+    }
+    monkeypatch.setattr(mm_mod, "_PREFILL_TILES", table)
+    # Below the table's first rows, and for weights it does not list: no kernel.
+    assert mm_mod._prefill_tiles(383, 7168, 6288) is None
+    assert mm_mod._prefill_tiles(1024, 7168, 4096) is None
+    # The nearest measured row count in log scale; None keeps the old path.
+    assert mm_mod._prefill_tiles(800, 7168, 6288) == "wp2x1"
+    assert mm_mod._prefill_tiles(560, 7168, 6288) is None
+    # 6288 x 7168 is a large-M shape: under _LARGEM_MIN_M rows only the
+    # entries measured there count, from it only the others.
+    assert mm_mod._prefill_tiles(511, 7168, 6288) == "dn128x64w8p1b4"
+    assert mm_mod._prefill_tiles(512, 7168, 6288) is None
+    assert mm_mod._prefill_tiles(400, 7168, 100) == "largem"
+
+
+def test_prefill_tiles_kernels_match_reference():
+    """Every kernel the table names, on a row count where it is chosen."""
+    seen = {}
+    for (n, k), entries in mm_mod._PREFILL_TILES.items():
+        for m, kernel in entries:
+            if kernel is not None and kernel not in seen:
+                seen[kernel] = (m - 7, n, k)  # off the measured row count
+    assert seen
+    for kernel, (m, n, k) in sorted(seen.items()):
+        torch.manual_seed(m + n + k)
+        a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+        out = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+        mm_mod._launch_prefill_tiles(a, b, out, kernel)
+        torch.testing.assert_close(
+            out.float(), (a.float() @ b.float().T), atol=2e-2, rtol=2e-2,
+            msg=lambda s: f"{kernel} at {m}x{n}x{k}: {s}",
+        )
