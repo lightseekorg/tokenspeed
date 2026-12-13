@@ -1342,6 +1342,20 @@ def prepare_v41_all_reduce_buffers(
     return prepared
 
 
+def _v41_shared_takes_fp8(ffn: DeepseekV4MoE) -> bool:
+    """Whether the FFN's shared expert reads producer-quantized FP8 rows.
+
+    The producer writes the group-32 codes (``_v41_hc_input_fp8``) on CDNA4.
+    """
+    shared = ffn.shared_experts
+    return (
+        shared is not None
+        and not ffn.owns_ep_communication
+        and current_platform().is_cdna4
+        and isinstance(shared.gate_up_proj.quant_method, _ReferenceFp8LinearMethod)
+    )
+
+
 def _v41_hc_input_fp8(
     x: torch.Tensor, pre: torch.Tensor, norm: RMSNorm
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -4317,6 +4331,12 @@ class DeepseekV41DecoderLayer(nn.Module):
             fp8_staging=ffn_staging,
             routed_out=routed_out,
         )
+        shared_quantized = None
+        if x is None and _v41_shared_takes_fp8(self.ffn):
+            # The shared expert's gate/up reads the input's group-32 codes.
+            x, codes, scales = _v41_hc_input_fp8(residual, attn_pre, self.ffn_norm)
+            if codes is not None:
+                shared_quantized = (codes, scales)
         if x is None:
             x = _v41_hc_input(residual, attn_pre, self.ffn_norm)
         ffn_overlap = (
@@ -4373,6 +4393,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 staging=None if ffn_quantized is None else ffn_staging,
                 x_quantized=ffn_quantized if routed_out is not None else None,
                 gate_rows=gate_rows,
+                shared_quantized=shared_quantized,
             )
             ffn_pre, post, comb = ffn_mixes
             if ffn_overlap:
@@ -4797,12 +4818,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         staging: MegaMoEStagingBuffers | None,
         x_quantized=None,
         gate_rows=None,
+        shared_quantized=None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """MoE output after its communication.
 
         With defer_reduce, the pending plain all-reduce over the MoE TPxEP
         group is left to the caller; admission guarantees one is required.
         ``staging`` holds the MegaMoE inputs MegaMHC already wrote for ``x``.
+        ``shared_quantized`` holds the shared expert's FP8 input rows of ``x``.
 
         Returns:
             The MoE output. With a deferred reduction that fuses into the HC
@@ -4851,14 +4874,30 @@ class DeepseekV41DecoderLayer(nn.Module):
             # Keep the gathered mask: another DP rank may contribute image rows.
             image_mask = packed[:, width].bool()
         else:
+            local = x
             x = self.comm_manager.pre_mlp_comm(x, ctx)
+            if x is not local:
+                # The codes describe the local rows only.
+                shared_quantized = None
+        if gather_mask:
+            shared_quantized = None
         total, maximum = self.comm_manager.get_num_tokens(ctx)
         all_reduced = self.comm_manager.moe_output_all_reduced(ctx)
         if defer_reduce and all_reduced and defers_all_reduce_to_mhc_post():
             # The deferred fused reduction reads the routed and shared outputs
             # from ordinary memory and adds them itself (V41HCPost.addend).
             # Expert-owned communication (MegaMoE) returned above.
-            return self.ffn.forward_normal_split(x, image_mask, total, maximum)
+            return self.ffn.forward_normal_split(
+                x,
+                image_mask,
+                total,
+                maximum,
+                **(
+                    {"shared_x_quantized": shared_quantized}
+                    if shared_quantized is not None
+                    else {}
+                ),
+            )
         target = None
         if x.shape[0] and all_reduced:
             # The routed + shared sum lands where the all-reduce reads it.
@@ -4866,7 +4905,18 @@ class DeepseekV41DecoderLayer(nn.Module):
                 tuple(x.shape), x, self.comm_manager.mapping.moe.tp_ep_group
             )
         x = self.ffn(
-            x, image_mask, total, maximum, ctx=None, comm_manager=None, out=target
+            x,
+            image_mask,
+            total,
+            maximum,
+            ctx=None,
+            comm_manager=None,
+            out=target,
+            **(
+                {"shared_x_quantized": shared_quantized}
+                if shared_quantized is not None
+                else {}
+            ),
         )
         if defer_reduce and all_reduced:
             return x

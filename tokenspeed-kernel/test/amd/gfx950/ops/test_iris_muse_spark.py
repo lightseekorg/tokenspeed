@@ -3656,6 +3656,7 @@ def _muse_intermediate_exchange_worker(rank, world_size, device):
             use_minimum_route_chunks=False,
             runtime_rows=False,
             deterministic_order=True,
+            single_chunk=False,
         )
         routes = MXFP4SortedRoutes(
             sorted_ids,
