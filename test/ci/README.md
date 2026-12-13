@@ -121,6 +121,15 @@ and the small CPU tensor ops that runtime tests build fixtures and checkpoints
 from spend most of their time waking those threads, more so when files run side
 by side on a busy host.
 
+The Ergo accuracy tasks evaluate all 1,319 questions in the GSM8K test split
+using four examples, greedy non-thinking generation, and a 1,024-token output
+limit. Both MXFP4 tasks run by manual dispatch on eight B200s. For BF16, Slurm
+Dispatch runs the target with or without DSpark on four nodes with four GB200
+GPUs each. Select the
+`slurm` trigger and the `slurm-gb200-4node-4gpu` runner. Each task saves the
+predictions, per-question reviews, and score under
+`.ci-artifacts/published/evalscope-results`.
+
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with
 attention TP2, attention DP2, and MoE EP4. DeepEP `auto` mode exercises its
 normal path during prefill and low-latency path during decode, and the task
@@ -581,7 +590,7 @@ smoke test. For a meaningful manual comparison, use `K8s Dispatch`: selecting a
 pull request uses its target and head revisions, while selecting a commit
 compares it with the latest `main`. Both revisions always execute serially in one task allocation.
 
-The task requests the ci-infra-managed `amd-mi355-1gpu` runner pool and
+The task requests the `amd-mi355-1gpu` runner pool and
 exposes logical device 0. Each allocation must provide one `gfx950` GPU,
 working ROCm device permissions, Git, Bash, Python virtual-environment support,
 sufficient temporary storage, and access to the configured package indexes. The normal AMD

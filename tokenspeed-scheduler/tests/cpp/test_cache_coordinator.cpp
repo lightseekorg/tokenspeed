@@ -1742,8 +1742,11 @@ TEST(CacheCoordinatorAdmissionTest, AReleasedCheckpointCanLeaveWithItsCanonicalP
         LoneRequestAdmission lone{coordinator};
         const std::vector<std::string> hashes = ContentHashes({{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}});
         const auto prefix = std::span<const std::string>(hashes).first(2);
+        // A plain copy: the analyzer cannot follow a lambda's capture of a
+        // structured binding.
+        const bool evict = allow_block_eviction;
         const auto admit = [&](std::vector<GroupDemand>& demands, const RequestProgress& progress) {
-            if (allow_block_eviction) {
+            if (evict) {
                 return lone.Admit(coordinator.Prober().ProbePrefix({}), demands, progress,
                                   /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
                                   /*session_id=*/{}, /*cache_group_id=*/{});
