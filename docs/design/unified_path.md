@@ -1444,8 +1444,10 @@ the verify width. The target's model config supplies the context when
 `--max-model-len` is omitted. For DeepSeek YaRN, the draft can cover up to the
 native table size (`ceil(original_max_position_embeddings * factor)`)
 regardless of its declared `max_position_embeddings`. Startup fails if the
-resolved target context exceeds that capacity. Other DFlash drafts use their
-declared context.
+resolved target context exceeds that capacity. With default RoPE, DFlash and
+DSpark keep the declared table and extend it when the target's context plus
+speculative lookahead reaches past its last row. The additional rows use the
+same frequencies and allow a final block to finish at the advertised limit.
 
 ### Sampling positions are independent of the KV frontier
 
@@ -2152,6 +2154,11 @@ A drafter sharing a target head constructs its head and logits processor from
 `mapping.lm_head`, just like the target. Attention TP is a separate layout:
 under attention DP the head is normally replicated even when attention uses
 multiple ranks. The factory checks the two logits layouts before binding.
+
+DFlash and DSpark cast shared target embeddings to the draft decoder's
+precision before the first layer. A caller-supplied residual must match
+these hidden states in shape, dtype and device. When the caller omits the
+residual, the draft clears its own buffer in the same precision.
 
 DFlash and DSpark retain the target's head shards across attention-DP ranks.
 Their shared head projection gathers the group's request rows; greedy

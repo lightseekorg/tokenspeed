@@ -21,6 +21,8 @@ The SMG gateway validates parser names. Use the values accepted by the bundled `
 
 When you specify neither parser and the model family has no parser defaults, `ts serve` passes `--reasoning-parser passthrough` to the gateway. If the model's `tokenizer_config.json` declares a `response_template` and you have not supplied another `--tokenizer`, `ts serve` instead passes `--parser symphony`, `--reasoning-parser hf`, and `--tool-call-parser hf`. The bundled `tokenspeed-smg` gateway then selects both parsers from that template. Any parser option that you name keeps its existing behavior.
 
+For `Amazon-FMR/Ergo` and `Amazon-FMR/Ergo-bf16`, `ts serve` selects Symphony's `ergo` table for both parsers and enables `xgrammar` for structured output. The checkpoint's chat template opens a thought with `<ctrl1>` and closes it with `<ctrl2>`. Setting `chat_template_kwargs.enable_thinking` to `false` closes the thought in the prompt, so the response begins with the answer. The gateway reads each `<ctrl3>…<ctrl4>` block as a tool call.
+
 ## Thinking budget
 
 ### Requirements
