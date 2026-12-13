@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v2
 
-      - name: Detect scheduler C++ changes
+      - name: Classify changed files
         id: scheduler_cpp_changes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
           changed_files="$RUNNER_TEMP/tokenspeed-lint-changed-files.txt"
           scheduler_cpp_files='^tokenspeed-scheduler/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$'
-          scheduler_cpp_config='^(tokenspeed-scheduler/(\.clang-(format|tidy)|(.*/)?CMakeLists\.txt|.*\.cmake)|\.github/workflows/lint\.yml)$'
+          scheduler_cpp_config='^(tokenspeed-scheduler/(\.clang-(format|tidy)|(.*/)?CMakeLists\.txt|.*\.cmake)|\.pre-commit-config\.yaml|\.github/workflows/lint\.yml)$'
           engine_files='^(tokenspeed-engine/|\.pre-commit-config\.yaml$|\.github/workflows/lint\.yml$)'
 
           list_changed_files() {
