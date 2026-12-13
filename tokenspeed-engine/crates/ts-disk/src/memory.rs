@@ -29,6 +29,11 @@ use std::{
 };
 
 /// The system page size, a power of two.
+///
+/// # Panics
+///
+/// If `sysconf(_SC_PAGESIZE)` fails or reports a size that is not a power of
+/// two.
 pub(crate) fn page_size() -> usize {
     // SAFETY: sysconf takes a constant and does not dereference a pointer.
     let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
