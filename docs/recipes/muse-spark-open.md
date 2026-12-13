@@ -142,6 +142,15 @@ runs with TP4, and `--moe-tp-size 1 --ep-size 4` partitions the routed experts
 across the four GPUs instead of sharding every expert over its intermediate
 dimension as the eight-GPU launch does. It keeps the DFlash2 draft, the
 rejection-sampling verification, and the FP8 KV cache of the eight-GPU launch.
+### Why EP4 on four GPUs
+With `--moe-tp-size 1 --ep-size 4`, each token goes only to the ranks that hold
+its eight experts. The launch therefore does not run the per-route
+reduce-scatter that MoE tensor parallelism uses to combine partial sums over the
+intermediate dimension. On four MI350X GPUs, an ABBA comparison against
+`--moe-tp-size 4 --ep-size 1` showed a shorter time to first token for prompts
+of about 1,000 to 8,000 tokens and a higher per-request decode rate at
+concurrency 16 and above. Concurrency 1 was about 2% slower per request. Check
+both on your own workload.
 ### EP4 prefill graph and context length
 Unlike the eight-GPU launch, this one does not pass `--disable-prefill-graph`,
 so the prefill graph captures padded prefill buckets. On four MI350X GPUs with
