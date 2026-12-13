@@ -1462,10 +1462,13 @@ The loop's part:
   that round plans. An idle rank's loop still runs a round about every
   10 ms (its wait for a request), so it reads a failed ping within about
   that time.
-* *Ops.* Each plan's shared L2 ops (write, release, touch) go to the
-  client when the plan is dispatched, next to the L3 submit; the client
-  carries them out on its own threads. A plan that carries shared L2 ops
-  only is not handed to the data plane.
+* *Ops.* After `advance_tail_feedback` applies forward and PD results,
+  it dispatches early writes from finished requests. The scheduler pinned
+  those requests' own completed Device blocks before deduplication, so
+  unrelated forwards can keep running. The next plan carries any early
+  writes the runtime did not take, along with ordinary writes, releases
+  and touches. The client executes these operations on its own threads.
+  A plan carrying only shared L2 operations skips the data plane.
 
 A hit's load is not the loop's: it is a load-back of the plan, which the
 forward thread hands to the client's loader before it puts the load's waits

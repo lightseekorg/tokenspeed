@@ -196,23 +196,27 @@ pool* entry of `event-loop.md`.
   releases the tickets left without an entry: an entry nothing
   holds stays while a later one of its ticket is held, and the owner keeps
   the ticket's pages pinned meanwhile.
-- *Writes.* Publications are written to the pool from the write-through
-  store queue (`TierTransferManager::StartSharedL2Writes`): at most
-  `max_writes_in_flight` writes of `max_keys_per_write` blocks are in
-  flight, and only those pin their Device sources, until the runtime reports
-  each one done; the rest wait as keys. A plan starts them after its
-  admissions; a request's finish starts them too, before its pages are
-  released, so that the next plan's admissions cannot evict the pages those
-  writes read, and the next plan carries those writes, even one that runs no
-  forward. Because the rank's Host tier is only a short-lived proxy of active
+- *Writes.* When a request finishes and all its forwards have landed,
+  the scheduler pins its Device blocks before cache deduplication. The
+  Device index may point to a block another forward is still writing.
+  `StartEarlySharedL2Writes` selects queued keys backed by these pins in
+  one pass. The runtime can submit those writes immediately.
+  `StartSharedL2Writes` takes keys from the front of the same queue for
+  the next plan. The client holds these writes until the forwards in
+  flight when the plan was built have committed. Both paths skip
+  duplicates and ended sessions and share the limits of
+  `max_writes_in_flight` writes and `max_keys_per_write` blocks per write.
+  Each started write holds its Device blocks until acknowledgement.
+  Remaining candidates wait as keys.
+  Because the rank's Host tier is only a short-lived proxy of active
   lookups, finish skips leading prefix pages confirmed in the pool at
   admission or freshly queued by contiguous streaming publications
   (`CacheProgress::shared_l2_covered_prefix_pages`) and queues only the
   remaining full pages, any published tail, and any newly published
-  page-aligned State checkpoint on an already-covered boundary. A write carries each State
-  checkpoint among its blocks (its tokens, page hashes and tail), which the
-  owner's checkpoint retention ranks by. The runtime relays the plan's shared L2 ops (write, release,
-  touch) to its pool client and none blocks it.
+  page-aligned State checkpoint on an already-covered boundary. Each write
+  carries the tokens, page hashes and tail of its State checkpoints for the
+  owner's retention policy. The runtime submits writes, releases and
+  touches to its pool client without blocking.
 
 A first admission with no free request-pool row skips prefix matching; with
 prefix caching, the prompt was hashed when it was submitted. This is a slot

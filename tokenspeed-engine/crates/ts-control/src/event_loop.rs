@@ -1469,7 +1469,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .advance(events)
             .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
         events.clear();
+        self.dispatch_early_shared_l2_writes()?;
         Ok(true)
+    }
+
+    fn dispatch_early_shared_l2_writes(&mut self) -> Result<(), LoopError> {
+        let Some(shared_l2) = self.shared_l2.as_mut() else {
+            return Ok(());
+        };
+        let Some(plan) = self.scheduler.take_early_shared_l2_writes() else {
+            return Ok(());
+        };
+        // The scheduler pinned the finished request's own blocks before
+        // deduplication. No in-flight forward can still be writing them.
+        shared_l2.dispatch(&plan, 0)?;
+        Ok(())
     }
 
     fn publish_progress(

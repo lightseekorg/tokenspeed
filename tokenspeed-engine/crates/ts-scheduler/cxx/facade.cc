@@ -380,6 +380,14 @@ std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Sched
             .allow_prefill = allow_prefill, .apply_prefill_watermark = apply_prefill_watermark}));
 }
 
+std::unique_ptr<tokenspeed::ExecutionPlan> take_early_shared_l2_writes(tokenspeed::Scheduler& scheduler) {
+    auto writes = scheduler.TakeEarlySharedL2Writes();
+    if (writes.empty()) return nullptr;
+    auto plan = std::make_unique<tokenspeed::ExecutionPlan>();
+    for (auto& write : writes) plan->With(tokenspeed::CacheOperation{std::move(write)});
+    return plan;
+}
+
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events) {
     tokenspeed::ExecutionEvent execution_event;
     {

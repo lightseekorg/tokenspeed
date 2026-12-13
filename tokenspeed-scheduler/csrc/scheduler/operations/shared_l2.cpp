@@ -20,13 +20,40 @@
 
 #include "scheduler/scheduler.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
+#include <utility>
 #include <vector>
+
+#include "utils.h"
 
 namespace tokenspeed {
 
+Scheduler::SharedL2WriteSources Scheduler::prepareSharedL2Writes(const Request& request,
+                                                                 const fsm::CacheProgress& progress,
+                                                                 const RequestProgress& completed) const {
+    if (!shared_l2_proxy_) return {};
+
+    // Skip prefix pages confirmed by the pool lookup or already queued by earlier chunks.
+    const std::int32_t first_store_page = progress.shared_l2_covered_prefix_pages;
+    _assert(first_store_page >= 0 && static_cast<std::size_t>(first_store_page) <= progress.prefix_hashes.size(),
+            "shared L2 covered prefix pages out of range for published prefix hashes");
+    SharedL2WriteSources sources{.first_store_page = first_store_page};
+    if (completed.completed_pages) {
+        // Pin this request's blocks before deduplication can select a block still being written.
+        sources.pinned_sources =
+            coordinator_.PinCompletedBlocksForStore(request.BlockTablesRef(), completed, first_store_page);
+    }
+    return sources;
+}
+
 void Scheduler::handleEvent(const cache::SharedL2WriteDone& event) {
     tier_transfers_.CompleteSharedL2Write(event);
+}
+
+std::vector<SharedL2WriteOperation> Scheduler::TakeEarlySharedL2Writes() {
+    return std::exchange(early_shared_l2_writes_, {});
 }
 
 std::vector<SharedL2Lookup> Scheduler::StartSharedL2Lookups() {

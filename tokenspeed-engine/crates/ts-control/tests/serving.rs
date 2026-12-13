@@ -12104,12 +12104,14 @@ fn a_failed_pool_write_stops_the_engine() {
         script,
         no_reaction,
     );
-    // The write of the pages the prompt published failed: the poll that
-    // reports it ends serving, and the write is not dropped.
+    // The next poll reports the first failed write, even if the request
+    // has already submitted its final partial page.
     let error = rank.outcome.unwrap_err();
-    let [.., PoolEvent::Wrote {
+    let Some(PoolEvent::Wrote {
         op_id, blocks: 4, ..
-    }] = &log[..]
+    }) = log
+        .iter()
+        .find(|event| matches!(event, PoolEvent::Wrote { .. }))
     else {
         panic!("{log:?}");
     };
@@ -12356,6 +12358,33 @@ fn a_pool_command_planned_while_paused_reaches_the_client() {
     // The frozen round's release reached the client: the engine never
     // resumed.
     assert!(log.contains(&PoolEvent::Released(1)), "{log:?}");
+}
+
+#[test]
+fn a_finished_request_writes_its_tail_before_an_unrelated_forward_commits() {
+    // At depth one, the second forward is in flight when the first commits.
+    // The writer has just one partial page and finishes with its first token.
+    let mut script: Script = vec![Vec::new(); 16];
+    script[0] = vec![add("writer", 1, 9, 1)];
+    script[1] = vec![add("unrelated", 5000, 43, 6)];
+    let (rank, log) = run_with_pool(FakePool::default(), 1, script, no_reaction);
+
+    let first_write = log
+        .iter()
+        .find(|event| matches!(event, PoolEvent::Wrote { .. }));
+    assert!(
+        matches!(
+            first_write,
+            Some(PoolEvent::Wrote {
+                blocks: 1,
+                commits: 1,
+                ..
+            })
+        ),
+        "{log:?}"
+    );
+    assert_scripted_tokens(&rank, "writer", 1);
+    assert_scripted_tokens(&rank, "unrelated", 6);
 }
 
 #[test]

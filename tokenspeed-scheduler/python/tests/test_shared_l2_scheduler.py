@@ -278,6 +278,36 @@ def test_a_waiting_prompt_is_admitted_only_after_its_lookup():
     assert not reader_rt.lookups
 
 
+def test_early_writes_publish_before_the_next_plan():
+    pool = owner()
+    writer, reader = scheduler(), scheduler()
+    writer_rt, reader_rt = Runtime(pool, 1), Runtime(pool, 2)
+    prompt = list(range(9))
+    spec = _spec("parent", prompt)
+    spec.max_new_tokens = 1
+    writer.submit_requests([spec])
+    [parent] = list(writer_rt.plan(writer).forward)
+    assert list(parent.request_ids) == ["parent"]
+
+    # Finish alone cannot release a write while the forward is still running.
+    _finish(writer, "parent")
+    assert not writer.take_early_shared_l2_writes()
+    _advance(writer, "parent", [1000])
+    early_writes = writer.take_early_shared_l2_writes()
+    assert early_writes
+    assert not writer.take_early_shared_l2_writes()
+    for op in early_writes:
+        writer_rt.write(op)
+        writer.advance(_event_write_done(op.op_id))
+
+    batch = prefill(reader, reader_rt, "child", prompt + [50, 51])
+    assert list(batch.extend_prefix_lens) == [len(prompt)]
+
+    # The next plan must not resend writes the runtime already took.
+    writer_rt.plan(writer)
+    assert _written_keys(early_writes).isdisjoint(_written_keys(writer_rt.writes))
+
+
 def test_the_pool_pins_a_hit_until_its_load_completes():
     pool = owner()
     writer, reader = scheduler(), scheduler()

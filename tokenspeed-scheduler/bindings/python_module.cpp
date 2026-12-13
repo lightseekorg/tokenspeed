@@ -1060,6 +1060,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             },
             nb::call_guard<nb::gil_scoped_release>())
         .def("advance", &tokenspeed::Scheduler::Advance, nb::arg("event"))
+        .def("take_early_shared_l2_writes", &tokenspeed::Scheduler::TakeEarlySharedL2Writes)
         .def("start_shared_l2_lookups",
              // [(request_id, prefix_hashes, tokens, max_tokens)].
              [](tokenspeed::Scheduler& s) {
