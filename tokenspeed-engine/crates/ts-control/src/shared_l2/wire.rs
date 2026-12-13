@@ -143,8 +143,10 @@ fn decode_tokens(decoder: &mut Decoder<'_>) -> ts_wire::Result<Vec<i32>> {
         ));
     }
     Ok(bytes
-        .chunks_exact(size_of::<i32>())
-        .map(|token| i32::from_ne_bytes(token.try_into().expect("a chunk of four bytes")))
+        .as_chunks::<{ size_of::<i32>() }>()
+        .0
+        .iter()
+        .map(|token| i32::from_ne_bytes(*token))
         .collect())
 }
 

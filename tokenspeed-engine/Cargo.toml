@@ -21,7 +21,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/lightseekorg/tokenspeed"
-rust-version = "1.85"
+rust-version = "1.92"
 readme = "README.md"
 
 [workspace.dependencies]

@@ -1555,7 +1555,7 @@ impl Ring {
                         Err(copy_error)
                     } else if matches!(short, ShortReadProbe::Short { eof: false, .. })
                         && done.len > 0
-                        && done.len % ALIGNMENT == 0
+                        && done.len.is_multiple_of(ALIGNMENT)
                     {
                         // O_DIRECT can resume after aligned progress when not at EOF.
                         inflight.done += done.len;
@@ -2270,7 +2270,9 @@ impl Ring {
                     }
                     Err(IoError::Short {
                         done, eof: false, ..
-                    }) if done > inflight.done && (done - inflight.done) % ALIGNMENT == 0 => {
+                    }) if done > inflight.done
+                        && (done - inflight.done).is_multiple_of(ALIGNMENT) =>
+                    {
                         // O_DIRECT can resume after aligned progress when not at EOF.
                         inflight.done = done;
                         inflight.retries = 0;
@@ -6106,7 +6108,12 @@ mod tests {
             total_bytes,
         );
         let mut expected = vec![0u8; total_bytes];
-        for (block_idx, block) in expected.chunks_exact_mut(ALIGNMENT).enumerate() {
+        for (block_idx, block) in expected
+            .as_chunks_mut::<ALIGNMENT>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             let seed = ((block_idx * 53 + 19) & 0xff) as u8;
             for (i, byte) in block.iter_mut().enumerate() {
                 *byte = seed.wrapping_add((i * 7) as u8);

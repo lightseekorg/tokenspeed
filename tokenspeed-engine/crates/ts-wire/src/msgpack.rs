@@ -168,8 +168,7 @@ impl Encoder {
     /// `u32::MAX`.
     #[inline]
     pub fn write_u64_elements(&mut self, values: &[u64]) {
-        let chunks = values.chunks_exact(8);
-        let rem = chunks.remainder();
+        let (chunks, rem) = values.as_chunks::<8>();
         for chunk in chunks {
             if chunk.iter().all(|&h| h > u64::from(u32::MAX)) {
                 let mut out = [0u8; 72];
@@ -214,8 +213,7 @@ impl Encoder {
     /// `65536..=i32::MAX`) with branch-free 16-element fast paths.
     #[inline]
     pub fn write_i32_elements(&mut self, values: &[i32]) {
-        let chunks = values.chunks_exact(16);
-        let rem = chunks.remainder();
+        let (chunks, rem) = values.as_chunks::<16>();
         for chunk in chunks {
             let mut min_u = u32::MAX;
             let mut max_u = 0u32;
