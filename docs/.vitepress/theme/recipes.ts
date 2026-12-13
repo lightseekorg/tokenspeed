@@ -1490,7 +1490,7 @@ export const recipes: Recipe[] = [
         ],
         verify: readiness,
         notes: [
-          "This launch leaves the prefill graph on (no --disable-prefill-graph). The eight-GPU launch above turns it off.",
+          "This launch leaves the prefill graph on (no --disable-prefill-graph). The 8-GPU configuration turns it off.",
           "Validated on four MI350X GPUs with --max-model-len 32768; the checkpoint's native 1048576-token context was not validated for this layout."
         ]
       },

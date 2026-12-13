@@ -29,7 +29,8 @@ Before you start, complete the following prerequisites:
 
 ## Launch the server
 
-Select your hardware. On MI355X, also select the concurrency of your agentic
+Select your hardware. On MI355X, also select a configuration, 8 GPUs or 4 GPUs.
+The 8-GPU configuration also has an option for the concurrency of your agentic
 workload. The builder prints the launch command and the request that verifies the
 server. Hardware without a command for this model is unavailable.
 
@@ -137,31 +138,45 @@ interval.
 includes the prefill/decode interval. With an older scheduler, leave it at 0.
 
 ## Serve on four MI350X GPUs with MXFP4 and EP4
+
 This launch serves the same AMD Quark MXFP4 checkpoint on four GPUs. Attention
-runs with TP4, and `--moe-tp-size 1 --ep-size 4` partitions the routed experts
-across the four GPUs instead of sharding every expert over its intermediate
-dimension as the eight-GPU launch does. It keeps the DFlash2 draft, the
-rejection-sampling verification, and the FP8 KV cache of the eight-GPU launch.
+runs with TP4, and `--moe-tp-size 1 --ep-size 4` places 64 of the 256 routed
+experts on each GPU with every expert's intermediate dimension kept whole,
+instead of sharding every expert over its intermediate dimension as the
+eight-GPU launch does. It keeps the DFlash2 draft, the rejection-sampling
+verification, and the FP8 KV cache of the eight-GPU launch.
+
 ### Why EP4 on four GPUs
-With `--moe-tp-size 1 --ep-size 4`, each token goes only to the ranks that hold
-its eight experts. The launch therefore does not run the per-route
-reduce-scatter that MoE tensor parallelism uses to combine partial sums over the
-intermediate dimension. On four MI350X GPUs, an ABBA comparison against
-`--moe-tp-size 4 --ep-size 1` showed a shorter time to first token for prompts
-of about 1,000 to 8,000 tokens and a higher per-request decode rate at
-concurrency 16 and above. Concurrency 1 was about 2% slower per request. Check
-both on your own workload.
+
+Muse Spark normalizes each routed expert's output before it sums the eight
+routes of a token. With MoE TP4 and EP1, each GPU holds only a slice of every
+route's intermediate dimension, so the launch must reduce all eight partial
+routes of every token across the GPUs before it can normalize them. With
+`--moe-tp-size 1 --ep-size 4`, each GPU computes complete outputs for the
+routes of its own experts, normalizes and sums them locally, and reduces only
+the one summed vector per token across the four GPUs. Every GPU still handles
+every token; the saving is in the reduction, not in token dispatch.
+
+On four MI350X GPUs, an ABBA comparison against `--moe-tp-size 4 --ep-size 1`
+showed a shorter time to first token for prompts of about 1,000 to 8,000 tokens
+and a higher per-request decode rate at concurrency 16 and above. Concurrency 1
+was about 2% slower per request. Check both on your own workload.
+
 ### EP4 prefill graph and context length
+
 Unlike the eight-GPU launch, this one does not pass `--disable-prefill-graph`,
 so the prefill graph captures padded prefill buckets. On four MI350X GPUs with
 GSM8K requests, leaving it on raised the mean per-request decode rate at
 concurrency 16 to 128 and left concurrency 1 unchanged. Check the effect on
 your own workload before relying on it.
+
 `--max-model-len 32768` is the length the launch was validated at. The
 checkpoint's native 1,048,576-token context was not validated on four GPUs.
+
 `--max-num-seqs 256` suits throughput testing at many concurrent requests. The
 agentic concurrency settings above were chosen for the eight-GPU launch and
 were not validated for this layout.
+
 ## Serve on four B300 GPUs with NVFP4
 
 The NVFP4 checkpoint quantizes the experts of all but the first and last layers
