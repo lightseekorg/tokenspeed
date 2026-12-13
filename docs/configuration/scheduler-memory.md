@@ -7,9 +7,10 @@ Use this reference to size scheduler work, prefix and graph execution, and snaps
 ### Host transparent huge pages
 
 On Linux, the launcher defaults `MIMALLOC_ALLOW_THP=0` for all engine ranks
-when the PMD page size is at least 512 MiB and its effective transparent
-huge page (THP) policy is `always` or `madvise`. This can disable THP for the
-entire rank process and its children. The launcher and system policy are unchanged.
+when the page middle directory (PMD) page size is at least 512 MiB and its
+effective transparent huge page (THP) policy is `always` or `madvise`. This can
+disable THP for the entire rank process and its children. The launcher and
+system policy are unchanged.
 
 The per-size policy takes precedence over the global policy. If only smaller
 THPs are enabled or the policy is unknown, the launcher keeps the allocator

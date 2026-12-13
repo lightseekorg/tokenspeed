@@ -401,7 +401,8 @@ _THP_ROOT = Path("/sys/kernel/mm/transparent_hugepage")
 
 
 def _thp_policy(path: Path) -> str:
-    # Linux brackets the active policy, e.g. "always [madvise] never".
+    """Return the active, bracketed THP policy from a Linux sysfs policy file."""
+    # Example sysfs content: "always [madvise] never".
     (mode,) = re.findall(r"\[(\w+)\]", path.read_text())
     return mode
 

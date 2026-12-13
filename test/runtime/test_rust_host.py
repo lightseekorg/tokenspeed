@@ -878,7 +878,14 @@ def test_spawned_host_inherits_start_context_environment(
 def test_host_thp_policy(
     tmp_path, monkeypatch, role, mib, global_mode, per_size, env, set_default
 ):
+    """Verify the host launcher's transparent huge page (THP) allocator default.
+
+    Covers per-size and global THP policy precedence, malformed or missing
+    sysfs data, rank roles, and explicit environment overrides.
+    """
+
     def parent_options():
+        """Return parent THP allocator overrides, matched case-insensitively."""
         return {
             k: v for k, v in os.environ.items() if k.upper() == "MIMALLOC_ALLOW_THP"
         }
