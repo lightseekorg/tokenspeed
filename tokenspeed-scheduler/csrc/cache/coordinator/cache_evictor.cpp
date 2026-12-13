@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory_resource>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -32,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "cache/coordinator/flat_hash_map.h"
 #include "utils.h"
 #include "cache/coordinator/gds_tiered.h"
 
@@ -359,6 +361,10 @@ void CacheEvictor::EvictTailEntries(const ContentHash& hash, std::int32_t tail_t
 
 std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
     std::deque<EvictedSegment> recorded = std::exchange(evicted_segments_, {});
+    if (recorded.empty()) {
+        return {};
+    }
+    std::pmr::monotonic_buffer_resource scratch;
     // Union-find over the recording order: merged_into[s] leads to the
     // segment s was merged with.
     std::vector<std::size_t> merged_into(recorded.size());
@@ -371,22 +377,21 @@ std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
     };
     // The segment that carries each tree node's KV page. A deeper checkpoint
     // boundary depends on the KV above it, never on a checkpoint above it.
-    std::unordered_map<const BoundaryTree::Node*, std::size_t> segment_with_kv_page;
+    FlatHashMap<const BoundaryTree::Node*, std::size_t> segment_with_kv_page{&scratch};
     // The first segment recording each key. A key evicted again after it was
     // published again is copied once, for both records, so their segments are
     // merged.
-    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> segment_with_key;
+    FlatHashMap<const CacheKey*, std::size_t> segment_with_key{&scratch};
     std::vector<const BoundaryTree::Node*> segment_top_of(recorded.size(), nullptr);
     for (std::size_t s = 0; s < recorded.size(); ++s) {
         for (const EvictedBlock& member : recorded[s].members) {
-            // The record holds the node.
-            const BoundaryTree::Node* node = store_.Boundaries().Find(member.key.content_hash);
+            const BoundaryTree::Node* node = &member.pending.node();
             if (!store_.GroupIsState(member.key.group_id)) {
-                segment_with_kv_page.emplace(node, s);
+                segment_with_kv_page.TryEmplace(node, s);
             }
-            if (const auto [it, inserted] = segment_with_key.try_emplace(member.key, s); !inserted) {
-                if (recorded[it->second].reserved == recorded[s].reserved)
-                    merged_into[root_of(it->second)] = root_of(s);
+            // Pending records for the same key hold the same interned key.
+            if (const auto [first, inserted] = segment_with_key.TryEmplace(&member.pending.key(), s); !inserted) {
+                if (recorded[*first].reserved == recorded[s].reserved) merged_into[root_of(*first)] = root_of(s);
             }
             if (segment_top_of[s] == nullptr || node->boundary_tokens < segment_top_of[s]->boundary_tokens) {
                 segment_top_of[s] = node;
@@ -397,9 +402,8 @@ std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
     // shallowest boundary; every boundary it holds is under that one.
     for (std::size_t s = 0; s < recorded.size(); ++s) {
         for (const BoundaryTree::Node* ancestor = segment_top_of[s]; ancestor != nullptr; ancestor = ancestor->parent) {
-            if (const auto it = segment_with_kv_page.find(ancestor); it != segment_with_kv_page.end()) {
-                if (recorded[it->second].reserved == recorded[s].reserved)
-                    merged_into[root_of(it->second)] = root_of(s);
+            if (const auto* first = segment_with_kv_page.Find(ancestor)) {
+                if (recorded[*first].reserved == recorded[s].reserved) merged_into[root_of(*first)] = root_of(s);
             }
         }
     }
@@ -418,8 +422,12 @@ std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
         EvictedSegment& segment = segments[output_index];
         segment.reserved = recorded[s].reserved;
         segment.newest_access_epoch = std::max(segment.newest_access_epoch, recorded[s].newest_access_epoch);
-        segment.members.insert(segment.members.end(), std::make_move_iterator(recorded[s].members.begin()),
-                               std::make_move_iterator(recorded[s].members.end()));
+        if (segment.members.empty()) {
+            segment.members = std::move(recorded[s].members);
+        } else {
+            segment.members.insert(segment.members.end(), std::make_move_iterator(recorded[s].members.begin()),
+                                   std::make_move_iterator(recorded[s].members.end()));
+        }
     }
     return segments;
 }

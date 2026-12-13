@@ -74,6 +74,7 @@ public:
         explicit operator bool() const noexcept { return static_cast<bool>(node_); }
         // The boundary node the store holds; the store must not be empty.
         BoundaryTree::Node& node() const noexcept { return node_.node(); }
+        const CacheKey& key() const noexcept { return *key_; }
         // Releases the store now and leaves it empty.
         void reset() noexcept;
 
