@@ -193,7 +193,14 @@ def _torch_reference(x, w, topk_weights, topk_ids, swiglu_limit: float = 0.0):
 
 
 def _launch(
-    w, x, topk_weights, topk_ids, do_finalize=True, shared=None, swiglu_limit=0.0
+    w,
+    x,
+    topk_weights,
+    topk_ids,
+    do_finalize=True,
+    shared=None,
+    swiglu_limit=0.0,
+    out=None,
 ):
     return mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
         x,
@@ -207,6 +214,7 @@ def _launch(
         swiglu_limit=swiglu_limit,
         shared=shared,
         prepared=None,
+        out=out,
     )
 
 
@@ -760,6 +768,50 @@ def test_row_strided_activations_match_contiguous() -> None:
         routing_staged=False,
     )
     torch.testing.assert_close(strided, dense, atol=0, rtol=0)
+
+
+# A caller's destination, such as producer-direct all-reduce memory, takes the
+# finalized output in place: 5 rows combine from the decode stages, 1100 from
+# the block stages' column chunks.
+@pytest.mark.parametrize("m", [5, 1100])
+def test_writes_finalized_output_into_destination(m: int) -> None:
+    plan = _plan(None, inter=SHARED_INTER)
+    w = _weights(inter=SHARED_INTER)
+    moe_process_weights(plan, w)
+    x, topk_weights, topk_ids = _routes(m, seed=m)
+    expected = _launch(w, x, topk_weights, topk_ids, shared=_shared_expert(seed=11)[0])
+    assert plan["fuse_shared_expert"](plan, w, *_shared_expert(seed=11)[2])
+    out = torch.full_like(expected, float("nan"))
+
+    actual = moe_apply(
+        plan,
+        x,
+        w,
+        None,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
+        out=out,
+    )
+
+    assert actual is out
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+def test_rejects_an_unfit_destination() -> None:
+    """Only a contiguous BF16 [tokens, hidden] destination of a finalized
+    output is written."""
+    w = _weights()
+    moe_process_weights(_plan(None), w)
+    x, topk_weights, topk_ids = _routes(5)
+    out = torch.empty_like(x)
+    transposed = torch.empty((HIDDEN, 5), device="cuda", dtype=x.dtype).t()
+
+    for bad in (transposed, out[:, :512], out.float()):
+        with pytest.raises(ValueError, match="destination"):
+            _launch(w, x, topk_weights, topk_ids, out=bad)
+    with pytest.raises(ValueError, match="destination"):
+        _launch(w, x, topk_weights, topk_ids, do_finalize=False, out=out)
 
 
 def test_out_of_range_expert_contributes_zero() -> None:
