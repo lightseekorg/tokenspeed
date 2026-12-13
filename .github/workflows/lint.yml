@@ -165,7 +165,7 @@ jobs:
           subprocess.run([sys.executable, "-m", "pip", "install", f"clang-format=={version}"], check=True)
           PY
           sudo apt-get update
-          sudo apt-get install -y clang-tidy cmake g++ ninja-build
+          sudo apt-get install -y clang-tidy cmake g++ libssl-dev ninja-build
           clang-format --version
 
       - name: Configure scheduler compile database
