@@ -114,8 +114,214 @@ def dflash_kv_scatter_npu(
     )
 
 
+def has_dflash_embed_and_init_residual_npu() -> bool:
+    return is_dflash_op_available_npu("npu_dflash_embed_and_init_residual")
+
+
+def has_dflash_scatter_anchor_embed_and_init_residual_npu() -> bool:
+    return is_dflash_op_available_npu("npu_dflash_scatter_anchor_and_init_residual")
+
+
+def has_write_spec_candidates_drafted_npu() -> bool:
+    return is_dflash_op_available_npu("npu_write_spec_candidates_drafted")
+
+
+def has_extract_draft_proposal_hidden_npu() -> bool:
+    return is_dflash_op_available_npu("npu_extract_draft_proposal_hidden")
+
+
+def has_pack_context_taps_npu() -> bool:
+    return is_dflash_op_available_npu("npu_pack_context_taps")
+
+
+def has_mega_post_verify_dflash_prep_npu() -> bool:
+    return is_dflash_op_available_npu("npu_mega_post_verify_dflash_prep")
+
+
+def dflash_embed_and_init_residual_npu(
+    anchor_ids: torch.Tensor,
+    embed_weight: torch.Tensor,
+    mask_embedding_partial: torch.Tensor,
+    embeds_out: torch.Tensor,
+    residual_out: torch.Tensor | None,
+    *,
+    num_embeddings: int,
+    draft_query_width: int,
+    zero_anchor: bool,
+    vocab_start: int = 0,
+    vocab_end: int = -1,
+) -> torch.Tensor:
+    return _require_custom_op("npu_dflash_embed_and_init_residual")(
+        anchor_ids,
+        embed_weight,
+        mask_embedding_partial,
+        embeds_out,
+        residual_out,
+        int(num_embeddings),
+        int(draft_query_width),
+        bool(zero_anchor),
+        int(vocab_start),
+        int(vocab_end),
+    )
+
+
+def dflash_scatter_anchor_embed_and_init_residual_npu(
+    anchor_embeds: torch.Tensor,
+    mask_embedding_partial: torch.Tensor,
+    embeds_out: torch.Tensor,
+    residual_out: torch.Tensor | None,
+    *,
+    draft_query_width: int,
+) -> torch.Tensor:
+    return _require_custom_op("npu_dflash_scatter_anchor_and_init_residual")(
+        anchor_embeds,
+        mask_embedding_partial,
+        embeds_out,
+        residual_out,
+        int(draft_query_width),
+    )
+
+
+def write_spec_candidates_drafted_npu(
+    future_input_map: torch.Tensor,
+    spec_candidates_ready: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    candidate_ids: torch.Tensor,
+) -> None:
+    _require_custom_op("npu_write_spec_candidates_drafted")(
+        future_input_map,
+        spec_candidates_ready,
+        req_pool_indices,
+        candidate_ids,
+    )
+
+
+def extract_draft_proposal_hidden_npu(
+    draft_hidden: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    op = _require_custom_op("npu_extract_draft_proposal_hidden")
+    if out is None:
+        bs, steps_plus_one, hidden = draft_hidden.shape
+        out = torch.empty(
+            ((steps_plus_one - 1) * bs, hidden),
+            dtype=draft_hidden.dtype,
+            device=draft_hidden.device,
+        )
+    return op(draft_hidden, out)
+
+
+def pack_context_taps_npu(
+    tap_planes: torch.Tensor,
+    num_tokens: int,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    op = _require_custom_op("npu_pack_context_taps")
+    if out is None:
+        num_taps, _, hidden = tap_planes.shape
+        out = torch.empty(
+            (num_tokens, num_taps * hidden),
+            dtype=tap_planes.dtype,
+            device=tap_planes.device,
+        )
+    return op(tap_planes, out, int(num_tokens))
+
+
+def mega_post_verify_dflash_prep_npu(
+    stop_pool_indices: torch.Tensor | None,
+    output_tokens: torch.Tensor,
+    accept_lengths: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    stop_token_ids: torch.Tensor | None,
+    token_limits: torch.Tensor | None,
+    stopped: torch.Tensor | None,
+    request_ends: torch.Tensor | None,
+    nan_flags: torch.Tensor | None,
+    req_pool_indices: torch.Tensor,
+    draft_seq_lens: torch.Tensor,
+    block_end_lens: torch.Tensor,
+    block_ids: torch.Tensor,
+    block_positions: torch.Tensor,
+    leaf_seq_lens: torch.Tensor | None,
+    draft_tables: torch.Tensor | None,
+    draft_page_sizes: torch.Tensor | None,
+    draft_decode_locs: torch.Tensor | None,
+    embed_weight: torch.Tensor | None,
+    mask_embedding_partial: torch.Tensor | None,
+    embeds_out: torch.Tensor | None,
+    residual_out: torch.Tensor | None,
+    *,
+    verify_width: int,
+    draft_query_width: int,
+    max_draft_prefix: int,
+    padding_index: int,
+    vocab_size: int,
+    leaf_expansion: int = 1,
+    leaf_min_len: int = 1,
+    leaf_max_len: int = 131072,
+    num_embeddings: int = 0,
+    zero_anchor: bool = False,
+    vocab_start: int = 0,
+    vocab_end: int = -1,
+    counts: torch.Tensor | None = None,
+    counts_pool_indices: torch.Tensor | None = None,
+) -> None:
+    _require_custom_op("npu_mega_post_verify_dflash_prep")(
+        stop_pool_indices,
+        output_tokens,
+        accept_lengths,
+        valid_cache_lengths,
+        stop_token_ids,
+        token_limits,
+        stopped,
+        request_ends,
+        nan_flags,
+        req_pool_indices,
+        draft_seq_lens,
+        block_end_lens,
+        block_ids,
+        block_positions,
+        leaf_seq_lens,
+        draft_tables,
+        draft_page_sizes,
+        draft_decode_locs,
+        embed_weight,
+        mask_embedding_partial,
+        embeds_out,
+        residual_out,
+        int(verify_width),
+        int(draft_query_width),
+        int(max_draft_prefix),
+        int(padding_index),
+        int(vocab_size),
+        int(leaf_expansion),
+        int(leaf_min_len),
+        int(leaf_max_len),
+        int(num_embeddings),
+        bool(zero_anchor),
+        int(vocab_start),
+        int(vocab_end),
+        counts,
+        counts_pool_indices,
+    )
+
+
 __all__ = [
+    "dflash_embed_and_init_residual_npu",
     "dflash_kv_scatter_npu",
+    "dflash_scatter_anchor_embed_and_init_residual_npu",
+    "extract_draft_proposal_hidden_npu",
+    "has_dflash_embed_and_init_residual_npu",
+    "has_dflash_scatter_anchor_embed_and_init_residual_npu",
+    "has_extract_draft_proposal_hidden_npu",
+    "has_mega_post_verify_dflash_prep_npu",
+    "has_pack_context_taps_npu",
+    "has_write_spec_candidates_drafted_npu",
     "is_dflash_op_available_npu",
+    "mega_post_verify_dflash_prep_npu",
+    "pack_context_taps_npu",
     "supports_dflash_kv_scatter_npu",
+    "write_spec_candidates_drafted_npu",
 ]

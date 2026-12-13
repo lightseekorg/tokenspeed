@@ -260,6 +260,204 @@ def has_mega_verify_sampling() -> bool:
     return getattr(torch.ops.custom, "npu_mega_verify_sampling", None) is not None
 
 
+def has_mega_verify_and_post() -> bool:
+    """Return whether native AscendC ``custom::npu_mega_verify_and_post`` is available."""
+    return getattr(torch.ops.custom, "npu_mega_verify_and_post", None) is not None
+
+
+def has_nan_merge_oov_decode() -> bool:
+    return getattr(torch.ops.custom, "npu_nan_merge_oov_decode", None) is not None
+
+
+def nan_merge_oov_decode_npu(
+    output_tokens: torch.Tensor,
+    nan_flags: torch.Tensor,
+    vocab_size: int,
+    decode_width: int,
+    *,
+    num_extends: int = 0,
+    num_prefill_outputs: int = 0,
+) -> None:
+    op = getattr(torch.ops.custom, "npu_nan_merge_oov_decode", None)
+    if op is None:
+        raise RuntimeError("Missing custom::npu_nan_merge_oov_decode; rebuild flash_ops")
+    op(
+        output_tokens,
+        nan_flags,
+        int(vocab_size),
+        int(decode_width),
+        int(num_extends),
+        int(num_prefill_outputs),
+    )
+
+
+def accumulate_accepted_prefix_npu(
+    counts: torch.Tensor,
+    pool_indices: torch.Tensor,
+    predict: torch.Tensor,
+    accept_length: torch.Tensor,
+    decode_width: int,
+) -> None:
+    op = getattr(torch.ops.custom, "npu_accumulate_accepted_prefix", None)
+    if op is None:
+        raise RuntimeError(
+            "Missing custom::npu_accumulate_accepted_prefix; rebuild flash_ops"
+        )
+    op(counts, pool_indices, predict, accept_length, int(decode_width))
+
+
+def accumulate_counts_single_npu(
+    counts: torch.Tensor,
+    pool_indices: torch.Tensor,
+    tokens: torch.Tensor,
+) -> None:
+    op = getattr(torch.ops.custom, "npu_accumulate_counts_single", None)
+    if op is None:
+        raise RuntimeError(
+            "Missing custom::npu_accumulate_counts_single; rebuild flash_ops"
+        )
+    op(counts, pool_indices, tokens)
+
+
+def mega_verify_and_post(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_length: torch.Tensor,
+    logits: torch.Tensor,
+    slots: torch.Tensor,
+    counts: torch.Tensor,
+    bias: torch.Tensor,
+    repetition: torch.Tensor,
+    frequency: torch.Tensor,
+    presence: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    candidates: torch.Tensor | None,
+    coins: torch.Tensor,
+    final_coins: torch.Tensor,
+    workspace: SamplingWorkspace,
+    *,
+    has_bias: torch.Tensor | None = None,
+    nan_flags: torch.Tensor | None = None,
+    force_single_token_mask: torch.Tensor | None = None,
+    stop_pool_indices: torch.Tensor | None = None,
+    valid_cache_lengths: torch.Tensor | None = None,
+    stop_token_ids: torch.Tensor | None = None,
+    token_limits: torch.Tensor | None = None,
+    stopped: torch.Tensor | None = None,
+    request_ends: torch.Tensor | None = None,
+    dflash_req_pool_indices: torch.Tensor | None = None,
+    draft_seq_lens: torch.Tensor | None = None,
+    block_end_lens: torch.Tensor | None = None,
+    block_ids: torch.Tensor | None = None,
+    block_positions: torch.Tensor | None = None,
+    leaf_seq_lens: torch.Tensor | None = None,
+    draft_tables: torch.Tensor | None = None,
+    draft_page_sizes: torch.Tensor | None = None,
+    draft_decode_locs: torch.Tensor | None = None,
+    embed_weight: torch.Tensor | None = None,
+    mask_embedding_partial: torch.Tensor | None = None,
+    embeds_out: torch.Tensor | None = None,
+    residual_out: torch.Tensor | None = None,
+    counts_pool_indices: torch.Tensor | None = None,
+    vocab_size: int = -1,
+    threshold_single: float = 1.0,
+    threshold_acc: float = 1.0,
+    sanitize_nan_inf: bool = True,
+    audit_nan: bool = True,
+    add_one_to_accept_length: bool = True,
+    accumulate_counts: bool = True,
+    actual_bs: int = -1,
+    padding_index: int = -1,
+    runtime_vocab_size: int = -1,
+    draft_query_width: int = 0,
+    max_draft_prefix: int = 0,
+    leaf_expansion: int = 1,
+    leaf_min_len: int = 1,
+    leaf_max_len: int = 131072,
+    num_embeddings: int = 0,
+    zero_anchor: bool = False,
+    vocab_start: int = 0,
+    vocab_end: int = -1,
+    run_oov_audit: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-launch AscendC verify sampling + stop/OOV/DFlash-prep/counts mega kernel."""
+    op = getattr(torch.ops.custom, "npu_mega_verify_and_post", None)
+    if op is None:
+        raise RuntimeError(
+            "Missing custom::npu_mega_verify_and_post; rebuild flash_ops"
+        )
+    if workspace.mega_scratch is None:
+        raise RuntimeError("SamplingWorkspace.mega_scratch is not initialized")
+    if (audit_nan or run_oov_audit) and nan_flags is None:
+        raise ValueError("audit_nan/run_oov_audit requires nan_flags")
+    return op(
+        predicts,
+        accept_index,
+        accept_length,
+        logits,
+        slots,
+        counts,
+        bias,
+        has_bias,
+        repetition,
+        frequency,
+        presence,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        candidates,
+        coins,
+        final_coins,
+        nan_flags,
+        workspace.mega_scratch,
+        force_single_token_mask,
+        stop_pool_indices,
+        valid_cache_lengths,
+        stop_token_ids,
+        token_limits,
+        stopped,
+        request_ends,
+        dflash_req_pool_indices,
+        draft_seq_lens,
+        block_end_lens,
+        block_ids,
+        block_positions,
+        leaf_seq_lens,
+        draft_tables,
+        draft_page_sizes,
+        draft_decode_locs,
+        embed_weight,
+        mask_embedding_partial,
+        embeds_out,
+        residual_out,
+        counts_pool_indices,
+        int(vocab_size),
+        float(threshold_single),
+        float(threshold_acc),
+        bool(sanitize_nan_inf),
+        bool(audit_nan),
+        bool(add_one_to_accept_length),
+        bool(accumulate_counts),
+        int(actual_bs),
+        int(padding_index),
+        int(runtime_vocab_size),
+        int(draft_query_width),
+        int(max_draft_prefix),
+        int(leaf_expansion),
+        int(leaf_min_len),
+        int(leaf_max_len),
+        int(num_embeddings),
+        bool(zero_anchor),
+        int(vocab_start),
+        int(vocab_end),
+        bool(run_oov_audit),
+    )
+
+
 def mega_verify_sampling(
     predicts: torch.Tensor,
     accept_index: torch.Tensor,
@@ -341,11 +539,17 @@ def mega_verify_sampling(
 
 __all__ = [
     "SamplingWorkspace",
+    "accumulate_accepted_prefix_npu",
+    "accumulate_counts_single_npu",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
+    "has_mega_verify_and_post",
     "has_mega_verify_sampling",
+    "has_nan_merge_oov_decode",
+    "mega_verify_and_post",
     "mega_verify_sampling",
     "min_p_renorm_prob",
+    "nan_merge_oov_decode_npu",
     "prepare_sampling_scores",
     "sample_from_probs",
     "verify_chain_greedy",

@@ -28,9 +28,12 @@ import msgspec
 import torch
 from tokenspeed_kernel.ops.sampling.ascend import (
     SamplingWorkspace,
+    accumulate_accepted_prefix_npu,
     chain_speculative_sampling_target_only,
     fused_topk_topp_renorm,
+    has_mega_verify_and_post,
     has_mega_verify_sampling,
+    mega_verify_and_post,
     mega_verify_sampling,
     min_p_renorm_prob,
     prepare_sampling_scores,
@@ -162,6 +165,160 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             vocab_size=config.vocab_size,
             device=config.device,
         )
+        self._defer_verify_counts = False
+        self._deferred_verify_counts: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    @property
+    def supports_mega_verify_and_post(self) -> bool:
+        return has_mega_verify_and_post()
+
+    def arm_deferred_verify_counts(self) -> None:
+        self._defer_verify_counts = True
+        self._deferred_verify_counts = None
+
+    def clear_deferred_verify_counts(self) -> None:
+        self._defer_verify_counts = False
+        self._deferred_verify_counts = None
+
+    def consume_deferred_verify_counts(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        res = self._deferred_verify_counts
+        self._deferred_verify_counts = None
+        self._defer_verify_counts = False
+        return res
+
+    def has_mega_verify_and_post_for(
+        self,
+        logits_output: LogitsProcessorOutput,
+        bs: int,
+        width: int,
+    ) -> bool:
+        raw_logits = logits_output.next_token_logits
+        expected_rows = int(bs) * int(width)
+        return (
+            has_mega_verify_and_post()
+            and self._tp_pg is None
+            and logits_output.logits_layout_plan is None
+            and logits_output.input_token_logprobs is None
+            and not self.config.enable_output_logprobs
+            and not self.config.enable_output_cumulative_probs
+            and expected_rows > 0
+            and raw_logits.device.type == "npu"
+            and raw_logits.dtype in (torch.bfloat16, torch.float32)
+            and raw_logits.ndim in (2, 3)
+            and raw_logits.stride(-1) == 1
+            and self._sampling_workspace.mega_scratch is not None
+            and expected_rows * 8 <= self._sampling_workspace.mega_scratch.numel()
+        )
+
+    @nvtx_range("sampling:mega_verify_and_post", color="yellow")
+    def verify_and_post(
+        self,
+        logits_output: LogitsProcessorOutput,
+        sampling_info: SamplingBatchInfo,
+        candidates: torch.Tensor,
+        *,
+        post_args: dict[str, object],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        effective_bs = int(candidates.shape[0])
+        num_tokens_per_req = int(candidates.shape[1])
+        expected_rows = effective_bs * num_tokens_per_req
+        raw_logits = logits_output.next_token_logits
+        if raw_logits.shape[0] != expected_rows:
+            raise RuntimeError(
+                f"sampling logits rows {raw_logits.shape[0]} != expected {expected_rows}"
+            )
+        pool_indices = sampling_info.req_pool_indices
+        row0 = sampling_info.batch_row_offset
+        coins = self._coins_buf[row0 : row0 + effective_bs, :num_tokens_per_req]
+        final_coins = self._final_coins_buf[row0 : row0 + effective_bs]
+        predict_local = self._predict_buf[:expected_rows]
+        accept_index_local = self._accept_index_buf[:expected_rows].view(
+            effective_bs, num_tokens_per_req
+        )
+        accept_length_local = self._accept_length_buf[:effective_bs]
+        candidates_i32 = (
+            candidates
+            if candidates.dtype == torch.int32
+            else candidates.to(torch.int32)
+        )
+        pending_audit = NanGuard.consume_deferred_logits_audit(logits_output)
+        do_deferred = pending_audit is not None
+        audit_flags = post_args.get("nan_flags")
+        if audit_flags is None and do_deferred:
+            audit_flags = pending_audit[0].flags
+        eff_vocab = logits_output.untransposed_vocab_size
+        if eff_vocab is None:
+            eff_vocab = (
+                raw_logits.shape[1]
+                if raw_logits.ndim == 2
+                else raw_logits.shape[1] * raw_logits.shape[2]
+            )
+        mega_verify_and_post(
+            predict_local,
+            accept_index_local,
+            accept_length_local,
+            raw_logits,
+            pool_indices,
+            self._counts,
+            self._logit_bias,
+            self._rep_pen_pool,
+            self._freq_pen_pool,
+            self._pres_pen_pool,
+            self._temperature_pool,
+            self._top_k_pool,
+            self._top_p_pool,
+            self._min_p_pool,
+            candidates_i32,
+            coins,
+            final_coins,
+            self._sampling_workspace,
+            has_bias=self._has_logit_bias,
+            nan_flags=audit_flags,
+            force_single_token_mask=post_args.get("force_single_token_mask"),
+            stop_pool_indices=post_args.get("stop_pool_indices"),
+            valid_cache_lengths=post_args.get("valid_cache_lengths"),
+            stop_token_ids=post_args.get("stop_token_ids"),
+            token_limits=post_args.get("token_limits"),
+            stopped=post_args.get("stopped"),
+            request_ends=post_args.get("request_ends"),
+            dflash_req_pool_indices=post_args.get("dflash_req_pool_indices"),
+            draft_seq_lens=post_args.get("draft_seq_lens"),
+            block_end_lens=post_args.get("block_end_lens"),
+            block_ids=post_args.get("block_ids"),
+            block_positions=post_args.get("block_positions"),
+            leaf_seq_lens=post_args.get("leaf_seq_lens"),
+            draft_tables=post_args.get("draft_tables"),
+            draft_page_sizes=post_args.get("draft_page_sizes"),
+            draft_decode_locs=post_args.get("draft_decode_locs"),
+            embed_weight=post_args.get("embed_weight"),
+            mask_embedding_partial=post_args.get("mask_embedding_partial"),
+            embeds_out=post_args.get("embeds_out"),
+            residual_out=post_args.get("residual_out"),
+            counts_pool_indices=post_args.get("counts_pool_indices"),
+            vocab_size=eff_vocab,
+            threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+            threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+            sanitize_nan_inf=do_deferred,
+            audit_nan=do_deferred,
+            add_one_to_accept_length=True,
+            accumulate_counts=True,
+            actual_bs=int(post_args.get("actual_bs", -1)),
+            padding_index=int(post_args.get("padding_index", -1)),
+            runtime_vocab_size=int(post_args.get("runtime_vocab_size", eff_vocab)),
+            draft_query_width=int(post_args.get("draft_query_width", 0)),
+            max_draft_prefix=int(post_args.get("max_draft_prefix", 0)),
+            leaf_expansion=int(post_args.get("leaf_expansion", 1)),
+            leaf_min_len=int(post_args.get("leaf_min_len", 1)),
+            leaf_max_len=int(post_args.get("leaf_max_len", 131072)),
+            num_embeddings=int(post_args.get("num_embeddings", 0)),
+            zero_anchor=bool(post_args.get("zero_anchor", False)),
+            vocab_start=int(post_args.get("vocab_start", 0)),
+            vocab_end=int(post_args.get("vocab_end", -1)),
+            run_oov_audit=bool(post_args.get("run_oov_audit", False)),
+        )
+        return predict_local, accept_length_local
 
     def _gather_sampling_scalars(
         self,
@@ -278,6 +435,19 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         accept_length: torch.Tensor,
         num_tokens_per_req: int,
     ) -> None:
+        if (
+            self._counts.device.type == "npu"
+            and getattr(torch.ops.custom, "npu_accumulate_accepted_prefix", None)
+            is not None
+        ):
+            accumulate_accepted_prefix_npu(
+                self._counts,
+                pool_indices,
+                predict,
+                accept_length,
+                num_tokens_per_req,
+            )
+            return
         tokens = predict.view(-1, num_tokens_per_req)
         valid = self._accepted_prefix_mask(accept_length, num_tokens_per_req)
         expanded_pool_indices = (
@@ -437,7 +607,9 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         if can_mega_verify:
             do_deferred = pending_audit is not None
             audit_flags = pending_audit[0].flags if do_deferred else None
-            fuse_counts = (not dp_sampling) and (self._tp_pg is None)
+            defer_counts = bool(self._defer_verify_counts)
+            self._defer_verify_counts = False
+            fuse_counts = (not dp_sampling) and (self._tp_pg is None) and (not defer_counts)
             eff_vocab = logits_output.untransposed_vocab_size
             if eff_vocab is None:
                 eff_vocab = (
@@ -486,23 +658,32 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
                 )
                 predict = predict_full[:effective_bs].reshape(-1)
                 accept_length = accept_length_full[:effective_bs]
-                self._accumulate_accepted_prefix(
-                    sampling_info.req_pool_indices,
-                    predict,
-                    accept_length,
-                    num_tokens_per_req,
-                )
+                if defer_counts:
+                    self._deferred_verify_counts = (
+                        self._counts,
+                        sampling_info.req_pool_indices,
+                    )
+                else:
+                    self._accumulate_accepted_prefix(
+                        sampling_info.req_pool_indices,
+                        predict,
+                        accept_length,
+                        num_tokens_per_req,
+                    )
                 return predict, accept_length
             predict = predict_local
             accept_length = accept_length_local
             if not fuse_counts:
                 self.maybe_broadcast(predict, accept_index_local, accept_length)
-                self._accumulate_accepted_prefix(
-                    pool_indices_local,
-                    predict,
-                    accept_length,
-                    num_tokens_per_req,
-                )
+                if defer_counts:
+                    self._deferred_verify_counts = (self._counts, pool_indices_local)
+                else:
+                    self._accumulate_accepted_prefix(
+                        pool_indices_local,
+                        predict,
+                        accept_length,
+                        num_tokens_per_req,
+                    )
             return predict, accept_length
 
         logits = self._prepare_fallback_logits(

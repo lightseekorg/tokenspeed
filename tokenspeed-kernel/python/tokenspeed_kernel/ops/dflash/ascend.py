@@ -28,18 +28,42 @@ def is_dflash_op_available_npu(_name: str) -> bool:
     return False
 
 
+def has_mega_post_verify_dflash_prep_npu() -> bool:
+    return False
+
+
+dflash_embed_and_init_residual_npu = error_fn
 dflash_kv_scatter_npu = error_fn
+dflash_scatter_anchor_embed_and_init_residual_npu = error_fn
+extract_draft_proposal_hidden_npu = error_fn
+mega_post_verify_dflash_prep_npu = error_fn
+pack_context_taps_npu = error_fn
 supports_dflash_kv_scatter_npu = error_fn
+write_spec_candidates_drafted_npu = error_fn
 
 if current_platform().is_npu:
     from tokenspeed_kernel_npu.ops.dflash import (
+        dflash_embed_and_init_residual_npu,
         dflash_kv_scatter_npu,
+        dflash_scatter_anchor_embed_and_init_residual_npu,
+        extract_draft_proposal_hidden_npu,
+        has_mega_post_verify_dflash_prep_npu,
         is_dflash_op_available_npu,
+        mega_post_verify_dflash_prep_npu,
+        pack_context_taps_npu,
         supports_dflash_kv_scatter_npu,
+        write_spec_candidates_drafted_npu,
     )
 
 __all__ = [
+    "dflash_embed_and_init_residual_npu",
     "dflash_kv_scatter_npu",
+    "dflash_scatter_anchor_embed_and_init_residual_npu",
+    "extract_draft_proposal_hidden_npu",
+    "has_mega_post_verify_dflash_prep_npu",
     "is_dflash_op_available_npu",
+    "mega_post_verify_dflash_prep_npu",
+    "pack_context_taps_npu",
     "supports_dflash_kv_scatter_npu",
+    "write_spec_candidates_drafted_npu",
 ]

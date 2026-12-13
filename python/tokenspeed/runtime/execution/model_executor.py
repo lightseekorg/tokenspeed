@@ -81,6 +81,7 @@ from tokenspeed.runtime.execution.cudagraph_memory import (
 )
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.base import (
+    BaseDrafter,
     DrafterExtendCapture,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
@@ -116,7 +117,8 @@ from tokenspeed.runtime.execution.types import (
     RequestHistorySeeds,
     StopCriteria,
 )
-from tokenspeed.runtime.execution.workspace import workspace_pool
+from tokenspeed.runtime.sampling.backends.ascend_full import AscendFullSamplingBackend
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.grammar.capturable_grammar import (
     create_grammar_runtime,
     setup_grammar_step,
@@ -2060,6 +2062,124 @@ class ModelExecutor:
         token limit before anything reads it (the state commit, the accepted
         frontier, the drafter, the reported tokens)."""
         drafter = self.drafter
+        ib = self.input_buffers
+        self._mega_post_verify_applied = False
+        if (
+            drafter is not None
+            and getattr(drafter, "supports_mega_post_verify_prep", False)
+            and ctx.num_extends == 0
+            and ctx.bs > 0
+            and ctx.output_layout.decode_width > 1
+            and candidates is not None
+            and ctx.decode_query_indptr is None
+            and self.tree_spec is None
+            and self.full_vocab_topk is None
+            and self._simulated_accept_length is None
+            and not self.sampling_backend.config.enable_output_cumulative_probs
+            and not self.sampling_backend.config.enable_output_logprobs
+            and sampling_info.vocab_mask is None
+            and logits_output.input_token_logprobs is None
+            and type(self.runtime_states).apply_stop_conditions
+            is RuntimeStates.apply_stop_conditions
+            and type(drafter).rewrite_verify_outputs
+            is BaseDrafter.rewrite_verify_outputs
+        ):
+            if (
+                isinstance(self.sampling_backend, AscendFullSamplingBackend)
+                and self.sampling_backend.has_mega_verify_and_post_for(
+                    logits_output, ctx.bs, ctx.output_layout.decode_width
+                )
+            ):
+                post_args = drafter.prepare_mega_post_verify_args(ctx)
+                if post_args is not None:
+                    post_args = {
+                        **post_args,
+                        "force_single_token_mask": (
+                            ib.force_single_token_verify_buf[: ctx.bs]
+                            if ctx.decode_input_ids is not None
+                            else None
+                        ),
+                        "stop_pool_indices": ib.state_write_req_pool_indices_buf[
+                            : ctx.bs
+                        ],
+                        "valid_cache_lengths": self.runtime_states.valid_cache_lengths,
+                        "stop_token_ids": self.runtime_states.stop_token_ids,
+                        "token_limits": self.runtime_states.token_limits,
+                        "stopped": self.runtime_states.stopped,
+                        "request_ends": self.request_ends[: ctx.bs],
+                        "counts_pool_indices": ib.state_write_req_pool_indices_buf[
+                            : ctx.bs
+                        ],
+                        "padding_index": ib.state_write_padding_pool_index,
+                        "actual_bs": (
+                            -1
+                            if is_current_stream_capturing(self.device)
+                            else int(ctx.bs)
+                        ),
+                        "runtime_vocab_size": int(self.runtime_states.vocab_size),
+                        "run_oov_audit": bool(self.nan_guard.is_enabled),
+                        "nan_flags": (
+                            self.nan_guard.flags if self.nan_guard.is_enabled else None
+                        ),
+                    }
+                    output_tokens, accept_lengths = self.sampling_backend.verify_and_post(
+                        logits_output, sampling_info, candidates, post_args=post_args
+                    )
+                    drafter.complete_mega_post_verify_prep(ctx, post_args)
+                    self._mega_post_verify_applied = True
+                    return output_tokens, accept_lengths
+
+            if drafter.can_run_mega_post_verify(ctx):
+                has_defer = hasattr(self.sampling_backend, "arm_deferred_verify_counts")
+                if has_defer:
+                    self.sampling_backend.arm_deferred_verify_counts()
+                try:
+                    output_tokens, accept_lengths = self._sample_and_verify(
+                        logits_output, sampling_info, ctx, candidates
+                    )
+                    deferred_counts = (
+                        self.sampling_backend.consume_deferred_verify_counts()
+                        if hasattr(self.sampling_backend, "consume_deferred_verify_counts")
+                        else None
+                    )
+                finally:
+                    if hasattr(self.sampling_backend, "clear_deferred_verify_counts"):
+                        self.sampling_backend.clear_deferred_verify_counts()
+                counts_tensor, _ = (
+                    deferred_counts if deferred_counts is not None else (None, None)
+                )
+                stop_indices = ib.state_write_req_pool_indices_buf[: ctx.bs]
+                if drafter.run_mega_post_verify_prep(
+                    ctx,
+                    output_tokens=output_tokens,
+                    accept_lengths=accept_lengths,
+                    stop_pool_indices=stop_indices,
+                    stop_token_ids=self.runtime_states.stop_token_ids,
+                    token_limits=self.runtime_states.token_limits,
+                    stopped=self.runtime_states.stopped,
+                    request_ends=self.request_ends[: ctx.bs],
+                    padding_index=ib.state_write_padding_pool_index,
+                    nan_flags=(
+                        self.nan_guard.flags if self.nan_guard.is_enabled else None
+                    ),
+                    vocab_size=self.runtime_states.vocab_size,
+                    counts=counts_tensor,
+                    counts_pool_indices=(
+                        stop_indices if counts_tensor is not None else None
+                    ),
+                ):
+                    self._mega_post_verify_applied = True
+                    return output_tokens, accept_lengths
+                if counts_tensor is not None and hasattr(
+                    self.sampling_backend, "_accumulate_accepted_prefix"
+                ):
+                    self.sampling_backend._accumulate_accepted_prefix(
+                        deferred_counts[1],
+                        output_tokens,
+                        accept_lengths,
+                        ctx.output_layout.decode_width,
+                    )
+
         full_scores = None
         if self.full_vocab_topk is not None:
             if (
@@ -2104,7 +2224,6 @@ class ModelExecutor:
                 )
             ),
         )
-        ib = self.input_buffers
         self.runtime_states.apply_stop_conditions(
             ib.state_write_req_pool_indices_buf[: ctx.bs],
             output_tokens,
@@ -2423,6 +2542,10 @@ class ModelExecutor:
         output_tokens, accept_lengths = self._run_sampling(
             logits_output, sampling_info, ctx, candidates
         )
+        mega_post_verified = bool(
+            getattr(self, "_mega_post_verify_applied", False)
+        )
+        self._mega_post_verify_applied = False
 
         # Offloading must persist accepted target-input KV before completion
         # can publish prefixes or allow a scheduler request slot to be reused.
@@ -2431,7 +2554,10 @@ class ModelExecutor:
         # Backstop: flag any request whose sampled id falls outside [0, vocab)
         # so the output processor can terminate it. Covers sampler/verify kernel
         # corruption and DP-sharded steps that audit_logits cannot attribute.
-        self.nan_guard.merge_oov(output_tokens, ctx, self.runtime_states.vocab_size)
+        if not mega_post_verified:
+            self.nan_guard.merge_oov(
+                output_tokens, ctx, self.runtime_states.vocab_size
+            )
 
         # Fork sampler-output D2H onto the grammar side stream so the
         # next step's host node can advance the matcher.
@@ -2448,33 +2574,54 @@ class ModelExecutor:
             if self.forward_step.draft_overlap is not None:
                 indices = self.forward_step.draft_overlap.snapshot(indices)
             draft_accept_lengths = accept_lengths
-            if ctx.output_layout.num_decodes:
+            if ctx.output_layout.num_decodes and not (
+                mega_post_verified
+                and getattr(self.drafter, "draft_sampler", None) is None
+            ):
                 draft_accept_lengths = drafter_accept_lengths(
                     accept_lengths, ctx.output_layout.decode_request_slice
                 )
-            next_round_input_ids = self.drafter.run(
-                base_ctx=ctx,
-                logits_output=logits_output,
-                output_tokens=output_tokens,
-                accept_lengths=draft_accept_lengths,
+            fuse_state_publish = self.tree_spec is None and getattr(
+                self.drafter, "supports_fused_state_publish", False
             )
+            if fuse_state_publish:
+                self.drafter.arm_state_publish(indices)
+            try:
+                next_round_input_ids = self.drafter.run(
+                    base_ctx=ctx,
+                    logits_output=logits_output,
+                    output_tokens=output_tokens,
+                    accept_lengths=draft_accept_lengths,
+                )
+                published_in_draft = (
+                    self.drafter.consume_published_in_draft()
+                    if fuse_state_publish
+                    else False
+                )
+            except Exception:
+                if fuse_state_publish:
+                    self.drafter.consume_published_in_draft()
+                raise
             # _update_runtime_state skips future_input_map when drafter is
             # active — drafter writes the next-round inputs directly, and the
             # row's candidate columns are real from here on.
-            for requests in (
-                ctx.output_layout.prefill_slice,
-                ctx.output_layout.decode_request_slice,
-            ):
-                if requests.start == requests.stop:
-                    continue
-                self.runtime_states.future_input_map[indices[requests]] = (
-                    next_round_input_ids[requests].to(torch.int32)
-                )
-                self.runtime_states.mark_spec_candidates_drafted(indices[requests])
-                if self.tree_spec is not None:
-                    self.runtime_states.future_parent_map[indices[requests]] = (
-                        self.tree_spec.draft_parent_buf[requests]
+            if not published_in_draft:
+                for requests in (
+                    ctx.output_layout.prefill_slice,
+                    ctx.output_layout.decode_request_slice,
+                ):
+                    if requests.start == requests.stop:
+                        continue
+                    self.runtime_states.future_input_map[indices[requests]] = (
+                        next_round_input_ids[requests].to(torch.int32)
                     )
+                    self.runtime_states.mark_spec_candidates_drafted(
+                        indices[requests]
+                    )
+                    if self.tree_spec is not None:
+                        self.runtime_states.future_parent_map[indices[requests]] = (
+                            self.tree_spec.draft_parent_buf[requests]
+                        )
             self._record_draft_final_cache_step(ctx.num_extends)
 
         if self.capturable_grammar is not None:

@@ -1033,6 +1033,37 @@ class CacheGroupRouter(AttentionBackend):
         for leaf in self.leaves.values():
             leaf.fill_block_decode_seq_lens(bs, block_seq_lens)
 
+    def mega_draft_step_descriptor(self) -> dict[str, object] | None:
+        """Describe single-leaf persistent buffers for mega post-verify DFlash prep."""
+        if len(self.leaves) != 1 or not hasattr(self, "stacks"):
+            return None
+        leaf = next(iter(self.leaves.values()))
+        if getattr(leaf, "forward_decode_metadata", None) is None:
+            return None
+        if (
+            type(leaf).fill_block_decode_seq_lens
+            is not PagedAttentionBackend.fill_block_decode_seq_lens
+        ):
+            return None
+        return {
+            "leaf_seq_lens": leaf.decode_seq_lens_buffer,
+            "leaf_expansion": int(leaf.block_decode_expansion),
+            "leaf_min_len": int(leaf.spec_num_tokens),
+            "leaf_max_len": int(leaf.max_context_len),
+            "draft_tables": self.stacks.tables,
+            "draft_page_sizes": self.stacks.page_sizes,
+            "draft_decode_locs": self.stacks.decode_locs,
+        }
+
+    def mark_draft_step_locations_published(
+        self, bs: int, num_tokens: int
+    ) -> torch.Tensor:
+        """Refresh host-side view after ``draft_decode_locs`` was written in-kernel."""
+        self._decode_request_offset = 0
+        self._publish_decode_locations(bs, num_tokens)
+        i = self._draft_history_index()
+        return self.stacks.decode_locs[i, : bs * num_tokens]
+
     @contextmanager
     def override_num_extends(self, num_extends: int):
         with ExitStack() as stack:

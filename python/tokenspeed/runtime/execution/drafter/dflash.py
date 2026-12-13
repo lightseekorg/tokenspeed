@@ -104,6 +104,31 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
 from tokenspeed_kernel.ops.dflash import ascend as _npu_dflash_ops
+from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.registry import error_fn
+
+if current_platform().is_npu:
+    from tokenspeed_kernel_npu.ops.draft_sampling import (
+        draft_local_argmax_pack_npu,
+        draft_reduce_and_publish_npu,
+        has_draft_local_argmax_pack,
+        has_draft_reduce_and_publish,
+        has_mega_draft_sample_q,
+        mega_draft_sample_q_npu,
+    )
+else:
+    def has_draft_local_argmax_pack() -> bool:
+        return False
+
+    def has_draft_reduce_and_publish() -> bool:
+        return False
+
+    def has_mega_draft_sample_q() -> bool:
+        return False
+
+    draft_local_argmax_pack_npu = error_fn
+    draft_reduce_and_publish_npu = error_fn
+    mega_draft_sample_q_npu = error_fn
 
 logger = get_colorful_logger(__name__)
 
@@ -219,6 +244,8 @@ class DFlash(BaseDrafter):
     sample_from_anchor = False
     spec_algorithm = "DFLASH"
     supports_speculative_sampling = True
+    supports_mega_post_verify_prep = True
+    supports_fused_state_publish = True
 
     def __init__(
         self,
@@ -526,6 +553,17 @@ class DFlash(BaseDrafter):
         self.context_locs_buf = torch.zeros(
             (max_bs * self.spec_num_tokens,), dtype=torch.int64, device=self.device
         )
+        self._mega_post_verify_state: (
+            tuple[int, torch.Tensor, torch.Tensor | None] | None
+        ) = None
+        self._mega_embeds_buf: torch.Tensor | None = None
+        self._cached_target_mask_partial: torch.Tensor | None = None
+        self._publish_state_req_indices: torch.Tensor | None = None
+        self._published_in_draft: bool = False
+        self._packed_argmax_local_buf: torch.Tensor | None = None
+        self._packed_argmax_gather_buf: torch.Tensor | None = None
+        self._packed_argmax_cap: int = 0
+        self._proposal_hidden_buf: torch.Tensor | None = None
 
     def wire_target(self, target_model) -> None:
         """Bind execution resources without changing model capture configuration."""
@@ -784,6 +822,266 @@ class DFlash(BaseDrafter):
             self._greedy_gather_cap = cap
         return self._greedy_gathered_max, self._greedy_gathered_ids
 
+    def _ensure_packed_argmax_buffers(
+        self, tp_size: int, needed_rows: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cap = max(int(self._greedy_gather_capacity()), int(needed_rows), 1)
+        if (
+            self._packed_argmax_local_buf is None
+            or self._packed_argmax_gather_buf is None
+            or self._packed_argmax_cap < cap
+            or self._packed_argmax_gather_buf.numel() < int(tp_size) * cap
+            or self._packed_argmax_local_buf.device != device
+        ):
+            with self.draft_model_runner.memory_saver_adapter.named_region("workspace"):
+                self._packed_argmax_local_buf = torch.empty(
+                    (cap,), dtype=torch.int64, device=device
+                )
+                self._packed_argmax_gather_buf = torch.empty(
+                    (int(tp_size) * cap,), dtype=torch.int64, device=device
+                )
+                self._packed_argmax_cap = cap
+        return (
+            self._packed_argmax_local_buf[:needed_rows],
+            self._packed_argmax_gather_buf[: int(tp_size) * needed_rows],
+        )
+
+    def _ensure_proposal_hidden_buffer(
+        self, rows: int, hidden_size: int, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor | None:
+        max_rows = max(
+            int(self.input_buffers.max_bs) * max(self.spec_num_tokens - 1, 1),
+            int(rows),
+        )
+        buf = self._proposal_hidden_buf
+        if (
+            buf is None
+            or buf.shape[0] < rows
+            or buf.shape[1] != hidden_size
+            or buf.dtype != dtype
+            or buf.device != device
+        ):
+            if is_current_stream_capturing(device):
+                return None
+            with self.draft_model_runner.memory_saver_adapter.named_region("workspace"):
+                self._proposal_hidden_buf = torch.empty(
+                    (max_rows, int(hidden_size)), dtype=dtype, device=device
+                )
+            buf = self._proposal_hidden_buf
+        return buf[:rows]
+
+    def _on_mega_post_verify_embeds_ready(self) -> None:
+        hook = getattr(self, "_launch_pending_kda_commit", None)
+        if callable(hook):
+            hook()
+
+    def arm_state_publish(self, req_pool_indices: torch.Tensor) -> None:
+        self._publish_state_req_indices = req_pool_indices
+        self._published_in_draft = False
+
+    def consume_published_in_draft(self) -> bool:
+        published = self._published_in_draft
+        self._published_in_draft = False
+        self._publish_state_req_indices = None
+        return published
+
+    def _get_mask_embedding_partial(self) -> torch.Tensor | None:
+        if self.mask_embedding_partial is not None:
+            return self.mask_embedding_partial
+        if self._cached_target_mask_partial is not None:
+            return self._cached_target_mask_partial
+        if is_current_stream_capturing(self.device):
+            return None
+        mask_id = torch.tensor([self.mask_token_id], dtype=torch.int32, device=self.device)
+        emb = self._first_layer_embeds(mask_id).squeeze(0).contiguous()
+        self._cached_target_mask_partial = emb
+        return emb
+
+    def _mega_embeds_args(self, bs: int) -> dict[str, object] | None:
+        embed = getattr(self, "embed_tokens", None)
+        if embed is None or not hasattr(embed, "weight"):
+            return None
+        weight = embed.weight
+        if weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            return None
+        if (
+            self._first_layer_input == "full"
+            and int(getattr(embed, "tp_size", 1)) > 1
+        ):
+            return None
+        shard = getattr(embed, "shard_indices", None)
+        if shard is not None:
+            if int(shard.num_added_elements) > 0:
+                return None
+            vocab_start = int(shard.org_vocab_start_index)
+            vocab_end = vocab_start + int(shard.num_org_elements)
+            num_embeddings = int(getattr(embed, "org_vocab_size", vocab_end))
+        else:
+            vocab_start = 0
+            vocab_end = int(weight.shape[0])
+            num_embeddings = vocab_end
+        mask_emb = self._get_mask_embedding_partial()
+        if mask_emb is None or mask_emb.dtype != weight.dtype:
+            return None
+        zero_anchor = (
+            self._first_layer_input == "first_rank"
+            and self.model.mapping.dense.tp_rank != 0
+        )
+        rows = int(bs) * self.draft_query_width
+        emb_buf = self._mega_embeds_buf
+        if (
+            emb_buf is None
+            or emb_buf.shape[0] < rows
+            or emb_buf.shape[1] != self.hidden_size
+            or emb_buf.dtype != weight.dtype
+            or emb_buf.device != weight.device
+        ):
+            if is_current_stream_capturing(weight.device):
+                return None
+            max_rows = max(self.input_buffers.max_bs * self.draft_query_width, rows)
+            with self.draft_model_runner.memory_saver_adapter.named_region("workspace"):
+                self._mega_embeds_buf = torch.empty(
+                    (max_rows, self.hidden_size),
+                    dtype=weight.dtype,
+                    device=weight.device,
+                )
+            emb_buf = self._mega_embeds_buf
+        embeds_out = emb_buf[:rows]
+        residual_out = None
+        ensure_res = getattr(self.draft_model_runner.model, "ensure_residual_buffer", None)
+        if callable(ensure_res):
+            residual_out = ensure_res(rows, self.hidden_size, weight.dtype, weight.device)
+            if residual_out is None:
+                return None
+        return {
+            "embed_weight": None if zero_anchor else weight,
+            "mask_embedding_partial": mask_emb,
+            "embeds_out": embeds_out,
+            "residual_out": residual_out,
+            "num_embeddings": num_embeddings,
+            "zero_anchor": zero_anchor,
+            "vocab_start": vocab_start,
+            "vocab_end": vocab_end,
+        }
+
+    def can_run_mega_post_verify(self, base_ctx: ForwardContext) -> bool:
+        if (
+            not getattr(self, "is_native", True)
+            or self.device.type != "npu"
+            or self.target_model is None
+            or self.attn_backend is None
+            or base_ctx.num_extends != 0
+            or base_ctx.bs <= 0
+            or self.draft_query_width < 1
+        ):
+            return False
+        if not hasattr(self.attn_backend, "mega_draft_step_descriptor"):
+            return False
+        if self.attn_backend.mega_draft_step_descriptor() is None:
+            return False
+        return self._mega_embeds_args(base_ctx.bs) is not None
+
+    def prepare_mega_post_verify_args(
+        self, base_ctx: ForwardContext
+    ) -> dict[str, object] | None:
+        if not self.can_run_mega_post_verify(base_ctx):
+            return None
+        desc = self.attn_backend.mega_draft_step_descriptor()
+        emb_args = self._mega_embeds_args(base_ctx.bs)
+        if desc is None or emb_args is None:
+            return None
+        bs = int(base_ctx.bs)
+        history = self.attn_backend.draft_history_view()
+        max_draft_prefix = int(history.max_tokens) - self.draft_query_width
+        return {
+            "dflash_req_pool_indices": self.input_buffers.req_pool_indices_buf[:bs],
+            "draft_seq_lens": self.draft_seq_lens_buf[:bs],
+            "block_end_lens": self.draft_block_end_lens_buf[:bs],
+            "block_ids": self.block_ids_buf[:bs],
+            "block_positions": self.block_positions_buf[:bs],
+            "draft_query_width": self.draft_query_width,
+            "max_draft_prefix": max_draft_prefix,
+            **desc,
+            **emb_args,
+        }
+
+    def complete_mega_post_verify_prep(
+        self,
+        base_ctx: ForwardContext,
+        post_args: dict[str, object],
+    ) -> None:
+        bs = int(base_ctx.bs)
+        self.attn_backend.mark_draft_step_locations_published(
+            bs, self.draft_query_width
+        )
+        embeds_out = post_args["embeds_out"]
+        residual_out = post_args.get("residual_out")
+        self._mega_post_verify_state = (bs, embeds_out, residual_out)
+
+    def run_mega_post_verify_prep(
+        self,
+        base_ctx: ForwardContext,
+        *,
+        output_tokens: torch.Tensor,
+        accept_lengths: torch.Tensor,
+        stop_pool_indices: torch.Tensor | None,
+        stop_token_ids: torch.Tensor | None,
+        token_limits: torch.Tensor | None,
+        stopped: torch.Tensor | None,
+        request_ends: torch.Tensor | None,
+        padding_index: int,
+        nan_flags: torch.Tensor | None,
+        vocab_size: int,
+        counts: torch.Tensor | None = None,
+        counts_pool_indices: torch.Tensor | None = None,
+    ) -> bool:
+        if not _npu_dflash_ops.has_mega_post_verify_dflash_prep_npu():
+            return False
+        post_args = self.prepare_mega_post_verify_args(base_ctx)
+        if post_args is None:
+            return False
+        bs = int(base_ctx.bs)
+        _npu_dflash_ops.mega_post_verify_dflash_prep_npu(
+            stop_pool_indices,
+            output_tokens,
+            accept_lengths[:bs],
+            self.runtime_states.valid_cache_lengths,
+            stop_token_ids,
+            token_limits,
+            stopped,
+            request_ends,
+            nan_flags,
+            post_args["dflash_req_pool_indices"],
+            post_args["draft_seq_lens"],
+            post_args["block_end_lens"],
+            post_args["block_ids"],
+            post_args["block_positions"],
+            post_args.get("leaf_seq_lens"),
+            post_args.get("draft_tables"),
+            post_args.get("draft_page_sizes"),
+            post_args.get("draft_decode_locs"),
+            post_args.get("embed_weight"),
+            post_args.get("mask_embedding_partial"),
+            post_args.get("embeds_out"),
+            post_args.get("residual_out"),
+            verify_width=self.spec_num_tokens,
+            draft_query_width=self.draft_query_width,
+            max_draft_prefix=int(post_args["max_draft_prefix"]),
+            padding_index=int(padding_index),
+            vocab_size=int(vocab_size),
+            leaf_expansion=int(post_args.get("leaf_expansion", 1)),
+            leaf_min_len=int(post_args.get("leaf_min_len", 1)),
+            leaf_max_len=int(post_args.get("leaf_max_len", 131072)),
+            num_embeddings=int(post_args.get("num_embeddings", 0)),
+            zero_anchor=bool(post_args.get("zero_anchor", False)),
+            vocab_start=int(post_args.get("vocab_start", 0)),
+            vocab_end=int(post_args.get("vocab_end", -1)),
+            counts=counts,
+            counts_pool_indices=counts_pool_indices,
+        )
+        self.complete_mega_post_verify_prep(base_ctx, post_args)
+        return True
+
     def _allocate_greedy_gather_buffers(
         self,
         capacity: int,
@@ -855,8 +1153,64 @@ class DFlash(BaseDrafter):
         dist_state = self._dist_argmax_state
         if num_org > 0:
             if base_logits is None:
-                base_logits = torch.matmul(hidden_states, weight[:num_org].T)
-            if bias_fn is not None:
+                org_weight = weight if num_org == int(weight.shape[0]) else weight[:num_org]
+                base_logits = self.logits_processor._dense_logits_matmul(
+                    hidden_states, org_weight
+                )
+            if bias_fn is not None and dist_state is None:
+                base_bias = bias_fn(org_vocab_start, num_org).to(base_logits.dtype)
+            else:
+                base_bias = None
+            tp_size = int(self.logits_processor.tp_size)
+            if (
+                dist_state is None
+                and self.device.type == "npu"
+                and has_draft_local_argmax_pack()
+                and (tp_size == 1 or has_draft_reduce_and_publish())
+            ):
+                added_logits = None
+                added_bias = None
+                if num_added > 0:
+                    added_start = num_org_padded
+                    added_end = num_org_padded + num_added
+                    added_weight = weight[added_start:added_end]
+                    added_logits = torch.matmul(hidden_states, added_weight.T)
+                    if bias_fn is not None:
+                        added_bias = bias_fn(added_vocab_start, num_added).to(
+                            added_logits.dtype
+                        )
+                local_packed, gathered_packed = self._ensure_packed_argmax_buffers(
+                    tp_size, chunk_len, hidden_states.device
+                )
+                draft_local_argmax_pack_npu(
+                    base_logits,
+                    org_vocab_start,
+                    out=local_packed,
+                    added_logits=added_logits,
+                    added_vocab_start=added_vocab_start,
+                    base_bias=base_bias,
+                    added_bias=added_bias,
+                )
+                if tp_size == 1:
+                    result = (0xFFFFFFFF - (local_packed & 0xFFFFFFFF)).to(torch.int32)
+                    if out is not None:
+                        out.copy_(result.view_as(out))
+                        return out
+                    return result
+                all_gather_single(
+                    gathered_packed,
+                    local_packed,
+                    self.logits_processor.tp_group,
+                )
+                best_packed = gathered_packed.view(tp_size, chunk_len).max(dim=0).values
+                result = (0xFFFFFFFF - (best_packed & 0xFFFFFFFF)).to(torch.int32)
+                if out is not None:
+                    out.copy_(result.view_as(out))
+                    return out
+                return result
+            if base_bias is not None:
+                base_logits = base_logits + base_bias
+            elif bias_fn is not None:
                 base_logits = base_logits + bias_fn(org_vocab_start, num_org).to(
                     base_logits.dtype
                 )
@@ -1693,6 +2047,31 @@ class DFlash(BaseDrafter):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Build first-layer embeddings and optional pre-zeroed residual."""
         bs = int(block_ids.shape[0])
+        if self.device.type == "npu" and getattr(
+            _npu_dflash_ops, "has_dflash_embed_and_init_residual_npu", lambda: False
+        )():
+            emb_args = self._mega_embeds_args(bs)
+            if emb_args is not None:
+                embeds_out = emb_args["embeds_out"]
+                residual_out = emb_args.get("residual_out")
+                _npu_dflash_ops.dflash_embed_and_init_residual_npu(
+                    block_ids[:bs, 0].contiguous(),
+                    (
+                        emb_args["embed_weight"]
+                        if emb_args["embed_weight"] is not None
+                        else emb_args["mask_embedding_partial"].unsqueeze(0)
+                    ),
+                    emb_args["mask_embedding_partial"],
+                    embeds_out,
+                    residual_out,
+                    num_embeddings=int(emb_args["num_embeddings"]),
+                    draft_query_width=self.draft_query_width,
+                    zero_anchor=bool(emb_args["zero_anchor"]),
+                    vocab_start=int(emb_args["vocab_start"]),
+                    vocab_end=int(emb_args["vocab_end"]),
+                )
+                self._on_mega_post_verify_embeds_ready()
+                return embeds_out, residual_out
         input_embeds = self._first_layer_embeds(block_ids.reshape(-1))
         if self.mask_embedding_partial is not None:
             # Row 0 is the anchor; every later row is the mask token.
@@ -1710,53 +2089,64 @@ class DFlash(BaseDrafter):
         base_ctx: ForwardContext | None = None,
     ) -> torch.Tensor:
         bs = current_tokens.shape[0]
-        req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
-        prefix_lens = self.draft_seq_lens_buf[:bs]
-        seq_lens_after = self.draft_block_end_lens_buf[:bs]
-        if not prepared:
-            torch.add(prefix_lens, self.draft_query_width, out=seq_lens_after)
-
-        block_ids = self.block_ids_buf[:bs]
-        # NOTE: callers (run) write current_tokens directly into
-        # block_ids_buf[:bs, 0] before invoking _draft_native
-        block_positions = self.block_positions_buf[:bs]
-        if not prepared:
-            torch.add(
-                prefix_lens.unsqueeze(1),
-                self.block_offsets,
-                out=block_positions,
-            )
-
-        is_capturing = is_current_stream_capturing(block_positions.device)
-        metadata_num_extends = self._block_num_extends(bs)
-        if not is_capturing:
-            # Same unified refresh the wrapper's decode path uses; a captured
-            # graph instead re-derives the block-end seq_lens in-graph.
-            self.attn_backend.refresh_decode_metadata(
-                bs,
-                bs,
-                req_pool_indices,
-                seq_lens_after,
-                forward_mode=ForwardMode.DECODE,
-                block_tables=self.round_block_tables,
-                num_extends=metadata_num_extends,
-            )
+        mega_state = self._mega_post_verify_state
+        self._mega_post_verify_state = None
+        if mega_state is not None and prepared and mega_state[0] == bs:
+            metadata_num_extends = self._block_num_extends(bs)
+            ctx = self._block_context(bs, metadata_num_extends)
+            block_ids = self.block_ids_buf[:bs]
+            block_positions = self.block_positions_buf[:bs]
+            flat_ids = block_ids.reshape(-1)
+            _, input_embeds, residual = mega_state
+            self._on_mega_post_verify_embeds_ready()
         else:
-            self.attn_backend.fill_block_decode_seq_lens(bs, seq_lens_after)
-        # The block's write window (draft_query_width slots per request at
-        # prefix..prefix+width-1). Published AFTER the refresh: the refresh
-        # republishes the verify-shaped window, and the draft model's
-        # write_locations fetch must see the block window instead. In-graph:
-        # one fused launch over the router's address-stable location stack.
-        self.attn_backend.publish_draft_step_locations(
-            cache_start=prefix_lens,
-            num_tokens=self.draft_query_width,
-        )
+            req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
+            prefix_lens = self.draft_seq_lens_buf[:bs]
+            seq_lens_after = self.draft_block_end_lens_buf[:bs]
+            if not prepared:
+                torch.add(prefix_lens, self.draft_query_width, out=seq_lens_after)
 
-        ctx = self._block_context(bs, metadata_num_extends)
+            block_ids = self.block_ids_buf[:bs]
+            # NOTE: callers (run) write current_tokens directly into
+            # block_ids_buf[:bs, 0] before invoking _draft_native
+            block_positions = self.block_positions_buf[:bs]
+            if not prepared:
+                torch.add(
+                    prefix_lens.unsqueeze(1),
+                    self.block_offsets,
+                    out=block_positions,
+                )
 
-        flat_ids = block_ids.reshape(-1)
-        input_embeds, residual = self._prepare_first_layer_inputs(block_ids)
+            is_capturing = is_current_stream_capturing(block_positions.device)
+            metadata_num_extends = self._block_num_extends(bs)
+            if not is_capturing:
+                # Same unified refresh the wrapper's decode path uses; a captured
+                # graph instead re-derives the block-end seq_lens in-graph.
+                self.attn_backend.refresh_decode_metadata(
+                    bs,
+                    bs,
+                    req_pool_indices,
+                    seq_lens_after,
+                    forward_mode=ForwardMode.DECODE,
+                    block_tables=self.round_block_tables,
+                    num_extends=metadata_num_extends,
+                )
+            else:
+                self.attn_backend.fill_block_decode_seq_lens(bs, seq_lens_after)
+            # The block's write window (draft_query_width slots per request at
+            # prefix..prefix+width-1). Published AFTER the refresh: the refresh
+            # republishes the verify-shaped window, and the draft model's
+            # write_locations fetch must see the block window instead. In-graph:
+            # one fused launch over the router's address-stable location stack.
+            self.attn_backend.publish_draft_step_locations(
+                cache_start=prefix_lens,
+                num_tokens=self.draft_query_width,
+            )
+
+            ctx = self._block_context(bs, metadata_num_extends)
+
+            flat_ids = block_ids.reshape(-1)
+            input_embeds, residual = self._prepare_first_layer_inputs(block_ids)
 
         forward_kwargs: dict[str, Any] = {
             "ctx": ctx,
@@ -1886,6 +2276,83 @@ class DFlash(BaseDrafter):
             capture_hidden_mode=CaptureHiddenMode.FULL,
         )
 
+    def _greedy_sample_tp_fused(
+        self,
+        hidden_states: torch.Tensor,
+        block_ids: torch.Tensor,
+        next_tokens: torch.Tensor,
+        *,
+        base_logits: torch.Tensor | None = None,
+    ) -> bool:
+        if (
+            self.device.type != "npu"
+            or self._dist_argmax_state is not None
+            or not hasattr(self.lm_head, "weight")
+            or not hasattr(self.lm_head, "shard_indices")
+            or not has_draft_local_argmax_pack()
+            or not has_draft_reduce_and_publish()
+        ):
+            return False
+        tp_size = int(self.logits_processor.tp_size)
+        if tp_size <= 1:
+            return False
+        shard = self.lm_head.shard_indices
+        weight = self.lm_head.weight
+        hidden_states = hidden_states.to(weight.dtype)
+        num_org = int(shard.num_org_elements)
+        num_org_padded = int(shard.num_org_elements_padded)
+        num_added = int(shard.num_added_elements)
+        org_vocab_start = int(shard.org_vocab_start_index)
+        added_vocab_start = int(shard.added_vocab_start_index)
+        if num_org <= 0:
+            return False
+        if base_logits is None:
+            org_weight = weight if num_org == int(weight.shape[0]) else weight[:num_org]
+            base_logits = self.logits_processor._dense_logits_matmul(
+                hidden_states, org_weight
+            )
+        added_logits = None
+        if num_added > 0:
+            added_weight = weight[num_org_padded : num_org_padded + num_added]
+            added_logits = torch.matmul(hidden_states, added_weight.T)
+        chunk_len = int(base_logits.shape[0])
+        local_packed, gathered_packed = self._ensure_packed_argmax_buffers(
+            tp_size, chunk_len, hidden_states.device
+        )
+        draft_local_argmax_pack_npu(
+            base_logits,
+            org_vocab_start,
+            out=local_packed,
+            added_logits=added_logits,
+            added_vocab_start=added_vocab_start,
+        )
+        all_gather_single(
+            gathered_packed,
+            local_packed,
+            self.logits_processor.tp_group,
+        )
+        publish_indices = self._publish_state_req_indices
+        can_publish = (
+            publish_indices is not None
+            and self.runtime_states is not None
+            and int(publish_indices.shape[0]) == int(next_tokens.shape[0])
+        )
+        draft_reduce_and_publish_npu(
+            gathered_packed.view(tp_size, chunk_len),
+            block_ids,
+            next_tokens,
+            indices=publish_indices if can_publish else None,
+            future_input_map=(
+                self.runtime_states.future_input_map if can_publish else None
+            ),
+            spec_candidates_ready=(
+                self.runtime_states.spec_candidates_ready if can_publish else None
+            ),
+        )
+        if can_publish:
+            self._published_in_draft = True
+        return True
+
     def _sample_block(
         self,
         draft_hidden: torch.Tensor,
@@ -1895,23 +2362,77 @@ class DFlash(BaseDrafter):
         block_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sample the block draft tokens from the draft hidden states."""
-        next_tokens[:, 0] = block_ids[:, 0]
         if self.draft_sampler is None:
             projected = (
                 None
                 if block_logits is None
                 else block_logits.transpose(0, 1).reshape(-1, block_logits.shape[-1])
             )
+            bs = int(draft_hidden.shape[0])
+            num_steps = int(draft_hidden.shape[1]) - 1
+            if (
+                projected is None
+                and self.device.type == "npu"
+                and bs > 0
+                and num_steps > 0
+                and getattr(
+                    _npu_dflash_ops, "has_extract_draft_proposal_hidden_npu", lambda: False
+                )()
+            ):
+                prop_buf = self._ensure_proposal_hidden_buffer(
+                    bs * num_steps, self.hidden_size, draft_hidden.dtype, draft_hidden.device
+                )
+                proposal_hidden = _npu_dflash_ops.extract_draft_proposal_hidden_npu(
+                    draft_hidden, out=prop_buf
+                )
+            else:
+                proposal_hidden = draft_hidden[:, 1:, :].reshape(-1, self.hidden_size)
+            if self._greedy_sample_tp_fused(
+                proposal_hidden,
+                block_ids,
+                next_tokens,
+                base_logits=projected,
+            ):
+                return next_tokens
+            next_tokens[:, 0] = block_ids[:, 0]
             self._greedy_sample_from_vocab_parallel_head(
-                draft_hidden[:, 1:, :].reshape(-1, self.hidden_size),
+                proposal_hidden,
                 out=next_tokens[:, 1:],
                 base_logits=projected,
             )
-        else:
-            self._sample_block_from_q(
-                draft_hidden, self.draft_sampler, next_tokens, block_logits=block_logits
-            )
-        next_tokens.clamp_(min=0)
+            next_tokens.clamp_(min=0)
+            if (
+                self._publish_state_req_indices is not None
+                and self.runtime_states is not None
+                and int(self._publish_state_req_indices.shape[0]) == int(next_tokens.shape[0])
+                and self.device.type == "npu"
+                and getattr(
+                    _npu_dflash_ops, "has_write_spec_candidates_drafted_npu", lambda: False
+                )()
+            ):
+                _npu_dflash_ops.write_spec_candidates_drafted_npu(
+                    self.runtime_states.future_input_map,
+                    self.runtime_states.spec_candidates_ready,
+                    self._publish_state_req_indices,
+                    next_tokens,
+                )
+                self._published_in_draft = True
+            return next_tokens
+
+        self._sample_block_from_q(
+            draft_hidden,
+            self.draft_sampler,
+            next_tokens,
+            block_ids=block_ids,
+            block_logits=block_logits,
+        )
+        if not self._published_in_draft and not (
+            self.device.type == "npu"
+            and draft_hidden.shape[0] > 0
+            and self.draft_sampler._shard_ranks is None
+            and has_mega_draft_sample_q()
+        ):
+            next_tokens.clamp_(min=0)
         return next_tokens
 
     def _sample_block_from_q(
@@ -1920,24 +2441,10 @@ class DFlash(BaseDrafter):
         sampler: DraftProposalSampler,
         next_tokens: torch.Tensor,
         *,
+        block_ids: torch.Tensor | None = None,
         block_logits: torch.Tensor | None = None,
     ) -> None:
-        """Sample each block row from ``softmax(logits / T)`` and record its q.
-
-        Rows do not depend on each other's tokens, so one GEMM projects them
-        all. Row ``k`` is verify column ``k``, which ``propose`` calls step
-        ``k - 1`` (each step draws its own noise).
-
-        The rows go through the processor rather than a bare matmul, unlike the
-        greedy block: these logits ARE the target head's (``wire_target`` binds
-        the target's head and processor; a DFLASH draft has neither of its
-        own), so the scale and the softcap that standardize them are the
-        target's. The greedy block can skip both because a positive scale and
-        the monotone softcap leave the argmax where it is, but they move a
-        softmax, and a Muse Spark target's scale is 0.18. (DFlash2 instead
-        takes the scale and softcap of its candidate selector's own
-        projection, which the head monokernel bakes in.)
-        """
+        """Sample each block row from ``softmax(logits / T)`` and record its q."""
         bs = draft_hidden.shape[0]
         num_steps = self.spec_num_tokens - 1
         # Step-major, so each step's logits are one contiguous [bs, V] block.
@@ -1953,6 +2460,51 @@ class DFlash(BaseDrafter):
                 require_full_vocab=True,
             )
             block_logits = logits.view(num_steps, bs, logits.shape[-1])
+        if (
+            self.device.type == "npu"
+            and bs > 0
+            and sampler._shard_ranks is None
+            and has_mega_draft_sample_q()
+            and sampler._state_write_req_pool_indices_buf is not None
+        ):
+            publish_indices = self._publish_state_req_indices
+            can_publish = (
+                publish_indices is not None
+                and block_ids is not None
+                and self.runtime_states is not None
+                and int(publish_indices.shape[0]) == bs
+                and publish_indices.data_ptr()
+                == sampler._state_write_req_pool_indices_buf[:bs].data_ptr()
+            )
+            mega_draft_sample_q_npu(
+                block_logits,
+                sampler._req_pool_indices_buf[:bs],
+                sampler._state_write_req_pool_indices_buf[:bs],
+                sampler._pools.temperature,
+                sampler._pools.top_k,
+                sampler._pools.seed,
+                sampler._valid_cache_lengths,
+                sampler._draft_probs,
+                next_tokens,
+                round_offsets=sampler._round_offsets,
+                block_anchor_ids=block_ids,
+                future_input_map=(
+                    self.runtime_states.future_input_map if can_publish else None
+                ),
+                spec_candidates_ready=(
+                    self.runtime_states.spec_candidates_ready if can_publish else None
+                ),
+                inverse_vocab_map=sampler._inverse_vocab_map,
+                step=0,
+                offset_scale=sampler._spec_num_tokens,
+                sentinel=sampler._sentinel,
+                write_state=can_publish,
+            )
+            if can_publish:
+                self._published_in_draft = True
+            return
+        if block_ids is not None:
+            next_tokens[:, 0] = block_ids[:, 0]
         sampler.propose(block_logits, step=0, out=next_tokens[:, 1:])
 
     # ------------------------------------------------------------------
@@ -2122,21 +2674,25 @@ class DFlash(BaseDrafter):
         bs = base_ctx.bs
         current_tokens = self.block_ids_buf[:bs, 0]
         if base_ctx.num_extends == 0:
-            history = self.attn_backend.draft_history_view()
-            max_draft_prefix = history.max_tokens - self.draft_query_width
-            dflash_prepare_decode(
-                output_tokens=output_tokens,
-                accept_lengths=accept_lengths[:bs],
-                req_pool_indices=self.input_buffers.req_pool_indices_buf[:bs],
-                valid_cache_lengths=self.runtime_states.valid_cache_lengths,
-                draft_seq_lens=self.draft_seq_lens_buf[:bs],
-                block_end_lens=self.draft_block_end_lens_buf[:bs],
-                block_ids=self.block_ids_buf[:bs],
-                block_positions=self.block_positions_buf[:bs],
-                verify_width=self.spec_num_tokens,
-                draft_query_width=self.draft_query_width,
-                max_draft_prefix=max_draft_prefix,
-            )
+            if (
+                self._mega_post_verify_state is None
+                or self._mega_post_verify_state[0] != bs
+            ):
+                history = self.attn_backend.draft_history_view()
+                max_draft_prefix = history.max_tokens - self.draft_query_width
+                dflash_prepare_decode(
+                    output_tokens=output_tokens,
+                    accept_lengths=accept_lengths[:bs],
+                    req_pool_indices=self.input_buffers.req_pool_indices_buf[:bs],
+                    valid_cache_lengths=self.runtime_states.valid_cache_lengths,
+                    draft_seq_lens=self.draft_seq_lens_buf[:bs],
+                    block_end_lens=self.draft_block_end_lens_buf[:bs],
+                    block_ids=self.block_ids_buf[:bs],
+                    block_positions=self.block_positions_buf[:bs],
+                    verify_width=self.spec_num_tokens,
+                    draft_query_width=self.draft_query_width,
+                    max_draft_prefix=max_draft_prefix,
+                )
             return self._draft_native(current_tokens, prepared=True, base_ctx=base_ctx)
 
         self._current_tokens_from_output(

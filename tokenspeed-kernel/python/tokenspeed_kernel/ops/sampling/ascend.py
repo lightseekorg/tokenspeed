@@ -28,11 +28,23 @@ def has_mega_verify_sampling() -> bool:
     return False
 
 
+def has_mega_verify_and_post() -> bool:
+    return False
+
+
+def has_nan_merge_oov_decode() -> bool:
+    return False
+
+
 SamplingWorkspace = ErrorClass
+accumulate_accepted_prefix_npu = error_fn
+accumulate_counts_single_npu = error_fn
 chain_speculative_sampling_target_only = error_fn
 fused_topk_topp_renorm = error_fn
+mega_verify_and_post = error_fn
 mega_verify_sampling = error_fn
 min_p_renorm_prob = error_fn
+nan_merge_oov_decode_npu = error_fn
 prepare_sampling_scores = error_fn
 sample_from_probs = error_fn
 verify_chain_greedy = error_fn
@@ -40,11 +52,17 @@ verify_chain_greedy = error_fn
 if current_platform().is_npu:
     from tokenspeed_kernel_npu.ops.sampling import (
         SamplingWorkspace,
+        accumulate_accepted_prefix_npu,
+        accumulate_counts_single_npu,
         chain_speculative_sampling_target_only,
         fused_topk_topp_renorm,
+        has_mega_verify_and_post,
         has_mega_verify_sampling,
+        has_nan_merge_oov_decode,
+        mega_verify_and_post,
         mega_verify_sampling,
         min_p_renorm_prob,
+        nan_merge_oov_decode_npu,
         prepare_sampling_scores,
         sample_from_probs,
         verify_chain_greedy,
@@ -52,11 +70,17 @@ if current_platform().is_npu:
 
 __all__ = [
     "SamplingWorkspace",
+    "accumulate_accepted_prefix_npu",
+    "accumulate_counts_single_npu",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
+    "has_mega_verify_and_post",
     "has_mega_verify_sampling",
+    "has_nan_merge_oov_decode",
+    "mega_verify_and_post",
     "mega_verify_sampling",
     "min_p_renorm_prob",
+    "nan_merge_oov_decode_npu",
     "prepare_sampling_scores",
     "sample_from_probs",
     "verify_chain_greedy",

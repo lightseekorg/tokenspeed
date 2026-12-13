@@ -796,6 +796,32 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         """Borrow the static residual slice matching ``template`` for fused zeroing."""
         return self._acquire_residual_buffer(template)
 
+    def ensure_residual_buffer(
+        self,
+        rows: int,
+        hidden_size: int,
+        dtype: torch.dtype,
+        device: torch.device | str,
+    ) -> torch.Tensor | None:
+        """Return a static residual buffer slice sized for ``[rows, hidden_size]`` without allocating inside graphs."""
+        buffer = self._residual_buffer
+        target_shape = (int(rows), int(hidden_size))
+        if (
+            buffer is None
+            or buffer.shape[0] < target_shape[0]
+            or buffer.shape[1:] != target_shape[1:]
+            or buffer.dtype != dtype
+            or str(buffer.device) != str(device)
+        ):
+            if is_current_stream_capturing(device):
+                return None
+            with persistent_workspace_region():
+                self._residual_buffer = torch.empty(
+                    target_shape, dtype=dtype, device=device
+                )
+            return self._residual_buffer
+        return buffer[: target_shape[0]]
+
     def _zeroed_residual(self, template: torch.Tensor) -> torch.Tensor:
         """The residual stream the layers accumulate into, cleared in place."""
         residual = self._acquire_residual_buffer(template)

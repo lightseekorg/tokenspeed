@@ -89,6 +89,17 @@ class NanGuard:
         """Allow eligible decode logits audits to defer into the sampling kernel."""
         self._supports_deferred_logits_audit = bool(enabled)
 
+    @property
+    def is_enabled(self) -> bool:
+        return True
+
+    @staticmethod
+    def flush_deferred_logits_audit(logits_output: LogitsProcessorOutput) -> None:
+        pending = NanGuard.consume_deferred_logits_audit(logits_output)
+        if pending is not None:
+            guard, ctx = pending
+            guard._audit_logits_eager(logits_output, ctx)
+
     @staticmethod
     def consume_deferred_logits_audit(
         logits_output: LogitsProcessorOutput,
@@ -194,6 +205,27 @@ class NanGuard:
         Catches corruption past the logits (sampler/verify kernel output) and
         covers DP-sharded steps. Token ids are already rank-synced here.
         """
+        layout = ctx.output_layout
+        if (
+            output_tokens.device.type == "npu"
+            and layout.num_extends == 0
+            and layout.num_decodes > 0
+            and layout.decode_width >= 1
+            and self.flags.dtype == torch.int32
+        ):
+            from tokenspeed_kernel.ops.sampling.ascend import (
+                has_nan_merge_oov_decode,
+                nan_merge_oov_decode_npu,
+            )
+
+            if has_nan_merge_oov_decode():
+                nan_merge_oov_decode_npu(
+                    output_tokens.reshape(-1),
+                    self.flags,
+                    int(vocab_size),
+                    int(layout.decode_width),
+                )
+                return
         self._or_per_request((output_tokens < 0) | (output_tokens >= vocab_size), ctx)
 
     def audit_input_logprob_targets(
@@ -270,6 +302,10 @@ class _DisabledNanGuard(NanGuard):
 
     def __init__(self) -> None:  # no buffer
         pass
+
+    @property
+    def is_enabled(self) -> bool:
+        return False
 
     def enable_deferred_logits_audit(self, enabled: bool = True) -> None:
         pass
