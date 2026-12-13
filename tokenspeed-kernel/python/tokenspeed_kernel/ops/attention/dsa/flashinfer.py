@@ -45,6 +45,7 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 platform = current_platform()
 
@@ -142,11 +143,12 @@ def _get_dsa_sparse_workspace(
     device = torch.device(device)
     workspace = _dsa_sparse_workspace_buffers.get((device, lse))
     if workspace is None:
-        workspace = torch.zeros(
-            _DSA_LSE_WORKSPACE_BYTES if lse else _DSA_SPARSE_WORKSPACE_BYTES,
-            dtype=torch.uint8,
-            device=device,
-        )
+        with persistent_workspace_region():
+            workspace = torch.zeros(
+                _DSA_LSE_WORKSPACE_BYTES if lse else _DSA_SPARSE_WORKSPACE_BYTES,
+                dtype=torch.uint8,
+                device=device,
+            )
         _dsa_sparse_workspace_buffers[(device, lse)] = workspace
     return workspace
 
@@ -204,7 +206,9 @@ def _get_dsa_sparse_counter_buffer(
             )
         if counter is not None:
             _retired_dsa_sparse_counter_buffers.append(counter)
-        counter = torch.zeros(required_bytes, dtype=torch.uint8, device=device)
+        # A forward may grow it past its reservation; keep it in the retained region.
+        with persistent_workspace_region():
+            counter = torch.zeros(required_bytes, dtype=torch.uint8, device=device)
         _dsa_sparse_counter_buffers[device] = counter
     return counter
 

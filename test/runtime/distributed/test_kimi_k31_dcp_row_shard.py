@@ -24,7 +24,9 @@ by every rank of a KVP group, selects and attends like one rank holding the
 whole history, and the decode after it keeps its own arm.
 
 The block tables are long enough that the selection is a real top-k: the
-history exceeds ``index_topk`` by about a third.
+history exceeds ``index_topk`` by about a third. Where the selected sparse
+prefill core lacks ``row_shard`` (SM100-SM103) the leaf gathers no histories
+and keeps the sharded arm, which the same cases check attends alike.
 """
 
 from __future__ import annotations
@@ -114,11 +116,13 @@ def _row_shard_case(
     (leaf,) = [
         leaf for leaf in sharded[2].leaves.values() if isinstance(leaf, DSABackend)
     ]
-    assert leaf._history_rows_sharded
-    # As the engine does before sizing the cache (registry._prepare_fixed_workspaces).
-    leaf.preallocate_history_gather_workspace(
-        prompt + 4 * _BLOCK if workspace_tokens is None else workspace_tokens
-    )
+    rows_sharded = leaf._history_rows_sharded
+    assert leaf._history_prefill is rows_sharded
+    if rows_sharded:
+        # As the engine does before sizing the cache (registry._prepare_fixed_workspaces).
+        leaf.preallocate_history_gather_workspace(
+            prompt + 4 * _BLOCK if workspace_tokens is None else workspace_tokens
+        )
     hidden = torch.randn(
         prompt + 2 * spec_width,
         256,
@@ -134,9 +138,11 @@ def _row_shard_case(
         side_effect=DSABackend._attend_history_rows,
     ) as attended:
         *outputs, _ = _prefill_then_decode_twice(*sharded, hidden, **run)
-    # The prefill took the row-sharded arm unless its history overflows the
-    # workspace; the decode steps kept theirs.
-    assert attended.call_count == (1 if workspace_tokens is None else 0)
+    # The prefill took the row-sharded arm where the core shards rows, unless
+    # its history overflows the workspace; the decode steps kept theirs.
+    assert attended.call_count == (
+        1 if rows_sharded and workspace_tokens is None else 0
+    )
     *expected, _ = _prefill_then_decode_twice(*whole, hidden, **run)
     for got, reference in zip(outputs, expected, strict=True):
         _assert_close_to_reference(got, reference.float(), fraction)
@@ -244,8 +250,10 @@ def _multi_group_case(
     (leaf,) = [
         leaf for leaf in sharded[2].leaves.values() if isinstance(leaf, DSABackend)
     ]
-    assert leaf._history_rows_sharded
-    leaf.preallocate_history_gather_workspace(history + 2 * _BLOCK)
+    rows_sharded = leaf._history_rows_sharded
+    assert leaf._history_prefill is rows_sharded
+    if rows_sharded:
+        leaf.preallocate_history_gather_workspace(history + 2 * _BLOCK)
     hidden = [
         torch.randn(
             history,
@@ -279,7 +287,11 @@ def _multi_group_case(
                     *stack_, hidden, slots=[0, 1, 2], spans=spans, tables=tables
                 )
             )
-            if stack_ is sharded:
+            if stack_ is sharded and not rows_sharded:
+                # The sharded arm plans no history prefill.
+                assert attended.call_count == before
+                assert leaf.history_prefill_plan() is None
+            elif stack_ is sharded:
                 # One row-sharded attention over the batch's groups.
                 assert attended.call_count == before + 1
                 plan = leaf.history_prefill_plan()
@@ -307,7 +319,7 @@ def _skip_off_nvidia() -> None:
     from tokenspeed_kernel.platform import current_platform
 
     if torch.cuda.is_available() and not current_platform().is_nvidia:
-        pytest.skip("only the trtllm-gen sparse core declares row_shard")
+        pytest.skip("AMD's KVP prefill over gathered histories splits no rows")
 
 
 @pytest.mark.parametrize(

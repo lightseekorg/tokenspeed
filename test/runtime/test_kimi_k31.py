@@ -2283,10 +2283,14 @@ def test_a_kvp_dsa_leaf_keeps_prefill_graphs_under_padded_replay(
     from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
-    chosen = "flashinfer_trtllm_dsa_prefill" if row_shard else "flashinfer_prims_dsa_prefill"
+    chosen = (
+        "flashinfer_trtllm_dsa_prefill" if row_shard else "flashinfer_prims_dsa_prefill"
+    )
 
     def select(family, mode, signature, *, traits, features=None):
-        return SimpleNamespace(name="flashinfer_trtllm_dsa_prefill" if features else chosen)
+        return SimpleNamespace(
+            name="flashinfer_trtllm_dsa_prefill" if features else chosen
+        )
 
     monkeypatch.setattr(dsa_configs, "select_kernel", select)
     monkeypatch.setattr(

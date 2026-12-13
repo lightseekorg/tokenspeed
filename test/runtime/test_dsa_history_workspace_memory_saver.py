@@ -21,10 +21,12 @@
 """A KVP prefill over gathered histories keeps nothing in ordinary allocator
 segments: its gathered-history workspace (at most ``DSA_KVP_HISTORY_TOKENS``
 of history) and the LSE-free sparse prefill's buffers are reserved in the
-attention-state region the engine builds the leaf in, and its plan is built
-there too, so after a forward through the row-sharded arm's sparse core a
-memory release leaves no ordinary segment, and a resume restores the
-workspace and the plan at their addresses."""
+attention-state region the engine builds the leaf in, its plan is built
+there too, and a sparse call longer than the reservation grows the core's
+counter in the kernel workspace region. So after forwards through the
+row-sharded arm's sparse core, the second one growing that counter, a memory
+release leaves no ordinary segment, and a resume restores the workspace and
+the plan at their addresses."""
 
 from __future__ import annotations
 
@@ -86,7 +88,11 @@ def _k31_leaf():
 
 
 def _check_history_workspace_release() -> None:
+    from functools import partial
     from types import SimpleNamespace
+
+    from tokenspeed_kernel.ops.attention.dsa import flashinfer as flashinfer_dsa
+    from tokenspeed_kernel.workspace import register_workspace_region
 
     from tokenspeed.runtime.layers.attention.configs.dsa import (
         DSA_KVP_HISTORY_TOKENS,
@@ -96,6 +102,8 @@ def _check_history_workspace_release() -> None:
     )
 
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    # As the model runner binds the kernel workspace region before building the leaf.
+    register_workspace_region(partial(saver.named_region, "workspace"))
     backend = _k31_leaf()
     # As the engine builds the leaf, sizes the cache and plans a forward.
     with saver.named_region("attention_state"):
@@ -107,9 +115,13 @@ def _check_history_workspace_release() -> None:
     assert nbytes == workspace.nbytes
     pointers = (workspace.kv.data_ptr(), plan_rows.data_ptr())
     layer = SimpleNamespace(scaling=0.1, logit_cap=0.0)
-    rows, slots = 16, 4096
+    slots = 4096
+    counters = flashinfer_dsa._dsa_sparse_counter_buffers
+    device = torch.device("cuda", torch.cuda.current_device())
     generator = torch.Generator(device="cuda").manual_seed(3)
-    for cycle in range(2):
+    # The second call's rows (128 core heads) outgrow the counter reserved at startup.
+    for cycle, rows in enumerate((16, flashinfer_dsa._lse_chunk_tokens(128) + 64)):
+        counter_bytes = counters[device].numel()
         # The row-sharded arm's sparse core: this rank's rows with every head
         # (96 gathered heads run as 128), LSE-free, against a gathered buffer.
         query = torch.randn(rows, 128, 576, device="cuda", generator=generator).to(
@@ -129,6 +141,7 @@ def _check_history_workspace_release() -> None:
         lens = torch.full((rows,), 2048, device="cuda", dtype=torch.int32)
         out = backend._prefill_rows(layer, query, kv, topk, lens, None, slots)
         assert out.shape[0] == rows and bool(torch.isfinite(out.float()).all())
+        assert (counters[device].numel() > counter_bytes) is (cycle == 1)
         del query, kv, topk, lens, out
         torch.cuda.synchronize()
         gc.collect()

@@ -1383,7 +1383,11 @@ def test_an_nvidia_kvp_leaf_gathers_histories_only_where_its_core_shards_rows(
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     def select(family, mode, signature, *, traits, features=None):
-        assert (family, mode, traits["return_lse"]) == ("attention", "dsa_prefill", False)
+        assert (family, mode, traits["return_lse"]) == (
+            "attention",
+            "dsa_prefill",
+            False,
+        )
         if not features:
             return SimpleNamespace(name=core)
         if _NVIDIA_PREFILL_CORES[core] is None:

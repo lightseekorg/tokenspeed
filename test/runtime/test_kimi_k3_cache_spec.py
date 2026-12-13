@@ -318,6 +318,80 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
         assert recipe.workspace_bytes() == 0
 
 
+# Asks the row_shard question of K3.1's KVP8 target in a fresh process before
+# any attention backend is imported, as the recipe sizes the cache, then again
+# after the DSA leaf's import; prints both answers.
+_CORE_QUERY_BEFORE_THE_BACKEND = """
+import sys
+
+import torch
+
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+from tokenspeed.runtime.layers.attention.configs.dsa import (
+    DSAConfig,
+    dsa_kvp_history_rows_sharded,
+)
+
+spec = DSAConfig(
+    backend_name="dsa",
+    num_attention_heads=96,
+    num_kv_heads=96,
+    head_dim=192,
+    attn_tp_size=8,
+    kv_lora_rank=512,
+    qk_nope_head_dim=128,
+    qk_rope_head_dim=64,
+    v_head_dim=128,
+    scaling=192**-0.5,
+    kv_cache_dim=576,
+    index_topk=2048,
+    index_head_dim=128,
+    index_n_heads=64,
+    index_k_format="fp8_scaled",
+    indexer_logits_dtype=torch.float32,
+)
+config = AttnConfig(
+    device="cuda",
+    dtype=torch.bfloat16,
+    kv_cache_dtype=torch.float8_e4m3fn,
+    kernel_page_size=None,
+    context_len=4096,
+    max_bs=4,
+    max_resident_requests=4,
+    kv_cache_quant_method=None,
+    kvp_size=8,
+    kvp_group=tuple(range(8)),
+    components=(spec,),
+)
+assert "tokenspeed.runtime.layers.attention.backends.paged.dsa" not in sys.modules
+before = dsa_kvp_history_rows_sharded(config)
+import tokenspeed.runtime.layers.attention.backends.paged.dsa  # noqa: E402,F401
+
+print(before, dsa_kvp_history_rows_sharded(config))
+"""
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_the_row_shard_query_does_not_depend_on_the_backend_import() -> None:
+    """The recipe sizes the history gather workspace before the engine
+    imports the DSA leaf, whose kernel package registers the sparse prefill
+    cores: the row_shard query registers them itself, so it answers the same
+    before that import as after it."""
+    import subprocess
+    from pathlib import Path
+
+    result = subprocess.run(
+        [sys.executable, "-c", _CORE_QUERY_BEFORE_THE_BACKEND],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr
+    before, after = result.stdout.split()[-2:]
+    assert before == after, result.stdout
+
+
 def test_prefill_only_kimi_reserves_no_decode_workspace() -> None:
     """A prefill-only engine has no decode records, with or without a drafter."""
     recipe, _, _ = kimi_tp8_layout(

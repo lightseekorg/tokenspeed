@@ -229,7 +229,10 @@ def _dsa_prefill_core_shards_rows(config: AttnConfig) -> bool:
     call selects (as ``DSABackend._sparse_leaf_probes`` mirrors it) declares
     the ``row_shard`` feature: its one read of a row's selected KV serves
     every head. The registry is static, so every rank and the cache recipe
-    agree."""
+    agree; the recipe asks before the backend's import registers the cores,
+    so the query registers them itself."""
+    import tokenspeed_kernel.ops.attention.dsa  # noqa: F401  (registers the cores)
+
     spec = config.component(DSAConfig)
     q_dtype = (
         torch.float8_e4m3fn
