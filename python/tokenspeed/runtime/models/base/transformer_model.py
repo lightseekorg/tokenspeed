@@ -128,8 +128,11 @@ class BaseTransformerModel(nn.Module):
         input_embeds: torch.Tensor | None = None,
         input_deepstack_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
-        """``input_deepstack_embeds`` holds visual deepstack features, one
-        hidden-width slice per early layer, added to that layer's output."""
+        """Run the embedding, the decoder layers and the final norm.
+
+        ``input_deepstack_embeds`` holds visual deepstack features, one
+        hidden-width slice per early layer, added to that layer's output.
+        """
 
         hidden_states = input_embeds
         residual = None
