@@ -326,6 +326,25 @@ public:
                         : std::vector<CacheBlockRef>{};
     }
 
+    // A parent a parent-fit scan finds emptiable (EmptiableParents).
+    struct EmptiableParent {
+        std::uint64_t newest_access_epoch;
+        std::int32_t lcm_block_id;
+        std::uint32_t group_id;
+    };
+    // The buffer the scan fills is lent out and given back: a full pool makes
+    // it hold about every parent, and a fresh one would be faulted in again
+    // on every admission. A scan that overlaps another starts from empty.
+    std::vector<EmptiableParent> BorrowEmptiableParentBuffer() const noexcept {
+        return std::exchange(emptiable_parent_buffer_, {});
+    }
+    void ReturnEmptiableParentBuffer(std::vector<EmptiableParent> buffer) const noexcept {
+        if (buffer.capacity() > emptiable_parent_buffer_.capacity()) {
+            buffer.clear();
+            emptiable_parent_buffer_ = std::move(buffer);
+        }
+    }
+
     std::optional<std::uint32_t> BoundGroup(std::int32_t lcm_block_id) const {
         return lcmBlock(lcm_block_id).bound_group;
     }
@@ -750,6 +769,8 @@ private:
     mutable FixedSlotResource control_memory_{SlotShape::Of<internal_cache_block_ref::CacheBlockControl>(), 256,
                                               std::pmr::new_delete_resource()};
     std::vector<LcmBlock> lcm_blocks_;
+    // Scratch lent to parent-fit scans; empty while one holds it.
+    mutable std::vector<EmptiableParent> emptiable_parent_buffer_;
     // Free parents are interchangeable: release appends and allocation consumes
     // the front. Bound parents have per-group, per-bucket availability indices.
     std::deque<std::int32_t> free_parent_ids_;

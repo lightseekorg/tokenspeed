@@ -268,6 +268,7 @@ public:
             : groups_{groups},
               pool_{pool},
               protected_locations_{protected_locations},
+              unread_{pool.BorrowEmptiableParentBuffer()},
               scanned_groups_(groups.size(), false) {
             _assert(cached.size() == groups.size(), "every group has a cached flag");
             std::vector<std::span<const PrefixCacheIndex::ParentEntries>> entries_by_group(groups.size());
@@ -283,7 +284,8 @@ public:
                 const std::int32_t num_parents = pool.NumLcmBlocks();
                 // A full cache makes nearly every parent emptiable. Reserving
                 // the bound up front replaces a chain of ever larger copies
-                // with one allocation whose untouched pages are never faulted in.
+                // with one allocation whose untouched pages are never faulted in;
+                // the pool keeps it for the next scan.
                 unread_.reserve(static_cast<std::size_t>(num_parents));
                 // Ids 1..NumLcmBlocks, counted so INT32_MAX ends the loop.
                 for (std::int32_t i = 0; i < num_parents; ++i) {
@@ -308,6 +310,10 @@ public:
                 std::ranges::make_heap(unread_, EmptiesLater{});
             }
         }
+
+        ~EmptiableParents() { pool_.ReturnEmptiableParentBuffer(std::move(unread_)); }
+        EmptiableParents(const EmptiableParents&) = delete;
+        EmptiableParents& operator=(const EmptiableParents&) = delete;
 
         // Lower bound on the earliest parent's newest epoch without reading
         // parent slots; nullopt once no parent remains.
@@ -393,11 +399,7 @@ public:
     private:
         // 16 bytes: the unread heap holds about every parent of a full
         // cache, so its size bounds the cost of building it.
-        struct Parent {
-            std::uint64_t newest_access_epoch;
-            std::int32_t lcm_block_id;
-            std::uint32_t group_id;
-        };
+        using Parent = BlockPool::EmptiableParent;
         static_assert(sizeof(Parent) == 16);
         // A parent read, with its children in candidate order (children_).
         struct ReadParent {
