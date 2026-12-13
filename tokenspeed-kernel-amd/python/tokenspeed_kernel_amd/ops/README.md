@@ -2468,11 +2468,12 @@ keys.
 
 The gfx950 selector reads each row's live width only. In calls of fewer than
 256 rows, rows of at most 16K columns (16 a lane) select from registers, with
-4, 8 or 16 warps by the widest row. Wider rows split by their live width into parts
-(`select_parts_gfx950`): each part selects its top-k and writes its picks'
-logits, and one merge launch selects from the parts' picks, with as few warps
-as hold them. Otherwise the selector runs one workgroup per query in LDS and
-reads the row twice:
+4, 8 or 16 warps by the widest row; block maxima select in LDS. When the CUs
+hold at least 4 parts of each row, wider rows split by their live width into
+parts (`select_parts_gfx950`): each part selects its top-k and writes its
+picks' logits, and one merge launch selects from the parts' picks, with as few
+warps as hold them. Otherwise the selector runs one workgroup per query in
+LDS and reads the row twice:
 
 1. A histogram of the top 11 key bits finds the pivot digit of the K-th
    largest logit.
@@ -2495,17 +2496,18 @@ workgroup keeps 512 lanes and the 2048-bin histograms.
 Block selection takes the maximum logit of each 8-row block, forces the
 newest visible block to `+inf`, and keeps the top blocks in ascending order.
 On gfx950 the grouped scorer (or one kernel) writes the visible block maxima
-and the gfx950 row selector picks up to 2048 blocks. When it does not split,
-it also gathers the picked blocks' logits in the same launch. Some rows select
-within their best blocks, which hold every top-k row for finite scores: a
-candidate source with more blocks than top-k within its candidate blocks, and
-a Full row without blocks wider than `16 * topk` columns within its best
-`topk + 1` blocks (the forced newest block takes one more). Outside packed
-windows, such a Full row whose select splits into at least 5 parts selects
-directly instead. The portable Triton block select runs one
-program per query: it reads only the visible blocks, runs a four-pass MSD
-radix select (8 key bits per pass), and emits the picks in block order, so no
-sort is needed.
+and the gfx950 row selector picks up to 2048 blocks. Some rows select within
+their best blocks, which hold every top-k row for finite scores: a candidate
+source with more blocks than top-k within its candidate blocks, and a Full row
+without blocks wider than `16 * topk` columns within its best `topk + 1`
+blocks (the forced newest block takes one more). Outside packed windows, such
+a Full row selects directly in tiles of more than 512 rows or when its select
+splits into at least 5 parts. The block select also gathers the picked blocks'
+logits in the same launch in packed windows and, outside them, for at most 64
+rows when it does not split; otherwise a gather kernel does. The portable
+Triton block select runs one program per query: it reads only the visible
+blocks, runs a four-pass MSD radix select (8 key bits per pass), and emits the
+picks in block order, so no sort is needed.
 
 ### gfx950 DeepSeek V4.1 selected attention
 

@@ -3669,15 +3669,19 @@ def select_parts_gfx950(
 ) -> int:
     """Parts a row of the select splits into, for rows wider than one register
     select: as many as the CUs hold of each row's (two 8-warp parts a CU for at
-    most 512 picks, else one 16-warp part), at most 16; one when fewer than 2
+    most 512 picks, else one 16-warp part), at most 16; one when fewer than 4
     fit. Below 6 parts of 8 warps, a row takes one more: each part is long
     then, and one more shortens the longest by more than it adds to the merge."""
     if width <= _REG_PER:
         return 1
     parts = min(16, (2 if topk <= 512 else 1) * _cu_count(device) // queries)
+    # The merge costs about a select of the parts' picks: more than fewer
+    # parts save on rows that are not long.
+    if parts < 4:
+        return 1
     if topk <= 512 and parts < 6:
         parts += 1
-    return parts if parts >= 2 else 1
+    return parts
 
 
 def _launch_select(
@@ -3725,9 +3729,10 @@ def _launch_select(
         regs = True
     else:
         # Candidate rows and many rows take 8 warps a row: fewer collected
-        # slots to scan in LDS. Rows that turn out short use registers.
+        # slots to scan in LDS. Rows that turn out short use registers, except
+        # block maxima (their selects are faster in LDS).
         warps = 8 if queries >= 256 or candidates is not None else _SELECT_WARPS
-        regs = vec and ids_ordered and queries < 256
+        regs = vec and ids_ordered and queries < 256 and unit == 1
     gluon_dsv41_index_topk_select_gfx950[(queries * chunks,)](
         logits,
         logits if candidates is None else candidates,
@@ -3946,12 +3951,21 @@ def launch_gluon_dsv41_index_block_select_gfx950(
         raise ValueError("block select requires unit inner strides")
     if queries > 1 and visible.stride(0) != 1:
         raise ValueError("block select requires contiguous visible row counts")
-    if gather is not None and packed is None:
-        parts = select_parts_gfx950(
-            queries, width // 8, block_out.shape[1], logits.device
+    # Outside packed windows the gather kernel serves a split block select
+    # (there one program a row would gather a row's blocks alone) and more than
+    # 64 rows (its programs gather them faster than the select's).
+    if (
+        gather is not None
+        and packed is None
+        and (
+            queries > 64
+            or select_parts_gfx950(
+                queries, width // 8, block_out.shape[1], logits.device
+            )
+            > 1
         )
-        if parts > 1:
-            gather = None
+    ):
+        gather = None
     gathered = gather is not None
     if gather is not None:
         gather = (

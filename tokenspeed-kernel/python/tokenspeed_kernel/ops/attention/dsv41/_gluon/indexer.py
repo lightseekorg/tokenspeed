@@ -779,12 +779,14 @@ def run_dsv41_csa2_index_topk(
                 )
                 # A Full row that emits no blocks (a ratio-2 layer) selects over its
                 # best topk + 1 blocks: the top-k rows lie in at most topk blocks,
-                # and the forced newest block takes at most one more.
+                # and the forced newest block takes at most one more. Above 512 rows
+                # (prefill) the direct select fills the GPU and reads less.
                 full_within = (
                     rows_within_blocks
                     and tile_candidates is None
                     and not make_blocks
                     and int(topk) * 16 < width
+                    and query_end - query_begin <= 512
                     and (
                         split_rows is None
                         or split_rows(
