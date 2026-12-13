@@ -32,6 +32,7 @@
 #include <memory>
 #include <memory_resource>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
@@ -237,6 +238,9 @@ protected:
             selection.eviction = std::move(*eviction);
             return true;
         }
+        if (constraints.request_reclaim_candidates.empty() && useDeviceSegmentOrder()) {
+            return selectClosedSegments(block_demands, constraints, selection);
+        }
         if (const std::optional<std::vector<VictimCandidate>> through_fit =
                 candidatesThroughParentFit(block_demands, constraints)) {
             selectThroughParentFit(*through_fit, block_demands, constraints, selection);
@@ -340,6 +344,96 @@ protected:
         if (!fits) return false;
         selection.eviction.victims =
             selection.eviction_plan.Minimize(std::move(selection.eviction.victims), block_demands);
+        return true;
+    }
+
+    // A planner that also takes blocks past the segment rules needs the
+    // individual candidates the ordinary walk passes over.
+    virtual bool useDeviceSegmentOrder() const { return evicts_segments_ && boundary_tree_.RanksDeviceSegments(); }
+
+    // Each boundary leaves with every Device descendant. With no State,
+    // sliding entries or request releases, a blocked subtree stays blocked
+    // and a chosen one only changes by being absorbed into an ancestor.
+    // Charge each block once, then emit the maximal sets in selection order.
+    bool selectClosedSegments(std::span<const BlockPlacementDemand> demands,
+                              const AdmissionCandidateConstraints& constraints,
+                              AdmissionSelectionState& selection) const {
+        ProfileSpan profile_span{"AdmissionPlanner::selectClosedSegments"};
+        using Node = BoundaryTree::Node;
+        enum class Visit { kBlocked, kCandidate, kSuffix };
+        FlatHashMap<const Node*, Visit> visited{&selection.scratch};
+        std::vector<const Node*> roots;
+        std::vector<const Node*> pending;
+        CacheEvictionPlan& trial = selection.eviction_plan;
+        const auto& order = boundary_tree_.RankedDeviceSegments();
+        auto next = order.begin();
+        const auto can_take = [&](const Node* root) {
+            pending.clear();
+            pending.push_back(root);
+            for (std::size_t i = 0; i < pending.size(); ++i) {
+                const Node* node = pending[i];
+                for (const auto& member : node->DeviceMembers()) {
+                    if (!member.block->unique() ||
+                        constraints.protected_locations.contains((*member.block)->Location())) {
+                        visited[node] = Visit::kBlocked;
+                        return false;
+                    }
+                }
+                for (const Node* child = node->first_child; child; child = child->next_sibling) {
+                    if (!child->OnDevice()) continue;
+                    if (const Visit* status = visited.Find(child)) {
+                        if (*status == Visit::kBlocked) return false;
+                    } else {
+                        pending.push_back(child);
+                    }
+                }
+            }
+            return true;
+        };
+        const bool fit = trial.SelectUntilFits(demands, [&] {
+            while (next != order.end()) {
+                const Node* root = next->second;
+                ++next;
+                if (visited.contains(root)) continue;
+                if (!can_take(root)) {
+                    visited[root] = Visit::kBlocked;
+                    continue;
+                }
+                roots.push_back(root);
+                for (const Node* node : pending) {
+                    visited[node] = node == root ? Visit::kCandidate : Visit::kSuffix;
+                    for (const auto& member : node->DeviceMembers()) {
+                        trial.Remove(member.group_id, (*member.block)->Location());
+                    }
+                }
+                return true;
+            }
+            return false;
+        });
+        if (!fit) return false;
+
+        std::vector<VictimSet> victims;
+        for (const Node* root : roots) {
+            if (const auto* parent = visited.Find(root->parent); parent && *parent != Visit::kBlocked) continue;
+            VictimSet& set = victims.emplace_back(selection.member_resource);
+            // Reverse preorder with rightmost child first gives the same
+            // postorder as walkSubtree, including branch order.
+            pending.clear();
+            pending.push_back(root);
+            while (!pending.empty()) {
+                const Node* node = pending.back();
+                pending.pop_back();
+                for (const Node* child = node->first_child; child; child = child->next_sibling) {
+                    if (child->OnDevice()) pending.push_back(child);
+                }
+                const bool suffix = *visited.Find(node) == Visit::kSuffix;
+                for (const auto& member : node->DeviceMembers() | std::views::reverse) {
+                    set.members.push_back({member.group_id, (*member.block)->Location(), suffix, false});
+                }
+            }
+            std::ranges::reverse(set.members);
+        }
+        selection.eviction.victims = trial.Minimize(std::move(victims), demands);
         return true;
     }
 

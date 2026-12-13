@@ -126,6 +126,18 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
     // Host writes back to Disk, and Disk feeds only Host.
     _assert(disk_pool_ == nullptr || (host_pool_ != nullptr && write_back_evictions),
             "a Disk tier needs a Host tier under the write-back policy");
+    // Bound the cost of maintaining a boundary's small, ordered member list.
+    constexpr std::int32_t kMaxRankedBlocksPerPage = 32;
+    if (write_back_evictions && metadata_.num_state_groups == 0 &&
+        std::ranges::all_of(groups_, [](const CacheGroup& group) {
+            return group.Spec().replayable || (group.Matcher().IsPrefixClosed() && !group.Spec().sink_tokens);
+        })) {
+        std::int64_t blocks = 0;
+        for (const CacheGroup& group : groups_) {
+            if (!group.Spec().replayable) blocks += BlocksPerBoundary(group.Id());
+        }
+        if (blocks > 0 && blocks <= kMaxRankedBlocksPerPage) boundary_tree_.EnableDeviceSegmentRanking();
+    }
     for (CacheGroup& group : groups_) {
         const CacheGroupSpec& spec = group.Spec();
         pool_.RegisterGroup(group.Id(), spec.cache_blocks_per_lcm_block, spec.shard_count);

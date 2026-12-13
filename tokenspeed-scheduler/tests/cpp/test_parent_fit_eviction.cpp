@@ -48,6 +48,8 @@ public:
     using AdmissionPlanner::AdmissionPlanner;
 
 protected:
+    bool useDeviceSegmentOrder() const override { return false; }
+
     std::optional<std::vector<VictimCandidate>> candidatesThroughParentFit(
         std::span<const BlockPlacementDemand>, const AdmissionCandidateConstraints&) const override {
         return std::nullopt;
@@ -61,6 +63,12 @@ public:
     static inline std::size_t shortcuts = 0;
 
 protected:
+    bool useDeviceSegmentOrder() const override {
+        const bool ranked = AdmissionPlanner::useDeviceSegmentOrder();
+        if (ranked) ++shortcuts;
+        return ranked;
+    }
+
     std::optional<std::vector<VictimCandidate>> candidatesThroughParentFit(
         std::span<const BlockPlacementDemand> block_demands,
         const AdmissionCandidateConstraints& constraints) const override {
@@ -73,7 +81,7 @@ protected:
 
 // DeepSeek V4.1's layout in miniature: two cached full-history groups and two
 // replayable windows that never cache, so a prefill needs empty parents.
-SchedulerConfig FourGroupConfig(std::int32_t parents, std::int32_t shards) {
+SchedulerConfig FourGroupConfig(std::int32_t parents, std::int32_t shards, bool write_back) {
     SchedulerConfig config{};
     config.prefix_granularity = kPage;
     config.device_allocator.total_pages = parents + 1;
@@ -109,7 +117,12 @@ SchedulerConfig FourGroupConfig(std::int32_t parents, std::int32_t shards) {
     group("global_r2", 8, 4, shards, std::nullopt);
     group("global_r1", 4, 6, shards, std::nullopt);
     group("compressor_tail", 2, 5, 1, 2);
-    return config;
+    if (write_back) {
+        config.host_allocator.total_pages = parents + 1;
+        config.disable_l2_cache = false;
+        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    }
+    return WithHostPackingFromDevice(config);
 }
 
 using Member = std::tuple<std::uint32_t, std::int32_t, std::int32_t, bool, bool>;
@@ -146,9 +159,10 @@ struct Request {
     std::uint64_t access_epoch{0};
 };
 
-class ParentFitEvictionTest : public ::testing::TestWithParam<std::int32_t> {
+class ParentFitEvictionTest : public ::testing::TestWithParam<std::tuple<std::int32_t, bool>> {
 protected:
-    ParentFitEvictionTest() : scheduler_{FourGroupConfig(/*parents=*/40, GetParam())} {}
+    ParentFitEvictionTest()
+        : scheduler_{FourGroupConfig(/*parents=*/40, std::get<0>(GetParam()), std::get<1>(GetParam()))} {}
 
     CacheCoordinator& Coordinator() { return SchedulerTestAccess::Coordinator(scheduler_); }
     const BlockPool& Pool() { return SchedulerTestAccess::Pool(scheduler_); }
@@ -174,7 +188,7 @@ protected:
             return planAdmissionWith<Planner>(
                 Coordinator().Store(), Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
                 Coordinator().Prober().ProbePrefix(probed), replayed.empty() ? demands : replayed, computed,
-                copy_in_point, /*shapes=*/{}, /*claimed=*/{}, /*evicts_segments=*/false, nullptr);
+                copy_in_point, /*shapes=*/{}, /*claimed=*/{}, /*evicts_segments=*/std::get<1>(GetParam()), nullptr);
         };
         const auto expect_same_plan = [&](std::optional<std::int32_t> copy_in_point) {
             const std::optional<AdmissionPlan> shortcut = plan.template operator()<CountingPlanner>(copy_in_point);
@@ -229,7 +243,7 @@ protected:
 };
 
 TEST_P(ParentFitEvictionTest, SelectsWhatTheWalkSelects) {
-    std::mt19937 random(20261118 + GetParam());
+    std::mt19937 random(20261118U + static_cast<std::uint32_t>(std::get<0>(GetParam())));
     std::vector<std::vector<std::int32_t>> histories;
     std::vector<Request> active;
     std::int32_t next_token = 1;
@@ -287,6 +301,7 @@ TEST_P(ParentFitEvictionTest, SelectsWhatTheWalkSelects) {
                 CacheCoordinatorTestAccess::EvictCachedBlock(Coordinator(), g, location);
             }
         }
+        if (std::get<1>(GetParam())) Coordinator().TakeEvictedSegments();
         if (HasFailure()) {
             FAIL() << "step " << step;
         }
@@ -298,7 +313,7 @@ TEST_P(ParentFitEvictionTest, SelectsWhatTheWalkSelects) {
     EXPECT_GT(CountingPlanner::shortcuts, 1000u);
 }
 
-INSTANTIATE_TEST_SUITE_P(Shards, ParentFitEvictionTest, ::testing::Values(1, 2));
+INSTANTIATE_TEST_SUITE_P(Shards, ParentFitEvictionTest, ::testing::Combine(::testing::Values(1, 2), ::testing::Bool()));
 
 // Hybrid State + packed-KV + replayable-SWA layout (in miniature) to verify
 // that Device parent-fit eviction matches the full candidate walk with
