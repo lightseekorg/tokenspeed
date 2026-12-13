@@ -418,6 +418,11 @@ class Envs:
     # inference process entry so the value reaches NVSHMEM regardless of how
     # the process was spawned; unset leaves NVSHMEM's own default in place.
     NVSHMEM_IB_TRAFFIC_CLASS = EnvInt(None)
+    # Opt-in release of symmetric-memory communication workspaces (Lamport A2A,
+    # LL exchanges/broadcasts, Triton RSAG, and plugin symmetric states) via
+    # CommLifecycleOwner on NCCL sleep, trading wake-time graph recapture for
+    # lower offloaded GPU memory during RL colocation.
+    TOKENSPEED_RELEASE_SYMMETRIC_COMM_ON_SLEEP = EnvBool(False)
 
     # Runtime behavior
     TOKENSPEED_WORKSPACE_INITIAL_MB = EnvInt(256)

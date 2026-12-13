@@ -223,6 +223,14 @@ class ModelRunner:
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=server_args.enable_memory_saver, device=self.device
         )
+        # Register the persistent workspace region before model loading so
+        # deferred initialize_communication callbacks (e.g. Lamport shard
+        # exchanges created during layer construction) place their local
+        # pointers, epochs, and output buffers in the pausable workspace pool
+        # rather than the untagged default allocator.
+        register_workspace_region(
+            partial(self.memory_saver_adapter.named_region, "workspace")
+        )
         # Layers and checkpoint loaders capture their model's placement at construction.
         # Restore the target global after building a draft; the two banks have different ids.
         target_placement = get_global_expert_location_metadata()

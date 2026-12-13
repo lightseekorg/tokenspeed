@@ -133,12 +133,27 @@ class TokenSpeedA2ALamportState:
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
-    def __del__(self) -> None:
+    def close(self) -> None:
+        """Drop rendezvous peer mappings before releasing symmetric scratch storage."""
         # Keep scratch tensors alive while PyTorch drops the peer mappings.
         # Freeing scratch first can abort during multicast unbind in Torch 2.9.
         self.handle = None
         self.chunk_handle = None
         self.chunk_flag_handle = None
+        self.peers = None
+        self.control = None
+        self.output = None
+        self.chunk_peers = None
+        self.chunk_flag_peers = None
+        self.chunk_control = None
+        self.fp8_output = None
+        self.fp8_scales = None
+        self.scratch = None
+        self.chunk_scratch = None
+        self.chunk_flags = None
+
+    def __del__(self) -> None:
+        self.close()
 
     def prepare_fp8_quantization(self):
         """Allocate borrowed FP8 values and MN-major FP32 scales before capture.
@@ -152,16 +167,17 @@ class TokenSpeedA2ALamportState:
         if self.fp8_output is not None:
             return
         padded_rows = (self.tp_size * self.max_rows + 3) // 4 * 4
-        self.fp8_output = torch.empty(
-            (padded_rows, self.channels // self.tp_size),
-            dtype=torch.float8_e4m3fn,
-            device=self.output.device,
-        )
-        self.fp8_scales = torch.empty(
-            padded_rows * (self.channels // self.tp_size // 128),
-            dtype=torch.float32,
-            device=self.output.device,
-        )
+        with persistent_workspace_region():
+            self.fp8_output = torch.empty(
+                (padded_rows, self.channels // self.tp_size),
+                dtype=torch.float8_e4m3fn,
+                device=self.output.device,
+            )
+            self.fp8_scales = torch.empty(
+                padded_rows * (self.channels // self.tp_size // 128),
+                dtype=torch.float32,
+                device=self.output.device,
+            )
 
     def prepare_chunk_exchange(self, threshold_bytes):
         """Collectively enable vectorized chunk publication before capture.

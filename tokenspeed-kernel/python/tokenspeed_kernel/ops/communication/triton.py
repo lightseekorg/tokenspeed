@@ -129,6 +129,11 @@ class TritonRSAGState:
     comm_buff: torch.Tensor | None
     symm_mem_hdl: object | None
 
+    def close(self) -> None:
+        """Drop rendezvous handle before releasing symmetric storage."""
+        self.symm_mem_hdl = None
+        self.comm_buff = None
+
 
 @dataclass
 class DpSamplingState:
@@ -1093,7 +1098,11 @@ def nvidia_create_rsag_state(
     # forward (which runs under @maybe_inference_mode). Pair with no_grad
     # so we don't accidentally re-enable autograd just to escape inference.
     with torch.inference_mode(False), torch.no_grad():
-        comm_buff = symm_mem.empty(
+        from tokenspeed_kernel.ops.communication._cuda.symmetric_memory import (
+            empty_owned_symmetric,
+        )
+
+        comm_buff = empty_owned_symmetric(
             (max_tokens, hidden_size), dtype=torch.bfloat16, device=device
         )
     free_gpu_memory_after = _get_available_gpu_memory(torch.cuda.current_device())

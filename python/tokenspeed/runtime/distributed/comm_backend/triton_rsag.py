@@ -54,6 +54,33 @@ class TritonRSAGBackend:
         self._fallback = fallback
         # (group_tuple, hidden_size) -> Triton RS/AG state
         self._instances = {}
+        self._released_specs: list[tuple[Group, int]] = []
+
+    def release(self) -> None:
+        """Idempotently release cached Triton RS/AG symmetric workspaces."""
+        for key, state in list(self._instances.items()):
+            if key not in self._released_specs:
+                self._released_specs.append(key)
+            close = getattr(state, "close", None)
+            if callable(close):
+                close()
+        self._instances.clear()
+
+    def restore(self) -> None:
+        """Idempotently re-create Triton RS/AG workspaces in deterministic order."""
+        specs = list(self._released_specs)
+        for group, hidden_size in specs:
+            self._get_or_create(group, hidden_size)
+        self._released_specs.clear()
+
+    def close(self) -> None:
+        """Drop all Triton RS/AG workspaces and pending restore metadata."""
+        for state in self._instances.values():
+            close = getattr(state, "close", None)
+            if callable(close):
+                close()
+        self._instances.clear()
+        self._released_specs.clear()
 
     def _get_or_create(self, group: Group, hidden_size: int):
         key = (group, hidden_size)
