@@ -2947,7 +2947,8 @@ def new_index_metadata(
     graph, on the rows' summed visible lengths, each clamped to the table's
     capacity and rounded up to 64. AMD Gluon on CDNA4 packs Full logits into
     as many budget windows as that total needs instead of as capacity-wide
-    rows need; rows past the bound are not selected.
+    rows need. A bound below the rows' actual total leaves the selections of
+    the rows past it undefined (stale or uninitialized ids).
     """
     from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexMetadata
 
