@@ -216,15 +216,16 @@ def test_speculative_verify_workspace_is_reserved_outside_the_arena(
 
 
 def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
-    """Kimi-K3.1 over KVP pages on AMD or NVIDIA (a prefill over gathered
+    """Kimi-K3.1 over KVP pages on AMD, or on NVIDIA where the registry's
+    sparse prefill core declares ``row_shard`` (a prefill over gathered
     histories, ``dsa_kvp_history_prefill``): the recipe plans the DSA history
     gather workspace beside the KDA verify staging, and alone on a
     prefill-only engine; elsewhere or in a bitwise envelope the verify
-    staging alone. Where the registry's sparse prefill core declares
-    ``row_shard`` (``dsa_kvp_history_rows_sharded``) the workspace holds at
-    most ``DSA_KVP_HISTORY_TOKENS`` of history; elsewhere one whole history.
-    The registry is stood in for by one core with and one without the
-    feature."""
+    staging alone. Under ``row_shard`` (``dsa_kvp_history_rows_sharded``) the
+    workspace holds at most ``DSA_KVP_HISTORY_TOKENS`` of history; on AMD one
+    whole history. The registry is stood in for by a selected core that
+    declares the feature, one beside a lower-priority core declaring it, and
+    one where no core does."""
     from dataclasses import replace
     from types import SimpleNamespace
 
@@ -256,7 +257,8 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
         ),
     )
 
-    def on(is_amd: bool, is_nvidia: bool = False, row_shard: bool = False) -> None:
+    def on(is_amd: bool, is_nvidia: bool = False, sharding: str | None = None) -> None:
+        """``sharding`` is the core the row_shard query selects, if any."""
         monkeypatch.setattr(
             dsa_configs,
             "current_platform",
@@ -269,9 +271,11 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
                 "dsa_prefill",
                 False,
             )
-            if features and not row_shard:
+            if not features:
+                return SimpleNamespace(name="core")
+            if sharding is None:
                 raise NoKernelFoundError("no core declares row_shard")
-            return SimpleNamespace(name="core")
+            return SimpleNamespace(name=sharding)
 
         monkeypatch.setattr(dsa_configs, "select_kernel", select)
 
@@ -279,7 +283,7 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
     verify = recipe.workspace_bytes()
     assert verify > 0
     long_context = replace(recipe.attn_config, context_len=4 * DSA_KVP_HISTORY_TOKENS)
-    on(False, is_nvidia=True, row_shard=True)
+    on(False, is_nvidia=True, sharding="core")
     assert dsa_configs.dsa_kvp_history_rows_sharded(recipe.attn_config)
     capped = dsa_history_gather_workspace_bytes(
         long_context, max_model_len=4 * DSA_KVP_HISTORY_TOKENS
@@ -307,6 +311,11 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
     recipe.server_args.disaggregation_mode = "prefill"
     assert recipe.workspace_bytes() == history
+    # NVIDIA without a row_shard core keeps the sharded arm, which gathers no history.
+    for sharding in ("lower-priority core", None):
+        on(False, is_nvidia=True, sharding=sharding)
+        assert not dsa_configs.dsa_kvp_history_prefill(recipe.attn_config)
+        assert recipe.workspace_bytes() == 0
 
 
 def test_prefill_only_kimi_reserves_no_decode_workspace() -> None:

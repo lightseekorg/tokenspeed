@@ -194,34 +194,42 @@ def dsa_kvp_history_prefill(config: AttnConfig) -> bool:
     the sharded arm's query gather and partials exchange.
 
     The target over KVP pages without query context parallelism (which has
-    its own sharded arm) on AMD and NVIDIA GPUs; the Ascend leaf keeps its
-    KVP prefill. Where the sparse prefill core declares ``row_shard`` the
-    arm splits the rows over the group (:func:`dsa_kvp_history_rows_sharded`).
-    A bitwise envelope keeps the sharded arm too: this one attends each row
-    in one pass where the sharded arm merges per-owner partials, so it rounds
-    differently."""
+    its own sharded arm) on AMD GPUs, and on NVIDIA GPUs whose sparse prefill
+    core declares ``row_shard`` (:func:`_dsa_prefill_core_shards_rows`), where
+    the arm splits the rows over the group
+    (:func:`dsa_kvp_history_rows_sharded`); other NVIDIA cores and the Ascend
+    leaf keep their KVP prefill. A bitwise envelope keeps the sharded arm too:
+    this one attends each row in one pass where the sharded arm merges
+    per-owner partials, so it rounds differently."""
     if config.qcp_size > 1 or config.kvp_size == 1:
         return False
     if config.component(DSAConfig) is None or config.is_draft:
         return False
-    platform = current_platform()
-    if not (platform.is_amd or platform.is_nvidia):
+    if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
         return False
-    return global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+    platform = current_platform()
+    if platform.is_amd:
+        return True
+    return platform.is_nvidia and _dsa_prefill_core_shards_rows(config)
 
 
 def dsa_kvp_history_rows_sharded(config: AttnConfig) -> bool:
     """Whether the KVP prefill over gathered histories splits its rows over
     the group: each rank attends its share of every group's rows with every
     head and hands each rank its heads back, instead of attending every row
-    with its own heads. Where the sparse prefill core the arm's LSE-free call
-    selects (as ``DSABackend._sparse_leaf_probes`` mirrors it) declares the
-    ``row_shard`` feature: its one read of a row's selected KV serves every
-    head. The registry is static, so every rank and the cache recipe agree.
-    Such an arm gathers at most ``DSA_KVP_HISTORY_TOKENS`` of history, and an
-    extend whose gather overflows it keeps the sharded arm."""
-    if not dsa_kvp_history_prefill(config):
-        return False
+    with its own heads. Where the sparse prefill core declares ``row_shard``
+    (:func:`_dsa_prefill_core_shards_rows`). Such an arm gathers at most
+    ``DSA_KVP_HISTORY_TOKENS`` of history, and an extend whose gather
+    overflows it keeps the sharded arm."""
+    return dsa_kvp_history_prefill(config) and _dsa_prefill_core_shards_rows(config)
+
+
+def _dsa_prefill_core_shards_rows(config: AttnConfig) -> bool:
+    """Whether the sparse prefill core the gathered-history arm's LSE-free
+    call selects (as ``DSABackend._sparse_leaf_probes`` mirrors it) declares
+    the ``row_shard`` feature: its one read of a row's selected KV serves
+    every head. The registry is static, so every rank and the cache recipe
+    agree."""
     spec = config.component(DSAConfig)
     q_dtype = (
         torch.float8_e4m3fn

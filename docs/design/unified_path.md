@@ -125,7 +125,8 @@ prefix-chunk gathers by page owner the same way. On a pure KVP extend the
 GPU DSA leaf also bounds the index pages any rank owns from it
 (`max_owned_index_pages`), so its indexer tiles span that owned width with the
 same plan on every rank. Where the leaf prefills over gathered histories
-(`dsa_kvp_history_prefill`), it plans a pure KVP extend from the same host
+(`dsa_kvp_history_prefill`: on AMD, and on NVIDIA where the registry's sparse
+prefill core declares `row_shard`), it plans a pure KVP extend from the same host
 mirror instead: every rank gathers each request group's history pages from
 their owners into a fixed workspace, each rank attending every row with its
 own heads. Where the registry's sparse prefill core declares `row_shard`

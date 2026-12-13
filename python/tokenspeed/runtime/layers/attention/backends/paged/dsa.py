@@ -136,7 +136,7 @@ _OWNED_INDEX_COLUMN_ALIGN = 16
 # on GB300 at TP8 the exchanges cost less than the core saves above ~3k rows.
 _ROW_SHARD_MIN_ROWS = 4096
 # Measured crossover (short-extend A/B on K3.1): 128-512 rows on 32k-64k keep the sharded arm, 2000 on 64k does not.
-_ROW_SHARD_ROWS_PER_HISTORY_TOKEN = 48
+_ROW_SHARD_HISTORY_TOKENS_PER_ROW = 48
 
 
 def _projected(
@@ -1639,18 +1639,18 @@ class DSABackend(PagedAttentionBackend):
         history tokens (both summed over its requests) may take the row-sharded
         arm over gathered histories rather than the sharded arm: its rows must
         pay for gathering the history, at most
-        ``_ROW_SHARD_ROWS_PER_HISTORY_TOKEN`` history tokens per extend row.
+        ``_ROW_SHARD_HISTORY_TOKENS_PER_ROW`` history tokens per extend row.
         Host arithmetic only; the arm also needs every request's gather to fit
         the workspace (:meth:`_history_fits_workspace`), which counts page
         owners and so runs only when this holds."""
-        return rows * _ROW_SHARD_ROWS_PER_HISTORY_TOKEN >= history_tokens
+        return rows * _ROW_SHARD_HISTORY_TOKENS_PER_ROW >= history_tokens
 
     def _history_fits_workspace(self, histories: HistoryPageOwners) -> bool:
         """Whether every request's gather of a pure KVP extend over
-        ``histories`` fits the workspace: the planner sizes a gather at
-        ``degree`` times its largest owner's page count,
-        must fit the gather workspace (``DSA_KVP_HISTORY_TOKENS``),
-        since the planner groups requests but never splits one."""
+        ``histories`` fits the workspace, which holds
+        ``min(max_model_len, DSA_KVP_HISTORY_TOKENS)`` tokens: each gather,
+        ``degree`` times its largest owner's page count as the planner sizes
+        it, must fit, since the planner groups requests but never splits one."""
         workspace = self._history_workspace
         if workspace is None:
             raise RuntimeError(
@@ -2245,6 +2245,13 @@ class DSABackend(PagedAttentionBackend):
                 "kv_cache_quant_method='per_token_head' yet."
             )
         if self.history_prefill is not None and self._history_rows_sharded:
+            if self._query_holds_every_head(heads):
+                raise RuntimeError(
+                    "row-sharded DSA prefill takes the attention-TP head slice "
+                    f"({self.num_local_heads} heads), got every head ({heads}): "
+                    "only query context parallelism, which keeps its own arm, "
+                    "and decode-only head TP hand a query every head"
+                )
             plan = self.history_prefill
             if topk_slots.shape[0] == q.shape[0] != plan.rows.numel():
                 # An indexer that reads no history plan selected every row; keep this rank's.
