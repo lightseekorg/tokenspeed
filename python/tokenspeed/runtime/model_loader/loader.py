@@ -122,6 +122,29 @@ def device_loading_context(
         # New parameters or parameters already on target device are untouched
 
 
+def run_post_load_hooks(model: nn.Module, target_device: torch.device) -> None:
+    """Run each module's post-load hooks once: its quant method's
+    ``process_weights_after_loading``, then its own.
+
+    Hooks repack, quantize or shuffle the loaded weights for the selected
+    kernels; ``post_load_transformed_modules`` must recognise every hook run
+    here. Modules are visited in ``named_modules`` order, and a module's
+    children are read only after its hooks return, so a hook that takes over
+    a submodule's weights detaches the submodule and its hooks never run
+    (``MoEBlock`` fusing its shared expert into the routed launch). Parameters
+    are moved to ``target_device`` for the hooks (``device_loading_context``).
+    """
+    for _, module in model.named_modules():
+        quant_method = getattr(module, "quant_method", None)
+        if quant_method is not None:
+            with device_loading_context(module, target_device):
+                quant_method.process_weights_after_loading(module)
+        process_method = getattr(module, "process_weights_after_loading", None)
+        if process_method is not None:
+            with device_loading_context(module, target_device):
+                module.process_weights_after_loading(module)
+
+
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 logger = get_colorful_logger(__name__)
@@ -687,24 +710,7 @@ class DefaultModelLoader(BaseModelLoader):
                     _load_kv_cache_scales(model, kv_cache_scales)
 
             with startup_phase("weights.postprocess"):
-                # post_load_transformed_modules must recognise every hook run here.
-                for _, module in model.named_modules():
-                    quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        # When quant methods need to process weights after loading
-                        # (for repacking, quantizing, etc), they expect parameters
-                        # to be on the global target device. This scope is for the
-                        # case where cpu offloading is used, where we will move the
-                        # parameters onto device for processing and back off after.
-                        with device_loading_context(module, target_device):
-                            quant_method.process_weights_after_loading(module)
-
-                    process_method = getattr(
-                        module, "process_weights_after_loading", None
-                    )
-                    if process_method is not None:
-                        with device_loading_context(module, target_device):
-                            module.process_weights_after_loading(module)
+                run_post_load_hooks(model, target_device)
 
             with startup_phase("weights.post_quant_warmup"):
                 post_quant_warmup = getattr(model, "post_quant_warmup", None)
@@ -739,9 +745,10 @@ def post_load_transformed_modules(model: nn.Module) -> list[str]:
 
     After ``load_weights``, ``DefaultModelLoader.load_model`` runs each module's
     quant-method hook and the module's own ``process_weights_after_loading``
-    once. Those hooks repack, quantize, shuffle or derive copies of what was
-    loaded and cannot run a second time, so checkpoint tensors streamed into
-    such a module later land in the processed layout. A hook counts as a
+    once (``run_post_load_hooks``). Those hooks repack, quantize, shuffle or
+    derive copies of what was loaded and cannot run a second time, so
+    checkpoint tensors streamed into such a module later land in the
+    processed layout. A hook counts as a
     transform unless it is in ``no_op_post_load_hooks``; an MoE layer's hook
     transforms exactly when its planned kernel has a weight preprocessor, and a
     DeepSeek V4 MoE block's or an ``MoEBlock``'s exactly when it fused its
@@ -863,13 +870,7 @@ class DummyModelLoader(BaseModelLoader):
             if getattr(model, "post_load_weights", None):
                 model.post_load_weights()
 
-            for _, module in model.named_modules():
-                quant_method = getattr(module, "quant_method", None)
-                if quant_method is not None:
-                    quant_method.process_weights_after_loading(module)
-                process_method = getattr(module, "process_weights_after_loading", None)
-                if process_method is not None:
-                    module.process_weights_after_loading(module)
+            run_post_load_hooks(model, torch.device(device_config.device))
 
             post_quant_warmup = getattr(model, "post_quant_warmup", None)
             if callable(post_quant_warmup):
@@ -996,15 +997,7 @@ class ShardedStateLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config)
-                for _, module in model.named_modules():
-                    quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        quant_method.process_weights_after_loading(module)
-                    process_method = getattr(
-                        module, "process_weights_after_loading", None
-                    )
-                    if process_method is not None:
-                        module.process_weights_after_loading(module)
+                run_post_load_hooks(model, torch.device(device_config.device))
             rank = model_config.mapping.rank
             pattern = os.path.join(
                 local_model_path,
