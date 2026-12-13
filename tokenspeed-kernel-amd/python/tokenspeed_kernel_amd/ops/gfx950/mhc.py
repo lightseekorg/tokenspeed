@@ -2415,7 +2415,8 @@ def gluon_mega_mhc_gfx950(
     The grid is 8 * SPLIT * ceil(blocks / 8) CTAs of 4 * G waves, and all
     of a block's splits must be resident at once. ``weight`` is the packed
     projection of ``prepare_gluon_mhc_shifted_weight_gfx950``. ``partials``
-    ``[SPLIT, T, 32]`` and ``collapse_squares`` ``[SPLIT, T]`` are scratch;
+    ``[SPLIT, T, 32]`` and ``collapse_squares`` ``[SPLIT, ceil(T / 32) * 32]``
+    are scratch;
     ``counters`` (a block's arrival count in its low 8 bits, its generation
     above) start and end each launch with no arrivals.
     """
@@ -2649,9 +2650,13 @@ def gluon_mega_mhc_gfx950(
     q_tok = tok0 + gl.arange(0, BM, layout=gl.SliceLayout(1, PSL))[:, None]
     q_slot = gl.arange(0, 32, layout=gl.SliceLayout(0, PSL))[None, :]
     q_live = q_tok < num_tokens
+    # Rows of whole 128-byte lines: the blocks of one XCD (8 apart) never
+    # share a line, so no CU can cache another block's squares before they
+    # land.
+    sq_stride = (num_tokens + 31) // 32 * 32
     gl.store(partials + (split * num_tokens + q_tok) * 32 + q_slot, psum, mask=q_live)
     gl.store(
-        collapse_squares + split * num_tokens + q_tok + q_slot * 0,
+        collapse_squares + split * sq_stride + q_tok + q_slot * 0,
         psum,
         mask=q_live & (q_slot == 25),
     )
@@ -2724,7 +2729,7 @@ def gluon_mega_mhc_gfx950(
     qt = tok0 + gl.arange(0, BM, layout=gl.SliceLayout(1, SQ))[:, None]
     qs = gl.arange(0, SPLIT_P, layout=gl.SliceLayout(0, SQ))[None, :]
     squares = cdna4.buffer_load(
-        collapse_squares, qs * num_tokens + qt, mask=(qt < num_tokens) & (qs < SPLIT)
+        collapse_squares, qs * sq_stride + qt, mask=(qt < num_tokens) & (qs < SPLIT)
     )
     partner = (split >= GS) & (split - GS < GS)
     p_col = x_col - GS * (G * HPG)
@@ -3130,7 +3135,11 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
             codes,
             scales,
             torch.empty((split, tokens, 32), device=device, dtype=torch.float32),
-            torch.empty((split, tokens), device=device, dtype=torch.float32),
+            torch.empty(
+                (split, triton.cdiv(tokens, 32) * 32),
+                device=device,
+                dtype=torch.float32,
+            ),
             counters,
             scale,
             base,
