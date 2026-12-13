@@ -404,7 +404,7 @@ the same plans on both Device and Host.
 For segment write-back with only prefix-closed cached groups, all Device
 blocks at one boundary require the same subtree to leave. The boundary tree
 indexes each boundary by its earliest block in LRU order. Registration,
-relocation, access and removal maintain this rank. The index borrows the
+relocation, access, and removal maintain this rank. The index borrows the
 entry's block reference, so it never pins a block. Each admission checks
 current pins and protected hits, charges each newly selected boundary once,
 and emits maximal subtrees in selection order with their original postorder
@@ -413,7 +413,7 @@ decide which sets stay selected.
 
 `selectClosedSegments` applies to pages with up to 32 cached blocks to bound
 the cost of maintaining the sorted list of members. State groups, cached
-windows, request reclaims and lone-request recovery use the block walk.
+windows, request reclaims, and lone-request recovery use the block walk.
 The randomized comparison in `test_parent_fit_eviction.cpp` checks both
 sharded and replicated placements against that walk.
 
