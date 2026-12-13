@@ -1342,10 +1342,10 @@ def prepare_v41_all_reduce_buffers(
     return prepared
 
 
-def _v41_shared_takes_fp8(ffn: nn.Module) -> bool:
+def _v41_shared_takes_fp8(ffn: DeepseekV4MoE) -> bool:
     """Whether the FFN's shared expert reads group-32 FP8 rows its producer
     quantizes (``_v41_hc_input_fp8``) on this platform."""
-    shared = getattr(ffn, "shared_experts", None)
+    shared = ffn.shared_experts
     return (
         shared is not None
         and not ffn.owns_ep_communication

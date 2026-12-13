@@ -43,6 +43,7 @@ from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_step import get_is_capture_mode
 from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
 from tokenspeed.runtime.layers.mlp import GatedMLP, gated_activation
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import (
@@ -203,6 +204,24 @@ class DeepseekV4TopK(TopK):
             topk_weights_dtype=self.weights_dtype,
         )
         return StandardTopKOutput(topk_weights, topk_ids, router_logits)
+
+
+def _is_group32_fp8_projection(proj: nn.Module) -> bool:
+    """Whether a projection holds E4M3 weights with UE8M0 [N, K / 32] scales."""
+    method = proj.quant_method
+    if not (
+        isinstance(method, Fp8LinearMethod)
+        and method.block_quant
+        and method.quant_config.is_checkpoint_fp8_serialized
+    ):
+        return False
+    weight = proj.weight
+    scales = proj.weight_scale_inv
+    return (
+        weight.dtype == torch.float8_e4m3fn
+        and scales.dtype == torch.uint8
+        and scales.shape == (weight.shape[0], weight.shape[1] // 32)
+    )
 
 
 def _deepseek_v4_routed_expert_quant_config(
@@ -601,20 +620,17 @@ class DeepseekV4MoE(nn.Module):
         """
         gate_up_proj = self.shared_experts.gate_up_proj
         down_proj = self.shared_experts.down_proj
-        weight_scales = getattr(gate_up_proj, "weight_scale_inv", None)
         activated = None
         if (
             isinstance(self.shared_experts.act_fn, SiluAndMul)
-            and gate_up_proj.weight.dtype == torch.float8_e4m3fn
-            and weight_scales is not None
-            and weight_scales.dtype == torch.uint8
-            and weight_scales.shape
-            == (gate_up_proj.weight.shape[0], gate_up_proj.weight.shape[1] // 32)
+            and hidden_states.dtype == torch.bfloat16
+            and _is_group32_fp8_projection(gate_up_proj)
+            and _is_group32_fp8_projection(down_proj)
         ):
             activated = mm_mxfp8_swiglu_quantize_fp8(
                 *x_quantized,
                 gate_up_proj.weight,
-                weight_scales,
+                gate_up_proj.weight_scale_inv,
                 self.shared_experts.act_fn.swiglu_limit,
             )
         if activated is not None:
@@ -859,6 +875,10 @@ class DeepseekV4MoE(nn.Module):
         if self.use_mega_moe:
             if out is not None:
                 raise ValueError("DeepSeek V4 MegaMoE does not support out")
+            if shared_x_quantized is not None:
+                raise ValueError(
+                    "DeepSeek V4 MegaMoE does not support shared_x_quantized"
+                )
             return self.forward_mega_moe(
                 hidden_states,
                 input_ids,
