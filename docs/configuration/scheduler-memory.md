@@ -126,8 +126,10 @@ workspace from the KV cache budget and reduces dense-state folds. Each
 execution slot also holds a convolution ring sized by the verify width and
 convolution window. Prefill-only workers skip the decode workspace.
 
-Supported GDN and KDA configurations default to capacity 16. GDN keeps its
-usual verify path when the default capacity cannot hold the full window.
+Supported KDA configurations and GDN speculative verify default to capacity
+16. GDN ordinary decode (verify width 1) retains history only when the option
+is set, since it never replays candidates. GDN keeps its usual verify path
+when the default capacity cannot hold the full window.
 Retaining history for a wider window requires an explicit capacity.
 GDN supports ordinary decode and ReplaySSM chain verification with one
 pipeline stage and a disabled decode monokernel. The

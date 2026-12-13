@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import math
-from functools import cached_property
+from functools import cache, cached_property
 from typing import ClassVar
 
 import torch
@@ -39,6 +40,16 @@ from tokenspeed.runtime.utils.server_args import (
 )
 
 _QWEN_GDN_PREFIX_GRANULARITY = 128
+
+logger = logging.getLogger(__name__)
+
+
+@cache
+def _log_width1_history_skip_once() -> None:
+    logger.info(
+        "GDN retained history is not auto-enabled for a verify width of 1 "
+        "(ordinary decode); set --linear-attn-history-capacity to opt in"
+    )
 
 
 class QwenGDNRecipe(CacheRecipe):
@@ -87,11 +98,12 @@ class QwenGDNRecipe(CacheRecipe):
 
         When ``configured`` is ``None``, automatically selects
         ``DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY`` (16) on supported CUDA
-        ReplaySSM chain-verify configurations whose verify width fits in the
-        default capacity; returns ``None`` for unsupported recipes, non-CUDA
-        devices, disabled ReplaySSM, single-round deferred mode
-        (``--enable-deferred-gdn-state``), prefill-only disaggregation, verify
-        widths wider than the default, or unsupported kernel/runtime modes
+        ReplaySSM chain-verify configurations whose verify width is above 1
+        and fits in the default capacity; returns ``None`` for unsupported
+        recipes, non-CUDA devices, disabled ReplaySSM, single-round deferred
+        mode (``--enable-deferred-gdn-state``), prefill-only disaggregation,
+        ordinary decode (verify width 1, where no candidates are replayed),
+        verify widths wider than the default, or unsupported kernel/runtime modes
         (draft tree, decode monokernel, pipeline parallelism > 1, or
         unsupported dtypes).
 
@@ -149,6 +161,11 @@ class QwenGDNRecipe(CacheRecipe):
             if gdn_retained_replay_supported(
                 self.attn_config.dtype, state_dtype=state_dtype, verify_width=width
             ):
+                if configured is None and width == 1:
+                    # Ordinary decode never replays rejected candidates, so
+                    # the per-step ring upkeep is pure overhead there.
+                    _log_width1_history_skip_once()
+                    return None
                 capacity = (
                     DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY
                     if configured is None
