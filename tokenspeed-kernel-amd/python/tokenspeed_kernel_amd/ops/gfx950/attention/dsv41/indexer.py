@@ -3606,7 +3606,7 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         _launch_select(
             values.view(queries, chunks * topk), None, None, row_out, row_lens,
             topk, min(take, width), local.view(queries, chunks * topk), 1, 0,
-            chunks * topk, ordered=True, widest=16 * topk, gather=gather,
+            chunks * topk, ordered=True, widest=chunks * topk, gather=gather,
         )  # fmt: skip
         return
     _launch_select(
@@ -3646,10 +3646,10 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         num_warps=4,
     )
     # With the candidates in ascending order, the ids ascend by column. The
-    # merge's warps hold the most parts' picks, whatever the batch.
+    # merge's warps hold its parts' picks: as few as hold them.
     _launch_select(
         picks, None, None, row_out, row_lens, topk, min(take, width), ids, 1, 0,
-        picks.shape[1], ordered=ordered, widest=16 * topk, gather=gather,
+        picks.shape[1], ordered=ordered, widest=picks.shape[1], gather=gather,
     )  # fmt: skip
 
 
