@@ -106,6 +106,9 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.warp_decode import (
     _warp_decode_sorted_stage2_fp8_mxfp4_kernel,
     _warp_decode_stage2_fp8_mxfp4_kernel,
 )
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
+    single_chunk_histogram_tile,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import n16_mxfp4_shape
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
     B_LAYOUT_GDOT128,
@@ -795,6 +798,7 @@ def gluon_mxfp4_fp8_precomputed_situ(
             out=out,
             runtime_rows=False,
             deterministic_order=False,
+            single_chunk=False,
         )
     if use_sorted_route_tiles:
         inter = torch.empty(
@@ -2107,6 +2111,23 @@ def _package_prefill_reduces(
     return rows > (2048 if activation_format == "e2m1" else 64)
 
 
+def _package_fused_scale_routes(activation_format: str, routes: int) -> bool:
+    """Whether BF16 input of ``routes`` routes takes the sorted-scale quantize.
+
+    Decode-sized E2M1 calls, up to 8192 routes.
+    """
+    return activation_format == "e2m1" and 0 < routes <= 8192
+
+
+def _package_single_chunk_sort(routes: int) -> bool:
+    """Whether a sorted-scale call sorts its routes as one chunk.
+
+    The one-program histogram stays faster than the chunked sort through
+    3072 routes.
+    """
+    return routes <= 3072
+
+
 def _package_fuses_activation_scale(
     hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
@@ -2115,16 +2136,16 @@ def _package_fuses_activation_scale(
 ) -> bool:
     """Whether one launch quantizes the tokens into sorted-route scales.
 
-    Decode-sized E2M1 calls with BF16 input, up to 8192 routes: the launch
-    quantizes the tokens and writes their scales at every route's sorted
-    slot, which the sort records.
+    Decode-sized E2M1 calls with BF16 input (_package_fused_scale_routes):
+    the launch quantizes the tokens and writes their scales at every route's
+    sorted slot, which the sort records.
     """
     return (
-        activation_format == "e2m1"
-        and x_quantized is None
+        x_quantized is None
         and not isinstance(hidden_states, tuple)
+        and hidden_states.dtype == torch.bfloat16
         and hidden_states.stride(1) == 1
-        and 0 < routes <= 8192
+        and _package_fused_scale_routes(activation_format, routes)
     )
 
 
@@ -2138,12 +2159,16 @@ def _package_prefill_row_representatives(
 ) -> tuple[int, ...]:
     """One row count per distinct package prefill compile variant.
 
-    Tiles, sorting mode and the stage-2 reduction follow the row count, and
-    Triton keys runtime integers on divisibility by 16; any row count in
+    Tiles, sorting mode, the BF16 sorted-scale quantize with its one-chunk
+    sort and histogram tile, and the stage-2 reduction follow the row count,
+    and Triton keys runtime integers on divisibility by 16; any row count in
     ``[min_rows, max_rows]`` reuses one of the returned rows' binaries.
     """
     representatives = {}
     for rows in range(max(min_rows, _PACKAGE_PREFILL_MIN_M), max_rows + 1):
+        routes = rows * config_args["top_k"]
+        fused_scale = _package_fused_scale_routes(activation_format, routes)
+        single_chunk = fused_scale and _package_single_chunk_sort(routes)
         variant = (
             _select_grouped_moe_config(
                 rows, activation_format=activation_format, **config_args
@@ -2152,6 +2177,8 @@ def _package_prefill_row_representatives(
                 rows, activation_format=activation_format, is_ep_shard=is_ep_shard
             ),
             rows % 16 == 0,
+            fused_scale,
+            single_chunk_histogram_tile(routes) if single_chunk else None,
         )
         representatives.setdefault(variant, rows)
     return tuple(sorted(representatives.values()))
@@ -2583,9 +2610,7 @@ def _package_prefill_gate_up(
             deterministic_order=deterministic_order,
             expert_start=expert_start,
             out=out,
-            # The one-program histogram stays faster than the chunked sort
-            # through 3072 routes.
-            single_chunk=fuse_scale and n_tokens * top_k <= 3072,
+            single_chunk=fuse_scale and _package_single_chunk_sort(n_tokens * top_k),
             route_rank=route_rank,
         )
     )
@@ -2718,7 +2743,7 @@ def _package_prefill_down(
     initialize_unowned_routes: bool,
     activation_format: str,
     logical_k: int,
-    out_initialized: bool = False,
+    out_initialized: bool,
 ) -> torch.Tensor:
     """Run the down GEMM over sorted block-scaled rows.
 
@@ -2990,6 +3015,7 @@ def gluon_mxfp4_sorted_down_gfx950(
         initialize_unowned_routes=False,
         activation_format="e2m1",
         logical_k=k,
+        out_initialized=False,
     )
 
 

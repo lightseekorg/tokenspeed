@@ -351,13 +351,28 @@ def _mxfp4_quantize_cdna4_scale_tiled_kernel(
     )
 
 
-# Sorted rows each padding program of the sorted-scale quantizer covers, and
-# its token programs' rows and scale columns.
-_SORTED_SCALE_PAD_ROWS = 256
-_SORTED_SCALE_TILE = (4, 16)
+def _sorted_scale_launch_metadata(grid, kernel, args):
+    """Report the sorted-scale quantize's traffic to Proton.
+
+    Token rows are read once and written as E2M1 codes; every route reads its
+    rank and writes one row of scales; ZERO_OUT also writes the output rows.
+    """
+    m = args["M"]
+    k = args["K_SCALE"] * 32
+    row_bytes = k * args["x_ptr"].element_size()
+    routes = m * args["TOPK"]
+    return {
+        "name": kernel.name,
+        "bytes": m * (row_bytes + k // 2)
+        + routes * (4 + k // 32)
+        + (m * row_bytes if args["ZERO_OUT"] else 0),
+    }
 
 
-@triton.jit(do_not_specialize=["M", "token_programs"])
+@triton.jit(
+    launch_metadata=_sorted_scale_launch_metadata,
+    do_not_specialize=["M", "token_programs", "ZERO_OUT"],
+)
 def _mxfp4_quantize_sorted_scale_kernel(
     x_ptr,
     out_ptr,
@@ -374,9 +389,10 @@ def _mxfp4_quantize_sorted_scale_kernel(
     # shares one binary.
     M,
     token_programs,
+    # Whether to zero zero_ptr; follows the batch's stage 2 reduction.
+    ZERO_OUT,
     K_SCALE: tl.constexpr,
     TOPK: tl.constexpr,
-    ZERO_OUT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K_SCALE: tl.constexpr,
@@ -400,34 +416,41 @@ def _mxfp4_quantize_sorted_scale_kernel(
     valid_ks = offs_ks < K_SCALE
     k_part = (offs_ks // 8) * 256 + (offs_ks % 4) * 64 + (offs_ks % 8 // 4) * 2
     if pid_m < token_programs:
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        # Row and route bases in int64; offsets within the tile stay int32.
+        row0 = pid_m.to(tl.int64) * BLOCK_M
+        local_m = tl.arange(0, BLOCK_M)
         offs_block = tl.arange(0, BLOCK_SIZE)
-        valid_m = offs_m < M
-        m_e = tl.expand_dims(tl.expand_dims(offs_m, 1), 2)
+        valid_m = row0 + local_m < M
+        m_e = tl.expand_dims(tl.expand_dims(local_m, 1), 2)
         ks_e = tl.expand_dims(tl.expand_dims(offs_ks, 0), 2)
         block_e = tl.expand_dims(tl.expand_dims(offs_block, 0), 0)
         valid = tl.expand_dims(tl.expand_dims(valid_m, 1), 2) & tl.expand_dims(
             tl.expand_dims(valid_ks, 0), 2
         )
         x = tl.load(
-            x_ptr + m_e * x_row_stride + ks_e * BLOCK_SIZE + block_e,
+            x_ptr
+            + row0 * x_row_stride
+            + m_e * x_row_stride
+            + ks_e * BLOCK_SIZE
+            + block_e,
             mask=valid,
             other=0.0,
         )
         packed, scale_byte = _mxfp4_quantize_blocks(x.to(tl.float32))
         pack_e = tl.expand_dims(tl.expand_dims(tl.arange(0, 16), 0), 0)
         tl.store(
-            out_ptr + m_e * out_row_stride + ks_e * 16 + pack_e,
+            out_ptr + row0 * out_row_stride + m_e * out_row_stride + ks_e * 16 + pack_e,
             packed,
             mask=tl.expand_dims(tl.expand_dims(valid_m, 1), 2)
             & tl.expand_dims(tl.expand_dims(valid_ks, 0), 2),
         )
+        route_base = route_rank_ptr + row0 * TOPK
         for slot in tl.static_range(TOPK):
-            rank = tl.load(
-                route_rank_ptr + offs_m * TOPK + slot, mask=valid_m, other=-1
-            )
+            rank = tl.load(route_base + local_m * TOPK + slot, mask=valid_m, other=-1)
             row_part = (
-                (rank // 32) * scale_mblock_stride + (rank % 16) * 4 + (rank % 32) // 16
+                (rank.to(tl.int64) // 32) * scale_mblock_stride
+                + (rank % 16) * 4
+                + (rank % 32) // 16
             )
             tl.store(
                 scale_ptr + tl.expand_dims(row_part, 1) + tl.expand_dims(k_part, 0),
@@ -436,20 +459,32 @@ def _mxfp4_quantize_sorted_scale_kernel(
             )
         if ZERO_OUT:
             tl.store(
-                zero_ptr + m_e * zero_row_stride + ks_e * BLOCK_SIZE + block_e,
+                zero_ptr
+                + row0 * zero_row_stride
+                + m_e * zero_row_stride
+                + ks_e * BLOCK_SIZE
+                + block_e,
                 tl.zeros(x.shape, x.dtype),
                 mask=valid,
             )
     else:
-        rows = (pid_m - token_programs) * PAD_ROWS + tl.arange(0, PAD_ROWS)
-        in_range = rows < tl.load(num_valid_ids_ptr)
-        token = tl.load(sorted_ids_ptr + rows, mask=in_range, other=0) & 0xFFFFFF
+        # PAD_ROWS is a multiple of 32, so the tile's scale rows start at a
+        # 32-row block.
+        pad0 = (pid_m - token_programs).to(tl.int64) * PAD_ROWS
+        local = tl.arange(0, PAD_ROWS)
+        in_range = pad0 + local < tl.load(num_valid_ids_ptr)
+        token = (
+            tl.load(sorted_ids_ptr + pad0 + local, mask=in_range, other=0) & 0xFFFFFF
+        )
         padding = in_range & (token >= M)
         pad_part = (
-            (rows // 32) * scale_mblock_stride + (rows % 16) * 4 + (rows % 32) // 16
+            (local // 32) * scale_mblock_stride + (local % 16) * 4 + (local % 32) // 16
         )
         tl.store(
-            scale_ptr + tl.expand_dims(pad_part, 1) + tl.expand_dims(k_part, 0),
+            scale_ptr
+            + (pad0 // 32) * scale_mblock_stride
+            + tl.expand_dims(pad_part, 1)
+            + tl.expand_dims(k_part, 0),
             tl.full([PAD_ROWS, BLOCK_K_SCALE], 127, tl.uint8),
             mask=tl.expand_dims(padding, 1) & tl.expand_dims(valid_ks, 0),
         )
@@ -513,10 +548,12 @@ def quantize_mxfp4_sorted_scale(
     )
     if rows == 0 or sorted_rows == 0:
         return codes, scale
-    block_m, block_k_scale = _SORTED_SCALE_TILE
+    # Token programs take 4 rows and 16 scale columns; padding programs
+    # take 256 sorted rows.
+    block_m, block_k_scale, pad_rows = 4, 16, 256
     token_programs = triton.cdiv(rows, block_m)
     grid = (
-        token_programs + triton.cdiv(sorted_rows, _SORTED_SCALE_PAD_ROWS),
+        token_programs + triton.cdiv(sorted_rows, pad_rows),
         triton.cdiv(k_scale, block_k_scale),
     )
     _mxfp4_quantize_sorted_scale_kernel[grid](
@@ -529,17 +566,17 @@ def quantize_mxfp4_sorted_scale(
         activations if zero_out is None else zero_out,
         activations.stride(0),
         codes.stride(0),
-        0 if zero_out is None else zero_out.stride(0),
+        activations.stride(0) if zero_out is None else zero_out.stride(0),
         k_scale * _NON_K_PRESHUFFLE_BLOCK_SIZE,
         rows,
         token_programs,
+        int(zero_out is not None),
         K_SCALE=k_scale,
         TOPK=top_k,
-        ZERO_OUT=zero_out is not None,
         BLOCK_SIZE=MXFP4_BLOCK,
         BLOCK_M=block_m,
         BLOCK_K_SCALE=block_k_scale,
-        PAD_ROWS=_SORTED_SCALE_PAD_ROWS,
+        PAD_ROWS=pad_rows,
         num_warps=4,
     )
     return codes, scale

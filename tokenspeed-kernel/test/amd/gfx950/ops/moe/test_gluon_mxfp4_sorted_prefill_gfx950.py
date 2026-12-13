@@ -160,6 +160,7 @@ def test_deterministic_sort_is_the_stable_expert_order(
             use_minimum_route_chunks=minimum,
             runtime_rows=runtime_rows,
             deterministic_order=True,
+            single_chunk=False,
             expert_start=start,
         )
 
@@ -334,6 +335,7 @@ def _sort(ids, weights, hidden: int, block_m: int):
         use_minimum_route_chunks=False,
         runtime_rows=False,
         deterministic_order=True,
+        single_chunk=False,
     )
     return sorted_ids, sorted_weights, expert_ids, valid
 
@@ -612,6 +614,7 @@ def _stage2(
         input_sorted=True,
         a_format="e2m1",
         wide_tile=wide_tile,
+        out_initialized=False,
     )
     return result.view(torch.int16)
 
@@ -891,6 +894,7 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
             input_sorted=True,
             a_format="e2m1",
             wide_tile=True,
+            out_initialized=False,
         )
 
 

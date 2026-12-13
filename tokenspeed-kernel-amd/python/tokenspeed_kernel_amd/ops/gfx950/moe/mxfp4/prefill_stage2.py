@@ -1985,7 +1985,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     *,
     b_layout: int,
     wide_tile: bool,
-    out_initialized: bool = False,
+    out_initialized: bool,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
 

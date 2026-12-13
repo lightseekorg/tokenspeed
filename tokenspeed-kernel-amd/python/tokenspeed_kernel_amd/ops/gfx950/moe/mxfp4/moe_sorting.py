@@ -464,6 +464,11 @@ def route_chunks(
     return num_programs, tokens_per_program, route_tile
 
 
+def single_chunk_histogram_tile(numel: int) -> int:
+    """Route tile of the one-program histogram for a one-chunk sort of numel routes."""
+    return max(_ROUTE_TILE, min(_SINGLE_CHUNK_HIST_TILE, triton.next_power_of_2(numel)))
+
+
 def gluon_moe_sorting(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -475,9 +480,9 @@ def gluon_moe_sorting(
     use_minimum_route_chunks: bool,
     runtime_rows: bool,
     deterministic_order: bool,
+    single_chunk: bool,
     expert_start: int = 0,
     out: torch.Tensor | None = None,
-    single_chunk: bool = False,
     route_rank: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Block-aligned expert sort producing sorted routing metadata.
@@ -574,6 +579,10 @@ def gluon_moe_sorting(
         or not route_rank.is_contiguous()
     ):
         raise ValueError("route_rank must be a contiguous int32 (M * TOPK,) tensor")
+    # Stage 4 addresses routes and sorted slots, including route_rank, with
+    # 32-bit offsets; every route and slot index is below this capacity.
+    if max_num_tokens_padded >= 2**31:
+        raise ValueError("MoE sorting supports fewer than 2**31 sorted slots")
     hist_tile = None
     if single_chunk:
         # One histogram program loops over wide route tiles; the scatter
@@ -583,7 +592,7 @@ def gluon_moe_sorting(
             _ROUTE_TILE,
             _ROUTE_TILE,
         )
-        hist_tile = min(_SINGLE_CHUNK_HIST_TILE, triton.next_power_of_2(numel))
+        hist_tile = single_chunk_histogram_tile(numel)
     else:
         num_programs, tokens_per_program, route_tile = route_chunks(
             numel,
@@ -610,7 +619,7 @@ def gluon_moe_sorting(
             numel,
             block_shift,
             EXPERT_START=int(expert_start),
-            ROUTE_TILE=route_tile if hist_tile is None else max(route_tile, hist_tile),
+            ROUTE_TILE=route_tile if hist_tile is None else hist_tile,
             EXPERT_PAD=expert_pad,
             NUM_WARPS=_SCAN_NUM_WARPS,
             num_warps=_SCAN_NUM_WARPS,
