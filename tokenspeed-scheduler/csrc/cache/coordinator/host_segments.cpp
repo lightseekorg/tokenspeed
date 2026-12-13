@@ -1872,7 +1872,19 @@ HostCache::HostAllocationBatch HostCache::acquireHostPlacement(const HostPlaceme
                    "a joint Host plan cannot reclaim live Device owners");
     }
     // Evict, then allocate: the fit holds once the victims are gone.
-    for (const auto& [group_id, location, reason] : plan.victims) {
+    const BlockPool& host = *store_.HostPool();
+    constexpr std::size_t kPrefetchDistance = 8;
+    for (std::size_t i = 0; i < plan.victims.size(); ++i) {
+        const auto& [group_id, location, reason] = plan.victims[i];
+        if (plan.victims.size() - i > kPrefetchDistance) {
+            const auto& future = plan.victims[i + kPrefetchDistance];
+            host.PrefetchRelease(future.location);
+            store_.Groups()[future.group_id].Index().PrefetchEvictions(host, nullptr, &future.location, nullptr);
+        }
+        if (plan.victims.size() - i > kPrefetchDistance / 2) {
+            const auto& future = plan.victims[i + kPrefetchDistance / 2];
+            store_.Groups()[future.group_id].Index().PrefetchEvictions(host, nullptr, nullptr, &future.location);
+        }
         // A checkpoint takes the other State groups' at its hash along.
         if (store_.Groups()[group_id].Index().Contains(*store_.HostPool(), location)) {
             FatalCheck(evictor_.EvictHostCachedBlock(group_id, location, reason),
