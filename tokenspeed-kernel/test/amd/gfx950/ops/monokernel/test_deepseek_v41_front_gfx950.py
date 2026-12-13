@@ -95,6 +95,7 @@ def _swa_cache():
         (6, FLASH_TP4),
         (12, FLASH_TP4),
         (24, FLASH_TP4),
+        (48, FLASH_TP4),
         (6, Dims(hidden=H, inter=1152, world=2)),
     ],
 )
@@ -272,7 +273,7 @@ class _Front:
         torch.cuda.synchronize()
 
 
-@pytest.mark.parametrize("rows", [1, 6, 24])
+@pytest.mark.parametrize("rows", [1, 6, 24, 48])
 def test_entered_front_matches_regular_entry(rows):
     """Check an entered front against the regular entry.
 
@@ -346,7 +347,7 @@ def _check_index_query(f, x, weights, out, scale):
     q = _regular_mm(f.qc, f.qs, iw, iws).unflatten(-1, (32, 128)).contiguous()
     w = (x.float() @ wp.float().T).bfloat16()
     dsv41.rope_weights_inplace(q, f.positions, f.cos_sin, w, scale, None)
-    want_v, want_s, want_w = _pack_index_q(q, w)
+    want_v, want_s, want_w = _pack_index_q(q, w, None, None)
     # wq_b's sums and weights_proj's add in other orders: a weight sits one
     # BF16 step off, an exponent one off, a code one E2M1 step off.
     torch.testing.assert_close(iqw, want_w, rtol=2**-7, atol=0)
@@ -376,9 +377,12 @@ def _check_index_query(f, x, weights, out, scale):
         ("full", 1, 1),
         ("full", 6, 6),
         ("full", 24, 6),
+        ("full", 48, 6),
         ("produce", 6, 6),
+        ("produce", 48, 6),
         ("reindex", 1, 1),
         ("reindex", 24, 6),
+        ("reindex", 48, 6),
     ],
 )
 def test_index_front_matches_regular_selection(kind, rows, group):
@@ -504,7 +508,7 @@ def _rms(x, w, eps):
     ).bfloat16()
 
 
-@pytest.mark.parametrize("ratio,rows", [(2, 1), (2, 6), (2, 24), (1, 6)])
+@pytest.mark.parametrize("ratio,rows", [(2, 1), (2, 6), (2, 24), (2, 48), (1, 6)])
 def test_kv_source_front_matches_regular_compressor(ratio, rows):
     """Check a KV source's front against the regular compressor.
 

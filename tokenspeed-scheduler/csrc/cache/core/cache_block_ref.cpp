@@ -65,6 +65,7 @@ void CacheBlockControl::finishRelease(std::uint32_t state) noexcept {
         }
         while (pending != nullptr) {
             const auto callback = pending->callback_;
+            FatalCheck(callback != nullptr, "a unique-owner observer holds a callback");
             void* context = pending->context_;
             pending->Reset();
             callback(context);

@@ -8,8 +8,10 @@ from typing import Any
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_stream
-
-from ..common.host import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.attn_res.kernel import (
+    ClusterAttnRes,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
     architecture,
     dynamic_fake,
     dynamic_view,
@@ -17,7 +19,6 @@ from ..common.host import (
     stream,
     to_cute,
 )
-from .kernel import ClusterAttnRes
 
 
 @cache

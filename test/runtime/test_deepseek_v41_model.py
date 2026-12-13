@@ -41,7 +41,11 @@ from copy import copy
 from dataclasses import replace
 from pathlib import Path
 from test.runtime.test_deepseek_v41_cache import R1, R2, _backend, _extend, _tables
-from test.runtime.test_deepseek_v41_engram import _mapping, _Tokenizer
+from test.runtime.test_deepseek_v41_engram import (
+    _graph_capture,
+    _mapping,
+    _Tokenizer,
+)
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -51,6 +55,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
+from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.gemm import (
     dsv4_linear_fp32,
     fp8_projection,
@@ -299,6 +304,11 @@ class _DenseFFN(nn.Module):
         assert out is None and staging is None
         return F.linear(F.silu(x.float()).to(x.dtype), self.weight)
 
+    def forward_normal_split(
+        self, x, input_ids, num_global_tokens, max_num_tokens_per_gpu
+    ):
+        return F.linear(F.silu(x.float()).to(x.dtype), self.weight), None
+
     def mega_moe_staging_buffers(self, num_tokens):
         return None
 
@@ -389,10 +399,14 @@ class _Backend:
         key_rows=None,
         fp8_out=None,
         prefill_query_rope_cache=None,
+        query_rope_cache=None,
     ):
         assert prefill_query_rope_cache is None
         assert key_rows is None
         assert fp8_out is None
+        if query_rope_cache is not None:
+            # The layer deferred the query RoPE to the attention.
+            dsv41.rope_inplace(q, positions, query_rope_cache, None)
         self.calls.append(
             (
                 layer_id,
@@ -680,11 +694,68 @@ def test_generation_token_blacklist_scatter_matches_index_fill_across_batches(
         torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
-def test_hc_post_rejects_unfinished_reduction():
+def test_hc_post_rejects_unfinished_reduction(monkeypatch):
+    # CUDA fuses a deferred reduction into the consumer's norm instead.
+    monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: False)
     x = torch.zeros(1, 4)
     pending = v41.V41HCPost(x, x, x, object())
     with pytest.raises(RuntimeError, match="deferred reduction"):
         pending.finish(x)
+
+
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("with_addend", [False, True])
+def test_hc_post_finishes_deferred_reduction_in_post(monkeypatch, fused, with_addend):
+    """AMD reduces a deferred partial (plus addend) inside the HC post."""
+    monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: True)
+    torch.manual_seed(7)
+    x = torch.randn(3, 128, dtype=torch.bfloat16)
+    addend = torch.randn(3, 128, dtype=torch.bfloat16) if with_addend else None
+    residual = torch.randn(3, 4, 128, dtype=torch.bfloat16)
+    post = torch.rand(3, 4)
+    comb = torch.rand(3, 4, 4)
+    group = (0, 1)
+    partial = x if addend is None else x + addend
+    expected = v41_hc_post(partial * 2, residual, post, comb)
+    events = []
+
+    def fuse(tensor, residual_in, post_in, comb_in, reduce_group, backend, addend_in):
+        assert tensor is x and addend_in is addend and backend is None
+        assert residual_in is residual and post_in is post and comb_in is comb
+        assert reduce_group == group
+        events.append("fusion")
+        return expected.clone() if fused else None
+
+    def reduce(tensor, *, group, backend, op):
+        assert backend is None and op == torch.distributed.ReduceOp.SUM
+        events.append("all_reduce")
+        return tensor * 2
+
+    monkeypatch.setattr(v41, "all_reduce_mhc_post", fuse)
+    monkeypatch.setattr(v41, "all_reduce", reduce)
+    pending = v41.V41HCPost(x, post, comb, group, addend)
+    actual = pending.finish(residual)
+    assert events == (["fusion"] if fused else ["fusion", "all_reduce"])
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    # The consumer's HC join finishes the deferred reduction the same way.
+    events.clear()
+    joined = v41._v41_hc_post_pre(
+        residual,
+        None,
+        pending,
+        hc_weights=None,
+        packed_weight=None,
+        norm=None,
+        hc_norm_eps=0.0,
+        hc_eps=0.0,
+        sinkhorn_iters=0,
+        prefer_overlap=False,
+        quantize_fp8=False,
+        fp8_staging=None,
+    )
+    assert events == (["fusion"] if fused else ["fusion", "all_reduce"])
+    torch.testing.assert_close(joined[0], expected, atol=0, rtol=0)
+    assert joined[1:] == (None, None, None)
 
 
 def test_decoder_layer_requires_explicit_forward_mode():
@@ -1466,6 +1537,7 @@ def test_attention_reduction_precedes_hc_join_unless_fusible(
 ):
     """Record the stream-join boundary while running real CPU layer arithmetic."""
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: False)
     torch.manual_seed(41)
     config = _config()
     mapping = _mapping(0, tp_size, tp_size)
@@ -1768,6 +1840,8 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         monokernel=None,
         hc_attn_packed_weight=None,
         hc_ffn_packed_weight=None,
+        hc_attn_shifted_weight=None,
+        hc_ffn_shifted_weight=None,
         ced_decoder_start=0 if kept is not None else 20,
         norm_eps=1e-20,
         hc_eps=1e-6,
@@ -1845,7 +1919,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
                 _complete_layer(*args)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with _graph_capture(graph, stream=stream):
             captured = _complete_layer(*args)
         for _ in range(3):
             residual.normal_()
@@ -2056,7 +2130,7 @@ def test_hc_residual_waits_for_the_aux_stream_only_under_capture(enabled, captur
     with torch.cuda.stream(main):
         if capturing:
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=main):
+            with _graph_capture(graph, stream=main):
                 share_and_free()
         else:
             share_and_free()
@@ -2140,6 +2214,8 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
             monokernel=None,
             hc_attn_packed_weight=None,
             hc_ffn_packed_weight=None,
+            hc_attn_shifted_weight=None,
+            hc_ffn_shifted_weight=None,
             ced_decoder_start=20,
             norm_eps=1e-6,
             hc_eps=1e-6,
@@ -2214,7 +2290,10 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
 
     expected, join_pending = run()
     monkeypatch.setattr(v41, "_share_hc_residual", _old_share_hc_residual)
+    retries = torch.cuda.memory_stats()["num_alloc_retries"]
     old, old_pending = run()
+    # A cudaMalloc retry (other tests filling the GPU) frees every pending block.
+    flushed = torch.cuda.memory_stats()["num_alloc_retries"] > retries
     monkeypatch.undo()
     monkeypatch.setattr(v41, "v41_hc_mixes", slow_mixes)
     monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", lambda *args: None)
@@ -2224,7 +2303,7 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
         f"{old_pending} B, eager join {join_pending} and {actual_pending} B"
     )
     # The recorded path holds the earlier layers' residuals for the aux stream.
-    assert old_pending >= (depth - 2) * residual_bytes
+    assert flushed or old_pending >= (depth - 2) * residual_bytes
     # Without it only the small coefficient tensors (read on main) can wait.
     assert actual_pending < residual_bytes // 8
     assert join_pending < residual_bytes // 8
@@ -2321,12 +2400,14 @@ def test_single_pass_two_layer_chain_and_comb_orientation(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("post_only", [False, True])
 @pytest.mark.parametrize("fusion", ["unavailable", "success", "error"])
 @pytest.mark.parametrize(
     "mode", [ForwardMode.EXTEND, ForwardMode.DECODE, ForwardMode.MIXED]
 )
-def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
+def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode, post_only):
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: post_only)
     torch.manual_seed(91)
     config = _config()
     layers = [
@@ -2387,6 +2468,18 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
         residual = v41_hc_post(x * 2, residual, post, comb)
         return residual, v41._v41_hc_input(residual, pre, consumer.attn_norm)
 
+    def supports_post(x, tp_group):
+        assert tp_group == group
+        return fusion != "unavailable"
+
+    def fuse_post(x, residual, post, comb, tp_group, backend, addend):
+        assert tp_group == group and backend is None
+        events.append("fusion")
+        if fusion == "error":
+            raise RuntimeError("mHC execution failed")
+        partial = x if addend is None else x + addend
+        return v41_hc_post(partial * 2, residual, post, comb)
+
     def shifted(*args):
         if args[5] is consumer.hc_attn_fn:
             events.append("local_hc")
@@ -2394,9 +2487,13 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
 
     monkeypatch.setattr(producer.hc_stream_fork, "scope", scope)
     monkeypatch.setattr(producer.comm_manager, "post_mlp_comm", reduce)
-    admission = Mock(side_effect=supports)
-    monkeypatch.setattr(v41, "supports_all_reduce_mhc_norm", admission)
-    monkeypatch.setattr(v41, "all_reduce_mhc_norm", fuse)
+    admission = Mock(side_effect=supports_post if post_only else supports)
+    if post_only:
+        monkeypatch.setattr(v41, "supports_all_reduce_mhc_post", admission)
+        monkeypatch.setattr(v41, "all_reduce_mhc_post", fuse_post)
+    else:
+        monkeypatch.setattr(v41, "supports_all_reduce_mhc_norm", admission)
+        monkeypatch.setattr(v41, "all_reduce_mhc_norm", fuse)
     monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", shifted)
     initial = torch.randn(3, 4, config.hidden_size, dtype=torch.bfloat16)
     initial_pre = torch.rand(3, 4)
@@ -2434,6 +2531,7 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
         else ["join", "reduce", "join", "local_hc"]
     )
     monkeypatch.setattr(v41, "supports_all_reduce_mhc_norm", lambda *args: False)
+    monkeypatch.setattr(v41, "supports_all_reduce_mhc_post", lambda *args: False)
     expected = run()
     for got, ref in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, ref, atol=0, rtol=0)
@@ -2874,7 +2972,7 @@ def test_cuda_layer_gathers_next_engram_rows_beside_its_ffn(monkeypatch, mode):
         if mode.is_decode():
             capture_stream = torch.cuda.Stream()
             graph = torch.cuda.CUDAGraph()
-            capture = torch.cuda.graph(graph, stream=capture_stream)
+            capture = _graph_capture(graph, stream=capture_stream)
             replay = graph.replay
         else:
             capture = BreakableCapture(
@@ -3408,7 +3506,7 @@ def test_cuda_exact_fp8_linear_and_engram_method(monkeypatch):
         torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.002)
         assert linear.weight.dtype == torch.float8_e4m3fn
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with _graph_capture(graph):
         captured, _ = linear(x, block_scale=None, output_dtype=None)
     x.mul_(0.5)
     graph.replay()
@@ -3733,7 +3831,7 @@ def test_cuda_fp8_weight_update_preserves_graph(monkeypatch):
             shared = layer.quant_method.apply(layer, codes, None, scales, x.dtype)
         torch.testing.assert_close(shared, eager, rtol=0, atol=0)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with _graph_capture(graph):
             captured, _ = layer(x)
         for exponent in (125, 121):
             before = native.clone()
@@ -4548,7 +4646,7 @@ def _assert_decode_graph_matches_eager(adapter, backend, tables, device, steps):
             )
             forward()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with _graph_capture(graph, stream=stream):
             captured = forward()
     torch.cuda.current_stream().wait_stream(stream)
     arena.copy_(before_capture)
@@ -5995,7 +6093,7 @@ def test_captured_target_and_draft_read_migrated_experts(monkeypatch):
         )
         expected = [forward().clone() for forward, _, _ in banks]
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with _graph_capture(graph):
             actual = [forward() for forward, _, _ in banks]
         for (_, p, weights), slots in zip(
             banks, ([7, 5, 6, 7, 4, 0, 1, 2, 3, 7], [2, 3, 3, 0, 1, 3])

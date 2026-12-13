@@ -367,6 +367,47 @@ if _PLATFORM.is_nvidia and _PLATFORM.arch_version == ArchVersion(10, 7):
     )(cute_dsl_fp8_qsa_sparse_prefill)
 
 
+def can_use_cute_dsl_qwen4_exp_qsa_block_topk_geometry(
+    *,
+    num_q_heads: int,
+    head_dim: int,
+    key_slots: int,
+    num_blocks: int,
+    page_size: int,
+    block_topk: int,
+    rows: int,
+    queries_per_request: int | None,
+    max_partial_bytes: int,
+) -> bool:
+    """Check the tensor-independent stream geometry before graph planning."""
+    if not _IS_NVIDIA_BLACKWELL:
+        return False
+    if (
+        rows < 1
+        or (num_q_heads, head_dim) != (4, 128)
+        or key_slots < 64
+        or key_slots % 64
+        or key_slots >= 2**31
+        or page_size != 64
+        or block_topk != 512
+        or num_blocks % page_size
+        or not 0 < num_blocks // page_size <= 2048
+        or queries_per_request is not None
+        and (queries_per_request < 1 or rows % queries_per_request)
+    ):
+        return False
+    return (
+        _configuration(
+            rows,
+            num_blocks,
+            queries_per_request,
+            max_partial_bytes,
+            _PLATFORM.sm_count,
+        )
+        is not None
+    )
+
+
 def _supported_stream_topk_tensors(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -378,18 +419,18 @@ def _supported_stream_topk_tensors(
     block_topk: int,
 ) -> bool:
     """Validate tensor geometry independently of the scratch-dependent tactic."""
-    if not _IS_NVIDIA_BLACKWELL:
-        return False
     if query.ndim != 3 or key_cache.ndim != 3 or page_table.ndim != 2:
+        return False
+    if not _IS_NVIDIA_BLACKWELL:
         return False
     rows = query.shape[0]
     if rows == 0:
         return False
+    # Slot ids must fit int32 for the kernels and the int32 page table.
     if (
         query.shape[1:] != (4, 128)
         or key_cache.shape[0] < 64
         or key_cache.shape[0] % 64
-        # Slot ids must fit int32 for the kernels and the int32 page table.
         or key_cache.shape[0] >= 2**31
         or key_cache.shape[1:] != (1, 128)
     ):
@@ -534,20 +575,16 @@ def can_use_cute_dsl_qwen4_exp_qsa_block_topk(
         block_topk=block_topk,
     ):
         return False
-    rows = query.shape[0]
-    if queries_per_request is not None and (
-        queries_per_request < 1 or rows % queries_per_request
-    ):
-        return False
-    return (
-        _configuration(
-            rows,
-            page_table.shape[1] * page_size,
-            queries_per_request,
-            max_partial_bytes,
-            _PLATFORM.sm_count,
-        )
-        is not None
+    return can_use_cute_dsl_qwen4_exp_qsa_block_topk_geometry(
+        num_q_heads=query.shape[1],
+        head_dim=query.shape[2],
+        key_slots=key_cache.shape[0],
+        num_blocks=page_table.shape[1] * page_size,
+        page_size=page_size,
+        block_topk=block_topk,
+        rows=query.shape[0],
+        queries_per_request=queries_per_request,
+        max_partial_bytes=max_partial_bytes,
     )
 
 

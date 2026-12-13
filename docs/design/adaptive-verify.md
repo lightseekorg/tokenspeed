@@ -104,11 +104,12 @@ next proposal. The fixed-width chain writer commits only the accepted prefix.
 For speculative Triton sampling, filter combinations without an exact native
 row rejection kernel retain native verification rather than reinterpret the
 proposal law. Unsupported penalties, a bound grammar matcher (including a
-thinking budget), or bias also select native verification. The agreed sampling
-variant and capacity identify the same replay graph on every rank, including
-idle ranks. Sparse packed and native rows share position-keyed random streams;
-dense block and packed chain trajectories may differ, so compare their
-distributions.
+thinking budget), or bias also select native verification. Every rank, including
+idle ranks, uses the agreed sampling variant and capacity for replay. The runner
+passes them through the attention backend's graph selection before looking up
+the captured graph. Sparse packed and native rows share position-keyed random
+streams. Dense block and packed chain trajectories may differ, so compare
+their distributions.
 
 The distributed device state keeps one common veto collective even when no
 measured tier can win. A packed tier's reward cannot exceed native reward, so

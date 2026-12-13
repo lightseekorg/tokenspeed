@@ -2,6 +2,20 @@
 
 Per-op notes for `ops/moe/`.
 
+## Squared-ReLU expert routes
+
+`relu2_moe_routes` applies two expert projections to BF16 activations. It
+rounds the up projection to BF16 before squaring its positive part. Weights
+may be BF16 or packed E2M1 with an E8M0 scale per 32 input values. The
+Triton kernel decodes packed weights tile by tile. The output has one row per
+selected route, with zero-filled rows for experts owned by other EP ranks.
+
+Ergo uses `expert_norm_combine` to apply each expert's FP32 RMSNorm scale
+to its complete down projection. Normalized rows round to BF16 before the
+weighted FP32 sum. With TP, the runtime first reduces the FP32 partial
+projections across the TP/EP group. With pure EP, it reduces the per-token
+weighted sum.
+
 ## Original block-scaled expert rows
 
 `block_scaled_moe_routes` consumes original NVFP4 or MXFP8 weights and returns
@@ -722,8 +736,13 @@ columns, the 192-row tile is preferred with up to 64 additional padded rows.
 Each expert's routes are spread across its tiles, with the live MMA width
 rounded up to 16 rows. The tile tables carry the expert and live width. Both
 GEMMs derive input rows from the region base and the tile index. Each cluster
-processes the nonempty capacities using the same shared arena and synchronizes
-before reusing its storage.
+processes the nonempty capacities using the same shared arena. Before a later
+pass can reuse that storage, the cluster finishes the current pass and each
+CTA invalidates its shared-memory pipeline and TMEM deallocation barriers.
+TMEM pointer retrieval, epilogue, and scheduler synchronization use
+`barrier_cta_sync` with explicit participating thread counts because only their
+assigned warps reach these barriers. This non-aligned primitive is supported in
+CUTLASS 4.8.0 and 4.9.0.
 
 The route counts are read on each CUDA Graph replay.
 FC1's expansion skips activation writes for padded dynamic rows and
@@ -1136,13 +1155,21 @@ SwiGLU uses the routed experts' clamp.
 `gluon_mxfp4_a4w4_moe_apply_gfx950` exposes `fuse_shared_expert` too:
 `MoEBlock` (with `MoEBlockFusion.SHARED_EXPERT_IN_ROUTED`) hands over an MXFP4
 shared expert of the routed experts' intermediate size (a multiple of 128)
-before the dense projections process their weights. The packed weights are
-re-laid out in place into the dense MXFP4 GEMMs' MFMA-tile order, which the
-routed kernels read directly, and the scales get single-expert N16 banks on
-the layer's backend state. Every token then routes to it as one more expert,
+before the dense projections process their weights, and then drops the
+shared expert, so the projections never prepare a copy of their own. The
+packed weights are re-laid out in place into the dense MXFP4 GEMMs'
+MFMA-tile order, which the routed kernels read directly, and the scales get
+single-expert N16 banks on the layer's backend state, which then holds the
+shared expert's only copy. Every token then routes to it as one more expert,
 and the combine adds its BF16 output to the BF16 routed sum, so the shared
 expert's three dense kernels, its second stream and the residual addition
-leave the decode step.
+leave the decode step. DeepSeek-V3 and GLM-5.3-Flash blocks enable it; their
+MXFP4 checkpoints' shared experts have the routed experts' intermediate size
+(GLM-5.3-Flash: 512 values a rank at TP4, 256 at TP8) and SwiGLU clamp. The
+kernel also takes a destination for its combine (`supports_out`): a block
+with no separate shared expert to add hands it its own, such as the
+producer-direct memory a following all-reduce reads in place, instead of
+copying the routed output there.
 
 The shared expert takes part in the deferred finalize too: with
 `do_finalize=False` the per-route outputs gain one row per token after the

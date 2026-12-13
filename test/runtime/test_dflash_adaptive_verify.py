@@ -470,17 +470,16 @@ def test_dp8_collective_veto_and_dynamic_budget(tmp_path):
     mp.spawn(_dp8_budget_worker, args=(str(tmp_path / "dp8"),), nprocs=8, join=True)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires runtime device imports"
-)
 def test_idle_rank_uses_agreed_packed_graph_key():
     from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 
     state = DFlashVerifyState(width=8, max_bs=2, device="cpu", single_rank=True)
     selected = state.allocate(graph_bs=2, query_capacity=8, replay_variant="filtered")
     runner = ForwardStepRunner.__new__(ForwardStepRunner)
     runner.max_tokens_per_req = 8
     runner.sampling_backend = None  # idle rank has no local variant
+    runner.attn_backend = AttentionBackend.__new__(AttentionBackend)
     runner._decode_query_tokens = selected.query_capacity
     runner.graphs = {("filtered:query8", 2): object()}
     assert runner._cuda_graph_key(2, verify_layout=selected) == ("filtered:query8", 2)
