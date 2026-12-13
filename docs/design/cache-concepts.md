@@ -1897,6 +1897,12 @@ Its responsibilities:
   order. A tail can resume only a prompt that shares its partial page.
   No group has a reserved capacity; every freed parent returns to the shared
   pool and can serve either State or history demand.
+  Host segment planning uses the same lower bound on removals as Device
+  admission. It rechecks capacity after enough removals to close the parent
+  shortfall, then checks each restoration. The eviction commit prefetches
+  future locations and reads paired copies from the existing common index.
+  With a mutation callback or GDS, counters recheck peer residency after
+  removal because the callback can change the other tier.
   The boundary tree counts each node's closed-group duplicates as entries
   arrive and leave; whether a page completes the Device prefix is read off
   the counts along its ancestors when a scan needs it, including gaps opened

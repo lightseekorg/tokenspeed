@@ -784,6 +784,26 @@ TEST(CacheCoordinatorTest, ClearDeviceCacheLeavesHostCacheUntouched) {
     EXPECT_EQ(flushed.host_resident, 1u) << "the Host tier still holds the page";
 }
 
+TEST(CacheCoordinatorTest, DeviceEvictionCountsTheHostCopyAfterTheMutationHook) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = 4}};
+    auto coordinator = MakeCoordinator(specs, 4, device, false, &host, nullptr, nullptr, true, false, 0);
+    const auto hashes = ContentHashes({{1, 2, 3, 4}});
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{hashes[0]}};
+    CacheForGroup(coordinator, device, hashes[0], /*group_id=*/0);
+    const auto host_page = CacheForGroup(coordinator, host, hashes[0], /*group_id=*/0);
+    coordinator.Store().SetMutationSink([&](const CacheKey& removed, CacheMutation mutation) {
+        if (removed == key && mutation == CacheMutation::kRemoved) {
+            EXPECT_EQ(coordinator.Store().Groups()[0].Index().Evict(host, {host_page, 0}), key);
+        }
+    });
+    ASSERT_TRUE(coordinator.ClearDeviceCache());
+    EXPECT_EQ(coordinator.DeviceEvictions().flush.blocks, 1u);
+    EXPECT_EQ(coordinator.DeviceEvictions().flush.host_resident, 0u);
+    EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).host.num_common_tokens, 0);
+}
+
 TEST(CacheCoordinatorTest, ClearCacheRemovesDeviceAndHostEntries) {
     BlockPool device_pool(4, {1});
     BlockPool host_pool(4, {1});

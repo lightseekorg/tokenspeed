@@ -318,6 +318,13 @@ public:
         explicit operator bool() const noexcept { return cache_index_ != nullptr; }
         const CacheKey& key() const { return entry().key; }
         CachedBlockMetadata metadata() const { return metadataOf(entry()); }
+        bool HasCommonCopy(const BlockPool& pool) const {
+            const CacheEntry* peer = entry().common_peer;
+            return peer != nullptr && peer->block_ref.IsOwnedBy(pool);
+        }
+        CacheBlockRef AcquireCommonCopy(const BlockPool& pool) const {
+            return HasCommonCopy(pool) ? entry().common_peer->block_ref : CacheBlockRef{};
+        }
         // The boundary-tree node the entry holds (TrackBoundaries), still
         // counting the entry; null in an index never bound.
         BoundaryTree::Node* boundary_node() const {
