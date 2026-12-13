@@ -265,6 +265,13 @@ def _gather_block_logits(
 
 @triton.jit
 def _gather_row(row, blocks, visible, lens, out, live_widths, query, blocks_stride, out_stride, num_blocks, width, BLOCKS: tl.constexpr):  # fmt: skip
+    """Gather query's picked 8-row blocks of row into its out row.
+
+    Program (query, p) takes the block slots p * BLOCKS, then every
+    num_programs(1) * BLOCKS on, and writes each slot's 8 logits (-inf for a
+    padding slot and past the visible count). Program (query, 0) also writes
+    live_widths[query]: 8 per picked block.
+    """
     if tl.program_id(1) == 0:
         selected = tl.minimum(tl.load(lens + query).to(tl.int32), num_blocks)
         tl.store(live_widths + query, selected * 8)

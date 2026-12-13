@@ -2468,7 +2468,8 @@ keys.
 
 The gfx950 selector reads each row's live width only. In calls of fewer than
 256 rows, rows of at most 16K columns (16 a lane) select from registers, with
-4, 8 or 16 warps by the widest row; block maxima select in LDS. When the CUs
+4, 8 or 16 warps by the widest row; block maxima of wider rows select in
+LDS. When the CUs
 hold at least 4 parts of each row, wider rows split by their live width into
 parts (`select_parts_gfx950`): each part selects its top-k and writes its
 picks' logits, and one merge launch selects from the parts' picks, with as few

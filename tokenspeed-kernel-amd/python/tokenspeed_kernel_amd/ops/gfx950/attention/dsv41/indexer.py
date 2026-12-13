@@ -1077,11 +1077,11 @@ def _group_block_max(scores, block_max, base, vis, positions, live, MASKED: gl.c
     # not see the DPP read inside the asm).
     m = gl.inline_asm_elementwise(
         "s_nop 1\n"
-        "v_max_f32_dpp $0, $1, $1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n"
-        "s_nop 1\n"
-        "v_max_f32_dpp $0, $0, $0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n"
-        "s_nop 1\n"
-        "v_max_f32_dpp $0, $0, $0 row_half_mirror row_mask:0xf bank_mask:0xf",
+        + "v_max_f32_dpp $0, $1, $1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n"
+        + "s_nop 1\n"
+        + "v_max_f32_dpp $0, $0, $0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n"
+        + "s_nop 1\n"
+        + "v_max_f32_dpp $0, $0, $0 row_half_mirror row_mask:0xf bank_mask:0xf",
         "=&v,v",
         [scores],
         dtype=gl.float32,
@@ -1204,6 +1204,14 @@ class _KeyTile:
 
 @gluon.aggregate
 class _GroupSlot:
+    """A row slot of a 6-row group, before its query loads.
+
+    It holds the row's request id (a distinct negative id when the row scores
+    nothing), its visible key count clamped to capacity, whether the row is
+    scored (valid), and its logits row start (base): row * stride, or with
+    PACKED its packed start less the window's first element.
+    """
+
     request: gl.tensor
     vis: gl.tensor
     valid: gl.tensor
@@ -3730,7 +3738,8 @@ def _launch_select(
     else:
         # Candidate rows and many rows take 8 warps a row: fewer collected
         # slots to scan in LDS. Rows that turn out short use registers, except
-        # block maxima (their selects are faster in LDS).
+        # block maxima of rows past the register width (in LDS they measured
+        # faster).
         warps = 8 if queries >= 256 or candidates is not None else _SELECT_WARPS
         regs = vec and ids_ordered and queries < 256 and unit == 1
     gluon_dsv41_index_topk_select_gfx950[(queries * chunks,)](
@@ -3931,7 +3940,8 @@ def launch_gluon_dsv41_index_block_select_gfx950(
     with each picked block's 8 logits (-inf for padding and past the row's
     visible count) and live with 8 per pick, as the block path's gather,
     unless the select splits its rows (one program a row would then gather a
-    row's blocks alone): returns whether it did.
+    row's blocks alone) or, outside packed windows, selects more than 64 rows
+    (the gather kernel is then faster): returns whether it did.
     """
     if packed is None:
         queries, width = logits.shape
