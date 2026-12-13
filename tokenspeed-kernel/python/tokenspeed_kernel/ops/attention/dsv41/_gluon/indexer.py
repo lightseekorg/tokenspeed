@@ -335,6 +335,7 @@ def _score_select_packed(
     block_maxima=None,
     gather_blocks=False,
     row_starts=None,
+    visible_total=None,
 ):
     """Score and select Full rows into packed logits windows (gfx950).
 
@@ -344,6 +345,9 @@ def _score_select_packed(
     count covers capacity-wide rows, so the launches do not depend on the rows'
     lengths; a window past the rows' total does nothing. ``row_starts`` is
     None or the rows' packed starts (one query chunk), as the pack wrote them.
+    ``visible_total`` is None or a host bound on the rows' summed spans (each
+    visible count clamped to width and rounded up to 64): the windows then
+    cover that total instead of capacity-wide rows.
     """
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import PackedLogits
 
@@ -394,7 +398,10 @@ def _score_select_packed(
                     buffer, visible, PackedLogits(starts, 0, window_elems, width)
                 )
             }
-        for window in range(triton.cdiv(queries * span + 1, window_elems)):
+        total = queries * span
+        if visible_total is not None:
+            total = min(total, int(visible_total))
+        for window in range(triton.cdiv(total + 1, window_elems)):
             packed = PackedLogits(starts, window, window_elems, width)
             launch_logits(
                 values[start:end],
@@ -584,6 +591,14 @@ def run_dsv41_csa2_index_topk(
     window (``packed``/``window``) and the selections are the same.
     """
     request_ids = None
+    # A host bound on the rows' packed logits, from the metadata (or None).
+    visible_total = None
+    if (
+        index_metadata is not None
+        and index_metadata.source.tensors[0] is page_table
+        and index_metadata.source.tensors[1] is visible_lens
+    ):
+        visible_total = index_metadata.visible_total
     if (
         group_requests
         and index_metadata is not None
@@ -708,6 +723,7 @@ def run_dsv41_csa2_index_topk(
             block_maxima,
             gather_blocks,
             None if packed_starts is None else packed_starts[1],
+            visible_total,
         )
     else:
         # Every tile has the same width, so one logits buffer serves them all; a

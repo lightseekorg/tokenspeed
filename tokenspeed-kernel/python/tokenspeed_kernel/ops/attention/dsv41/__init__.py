@@ -2913,6 +2913,7 @@ def new_index_metadata(
     *,
     history_rows: tuple[int, ...] | None,
     immutable_index_k: torch.Tensor | None = None,
+    visible_total: int | None = None,
 ) -> object:
     """Create invocation-owned reusable index geometry for these exact inputs.
 
@@ -2941,6 +2942,12 @@ def new_index_metadata(
     buffer and scored densely (prefill). None scores every row through the
     paged page table (decode and verify). request_indices only groups paged
     scoring; dense scoring ignores it.
+
+    visible_total is None or a host bound, valid for every replay of a captured
+    graph, on the rows' summed visible lengths, each clamped to the table's
+    capacity and rounded up to 64. AMD Gluon on CDNA4 packs Full logits into
+    as many budget windows as that total needs instead of as capacity-wide
+    rows need; rows past the bound are not selected.
     """
     from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexMetadata
 
@@ -2949,8 +2956,15 @@ def new_index_metadata(
         or sum(history_rows) != page_table.shape[0]
     ):
         raise ValueError("history_rows must be positive and cover every query row")
+    if visible_total is not None and visible_total < 0:
+        raise ValueError("visible_total must be nonnegative")
     return IndexMetadata(
-        page_table, visible_lens, request_indices, history_rows, immutable_index_k
+        page_table,
+        visible_lens,
+        request_indices,
+        history_rows,
+        immutable_index_k,
+        visible_total,
     )
 
 
