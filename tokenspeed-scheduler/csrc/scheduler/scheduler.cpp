@@ -1185,8 +1185,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // Store legs precede loads: the runtime fences page reuse behind the
     // stream-ordered stores. Host-only storage ops keep their own completion
     // protocol; their position does not add ordering against Device copies.
+    const bool has_tier_transfers = !write_back_operations.empty() || !built.load_backs.empty();
     if (!write_back_operations.empty()) {
-        plan.With(CacheOperation{WriteBackBatch{write_back_operations}});
+        plan.With(CacheOperation{WriteBackBatch{std::move(write_back_operations)}});
     }
     if (!built.snapshot_stores.empty()) {
         plan.With(CacheOperation{SnapshotStoreBatch{built.snapshot_stores}});
@@ -1198,7 +1199,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         state_commit_fences_.emplace(*plan.state_commit_fence, std::exchange(uncommitted_state_pages_, {}));
     }
     if (!built.load_backs.empty()) {
-        plan.With(CacheOperation{LoadBackBatch{built.load_backs}});
+        plan.With(CacheOperation{LoadBackBatch{std::move(built.load_backs)}});
     }
     if (!built.snapshot_restores.empty()) {
         plan.With(CacheOperation{SnapshotRestoreBatch{built.snapshot_restores}});
@@ -1211,9 +1212,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         plan.With(CacheOperation{std::move(operation)});
     }
     trackStalledRounds(num_live_requests,
-                       /*plan_is_empty=*/!builds_work && write_back_operations.empty() &&
-                           built.snapshot_stores.empty() && !has_storage_work && built.load_backs.empty() &&
-                           built.snapshot_restores.empty() && plan.aborts.empty() && !has_shared_l2_work);
+                       /*plan_is_empty=*/!builds_work && !has_tier_transfers && built.snapshot_stores.empty() &&
+                           !has_storage_work && built.snapshot_restores.empty() && plan.aborts.empty() &&
+                           !has_shared_l2_work);
     // The no-progress abort (docs/design/scheduler.md §1.4, §2), decided on
     // the diagnostic's own count: at the kNoProgressAbortPlans-th consecutive
     // stalled plan, unless lone-request compaction moved or published

@@ -31,6 +31,7 @@
 #include <variant>
 #include <vector>
 
+#include "cache/prefix/flat_pointer_index.h"
 #include "cache/tier/disk.h"
 #include "cache/tier/shared_l2.h"
 #include "cache/tier/storage.h"
@@ -83,6 +84,44 @@ struct WriteBackOperation {
     bool source_pinned{false};
 };
 
+// Keep the rows intact until the last duplicate check. Moving a hash
+// earlier would change the key an earlier row contributes to this index.
+template <typename Operation>
+void CheckTransferRows(const std::vector<Operation>& ops, const char* empty_error, const char* duplicate_error) {
+    struct TransferKey {
+        const CacheTransfer& operator()(const CacheTransfer* row) const { return *row; }
+    };
+    FlatPointerIndex<const CacheTransfer*, CacheTransfer, TransferKey, CacheTransferHash> seen{nullptr};
+    for (const auto& op : ops) {
+        _assert(!op.transfers.empty(), empty_error);
+        for (const CacheTransfer& row : op.transfers) {
+            _assert(seen.FindOrInsert(row, [&] { return &row; }).second, duplicate_error);
+        }
+    }
+}
+
+template <typename Batch>
+void AppendTransferColumns(Batch& batch, std::vector<CacheTransfer>& transfers) {
+    const std::size_t count = transfers.size();
+    auto& groups = batch.group_ids.emplace_back();
+    auto& sources = batch.src_pages.emplace_back();
+    auto& destinations = batch.dst_pages.emplace_back();
+    auto& hashes = batch.content_hashes.emplace_back();
+    auto& offsets = batch.page_offsets.emplace_back();
+    groups.reserve(count);
+    sources.reserve(count);
+    destinations.reserve(count);
+    hashes.reserve(count);
+    offsets.reserve(count);
+    for (auto& transfer : transfers) {
+        groups.push_back(transfer.group_id);
+        sources.push_back(transfer.source_page);
+        destinations.push_back(transfer.destination_page);
+        hashes.push_back(std::move(transfer.content_hash));
+        offsets.push_back(transfer.page_offset);
+    }
+}
+
 // Every op on the wire carries at least one transfer, and no (group, source,
 // destination) repeats within one plan: a store skips keys already in flight
 // and a load targets freshly acquired pages. The runtime relies on both -- an
@@ -101,30 +140,11 @@ struct WriteBackBatch {
     // ahead of the plan's page zeroing; a pinned op may ride any stream.
     std::vector<bool> source_pinned;
 
-    explicit WriteBackBatch(const std::vector<WriteBackOperation>& ops) {
-        std::unordered_set<CacheTransfer, CacheTransferHash> seen;
-        for (const auto& op : ops) {
-            _assert(!op.transfers.empty(), "write-back op carries no transfers");
-            std::vector<std::uint32_t> operation_groups;
-            std::vector<std::int32_t> operation_sources;
-            std::vector<std::int32_t> operation_destinations;
-            std::vector<std::string> operation_hashes;
-            std::vector<std::int32_t> operation_offsets;
-            for (const auto& transfer : op.transfers) {
-                _assert(seen.insert(transfer).second, "duplicate write-back transfer within one plan");
-                operation_groups.push_back(transfer.group_id);
-                operation_sources.push_back(transfer.source_page);
-                operation_destinations.push_back(transfer.destination_page);
-                operation_hashes.push_back(transfer.content_hash);
-                operation_offsets.push_back(transfer.page_offset);
-            }
-
+    explicit WriteBackBatch(std::vector<WriteBackOperation> ops) {
+        CheckTransferRows(ops, "write-back op carries no transfers", "duplicate write-back transfer within one plan");
+        for (auto& op : ops) {
+            AppendTransferColumns(*this, op.transfers);
             op_ids.push_back(op.op_id);
-            group_ids.push_back(std::move(operation_groups));
-            src_pages.push_back(std::move(operation_sources));
-            dst_pages.push_back(std::move(operation_destinations));
-            content_hashes.push_back(std::move(operation_hashes));
-            page_offsets.push_back(std::move(operation_offsets));
             source_pinned.push_back(op.source_pinned);
         }
     }
@@ -160,32 +180,13 @@ struct LoadBackBatch {
     std::vector<std::vector<std::string>> content_hashes;
     std::vector<std::vector<std::int32_t>> page_offsets;
 
-    explicit LoadBackBatch(const std::vector<LoadBackOperation>& ops) {
-        std::unordered_set<CacheTransfer, CacheTransferHash> seen;
-        for (const auto& op : ops) {
-            request_ids.push_back(op.request_id);
+    explicit LoadBackBatch(std::vector<LoadBackOperation> ops) {
+        CheckTransferRows(ops, "load-back op carries no transfers", "duplicate load-back transfer within one plan");
+        for (auto& op : ops) {
+            request_ids.push_back(std::move(op.request_id));
             telemetry.push_back(op.telemetry);
-            _assert(!op.transfers.empty(), "load-back op carries no transfers");
-            std::vector<std::uint32_t> operation_groups;
-            std::vector<std::int32_t> operation_sources;
-            std::vector<std::int32_t> operation_destinations;
-            std::vector<std::string> operation_hashes;
-            std::vector<std::int32_t> operation_offsets;
-            for (const auto& transfer : op.transfers) {
-                _assert(seen.insert(transfer).second, "duplicate load-back transfer within one plan");
-                operation_groups.push_back(transfer.group_id);
-                operation_sources.push_back(transfer.source_page);
-                operation_destinations.push_back(transfer.destination_page);
-                operation_hashes.push_back(transfer.content_hash);
-                operation_offsets.push_back(transfer.page_offset);
-            }
-
+            AppendTransferColumns(*this, op.transfers);
             op_ids.push_back(op.op_id);
-            group_ids.push_back(std::move(operation_groups));
-            src_pages.push_back(std::move(operation_sources));
-            dst_pages.push_back(std::move(operation_destinations));
-            content_hashes.push_back(std::move(operation_hashes));
-            page_offsets.push_back(std::move(operation_offsets));
         }
     }
 

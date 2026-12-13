@@ -78,6 +78,26 @@ TEST(CacheOperationTest, RepeatedTransferWithinOnePlanIsASchedulerBug) {
     EXPECT_THROW(LoadBackBatch{{load}}, std::runtime_error);
 }
 
+TEST(CacheOperationTest, TransferHashesSurviveMovingColumnsAndDuplicateChecksAcrossOps) {
+    const std::string hash(64, 'b');
+    WriteBackOperation store{.op_id = 7, .transfers = {{1, 2, 3, hash, 4}}};
+    WriteBackOperation other{.op_id = 8, .transfers = {{1, 4, 5, hash, 5}}};
+    std::vector<WriteBackOperation> stores{store, other};
+    WriteBackBatch batch{std::move(stores)};
+    EXPECT_EQ(batch.content_hashes.at(0).at(0), hash);
+    EXPECT_EQ(batch.content_hashes.at(1).at(0), hash);
+    EXPECT_EQ(batch.page_offsets.at(1).at(0), 5);
+    EXPECT_THROW(WriteBackBatch({store, other, store}), std::runtime_error);
+
+    LoadBackOperation load{.op_id = 9, .transfers = store.transfers, .request_id = "request"};
+    LoadBackOperation next{.op_id = 10, .transfers = other.transfers, .request_id = "next"};
+    LoadBackBatch loads({load, next});
+    EXPECT_EQ(loads.request_ids.at(1), "next");
+    EXPECT_EQ(loads.content_hashes, batch.content_hashes);
+    EXPECT_EQ(loads.page_offsets, batch.page_offsets);
+    EXPECT_THROW(LoadBackBatch({load, next, load}), std::runtime_error);
+}
+
 TEST(CacheOperationTest, OpWithoutTransfersIsASchedulerBug) {
     WriteBackOperation store;
     store.op_id = 7;
