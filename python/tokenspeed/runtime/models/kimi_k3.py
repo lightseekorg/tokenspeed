@@ -3408,7 +3408,9 @@ class KimiLinearMoE(nn.Module):
         With ``next_mix``, the tail can instead return this rank's residual rows,
         the gathered ``next_mix`` activation and, with its ``next_weight``, the
         activation's projection by it (else None). Only the row-sharded input
-        projection reads ``hidden_states`` before ``attention_gather`` joins.
+        projection reads ``hidden_states`` before ``attention_gather`` joins;
+        where the shared expert waits until the routed experts' stages split,
+        it alone joins that gather, between their gate/up and down GEMMs.
         """
         if attention_gather is not None and self.native_latent_moe is not None:
             self.iris_state.join_gather(attention_gather)
@@ -3450,6 +3452,8 @@ class KimiLinearMoE(nn.Module):
             and self.iris_state.can_reduce_moe_topk_partials(shapes)
         )
         row_inputs = None
+        shared_reduced = None
+        routed_stages = nullcontext()
         if (
             prefix_is_sharded
             and num_tokens >= _IRIS_MOE_ROW_INPUT_MIN_TOKENS
@@ -3460,42 +3464,67 @@ class KimiLinearMoE(nn.Module):
             and self.packed_input_projection_weight is not None
             and not self.routed_expert_down_proj.narrowed
         ):
-            # Project each row once on its owner; gather the routes and E2M1 latent.
-            row_inputs = self.iris_state.moe_row_sharded_inputs(
-                hidden_states,
-                self.packed_input_projection_weight,
-                beta=self.shared_experts.act_fn.beta,
-                linear_beta=self.shared_experts.act_fn.linear_beta,
-                route=lambda rows, logits: self.topk(
-                    rows, logits, output_format=routing_output_format
-                )[:2],
-                attention_gather=attention_gather,
-            )
+
+            def route(rows, logits):
+                return self.topk(rows, logits, output_format=routing_output_format)[:2]
+
+            if attention_gather is not None:
+                # The shared expert waits for the gather until the routed experts' stages split.
+                deferred = self.iris_state.moe_row_sharded_inputs_and_shared(
+                    hidden_states,
+                    self.packed_input_projection_weight,
+                    self.shared_experts.down_proj.weight,
+                    outputs,
+                    beta=self.shared_experts.act_fn.beta,
+                    linear_beta=self.shared_experts.act_fn.linear_beta,
+                    route=route,
+                    attention_gather=attention_gather,
+                )
+                if deferred is not None:
+                    routed_in, topk_weights, topk_ids, shared_reduced, routed_stages = (
+                        deferred
+                    )
+                    row_inputs = (routed_in, topk_weights, topk_ids, None)
+            if row_inputs is None:
+                # Project each row once on its owner; gather the routes and E2M1 latent.
+                row_inputs = self.iris_state.moe_row_sharded_inputs(
+                    hidden_states,
+                    self.packed_input_projection_weight,
+                    beta=self.shared_experts.act_fn.beta,
+                    linear_beta=self.shared_experts.act_fn.linear_beta,
+                    route=route,
+                    attention_gather=attention_gather,
+                )
         elif attention_gather is not None:
             self.iris_state.join_gather(attention_gather)
-        shared_reduced = None
         if row_inputs is not None:
             routed_in, topk_weights, topk_ids, shared_input = row_inputs
-            # The shared rows reduce on a side stream while the experts run.
-            shared_reduced = self.iris_state.project_moe_shared(
-                shared_input, self.shared_experts.down_proj.weight, outputs
-            )
-            shared_partial = (
-                shared_out
-                if shared_reduced is not None
-                else kimi3_shared_down_projection(
-                    shared_input, self.shared_experts.down_proj.weight, out=shared_out
+            if shared_reduced is not None:
+                shared_partial = shared_out
+            else:
+                # The shared rows reduce on a side stream while the experts run.
+                shared_reduced = self.iris_state.project_moe_shared(
+                    shared_input, self.shared_experts.down_proj.weight, outputs
                 )
-            )
-            routed = self._routed_experts(
-                routed_in,
-                StandardTopKOutput(topk_weights, topk_ids, None),
-                num_global_tokens,
-                max_num_tokens_per_gpu,
-                do_finalize=True,
-                out=experts_out,
-                defer_topk_reduce=defer_topk_reduce,
-            )
+                shared_partial = (
+                    shared_out
+                    if shared_reduced is not None
+                    else kimi3_shared_down_projection(
+                        shared_input,
+                        self.shared_experts.down_proj.weight,
+                        out=shared_out,
+                    )
+                )
+            with routed_stages:
+                routed = self._routed_experts(
+                    routed_in,
+                    StandardTopKOutput(topk_weights, topk_ids, None),
+                    num_global_tokens,
+                    max_num_tokens_per_gpu,
+                    do_finalize=True,
+                    out=experts_out,
+                    defer_topk_reduce=defer_topk_reduce,
+                )
         else:
             routed, shared_partial = self._replicated_moe_experts(
                 hidden_states,
