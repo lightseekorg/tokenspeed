@@ -554,6 +554,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._decode_views_by_shape: dict[tuple[int, int], V41Metadata] = {}
         self._decode_buffers: V41Metadata | None = None
         self._max_decode_bs = 0
+        self._block_table_dirty_cols: dict[str, int] = {}
+        self._block_table_dirty_rows: dict[str, int] = {}
         self._swa_plans: dict[tuple[ForwardMode, int], V41SWAQueryPlan] = {}
         self._prefill_spans: tuple[V41PrefillSpan, ...] = ()
         self._decoder_view: V41DecoderView | None = None
@@ -661,6 +663,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._decode_views_by_shape.clear()
         self._decode_buffers = None
         self._max_decode_bs = 0
+        self._block_table_dirty_cols.clear()
+        self._block_table_dirty_rows.clear()
         self._swa_plans.clear()
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
@@ -730,6 +734,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             global_write_floor=None,
             rope_positions=rope_positions,
         )
+        self._block_table_dirty_cols = {
+            gid: 0 for gid in self._decode_buffers.block_tables
+        }
+        self._block_table_dirty_rows = {
+            gid: 0 for gid in self._decode_buffers.block_tables
+        }
 
     def _decode_view(self, bs: int, num_tokens: int | None = None) -> V41Metadata:
         if self._decode_buffers is None or not 0 <= bs <= self._max_decode_bs:
@@ -822,11 +832,22 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         for gid, dest in meta.block_tables.items():
             src = block_tables[gid]
-            if src.shape[1] > dest.shape[1]:
+            src_cols = src.shape[1]
+            if src_cols > dest.shape[1]:
                 raise ValueError(
                     f"V4.1 {gid} table exceeds initialized context capacity"
                 )
-            copy_page_table(src, dest, actual_bs)
+            prev_cols = self._block_table_dirty_cols.get(gid, dest.shape[1])
+            prev_rows = self._block_table_dirty_rows.get(gid, self._max_decode_bs)
+            copy_cols = min(dest.shape[1], max(prev_cols, src_cols))
+            if copy_cols > 0:
+                copy_page_table(src, dest[:, :copy_cols], actual_bs)
+            if bs >= prev_rows:
+                self._block_table_dirty_cols[gid] = src_cols if actual_bs > 0 else 0
+                self._block_table_dirty_rows[gid] = actual_bs
+            else:
+                self._block_table_dirty_cols[gid] = copy_cols
+                self._block_table_dirty_rows[gid] = max(prev_rows, actual_bs)
         meta.num_extends = num_extends
         self.forward_metadata = self.forward_decode_metadata = meta
         self._prefill_query_shard = None
@@ -4729,7 +4750,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 history_rows = (stop - start,) if stop > start else None
             else:
                 tile_table, visible = dsv41.selection_table(
-                    positions[start:stop], requests[start:stop], table, ratio
+                    positions[start:stop],
+                    requests[start:stop],
+                    table,
+                    ratio,
+                    active_only=mode.is_decode(),
                 )
             # Arbitrary prefill windows may cover a whole prompt. Retaining
             # every replicated table would defeat query tiling's memory bound.
