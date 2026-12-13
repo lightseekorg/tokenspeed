@@ -1564,6 +1564,28 @@ def test_the_forward_thread_is_named_for_its_role(executor):
     assert names == ["tokenspeed::forward"]
 
 
+def test_the_completion_thread_is_named_and_guarded_for_its_role(executor):
+    data_plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    )
+    names = []
+    guards = []
+
+    def completion_thread():
+        guard = data_plane.enter_completion_thread()
+        try:
+            names.append(threading.current_thread().name)
+            guards.append(guard)
+        finally:
+            guard.__exit__(None, None, None)
+
+    thread = threading.Thread(target=completion_thread)
+    thread.start()
+    thread.join()
+    assert names == ["tokenspeed::complete"]
+    assert len(guards) == 1 and guards[0] is not None
+
+
 def test_reused_external_id_binds_the_new_admissions_stops(executor):
     plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     scheduler = _scheduler(max_batch_size=1)

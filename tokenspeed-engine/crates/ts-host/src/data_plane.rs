@@ -19,7 +19,7 @@
 // SOFTWARE.
 
 //! The data plane: the Python `HostDataPlane` (`engine/rust_host.py`),
-//! driven from two threads.
+//! driven from three threads.
 //!
 //! The forward thread runs every operation that issues or orders device
 //! work or changes the data plane's state, one at a time in the order the
@@ -28,13 +28,18 @@
 //! committed. It takes the GIL per operation and waits for the next one
 //! without it.
 //!
-//! The control thread runs the completion queries itself: a launched
-//! forward's results (it waits on the forward's copy event, which releases
-//! the GIL) and the cache acknowledgments. Each takes the GIL for its call
-//! only, under a dispatch guard that rejects device work, and none waits
-//! behind the forward thread's queue: the round head never waits for
-//! launches in flight. The L3 tier's storage executor is the host's own
-//! (`ts-l3`), outside the data plane.
+//! The completion thread receives each launched forward from the forward
+//! thread in FIFO order, waits on its copy event (releasing the GIL while
+//! waiting), and copies its landed results into an owned `ForwardResult`
+//! under the control-plane dispatch guard. It publishes the completed
+//! result and wakes the control thread without blocking the forward
+//! thread's next launch or the control thread's event loop.
+//!
+//! The control thread runs the remaining lightweight queries itself (cache
+//! acknowledgments and replay retirement polls) under a dispatch guard that
+//! rejects device work, and consumes completed forwards without waiting on
+//! device sync. The L3 tier's storage executor is the host's own (`ts-l3`),
+//! outside the data plane.
 //!
 //! A rank whose Host tier is a shared L2 pool has only load-backs to
 //! acknowledge, and the host's loader ran them: its cache acknowledgments
@@ -44,7 +49,7 @@ use std::{
     collections::HashMap,
     sync::{mpsc, Arc, Condvar, Mutex, MutexGuard},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -212,21 +217,33 @@ struct AdmitRow {
     multimodal: Option<Vec<Bytes>>,
 }
 
-/// What the two threads share. The lock is a leaf: nobody takes the GIL
-/// while holding it.
+/// A forward whose host copies landed on the completion thread and awaits
+/// commit on the control thread.
+struct CompletedForward {
+    result: ForwardResult,
+    /// Kept alive until the control thread commits and queues `Op::Committed`
+    /// back to the forward thread for profiler step accounting.
+    launched: Py<PyAny>,
+}
+
+/// What the threads share. The lock is a leaf: nobody takes the GIL while
+/// holding it.
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
-    /// Signalled when a forward was launched or the data plane failed.
+    /// Signalled when a forward completed, the completion thread exited, or
+    /// the data plane failed.
     changed: Condvar,
 }
 
 #[derive(Default)]
 struct State {
-    /// The first failure on either thread; every later call reports it.
+    /// The first failure on any thread; every later call reports it.
     failure: Option<String>,
-    /// Launched forwards, until their commit takes them.
-    launched: HashMap<ForwardId, Py<PyAny>>,
+    /// Completed forwards, until their commit on the control thread takes them.
+    completed: HashMap<ForwardId, CompletedForward>,
+    /// Set once the completion thread leaves its loop.
+    completion_exited: bool,
 }
 
 impl Shared {
@@ -240,8 +257,8 @@ impl Shared {
         self.state().failure.clone()
     }
 
-    /// Record a failure, unless an earlier one is recorded, and wake the
-    /// control thread if it waits for a launch.
+    /// Record a failure, unless an earlier one is recorded, and wake any
+    /// thread waiting on completion or teardown.
     fn fail(&self, failure: String) {
         // The control thread can still be waiting on a collective.
         let launcher = LAUNCHER_FAILURE.get();
@@ -272,20 +289,43 @@ impl Shared {
         }
     }
 
-    fn launch(&self, forward: ForwardId, launched: Py<PyAny>) {
-        self.state().launched.insert(forward, launched);
+    fn record_completed(&self, forward: ForwardId, completed: CompletedForward) {
+        self.state().completed.insert(forward, completed);
         self.changed.notify_all();
     }
 
-    /// The launched forward `forward`, once the forward thread launched it.
-    fn take_launched(&self, forward: ForwardId) -> Result<Py<PyAny>, String> {
+    /// Wait up to `timeout` for `forward`'s results to land without consuming
+    /// them.
+    fn wait_for_completion(&self, forward: ForwardId, timeout: Duration) -> Result<bool, String> {
+        let state = self.state();
+        if let Some(failure) = &state.failure {
+            return Err(failure.clone());
+        }
+        let ready = state.completed.contains_key(&forward);
+        if ready || timeout.is_zero() {
+            return Ok(ready);
+        }
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                state.failure.is_none() && !state.completed.contains_key(&forward)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &state.failure {
+            Some(failure) => Err(failure.clone()),
+            None => Ok(state.completed.contains_key(&forward)),
+        }
+    }
+
+    /// Wait for the forward to complete and take its results.
+    fn take_completed(&self, forward: ForwardId) -> Result<CompletedForward, String> {
         let mut state = self.state();
         loop {
             if let Some(failure) = &state.failure {
                 return Err(failure.clone());
             }
-            if let Some(launched) = state.launched.remove(&forward) {
-                return Ok(launched);
+            if let Some(completed) = state.completed.remove(&forward) {
+                return Ok(completed);
             }
             state = self
                 .changed
@@ -293,21 +333,56 @@ impl Shared {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
+
+    fn mark_completion_exited(&self) {
+        self.state().completion_exited = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_completion_exited(&self) {
+        let state = self.state();
+        let _guard = self
+            .changed
+            .wait_while(state, |state| {
+                !state.completion_exited && state.failure.is_none()
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
 }
 
-/// Wake the control thread if a panic leaves it waiting for a launch.
-/// Closing the forward queue during teardown is an orderly exit.
-struct ExitNotice(Arc<Shared>);
+/// Wake waiters if a panic kills a worker thread unexpectedly.
+/// Closing the queues during teardown is an orderly exit.
+struct ExitNotice {
+    shared: Arc<Shared>,
+    message: &'static str,
+}
+
+impl ExitNotice {
+    fn new(shared: Arc<Shared>, message: &'static str) -> Self {
+        Self { shared, message }
+    }
+}
 
 impl Drop for ExitNotice {
     fn drop(&mut self) {
         if thread::panicking() {
-            self.0.fail("the forward thread panicked".to_owned());
+            self.shared.fail(self.message.to_owned());
         }
     }
 }
 
-/// The data plane: the forward thread and the control thread's queries.
+/// Always mark the completion thread exited on return or unwind so the
+/// forward thread never blocks waiting for it during teardown.
+struct CompletionExitedGuard(Arc<Shared>);
+
+impl Drop for CompletionExitedGuard {
+    fn drop(&mut self) {
+        self.0.mark_completion_exited();
+    }
+}
+
+/// The data plane: the forward thread, the completion thread, and the control
+/// thread's lightweight queries.
 pub struct PythonDataPlane {
     /// The Python `HostDataPlane`.
     plane: Py<PyAny>,
@@ -322,13 +397,14 @@ pub struct PythonDataPlane {
     cache_events: Option<CacheEvents>,
     replay_retirement: bool,
     thread: Option<thread::JoinHandle<()>>,
+    completion_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl PythonDataPlane {
-    /// Start the forward thread over a Python `HostDataPlane`, and enter the
-    /// dispatch guard on the calling thread, the control thread, which must
-    /// also drop the data plane. With PD, the forward thread stages each
-    /// plan's remote stream with the transfer peer (`streams`).
+    /// Start the forward and completion threads over a Python `HostDataPlane`,
+    /// and enter the dispatch guard on the calling thread, the control thread,
+    /// which must also drop the data plane. With PD, the forward thread stages
+    /// each plan's remote stream with the transfer peer (`streams`).
     /// `shared_l2_handle` is the rank's, whether or not it joined a pool.
     pub(crate) fn start(
         plane: Py<PyAny>,
@@ -337,16 +413,18 @@ impl PythonDataPlane {
         replay_retirement: bool,
         shared_l2_handle: Py<shared_l2::Handle>,
     ) -> Result<Self, String> {
-        let guard = Python::attach(|py| {
-            plane
+        let (guard, plane_control, plane_complete) = Python::attach(|py| {
+            let guard = plane
                 .call_method0(py, "control_thread_guard")
                 .and_then(|guard| guard.call_method0(py, "__enter__").map(|_| guard))
-                .map_err(|error| describe(py, &error))
+                .map_err(|error| describe(py, &error))?;
+            Ok::<_, String>((guard, plane.clone_ref(py), plane.clone_ref(py)))
         })?;
         let (ops, queue) = mpsc::channel();
+        let (complete_tx, complete_rx) = mpsc::channel();
         let shared = Arc::new(Shared::default());
         let mut data_plane = Self {
-            plane: Python::attach(|py| plane.clone_ref(py)),
+            plane: plane_control,
             shared_l2_handle,
             guard: Some(guard),
             ops: Some(ops),
@@ -355,18 +433,49 @@ impl PythonDataPlane {
             cache_events,
             replay_retirement,
             thread: None,
+            completion_thread: None,
         };
+        let shared_complete = shared.clone();
+        let completion_thread = thread::Builder::new()
+            .name("ts-complete".to_owned())
+            .spawn(move || {
+                let _exited = CompletionExitedGuard(shared_complete.clone());
+                let _exit =
+                    ExitNotice::new(shared_complete.clone(), "the completion thread panicked");
+                Python::attach(|py| {
+                    let plane = plane_complete.bind(py);
+                    let guard = match plane.call_method0("enter_completion_thread") {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            shared_complete.fail(describe(py, &error));
+                            return;
+                        }
+                    };
+                    completion_loop(py, plane, complete_rx, &shared_complete);
+                    if let Err(error) =
+                        guard.call_method1("__exit__", (py.None(), py.None(), py.None()))
+                    {
+                        tracing::warn!(
+                            "the completion thread's guard did not exit: {}",
+                            describe(py, &error)
+                        );
+                    }
+                })
+            })
+            .map_err(|error| format!("starting the completion thread: {error}"))?;
+        data_plane.completion_thread = Some(completion_thread);
         let thread = thread::Builder::new()
             .name("ts-forward".to_owned())
             .spawn(move || {
-                let _exit = ExitNotice(shared.clone());
+                let _exit = ExitNotice::new(shared.clone(), "the forward thread panicked");
                 Python::attach(|py| {
                     let plane = plane.bind(py);
                     if let Err(error) = plane.call_method0("enter_forward_thread") {
+                        drop(complete_tx);
                         shared.fail(describe(py, &error));
                         return;
                     }
-                    forward_loop(py, plane, queue, &shared, streams.as_ref());
+                    forward_loop(py, plane, queue, complete_tx, &shared, streams.as_ref());
                 })
             })
             .map_err(|error| format!("starting the forward thread: {error}"))?;
@@ -503,10 +612,22 @@ impl DataPlane for PythonDataPlane {
         Ok(forward)
     }
 
+    fn wait_for_completion(
+        &self,
+        forward: &ForwardId,
+        timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        self.shared
+            .wait_for_completion(*forward, timeout)
+            .map_err(DataPlaneError)
+    }
+
     fn complete(&mut self, forward: ForwardId) -> Result<ForwardResult, DataPlaneError> {
         let _span = profile::span("DataPlane::complete");
-        let launched = self.shared.take_launched(forward).map_err(DataPlaneError)?;
-        let result = self.query(|plane| complete(plane, &launched))?;
+        let CompletedForward { result, launched } = self
+            .shared
+            .take_completed(forward)
+            .map_err(DataPlaneError)?;
         // The profiler counts committed forwards, on the thread it traces.
         self.queue(Op::Committed(launched))?;
         Ok(result)
@@ -711,15 +832,21 @@ impl DataPlane for PythonDataPlane {
 impl Drop for PythonDataPlane {
     fn drop(&mut self) {
         // Closing the queue ends the forward thread once it ran what is
-        // queued.
+        // queued; the forward thread closes the completion queue and waits
+        // for the completion thread before shutting the model down.
         self.ops.take();
         if let Some(thread) = self.thread.take() {
             if thread.join().is_err() {
                 tracing::error!("the forward thread panicked");
             }
         }
+        if let Some(thread) = self.completion_thread.take() {
+            if thread.join().is_err() {
+                tracing::error!("the completion thread panicked");
+            }
+        }
         let guard = self.guard.take();
-        let launched = std::mem::take(&mut self.shared.state().launched);
+        let completed = std::mem::take(&mut self.shared.state().completed);
         Python::attach(|py| {
             if let Some(guard) = guard {
                 if let Err(error) =
@@ -731,8 +858,8 @@ impl Drop for PythonDataPlane {
                     );
                 }
             }
-            // Forwards launched but never committed.
-            drop(launched);
+            // Forwards completed but never committed.
+            drop(completed);
         });
     }
 }
@@ -754,15 +881,55 @@ pub fn describe(py: Python<'_>, error: &PyErr) -> String {
     }
 }
 
+fn completion_loop(
+    py: Python<'_>,
+    plane: &Bound<'_, PyAny>,
+    mut queue: mpsc::Receiver<(ForwardId, Py<PyAny>)>,
+    shared: &Shared,
+) {
+    loop {
+        // Wait without the GIL: the forward and control threads need it.
+        let (returned, item, received_ns) = py.detach(move || {
+            let item = queue.recv();
+            (queue, item, profile::recording().then(profile::now_ns))
+        });
+        queue = returned;
+        if let Some(received_ns) = received_ns {
+            profile::record(
+                profile::HOST,
+                "completion_loop::acquire_gil".into(),
+                received_ns,
+                profile::now_ns(),
+            );
+        }
+        let Ok((forward, launched)) = item else {
+            return;
+        };
+        if shared.failure().is_some() {
+            continue;
+        }
+        let _span = profile::span("completion_loop::complete");
+        match complete(plane, &launched) {
+            Ok(result) => shared.record_completed(forward, CompletedForward { result, launched }),
+            Err(error) => {
+                let failure = describe(py, &error);
+                drop(launched);
+                shared.fail(failure);
+            }
+        }
+    }
+}
+
 fn forward_loop(
     py: Python<'_>,
     plane: &Bound<'_, PyAny>,
     mut queue: mpsc::Receiver<Op>,
+    complete_tx: mpsc::Sender<(ForwardId, Py<PyAny>)>,
     shared: &Shared,
     streams: Option<&Streams>,
 ) {
     loop {
-        // Wait without the GIL: the control thread and the transfer peer's
+        // Wait without the GIL: the control, completion, and transfer peer's
         // threads need it.
         let (returned, op, received_ns) = py.detach(move || {
             let op = queue.recv();
@@ -770,8 +937,8 @@ fn forward_loop(
         });
         queue = returned;
         if let Some(received_ns) = received_ns {
-            // The wait for the GIL, which the control thread's completion
-            // queries hold.
+            // The wait for the GIL, which the control and completion threads
+            // hold during their Python calls.
             profile::record(
                 profile::HOST,
                 "forward_loop::acquire_gil".into(),
@@ -780,8 +947,12 @@ fn forward_loop(
             );
         }
         let Ok(op) = op else {
-            // Closed: finish what a forward left pending before the caches
-            // close behind this thread.
+            // Close the completion queue first so the completion thread drains
+            // any already-launched forward before the model shuts down. Release
+            // the GIL while waiting so the completion thread can finish and
+            // exit its guard without deadlocking.
+            drop(complete_tx);
+            py.detach(|| shared.wait_completion_exited());
             if shared.failure().is_none() {
                 if let Err(error) = plane.call_method0("exit_forward_thread") {
                     let error = describe(py, &error);
@@ -828,7 +999,7 @@ fn forward_loop(
             continue;
         }
         let _span = profile::span(op.span_name());
-        if let Err(error) = run(py, plane, op, shared, streams) {
+        if let Err(error) = run(py, plane, op, &complete_tx, streams) {
             shared.fail(error);
         }
     }
@@ -839,7 +1010,7 @@ fn run(
     py: Python<'_>,
     plane: &Bound<'_, PyAny>,
     op: Op,
-    shared: &Shared,
+    complete_tx: &mpsc::Sender<(ForwardId, Py<PyAny>)>,
     streams: Option<&Streams>,
 ) -> Result<(), String> {
     let python = |error: PyErr| describe(py, &error);
@@ -952,7 +1123,14 @@ fn run(
                 streams.after_execute()?;
             }
             match (forward, launched.is_none()) {
-                (Some(forward), false) => shared.launch(forward, launched.unbind()),
+                (Some(forward), false) => {
+                    if let Err(mpsc::SendError((_, launched))) =
+                        complete_tx.send((forward, launched.unbind()))
+                    {
+                        drop(launched);
+                        return Err("the completion thread exited".to_owned());
+                    }
+                }
                 (None, true) => {}
                 (Some(_), true) => {
                     return Err("the plan's batch ran no forward".to_owned());

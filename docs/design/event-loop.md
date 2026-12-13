@@ -15,8 +15,9 @@ thread's role and ownership:
 
 | Thread | Runs | Holds |
 | --- | --- | --- |
-| control (`ts-host` main) | `ts_control::event_loop::EventLoop`: the frontend wire, the collectives between ranks, the C++ scheduler, commit post-processing, control operations; the data plane's completion queries and, with a shared L2 pool, the round's blocking lookup at the pool's owner | the scheduler, every request's state, the collective mesh; the GIL only during a completion query |
+| control (`ts-host` main) | `ts_control::event_loop::EventLoop` handles the frontend wire, rank collectives, scheduling, commits, control operations, cache events and the blocking shared L2 admission lookup | the scheduler, every request's state and the collective mesh. It rarely takes the GIL during steady-state rounds. |
 | forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order: everything that touches CUDA | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
+| completion (`ts-complete`) | `complete_forward` (`results.sync()` and result extraction) for launched forwards in FIFO order | binds the rank's CUDA device, takes the GIL only while syncing/extracting completed results, and signals `ts-host` when a forward is ready to commit |
 
 Peripheral threads stay off the round: the wire's Tokio runtime
 (`ts_control::transport`, which also encodes each round's outputs), the PD
@@ -266,15 +267,15 @@ implements over the Python `HostDataPlane` (`engine/rust_host.py`): every
 operation that issues or orders device work, or changes the data plane's
 state, is queued for the forward thread, and fire-and-forget unless the loop
 needs its answer (a DP idle forward, the low-rate control operations), so a
-slow forward thread delays nothing but its own queue. The completion
-queries — a launched forward's results and the cache acknowledgments — read
-what landed and touch no stream, and the control thread calls them itself,
-taking the GIL for the call. If the queries were queued,
-the round head would wait for every forward still being launched. A commit
-waits for the forward thread to have launched its forward, then on the
-forward's copy event, which releases the GIL while it waits. Taking the GIL
-can wait for the forward thread's Python, up to the interpreter's switch
-interval; its launches and NCCL waits release it. A round with nothing for
+slow forward thread delays nothing but its own queue. Forward completion —
+waiting on the launched forward's copy event (`results.sync()`) and extracting
+its results — runs on the dedicated `ts-complete` thread in FIFO order rather
+than blocking the control thread. Once `ts-forward` launches a forward, it hands
+the launched handle to `ts-complete`, which waits on the copy event (releasing
+the GIL while waiting), extracts `ForwardResult`, and notifies the control
+thread through `DataPlane::wait_for_completion` / `DataPlane::complete`. Cache
+acknowledgments (`poll_cache_events`) read what landed without touching a stream
+and remain on the control thread. A round with nothing for
 the device (no batch, no cache op, no remote prefill: `plan.needs_device()`)
 queues nothing: a loop waiting on a transfer would otherwise hand the forward
 thread an empty plan per round, each costing a turn of the GIL.

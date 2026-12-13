@@ -262,6 +262,14 @@ impl DataPlane for InstantDevice {
         }))
     }
 
+    fn wait_for_completion(
+        &self,
+        _pending: &ForwardResult,
+        _timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        Ok(true)
+    }
+
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
         Ok(pending)
     }

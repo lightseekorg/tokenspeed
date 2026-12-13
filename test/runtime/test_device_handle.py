@@ -1645,7 +1645,7 @@ def test_the_forward_thread_takes_the_device_the_handle_was_built_on():
 
     def forward_thread(handle):
         seen.append(torch.cuda.current_device())
-        handle.bind_forward_thread()
+        handle.bind_device_thread()
         seen.append(torch.cuda.current_device())
 
     previous = torch.cuda.current_device()

@@ -556,6 +556,14 @@ class Guard:
         self.plane.note("guard exit")
 
 
+class CompletionGuard:
+    def __init__(self, plane):
+        self.plane = plane
+
+    def __exit__(self, *exc):
+        self.plane.note("completion guard exit")
+
+
 class Plane:
     def __init__(self):
         self.calls = []
@@ -563,6 +571,8 @@ class Plane:
         self.next_token = 100
         self.held = None
         self.unblock = threading.Event()
+        self.completion_held = None
+        self.completion_unblock = threading.Event()
         self.failing = False
         self.completion_failing = False
         self.cumulative_probs = None
@@ -575,6 +585,10 @@ class Plane:
 
     def enter_forward_thread(self):
         self.note("enter_forward_thread")
+
+    def enter_completion_thread(self):
+        self.note("enter_completion_thread")
+        return CompletionGuard(self)
 
     def exit_forward_thread(self):
         self.note("exit_forward_thread")
@@ -594,6 +608,8 @@ class Plane:
 
     def complete(self, launched):
         self.note("complete")
+        if launched == self.completion_held:
+            self.completion_unblock.wait()
         if self.completion_failing:
             raise RuntimeError("the completion failed")
         from array import array
@@ -813,14 +829,21 @@ fn the_forward_thread_runs_the_queue_and_the_control_thread_its_queries() {
     };
     assert_eq!(
         on(control),
-        ["guard enter", "complete", "poll_cache_events", "guard exit"]
+        ["guard enter", "poll_cache_events", "guard exit"]
     );
     let forward_thread = calls
         .iter()
         .find(|(name, _)| name == "enter_forward_thread")
         .unwrap()
         .1;
+    let completion_thread = calls
+        .iter()
+        .find(|(name, _)| name == "enter_completion_thread")
+        .unwrap()
+        .1;
     assert_ne!(forward_thread, control);
+    assert_ne!(completion_thread, control);
+    assert_ne!(completion_thread, forward_thread);
     assert_eq!(
         on(forward_thread),
         [
@@ -831,6 +854,131 @@ fn the_forward_thread_runs_the_queue_and_the_control_thread_its_queries() {
             "exit_forward_thread"
         ]
     );
+    assert_eq!(
+        on(completion_thread),
+        [
+            "enter_completion_thread",
+            "complete",
+            "completion guard exit",
+        ]
+    );
+}
+
+#[test]
+fn wait_for_completion_tracks_both_launch_and_device_sync_without_blocking() {
+    let (plane, mut scheduler) = plane();
+    let batch = batch();
+    let dispatch = Dispatch {
+        forward: Some(&batch),
+        ..Dispatch::default()
+    };
+    Python::attach(|py| {
+        plane.setattr(py, "held", 100).unwrap();
+        plane.setattr(py, "completion_held", 100).unwrap();
+    });
+    let mut data_plane = start(&plane);
+    let forward = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+
+    // Phase 1: launch in flight -> wait_for_completion returns false without blocking forever.
+    assert!(!data_plane
+        .wait_for_completion(&forward, Duration::from_millis(5))
+        .unwrap());
+
+    // Release Phase 1; Phase 2 (device sync inside complete()) is still held.
+    Python::attach(|py| {
+        plane
+            .getattr(py, "unblock")
+            .unwrap()
+            .call_method0(py, "set")
+            .unwrap()
+    });
+    // Wait until forward thread finished execute() (Barrier passes behind Execute).
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+    assert!(!data_plane
+        .wait_for_completion(&forward, Duration::from_millis(5))
+        .unwrap());
+
+    // Release Phase 2; wait_for_completion wakes immediately and complete() returns the tokens.
+    Python::attach(|py| {
+        plane
+            .getattr(py, "completion_unblock")
+            .unwrap()
+            .call_method0(py, "set")
+            .unwrap()
+    });
+    assert!(data_plane
+        .wait_for_completion(&forward, Duration::from_secs(2))
+        .unwrap());
+    assert_eq!(data_plane.complete(forward).unwrap().output_tokens, [100]);
+}
+
+#[test]
+fn a_later_launch_does_not_wait_behind_a_slow_completion() {
+    let (plane, mut scheduler) = plane();
+    let batch = batch();
+    let dispatch = Dispatch {
+        forward: Some(&batch),
+        ..Dispatch::default()
+    };
+    Python::attach(|py| plane.setattr(py, "completion_held", 100).unwrap());
+    let mut data_plane = start(&plane);
+    let first = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    let second = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+
+    // A barrier queued behind `second` must complete while `first` is still
+    // blocked inside completion sync, proving forward overlap is preserved.
+    let (cancel, cancelled) = mpsc::channel::<()>();
+    let held = Python::attach(|py| plane.clone_ref(py));
+    let watchdog = thread::spawn(move || {
+        let timed_out = cancelled.recv_timeout(Duration::from_secs(10)).is_err();
+        Python::attach(|py| {
+            held.getattr(py, "completion_unblock")?
+                .call_method0(py, "set")
+        })
+        .unwrap();
+        timed_out
+    });
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+    assert!(!data_plane
+        .wait_for_completion(&first, Duration::from_millis(5))
+        .unwrap());
+    cancel.send(()).unwrap();
+    assert!(
+        !watchdog.join().unwrap(),
+        "the forward thread waited behind the completion thread"
+    );
+    assert_eq!(data_plane.complete(first).unwrap().output_tokens, [100]);
+    assert_eq!(data_plane.complete(second).unwrap().output_tokens, [101]);
+}
+
+#[test]
+fn completion_error_unblocks_wait_for_completion_and_drops_cleanly() {
+    let (plane, mut scheduler) = plane();
+    let batch = batch();
+    let dispatch = Dispatch {
+        forward: Some(&batch),
+        ..Dispatch::default()
+    };
+    Python::attach(|py| plane.setattr(py, "completion_failing", true).unwrap());
+    let mut data_plane = start(&plane);
+    let forward = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    let error = data_plane
+        .wait_for_completion(&forward, Duration::from_secs(2))
+        .unwrap_err();
+    assert!(error.0.contains("the completion failed"), "{error}");
+    drop(data_plane);
 }
 
 #[test]

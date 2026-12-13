@@ -178,6 +178,7 @@ class CpuDevice:
         self.stopped = False
     def control_thread_guard(self): return nullcontext()
     def enter_forward_thread(self): pass
+    def enter_completion_thread(self): return nullcontext()
     def exit_forward_thread(self): pass
     def admit(self, rows): pass
     def execute(self, plan, dp, ngram, grammar, logprobs, history):

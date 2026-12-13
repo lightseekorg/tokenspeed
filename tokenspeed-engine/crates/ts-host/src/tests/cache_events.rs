@@ -216,6 +216,7 @@ class CopyBoundary:
         self.loss = 0
     def control_thread_guard(self): return nullcontext()
     def enter_forward_thread(self): pass
+    def enter_completion_thread(self): return nullcontext()
     def exit_forward_thread(self): pass
     def poll_cache_events(self):
         self.polled = True

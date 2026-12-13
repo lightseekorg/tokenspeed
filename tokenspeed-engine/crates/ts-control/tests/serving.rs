@@ -1133,6 +1133,14 @@ impl DataPlane for FakeDevice {
         Ok(Some(result))
     }
 
+    fn wait_for_completion(
+        &self,
+        _pending: &ForwardResult,
+        timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        Ok(self.forward_gate.wait(timeout))
+    }
+
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
         self.forward_gate.pass();
         *self.commits.lock().unwrap() += 1;
@@ -1475,6 +1483,18 @@ impl Gate {
     fn pass(&self) {
         let open = self.open.lock().unwrap();
         drop(self.opened.wait_while(open, |open| !*open).unwrap());
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let open = self.open.lock().unwrap();
+        if *open || timeout.is_zero() {
+            return *open;
+        }
+        let (open, _) = self
+            .opened
+            .wait_timeout_while(open, timeout, |open| !*open)
+            .unwrap();
+        *open
     }
 }
 

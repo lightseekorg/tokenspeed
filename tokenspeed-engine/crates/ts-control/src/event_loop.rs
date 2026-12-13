@@ -312,6 +312,14 @@ pub trait DataPlane {
         dispatch: &Dispatch<'_>,
     ) -> Result<Option<Self::Pending>, DataPlaneError>;
 
+    /// Wait up to `timeout` for a submitted forward to finish launching and
+    /// landing its results, without consuming `pending`.
+    fn wait_for_completion(
+        &self,
+        pending: &Self::Pending,
+        timeout: Duration,
+    ) -> Result<bool, DataPlaneError>;
+
     /// Wait for a forward's results.
     fn complete(&mut self, pending: Self::Pending) -> Result<ForwardResult, DataPlaneError>;
 
