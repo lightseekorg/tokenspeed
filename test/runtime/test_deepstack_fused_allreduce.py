@@ -24,6 +24,7 @@ import os
 import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 # CPU-only test scheduled in runtime-1gpu because it imports the full runtime.
@@ -32,7 +33,10 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
-from tokenspeed.runtime.models.base import BaseTransformerModel  # noqa: E402
+from tokenspeed.runtime.models.qwen3_5 import Qwen3_5ForCausalLM  # noqa: E402
+from tokenspeed.runtime.models.qwen3_omni import (  # noqa: E402
+    Qwen3OmniMoeForConditionalGeneration,
+)
 
 TP = 2
 HIDDEN = 8
@@ -59,7 +63,11 @@ class _DeferredReduceLayer:
         return self.partial.clone(), stream
 
 
-def test_deepstack_enters_the_reduced_stream_once():
+@pytest.mark.parametrize(
+    "model_cls",
+    [Qwen3_5ForCausalLM, Qwen3OmniMoeForConditionalGeneration.model_cls],
+)
+def test_deepstack_enters_the_reduced_stream_once(model_cls):
     layers = [_DeferredReduceLayer() for _ in range(NUM_DEEPSTACK + 1)]
     model = SimpleNamespace(
         layers=layers,
@@ -75,7 +83,7 @@ def test_deepstack_enters_the_reduced_stream_once():
         forward_mode=SimpleNamespace(is_idle=lambda: False),
     )
 
-    BaseTransformerModel.forward(
+    model_cls.forward(
         model,
         torch.zeros(3, dtype=torch.long),
         None,
