@@ -22,13 +22,13 @@
 //! results replacing model startup and GPU execution. The child calls
 //! run_host: its normal process::exit must flush a genuinely final trace.
 
+use omq_tokio::{Message, Options, Socket, SocketType};
 use pyo3::types::{PyBytes, PyModule};
 use std::thread;
 use ts_wire::{
     handshake::{HandshakeAddresses, HandshakeInitMessage},
     EngineCoreReadyResponse, EngineRequest, SamplingParams, TokenizedGenerateReqInput,
 };
-use zeromq::{Socket, SocketRecv, SocketSend};
 
 use super::*;
 
@@ -45,9 +45,9 @@ fn frontend() -> String {
             .build()
             .unwrap()
             .block_on(async {
-                let mut handshake = zeromq::RouterSocket::new();
-                let mut input = zeromq::RouterSocket::new();
-                let mut output = zeromq::PullSocket::new();
+                let handshake = Socket::new(SocketType::Router, Options::default());
+                let input = Socket::new(SocketType::Router, Options::default());
+                let output = Socket::new(SocketType::Pull, Options::default());
                 let handshake_address = handshake
                     .bind("tcp://127.0.0.1:0")
                     .await
@@ -56,7 +56,7 @@ fn frontend() -> String {
                 let input_address = input.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
                 let output_address = output.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
                 started.send(handshake_address).unwrap();
-                let hello = handshake.recv().await.unwrap().into_vec();
+                let hello: Vec<_> = handshake.recv().await.unwrap().iter().collect();
                 let init = HandshakeInitMessage {
                     addresses: HandshakeAddresses {
                         inputs: vec![input_address],
@@ -67,9 +67,9 @@ fn frontend() -> String {
                 };
                 let mut frames = vec![hello[0].clone()];
                 frames.extend(ts_wire::encode_frames(&init));
-                handshake.send(frames.try_into().unwrap()).await.unwrap();
+                handshake.send(Message::multipart(frames)).await.unwrap();
                 handshake.recv().await.unwrap();
-                let registered = input.recv().await.unwrap().into_vec();
+                let registered: Vec<_> = input.recv().await.unwrap().iter().collect();
                 let request = TokenizedGenerateReqInput {
                     input_ids: Some(vec![1, 2]),
                     ..TokenizedGenerateReqInput::new(
@@ -84,7 +84,7 @@ fn frontend() -> String {
                 };
                 let mut frames = vec![registered[0].clone()];
                 frames.extend(EngineRequest::Add(Box::new(request)).to_frames());
-                input.send(frames.try_into().unwrap()).await.unwrap();
+                input.send(Message::multipart(frames)).await.unwrap();
                 // Keep the peer alive throughout the host's normal SIGTERM path.
                 while output.recv().await.is_ok() {}
             });

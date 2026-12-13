@@ -31,9 +31,10 @@
 //!
 //! The client closes permanently the first time its engine group cannot
 //! serve, and [`EngineClient::wait_closed`] reports why: an engine announced
-//! its shutdown, the output socket failed, or the client was dropped. A
-//! supervisor waits on that instead of discovering the close from a failed
-//! request. A rank that dies without either signal shows only as silence;
+//! its shutdown, an engine's output connection closed, the output socket
+//! failed, or the client was dropped. A supervisor waits on that instead of
+//! discovering the close from a failed request. A rank that stops without
+//! closing its connection shows only as silence;
 //! [`EngineClient::stale_engines`] answers that case, within the limits its
 //! documentation states.
 //!

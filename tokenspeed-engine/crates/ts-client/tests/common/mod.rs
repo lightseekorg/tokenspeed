@@ -37,6 +37,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -48,10 +49,6 @@ use ts_wire::{
     handshake::STATUS_READY,
     BatchTokenIDOutSlim, ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineOutput,
     EngineRequest, HandshakeInitMessage, ReadyMessage, StrOrList,
-};
-use zeromq::{
-    util::PeerIdentity, DealerSocket, PushSocket, Socket, SocketOptions, SocketRecv, SocketSend,
-    ZmqMessage,
 };
 
 /// A unique `ipc://` address per call, so tests run in parallel without
@@ -130,7 +127,7 @@ impl FakeEngine {
         wait.await.unwrap();
     }
 
-    /// Stop reading input so a large real ZMQ send waits on backpressure.
+    /// Stop reading input, so a full send queue to this engine stays full.
     pub async fn pause_input(&self, paused: bool) {
         let (done, wait) = oneshot::channel();
         self.commands
@@ -159,14 +156,12 @@ impl Drop for FakeEngine {
     }
 }
 
-fn options(index: u16) -> SocketOptions {
-    let mut options = SocketOptions::default();
-    options.peer_identity(PeerIdentity::try_from(index.to_le_bytes().to_vec()).unwrap());
-    options
+fn options(index: u16) -> Options {
+    Options::default().identity(index.to_le_bytes().to_vec())
 }
 
-fn single(payload: Vec<Bytes>) -> ZmqMessage {
-    ZmqMessage::try_from(payload).unwrap()
+fn single(payload: Vec<Bytes>) -> Message {
+    Message::multipart(payload)
 }
 
 /// Start an engine that dials `handshake_address` as engine `index`,
@@ -246,8 +241,8 @@ async fn run(
         dp_size,
         role,
     } = config;
-    let mut handshake = DealerSocket::with_options(options(index));
-    handshake.connect(&handshake_address).await.unwrap();
+    let handshake = Socket::new(SocketType::Dealer, options(index));
+    handshake.connect(handshake_address.as_str()).await.unwrap();
     let hello = ReadyMessage {
         status: Some(STATUS_HELLO.to_owned()),
         local: Some(true),
@@ -256,7 +251,7 @@ async fn run(
         engine_count: None,
     };
     handshake.send(single(encode_frames(&hello))).await.unwrap();
-    let init = handshake.recv().await.unwrap().into_vec();
+    let init: Vec<Bytes> = handshake.recv().await.unwrap().iter().collect();
     let init: HandshakeInitMessage = decode_frames(&init[init.len() - 1..]).unwrap();
     let ready = ReadyMessage {
         status: Some(STATUS_READY.to_owned()),
@@ -264,7 +259,7 @@ async fn run(
     };
     handshake.send(single(encode_frames(&ready))).await.unwrap();
 
-    let mut input = DealerSocket::with_options(options(index));
+    let input = Socket::new(SocketType::Dealer, options(index));
     input.connect(&init.addresses.inputs[0]).await.unwrap();
     let mut registration = EngineCoreReadyResponse {
         max_model_len: 4096,
@@ -283,7 +278,11 @@ async fn run(
         .send(single(encode_frames(&registration)))
         .await
         .unwrap();
-    let mut output = PushSocket::new();
+    // The shutdown notice goes out before the socket closes.
+    let output = Socket::new(
+        SocketType::Push,
+        Options::default().linger(std::time::Duration::from_secs(5)),
+    );
     output.connect(&init.addresses.outputs[0]).await.unwrap();
 
     let mut running: HashSet<String> = HashSet::new();
@@ -296,7 +295,7 @@ async fn run(
                     Some(input) if !input_paused => input.recv().await,
                     _ => std::future::pending().await,
                 }
-            } => message.unwrap().into_vec(),
+            } => message.unwrap().iter().collect::<Vec<Bytes>>(),
             Some(command) = commands.recv() => {
                 match command {
                     Command::RawOutput(frames, done) => {

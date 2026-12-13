@@ -2483,9 +2483,9 @@ can then account for progress between reports. Both fields are zero when
 idle and absent during calibration or on other roles.
 
 A client's connection ends for good on the first of these events: the Dead
-sentinel an engine sends as it shuts down, a failure of the client's own
-output socket, an undecodable engine output, a control send failure, or the
-client being dropped. Control
+sentinel an engine sends as it shuts down, an engine's output connection
+closing, a failure of the client's own output socket, an undecodable engine
+output, a control send failure, or the client being dropped. Control
 send failures close the connection because late replies have no request id
 and cannot safely be assigned to a subsequent operation (see
 [control cancellation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-engine/README.md#control-cancellation)).
@@ -2494,19 +2494,20 @@ withdrawn when the group is gone
 rather than when a request next fails. The sentinel leaves when the rank
 drops its transport, before the cache release that can take seconds.
 
-An ordinary EOF on the PUSH/PULL output socket reports no peer loss, so a
-rank whose process disappears may leave no event. The Rust client therefore
+A rank whose process exits closes its output connection, which ends the
+client's connection. A rank that stops without closing it, such as a hung
+process or an unreachable host, leaves no event. The Rust client therefore
 reads a report's age as a generate-serving engine's liveness
 (`EngineClient::stale_engines`); an engine that has not reported yet counts
 from the completed group handshake, so its first report is not required
-before the bound, and a rank that dies before reporting is still named once
+before the bound, and a rank that hangs before reporting is still named once
 the bound has passed. Allow enough time for the reporting interval and
 any delays on a healthy rank. After dispatch, the frontend owner continues
 to report load changes and send one-second heartbeats while it polls the
 oldest forward.
 Weight loads, memory release or resume, forward reload and blocking commits
 can still delay a report. Since the loop sends its own heartbeats, the
-client cannot tell a blocked rank from a dead one. A quiet subset while other
+client cannot tell a blocked rank from a hung one. A quiet subset while other
 engines keep reporting points at those engines; the whole group quiet points
 at a blocked group rather than at every rank dying at once. A caller that
 acts on the signal must also stop routing to the engine, which the client

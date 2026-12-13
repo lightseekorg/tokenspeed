@@ -80,10 +80,10 @@ use std::{
 };
 
 use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use tokio::runtime::Runtime;
 use ts_scheduler::SharedL2Pool;
 use ts_wire::{encode_frames, Value, Wire};
-use zeromq::{RouterSocket, Socket, SocketRecv, SocketSend, ZmqError, ZmqMessage};
 
 use crate::{
     kv_events::bind_address,
@@ -100,21 +100,26 @@ pub struct OwnerSocket {
     /// Drives the socket while the owner waits for a request or sends a
     /// reply, and at no other time.
     runtime: Runtime,
-    socket: RouterSocket,
+    socket: Socket,
     address: String,
 }
 
 impl OwnerSocket {
     /// Bind at `address`, a ZMQ address as libzmq reads it (`tcp://*:PORT`
     /// is every interface).
-    pub fn bind(address: &str) -> Result<Self, ZmqError> {
+    pub fn bind(address: &str) -> Result<Self, omq_tokio::Error> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let mut socket = RouterSocket::new();
-        let address = runtime
-            .block_on(socket.bind(&bind_address(address)))?
-            .to_string();
+        let (socket, address) = runtime.block_on(async {
+            // A reply to a client that left fails instead of vanishing.
+            let socket = Socket::new(
+                SocketType::Router,
+                Options::default().router_mandatory(true),
+            );
+            let address = socket.bind(bind_address(address)).await?.to_string();
+            Ok::<_, omq_tokio::Error>((socket, address))
+        })?;
         Ok(Self {
             runtime,
             socket,
@@ -205,10 +210,10 @@ impl Owner {
                         // The envelope (the identity, then a REQ's request id
                         // and empty delimiter or a rank's correlation frame)
                         // goes back unchanged.
-                        let mut frames = request.into_vec();
+                        let mut frames: Vec<Bytes> = request.iter().collect();
                         let payload = frames.pop().expect("a message has frames");
                         frames.push(Bytes::from(self.handle(payload, Instant::now())));
-                        let reply = ZmqMessage::try_from(frames).expect("a message has frames");
+                        let reply = Message::multipart(frames);
                         // A client that left gets no reply; the others are
                         // served on.
                         if let Err(error) = socket.send(reply).await {
