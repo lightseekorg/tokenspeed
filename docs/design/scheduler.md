@@ -162,9 +162,9 @@ not use one): an owner process keeps the pool's index
 (`SharedL2Pool`, the Host L2 code over pages it holds no bytes of) and
 provider processes its bytes. The main rule is three sentences:
 
-1. At the head of each scheduling round a rank sends the prefixes of
-   its newly arrived prompts to the pool's owner in one blocking call, and
-   applies the answers before it plans.
+1. While a forward runs, a rank may ask the owner about newly waiting
+   prompts asynchronously. Before planning, it refreshes unsettled prompts
+   in one blocking call and applies the answers.
 2. A hit is admitted like a local Host L2 hit: Device pages are allocated,
    the pages are read from the pool by RDMA behind the forward, and the
    prompt computes only the tokens after the hit.
@@ -176,15 +176,21 @@ The scheduler's part of each sentence follows. The loop's part, and the one
 list of the special cases with where each is handled, is the *Shared L2
 pool* entry of `event-loop.md`.
 
-- *Lookups.* `StartSharedL2Lookups()` hands the runtime each waiting prompt's
-  lookup once, and none for a prompt whose Device prefix already covers what
-  it may reuse. Before a plan the runtime asks the owner about all of them
-  in one request, waits for the reply and applies the answers
-  (`ApplySharedL2Answers`), each of which names its prompt by its request
-  id; a `Submitted` prompt is absent from forward candidates until its
-  lookup is settled, that is answered or turned out not to be needed
-  (`AdmissionResources::shared_l2_lookup_state`). A miss is an answer that
-  names no page, and its prompt computes.
+- *Lookups.* A submitted prompt can enter a forward batch only when its
+  `AdmissionResources::shared_l2_lookup_state` is `kSettled`.
+  During a forward, `StartProvisionalSharedL2Lookups()` probes Device
+  and asks the pool about newly waiting prompts whose reusable prefix
+  the Device does not cover. A provisional answer updates the waiting
+  work estimate and pins its hit. A full Device hit also needs a recheck
+  because the probe holds no Device blocks. A prompt with no reusable
+  tokens can settle immediately.
+  Before planning, `StartSharedL2Lookups()` probes Device again for
+  provisional lookups, including unanswered ones. It settles full
+  Device hits and asks the owner about the rest in the same batch as
+  new prompts. Another rank may have published a longer prefix.
+  The runtime must discard superseded replies and release their unused
+  tickets. `ApplySharedL2Answers()` matches replies by request ID, so
+  only the current lookup's reply may be passed to it.
 - *Hits.* An answer becomes proxy Host entries, each standing for a pool
   page the owner pinned under the answer's ticket; from there admission,
   junction cuts and load-back are the Host L2 code. The prompt's

@@ -877,17 +877,26 @@ std::optional<tokenspeed::TailPublication> to_tail(std::int32_t tail_tokens, con
                                        .hash = tokenspeed::ContentHash{std::string(tail_hash)}};
 }
 
-}  // namespace
-
-rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler) {
+rust::Vec<SharedL2LookupView> to_rust(const std::vector<tokenspeed::SharedL2Lookup>& lookups) {
     rust::Vec<SharedL2LookupView> out;
-    for (const tokenspeed::SharedL2Lookup& lookup : scheduler.StartSharedL2Lookups()) {
+    out.reserve(lookups.size());
+    for (const tokenspeed::SharedL2Lookup& lookup : lookups) {
         out.push_back(SharedL2LookupView{.request_id = rust::String(lookup.request_id),
                                          .prefix_hashes = ToRustStrings(lookup.prefix_hashes),
                                          .tokens = to_rust(lookup.tokens),
                                          .max_tokens = lookup.max_tokens});
     }
     return out;
+}
+
+}  // namespace
+
+rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler) {
+    return to_rust(scheduler.StartSharedL2Lookups());
+}
+
+rust::Vec<SharedL2LookupView> start_provisional_shared_l2_lookups(tokenspeed::Scheduler& scheduler) {
+    return to_rust(scheduler.StartProvisionalSharedL2Lookups());
 }
 
 rust::Vec<SharedL2ProxyBlockView> apply_shared_l2_answers(tokenspeed::Scheduler& scheduler,

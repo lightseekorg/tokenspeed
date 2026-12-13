@@ -168,14 +168,15 @@ public:
     // Resident chunks must be able to consume their own reservations.
     static constexpr float kPrefillWatermark = 0.9F;
 
-    // With a shared L2 pool (SchedulerConfig::shared_l2_config) a waiting
-    // prompt is admitted only once its lookup is answered. Before a plan the
-    // runtime starts the lookups, asks the pool's owner about all of them in
-    // one request, waits for its reply and applies the answers.
-    //
-    // The waiting prompts' lookups not handed out yet, each once. A prompt
-    // whose Device prefix already covers what it may reuse asks nothing.
+    // Collect admission lookups before planning. This supersedes provisional
+    // lookups, including those still waiting for a reply. Full Device hits
+    // can proceed without a pool lookup.
     std::vector<SharedL2Lookup> StartSharedL2Lookups();
+    // During a forward, estimate waiting work and protect hits. A provisional
+    // reply alone cannot admit a prompt.
+    std::vector<SharedL2Lookup> StartProvisionalSharedL2Lookups();
+    // Answers match by request ID. Pass only current replies here. The runtime
+    // must discard superseded replies and release their tickets when they arrive.
     // Mirrors the pool's answers into the proxy Host tier, each for the
     // request it names; returns the proxy blocks created, each with the pool
     // page a load-back from it reads. An answer the scheduler cannot take --
@@ -426,6 +427,7 @@ public:
     }
 
 private:
+    std::vector<SharedL2Lookup> collectSharedL2Lookups(bool provisional);
     friend struct SchedulerTestAccess;
     bool clearCache(bool include_host);
     bool cacheIsClearable(bool include_host) const;

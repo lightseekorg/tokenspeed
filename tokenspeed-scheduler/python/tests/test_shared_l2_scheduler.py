@@ -308,6 +308,168 @@ def test_early_writes_publish_before_the_next_plan():
     assert _written_keys(early_writes).isdisjoint(_written_keys(writer_rt.writes))
 
 
+@pytest.mark.parametrize("early_prefix", [0, 3])
+def test_a_lookup_during_a_forward_is_refreshed_before_planning(early_prefix):
+    pool = owner()
+    writer, reader = scheduler(), scheduler()
+    writer_rt, reader_rt = Runtime(pool, 1), Runtime(pool, 2)
+    prompt = list(range(9))
+    if early_prefix:
+        publish(writer, writer_rt, "initial", prompt[:early_prefix])
+    writer_rt.complete_writes = False
+    publish(writer, writer_rt, "producer", prompt)
+
+    reader.submit_requests([_spec("busy", list(range(100, 109)))])
+    [busy] = list(reader_rt.plan(reader).forward)
+    assert list(busy.request_ids) == ["busy"]
+    reader.submit_requests([_spec("next", prompt + [50, 51])])
+    [lookup] = reader.start_provisional_shared_l2_lookups()
+    answer = reader_rt.answer(lookup)
+    assert answer[2] == early_prefix
+    reader_rt.apply(reader, [answer])
+
+    writer.advance(writer_rt.finish_writes())
+    _advance(reader, "busy", [1000])
+    for _ in range(4):
+        plan = reader_rt.plan(reader)
+        forwards = [batch for batch in plan.forward if "next" in batch.request_ids]
+        if forwards:
+            [batch] = forwards
+            break
+    else:
+        pytest.fail("the refreshed request was never scheduled")
+    assert list(batch.extend_prefix_lens) == [len(prompt)]
+
+
+@pytest.mark.parametrize("early_prefix", [0, 3, 9])
+def test_admission_takes_over_an_unanswered_provisional_lookup(early_prefix):
+    pool = owner()
+    writer, reader = scheduler(), scheduler()
+    wr, rt = Runtime(pool, 1), Runtime(pool, 2)
+    prompt = list(range(9))
+    if early_prefix:
+        publish(writer, wr, "initial", prompt[:early_prefix])
+
+    reader.submit_requests([_spec("next", prompt + [50, 51])])
+    [estimate] = reader.start_provisional_shared_l2_lookups()
+    late = rt.answer(estimate)
+    assert late[2] == early_prefix
+    assert not reader.start_provisional_shared_l2_lookups()
+    if early_prefix < len(prompt):
+        publish(writer, wr, "longer", prompt)
+
+    # The runtime hasn't received the estimate. Admission must be able to
+    # ask again, including for a miss, without starting a second formal query.
+    [lookup] = reader.start_shared_l2_lookups()
+    assert not reader.start_shared_l2_lookups()
+    current = rt.answer(lookup)
+    assert current[2] == len(prompt) and current[1] != late[1]
+    rt.apply(reader, [current])
+    if late[1]:
+        pool.release(rt.client, late[1])
+    assert pool.stats()["open_lookups"] == 1
+    [batch] = list(rt.plan(reader, lookup=False).forward)
+    assert list(batch.extend_prefix_lens) == [len(prompt)]
+    _advance(reader, "next", [1000])
+    for _ in range(3):
+        rt.plan(reader)
+    assert settled(reader, pool)
+
+
+def test_provisional_lookups_are_refreshed_before_filling_a_batch():
+    pool = owner()
+    s, rt = scheduler(chunk=8), Runtime(pool, 1)
+    s.submit_requests([_spec("ready", [1, 2, 3, 4])])
+    rt.lookup(s)
+    s.submit_requests([_spec("early", [101, 102, 103, 104])])
+    [estimate] = s.start_provisional_shared_l2_lookups()
+    rt.apply(s, [rt.answer(estimate)])
+
+    [refresh] = s.start_shared_l2_lookups()
+    assert refresh[0] == "early"
+    rt.apply(s, [rt.answer(refresh)])
+    [batch] = list(rt.plan(s, lookup=False).forward)
+    assert list(batch.request_ids) == ["ready", "early"]
+    assert list(batch.input_lengths) == [4, 4]
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_provisional_hit_ticket_is_released_when_device_cache_covers_prompt(late):
+    pool = owner()
+    writer, reader = scheduler(), scheduler()
+    writer_rt, reader_rt = Runtime(pool, 1), Runtime(pool, 2)
+    prompt = list(range(8))
+
+    # Start `warm` running `prompt` on `reader` before `pool` holds it, so
+    # `warm` computes locally and has no pool ticket of its own.
+    reader.submit_requests([_spec("warm", prompt)])
+    [warm_batch] = list(reader_rt.plan(reader).forward)
+    assert list(warm_batch.request_ids) == ["warm"]
+
+    # Another rank publishes `prompt` to the pool while `warm` is in flight.
+    publish(writer, writer_rt, "producer", prompt)
+
+    # `next` arrives while `warm` is still in flight and gets a provisional
+    # Shared L2 hit that pins a pool ticket.
+    reader.submit_requests([_spec("next", prompt + [50])])
+    [estimate] = reader.start_provisional_shared_l2_lookups()
+    answer = reader_rt.answer(estimate)
+    assert answer[2] == len(prompt)
+    if not late:
+        reader_rt.apply(reader, [answer])
+    assert pool.stats()["pinned_blocks"] > 0
+
+    # `warm` finishes and caches the full prompt (including its State
+    # checkpoint) on Device.
+    _advance(reader, "warm", [1000])
+    _finish(reader, "warm")
+    # Admission refresh sees full Device hit, settles without asking the pool,
+    # and clears the provisional proxy hold so its pool ticket is released.
+    assert reader.start_shared_l2_lookups() == []
+    if late:
+        # No formal RPC was needed, but the old answer still lost its claim.
+        pool.release(reader_rt.client, answer[1])
+    for _ in range(3):
+        plan = reader_rt.plan(reader, lookup=False)
+        forwards = [batch for batch in plan.forward if "next" in batch.request_ids]
+        if forwards:
+            [batch] = forwards
+            break
+    else:
+        pytest.fail("device-covered request was never scheduled")
+    assert list(batch.extend_prefix_lens) == [len(prompt)]
+    _advance(reader, "next", [1000])
+    reader_rt.plan(reader, lookup=False)
+    assert settled(reader, pool)
+
+
+def test_admission_rechecks_a_provisional_device_hit_after_tail_eviction():
+    pool = owner()
+    s, rt = scheduler(), Runtime(pool, 1)
+    # Fill the eight tail slots under the empty prefix on Device and in L2.
+    for token in range(10, 18):
+        rid = f"seed-{token}"
+        prefill(s, rt, rid, [token])
+        _finish(s, rid)
+        rt.plan(s)
+
+    s.submit_requests([_spec("ninth", [18])])
+    [batch] = list(rt.plan(s).forward)
+    assert list(batch.request_ids) == ["ninth"]
+    s.submit_requests([_spec("next", [10, 99])])
+    assert not s.start_provisional_shared_l2_lookups()
+
+    # The ninth forward displaces [10] locally before its write reaches L2.
+    _advance(s, "ninth", [1000])
+    _finish(s, "ninth")
+    [batch] = list(rt.plan(s).forward)
+    assert list(batch.request_ids) == ["next"]
+    assert list(batch.extend_prefix_lens) == [1]
+    _advance(s, "next", [1000])
+    rt.plan(s)
+    assert settled(s, pool)
+
+
 def test_the_pool_pins_a_hit_until_its_load_completes():
     pool = owner()
     writer, reader = scheduler(), scheduler()

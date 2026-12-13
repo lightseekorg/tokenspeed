@@ -1896,6 +1896,43 @@ fn pool_answer(lookup: &SharedL2LookupView, ticket: u64, pages: usize) -> Shared
 }
 
 #[test]
+fn a_provisional_pool_hit_updates_waiting_work_but_does_not_admit_the_prompt() {
+    interpreter();
+    let mut scheduler =
+        Python::attach(|py| Scheduler::from_python(&run(py, POOL_SCHEDULER)).unwrap());
+    scheduler
+        .submit_requests(&[spec("waiting", (1..=7).collect())])
+        .unwrap();
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 7);
+
+    let provisional = scheduler.start_provisional_shared_l2_lookups().remove(0);
+    assert!(!scheduler.next_execution_plan(true, false).needs_device());
+    scheduler
+        .apply_shared_l2_answers(&[pool_answer(&provisional, 7, 1)])
+        .unwrap();
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 5);
+    let plan = scheduler.next_execution_plan(true, false);
+    assert!(!plan.needs_device());
+    assert!(
+        !plan
+            .shared_l2_ops()
+            .iter()
+            .any(|op| op.kind == SharedL2OpKind::Release),
+        "the provisional hit must stay pinned"
+    );
+
+    // A second page became available while the prompt waited for admission.
+    let admission = scheduler.start_shared_l2_lookups().remove(0);
+    assert!(!scheduler.next_execution_plan(true, false).needs_device());
+    scheduler
+        .apply_shared_l2_answers(&[pool_answer(&admission, 8, 2)])
+        .unwrap();
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 3);
+    let plan = scheduler.next_execution_plan(true, false);
+    assert_eq!(plan.forward_batches()[0].extend_prefix_lens, [4]);
+}
+
+#[test]
 fn a_pool_prompt_waits_for_its_lookup_and_resumes_behind_the_hit() {
     interpreter();
     let mut scheduler =
