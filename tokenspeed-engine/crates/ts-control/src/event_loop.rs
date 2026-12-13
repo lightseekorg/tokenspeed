@@ -1222,13 +1222,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Nothing reaches a rank whose frontend is gone: it stops as on a
         // stop request, so every rank stops after this round.
         let stop_requested = stop_requested || self.frontend.closed();
-        let storage_report = self
-            .l3
-            .as_ref()
-            .map(Tier::report)
-            .or_else(|| self.disk.as_mut().map(DiskTier::report));
-        let peer_report = self.peer.as_mut().map(Peer::report);
-        let replay_completed = self.poll_replay_retirements()?;
         let Relayed {
             mut stop,
             messages,
@@ -1236,22 +1229,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             storage_reports,
             peer_reports,
             replay_completed,
-        } = self.relay(
-            stop_requested,
-            received,
-            storage_report,
-            peer_report,
-            replay_completed,
-        )?;
+        } = self.relay(stop_requested, received)?;
         let mut busy = self.agree_replay_retirements(replay_completed) || !messages.is_empty();
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&peer_reports)?;
-        self.admit(messages, &mut outputs, &mut released)?;
-        self.apply_pause_transitions(&mut outputs, &mut released)?;
-        self.promote_embeddings(decisions, &mut outputs, &mut released)?;
-        self.drain_grammar_queue(&mut outputs, &mut released)?;
-        self.drain_staged(&mut outputs, &mut released)?;
+        self.process_inputs(messages, decisions, &mut outputs, &mut released)?;
         // A reload past its timeout expires on every replica member in the same round.
         if self.controls.reload_pending() {
             let timed_out = self.controls.reload_timed_out(Instant::now());
@@ -1438,6 +1421,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             held_spans.keep();
         }
         Ok(stop)
+    }
+
+    fn process_inputs(
+        &mut self,
+        messages: Vec<EngineRequest>,
+        decisions: Vec<ts_pd::readiness::Decision>,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<(), LoopError> {
+        self.admit(messages, outputs, released)?;
+        self.apply_pause_transitions(outputs, released)?;
+        self.promote_embeddings(decisions, outputs, released)?;
+        self.drain_grammar_queue(outputs, released)?;
+        self.drain_staged(outputs, released)
     }
 
     fn send_outputs_and_load(&mut self, outputs: Vec<StreamedOutput>) {
@@ -3959,10 +3956,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         &mut self,
         stop_requested: bool,
         received: Vec<EngineRequest>,
-        storage_report: Option<Vec<u8>>,
-        peer_report: Option<Vec<u8>>,
-        mut replay_completed: Option<u64>,
     ) -> Result<Relayed, LoopError> {
+        let storage_report = self
+            .l3
+            .as_ref()
+            .map(Tier::report)
+            .or_else(|| self.disk.as_mut().map(DiskTier::report));
+        let peer_report = self.peer.as_mut().map(Peer::report);
+        let mut replay_completed = self.poll_replay_retirements()?;
         let decisions = if self.owns_frontend() {
             self.epd_gate
                 .as_mut()
