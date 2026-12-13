@@ -740,6 +740,54 @@ class AutoBackend(CommBackend):
             return self._iris.acquire_exchange_input(nbytes, like, group)
         return super().acquire_exchange_input(nbytes, like, group)
 
+    def _takes_pull_exchange(self, group: Group) -> bool:
+        """Whether ``group`` may get an Iris pull exchange of its own: two to
+        eight CDNA4 ranks whose Iris state this backend may prepare (the
+        exchange pulls through that state's peers)."""
+        return (
+            current_platform().is_cdna4
+            and len(group) <= 8
+            and self.can_prepare_all_reduce_buffers(group, torch.bfloat16)
+        )
+
+    def reserve_pull_exchange(self, group: Group, max_bytes: int) -> None:
+        if max_bytes <= 0 or not self._takes_pull_exchange(group):
+            return
+        from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
+            IrisPullExchange,
+        )
+        from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+
+        reserve_iris_heap(
+            f"pull_exchange{group}",
+            IrisPullExchange.heap_bytes(max_bytes, len(group)),
+        )
+
+    def prepare_pull_exchange(self, group: Group, max_bytes: int) -> bool:
+        if max_bytes <= 0 or not self._takes_pull_exchange(group):
+            return False
+        prepared = self._iris.pull_exchange(group)
+        if prepared is not None:
+            # A model prepared the group's exchange: its storage may be
+            # captured already, so it is kept rather than grown.
+            return prepared.max_bytes >= max_bytes
+        if not self.prepare_all_reduce_runtime(group, torch.bfloat16):
+            return False
+        from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
+            IrisPullExchange,
+        )
+
+        peers = self._iris.state(group, torch.bfloat16).peers
+        exchange = IrisPullExchange(peers, max_bytes)
+        peers.finish_prepare()
+        self._iris.install_pull_exchange(group, exchange)
+        return True
+
+    def lends_exchange_input(self, nbytes: int, group: Group) -> bool:
+        return self._iris_reaches(group) and self._iris.lends_exchange_input(
+            nbytes, group
+        )
+
     def try_combine_records(
         self,
         records: torch.Tensor,
