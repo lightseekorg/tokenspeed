@@ -476,6 +476,12 @@ private:
         // the blocker itself, the next of these, if any, is who its pages
         // serve first (maybeRetractForCapacity lists the rest).
         std::vector<BlockedRequest> capacity_blocked;
+        // Set by scheduleReadmission when a landed Retracted request failed
+        // scheduleRestore on an L1-mapped Host pool shortfall. Sticky across
+        // attempts in the round so maybeRecoverReadmissionHostShortfall can
+        // abort the lowest-priority in-place Host holder if the round is
+        // otherwise completely idle.
+        bool readmission_l1_mapped_host_blocked{false};
         // Set by a local prefill admission whose chunk the yield
         // (prefill_chunk_yield_tokens) cut shorter than the budget allowed;
         // the phases clear it before each attempt.
@@ -931,6 +937,15 @@ private:
     // retraction offers it to the round's failed decodes first.
     void maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                                  std::vector<WriteBackOperation>& write_back_operations);
+    // Idle readmission Host-shortfall recovery shared by the D and fused
+    // grammars: under GPU-only snapshot retraction, Retracted requests keep
+    // L1-mapped Host pages pinned in place. When readmission fails on an
+    // L1-mapped Host shortfall and nothing live or in flight can free Host
+    // pages on its own, aborts the newest lowest-priority in-place Host
+    // holder (including the lone-holder case) and retries readmission in the
+    // same plan build.
+    void maybeRecoverReadmissionHostShortfall(AdmissionFeedback& feedback, PlanBuild& build,
+                                              std::span<Request* const> candidates);
     // Who gives way, and whether it can be imaged. `victim` is nullptr when
     // nobody can (every resident is exempt or there is no resident); with a
     // shortfall it is the newest retractable resident, to be aborted because

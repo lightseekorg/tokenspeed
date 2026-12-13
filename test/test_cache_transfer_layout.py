@@ -535,3 +535,41 @@ def test_draft_layout_must_use_target_block_geometry():
 
     with pytest.raises(ValueError, match="geometry"):
         combine_cache_transfer_layouts(target, draft)
+
+
+def test_combine_allows_one_sided_none_and_rejects_both_none():
+    buf = object()
+    g_a = CacheGroupLayout("group_a", 4, (_field("layer.0.k"),))
+    g_b = CacheGroupLayout("group_b", 2, (_field("layer.1.k"),))
+    layout = CacheTransferLayout(
+        num_lcm_blocks=6,
+        groups=(g_a, g_b),
+        buffers=(buf,),
+        consumers=(("layer.0.k",), ("layer.1.k",)),
+    )
+
+    # Target None (e.g. target all independent Host), draft device-resident.
+    from_draft = combine_cache_transfer_layouts(
+        None, layout, group_ids=("group_b", "group_a")
+    )
+    assert tuple(g.group_id for g in from_draft.groups) == ("group_b", "group_a")
+    assert from_draft.buffers == (buf,)
+    assert from_draft.consumers == layout.consumers
+    assert combine_cache_transfer_layouts(None, layout) is layout
+
+    # Draft None (absent or all independent Host), target device-resident.
+    from_target = combine_cache_transfer_layouts(
+        layout, None, group_ids=("group_b", "group_a")
+    )
+    assert tuple(g.group_id for g in from_target.groups) == ("group_b", "group_a")
+    assert combine_cache_transfer_layouts(layout, None) is layout
+
+    # Duplicate or mismatched scheduler group_ids are rejected on one-sided layouts.
+    with pytest.raises(ValueError, match="duplicate"):
+        combine_cache_transfer_layouts(None, layout, group_ids=("group_a", "group_a"))
+    with pytest.raises(ValueError, match="do not match"):
+        combine_cache_transfer_layouts(layout, None, group_ids=("group_a",))
+
+    # Both None means zero device-resident fields across target and draft.
+    with pytest.raises(ValueError, match="at least one device-resident cache field"):
+        combine_cache_transfer_layouts(None, None)

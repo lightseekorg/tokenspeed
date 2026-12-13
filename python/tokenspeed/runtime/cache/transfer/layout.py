@@ -305,24 +305,51 @@ def layout_from_lcm_plan(
 
 
 def combine_cache_transfer_layouts(
-    target: CacheTransferLayout,
+    target: CacheTransferLayout | None,
     draft: CacheTransferLayout | None,
     *,
     group_ids: tuple[str, ...] | None = None,
 ) -> CacheTransferLayout:
     """Combine target and draft views that share scheduler CacheBlock IDs.
 
+    Either view may be ``None`` when independent Host offloading leaves all
+    device-resident transfer fields on the other pool; at least one view must
+    contain device-resident fields.
+
     Args:
-        target: Target model's local transfer view.
-        draft: Optional draft model view into the target's arena.
+        target: Target model's local transfer view, or None if all target
+            fields are independent Host-only.
+        draft: Optional draft model view into the target's arena, or None if
+            absent or all draft fields are independent Host-only.
         group_ids: Optional scheduler order for the merged groups.
 
     Returns:
-        One transfer layout containing every target and draft field.
+        One transfer layout containing every device-resident target and draft
+        field.
     """
 
-    if draft is None:
-        return target
+    if target is None and draft is None:
+        raise ValueError(
+            "GPU-only snapshot transfers require at least one device-resident "
+            "cache field"
+        )
+    if target is None or draft is None:
+        single = draft if target is None else target
+        if group_ids is None:
+            return single
+        if len(group_ids) != len(set(group_ids)):
+            raise ValueError("scheduler cache groups contain a duplicate group")
+        single_groups = {group.group_id: group for group in single.groups}
+        if set(group_ids) != set(single_groups):
+            raise ValueError("scheduler and transfer cache groups do not match")
+        if tuple(group.group_id for group in single.groups) == group_ids:
+            return single
+        return CacheTransferLayout(
+            num_lcm_blocks=single.num_lcm_blocks,
+            groups=tuple(single_groups[group_id] for group_id in group_ids),
+            buffers=single.buffers,
+            consumers=single.consumers,
+        )
     if draft.num_lcm_blocks != target.num_lcm_blocks:
         raise ValueError("target and draft cache layouts use different geometry")
     if (

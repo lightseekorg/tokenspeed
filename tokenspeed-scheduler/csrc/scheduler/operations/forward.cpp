@@ -1496,6 +1496,33 @@ bool hasRetainedInPlaceSlots(const Request& request) {
     return false;
 }
 
+bool othersHoldRetainedInPlaceSlots(std::span<const std::unique_ptr<Request>> requests, const Request& self) {
+    return std::ranges::any_of(requests, [&self](const std::unique_ptr<Request>& other) {
+        return other.get() != &self && hasRetainedInPlaceSlots(*other);
+    });
+}
+
+// Selects the lowest-priority Retracted holder pinning in-place L1-mapped Host
+// pages: exact reverse of rankedReadmissions (non-streaming mid-prefill before
+// streaming decode, newest retraction epoch first). Strictly deterministic
+// across ranks because RetractionEpoch() is strictly monotonic.
+Request* selectRetractedL1MappedHostVictim(std::span<Request* const> candidates) {
+    Request* victim = nullptr;
+    std::pair<bool, std::int64_t> worst_rank{false, std::numeric_limits<std::int64_t>::min()};
+    for (Request* request : candidates) {
+        if (!hasRetainedInPlaceSlots(*request)) {
+            continue;
+        }
+        const fsm::Retracted& retracted = *request->GetIf<fsm::Retracted>();
+        const std::pair<bool, std::int64_t> rank{!retracted.ResumesGeneration(), retracted.RetractionEpoch()};
+        if (victim == nullptr || rank > worst_rank) {
+            victim = request;
+            worst_rank = rank;
+        }
+    }
+    return victim;
+}
+
 }  // namespace
 
 Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
@@ -1503,22 +1530,11 @@ Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candid
     ProfileSpan profile_span{"Scheduler::chooseVictim"};
     // When an L1-mapped Host pool is short, GPU-only snapshot retraction keeps
     // those Host pages pinned in place and cannot free them. Prefer aborting a
-    // Retracted request that still pins in-place Host pages (newest retracted
-    // first) before aborting an active resident.
+    // Retracted request that still pins in-place Host pages (reverse
+    // readmission priority: non-streaming first, newest retracted first)
+    // before aborting an active resident.
     if (config_.HasSnapshotPool() && shortfall.l1_mapped_host) {
-        Request* retracted_victim = nullptr;
-        std::int64_t newest_epoch = std::numeric_limits<std::int64_t>::min();
-        for (Request* request : candidates) {
-            if (!hasRetainedInPlaceSlots(*request)) {
-                continue;
-            }
-            const std::int64_t epoch = request->GetIf<fsm::Retracted>()->RetractionEpoch();
-            if (retracted_victim == nullptr || epoch > newest_epoch) {
-                retracted_victim = request;
-                newest_epoch = epoch;
-            }
-        }
-        if (retracted_victim != nullptr) {
+        if (Request* retracted_victim = selectRetractedL1MappedHostVictim(candidates)) {
             return VictimChoice{.victim = retracted_victim, .shortfall = ImageShortfall::kL1MappedHost};
         }
     }
@@ -2115,6 +2131,46 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
     }
 }
 
+void Scheduler::maybeRecoverReadmissionHostShortfall(AdmissionFeedback& feedback, PlanBuild& build,
+                                                     std::span<Request* const> candidates) {
+    if (!config_.HasSnapshotPool() || !feedback.readmission_l1_mapped_host_blocked) {
+        return;
+    }
+    // Only recover when this round produced zero progress and nothing live or
+    // in flight can finish and free L1-mapped Host pages on its own. Active
+    // residents, in-flight forwards/transfers, or already-scheduled work take
+    // precedence over aborting a suspended holder.
+    if (!build.operations.empty() || !build.snapshot_restores.empty() || !build.remote_prefill.empty() ||
+        !build.remote_decode.empty() || !build.snapshot_stores.empty() || !build.plan.aborts.empty()) {
+        return;
+    }
+    if (tier_transfers_.HasAnyInFlight()) {
+        return;
+    }
+    if (std::ranges::any_of(requests_, [this](const std::unique_ptr<Request>& request) {
+            return request->HoldsPages() || request->IsAnyOf<fsm::Finishing, fsm::Restoring>() ||
+                   request->ResultsInFlight() > 0 || pdTransferInFlight(*request);
+        })) {
+        return;
+    }
+    ProfileSpan profile_span{"Scheduler::maybeRecoverReadmissionHostShortfall"};
+    // Abort the lowest-priority Retracted in-place Host holder (including the
+    // lone-holder case) until a higher-priority readmission restores or no
+    // Host-blocked readmission remains.
+    while (true) {
+        Request* victim = selectRetractedL1MappedHostVictim(candidates);
+        if (victim == nullptr) {
+            return;
+        }
+        onImageDoesNotFit(*victim, ImageShortfall::kL1MappedHost, build);
+        feedback.readmission_l1_mapped_host_blocked = false;
+        (void)scheduleReadmission(feedback, build, candidates);
+        if (!build.snapshot_restores.empty() || !feedback.readmission_l1_mapped_host_blocked) {
+            return;
+        }
+    }
+}
+
 // The debug knob: every |interval| plans, arm the oldest Decoding (interval >
 // 0) or Prefilling (interval < 0) request. An armed request is kept out of
 // this round's batch so that its outstanding forward lands, and is retracted
@@ -2208,6 +2264,9 @@ bool Scheduler::scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& buil
         }
         if (!feedback.admission_failed) {
             break;
+        }
+        if (feedback.last_shortfall.l1_mapped_host) {
+            feedback.readmission_l1_mapped_host_blocked = true;
         }
         new_prompts_sealed = true;
     }
@@ -2533,6 +2592,7 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
     }
 
     maybeRetractForCapacity(feedback, build, candidates, write_back_operations);
+    maybeRecoverReadmissionHostShortfall(feedback, build, candidates);
 }
 
 // Fused role: one engine does everything locally. The one readmission this
@@ -2631,6 +2691,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     }
 
     maybeRetractForCapacity(feedback, build, candidates, write_back_operations);
+    maybeRecoverReadmissionHostShortfall(feedback, build, candidates);
 
     // A retraction's grant may have scheduled the prefill, so count last; a
     // prompt the grant scheduled was not held back.
@@ -2736,7 +2797,15 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
     Request* const stuck = blocked != feedback.capacity_blocked.end() ? blocked->request
                            : !landed.empty()                          ? landed.front()
                                                                       : nullptr;
-    const bool alone = stuck != nullptr && !OthersHoldPages(requests_, *stuck);
+    // Request::HoldsPages() intentionally tracks GPU-resident forward states
+    // so GPU lone-request compaction ignores Retracted peers. For L1-mapped
+    // Host shortfalls, other Retracted requests still pin Host pages in place
+    // and must keep blocked_alone false so no-progress abort never targets an
+    // older holder ahead of a newer in-place Host holder.
+    const bool host_blocked = blocked != feedback.capacity_blocked.end() ? blocked->shortfall.l1_mapped_host
+                                                                         : feedback.readmission_l1_mapped_host_blocked;
+    const bool alone = stuck != nullptr && !OthersHoldPages(requests_, *stuck) &&
+                       !(host_blocked && othersHoldRetainedInPlaceSlots(requests_, *stuck));
 
     if (!build.remote_decode.empty()) {
         plan.remote_decode.emplace(std::move(build.remote_decode));

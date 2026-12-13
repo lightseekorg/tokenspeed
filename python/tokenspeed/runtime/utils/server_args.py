@@ -1135,6 +1135,9 @@ class ServerArgs:
     _speculative_widths_explicit: bool = dataclasses.field(
         default=False, init=False, repr=False
     )
+    _retraction_snapshot_explicit: bool = dataclasses.field(
+        default=False, init=False, repr=False
+    )
 
     @property
     def spec_context_pad(self) -> int:
@@ -2204,6 +2207,12 @@ class ServerArgs:
                 "--retraction-snapshot-host-gb, --retraction-snapshot-ratio and "
                 "--retraction-snapshot-max-requests must be non-negative"
             )
+        self._retraction_snapshot_explicit = (
+            host_gb > 0
+            or ratio not in (None, 0)
+            or max_requests > 0
+            or self.debug_force_retraction_interval != 0
+        )
         if self.kv_offload_config is not None and not self.kv_offload_config.get(
             "independent_host_groups", False
         ):
@@ -2258,6 +2267,7 @@ class ServerArgs:
             self.retraction_snapshot_max_requests = 0
             # The scheduler refuses the knob on a pool-less engine.
             self.debug_force_retraction_interval = 0
+            self._retraction_snapshot_explicit = False
             return
         if self.retraction_snapshot_pool_disabled:
             if max_requests > 0:

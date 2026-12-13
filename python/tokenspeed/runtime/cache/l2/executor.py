@@ -395,11 +395,17 @@ class HostCacheExecutor:
             for spec in contract.group_specs
             if spec.group_id not in independent_ids
         )
+        if not transfer_group_specs:
+            raise ValueError(
+                "GPU-only snapshot transfers require at least one device-resident "
+                "cache group (all cache groups are independent Host-only; pass "
+                "--retraction-snapshot-ratio 0 to disable snapshot retraction)"
+            )
         transfer_group_ids = tuple(spec.group_id for spec in transfer_group_specs)
         self.layout = combine_cache_transfer_layouts(
             target_layout,
             draft_layout,
-            group_ids=transfer_group_ids or None,
+            group_ids=transfer_group_ids,
         )
         layout_index_by_group_id = {
             group.group_id: idx for idx, group in enumerate(self.layout.groups)

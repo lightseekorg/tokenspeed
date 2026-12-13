@@ -428,7 +428,12 @@ class CachePool(ABC):
         self.layerwise_load_tracker = layerwise_load_tracker
 
     def cache_transfer_layout(self):
-        """Return the transfer layout consumed by this compute view."""
+        """Return the transfer layout consumed by this compute view.
+
+        Returns ``None`` when independent Host offloading excludes every field
+        in this view; callers combining target and draft views validate the
+        merged layout for at least one device-resident field.
+        """
         from tokenspeed.runtime.cache.transfer.layout import (
             select_layer_fields,
         )
@@ -465,10 +470,7 @@ class CachePool(ABC):
                 for consumer in consumers
             )
             if not field_ids:
-                raise ValueError(
-                    "GPU-only snapshot transfers require at least one "
-                    "device-resident cache field"
-                )
+                return None
             storage_plan = self.arena.storage_plan
             regions = self.arena.regions
 

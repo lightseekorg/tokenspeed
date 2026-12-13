@@ -1949,6 +1949,13 @@ def probe_arena_floor(
     )
 
 
+def _all_independent_host_groups(contract) -> bool:
+    """True when every cache group in the arena lives in an independent Host pool."""
+    return bool(contract.group_specs) and all(
+        spec.group_id in contract.independent_group_ids for spec in contract.group_specs
+    )
+
+
 def _retraction_pool_request(
     server_args,
     contract,
@@ -1972,6 +1979,24 @@ def _retraction_pool_request(
         capacity_model,
         scheduler_role,
     )
+
+    if _all_independent_host_groups(contract):
+        if server_args._retraction_snapshot_explicit:
+            raise ValueError(
+                "All cache groups are independent Host-only; GPU-only "
+                "retraction snapshots require at least one device-resident "
+                "cache group. Remove the --retraction-snapshot-host-gb, "
+                "--retraction-snapshot-ratio, "
+                "--retraction-snapshot-max-requests and "
+                "--debug-force-retraction-interval overrides "
+                "(a ratio of 0 is allowed)."
+            )
+        return RetractionPoolRequest(
+            host_gb=0.0,
+            ratio=0.0,
+            max_retracted_requests=0,
+            tail_lcm_blocks_per_request=0,
+        )
 
     tail_lcm_blocks = 0
     needs_tail = (
@@ -2595,6 +2620,14 @@ def build_device_side(
             world_cpu_group=cpu_group,
         )
     elif attn_tp_rank == 0:
+        if (
+            _all_independent_host_groups(contract)
+            and not server_args.retraction_snapshot_pool_disabled
+        ):
+            logger.info(
+                "All cache groups are independent Host-only (no device-resident "
+                "KV groups to snapshot); disabling the retraction snapshot pool"
+            )
         # With an executor the line comes from its resolved sizing.
         logger.info(
             NO_POOL.describe(host_lcm_block_bytes=0, blob_bytes=0, l2_tier=False)

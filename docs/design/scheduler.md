@@ -2338,6 +2338,38 @@ decodes run regardless, and only new-prompt admission is sealed behind it
 (a newcomer taking the pages it waits for would starve it) — the remote
 admission on the D role, the new-prompt tier on the fused role.
 
+**GPU-only snapshot retraction with L1-mapped Host pools.** When a cache group
+lives in an independent L1-mapped Host pool (`l1_mapped_host_pool = true`,
+`host_group_packing == 0`), retraction images only the device-resident groups
+and retains the Host group's `CacheBlockRef`s in place
+(`ImageSlot::RetainedInPlace()`), so the Host pages stay pinned across
+`fsm::Retracted` while `Request::HoldsPages()` remains GPU-only (leaving
+lone-request GPU compaction unaffected by `Retracted` peers). Because
+retracting an active resident cannot free L1-mapped Host pages, an L1-mapped
+Host shortfall must recover by aborting through `onImageDoesNotFit(...,
+ImageShortfall::kL1MappedHost)`:
+
+- *Active blocker (`chooseVictim`):* prefers aborting a `Retracted` request
+  holding in-place Host pages in exact reverse of `rankedReadmissions`
+  (non-streaming `!ResumesGeneration()` before streaming `ResumesGeneration()`,
+  then newest `RetractionEpoch()`) before aborting a live resident.
+- *Idle readmission shortfall (`maybeRecoverReadmissionHostShortfall`, shared
+  by D and fused):* if `scheduleReadmission` fails on an L1-mapped Host
+  shortfall (for instance, needing a CoW Host page for a published partial
+  tail or decode reserve), and the round produced no work/aborts/stores with
+  no live `HoldsPages()` resident, no `Finishing`/`Restoring` request, and no
+  in-flight forward, PD transfer, or tier transfer that could free Host pages
+  on its own, the scheduler aborts `Retracted` in-place Host holders in that
+  same reverse-readmission order and retries `scheduleReadmission` in the same
+  plan build until a higher-priority readmission restores or no Host-blocked
+  readmission remains (including aborting a lone `Retracted` holder whose own
+  restore cannot fit). While any live work or in-flight transfer is active,
+  idle readmission recovery does not fire. As defense in depth,
+  `buildForwardOperations` also excludes `blocked_alone` on an L1-mapped Host
+  shortfall whenever another `Retracted` request still holds in-place Host
+  pages, so `Role::kFused`'s no-progress abort never targets an older holder
+  ahead of a newer one and `Role::kD` never deadlocks.
+
 **Escalating headroom and the exemption — kept, as thrash damping.** Both
 rules predate the snapshot model, when they also kept a recompute-style
 retraction from losing work without bound. That reason is gone (nothing is
@@ -2483,7 +2515,14 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   left for the grant retracts nobody. A victim whose image does not fit is
   aborted through `onImageDoesNotFit` and nowhere else; the debug knob aborts
   only a victim whose image is refused after its publication, and leaves one
-  its probe refuses running with nothing published.
+  its probe refuses running with nothing published. Under GPU-only snapshot
+  retraction with an independent L1-mapped Host pool, `Retracted` requests
+  keep Host blocks pinned in place while `HoldsPages()` stays GPU-only; an
+  L1-mapped Host shortfall recovers by aborting `Retracted` in-place Host
+  holders in exact reverse of `rankedReadmissions` (both from `chooseVictim`
+  for a live blocker and, once completely idle with nothing live or in flight
+  that can free Host pages, from `maybeRecoverReadmissionHostShortfall` on
+  both D and fused roles, including the lone-holder case).
 - Freed capacity is granted to the request it was freed for in the same plan
   build whenever the round's grammar admits the grant, except that the
   empty-round retraction offers it to the round's decodes first (2); the
