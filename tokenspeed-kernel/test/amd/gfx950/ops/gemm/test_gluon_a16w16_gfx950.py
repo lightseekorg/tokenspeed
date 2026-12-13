@@ -1116,6 +1116,46 @@ def test_grouped_decode_gemm_splitk_writes_strided_out() -> None:
     assert torch.all(backing[..., n:] == 7.0)
 
 
+def _quantize_group32_ue8m0(values: torch.Tensor):
+    """Group-32 E4M3 codes and UE8M0 exponents of BF16 rows, as the
+    quantizing epilogue computes them (amax floored at 1e-4)."""
+    groups = values.float().view(values.shape[0], -1, 32)
+    amax = groups.abs().amax(-1).clamp_min(1.0e-4)
+    bits = (amax * torch.tensor(1.0 / 448.0)).view(torch.int32)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    inverse = 1.0 / (exponent << 23).view(torch.float32)
+    codes = (groups * inverse.unsqueeze(-1)).to(torch.float8_e4m3fn)
+    return codes.view(values.shape), exponent.to(torch.uint8)
+
+
+@pytest.mark.parametrize("rows", [129, 192, 256, 300, 384, 512, 768])
+def test_grouped_wo_a_decode_above_128_rows(rows: int) -> None:
+    # V4.1 wo_a at TP4: 2 groups of [1024, 4096], verify rows of 22-128 requests.
+    torch.manual_seed(rows)
+    m, g, n, k = rows, 2, 1024, 4096
+    x = torch.randn((m, g, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    weight = torch.randn((g, n, k), device="cuda", dtype=torch.bfloat16) * 0.02
+    counters = zeroed_state(
+        max(1, gluon_grouped_mm_a16w16_decode_num_counters_gfx950(m, g, n, k)),
+        dtype=torch.int32,
+        device=x.device,
+    )
+
+    out = launch_gluon_grouped_mm_a16w16_decode_gfx950(x, weight, counters, False)
+    codes, scales = launch_gluon_grouped_mm_a16w16_decode_gfx950(
+        x, weight, counters, True
+    )
+
+    expected = torch.einsum("mgk,gnk->mgn", x.float(), weight.float())
+    torch.testing.assert_close(out.float(), expected, atol=1e-2, rtol=_RTOL)
+    # The epilogue quantizes the same tile's BF16 result.
+    want_codes, want_scales = _quantize_group32_ue8m0(out.view(m, g * n))
+    assert torch.equal(
+        codes.view(m, g * n).view(torch.uint8), want_codes.view(torch.uint8)
+    )
+    assert torch.equal(scales, want_scales)
+
+
 def test_qwen38_decode_row_count_does_not_recompile() -> None:
     torch.manual_seed(0)
     n, k = 512, 2560
