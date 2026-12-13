@@ -4066,7 +4066,6 @@ class DeepseekV41DecoderLayer(nn.Module):
         """
         if (
             self.ffn_norm.weight.dtype != torch.bfloat16
-            or global_server_args_dict["disaggregation_mode"] == "decode"
             or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
         ):
             return
