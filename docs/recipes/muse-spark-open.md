@@ -2,8 +2,8 @@
 # Muse Spark Open
 
 Serve [Muse Spark Open](https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B)
-with MXFP4 on eight AMD MI355X GPUs or NVFP4 on four NVIDIA B300 GPUs, and
-tune the serving configuration for your workload.
+with MXFP4 on eight AMD MI355X GPUs or four AMD MI350X GPUs, or NVFP4 on four
+NVIDIA B300 GPUs, and tune the serving configuration for your workload.
 
 ## Prerequisites
 
@@ -22,6 +22,8 @@ Before you start, complete the following prerequisites:
   - Eight MI355X GPUs (gfx950), the
     [AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4),
     and the [DFlash2 draft checkpoint](https://huggingface.co/RadixArk/Muse-Spark-Open-DFlash2).
+  - Four MI350X GPUs (gfx950) with the same MXFP4 and DFlash2 checkpoints, for
+    the EP4 launch.
   - Four B300 GPUs and the
     `meta-models/Muse-Spark-Open-816B-A42B-NVFP4` checkpoint.
 
@@ -134,6 +136,23 @@ interval.
 `--prefill-decode-interval` needs a `tokenspeed-scheduler` release that
 includes the prefill/decode interval. With an older scheduler, leave it at 0.
 
+## Serve on four MI350X GPUs with MXFP4 and EP4
+This launch serves the same AMD Quark MXFP4 checkpoint on four GPUs. Attention
+runs with TP4, and `--moe-tp-size 1 --ep-size 4` partitions the routed experts
+across the four GPUs instead of sharding every expert over its intermediate
+dimension as the eight-GPU launch does. It keeps the DFlash2 draft, the
+rejection-sampling verification, and the FP8 KV cache of the eight-GPU launch.
+### EP4 prefill graph and context length
+Unlike the eight-GPU launch, this one does not pass `--disable-prefill-graph`,
+so the prefill graph captures padded prefill buckets. On four MI350X GPUs with
+GSM8K requests, leaving it on raised the mean per-request decode rate at
+concurrency 16 to 128 and left concurrency 1 unchanged. Check the effect on
+your own workload before relying on it.
+`--max-model-len 32768` is the length the launch was validated at. The
+checkpoint's native 1,048,576-token context was not validated on four GPUs.
+`--max-num-seqs 256` suits throughput testing at many concurrent requests. The
+agentic concurrency settings above were chosen for the eight-GPU launch and
+were not validated for this layout.
 ## Serve on four B300 GPUs with NVFP4
 
 The NVFP4 checkpoint quantizes the experts of all but the first and last layers
