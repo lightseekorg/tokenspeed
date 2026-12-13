@@ -220,13 +220,14 @@ def reserve_flashinfer_trtllm_dsa_buffers(
     query heads takes and, for an LSE call, its multi-CTA counter, before any
     forward does.
 
-    Left to the first call, they are allocated mid-forward, where the caching
-    allocator may split them off a freed activation block; ``empty_cache``
-    then cannot return the rest of that block's segment while they live, and
-    the startup residue the CUDA-graph reserve charges grows by it. Allocated
-    on an emptied cache, each takes a segment of its own. An LSE call's
-    counter is sized by its chunk, fixed by the head count; a call without an
-    LSE sizes it by its token count, so that one still grows on first use.
+    Both live in the persistent workspace region the runtime registers, so
+    reserving them at startup sizes that region's footprint before the KV
+    cache is budgeted and keeps their allocation out of serving. An LSE
+    call's counter is sized by its chunk, fixed by the head count; a call
+    without an LSE sizes it by its token count, so a longer one still grows it
+    in that region. The ``empty_cache`` below matters only to standalone
+    calls without a registered region, whose buffers then take segments of
+    their own rather than split a freed activation block's.
     """
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:

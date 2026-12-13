@@ -75,7 +75,8 @@ def _k31_leaf():
     backend.kpool_runtime = None
     backend.slot_order = "selection"
     backend.spec_num_tokens = 1
-    backend.kernel_solution = None
+    # The row-sharded arm's core, pinned: SM100-SM103 default to the prims cores.
+    backend.kernel_solution = "flashinfer_trtllm"
     backend.prefill_kernel_plan = None
     backend.decode_kernel_plan = None
     backend.kvp_group = tuple(range(8))
@@ -162,6 +163,10 @@ def _check_history_workspace_release() -> None:
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
+)
+@pytest.mark.skipif(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() < (10, 0),
+    reason="trtllm-gen's sparse MLA core needs SM100 or newer",
 )
 def test_the_row_sharded_history_prefill_survives_release() -> None:
     memory_saver = pytest.importorskip("torch_memory_saver")
