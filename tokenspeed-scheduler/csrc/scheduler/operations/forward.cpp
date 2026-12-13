@@ -64,12 +64,6 @@ namespace {
 // within a couple of rounds rather than inching toward safety.
 constexpr std::int32_t kRetractionSafeSteps = 4096;
 
-// Landed images the restore phase tries per round before giving up: a large
-// image that does not fit must not seal the queue while a smaller one behind
-// it would, but every failed attempt is an admission-planner pass, so the
-// scan is bounded.
-constexpr std::int32_t kMaxRestoreAttemptsPerRound = 4;
-
 template <typename Operation>
 void fillBlockTables(Operation& operation, Request& request, const CacheCoordinator& coordinator,
                      std::span<const std::string> group_ids) {
@@ -2047,7 +2041,7 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
                 if (remote_grant) {
                     // The blocker is now RemotePrefilling: the peer's prefill
                     // is out against its pages (pdTransferInFlight).
-                    build.scheduled.insert(blocker);
+                    build.MarkScheduled(*blocker);
                     build.remote_prefill.emplace_back(std::move(*admitted));
                 } else {
                     if (first_admission) {
@@ -2099,7 +2093,7 @@ void Scheduler::maybeForceRetraction(PlanBuild& build, std::span<Request* const>
         forced_victim_id_ = armed->Id();
     }
     if (armed->ResultsInFlight() > 0) {
-        build.scheduled.insert(armed);  // sit this round out so the forward lands
+        build.MarkScheduled(*armed);  // sit this round out so the forward lands
         return;
     }
     forced_victim_id_.clear();
@@ -2117,19 +2111,26 @@ void Scheduler::maybeForceRetraction(PlanBuild& build, std::span<Request* const>
     }
 }
 
-std::vector<Request*> Scheduler::rankedReadmissions(std::span<Request* const> candidates) {
+Scheduler::Readmissions Scheduler::rankedReadmissions(std::span<Request* const> candidates) const {
+    Readmissions landed{};
+    if (!config_.HasSnapshotPool()) return landed;
+    // Keep only the bounded prefix we can try. Inserting after equal ranks
+    // preserves submission order without sorting or allocating for the backlog.
     const auto rank = [](const Request* request) {
         const fsm::Retracted& retracted = *request->GetIf<fsm::Retracted>();
         return std::pair{!retracted.ResumesGeneration(), retracted.RetractionEpoch()};
     };
-    std::vector<Request*> landed;
     for (Request* request : candidates) {
         const auto* retracted = request->GetIf<fsm::Retracted>();
-        if (retracted != nullptr && retracted->ImageLanded()) {
-            landed.push_back(request);
+        if (retracted == nullptr || !retracted->ImageLanded()) continue;
+        const auto key = rank(request);
+        const auto pos =
+            std::ranges::find_if(landed, [&](const Request* other) { return other == nullptr || key < rank(other); });
+        if (pos != landed.end()) {
+            std::move_backward(pos, landed.end() - 1, landed.end());
+            *pos = request;
         }
     }
-    std::ranges::stable_sort(landed, [&rank](const Request* a, const Request* b) { return rank(a) < rank(b); });
     return landed;
 }
 
@@ -2146,12 +2147,8 @@ bool Scheduler::scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& buil
                                     std::span<Request* const> candidates) {
     ProfileSpan profile_span{"Scheduler::scheduleReadmission"};
     bool new_prompts_sealed = false;
-    std::int32_t attempts = 0;
     for (Request* readmission : rankedReadmissions(candidates)) {
-        if (attempts == kMaxRestoreAttemptsPerRound) {
-            break;
-        }
-        ++attempts;
+        if (readmission == nullptr) break;
         feedback.admission_failed = false;
         if (scheduleRestore(feedback, build, readmission)) {
             break;
@@ -2257,7 +2254,7 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
         cache_event_sink_->OnRestoreScheduled(op);
     }
     build.snapshot_restores.push_back(std::move(op));
-    build.scheduled.insert(request);
+    build.MarkScheduled(*request);
     spdlog::info("[Scheduler] restore: request {} ({} tokens) copies its image back", request->Id(),
                  request->TokenSize());
     return true;
@@ -2409,7 +2406,7 @@ void Scheduler::buildPrefillWorkerPlan(AdmissionFeedback& feedback, PlanBuild& b
     for (Request* request : candidates) {
         if (request->Is<fsm::PrefillDone>()) {
             if (auto event = scheduleDecode(build.plan, feedback, request)) {
-                build.scheduled.insert(request);
+                build.MarkScheduled(*request);
                 DecodeOperation operation = applyEventAndBuildOperation(request, std::move(*event));
                 // The peer decodes it on an execution slot of its own.
                 operation.execution_slot = -1;
@@ -2470,7 +2467,7 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                                                          config_.decode_input_tokens, build.load_backs,
                                                          build.kv_page_budget, /*yield_tokens=*/0,
                                                          /*must_complete=*/false)) {
-                build.scheduled.insert(request);
+                build.MarkScheduled(*request);
                 build.remote_prefill.emplace_back(std::move(*admitted));
                 ++admitted_remote;
             } else if (feedback.admission_failed) {
@@ -2528,19 +2525,11 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
             ? (prefill_min_rounds_left_ > 0 || (prefill_deferral_rounds_left_ > 0 &&
                                                 !(prefillSuspensionAllowed() && prefillDeferralExhausted(candidates))))
             : prefillRunCappedBelowThreshold();
-    // The prompts waiting for a prefill chunk before this round: the ones
-    // whose chunk the round runs restart their held-back count below.
-    std::vector<Request*> waiting_prefill;
-    // Whether a request was ready to decode before this round: a prefill
-    // round stalls a decode only then.
-    bool decodes_waiting = false;
-    if (config_.max_consecutive_prefill_rounds > 0) {
-        std::ranges::copy_if(candidates, std::back_inserter(waiting_prefill), [](const Request* request) {
-            return request->IsAnyOf<fsm::Submitted, fsm::Prefilling>();
+    // A prefill round stalls a decode only if it was ready before this round.
+    const bool decodes_waiting =
+        config_.max_consecutive_prefill_rounds > 0 && std::ranges::any_of(candidates, [](const Request* request) {
+            return request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>();
         });
-        decodes_waiting = std::ranges::any_of(
-            candidates, [](const Request* request) { return request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>(); });
-    }
     if (config_.enable_mixed_prefill_decode) {
         // The decode batch's prefill reserve exists to protect a prefill that
         // may ride beside it; with the delay gate closed no prefill can, so
@@ -2586,11 +2575,6 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     for (Request* request : held_back) {
         if (!build.Scheduled(*request)) {
             request->NotePrefillDeferred();
-        }
-    }
-    for (Request* request : waiting_prefill) {
-        if (build.prefilled.contains(request)) {
-            request->ResetPrefillDeferred();
         }
     }
     if (build.pushed_prefill) {
@@ -2656,7 +2640,7 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
     // The candidates arrive in submission order (requests_ is the FIFO),
     // identical on every rank -- so within a phase, older requests win.
     AdmissionFeedback feedback;
-    PlanBuild build{plan, options};
+    PlanBuild build{plan, options, plan_calls_};
     build.token_budget = config_.max_scheduled_tokens;
     build.kv_page_budget = config_.max_kv_page_num;
     switch (config_.role) {
@@ -2677,14 +2661,16 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
     // stall its restore failed, as did every other the round tried), when no
     // other request holds pages -- there is no release left that could fund
     // it.
-    const auto blocked = std::ranges::find_if(feedback.capacity_blocked, [](const Request* request) {
-        return request->IsAnyOf<fsm::Submitted, fsm::Prefilling, fsm::PrefillDone, fsm::Decoding>();
-    });
-    const std::vector<Request*> landed = rankedReadmissions(candidates);
-    Request* const stuck = blocked != feedback.capacity_blocked.end() ? *blocked
-                           : !landed.empty()                          ? landed.front()
-                                                                      : nullptr;
-    const bool alone = stuck != nullptr && !OthersHoldPages(requests_, *stuck);
+    Request* blocked_alone = nullptr;
+    // Only the next stall count can trigger the abort. A successful round
+    // resets it, so no earlier build needs a second readmission scan.
+    if (config_.role == Role::kFused && stalled_rounds_ >= kNoProgressAbortPlans - 1) {
+        const auto blocked = std::ranges::find_if(feedback.capacity_blocked, [](const Request* request) {
+            return request->IsAnyOf<fsm::Submitted, fsm::Prefilling, fsm::PrefillDone, fsm::Decoding>();
+        });
+        Request* stuck = blocked != feedback.capacity_blocked.end() ? *blocked : rankedReadmissions(candidates).front();
+        if (stuck && !OthersHoldPages(requests_, *stuck)) blocked_alone = stuck;
+    }
 
     if (!build.remote_decode.empty()) {
         plan.remote_decode.emplace(std::move(build.remote_decode));
@@ -2697,7 +2683,7 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
         .load_backs = std::move(build.load_backs),
         .snapshot_stores = std::move(build.snapshot_stores),
         .snapshot_restores = std::move(build.snapshot_restores),
-        .blocked_alone = alone ? stuck : nullptr,
+        .blocked_alone = blocked_alone,
     };
 }
 

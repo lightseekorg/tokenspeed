@@ -102,6 +102,7 @@ void Scheduler::handleEvent(const pd::SucceededEvent& event) {
     // prompt-end state and partial page, the D's final state and tail are
     // published when it settles.
     request->Apply(fsm::FinishEvent{&coordinator_});
+    settlement_pending_ = true;
 }
 
 void Scheduler::handleEvent(const pd::RemotePrefillDoneEvent& event) {
@@ -137,6 +138,7 @@ void Scheduler::handleEvent(const forward::Finish& event) {
             throw std::logic_error("PD Finish received while transfer pages are pinned");
         }
         request->Apply(fsm::FinishEvent{&coordinator_});
+        settlement_pending_ = true;
     }
 }
 
@@ -451,6 +453,7 @@ void Scheduler::handleEvent(const forward::ExtendResult& event) {
             profile_span.emplace("Scheduler::handlePrefillResult");
         }
         request->NoteResultLanded();
+        if (request->IsAnyOf<fsm::Finishing, fsm::PdTransferring>()) settlement_pending_ = true;
         // Under early decode allocation an admitted prompt has its
         // destination; under deferred it has one once
         // pd::DestinationReadyEvent arrived.

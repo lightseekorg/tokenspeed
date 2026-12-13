@@ -49,6 +49,11 @@ public:
     // Last reason a hinted reader kept local admission available. Emitted only when it takes it.
     const char* peer_local_reason{nullptr};
     const std::string& Id() const { return id_; }
+    // A request belongs to one scheduler. Its plan number changes before
+    // every build, so a mark needs no removal, even on an early return.
+    void MarkScheduled(std::int64_t plan) { scheduled_plan_ = plan; }
+    bool ScheduledIn(std::int64_t plan) const { return scheduled_plan_ == plan; }
+
     std::uint64_t AdmissionId() const { return admission_id_; }
     std::uint64_t NextRestoreSequence() {
         if (restore_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
@@ -439,6 +444,7 @@ private:
 
     std::string id_;
     std::uint64_t admission_id_{0};
+    std::int64_t scheduled_plan_{-1};
     std::uint64_t restore_sequence_{0};
     std::string session_id_;
     std::string cache_group_id_;

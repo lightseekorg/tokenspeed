@@ -399,7 +399,10 @@ not a second policy: it selects and keeps exactly what the walk would, in the
 same order, and falls back to the walk where its prerequisites do not hold
 (segment eviction, a reclaim in a cached non-State group, or seeded/Disk-copy
 Host plans). `test_parent_fit_eviction.cpp` holds the shortcut and the walk to
-the same plans on both Device and Host.
+the same plans on both Device and Host. If every cached non-State group
+packs one child per parent, each eviction already frees a parent. Both tiers
+use the ordered walk directly and stop at first fit without building a heap
+over the pool.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
@@ -2208,6 +2211,10 @@ Its responsibilities:
   eviction retains all-group residency checks. Nothing is decided
   mid-`Admit`, so one admission may evict a boundary's last cached copy and
   then store the request's own copy without any ordering hazard.
+  Device registration collects new block references only for event tracking
+  or automatic Host stores. At shutdown the scheduler detaches the mutation
+  observer before destroying event descriptors. Pending transfers may still
+  release their boundary holds during teardown.
   The scheduler and routing view share immutable boundary descriptors. A drain
   reads current residency once, then the routing view computes net visibility
   changes and orders them once: removals child-first, stores parent-first.
@@ -3995,6 +4002,15 @@ cost coefficients D > 0, E >= 0. It shares logical retention across Device
 and Host. Published Disk data participates in recovery, but future Disk
 capacity and unfinished cleaning do not guarantee retention. Retention rejection never
 rejects the producing request.
+
+The GDS worker ranks its own mirror. A planning round reads the exact epoch
+submitted by the preceding round unless it explicitly synchronizes a newer
+one. The worker retains eight immutable snapshots. A request for an expired
+or unsubmitted epoch fails. Up to eight mutation batches can be outstanding,
+including the one being ranked. At that limit submission waits for room,
+preserving every mutation in order. A worker failure wakes waiters and
+propagates on the next snapshot request or round entry. Shutdown stops
+intake and joins the worker after it drains submitted batches.
 
 `CheckpointTree` owns lineage, freshness and reuse stamps. Its non-owning
 `RecoveryIndex` registrations describe history, sliding windows, sinks and

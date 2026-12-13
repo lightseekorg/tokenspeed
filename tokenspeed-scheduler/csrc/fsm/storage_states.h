@@ -22,10 +22,8 @@
 
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include "cache/tier/storage_lease.h"
 #include "fsm/forward_states.h"
@@ -44,7 +42,8 @@ struct Prefetching {
     // (FinishPrefetchEvent).
     StorageLease lease;
     std::int64_t deadline_us;
-    std::vector<std::string> hashes;
+    // The request owns the immutable prompt hashes. Reacquire the bounded
+    // span when the query lands, without a second copy in this state.
     std::int32_t max_tokens;
     std::optional<TailPublication> tail;
 

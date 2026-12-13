@@ -410,12 +410,8 @@ void Scheduler::startPeerHostLanding(Request& request) {
     peer_host_fetches_.push_back(std::move(started->fetch));
     // The runtime always reports the landing (PeerFetchDone), after its
     // answers' deadlines or its quarantine: no soft deadline of its own.
-    const auto hashes = request.PromptPrefixHashes(hit.num_tokens / config_.prefix_granularity);
-    request.Apply(fsm::StartPrefetchEvent{std::move(started->lease),
-                                          std::numeric_limits<std::int64_t>::max(),
-                                          {hashes.begin(), hashes.end()},
-                                          hit.num_tokens,
-                                          std::move(tail)});
+    request.Apply(fsm::StartPrefetchEvent{std::move(started->lease), std::numeric_limits<std::int64_t>::max(),
+                                          hit.num_tokens, std::move(tail)});
 }
 
 void Scheduler::preparePeer(Request& request) {

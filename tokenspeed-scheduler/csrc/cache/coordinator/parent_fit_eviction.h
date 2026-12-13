@@ -60,7 +60,7 @@ struct ParentFitEviction {
 enum class ParentFitStatus {
     // `eviction` holds the walk's victim sets through the first fit.
     kFit,
-    // Parent-fit prerequisites do not hold (untracked group, no cached
+    // Parent-fit prerequisites do not hold (untracked group, no packed
     // non-State entries, or a reclaim in a cached non-State group); run the
     // full candidate walk.
     kIneligible,
@@ -97,7 +97,7 @@ inline ParentFitOutcome PlanParentFitEviction(
 
     std::vector<bool> cached_non_state(groups.size(), false);
     std::vector<std::uint32_t> state_groups;
-    bool any_cached_non_state = false;
+    bool has_packed_entries = false;
     for (std::size_t i = 0; i < groups.size(); ++i) {
         if (store.GroupIsState(i)) {
             state_groups.push_back(static_cast<std::uint32_t>(i));
@@ -111,9 +111,12 @@ inline ParentFitOutcome PlanParentFitEviction(
             return {.status = ParentFitStatus::kIneligible};
         }
         cached_non_state[i] = true;
-        any_cached_non_state = true;
+        has_packed_entries |= pool.Packing(i) > 1;
     }
-    if (!any_cached_non_state) {
+    // With one entry per parent the ordinary lazy walk already visits only
+    // emptying candidates for non-State groups. Building a pool-sized heap
+    // would scan the whole cache even to recover a single page.
+    if (!has_packed_entries) {
         return {.status = ParentFitStatus::kIneligible};
     }
     // EmptiableParents does not filter request_reclaim_locations, and restoring

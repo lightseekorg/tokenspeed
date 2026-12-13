@@ -205,17 +205,20 @@ struct ForwardBatch {
         // Flattens every row's whole block table, which at long contexts
         // costs a plan more than choosing its batch.
         ProfileSpan profile_span{"ForwardBatch::ForwardBatch"};
-        std::stable_partition(ops.begin(), ops.end(),
-                              [](const ForwardOperation& a) { return std::holds_alternative<PrefillOperation>(a); });
         std::size_t prefill_rows = 0;
         std::size_t input_tokens = 0;
-        std::size_t shifted_tokens = 0;
         for (const auto& op : ops) {
             if (const auto* prefill = std::get_if<PrefillOperation>(&op)) {
                 ++prefill_rows;
                 input_tokens += prefill->input_ids.size();
-                shifted_tokens += prefill->input_ids.size();
             }
+        }
+        // stable_partition can move the entire decode suffix through a
+        // temporary buffer even when there are no prefills to bring forward.
+        if (prefill_rows != 0 && prefill_rows != ops.size()) {
+            std::stable_partition(ops.begin(), ops.end(), [](const ForwardOperation& op) {
+                return std::holds_alternative<PrefillOperation>(op);
+            });
         }
         request_ids.reserve(ops.size());
         request_pool_indices.reserve(ops.size());
@@ -224,7 +227,7 @@ struct ForwardBatch {
         input_lengths.reserve(ops.size());
         prefill_lengths.reserve(ops.size());
         input_ids.reserve(input_tokens);
-        shifted_input_ids.reserve(shifted_tokens);
+        shifted_input_ids.reserve(input_tokens);
         extend_prefix_lens.reserve(prefill_rows);
         extend_replay_lens.reserve(prefill_rows);
         state_prefix_cached.reserve(prefill_rows);

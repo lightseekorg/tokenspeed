@@ -71,6 +71,9 @@ TEST(CacheOperationTest, RepeatedTransferWithinOnePlanIsASchedulerBug) {
     second.op_id = 8;
     second.transfers = {CacheTransfer{0, 2, 22}};
     EXPECT_THROW(WriteBackBatch({first, second}), std::runtime_error);
+    second.transfers.front().content_hash = "different";
+    second.transfers.front().page_offset = 1;
+    EXPECT_THROW(WriteBackBatch({first, second}), std::runtime_error);
 
     LoadBackOperation load;
     load.op_id = 9;

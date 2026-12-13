@@ -564,8 +564,11 @@ When the new-prompt phase runs with the option enabled, ranking probes every
 eligible submitted candidate, without a fixed scan window; so does the fill
 of a resident's chunk on the P role, after its admission. This finds
 short work beyond the front of a deep queue, but adds prefix-index lookup
-cost on each such round. Request hashes and keys are reused; cache matches are not
-cached across rounds because publication, eviction and transfers can change them.
+cost on each such round. A per-round heap orders the estimates with submission
+order as the final tie-breaker. Before each selection the bypass policy checks
+the oldest remaining waiter for newly earned priority. Request hashes and keys
+are reused across rounds. Matches are probed again because publication,
+eviction and transfers can change them.
 
 <a id="12-state-groups-two-slots-natural-checkpoints"></a>
 ### 1.2 State groups: two slots, natural checkpoints
@@ -768,9 +771,10 @@ at admission like `promptEndCheckpoint`, is a possible follow-up.
 
 **A finish settles when its last forward has landed.** `forward::Finish`
 (and the P role's `pd::SucceededEvent`) moves a page-holding request to
-`Finishing` and nothing else; after every batch of events,
-`settleFinishedRequests` publishes the frontier of each `Finishing` request
-with no forward in flight (`kFinal`: KV tail and state, unless they are
+`Finishing`. At the end of an event batch that can release a finish or
+a stopped PD transfer, `settleFinishedRequests` walks requests in submission
+order. It publishes the frontier of each `Finishing` request with no forward
+in flight (`kFinal`: KV tail and state, unless they are
 dead, above) and releases its pages (`ReleaseEvent`). This final publication
 advances the owner's `CacheProgress` in place: its hashes and checkpoint
 references remain alive through publication and Host-store pinning, then leave

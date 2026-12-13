@@ -133,6 +133,7 @@ void Scheduler::handleEvent(const cache::StorageTick& event) {
     storage_now_us_ = event.now_us;
     storage_allowed_ = event.allow_storage;
     forward_allowed_ = event.allow_forward;
+    if (!storage_transfers_ && !disk_transfers_) return;
     for (const auto& request : requests_) {
         const auto* prefetch = request->GetIf<fsm::Prefetching>();
         const auto* admission = request->AdmissionResourcesPtr();
@@ -182,6 +183,7 @@ void Scheduler::releaseStorage(Request& request) {
 void Scheduler::prepareStorage(Request& request) {
     if (!storage_transfers_) return;
     const auto& limits = storage_transfers_->Config();
+    const auto grain = config_.prefix_granularity;
     if (auto* state = request.GetIf<fsm::Prefetching>()) {
         if (!state->lease.IssuedBy(*storage_transfers_)) return;
         const std::uint64_t operation = state->lease.OperationId();
@@ -197,7 +199,7 @@ void Scheduler::prepareStorage(Request& request) {
             expireStorage(request);
             return;
         }
-        PromptPrefix prompt{.prefix_hashes = state->hashes,
+        PromptPrefix prompt{.prefix_hashes = request.PromptPrefixHashes(state->max_tokens / grain),
                             .tokens = request.TokenSlice(0, state->max_tokens),
                             .max_tokens = state->max_tokens,
                             .tail = state->tail,
@@ -247,15 +249,13 @@ void Scheduler::prepareStorage(Request& request) {
         spdlog::debug("[L3] rid={} prefetch query skipped: storage unavailable or out of credits", request.Id());
         return;
     }
-    const auto grain = config_.prefix_granularity;
     const auto max_tokens = cacheablePrefixTokens(request);
-    const auto cached_hashes = request.PromptPrefixHashes(max_tokens / grain);
-    std::vector<std::string> hashes(cached_hashes.begin(), cached_hashes.end());
+    std::span<const std::string> hashes;
     std::int32_t bound = max_tokens;
     std::optional<TailPublication> tail;
     const auto setBound = [&request, &hashes, &bound, &tail, grain](std::int32_t value) {
         bound = value;
-        hashes.resize(static_cast<std::size_t>(bound / grain));
+        hashes = request.PromptPrefixHashes(bound / grain);
         tail.reset();
         if (const auto tail_tokens = bound % grain; tail_tokens > 0) {
             const ContentHash prior = hashes.empty() ? ContentHash{} : ContentHash{hashes.back()};
@@ -292,8 +292,10 @@ void Scheduler::prepareStorage(Request& request) {
     std::size_t kept = 0;
     for (std::size_t i = 0; i < keys.size(); ++i) {
         if (storage_transfers_->IsNegative(keys[i])) continue;
-        keys[kept] = keys[i];
-        key_tokens[kept] = key_tokens[i];
+        if (kept != i) {
+            keys[kept] = std::move(keys[i]);
+            key_tokens[kept] = key_tokens[i];
+        }
         ++kept;
     }
     keys.resize(kept);
@@ -307,6 +309,6 @@ void Scheduler::prepareStorage(Request& request) {
                   query_lease.OperationId(), local, bound, kept);
     const auto deadline =
         storage_now_us_ + std::min(limits.wait_timeout_us, std::numeric_limits<std::int64_t>::max() - storage_now_us_);
-    request.Apply(fsm::StartPrefetchEvent{std::move(query_lease), deadline, std::move(hashes), bound, std::move(tail)});
+    request.Apply(fsm::StartPrefetchEvent{std::move(query_lease), deadline, bound, std::move(tail)});
 }
 }  // namespace tokenspeed

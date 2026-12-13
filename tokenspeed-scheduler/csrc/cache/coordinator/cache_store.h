@@ -152,7 +152,7 @@ public:
 
     class GdsPlanningRoundGuard {
     public:
-        explicit GdsPlanningRoundGuard(GdsRankWorker* ranker) noexcept : ranker_{ranker} {
+        explicit GdsPlanningRoundGuard(GdsRankWorker* ranker) : ranker_{ranker} {
             if (ranker_) ranker_->BeginRound();
         }
         ~GdsPlanningRoundGuard() {
@@ -165,7 +165,7 @@ public:
         GdsRankWorker* ranker_{nullptr};
     };
 
-    GdsPlanningRoundGuard BeginGdsPlanningRound() const noexcept { return GdsPlanningRoundGuard{gds_ranker_.get()}; }
+    GdsPlanningRoundGuard BeginGdsPlanningRound() const { return GdsPlanningRoundGuard{gds_ranker_.get()}; }
 
     std::vector<CacheGroup>& Groups() { return groups_; }
     const std::vector<CacheGroup>& Groups() const { return groups_; }

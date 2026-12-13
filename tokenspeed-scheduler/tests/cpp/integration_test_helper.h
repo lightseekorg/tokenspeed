@@ -75,7 +75,8 @@ struct SchedulerTestAccess {
                                                        ExecutionPlan& plan) {
         Request* victim = scheduler.findRequest(request_id);
         Scheduler::PlanBuild build{plan,
-                                   Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = false}};
+                                   Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = false},
+                                   scheduler.PlanCalls()};
         std::vector<WriteBackOperation> write_back_operations;
         const std::optional<ImageShortfall> shortfall = scheduler.retractVictim(*victim, build, write_back_operations);
         if (shortfall) {

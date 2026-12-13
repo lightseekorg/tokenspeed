@@ -332,6 +332,40 @@ TEST(GdsAsyncRankerTest, StaleSnapshotInterceptsPinLostHostCopyAndNewSharedBranc
     EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(cache).empty());
 }
 
+TEST(GdsAsyncRankerTest, KeepsDistinctPageOffsetsWithinLargePrefix) {
+    auto specs = HybridSpecs();
+    specs[0].block_granularity = 1;
+    BlockPool device{4, {1, 1}};
+    auto cache = MakeCoordinator(specs, 65537, device, false, nullptr, nullptr, nullptr, false, false, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.5, 0.01}));
+    auto* worker = CacheCoordinatorTestAccess::Store(cache).GdsRanker();
+    const ContentHash hash{"prefix"};
+    for (const int offset : {0, 65536}) {
+        worker->PushEvent(
+            {.kind = GdsMutationKind::kEntryRegister, .key = {.content_hash = hash, .page_offset = offset}});
+    }
+    EXPECT_EQ(worker->SyncAndSnapshot()->device_indexed_blocks, 2u);
+}
+
+TEST(GdsAsyncRankerTest, ShutdownDrainsSubmittedEpochsAcrossRingWrap) {
+    GdsRankWorker worker({});
+    ContentHash parent;
+    for (std::uint64_t i = 1; i <= 32; ++i) {
+        ContentHash hash{std::to_string(i)};
+        worker.PushEvent({.kind = GdsMutationKind::kBoundaryLink,
+                          .hash = hash,
+                          .parent = parent,
+                          .tokens = static_cast<std::int32_t>(i)});
+        EXPECT_EQ(worker.FlushAsync(), i);
+        parent = hash;
+    }
+    worker.Shutdown();
+    EXPECT_EQ(worker.SnapshotAt(32)->total_boundary_nodes, 32u);
+    EXPECT_EQ(worker.SnapshotAt(31)->total_boundary_nodes, 31u);
+    EXPECT_THROW(worker.SnapshotAt(1), std::out_of_range);
+    EXPECT_THROW(worker.SnapshotAt(33), std::out_of_range);
+}
+
 TEST(GdsAsyncRankerTest, MirroredRanksPinExactEpochDeterministically) {
     const auto specs = HybridSpecs();
     BlockPool dev0{64, {1, 1}}, host0{64, {1, 1}};

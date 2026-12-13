@@ -1161,11 +1161,12 @@ void CacheCoordinator::cacheBlocksForGroup(std::size_t group_index, std::span<Ca
     const bool automatically_streams_to_host =
         stream_device_cache_to_host_ &&
         (store_.Groups()[group_index].Spec().attn_kind == AttnKind::kSlidingWindow || stream_completed_to_host);
-    // Each entry it registers holds the tree node of its hash, which a
-    // publication linked before registering.
-    store_.Groups()[group_index].Index().RegisterFullBlocks(
-        store_.TierPool<Tier>(), blocks, keys, access_epoch, first_logical_block, boundary_kind,
-        Tier == CacheTier::kDevice ? &newly_cached : nullptr, session);
+    // Only the event sink and Host stream consume the list. Otherwise
+    // avoid copying and pinning every new block a second time.
+    const bool collect = Tier == CacheTier::kDevice && (store_.MutationSink() || automatically_streams_to_host);
+    store_.Groups()[group_index].Index().RegisterFullBlocks(store_.TierPool<Tier>(), blocks, keys, access_epoch,
+                                                            first_logical_block, boundary_kind,
+                                                            collect ? &newly_cached : nullptr, session);
     if constexpr (Tier == CacheTier::kHost) {
         return;
     }

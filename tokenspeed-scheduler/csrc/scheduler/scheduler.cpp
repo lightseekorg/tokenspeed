@@ -644,6 +644,12 @@ void Scheduler::markKvEventBoundaryForReconcile(KvEventBoundary* boundary) {
     }
 }
 
+Scheduler::~Scheduler() {
+    // Pending Host stores release boundary holds during member destruction,
+    // after the KV event index is gone. Stop callbacks while it is still live.
+    coordinator_.SetCacheMutationSink(nullptr);
+}
+
 void Scheduler::SetCacheEventSink(std::shared_ptr<CacheEventSink> sink) {
     if (submitted_requests_) {
         throw std::logic_error("install the cache event sink before submitting requests");
@@ -1107,11 +1113,13 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // Store legs precede loads: the runtime fences page reuse behind the
     // stream-ordered stores. Host-only storage ops keep their own completion
     // protocol; their position does not add ordering against Device copies.
+    const bool has_transfers = !write_back_operations.empty() || !built.snapshot_stores.empty() ||
+                               !built.load_backs.empty() || !built.snapshot_restores.empty();
     if (!write_back_operations.empty()) {
-        plan.With(CacheOperation{WriteBackBatch{write_back_operations}});
+        plan.With(CacheOperation{WriteBackBatch{std::move(write_back_operations)}});
     }
     if (!built.snapshot_stores.empty()) {
-        plan.With(CacheOperation{SnapshotStoreBatch{built.snapshot_stores}});
+        plan.With(CacheOperation{SnapshotStoreBatch{std::move(built.snapshot_stores)}});
     }
     // The endpoints this plan's retractions published wait for the runtime's
     // commit, which it acknowledges under one fence for the whole plan.
@@ -1120,10 +1128,10 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         state_commit_fences_.emplace(*plan.state_commit_fence, std::exchange(uncommitted_state_pages_, {}));
     }
     if (!built.load_backs.empty()) {
-        plan.With(CacheOperation{LoadBackBatch{built.load_backs}});
+        plan.With(CacheOperation{LoadBackBatch{std::move(built.load_backs)}});
     }
     if (!built.snapshot_restores.empty()) {
-        plan.With(CacheOperation{SnapshotRestoreBatch{built.snapshot_restores}});
+        plan.With(CacheOperation{SnapshotRestoreBatch{std::move(built.snapshot_restores)}});
     }
     // Landings into Host start before admission (preparePeer), in this plan
     // whether or not it forwards.
@@ -1141,10 +1149,8 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     for (auto& operation : shared_l2_operations) {
         plan.With(CacheOperation{std::move(operation)});
     }
-    trackStalledRounds(num_live_requests,
-                       /*plan_is_empty=*/!builds_work && write_back_operations.empty() &&
-                           built.snapshot_stores.empty() && !has_storage_work && built.load_backs.empty() &&
-                           built.snapshot_restores.empty() && plan.aborts.empty() && !has_shared_l2_work);
+    trackStalledRounds(num_live_requests, /*plan_is_empty=*/!builds_work && !has_transfers && !has_storage_work &&
+                                              plan.aborts.empty() && !has_shared_l2_work);
     // The no-progress abort (docs/design/scheduler.md §1.4, §2), decided on
     // the diagnostic's own count: at the kNoProgressAbortPlans-th consecutive
     // stalled plan, unless lone-request compaction moved or published
@@ -1217,7 +1223,12 @@ void Scheduler::Advance(const ExecutionEvent& event) {
     }
     // Finishing is entered and forwards land only here, so this is the one
     // place a finished request can become settleable.
-    settleFinishedRequests();
+    // Keep publication in request order, but skip the queue walk for
+    // ordinary decode results and unrelated cache completions.
+    if (settlement_pending_) {
+        settleFinishedRequests();
+        settlement_pending_ = false;
+    }
 }
 
 }  // namespace tokenspeed

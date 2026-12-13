@@ -150,7 +150,10 @@ HostCache::HostAllocationBatch HostCache::AcquireHostBlocks(std::span<const std:
                 row_planner.Minimize(block_demands);
                 victims = row_planner.TakeVictims();
                 const TierEvictionPlanner::Stats stats = row_planner.GetStats();
-                batch.stats.group_scans = stats.group_scans;
+                // A failed ordinary walk exhausted every group the retry can
+                // visit, and may have suspended all entries of a pinned group.
+                // Count that group once even if the retry never sees it.
+                batch.stats.group_scans = std::max(whole_planner.GetStats().group_scans, stats.group_scans);
                 batch.stats.block_candidates = stats.block_candidates;
                 batch.stats.parent_candidates = stats.parent_candidates;
             }

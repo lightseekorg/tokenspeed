@@ -20,10 +20,10 @@
 
 #pragma once
 
-#include <atomic>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -87,10 +87,12 @@ public:
     // BeginRound() pins the target epoch to the batch already submitted at the end of the
     // previous round (so NPU forward execution overlaps background ranking).
     // EndRound() submits all mutations accumulated during the round asynchronously.
-    void BeginRound() noexcept;
+    void BeginRound();
     void EndRound() noexcept;
 
-    // Submits pending events asynchronously and returns their assigned commit_epoch.
+    // Submits pending events in order. Only a full queue waits for room.
+    // Submission from EndRound is noexcept. A failed worker reports its
+    // exception at the next BeginRound or snapshot request.
     std::uint64_t FlushAsync() noexcept;
 
     // Submits any pending events and waits until that exact epoch's snapshot is ready.
@@ -103,7 +105,7 @@ public:
     //   flushes pending events and returns the up-to-date snapshot.
     std::shared_ptr<const GdsRankSnapshot> CurrentSnapshot();
 
-    // Deterministic wait for an exact epoch (from the ring buffer or latest if already >= epoch).
+    // Wait for an exact submitted epoch. Expired and future epochs are errors.
     std::shared_ptr<const GdsRankSnapshot> SnapshotAt(std::uint64_t target_epoch);
 
     const GdsRankConfig& Config() const noexcept { return config_; }
@@ -125,7 +127,6 @@ private:
 
     // Main-thread-only event staging and round state (zero lock on PushEvent!).
     std::vector<GdsMutationEvent> pending_events_;
-    std::uint64_t submitted_epoch_{0};
     std::optional<std::uint64_t> round_target_epoch_;
     std::size_t round_depth_{0};
 
@@ -133,12 +134,16 @@ private:
     std::mutex mutex_;
     std::condition_variable worker_cv_;
     std::condition_variable ready_cv_;
-    std::deque<PendingBatch> queue_;
-    bool stop_{false};
-    std::uint64_t completed_epoch_{0};
-    std::shared_ptr<const GdsRankSnapshot> latest_snapshot_;
+    // Keep at most one snapshot window of work in flight, including the
+    // batch being ranked. Only the scheduler submits, only the worker
+    // completes. The mutex publishes both counters and their ring slots.
     static constexpr std::size_t kRingSize = 8;
-    std::deque<std::shared_ptr<const GdsRankSnapshot>> snapshot_ring_;
+    std::array<PendingBatch, kRingSize> queue_;
+    std::array<std::shared_ptr<const GdsRankSnapshot>, kRingSize> snapshot_ring_;
+    std::uint64_t submitted_epoch_{0};
+    std::uint64_t completed_epoch_{0};
+    std::exception_ptr failure_;
+    bool stop_{false};
 
     std::unique_ptr<MirrorState> mirror_;
     std::thread worker_;

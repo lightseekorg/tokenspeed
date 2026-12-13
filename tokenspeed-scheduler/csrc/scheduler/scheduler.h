@@ -119,6 +119,7 @@ class Scheduler {
 public:
     explicit Scheduler(SchedulerConfig config);
     Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy);
+    ~Scheduler();
 
     // The stall diagnostic (docs/design/scheduler.md §2): consecutive plans
     // built empty with nothing in flight before the first warning, which
@@ -781,7 +782,8 @@ private:
     // sees this struct -- it receives build.plan and an AdmissionFeedback --
     // so batch and budget accounting stay behind pushOperation.
     struct PlanBuild {
-        PlanBuild(ExecutionPlan& output_plan, PlanOptions plan_options) : plan{output_plan}, options{plan_options} {}
+        PlanBuild(ExecutionPlan& output_plan, PlanOptions plan_options, std::int64_t plan_number)
+            : plan{output_plan}, options{plan_options}, number{plan_number} {}
 
         ExecutionPlan& plan;
         PlanOptions options;
@@ -797,23 +799,20 @@ private:
         // moves through while the phases run (a prompt completed by the
         // prefill phase is PrefillDone by the time the decode phase walks
         // the same candidates -- its first decode is next round's work).
-        std::unordered_set<const Request*> scheduled;
+        const std::int64_t number;
         std::int32_t token_budget{0};
         std::int32_t kv_page_budget{0};
         // Budget the decode batch must leave untouched for a pending local
         // prefill that cannot advance in smaller chunks (MinPrefillChunkTokens;
         // fused mixed mode only).
         std::int32_t pending_prefill_reserve{0};
-        // The requests whose prefill chunk this round runs. Unlike
-        // `scheduled`, a forced retraction victim sitting the round out is
-        // not among them.
-        std::unordered_set<const Request*> prefilled;
         bool pushed_prefill{false};
         bool pushed_decode{false};
         bool Full(std::int32_t max_batch_size) const {
             return token_budget <= 0 || operations.size() == static_cast<std::size_t>(max_batch_size);
         }
-        bool Scheduled(const Request& request) const { return scheduled.contains(&request); }
+        void MarkScheduled(Request& request) const { request.MarkScheduled(number); }
+        bool Scheduled(const Request& request) const { return request.ScheduledIn(number); }
         // No prefill made progress this round: nothing new was admitted and
         // no resident prefill advanced a chunk. Decode steps do not count --
         // they release no capacity, so a round of pure decode leaves a
@@ -826,7 +825,7 @@ private:
     // slot, so it bypasses this (but still marks the request scheduled).
     template <typename Operation>
     void pushOperation(PlanBuild& build, Request& request, Operation operation) {
-        build.scheduled.insert(&request);
+        build.MarkScheduled(request);
         // The D role budgets prompt tokens only: its prefills are the peer's
         // work (they ride plan.remote_prefill and never reach here), so its
         // decode steps run against no chunk budget.
@@ -839,7 +838,7 @@ private:
                     static_cast<std::int32_t>((end + config_.prefix_granularity - 1) / config_.prefix_granularity);
             }
             build.pushed_prefill = true;
-            build.prefilled.insert(&request);
+            if (config_.max_consecutive_prefill_rounds > 0) request.ResetPrefillDeferred();
         } else if (config_.role != Role::kD) {
             build.token_budget -= operation.input_length;
         }
@@ -894,7 +893,9 @@ private:
     // output first (they resume a generation a client is reading), then
     // oldest retraction epoch. Derived from the states themselves, so a
     // request that finishes or aborts while retracted simply stops qualifying.
-    static std::vector<Request*> rankedReadmissions(std::span<Request* const> candidates);
+    static constexpr std::size_t kMaxRestoreAttemptsPerRound = 4;
+    using Readmissions = std::array<Request*, kMaxRestoreAttemptsPerRound>;
+    Readmissions rankedReadmissions(std::span<Request* const> candidates) const;
     // Allocates fresh Device pages for the whole image plus the reserve the
     // resumed state needs, issues the restore op beside the batch and moves
     // the request to Restoring. False when it does not fit (feedback says
@@ -1072,6 +1073,7 @@ private:
     // when none): kept out of every batch until it is quiescent, then
     // retracted.
     std::int64_t plan_calls_{0};
+    bool settlement_pending_{false};
     std::string forced_victim_id_;
 
     // prefill_decode_interval: reset by a prefill round, counted down by a

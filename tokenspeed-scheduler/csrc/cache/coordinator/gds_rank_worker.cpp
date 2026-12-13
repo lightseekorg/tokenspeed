@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -45,15 +46,15 @@ constexpr std::uint8_t kBitHostDemoted = 1u << 5;
 
 struct PackedBlockKey {
     std::uint32_t bnode_id{0};
-    std::uint16_t group_id{0};
-    std::uint16_t page_offset{0};
+    std::uint32_t group_id{0};
+    std::int32_t page_offset{0};
     bool operator==(const PackedBlockKey&) const = default;
 };
 
 struct PackedBlockKeyHash {
     std::size_t operator()(const PackedBlockKey& k) const noexcept {
-        std::uint64_t v = (static_cast<std::uint64_t>(k.bnode_id) << 32) |
-                          (static_cast<std::uint64_t>(k.group_id) << 16) | static_cast<std::uint64_t>(k.page_offset);
+        std::uint64_t v = (static_cast<std::uint64_t>(k.bnode_id) << 32) | static_cast<std::uint32_t>(k.page_offset);
+        v ^= static_cast<std::uint64_t>(k.group_id) * 0x9e3779b97f4a7c15ULL;
         v ^= v >> 33;
         v *= 0xff51afd7ed558ccdULL;
         v ^= v >> 33;
@@ -195,8 +196,7 @@ struct GdsRankWorker::MirrorState {
     }
 
     std::uint8_t blockMask(std::uint32_t bnode_id, std::uint32_t group_id, std::int32_t page_offset) const noexcept {
-        const auto it = block_flags.find(
-            PackedBlockKey{bnode_id, static_cast<std::uint16_t>(group_id), static_cast<std::uint16_t>(page_offset)});
+        const auto it = block_flags.find(PackedBlockKey{bnode_id, group_id, page_offset});
         return it == block_flags.end() ? 0u : it->second;
     }
 
@@ -262,13 +262,15 @@ struct GdsRankWorker::MirrorState {
             node.tail_tokens = tail_tokens;
         }
         if (new_parent != old_parent && new_parent != id) {
-            // Prevent accidental cycle if out-of-order.
+            // A leaf cannot be an ancestor of its new parent. Only a
+            // reparented subtree needs a cycle check, even on long chains.
             bool creates_cycle = false;
-            for (std::uint32_t p = new_parent, steps = 0; p != kInvalidId && steps < 65536;
-                 p = bnodes[p].parent_id, ++steps) {
-                if (p == id) {
-                    creates_cycle = true;
-                    break;
+            if (node.child_count != 0) {
+                for (std::uint32_t p = new_parent; p != kInvalidId; p = bnodes[p].parent_id) {
+                    if (p == id) {
+                        creates_cycle = true;
+                        break;
+                    }
                 }
             }
             if (!creates_cycle) {
@@ -387,7 +389,7 @@ struct GdsRankWorker::MirrorState {
         const std::uint32_t g = key.group_id;
         if (g >= cfg.num_groups) return;
         const std::uint32_t bnode_id = findOrCreateBNode(key.content_hash);
-        const PackedBlockKey pk{bnode_id, static_cast<std::uint16_t>(g), static_cast<std::uint16_t>(key.page_offset)};
+        const PackedBlockKey pk{bnode_id, g, key.page_offset};
         auto it = block_flags.find(pk);
         const std::uint8_t old_mask = it == block_flags.end() ? 0u : it->second;
         const std::uint8_t new_mask = static_cast<std::uint8_t>((old_mask | set_bits) & ~clear_bits);
@@ -632,8 +634,7 @@ struct GdsRankWorker::MirrorState {
 
 GdsRankWorker::GdsRankWorker(GdsRankConfig config)
     : config_{std::move(config)}, mirror_{std::make_unique<MirrorState>(config_)} {
-    latest_snapshot_ = std::make_shared<GdsRankSnapshot>();
-    snapshot_ring_.push_back(latest_snapshot_);
+    snapshot_ring_[0] = std::make_shared<GdsRankSnapshot>();
     worker_ = std::thread([this] { workerLoop(); });
 }
 
@@ -654,11 +655,13 @@ void GdsRankWorker::Shutdown() noexcept {
     }
 }
 
-void GdsRankWorker::BeginRound() noexcept {
-    if (round_depth_++ == 0) {
-        // Pin to the deterministic epoch submitted at the end of the previous round.
+void GdsRankWorker::BeginRound() {
+    if (round_depth_ == 0) {
+        std::lock_guard lock(mutex_);
+        if (failure_) std::rethrow_exception(failure_);
         round_target_epoch_ = submitted_epoch_;
     }
+    ++round_depth_;
 }
 
 void GdsRankWorker::EndRound() noexcept {
@@ -673,14 +676,14 @@ std::uint64_t GdsRankWorker::FlushAsync() noexcept {
     if (pending_events_.empty()) {
         return submitted_epoch_;
     }
+    std::unique_lock lock(mutex_);
+    ready_cv_.wait(lock, [&] { return submitted_epoch_ - completed_epoch_ < kRingSize || failure_; });
+    if (failure_) return submitted_epoch_;
     const std::uint64_t epoch = ++submitted_epoch_;
-    PendingBatch batch;
+    PendingBatch& batch = queue_[epoch % kRingSize];
     batch.epoch = epoch;
     batch.events.swap(pending_events_);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        queue_.push_back(std::move(batch));
-    }
+    lock.unlock();
     worker_cv_.notify_one();
     return epoch;
 }
@@ -702,40 +705,43 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::CurrentSnapshot() {
 
 std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::SnapshotAt(std::uint64_t target_epoch) {
     std::unique_lock<std::mutex> lock(mutex_);
-    ready_cv_.wait(lock, [&] { return completed_epoch_ >= target_epoch || stop_; });
-    // Search ring buffer for exact target_epoch (guarantees TP8 determinism even if newer
-    // batches have since completed).
-    for (auto it = snapshot_ring_.rbegin(); it != snapshot_ring_.rend(); ++it) {
-        if ((*it)->epoch == target_epoch) {
-            return *it;
-        }
+    if (target_epoch > submitted_epoch_) {
+        throw std::out_of_range("GDS snapshot epoch has not been submitted");
     }
-    return latest_snapshot_;
+    ready_cv_.wait(lock, [&] { return completed_epoch_ >= target_epoch || failure_; });
+    if (failure_) std::rethrow_exception(failure_);
+    const auto& snapshot = snapshot_ring_[target_epoch % kRingSize];
+    if (snapshot->epoch != target_epoch) {
+        throw std::out_of_range("GDS snapshot epoch has expired");
+    }
+    return snapshot;
 }
 
-void GdsRankWorker::workerLoop() {
+void GdsRankWorker::workerLoop() try {
     for (;;) {
         PendingBatch batch;
         {
-            std::unique_lock<std::mutex> lock(mutex_);
-            worker_cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
-            if (stop_ && queue_.empty()) return;
-            batch = std::move(queue_.front());
-            queue_.pop_front();
+            std::unique_lock lock(mutex_);
+            worker_cv_.wait(lock, [&] { return stop_ || completed_epoch_ < submitted_epoch_; });
+            if (completed_epoch_ == submitted_epoch_) return;
+            std::swap(batch, queue_[(completed_epoch_ + 1) % kRingSize]);
         }
         applyBatch(batch);
         auto snap = buildSnapshot(batch.epoch);
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             completed_epoch_ = batch.epoch;
-            latest_snapshot_ = snap;
-            snapshot_ring_.push_back(std::move(snap));
-            while (snapshot_ring_.size() > kRingSize) {
-                snapshot_ring_.pop_front();
-            }
+            // Release the displaced snapshot outside the critical section.
+            snapshot_ring_[batch.epoch % kRingSize].swap(snap);
         }
         ready_cv_.notify_all();
     }
+} catch (...) {
+    {
+        std::lock_guard lock(mutex_);
+        failure_ = std::current_exception();
+    }
+    ready_cv_.notify_all();
 }
 
 void GdsRankWorker::applyBatch(const PendingBatch& batch) {
@@ -1669,7 +1675,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
             snap->host_clean.push_back(GdsHostCleanCandidate{
                 .hash = n.hash,
                 .group_id = g,
-                .page_offset = static_cast<std::int32_t>(pk.page_offset),
+                .page_offset = pk.page_offset,
                 .rank = cost * users * packing,
                 .depth_tokens = n.boundary_tokens,
             });

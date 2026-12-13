@@ -121,8 +121,7 @@ void Scheduler::prepareDisk(Request& request) {
     }
     const auto grain = config_.prefix_granularity;
     const auto max_tokens = cacheablePrefixTokens(request);
-    const auto cached_hashes = request.PromptPrefixHashes(max_tokens / grain);
-    std::vector<std::string> hashes(cached_hashes.begin(), cached_hashes.end());
+    const auto hashes = request.PromptPrefixHashes(max_tokens / grain);
     std::optional<TailPublication> tail;
     if (const auto tail_tokens = max_tokens % grain; tail_tokens > 0) {
         const ContentHash prior = hashes.empty() ? ContentHash{} : ContentHash{hashes.back()};
@@ -157,8 +156,7 @@ void Scheduler::prepareDisk(Request& request) {
                   started.lease.OperationId(), local, max_tokens);
     const auto deadline =
         storage_now_us_ + std::min(limits.wait_timeout_us, std::numeric_limits<std::int64_t>::max() - storage_now_us_);
-    request.Apply(
-        fsm::StartPrefetchEvent{std::move(started.lease), deadline, std::move(hashes), max_tokens, std::move(tail)});
+    request.Apply(fsm::StartPrefetchEvent{std::move(started.lease), deadline, max_tokens, std::move(tail)});
 }
 
 }  // namespace tokenspeed
