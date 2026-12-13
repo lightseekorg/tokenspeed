@@ -204,7 +204,7 @@ def _decode_routes(rows: int, top_k: int, global_experts: int, seed: int):
     return ids, weights
 
 
-def _sort(ids, weights, experts, start, deterministic, single_chunk, route_rank):
+def _decode_sort(ids, weights, experts, start, deterministic, single_chunk, route_rank):
     return moe_sorting.gluon_moe_sorting(
         ids,
         weights,
@@ -236,10 +236,10 @@ def test_single_chunk_sort_matches_the_chunked_sort_and_records_slots(
 ) -> None:
     ids, weights = _decode_routes(rows, TOP_K, 256, rows)
     rank = torch.full((rows * TOP_K,), 7, device="cuda", dtype=torch.int32)
-    ids1, weights1, blocks1, valid1, _ = _sort(
+    ids1, weights1, blocks1, valid1, _ = _decode_sort(
         ids, weights, experts, start, deterministic, True, rank
     )
-    ids0, weights0, blocks0, valid0, _ = _sort(
+    ids0, weights0, blocks0, valid0, _ = _decode_sort(
         ids, weights, experts, start, deterministic, False, None
     )
 
@@ -288,7 +288,9 @@ def test_sorted_scale_quantize_writes_the_quantize_and_gather_bytes(
     x[0, :64] = 0  # an all-zero scale group
     ids, weights = _decode_routes(rows, top_k, global_experts, rows + 1)
     rank = torch.empty((rows * top_k,), device="cuda", dtype=torch.int32)
-    sorted_ids, _, _, valid, _ = _sort(ids, weights, experts, start, True, True, rank)
+    sorted_ids, _, _, valid, _ = _decode_sort(
+        ids, weights, experts, start, True, True, rank
+    )
     out = torch.full((rows, hidden), 7.0, device="cuda", dtype=torch.bfloat16)
 
     codes, scales = quantize_mxfp4_sorted_scale(
@@ -322,7 +324,9 @@ def test_decode_sort_and_sorted_scale_quantize_reuse_their_compilations() -> Non
     def run(rows: int, zero_out: bool) -> None:
         ids, weights = _decode_routes(rows, 6, 384, rows)
         rank = torch.empty((rows * 6,), device="cuda", dtype=torch.int32)
-        sorted_ids, _, _, valid, _ = _sort(ids, weights, 384, 0, False, True, rank)
+        sorted_ids, _, _, valid, _ = _decode_sort(
+            ids, weights, 384, 0, False, True, rank
+        )
         quantize_mxfp4_sorted_scale(
             x[:rows], rank, sorted_ids, valid, 6, out[:rows] if zero_out else None
         )

@@ -1805,6 +1805,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         use_mega_moe = mega_moe
         owns_ep_communication = mega_moe
         use_gluon_petit = False
+        shared_experts = None
 
         def __init__(self):
             # Whether each staging-buffer request came during graph capture.
@@ -2183,6 +2184,7 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
         routed_fp8_input_buffers = False
         owns_ep_communication = False
         use_gluon_petit = False
+        shared_experts = None
 
         def mega_moe_staging_buffers(self, num_tokens):
             return None
