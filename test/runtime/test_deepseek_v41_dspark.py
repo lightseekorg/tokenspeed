@@ -353,7 +353,7 @@ def _window_backend(positions, cache, history, block, rows_per_page):
         cache,
         history,
         block,
-        _WindowSelection(page, row, indices),
+        _WindowSelection(page, row, indices, False),
         request_indices,
     )
 
@@ -410,6 +410,7 @@ def test_window_workspace_refuses_deferred_norm_off_the_fused_path():
             torch.zeros_like(history),
             torch.zeros_like(history),
             torch.full((2, 4), -1, dtype=torch.int32),
+            False,
         ),
         torch.zeros(2, dtype=torch.int64),
     )

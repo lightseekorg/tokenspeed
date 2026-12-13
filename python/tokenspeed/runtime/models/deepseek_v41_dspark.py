@@ -99,7 +99,7 @@ class _WindowSelection:
     row: torch.Tensor
     indices: torch.Tensor
     # On gfx950 the workspace attention rotates the query and the output.
-    rotates_query: bool = False
+    rotates_query: bool
 
 
 def _write_window_rows(
@@ -243,7 +243,13 @@ class _WindowAttention:
             raise ValueError(
                 "Fused DSpark attention requires decode with its RoPE table"
             )
-        if query_rope_cache is not None and fused_decode_groups is None:
+        if (
+            query_rope_cache is not None
+            and fused_decode_groups is None
+            and q.is_cuda
+            and q.shape[-1] == 512
+            and q.dtype == torch.bfloat16
+        ):
             # The layer deferred the query's RoPE (rotates_decode_query): one
             # kernel rotates q, attends and rotates the output back.
             kv = self._workspace(
@@ -619,7 +625,12 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         )
         # gfx950's workspace attention rotates q and the output itself.
         selection = _WindowSelection(
-            page, row, indices, bonus_token_ids.is_cuda and current_platform().is_cdna4
+            page,
+            row,
+            indices,
+            bonus_token_ids.is_cuda
+            and current_platform().is_cdna4
+            and self.attention_params["head_dim"] == 512,
         )
         gate_rows = None
         if self.random_decode_gate:
