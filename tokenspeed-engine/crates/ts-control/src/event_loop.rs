@@ -819,7 +819,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     dp_idle: bool,
     /// Without L3, the forward permission the scheduler last received; it
     /// starts allowed. With L3 every round's tick carries it.
-    forward_allowed: bool,
+    last_forward_allowed: bool,
     /// A collective NCCL release may have discarded projection workspaces and graphs.
     collective_resume_pending: bool,
     /// Last load report on the output wire, including idle heartbeats.
@@ -953,7 +953,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             epd_gate,
             pending_rooms: PendingRooms::default(),
             dp_idle: true,
-            forward_allowed: true,
+            last_forward_allowed: true,
             collective_resume_pending: false,
             last_load_report: None,
             reported_load: None,
@@ -1253,38 +1253,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.data_plane.finish_memory_resume()?;
             self.collective_resume_pending = false;
         }
-        let forward_allowed = memory_resident
-            && !self.controls.forward_blocked()
-            && self.cache_clear_started.is_none();
+        let forward_allowed = self.forward_allowed(memory_resident);
 
-        // The storage tick and the cache-op acknowledgments advance at the
-        // head of the round, so this round's plan sees them.
-        let storage = self.storage_round(&storage_reports, forward_allowed)?;
-        let mut ready = if self.cache_ops.open() > 0 {
-            let polled = self.data_plane.poll_cache_events()?;
-            self.cache_ops
-                .acknowledged(polled, &mut self.ranks.mesh, &self.ranks.replica)?
-        } else {
-            Vec::new()
-        };
-        // A shared L2 pool's finished writes are acknowledgments too: polled
-        // in every round, frozen or not.
-        if let Some(shared_l2) = self.shared_l2.as_mut() {
-            ready.extend(shared_l2.poll_writes()?);
-        }
-        if storage.tick.is_some() || storage.disk_degraded || !ready.is_empty() {
-            if !ready.is_empty() {
-                tracing::debug!(
-                    ?ready,
-                    open = self.cache_ops.open(),
-                    "cache ops acknowledged"
-                );
-            }
-            self.scheduler
-                .advance_head(&storage, &ready)
-                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        }
-        self.record_storage_metrics()?;
+        busy |= self.advance_head_feedback(&storage_reports, forward_allowed)?;
 
         let mut events = Vec::new();
         if !forward_allowed {
@@ -1374,41 +1345,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             )?;
             self.poll_transfers(&mut events, &mut outputs, &mut released)?;
         }
-        // The forward-result feedback point: everything committed this round
-        // reaches the scheduler before the next round plans.
-        if !events.is_empty() {
-            // An ended request's transfer stops; its pages wait for that
-            // (PdEvent::Stopped) unless it succeeds first.
-            if let Some(transfer) = self.transfer.as_mut() {
-                for event in &events {
-                    if event.kind == ForwardEventKind::Abort {
-                        transfer.cancel(&event.request_id);
-                    }
-                }
-            }
-            self.scheduler
-                .advance(&events)
-                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        }
-        // One drain per round, after its last scheduler mutation.
-        if self.config.kv_events {
-            let drained = self.scheduler.drain_kv_events();
-            if let Some(publisher) = &self.kv_events {
-                publisher.publish(drained);
-            }
-        }
-        // A storage operation's outcome is an acknowledgment too.
-        busy |= !ready.is_empty()
-            || !storage.done.is_empty()
-            || !storage.disk_done.is_empty()
-            || !events.is_empty()
-            || !outputs.is_empty()
-            || !released.is_empty();
-        if !released.is_empty() {
-            let retirement_id = self.issue_replay_retirement();
-            self.data_plane.release(&released, retirement_id)?;
-        }
-        self.send_outputs_and_load(outputs);
+        busy |= self.advance_tail_feedback(&mut events)?;
+        busy |= self.publish_progress(&mut outputs, &mut released)?;
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(release_pending, nccl_release_pending)?;
         let replies = self.controls.take_replies();
@@ -1423,6 +1361,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(stop)
     }
 
+    fn forward_allowed(&self, memory_resident: bool) -> bool {
+        memory_resident && !self.controls.forward_blocked() && self.cache_clear_started.is_none()
+    }
+
     fn process_inputs(
         &mut self,
         messages: Vec<EngineRequest>,
@@ -1435,6 +1377,84 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.promote_embeddings(decisions, outputs, released)?;
         self.drain_grammar_queue(outputs, released)?;
         self.drain_staged(outputs, released)
+    }
+
+    fn advance_head_feedback(
+        &mut self,
+        storage_reports: &[Vec<u8>],
+        forward_allowed: bool,
+    ) -> Result<bool, LoopError> {
+        // The storage tick and the cache-op acknowledgments advance at the
+        // head of the round, so this round's plan sees them.
+        let storage = self.storage_round(storage_reports, forward_allowed)?;
+        let mut ready = if self.cache_ops.open() > 0 {
+            let polled = self.data_plane.poll_cache_events()?;
+            self.cache_ops
+                .acknowledged(polled, &mut self.ranks.mesh, &self.ranks.replica)?
+        } else {
+            Vec::new()
+        };
+        // A shared L2 pool's finished writes are acknowledgments too: polled
+        // in every round, frozen or not.
+        if let Some(shared_l2) = self.shared_l2.as_mut() {
+            ready.extend(shared_l2.poll_writes()?);
+        }
+        if storage.tick.is_some() || storage.disk_degraded || !ready.is_empty() {
+            if !ready.is_empty() {
+                tracing::debug!(
+                    ?ready,
+                    open = self.cache_ops.open(),
+                    "cache ops acknowledged"
+                );
+            }
+            self.scheduler
+                .advance_head(&storage, &ready)
+                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        }
+        self.record_storage_metrics()?;
+        Ok(!ready.is_empty() || !storage.done.is_empty() || !storage.disk_done.is_empty())
+    }
+
+    fn advance_tail_feedback(&mut self, events: &mut Vec<ForwardEvent>) -> Result<bool, LoopError> {
+        if events.is_empty() {
+            return Ok(false);
+        }
+        // An ended request's transfer stops; its pages wait for that
+        // (PdEvent::Stopped) unless it succeeds first.
+        if let Some(transfer) = self.transfer.as_mut() {
+            for event in events.iter() {
+                if event.kind == ForwardEventKind::Abort {
+                    transfer.cancel(&event.request_id);
+                }
+            }
+        }
+        self.scheduler
+            .advance(events)
+            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        events.clear();
+        Ok(true)
+    }
+
+    fn publish_progress(
+        &mut self,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<bool, LoopError> {
+        let changed = !outputs.is_empty() || !released.is_empty();
+        // One drain per publication boundary, after the last scheduler mutation.
+        if self.config.kv_events {
+            let drained = self.scheduler.drain_kv_events();
+            if let Some(publisher) = &self.kv_events {
+                publisher.publish(drained);
+            }
+        }
+        if !released.is_empty() {
+            let retirement_id = self.issue_replay_retirement();
+            self.data_plane.release(released, retirement_id)?;
+            released.clear();
+        }
+        self.send_outputs_and_load(std::mem::take(outputs));
+        Ok(changed)
     }
 
     fn send_outputs_and_load(&mut self, outputs: Vec<StreamedOutput>) {
@@ -1941,10 +1961,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let _span = profile::span("DiskTier::agree");
             return Ok(disk.agree(storage_reports, allowed, allowed)?);
         }
-        if allowed == self.forward_allowed {
+        if allowed == self.last_forward_allowed {
             return Ok(StorageRound::default());
         }
-        self.forward_allowed = allowed;
+        self.last_forward_allowed = allowed;
         Ok(StorageRound {
             tick: Some(StorageTickView {
                 now_us: 0,
