@@ -132,6 +132,33 @@ def test_fused_advance_compiles_once_across_batch_shapes():
             run(batch, num_extends)
 
 
+@pytest.mark.skipif(_DEVICE != "cuda", reason="the Triton kernel's binaries")
+def test_fused_advance_compiles_once_across_length_offsets():
+    """The accepted lengths are a slice of the sampler's packed outputs, at an
+    offset that follows the server's buffer sizes; none may key a new
+    binary."""
+    from tokenspeed_kernel.ops.metadata.accepted_frontier import (
+        _advance_accepted_frontier_kernel,
+    )
+    from utils import assert_no_triton_compile
+
+    pool = 512
+
+    def run(offset):
+        slots, inputs, accepts, valid = _batch(9, 2, pool, 1, seed=offset)
+        packed = torch.zeros(offset + 9, dtype=torch.int32, device=_DEVICE)
+        packed[offset:] = accepts
+        expected = valid.clone()
+        torch_advance_accepted_frontier(slots, inputs, accepts, expected, 2, pool - 1)
+        advance_accepted_frontier(slots, inputs, packed[offset:], valid, 2, pool - 1)
+        assert torch.equal(valid, expected)
+
+    run(0)
+    with assert_no_triton_compile(_advance_accepted_frontier_kernel):
+        for offset in (1, 2, 3, 5):
+            run(offset)
+
+
 def test_advance_runs_on_cpu_tensors_as_tensor_ops():
     """CPU takes the tensor path."""
     pool = 16

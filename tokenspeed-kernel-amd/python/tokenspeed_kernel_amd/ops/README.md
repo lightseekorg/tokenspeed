@@ -889,6 +889,10 @@ projection.
 - Split-K launches need zeroed int32 arrival counters
   (`gluon_mm_fp8_blockscale_decode_num_counters_gfx950`) and leave them
   zeroed (`splitk.py` protocol), so they are HIP-graph safe.
+- One binary per M bucket and activation form. Short extends, mixed batches
+  and draft steps reach buckets startup does not, so under kernel warmup the
+  block-scale dispatch compiles every bucket a weight takes
+  (`warm_gluon_mm_fp8_blockscale_decode_gfx950`).
 - Through `mm(quant="mxfp8", block_size=[128, 128])`, the registered
   `gluon_mm_fp8_blockscale_gfx950` declares the `a16_activations` feature
   (as the per-channel FP8 GEMV does): `mm` passes BF16 activations through
@@ -1800,8 +1804,16 @@ takes it from 32 rows (`_DECODE_CORE_MIN_ROWS`), where it replaced the
 64-key-tile core; below that it keeps the 32-key-tile dense core, whose
 split schedule Kimi-K3.1's projected decode repeats bit for bit. The
 projected decode of any other value shape takes it from 8 rows
-(`_PROJECTED_DECODE_CORE_MIN_ROWS`). Decodes that return an LSE (KVP
-partials, whose bits the DCP records repeat) keep the dense core.
+(`_PROJECTED_DECODE_CORE_MIN_ROWS`). Token-major decodes that return an LSE
+(KVP partials) keep the dense core. The KVP records launcher takes it from
+32 rows (`_RECORDS_DECODE_CORE_MIN_ROWS`) where the row kernel does not:
+over the rank-major query gather (`Q_LOCAL_HEADS`), every split writes a DCP
+record, a row splits only as far as its live tiles fill
+`_records_decode_core_split_tiles` each (so a one-split row's record is
+final), and the records reduction merges the rest. On MI355X with a rank's
+share of a 2048-key selection live it takes 30 us against the dense core's
+36 at 32 rows of 64 heads (GLM-5.3 KVP4) and 30 against 48 at 96 rows;
+below 32 rows its few 32-head programs lose to the dense core.
 
 #### Contract
 
@@ -2139,7 +2151,9 @@ The persistent radix kernel for long homogeneous rows takes its group count
 per row and its row-metadata alignment at run time. Startup warmup
 (`warm_variants`) compiles the scorer tiles, the sampled kernel when the top-k
 allows it and every one-workgroup prefill plan at both residencies, and the
-persistent kernel, so serving batches compile none of them.
+persistent kernel, so serving batches compile none of them. The logical top-k
+(`gluon_dsa_logical_topk_gfx950`) takes the same `warm_variants`; KPool
+prefill selection passes it under kernel warmup.
 
 ### gfx950 DCP candidate merge
 
@@ -3418,7 +3432,9 @@ use 32-row state panels, other cases 16-row panels. Up to six tokens per
 request and two value splits, eight waves split each panel's value rows while
 every program still has a CU, otherwise four. Programs with at most two value
 splits stage up to 16 accepted records in LDS once and replay each panel from
-there.
+there. These choices follow the request count, which a mixed batch's decode
+rows take unpadded, so under kernel warmup (`warm_variants`) one verify
+compiles the plan of every request count.
 gfx1250 walks one 16-, 32-, or 64-row panel for a value split, or two 64-row
 panels for a whole head. Its split programs prefetch the gate inputs for
 dense windows and reload them if the packed token boundaries differ. Both

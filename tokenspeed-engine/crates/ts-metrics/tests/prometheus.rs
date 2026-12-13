@@ -1015,15 +1015,25 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
         },
     );
     engine.peer.increment("landed_tokens", 8);
-    engine.peer.holder_event("read_released");
     engine.peer.decision("lookup_miss");
+    engine
+        .peer
+        .unreused_tokens("landing_ready_hold_expired", 64);
     let completed = engine.peer.queue_read("a".into(), 0, 64);
+    let completed_rank1 = engine.peer.queue_read("a".into(), 1, 32);
     let cancelled = engine.peer.queue_read("a".into(), 0, 128);
     completed.finish(
         std::time::Instant::now(),
         std::time::Duration::from_millis(200),
         16,
         8,
+        true,
+    );
+    completed_rank1.finish(
+        std::time::Instant::now(),
+        std::time::Duration::from_millis(100),
+        0,
+        0,
         true,
     );
     drop(cancelled);
@@ -1037,34 +1047,35 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
     );
     engine.peer.usage(Some(10), 14, "used");
     engine.peer.usage(None, 5, "used");
-    engine.peer.usage(Some(8), 0, "lookup_miss");
+    engine.peer.usage(Some(8), 0, "missed");
     let Some(text) = render(&directory) else {
         return;
     };
-    for (metric, label) in [
-        (
-            "tokenspeed:peer_holder_events_total{",
-            r#"outcome="read_released""#,
-        ),
-        (
-            "tokenspeed:peer_decisions_total{",
-            r#"reason="lookup_miss""#,
-        ),
-    ] {
-        assert!(text.lines().any(|line| line.starts_with(metric)
-            && line.contains(label)
-            && line.ends_with(" 1.0")));
-    }
-    for (tier, expected) in [("host", 16.0), ("disk", 8.0), ("device", 40.0)] {
-        let line = text
+    assert!(text.lines().any(|line| {
+        line.starts_with("tokenspeed:peer_decisions_total{")
+            && line.contains(r#"reason="lookup_miss""#)
+            && line.ends_with(" 1.0")
+    }));
+    assert!(!text.contains("tokenspeed:peer_holder_events_total"));
+    assert!(!text.contains("tokenspeed:peer_read_bytes_total"));
+    assert!(text.lines().any(|line| {
+        line.starts_with("tokenspeed:peer_unreused_tokens_total{")
+            && line.contains(r#"reason="landing_ready_hold_expired""#)
+            && line.ends_with(" 64.0")
+    }));
+    for (tier, expected) in [("host", 16.0), ("disk", 8.0), ("device", 72.0)] {
+        let lines: Vec<_> = text
             .lines()
-            .find(|line| {
+            .filter(|line| {
                 line.starts_with("tokenspeed:peer_read_source_bytes_total{")
                     && line.contains(&format!("source_tier=\"{tier}\""))
             })
-            .unwrap();
+            .collect();
+        assert_eq!(lines.len(), 1, "source_bytes must aggregate across members");
+        assert!(!lines[0].contains("member="));
         assert_eq!(
-            line.split_whitespace()
+            lines[0]
+                .split_whitespace()
                 .nth(1)
                 .unwrap()
                 .parse::<f64>()
@@ -1072,13 +1083,27 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
             expected
         );
     }
+    let read_ok_lines: Vec<_> = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("tokenspeed:peer_shard_seconds_count{")
+                && line.contains(r#"stage="read""#)
+                && line.contains(r#"outcome="ok""#)
+        })
+        .collect();
+    assert_eq!(
+        read_ok_lines.len(),
+        1,
+        "peer_shard_seconds must aggregate across members"
+    );
+    assert!(!read_ok_lines[0].contains("member="));
+    assert!(read_ok_lines[0].ends_with(" 2.0"));
     for (name, outcome, expected) in [
         ("peer_estimation_error_tokens_sum", "used", -4.0),
         ("peer_estimation_error_tokens_count", "used", 1.0),
-        ("peer_estimation_error_tokens_sum", "lookup_miss", 8.0),
+        ("peer_estimation_error_tokens_sum", "missed", 8.0),
         ("peer_consumed_tokens_sum", "", 19.0),
         ("peer_consumed_tokens_count", "", 3.0),
-        ("peer_read_bytes_total", "", 64.0),
         ("peer_outstanding_read_bytes", "", 0.0),
         ("peer_scheduler_events_total", "", 8.0),
     ] {

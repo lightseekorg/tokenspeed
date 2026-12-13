@@ -105,11 +105,22 @@ class V41GateRows:
     ) -> MaskedGateRouting:
         dispatch = None
         if placement is not None:
-            # Static EP dispatch has already chosen the nearest physical copy for
-            # this rank. Expose exactly one choice, including for redundant experts.
-            physical = placement.partial_logical_to_rank_dispatch_physical_map
-            assert physical is not None and self.single_replica_counts is not None
-            dispatch = ExpertDispatch(physical.unsqueeze(1), self.single_replica_counts)
+            if self.random_rank is not None:
+                # Native random MegaGate draws uniformly across [0, sum(num_valid)),
+                # so pass the full replica counts (sum == num_physical_experts) to
+                # balance load uniformly across all physical experts and EP ranks.
+                dispatch = ExpertDispatch(
+                    placement.partial_logical_to_all_physical_map,
+                    placement.partial_logical_to_all_physical_map_num_valid,
+                )
+            else:
+                # Static EP dispatch has already chosen the nearest physical copy for
+                # this rank. Expose exactly one choice, including for redundant experts.
+                physical = placement.partial_logical_to_rank_dispatch_physical_map
+                assert physical is not None and self.single_replica_counts is not None
+                dispatch = ExpertDispatch(
+                    physical.unsqueeze(1), self.single_replica_counts
+                )
         return MaskedGateRouting(self.valid, self.random_rank, dispatch)
 
 

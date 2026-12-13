@@ -138,7 +138,9 @@ def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
     return out
 
 
-@triton.jit
+# A mixed batch commits its decode rows from slices at its first decode
+# request; one binary serves every offset.
+@triton.jit(do_not_specialize_on_alignment=["candidates", "targets", "lengths"])
 def _write_synthetic_outputs(
     candidates,
     targets,
