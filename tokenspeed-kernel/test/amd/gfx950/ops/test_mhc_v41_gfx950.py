@@ -239,12 +239,18 @@ def _within_ulps(actual, expected, ulps: int = 1) -> None:
     assert differing < 1e-3, differing
 
 
-# Decode-sized rows, rows from the kernel's minimum, a tail of neither 32 nor
-# 4, a split count change, and a hidden size whose last finish pass is partial.
+# Decode-sized rows (one per mega_mhc configuration, 138 with blocks that
+# share an XCD and a partial 32-row group), rows from the kernel's minimum, a
+# tail of neither 32 nor 4, a split count change, and a hidden size whose last
+# finish pass is partial.
 @pytest.mark.parametrize(
     "tokens,hidden",
     [
         (6, 5120),
+        (138, 5120),
+        (384, 5120),
+        (500, 5120),
+        (768, 5120),
         (mhc.SHIFTED_DECODE_MAX_TOKENS, 5120),
         (mhc.SHIFTED_MIN_TOKENS, 5120),
         (4100, 5120),
@@ -329,6 +335,33 @@ def test_gluon_mhc_shifted_post_pre_norm_no_recompile_across_batches() -> None:
         for tokens in (*counts, 6001, 8192):
             for quantize in (False, True):
                 run(tokens, quantize)
+
+
+def test_gluon_mega_mhc_replays_in_a_graph() -> None:
+    args = list(_shifted_args(768, seed=13))
+    args[5] = prepare_mhc_shifted_weight(args[5])
+    for tokens in (6, 300, 768):
+        rows = [t[:tokens] for t in args[:5]]
+        assert mhc._mega_mhc_config(tokens, 5120, True, rows[1].device) is not None
+        # The eager launch allocates the arrival counters the graph reuses.
+        eager = [
+            t.clone()
+            for t in mhc.launch_gluon_mhc_shifted_post_pre_norm_gfx950(
+                *rows, *args[5:], True
+            )
+        ]
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = mhc.launch_gluon_mhc_shifted_post_pre_norm_gfx950(
+                *rows, *args[5:], True
+            )
+        # Every replay leaves the counters re-armed for the next.
+        for _ in range(3):
+            graph.replay()
+            torch.cuda.synchronize()
+            for actual, expected in zip(captured, eager, strict=True):
+                assert torch.equal(actual, expected)
 
 
 def test_mega_mhc_counters_stay_in_the_registered_region() -> None:
