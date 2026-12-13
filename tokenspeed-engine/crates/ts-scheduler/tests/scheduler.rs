@@ -490,10 +490,13 @@ fn a_recording_sees_the_schedulers_phases_inside_its_calls() {
     scheduler
         .advance(&[event(ForwardEventKind::ExtendResult, "r1", vec![42])])
         .unwrap();
-    // A decode step: its result is no prefill result.
+    // Only the decode batch finishes the request and needs settlement.
     scheduler.next_execution_plan(true, false);
     scheduler
-        .advance(&[event(ForwardEventKind::ExtendResult, "r1", vec![43])])
+        .advance(&[
+            event(ForwardEventKind::ExtendResult, "r1", vec![43]),
+            event(ForwardEventKind::Finish, "r1", Vec::new()),
+        ])
         .unwrap();
     let recording = profile::stop();
 
@@ -558,17 +561,28 @@ fn a_recording_sees_the_schedulers_phases_inside_its_calls() {
     assert!(spans
         .iter()
         .any(|span| { span.name == "PrefixProber::ProbePromptPrefix" && within(span, planned) }));
-    let advance = named("Scheduler::advance");
-    assert_eq!(advance.category, profile::HOST);
-    let advanced = named("Scheduler::Advance");
-    let settle = named("Scheduler::settleFinishedRequests");
-    assert!(within(advanced, advance) && within(settle, advanced));
-    let prefill_results: Vec<_> = spans
-        .iter()
-        .filter(|span| span.name == "Scheduler::handlePrefillResult")
-        .collect();
+    let all_named = |name: &str| {
+        spans
+            .iter()
+            .copied()
+            .filter(|span| span.name == name)
+            .collect::<Vec<_>>()
+    };
+    let calls = all_named("Scheduler::advance");
+    let advances = all_named("Scheduler::Advance");
+    assert_eq!(calls.len(), 2, "{spans:#?}");
+    assert_eq!(advances.len(), 2, "{spans:#?}");
+    for (call, advance) in calls.iter().zip(&advances) {
+        assert_eq!(call.category, profile::HOST);
+        assert_eq!(advance.category, profile::SCHEDULER);
+        assert!(within(advance, call));
+    }
+    let prefill_results = all_named("Scheduler::handlePrefillResult");
     assert_eq!(prefill_results.len(), 1, "{spans:#?}");
-    assert!(within(prefill_results[0], advanced));
+    assert!(within(prefill_results[0], advances[0]));
+    let settlements = all_named("Scheduler::settleFinishedRequests");
+    assert_eq!(settlements.len(), 1, "{spans:#?}");
+    assert!(within(settlements[0], advances[1]));
     assert!(recording.threads.iter().any(|(thread, _)| *thread == tid));
 }
 
