@@ -279,19 +279,27 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # tokens and the curves of a chat (60 rounds, c1-c256) and an 8k-prefix
     # (c32, c64) benchmark: width 8 from 24 requests at every context (below,
     # width 16 accepts 15-17% more tokens for 7-14% longer rounds; from 24,
-    # width 8 keeps 75-85% of them for 21-32% shorter rounds). W=0 from 96
-    # requests below 3k tokens of context, where it wins (7-8% at none; it
-    # loses 22-26% at 15k).
+    # width 8 keeps 75-85% of them for 21-32% shorter rounds). W=0 from 128
+    # requests below 1k tokens of context: the default build of these
+    # curves makes it W=0 from 96 below 3k, but a build from coding and math
+    # curves alone makes it this, which serves those 2-3.5% faster at 128
+    # requests (the chat benchmarks within 1.5%); W=0 loses 22-26% at 15k.
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
-        {"step": 1024, "caps": {"24": [8], "96": [0, 0, 0, 8]}}
+        {"step": 1024, "caps": {"24": [8], "128": [0, 8]}}
     ),
     # The same with H32, the same benchmarks: width 32 below 5 requests
     # (2-17% more tokens per round time than width 16), 16 from 5 and 8
     # from 16 at every context (from 16, width 8 keeps 83-99% of width 16's
     # tokens for 21-52% shorter rounds); offline_w's buckets
     # below 12 requests, few rounds each, smoothed to the majority width.
+    # W=0 from 192 requests below 8k tokens of context (+42% at none, +8%
+    # at 7k; the cost data ends at 8k there); at 96 and 128 it loses (1-31%).
     ("qwen3_5_text", 5120, 64, 32, "gfx950"): WTable.from_json(
-        {"step": 1024, "caps": {"5": [16], "16": [8]}, "window": 32}
+        {
+            "step": 1024,
+            "caps": {"5": [16], "16": [8], "192": [0, 0, 0, 0, 0, 0, 0, 0, 8]},
+            "window": 32,
+        }
     ),
 }
 

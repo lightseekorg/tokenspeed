@@ -149,9 +149,11 @@ def test_measured_target_runs_its_table() -> None:
     table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950")]
     assert [table.cap(bs, 0, 16) for bs in (1, 16, 23, 24, 256)] == [16, 16, 16, 8, 8]
     assert table.cap(24, 64 * 1024, 16) == 8
-    # W=0 from 96 requests below 3072 tokens of context.
-    assert table.w0_from == 96
-    assert table.w0(96, 3071) and not table.w0(96, 3072) and not table.w0(95, 0)
+    # W=0 from 128 requests below 1024 tokens of context.
+    assert table.w0_from == 128
+    assert table.w0(128, 1023) and table.w0(256, 0)
+    assert not table.w0(128, 1024) and not table.w0(127, 0) and not table.w0(96, 0)
+    assert table.cap(128, 1024, 16) == table.cap(96, 0, 16) == 8
     assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(table, "measured")
 
 
@@ -160,6 +162,11 @@ def test_measured_h32_table() -> None:
     caps = [table.cap(bs, 0, 32) for bs in (1, 4, 5, 15, 16, 256)]
     assert caps == [32, 32, 16, 16, 8, 8]
     assert table.window == 32
+    # W=0 from 192 requests below 8192 tokens of context.
+    assert table.w0_from == 192
+    assert table.w0(192, 8191) and table.w0(256, 0)
+    assert not table.w0(192, 8192) and not table.w0(191, 0) and not table.w0(128, 0)
+    assert table.cap(192, 8192, 32) == 8
     assert resolve_verify_caps(QWEN, 32, "gfx950") == VerifyCaps(table, "measured")
 
 
