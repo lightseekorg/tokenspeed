@@ -68,6 +68,14 @@ _NUM_CUS = 256
 # and more, while one wave holds them, to 128-row tiles (3360: 154.9 ->
 # 140.8, 3840: 163.5 -> 158.4).
 _DECODE_TAIL_MAX = 640
+# From the decode kernels' limit through this many rows, two decode launches
+# (the first _DECODE_SPLIT_LEAD rows, then the rest) beat one short wave of
+# 128-row tiles: cold weights, MI455X, 641 rows 60.2 -> 50.7 us, 704 60.9 ->
+# 50.6, 768 60.4 -> 51.2, 896 61.6 -> 58.3; from about 1000 rows they tie or
+# lose (1000: 64.9 vs 62.3), and as the tail of a large batch (3360 rows'
+# 800) they lose to the 128-row tiles (145.4 vs 135.6 us).
+_DECODE_SPLIT_MAX = 896
+_DECODE_SPLIT_LEAD = 512
 # MI450 places consecutive workgroups on its eight XCDs in turn.
 _NUM_XCDS = 8
 
@@ -591,6 +599,15 @@ def launch_gluon_latent_input_largem_gfx1250(
     if beta <= 0.0 or (linear_beta is not None and linear_beta <= 0.0):
         raise ValueError("Kimi K3 SiTU beta values must be positive")
 
+    device = hidden_states.device
+    if tokens <= _DECODE_SPLIT_MAX:
+        outputs = (
+            torch.empty((tokens, _ROUTER_N), dtype=torch.float32, device=device),
+            torch.empty((tokens, _LATENT_N), dtype=torch.bfloat16, device=device),
+            torch.empty((tokens, _SHARED_N), dtype=torch.bfloat16, device=device),
+        )
+        _launch_split_decode(hidden_states, packed_weight, beta, linear_beta, outputs)
+        return outputs
     if triton.cdiv(tokens, _SMALL_TILE_M) * _N_SLICES <= _NUM_CUS:
         # One short wave: a per-K-tile cluster barrier costs more than the
         # multicast saves.
@@ -638,6 +655,29 @@ def launch_gluon_latent_input_largem_gfx1250(
             rest,
         )
     return outputs
+
+
+def _launch_split_decode(
+    hidden_states: torch.Tensor,
+    packed_weight: torch.Tensor,
+    beta: float,
+    linear_beta: float | None,
+    outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+) -> None:
+    """Project up to _DECODE_SPLIT_MAX rows as two decode launches: the first
+    _DECODE_SPLIT_LEAD rows, then the rest."""
+    tokens = hidden_states.shape[0]
+    lead = min(_DECODE_SPLIT_LEAD, tokens)
+    for start, stop in ((0, lead), (lead, tokens)):
+        if stop > start:
+            _launch_decode(
+                hidden_states[start:stop],
+                packed_weight,
+                beta,
+                linear_beta,
+                _decode_config(stop - start),
+                tuple(output[start:stop] for output in outputs),
+            )
 
 
 def _cluster_tail(tokens: int) -> int:

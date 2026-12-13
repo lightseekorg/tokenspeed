@@ -188,9 +188,10 @@ def test_decode_replays_in_a_graph() -> None:
 # clamped load descriptor and the clipped store that whole tiles never reach;
 # 1280 and 1281 straddle the change from 128-row to 256-row tiles; 2561,
 # 3072, 3360 and 5632 leave 1, 512, 800 and 256 rows past whole rounds of
-# cluster tiles, which the decode kernels or 128-row tiles take.
+# cluster tiles, which the decode kernels or 128-row tiles take; 641-896
+# rows run as two decode launches.
 @pytest.mark.parametrize(
-    "tokens", [848, 1280, 1281, 2000, 2561, 3072, 3360, 5632, 8192]
+    "tokens", [641, 768, 848, 896, 897, 1280, 1281, 2000, 2561, 3072, 3360, 5632, 8192]
 )
 def test_prefill_matches_reference(tokens: int) -> None:
     _packed, views = _weights()
@@ -230,18 +231,38 @@ def test_prefill_tail_past_whole_rounds_of_cluster_tiles(tokens, tail) -> None:
     ("tokens", "tail_launcher"),
     [
         (3072, launch_gluon_latent_input_decode_gfx1250),
-        (3360, launch_gluon_latent_input_largem_gfx1250),
+        (3360, "tiles128"),
+        (3200, launch_gluon_latent_input_decode_gfx1250),
     ],
 )
 def test_prefill_tail_rows_match_a_launch_of_their_own(tokens, tail_launcher):
     """Up to 640 tail rows come from the decode kernels, more from the
-    128-row tiles a launch of only those rows runs."""
+    128-row tiles a launch of only those rows runs (3360 leaves 800, past
+    the rows a short batch splits into two decode launches)."""
     packed, views = _weights()
     hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
 
     def launch(fn, rows):
         return fn(rows, *views, packed, beta=GATE_CLAMP, linear_beta=UP_CLAMP)
 
+    def tiles128(rows, *weights, beta, linear_beta):
+        from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import (
+            latent_input_largem as largem,
+        )
+
+        outputs = (
+            torch.empty((rows.shape[0], 896), dtype=torch.float32, device="cuda"),
+            torch.empty((rows.shape[0], 3584), dtype=torch.bfloat16, device="cuda"),
+            torch.empty((rows.shape[0], 768), dtype=torch.bfloat16, device="cuda"),
+        )
+        largem._launch_largem(
+            rows, weights[-1], beta, linear_beta, outputs,
+            cluster=(1, 1), tile_m=largem._SMALL_TILE_M, group_m=largem._SMALL_GROUP_M,
+        )
+        return outputs
+
+    if tail_launcher == "tiles128":
+        tail_launcher = tiles128
     got = launch(launch_gluon_latent_input_largem_gfx1250, hidden)
     lead = launch(launch_gluon_latent_input_largem_gfx1250, hidden[:2560])
     tail = launch(tail_launcher, hidden[2560:])
@@ -417,3 +438,21 @@ def test_decode_nosplit_pipeline(
     )
     for output, reference in zip((router, routed, shared), expected, strict=True):
         torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("tokens", [641, 704, 896])
+def test_prefill_short_batches_are_two_decode_launches(tokens: int) -> None:
+    """641-896 rows: the first 512 rows and the rest each come from a decode
+    launch of their own, bit for bit."""
+    packed, views = _weights()
+    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
+
+    def launch(fn, rows):
+        return fn(rows, *views, packed, beta=GATE_CLAMP, linear_beta=UP_CLAMP)
+
+    got = launch(launch_gluon_latent_input_largem_gfx1250, hidden)
+    head = launch(launch_gluon_latent_input_decode_gfx1250, hidden[:512])
+    rest = launch(launch_gluon_latent_input_decode_gfx1250, hidden[512:])
+    for output, a, b in zip(got, head, rest, strict=True):
+        torch.testing.assert_close(output[:512], a, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(output[512:], b, atol=0.0, rtol=0.0)
