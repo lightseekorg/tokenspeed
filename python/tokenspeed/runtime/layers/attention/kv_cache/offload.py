@@ -428,10 +428,13 @@ class SparseKVOffload:
         stream.wait_stream(self.write_stream)
 
         with torch.cuda.stream(stream):
+            req_idx = requests.long()
             for state in self.fields.values():
-                state.keys.view(self.config.request_slots, -1)[requests.long()] = -1
-                state.seeded[requests.long()] = 0
-                reset_lru(state.lru_slots, requests, hot=self.config.hot_tokens)
+                state.keys.view(self.config.request_slots, -1).index_fill_(
+                    0, req_idx, -1
+                )
+                state.seeded.index_fill_(0, req_idx, 0)
+                reset_lru(state.lru_slots, req_idx, hot=self.config.hot_tokens)
 
     def release_probe_storage(self) -> None:
         """Discard a quiesced probe's hot KV, metadata and prepared batch storage.

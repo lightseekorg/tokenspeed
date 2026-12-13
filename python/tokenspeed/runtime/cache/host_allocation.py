@@ -28,6 +28,7 @@ import logging
 import mmap
 import os
 import stat
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from functools import cache
@@ -49,6 +50,8 @@ _HOST_REGISTER_RETRY_DELAYS = (0.25, 1.0)
 _failed_registrations: list[mmap.mmap] = []
 _HOST_HEADROOM_CAP_BYTES = 4 << 30
 _NUMA_MEMINFO_DIR = "/sys/devices/system/node"
+_PREFAULT_MAX_THREADS = 8
+_PREFAULT_MIN_SLICE_BYTES = 16 << 20
 
 
 def _numa_node_memory_bytes(numa_node: int) -> tuple[int, int] | None:
@@ -366,7 +369,7 @@ def allocate_registered_host_buffer(
             if prefault:
                 try:
                     address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
-                    ctypes.memset(address, 0, len(backing))
+                    _prefault_mapping(address, len(backing), numa_node=numa_node)
                 except BaseException:
                     backing.close()
                     raise
@@ -489,7 +492,9 @@ def allocate_registered_host_buffers(
                             address = ctypes.addressof(
                                 ctypes.c_char.from_buffer(backing)
                             )
-                            ctypes.memset(address, 0, len(backing))
+                            _prefault_mapping(
+                                address, len(backing), numa_node=numa_node
+                            )
                 for (
                     _region_id,
                     backing,
@@ -557,7 +562,7 @@ def restore_registered_host_buffers(
                 for _region_id, backing, spec in specs:
                     if spec[5]:
                         address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
-                        ctypes.memset(address, 0, len(backing))
+                        _prefault_mapping(address, len(backing), numa_node=numa_node)
                         prefaulted.append(backing)
             for region_id, backing, _spec in specs:
                 if backing.restore(prefaulted=True):
@@ -587,6 +592,66 @@ def restore_registered_host_buffers(
     return {region_id for region_id, _ in restored}
 
 
+def _prefault_mapping(address: int, size: int, *, numa_node: int | None) -> None:
+    """Fault anonymous pages across bounded threads while keeping NUMA binding."""
+    if size <= 0:
+        return
+    workers = min(
+        _PREFAULT_MAX_THREADS,
+        os.cpu_count() or 1,
+        size // _PREFAULT_MIN_SLICE_BYTES,
+    )
+    page = mmap.PAGESIZE
+    slice_bytes = ((size // workers) // page) * page if workers > 1 else 0
+    if workers <= 1 or slice_bytes <= 0:
+        ctypes.memset(address, 0, size)
+        return
+    errors: list[BaseException] = []
+
+    def _fault_slice(start: int, length: int) -> None:
+        try:
+            with pages_on_node(numa_node):
+                ctypes.memset(start, 0, length)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads: list[threading.Thread] = []
+    try:
+        for idx in range(1, workers):
+            offset = idx * slice_bytes
+            length = size - offset if idx == workers - 1 else slice_bytes
+            thread = threading.Thread(
+                target=_fault_slice,
+                args=(address + offset, length),
+                daemon=True,
+            )
+            thread.start()
+            threads.append(thread)
+        ctypes.memset(address, 0, slice_bytes)
+    finally:
+        for thread in threads:
+            thread.join()
+    if errors:
+        raise errors[0]
+
+
+@cache
+def _load_libnuma():
+    library = ctypes.util.find_library("numa")
+    if library is None:
+        return None
+    numa = ctypes.CDLL(library, use_errno=True)
+    numa.get_mempolicy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+    ]
+    numa.set_mempolicy.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    return numa
+
+
 @contextmanager
 def pages_on_node(numa_node: int | None) -> Iterator[None]:
     """Bind the pages this thread allocates to ``numa_node``, then restore its policy.
@@ -598,18 +663,9 @@ def pages_on_node(numa_node: int | None) -> Iterator[None]:
     if numa_node is None:
         yield
         return
-    library = ctypes.util.find_library("numa")
-    if library is None:
+    numa = _load_libnuma()
+    if numa is None:
         raise OSError(f"binding Host memory to NUMA node {numa_node} needs libnuma")
-    numa = ctypes.CDLL(library, use_errno=True)
-    numa.get_mempolicy.argtypes = [
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-        ctypes.c_void_p,
-        ctypes.c_ulong,
-    ]
-    numa.set_mempolicy.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
     word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
     # The kernel reads and writes maxnode - 1 bits of a mask.
     maxnode = _NODE_MASK_BITS + 1
@@ -633,15 +689,7 @@ def registered_host_bytes(nbytes: int) -> int:
     return ((nbytes + mmap.PAGESIZE - 1) // mmap.PAGESIZE) * mmap.PAGESIZE
 
 
-@contextmanager
-def _host_register_lock(filename: str = "tokenspeed-host-register.lock"):
-    """Keep one lock inode in a private directory shared by local workers."""
-    import fcntl
-
-    uid = os.getuid()
-    directory = (
-        os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/tokenspeed-host-register-{uid}"
-    )
+def _open_private_lock_dir(directory: str, uid: int, *, allow_subdir: bool) -> int:
     try:
         os.mkdir(directory, 0o700)
     except FileExistsError:
@@ -649,11 +697,46 @@ def _host_register_lock(filename: str = "tokenspeed-host-register.lock"):
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(directory_fd)
-        if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
-            raise PermissionError(
-                f"Host registration lock directory must be owned by UID {uid} with mode 0700: {directory}. "
-                "Check the process umask: it must preserve owner read, write, and search permissions."
+        mode = stat.S_IMODE(info.st_mode)
+        if info.st_uid == uid and mode == 0o700:
+            return directory_fd
+        if allow_subdir and (info.st_uid != uid or (mode & 0o700) == 0o700):
+            subdir = f"tokenspeed-host-register-{uid}"
+            try:
+                os.mkdir(subdir, 0o700, dir_fd=directory_fd)
+            except FileExistsError:
+                pass
+            sub_fd = os.open(
+                subdir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=directory_fd,
             )
+            os.close(directory_fd)
+            directory_fd = sub_fd
+            directory = os.path.join(directory, subdir)
+            info = os.fstat(directory_fd)
+            mode = stat.S_IMODE(info.st_mode)
+            if info.st_uid == uid and mode == 0o700:
+                return directory_fd
+        raise PermissionError(
+            f"Host registration lock directory must be owned by UID {uid} with mode 0700: {directory}. "
+            "Check the process umask: it must preserve owner read, write, and search permissions."
+        )
+    except BaseException:
+        os.close(directory_fd)
+        raise
+
+
+@contextmanager
+def _host_register_lock(filename: str = "tokenspeed-host-register.lock"):
+    """Keep one lock inode in a private directory shared by local workers."""
+    import fcntl
+
+    uid = os.getuid()
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    directory = xdg or f"/tmp/tokenspeed-host-register-{uid}"
+    directory_fd = _open_private_lock_dir(directory, uid, allow_subdir=bool(xdg))
+    try:
         fd = os.open(
             filename,
             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -839,7 +922,7 @@ class _RegisteredHostBuffer(mmap.mmap):
                 if do_prefault:
                     with lock:
                         check_host_memory_available(len(self), numa_node=numa_node)
-                        ctypes.memset(address, 0, len(self))
+                        _prefault_mapping(address, len(self), numa_node=numa_node)
                 with self._torch.cuda.device(self._device):
                     self.register(
                         chunk_bytes,

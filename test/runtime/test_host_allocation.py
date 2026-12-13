@@ -791,3 +791,59 @@ def test_registered_host_buffer_release_returns_physical_rss_and_re_pins():
     assert torch.all(tensor[:4096].to("cuda", non_blocking=True) == 27).item()
     torch.cuda.synchronize()
     owner.discard()
+
+
+def test_prefault_mapping_parallelizes_large_slices_and_propagates_errors(monkeypatch):
+    import threading
+    from contextlib import contextmanager
+
+    from tokenspeed.runtime.cache import host_allocation
+
+    page = mmap.PAGESIZE
+    size = 16 * page
+    backing = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    try:
+        base = ctypes.addressof(ctypes.c_char.from_buffer(backing))
+        seen_slices: list[tuple[int, int]] = []
+        seen_nodes: list[int | None] = []
+        lock = threading.Lock()
+        real_memset = ctypes.memset
+
+        @contextmanager
+        def record_pages_on_node(node):
+            with lock:
+                seen_nodes.append(node)
+            yield
+
+        def record_memset(address, value, length):
+            assert value == 0
+            assert (address - base) % page == 0
+            assert length % page == 0
+            with lock:
+                seen_slices.append((address - base, length))
+            return real_memset(address, 55, length)
+
+        monkeypatch.setattr(host_allocation, "_PREFAULT_MIN_SLICE_BYTES", 2 * page)
+        monkeypatch.setattr(host_allocation, "_PREFAULT_MAX_THREADS", 4)
+        monkeypatch.setattr(host_allocation, "pages_on_node", record_pages_on_node)
+        monkeypatch.setattr(host_allocation.ctypes, "memset", record_memset)
+
+        host_allocation._prefault_mapping(base, size, numa_node=1)
+        seen_slices.sort()
+        assert len(seen_slices) == 4
+        assert sum(length for _, length in seen_slices) == size
+        cursor = 0
+        for offset, length in seen_slices:
+            assert offset == cursor
+            cursor += length
+        assert seen_nodes == [1, 1, 1]
+        assert ctypes.string_at(base, size) == bytes([55]) * size
+
+        def fail_on_worker(node):
+            raise OSError(f"boom {node}")
+
+        monkeypatch.setattr(host_allocation, "pages_on_node", fail_on_worker)
+        with pytest.raises(OSError, match="boom 1"):
+            host_allocation._prefault_mapping(base, size, numa_node=1)
+    finally:
+        backing.close()
