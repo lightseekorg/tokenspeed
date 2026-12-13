@@ -37,6 +37,7 @@ from tokenspeed.runtime.layers.mlp import GatedMLP
 from tokenspeed.runtime.layers.moe.block import MoEBlock, MoEBlockFusion
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import TopK
+from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3MLP, DeepseekV3MoE
@@ -354,18 +355,23 @@ def _tp_mapping(tp_size: int) -> Mapping:
 
 
 def _load_random_weights(block: MoEBlock) -> None:
-    """Random weights, post-load processed in the loader's order."""
+    """Random weights (E2M1 codes and E8M0 scales around 2**-6, E4M3 weights
+    with block scales around 0.01), post-load processed in the loader's
+    order."""
     generator = torch.Generator(device="cuda").manual_seed(0)
-    for param in block.parameters():
+    for name, param in block.named_parameters():
+        shape = param.shape
         if param.dtype == torch.uint8:
-            # E2M1 codes and E8M0 scales around 2**-6.
-            param.data.copy_(
-                torch.randint(
-                    118, 124, param.shape, device="cuda", generator=generator
-                ).to(torch.uint8)
+            values = torch.randint(118, 124, shape, device="cuda", generator=generator)
+        elif param.dtype == torch.float8_e4m3fn:
+            values = torch.randn(shape, device="cuda", generator=generator) * 0.5
+        elif name.endswith("scale_inv"):
+            values = (
+                torch.rand(shape, device="cuda", generator=generator) * 0.01 + 0.005
             )
         else:
-            param.data.normal_(0, 0.02, generator=generator)
+            values = torch.randn(shape, device="cuda", generator=generator) * 0.02
+        param.data.copy_(values.to(param.dtype))
     # The loader's post-load pass: every module's quant-method hook, then its
     # own, the block before its children.
     for module in block.modules():
@@ -501,6 +507,102 @@ def test_glm_flash_routes_mtp_batches_through_the_fused_router(tp_size: int) -> 
         # The experts read the launch's quantized tokens and expert grouping
         # instead of running their prep launch, bit for bit.
         assert torch.equal(experts(prepared), experts(None)), tokens
+
+
+def _glm_flash_moe_and_reference(tp_size: int, quant) -> tuple[Glm53FlashMoE, MoEBlock]:
+    """GLM-5.3-Flash's MoE on rank 0 of a ``tp_size`` group (288 experts of
+    2048 intermediate values, top 8, SwiGLU clamped at 10), built and
+    post-load processed as the server builds it, and the same layer with the
+    same weights as a block that fuses only the router and top-k, so both
+    blocks select the same experts with the same weights."""
+    blocks = []
+    for fused in (True, False):
+        with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+            block = Glm53FlashMoE(
+                Glm53FlashTextConfig(),
+                _tp_mapping(tp_size),
+                quant,
+                layer_index=3,
+                prefix="model.layers.3.mlp",
+            )
+        if not fused:
+            block = MoEBlock(
+                block.gate,
+                block.topk,
+                block.experts,
+                block.shared_experts,
+                None,
+                (MoEBlockFusion.ROUTER_TOPK,),
+            )
+        _load_random_weights(block)
+        blocks.append(block)
+    return blocks[0], blocks[1]
+
+
+# GLM-5.3-Flash K3 MTP verify batches (4 tokens a request): one request takes
+# the A4W4 decode stages, 48 the block stages.
+_GLM53_FLASH_VERIFY_TOKENS = (4, 192)
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the A4W4 MoE kernels are gfx950-only"
+)
+@pytest.mark.parametrize("tp_size", [4, 8])
+@torch.no_grad()
+def test_glm53_flash_mxfp4_runs_the_shared_expert_in_the_routed_launch(
+    tp_size: int,
+) -> None:
+    """amd/GLM-5.3-Flash-Quark-MXFP4's shared expert (512 intermediate values
+    a rank at TP4, 256 at TP8) runs inside the A4W4 routed launch with the
+    clamped SwiGLU, writing the block output into a caller's destination,
+    and matches the separate MXFP4 shared expert added to the routed output
+    up to the separate path's BF16 rounding of the SwiGLU."""
+    fused, separate = _glm_flash_moe_and_reference(tp_size, _quark_mxfp4_config())
+    # Without the fusion both blocks would run the same separate shared expert
+    # and match trivially.
+    assert fused.shared_expert_fused
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    for tokens in _GLM53_FLASH_VERIFY_TOKENS:
+        x = torch.randn(
+            tokens, 4096, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        expected = separate(x, tokens, tokens)
+        out = torch.full_like(expected, float("nan"))
+
+        actual = fused(x, tokens, tokens, out=out)
+
+        assert actual is out
+        torch.testing.assert_close(actual, expected, atol=3e-2, rtol=2e-2)
+        assert (actual == expected).float().mean().item() > 0.99, tokens
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the block-FP8 MoE kernels run on gfx950"
+)
+@torch.no_grad()
+def test_glm53_flash_fp8_keeps_the_separate_shared_expert() -> None:
+    """zai-org/GLM-5.3-Flash's block-FP8 shared expert stays outside the
+    routed launch, so the block computes what a block fusing only the router
+    and top-k does (up to the FP8 MoE kernel's own run-to-run accumulation
+    order)."""
+    quant = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+    )
+    fused, separate = _glm_flash_moe_and_reference(4, quant)
+    assert not fused.shared_expert_fused
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    for tokens in _GLM53_FLASH_VERIFY_TOKENS:
+        x = torch.randn(
+            tokens, 4096, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        torch.testing.assert_close(
+            fused(x, tokens, tokens),
+            separate(x, tokens, tokens),
+            atol=2**-12,
+            rtol=2**-7,
+        )
 
 
 if __name__ == "__main__":

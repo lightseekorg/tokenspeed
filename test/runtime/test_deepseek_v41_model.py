@@ -41,7 +41,11 @@ from copy import copy
 from dataclasses import replace
 from pathlib import Path
 from test.runtime.test_deepseek_v41_cache import R1, R2, _backend, _extend, _tables
-from test.runtime.test_deepseek_v41_engram import _mapping, _Tokenizer
+from test.runtime.test_deepseek_v41_engram import (
+    _graph_capture,
+    _mapping,
+    _Tokenizer,
+)
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1857,7 +1861,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
                 _complete_layer(*args)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with _graph_capture(graph, stream=stream):
             captured = _complete_layer(*args)
         for _ in range(3):
             residual.normal_()
@@ -2068,7 +2072,7 @@ def test_hc_residual_waits_for_the_aux_stream_only_under_capture(enabled, captur
     with torch.cuda.stream(main):
         if capturing:
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=main):
+            with _graph_capture(graph, stream=main):
                 share_and_free()
         else:
             share_and_free()
@@ -2228,7 +2232,10 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
 
     expected, join_pending = run()
     monkeypatch.setattr(v41, "_share_hc_residual", _old_share_hc_residual)
+    retries = torch.cuda.memory_stats()["num_alloc_retries"]
     old, old_pending = run()
+    # A cudaMalloc retry (other tests filling the GPU) frees every pending block.
+    flushed = torch.cuda.memory_stats()["num_alloc_retries"] > retries
     monkeypatch.undo()
     monkeypatch.setattr(v41, "v41_hc_mixes", slow_mixes)
     monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", lambda *args: None)
@@ -2238,7 +2245,7 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
         f"{old_pending} B, eager join {join_pending} and {actual_pending} B"
     )
     # The recorded path holds the earlier layers' residuals for the aux stream.
-    assert old_pending >= (depth - 2) * residual_bytes
+    assert flushed or old_pending >= (depth - 2) * residual_bytes
     # Without it only the small coefficient tensors (read on main) can wait.
     assert actual_pending < residual_bytes // 8
     assert join_pending < residual_bytes // 8
@@ -2888,7 +2895,7 @@ def test_cuda_layer_gathers_next_engram_rows_beside_its_ffn(monkeypatch, mode):
         if mode.is_decode():
             capture_stream = torch.cuda.Stream()
             graph = torch.cuda.CUDAGraph()
-            capture = torch.cuda.graph(graph, stream=capture_stream)
+            capture = _graph_capture(graph, stream=capture_stream)
             replay = graph.replay
         else:
             capture = BreakableCapture(
@@ -3422,7 +3429,7 @@ def test_cuda_exact_fp8_linear_and_engram_method(monkeypatch):
         torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.002)
         assert linear.weight.dtype == torch.float8_e4m3fn
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with _graph_capture(graph):
         captured, _ = linear(x, block_scale=None, output_dtype=None)
     x.mul_(0.5)
     graph.replay()
@@ -3747,7 +3754,7 @@ def test_cuda_fp8_weight_update_preserves_graph(monkeypatch):
             shared = layer.quant_method.apply(layer, codes, None, scales, x.dtype)
         torch.testing.assert_close(shared, eager, rtol=0, atol=0)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with _graph_capture(graph):
             captured, _ = layer(x)
         for exponent in (125, 121):
             before = native.clone()
@@ -4562,7 +4569,7 @@ def _assert_decode_graph_matches_eager(adapter, backend, tables, device, steps):
             )
             forward()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with _graph_capture(graph, stream=stream):
             captured = forward()
     torch.cuda.current_stream().wait_stream(stream)
     arena.copy_(before_capture)
@@ -6009,7 +6016,7 @@ def test_captured_target_and_draft_read_migrated_experts(monkeypatch):
         )
         expected = [forward().clone() for forward, _, _ in banks]
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with _graph_capture(graph):
             actual = [forward() for forward, _, _ in banks]
         for (_, p, weights), slots in zip(
             banks, ([7, 5, 6, 7, 4, 0, 1, 2, 3, 7], [2, 3, 3, 0, 1, 3])
