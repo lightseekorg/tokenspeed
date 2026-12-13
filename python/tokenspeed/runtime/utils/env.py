@@ -450,6 +450,10 @@ class Envs:
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")
     TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB = EnvInt(256)
     TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY = EnvBool(False)
+    # The most token rows of a decode step the Qwen4-Exp monokernels take, 1-8.
+    # A raw string so malformed input fails when they are enabled instead of
+    # silently keeping 8.
+    TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS = EnvStr("")
 
     # Multimodal / VLM
     TOKENSPEED_LOG_MM_TIMING = EnvBool(False)

@@ -99,31 +99,60 @@ from tokenspeed.runtime.models.monokernel import (
     NoMonokernel,
     unserved_error,
 )
+from tokenspeed.runtime.utils.env import envs
 
 logger = logging.getLogger(__name__)
 
 
-# Decode steps of up to this many token rows take the monokernels. The rows
-# are the requests, or a speculative verify's requests times their tokens.
-# Larger batches keep the regular path.
+# The most token rows one launch serves: the layer plans hold this many. The
+# rows are the requests, or a speculative verify's requests times their tokens.
 MAX_ROWS = 8
+
+
+def _max_rows() -> int:
+    """The most token rows a decode step the monokernels take may have:
+    ``MAX_ROWS``, or fewer with TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS. The
+    monokernel loads each row's experts on its own, so past one request's
+    verify rows the regular path's grouped experts can be faster. Larger
+    steps keep the regular path. Read when the monokernels are enabled.
+
+    Raises:
+        ValueError: The variable holds anything but an integer 1-8.
+    """
+    value = envs.TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS.get().strip()
+    if not value:
+        return MAX_ROWS
+    if not value.isdigit() or not 1 <= int(value) <= MAX_ROWS:
+        raise ValueError(
+            "TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS must be an integer "
+            f"1-{MAX_ROWS}, got {value!r}"
+        )
+    return int(value)
 
 
 class Qwen4ExpMonokernelState(MonokernelState):
     """:class:`MonokernelState` with the constants that the Qwen4-Exp
     launches read and the draft's lengths of the current forward."""
 
-    def __init__(self, device: torch.device, scratch_pairs: int, layers: int) -> None:
+    def __init__(
+        self,
+        device: torch.device,
+        scratch_pairs: int,
+        layers: int,
+        max_rows: int,
+    ) -> None:
         super().__init__(torch.zeros(scratch_pairs, dtype=torch.int64, device=device))
         # Layer slots of the launch tags: a draft first step's prefix launch
         # of layer i tags its mailbox writes as layer ``layers + i``, so its
         # pairs never satisfy a poll of that layer's decode launch.
         self.layers = layers
+        # The most token rows of a decode step the launches take (_max_rows).
+        self.max_rows = max_rows
         # Constants the launches read, made here, outside any CUDA graph
         # capture: a capture records a kernel without running it, so a
         # constant made there holds garbage for every other graph. A launch
-        # serves at most MAX_ROWS rows.
-        self._no_page = torch.full((MAX_ROWS,), -1, dtype=torch.int32, device=device)
+        # serves at most max_rows rows.
+        self._no_page = torch.full((max_rows,), -1, dtype=torch.int32, device=device)
         # A verify's PLE scratch rows, r * (chain + 1) + 1 + t for token t
         # of request r, by (requests, chain).
         self._scratch_rows = {
@@ -133,8 +162,8 @@ class Qwen4ExpMonokernelState(MonokernelState):
                 + 1
                 + torch.arange(chain, dtype=torch.int32, device=device)[None, :]
             ).reshape(-1)
-            for bs in range(1, MAX_ROWS + 1)
-            for chain in range(2, MAX_ROWS // bs + 1)
+            for bs in range(1, max_rows + 1)
+            for chain in range(2, max_rows // bs + 1)
         }
         # The verified rows' lengths of the current step, when it is a
         # draft's first step. start_step resets it.
@@ -355,22 +384,23 @@ def _shared_expert(mlp) -> tuple[list, bool]:
     return [(d[0], d[1]) for d in dense], dense[0][2] == MXFP4_LINEAR_MFMA_LAYOUT
 
 
-def forward_chain(rows: int, ctx: ForwardContext) -> int | None:
+def forward_chain(rows: int, ctx: ForwardContext, max_rows: int) -> int | None:
     """The tokens per request (``Plan.chain``) of a forward of ``rows`` token
     rows that the monokernels serve, else None (fixed per graph).
 
-    The forward must be a decode step of at most ``MAX_ROWS`` token rows
+    The forward must be a decode step of at most ``max_rows`` token rows
     (padded graph rows included). It must have one token per request (a
     decode step or an MTP draft step), or ``k + 1``: a target verify (with
     Gated DeltaNet layers and ReplaySSM, whose payload the kernels fill; a
     view without them keeps the regular path) or the draft's first step,
     which catches up on the verified rows (a prefix launch over them, then
-    the requests' live rows as a decode launch).
+    the requests' live rows as a decode launch). ``max_rows`` is the shared
+    state's cap (:func:`_max_rows`).
     """
     if not (
         ctx.forward_mode.is_decode()
         and 1 <= ctx.bs
-        and rows <= MAX_ROWS
+        and rows <= max_rows
         and rows % ctx.bs == 0
     ):
         return None
@@ -420,7 +450,8 @@ class _Qwen4ExpMonokernelLayer(MonokernelLayer):
         raise NotImplementedError
 
     def launch_chain(self, rows: int, ctx: ForwardContext) -> int | None:
-        return forward_chain(rows, ctx)
+        state = self.monokernel_state
+        return forward_chain(rows, ctx, MAX_ROWS if state is None else state.max_rows)
 
     def prefetches_ple(self, rows: int, ctx: ForwardContext) -> bool:
         """Whether the model starts this layer's PLE lookup before the layer
@@ -865,12 +896,14 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
         model: A Qwen4-Exp backbone (target or MTP draft).
 
     Raises:
-        ValueError: A layer cannot be packed. The error names every such
-            layer with its reasons.
+        ValueError: A layer cannot be packed (the error names every such
+            layer with its reasons), or TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS
+            is not an integer 1-8.
     """
     layers = model.layers
     if not any(isinstance(layer, MonokernelLayer) for layer in layers):
         return
+    max_rows = _max_rows()
     last = len(layers) - 1
     unserved: dict[int, list[str]] = {}
     for index, layer in enumerate(layers):
@@ -883,7 +916,10 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
         raise ValueError(unserved_error(type(model).__name__, unserved))
     device = next(model.parameters()).device
     state = Qwen4ExpMonokernelState(
-        device, max(layer.fused.scratch_pairs for layer in layers), len(layers)
+        device,
+        max(layer.fused.scratch_pairs for layer in layers),
+        len(layers),
+        max_rows=max_rows,
     )
     for index, layer in enumerate(layers):
         if index < last:

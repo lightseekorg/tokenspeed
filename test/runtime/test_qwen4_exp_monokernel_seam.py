@@ -70,6 +70,7 @@ from tokenspeed.runtime.models.qwen4_exp import (  # noqa: E402
 )
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (  # noqa: E402
     ATTENTION_TP,
+    MAX_ROWS,
     NOT_BF16_SHARED,
     NOT_MXFP4,
     NOT_RENORMALIZED,
@@ -78,6 +79,7 @@ from tokenspeed.runtime.models.qwen4_exp_monokernel import (  # noqa: E402
     Qwen4ExpMonokernelState,
     _common_reasons,
     _dense_all,
+    _max_rows,
     _moe_tensors,
     enable_decode_monokernels,
     forward_chain,
@@ -124,15 +126,15 @@ def test_draft_steps_take_the_kernels() -> None:
     has no recurrent state, and the rule never asks for it."""
     backend = _DraftBackend()
     first = AcceptedPrefixPublisher(backend, torch.tensor([7]))
-    assert forward_chain(4, _decode_ctx(1, 4, first)) == 4
-    assert forward_chain(1, _decode_ctx(1, 1, None)) == 1
-    assert forward_chain(4, _decode_ctx(4, 4, None)) == 1
+    assert forward_chain(4, _decode_ctx(1, 4, first), MAX_ROWS) == 4
+    assert forward_chain(1, _decode_ctx(1, 1, None), MAX_ROWS) == 1
+    assert forward_chain(4, _decode_ctx(4, 4, None), MAX_ROWS) == 1
     two = AcceptedPrefixPublisher(backend, torch.tensor([7, 9]))
-    assert forward_chain(4, _decode_ctx(2, 4, two)) == 2
-    assert forward_chain(8, _decode_ctx(2, 8, two)) == 4
-    assert forward_chain(12, _decode_ctx(3, 12, two)) is None
-    assert forward_chain(8, _decode_ctx(8, 8, None)) == 1
-    assert forward_chain(9, _decode_ctx(9, 9, None)) is None
+    assert forward_chain(4, _decode_ctx(2, 4, two), MAX_ROWS) == 2
+    assert forward_chain(8, _decode_ctx(2, 8, two), MAX_ROWS) == 4
+    assert forward_chain(12, _decode_ctx(3, 12, two), MAX_ROWS) is None
+    assert forward_chain(8, _decode_ctx(8, 8, None), MAX_ROWS) == 1
+    assert forward_chain(9, _decode_ctx(9, 9, None), MAX_ROWS) is None
 
 
 def test_a_target_verify_without_gated_deltanet_keeps_the_regular_path() -> None:
@@ -181,9 +183,9 @@ def test_a_target_verify_without_gated_deltanet_keeps_the_regular_path() -> None
             draft_narrowing=None,
         )
 
-    assert forward_chain(4, verify_ctx(4)) is None
+    assert forward_chain(4, verify_ctx(4), MAX_ROWS) is None
     # One row per request still takes the kernels.
-    assert forward_chain(1, verify_ctx(1)) == 1
+    assert forward_chain(1, verify_ctx(1), MAX_ROWS) == 1
 
 
 def test_every_fused_draft_layer_reads_the_lengths_from_before_the_publish() -> None:
@@ -197,7 +199,9 @@ def test_every_fused_draft_layer_reads_the_lengths_from_before_the_publish() -> 
             seq_lens.copy_(lengths)
 
     narrowing = AcceptedPrefixPublisher(_PublishingBackend(), torch.tensor([10, 11]))
-    state = Qwen4ExpMonokernelState(torch.device("cpu"), scratch_pairs=1, layers=1)
+    state = Qwen4ExpMonokernelState(
+        torch.device("cpu"), scratch_pairs=1, layers=1, max_rows=MAX_ROWS
+    )
     state.start_step()
     first = state.draft_lengths(seq_lens, narrowing)
     assert seq_lens.tolist() == [10, 11]
@@ -328,7 +332,7 @@ def test_a_launch_refuses_a_pending_residual() -> None:
     gets a pending residual. If one does, it fails instead of combining it."""
     layer = _MonokernelLayer()
     layer.monokernel_state = Qwen4ExpMonokernelState(
-        torch.device("cpu"), scratch_pairs=1, layers=1
+        torch.device("cpu"), scratch_pairs=1, layers=1, max_rows=MAX_ROWS
     )
     rows = torch.zeros(1, 2)
     with pytest.raises(RuntimeError, match="pending residual"):
@@ -346,7 +350,7 @@ def _launch(layer, aux_hidden_states):
     """Run ``layer`` as a one-row decode launch with the regular layer's
     keyword arguments, as ``Qwen4ExpModel.forward`` calls it."""
     layer.monokernel_state = Qwen4ExpMonokernelState(
-        torch.device("cpu"), scratch_pairs=1, layers=1
+        torch.device("cpu"), scratch_pairs=1, layers=1, max_rows=MAX_ROWS
     )
     rows = torch.zeros(1, 2)
     return layer(
@@ -564,3 +568,51 @@ def test_packing_refuses_block_fp8_experts_with_a_quantized_shared_expert() -> N
     )
     with pytest.raises(NoMonokernel, match=NOT_BF16_SHARED):
         _moe_tensors(mlp)
+
+
+def test_the_row_cap_reads_a_strict_integer(monkeypatch) -> None:
+    """TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS lowers the rows from
+    MAX_ROWS; anything but an integer 1-8 fails instead of falling back."""
+    monkeypatch.delenv("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", raising=False)
+    assert _max_rows() == MAX_ROWS == 8
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", "4")
+    assert _max_rows() == 4
+    for value in ("0", "9", "four", "4.5", "-1"):
+        monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", value)
+        with pytest.raises(ValueError, match="integer 1-8"):
+            _max_rows()
+
+
+def test_the_row_cap_gates_the_launches_and_sizes_the_state() -> None:
+    """With a cap of 4, one request's 4-row verify chain and draft steps of
+    up to 4 requests take the kernels, two requests' 8-row verify keeps the
+    regular path, and the state's constants hold 4 rows. A layer before
+    packing (no state) keeps MAX_ROWS."""
+    backend = _DraftBackend()
+    one = AcceptedPrefixPublisher(backend, torch.tensor([7]))
+    two = AcceptedPrefixPublisher(backend, torch.tensor([7, 9]))
+    state = Qwen4ExpMonokernelState(
+        torch.device("cpu"), scratch_pairs=1, layers=1, max_rows=4
+    )
+    layer = _MonokernelLayer()
+    layer.monokernel_state = state
+    assert layer.launch_chain(4, _decode_ctx(1, 4, one)) == 4
+    assert layer.launch_chain(4, _decode_ctx(4, 4, None)) == 1
+    assert layer.launch_chain(8, _decode_ctx(2, 8, two)) is None
+    assert layer.launch_chain(5, _decode_ctx(5, 5, None)) is None
+    assert state._no_page.shape == (4,)
+    assert max(bs * chain for bs, chain in state._scratch_rows) == 4
+    layer.monokernel_state = None
+    assert layer.launch_chain(8, _decode_ctx(2, 8, two)) == 4
+
+
+def test_enabling_the_monokernels_reads_the_row_cap(monkeypatch) -> None:
+    """The cap is read when the monokernels are enabled, not at import: a
+    malformed value fails there, and a valid one reaches the shared state."""
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", "nine")
+    with pytest.raises(ValueError, match="integer 1-8"):
+        enable_decode_monokernels(_Backbone([_PackingDelta(0), _PackingQSA(1)]))
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", "4")
+    model = _Backbone([_PackingDelta(0), _PackingQSA(1)])
+    enable_decode_monokernels(model)
+    assert model.monokernel_state.max_rows == 4
