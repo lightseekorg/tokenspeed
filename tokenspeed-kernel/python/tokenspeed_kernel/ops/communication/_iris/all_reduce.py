@@ -3430,12 +3430,20 @@ def iris_pull_twoshot_allreduce(
     for tile in range(block, gl.cdiv(part, BLOCK), gl.num_programs(0)):
         index = tile * BLOCK + offsets
         mask = index < part
+        # Issue every peer load before the first store: the stores may alias the
+        # loads, so a load-store pair per peer would serialize the remote reads.
+        loaded = ()
+        for step in gl.static_range(WORLD_SIZE):
+            loaded += (
+                gl.amd.cdna4.buffer_load(
+                    scratch[(RANK + step) % WORLD_SIZE], index, mask, 0, cache=".cg"
+                ),
+            )
         for step in gl.static_range(WORLD_SIZE):
             peer = (RANK + step) % WORLD_SIZE
-            values = gl.amd.cdna4.buffer_load(
-                scratch[(RANK + step) % WORLD_SIZE], index, mask, 0, cache=".cg"
+            gl.amd.cdna4.buffer_store(
+                loaded[step], output_ptr, peer * part + index, mask
             )
-            gl.amd.cdna4.buffer_store(values, output_ptr, peer * part + index, mask)
     # Phase two proves every peer consumed the old input. The next scratch
     # writer must enter an all-peer rendezvous after these gathers complete.
     gl.store(epochs + block, epoch)
