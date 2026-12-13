@@ -650,7 +650,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     }
     ShadowOccupancy shadow{*store_.HostPool(), store_.Groups()};
     // Nothing is evicted while free capacity fits every segment.
-    if (shadow.Fits(block_demands)) {
+    std::int64_t removals_until_fit = shadow.ParentShortfall(block_demands);
+    if (removals_until_fit == 0) {
         return HostPlacementPlan{.num_placed = segments.size()};
     }
     // These snapshots and indexes live for one plan only. Allocate their
@@ -1059,7 +1060,20 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     // unheld copy, and a second one takes those once the Host-only cache is
     // next, skipping the held copies the first one took.
     bool unheld_duplicates_deferred = false;
-    while (!shadow.Fits(block_demands)) {
+    const auto fits_after_removals = [&] {
+        if (removals_until_fit == 0) {
+            removals_until_fit = shadow.ParentShortfall(block_demands);
+        }
+        return removals_until_fit == 0;
+    };
+    const auto take_location = [&](std::uint32_t group_id, CacheBlockLocation location) {
+        shadow.Remove(group_id, location);
+        // A single removal can lower the parent shortfall by at most one.
+        if (removals_until_fit > 0) {
+            --removals_until_fit;
+        }
+    };
+    while (!fits_after_removals()) {
         // Descendants taken in this plan can bring an aged checkpoint within
         // the leaf distance, where it ranks by its own use.
         while (!candidates.empty() && candidates.top().aged_distance != 0 &&
@@ -1084,13 +1098,13 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                     return false;
                 }
                 if (taken.insert(duplicate.location).second) {
-                    shadow.Remove(duplicate.group_id, duplicate.location);
+                    take_location(duplicate.group_id, duplicate.location);
                     Victim victim;
                     victim.members.emplace_back(duplicate.group_id, duplicate.location);
                     victim.reason = &CacheEvictor::HostEvictionStats::duplicate_kv;
                     victims.push_back(std::move(victim));
                 }
-                return !shadow.Fits(block_demands);
+                return !fits_after_removals();
             });
             added_kv_duplicates = true;
             unheld_duplicates_deferred = deferred;
@@ -1225,7 +1239,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         for (const TakenNode& taken_node : taken_nodes) {
             bool takes_checkpoints = false;
             for (const HostEntry& entry : taken_node.entries) {
-                shadow.Remove(entry.group_id, entry.location);
+                take_location(entry.group_id, entry.location);
                 taken.insert(entry.location);
                 victim.members.emplace_back(entry.group_id, entry.location);
                 takes_checkpoints = takes_checkpoints || store_.GroupIsState(entry.group_id);
