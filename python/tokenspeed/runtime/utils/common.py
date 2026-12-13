@@ -52,8 +52,10 @@ import torch
 import torch.distributed
 import torch.distributed as dist
 from starlette.routing import Mount
+from tokenspeed_kernel.host_memory import host_numa_node
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.cache.host_allocation import bind_pages_to_node
 from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.utils.network import (  # noqa: F401
     get_free_port,
@@ -109,7 +111,9 @@ def maybe_inference_mode():
 
 
 def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
-    """Pin the current process to ``device_id``'s NUMA-local CPU set.
+    """Pin the current process to ``device_id``'s NUMA-local CPU set, and bind
+    the memory this thread and the threads it starts later allocate to the
+    device's host NUMA node (:func:`bind_pages_to_node`).
 
     NVIDIA-only optimization. No-op if the env var is False, the platform is not
     NVIDIA, or the process already has a constrained affinity (e.g., taskset).
@@ -134,9 +138,12 @@ def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
         return
 
     proc.cpu_affinity(list(cpu_affinity))
+    numa_node = host_numa_node(device_id)
+    if numa_node is not None:
+        bind_pages_to_node(numa_node)
     logger.info(
         f"Worker process {proc.pid!s} pinned to {len(cpu_affinity)!s} NUMA-local CPUs "
-        f"for device {device_id!s}.",
+        f"and its memory to host node {numa_node!s} for device {device_id!s}.",
     )
 
 

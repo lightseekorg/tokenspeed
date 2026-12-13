@@ -104,6 +104,36 @@ def pages_on_node(numa_node: int | None) -> Iterator[None]:
     if numa_node is None:
         yield
         return
+    numa = _numa_library(numa_node)
+    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    # The kernel reads and writes maxnode - 1 bits of a mask.
+    maxnode = _NODE_MASK_BITS + 1
+    mode = ctypes.c_int()
+    saved = (ctypes.c_ulong * (_NODE_MASK_BITS // word_bits))()
+    if numa.get_mempolicy(ctypes.byref(mode), saved, maxnode, None, 0):
+        raise OSError(ctypes.get_errno(), "get_mempolicy failed")
+    _bind_to_node(numa, numa_node)
+    try:
+        yield
+    finally:
+        if numa.set_mempolicy(mode.value, saved, maxnode):
+            raise OSError(ctypes.get_errno(), "restoring the memory policy failed")
+
+
+def bind_pages_to_node(numa_node: int) -> None:
+    """Bind the pages this thread and the threads it starts later allocate to ``numa_node``.
+
+    A worker binds when it pins its CPUs, before it creates its CUDA context.
+    Unbound, its allocations prefer the node and fall back to the other one
+    once the node's free memory runs out, which weight reads filling the
+    page cache can do at any point of the startup or of serving when the
+    kernel does not reclaim per node (``vm.zone_reclaim_mode`` 0). Bound,
+    the node reclaims its page cache instead.
+    """
+    _bind_to_node(_numa_library(numa_node), numa_node)
+
+
+def _numa_library(numa_node: int) -> ctypes.CDLL:
     library = ctypes.util.find_library("numa")
     if library is None:
         raise OSError(f"binding Host memory to NUMA node {numa_node} needs libnuma")
@@ -116,22 +146,15 @@ def pages_on_node(numa_node: int | None) -> Iterator[None]:
         ctypes.c_ulong,
     ]
     numa.set_mempolicy.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    return numa
+
+
+def _bind_to_node(numa: ctypes.CDLL, numa_node: int) -> None:
     word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
-    # The kernel reads and writes maxnode - 1 bits of a mask.
-    maxnode = _NODE_MASK_BITS + 1
-    mode = ctypes.c_int()
-    saved = (ctypes.c_ulong * (_NODE_MASK_BITS // word_bits))()
-    if numa.get_mempolicy(ctypes.byref(mode), saved, maxnode, None, 0):
-        raise OSError(ctypes.get_errno(), "get_mempolicy failed")
-    bound = (ctypes.c_ulong * len(saved))()
+    bound = (ctypes.c_ulong * (_NODE_MASK_BITS // word_bits))()
     bound[numa_node // word_bits] = 1 << (numa_node % word_bits)
-    if numa.set_mempolicy(_MPOL_BIND, bound, maxnode):
+    if numa.set_mempolicy(_MPOL_BIND, bound, _NODE_MASK_BITS + 1):
         raise OSError(ctypes.get_errno(), f"binding to NUMA node {numa_node} failed")
-    try:
-        yield
-    finally:
-        if numa.set_mempolicy(mode.value, saved, maxnode):
-            raise OSError(ctypes.get_errno(), "restoring the memory policy failed")
 
 
 def registered_host_bytes(nbytes: int) -> int:

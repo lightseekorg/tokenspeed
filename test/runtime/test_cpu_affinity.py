@@ -40,6 +40,7 @@ class _Process:
 
     def __init__(self, cpus):
         self.cpus = list(cpus)
+        self.memory_nodes = []
 
     def cpu_affinity(self, cpus=None):
         if cpus is not None:
@@ -55,6 +56,9 @@ def worker(monkeypatch):
     process = _Process(range(8))
     monkeypatch.setattr(common.psutil, "Process", lambda: process)
     monkeypatch.setattr(common.psutil, "cpu_count", lambda: 8)
+    # Device d sits on host node d; record the binds instead of changing this process's policy.
+    monkeypatch.setattr(common, "host_numa_node", lambda device_id: device_id)
+    monkeypatch.setattr(common, "bind_pages_to_node", process.memory_nodes.append)
     platform = PlatformInfo(
         vendor="nvidia",
         arch_version=ArchVersion(9, 1),
@@ -78,6 +82,7 @@ def test_worker_binding_is_vendor_scoped(monkeypatch, worker, vendor):
     )
     common.maybe_set_numa_aware_cpu_affinity(1)
     assert process.cpus == ([2, 3, 6, 7] if vendor != "amd" else list(range(8)))
+    assert process.memory_nodes == ([1] if vendor != "amd" else [])
 
 
 @pytest.mark.parametrize("restricted", [False, True])
@@ -93,6 +98,7 @@ def test_disabled_or_externally_constrained_affinity_is_preserved(
     monkeypatch.setattr(common, "current_platform", lambda: platform)
     common.maybe_set_numa_aware_cpu_affinity(0)
     assert process.cpus == original
+    assert process.memory_nodes == []
 
 
 def test_pta_affinity_configuration_does_not_change_nvidia(monkeypatch, worker):

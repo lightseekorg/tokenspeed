@@ -183,13 +183,14 @@ class DistributedInitializer:
         *,
         before_memory_profile: Callable[[], None] | None = None,
     ) -> float:
+        # Pin CPUs and memory first: the context set_device creates keeps its driver memory where it was made.
+        if config.device == "cuda":
+            maybe_set_numa_aware_cpu_affinity(config.gpu_id)
         torch.get_device_module(config.device).set_device(config.gpu_id)
         logger.info(
             "Init torch distributed begin. Avail mem="
             f"{get_available_gpu_memory(config.device, config.gpu_id):.4f} GB",
         )
-        if config.device == "cuda":
-            maybe_set_numa_aware_cpu_affinity(config.gpu_id)
 
         # Determine backend
         if config.device == "cuda":
