@@ -477,6 +477,7 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
     const std::int32_t replay_tokens = std::max(config_.prefix_replay_tokens, 1);
     const std::int32_t max_cacheable_tokens = std::max(
         std::min({request->PrefillSize() - replay_tokens, request->MaxCachedPrefixTokens(), max_probe_tokens}), 0);
+    match.max_cacheable_tokens = max_cacheable_tokens;
     // The last token is recomputed, so a page the prompt fills exactly can
     // never be hit -- except on the D role, whose prompt-end state check
     // needs the prompt's last page hashed when the prompt ends on it.
@@ -873,6 +874,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // Read before the lone-request hand-over below may take the probe.
     std::int32_t probed_device_full_page_tokens = match.probe.device.full_page_tokens;
     const bool had_state_hit = hit_tokens > 0 || match.probe.state_at_prompt_end.has_value();
+    bool cold_start_fallback = false;
     std::optional<AdmissionResult> admission;
     if (writes_checkpoint) {
         ++checkpoint_stats_->planned;
@@ -919,6 +921,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             if (std::optional<ColdFirstChunkAdmission> cold_admission = tryAdmitLoneFirstChunkWithoutPrefixHit(
                     plan, *request, source, tables, unyielded_budget, decode_input_tokens, kv_token_limit, yield_tokens,
                     headroom, state_checkpoint)) {
+                cold_start_fallback = true;
                 admission = std::move(cold_admission->admission);
                 tokens_this_round = cold_admission->tokens;
                 hit_tokens = 0;
@@ -937,6 +940,37 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     if (!admission) {
         feedback.admission_failed = true;
         return FirstChunkOutcome{};
+    }
+    if (const auto& landed = request->GetIf<fsm::Submitted>()->admission.peer_landing) {
+        if (hit_tokens >= landed->end_tokens) {
+            request->peer_local_reason = nullptr;
+        } else {
+            const char* miss_reason = nullptr;
+            const char* detail = nullptr;
+            if (cold_start_fallback) {
+                miss_reason = "landing_admission_fallback";
+                detail = "cold_start_fallback";
+            } else if (landed->cache_cleared) {
+                miss_reason = "landing_cache_cleared";
+                detail = "cache_cleared";
+            } else if (landed->ready_hold_expired) {
+                miss_reason = "landing_ready_hold_expired";
+                detail = "ready_hold_expired";
+            } else if (match.max_cacheable_tokens < landed->end_tokens) {
+                miss_reason = "landing_admission_fallback";
+                detail = "probe_clamped";
+            } else if (landed->has_tail && landed->end_tokens % prefix_granularity != 0 &&
+                       hit_tokens >= (landed->end_tokens / prefix_granularity) * prefix_granularity) {
+                miss_reason = "landing_evicted";
+                detail = "tail_evicted";
+            } else {
+                miss_reason = "landing_evicted";
+                detail = "base_evicted";
+            }
+            request->peer_local_reason = miss_reason;
+            spdlog::debug("[Peer] rid={} Host landing [{}, {}) reused {} tokens at admission (reason={}, detail={})",
+                          request->Id(), landed->begin_tokens, landed->end_tokens, hit_tokens, miss_reason, detail);
+        }
     }
     request->HoldSessionAccess(std::move(admission->session_access));
     const bool completes_prefill = tokens_this_round == unscheduled;

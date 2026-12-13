@@ -445,13 +445,22 @@ def iris_pull_allgather_rows(
     lanes = gl.arange(0, BLOCK, layout=layout)
     for tile in range(program, gl.cdiv(local_elements, BLOCK), gl.num_programs(0)):
         offsets = tile * BLOCK + lanes
+        # Issue every peer load before the first store: the stores may alias the
+        # loads, so a load-store pair per peer would serialize the WORLD_SIZE
+        # remote reads.
+        loaded = ()
         for step in gl.static_range(WORLD_SIZE):
             destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
             mask = (offsets < local_elements) & (destination < rows * WIDTH)
-            values = gl.amd.cdna4.buffer_load(
-                peers[(RANK + step) % WORLD_SIZE], offsets, mask, 0, cache=".cg"
+            loaded += (
+                gl.amd.cdna4.buffer_load(
+                    peers[(RANK + step) % WORLD_SIZE], offsets, mask, 0, cache=".cg"
+                ),
             )
-            gl.amd.cdna4.buffer_store(values, output, destination, mask)
+        for step in gl.static_range(WORLD_SIZE):
+            destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
+            mask = (offsets < local_elements) & (destination < rows * WIDTH)
+            gl.amd.cdna4.buffer_store(loaded[step], output, destination, mask)
     # The next producer may reuse the owner scratch.
     WAIT_VMEM()
     gl.barrier()

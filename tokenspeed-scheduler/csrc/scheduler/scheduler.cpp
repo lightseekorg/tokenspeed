@@ -274,11 +274,15 @@ void Scheduler::CancelStorageForClear() {
             if (const auto* prefetch = request->GetIf<fsm::Prefetching>();
                 prefetch != nullptr && prefetch->lease.IssuedBy(*peer_host_landings_)) {
                 request->Apply(fsm::FinishPrefetchEvent{std::nullopt});
+                request->peer_local_reason = "landing_cache_cleared";
             }
             if (auto* admission = request->AdmissionResourcesPtr();
                 admission != nullptr && admission->storage_hold &&
                 admission->storage_hold->lease.IssuedBy(*peer_host_landings_)) {
                 admission->storage_hold.reset();
+                if (admission->peer_landing) {
+                    admission->peer_landing->cache_cleared = true;
+                }
             }
         }
     }
@@ -348,6 +352,11 @@ bool Scheduler::ClearCacheRetainingStorage() {
     CancelStorageForClear();
     if (storage_transfers_) storage_transfers_->RetainForClear();
     coordinator_.ClearCacheRetainingStorage();
+    for (auto& request : requests_) {
+        if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
+            admission->peer_landing->cache_cleared = true;
+        }
+    }
     kv_event_undescribed_lower_tier_.clear();
     ++plan_calls_;
     spdlog::info("[Scheduler] flush completed with old storage references retained; remaining L3 capacity available");
@@ -391,6 +400,11 @@ bool Scheduler::clearCache(bool include_host) {
     }
     ++plan_calls_;
     if (include_host) {
+        for (auto& request : requests_) {
+            if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
+                admission->peer_landing->cache_cleared = true;
+            }
+        }
         kv_event_undescribed_lower_tier_.clear();
         if (storage_transfers_) storage_transfers_->ClearMetadata();
     }
@@ -1022,7 +1036,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
             request->Apply(fsm::StartPeerLookupEvent{grant->lookup.lease, grant->lookup.deadline_us});
             request->GetIf<fsm::PeerLooking>()->host_grant = std::move(grant);
         } else if (request->IsAnyOf<fsm::Prefilling, fsm::PrefillDone>()) {
-            plan.peer_local_choices.emplace_back(request->Id(), "host_wait_local");
+            plan.peer_local_choices.emplace_back(request->Id(), "local_sufficient");
         }
     }
     // What the build's admissions and restores evicted under the write-back

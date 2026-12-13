@@ -85,6 +85,8 @@ def iris_a2a_transpose_qkvg(
         source_offsets = (
             (offsets // WIDTH) * 18432 + RANK * BUNDLE_WIDTH + offsets % WIDTH
         )
+        # All peer loads first, then the stores (see iris_pull_allgather_rows).
+        loaded = ()
         for step in gl.static_range(WORLD_SIZE):
             destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
             mask = (offsets < local_elements) & (destination < rows * WIDTH)
@@ -103,7 +105,11 @@ def iris_a2a_transpose_qkvg(
                     0,
                     cache=".cg",
                 )
-            gl.amd.cdna4.buffer_store(values, output, destination, mask)
+            loaded += (values,)
+        for step in gl.static_range(WORLD_SIZE):
+            destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
+            mask = (offsets < local_elements) & (destination < rows * WIDTH)
+            gl.amd.cdna4.buffer_store(loaded[step], output, destination, mask)
     # The output projection may immediately overwrite this buffer. Every reader
     # must finish before any rank returns to that producer on the main stream.
     WAIT_VMEM()
