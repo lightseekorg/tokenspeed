@@ -20,8 +20,9 @@
 
 """FP4 expert GEMMs using routes and quantized inputs produced in one launch."""
 
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 from flashinfer.autotuner import AutoTuner
@@ -80,7 +81,45 @@ def supports_fused_routing(
     )
 
 
-def make_nvfp4_runner(module, spec, local_experts, packed, scales, w, body_kwargs):
+class _ExpertSpec(Protocol):
+    """Minimal expert partition metadata required to build an NVFP4 MoE runner."""
+
+    num_experts: int
+    top_k: int
+
+
+def make_nvfp4_runner(
+    module: Any,
+    spec: _ExpertSpec,
+    local_experts: int,
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    w: torch.nn.Module,
+    body_kwargs: Mapping[str, Any],
+) -> Any:
+    """Build a TRT-LLM shuffled-weight NVFP4 ``MoERunner`` for one expert slice.
+
+    Args:
+        module: Loaded private FlashInfer SM100 FP4 MoE namespace returned by
+            ``private_fp4_moe_module()``, exposing ``moe_op`` and ``MoERunner``.
+        spec: Layer expert specification providing global ``num_experts`` and
+            ``top_k``.
+        local_experts: Number of experts executed by this runner (all local
+            experts for single-domain execution, or half per locality domain).
+        packed: Packed uint8 NVFP4 activation codes of shape
+            ``[rows, hidden // 2]`` used to derive ``hidden_size`` and
+            activation dtype.
+        scales: E4M3 activation block scales of shape ``[rows, hidden // 16]``
+            paired with ``packed``.
+        w: Expert module supplying ``intermediate_size_per_partition``.
+        body_kwargs: FlashInfer runner options from ``_nvfp4_runner_kwargs``;
+            must contain ``gemm1_weights``, ``gemm1_weights_scale``, and
+            ``activation_type``.
+
+    Returns:
+        A configured ``module.MoERunner`` instance bound to ``module.moe_op``
+        for shuffled MajorK NVFP4 weights with ``local_experts`` local experts.
+    """
     return module.MoERunner(
         module.moe_op,
         top_k=spec.top_k,

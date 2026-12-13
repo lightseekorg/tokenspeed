@@ -20,6 +20,9 @@
 
 """Run two local expert ranges on the matching locality-domain streams."""
 
+from collections.abc import Mapping
+from typing import Any
+
 import torch
 from flashinfer.fused_moe.da_moe import DABody
 from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
@@ -68,13 +71,41 @@ def _local_kwargs(kwargs, domain, experts):
 _layouts = {}
 
 
-def dual_domain_apply(x, w, logits, kwargs):
+def dual_domain_apply(
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    logits: torch.Tensor,
+    kwargs: Mapping[str, Any],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Route BF16 rows from logits and run the two halves of localized NVFP4 weights.
 
-    kwargs carries the FlashInfer runner options and expert tensors. Warm each
-    geometry before capture to cache its workspace layout. Scratch belongs to
-    the call. Both domain streams rejoin the caller before it consumes the
-    returned FC2 rows, top-k weights, and inverse row map.
+    Warm each ``(device, rows, enable_pdl)`` geometry eagerly before CUDA graph
+    capture so the host-only workspace layout descriptor is cached. Each call
+    owns its scratch buffers, and both locality-domain streams rejoin the
+    caller's stream before returning.
+
+    Args:
+        x: Contiguous CUDA BF16 hidden states of shape ``[rows, hidden]`` with
+            ``33 <= rows <= 512`` and ``hidden == 2560``.
+        w: Expert module on the same CUDA device providing ``_spec``
+            (``num_experts == 512``, ``top_k == 10``),
+            ``intermediate_size_per_partition == 640``, scalar FP32
+            ``w13_input_scale_quant``, and shuffled NVFP4 expert weights
+            whose two halves reside on locality domains 0 and 1.
+        logits: Contiguous BF16 router scores of shape ``[rows, num_experts]``
+            on the same CUDA device as ``x``.
+        kwargs: FlashInfer NVFP4 runner options and full-expert weight/scale
+            tensors from ``_nvfp4_runner_kwargs``. Must include ``enable_pdl``,
+            ``activation_type``, ``gemm1_weights``, and ``gemm1_weights_scale``;
+            every non-scalar tensor must have ``shape[0] == num_experts`` and is
+            narrowed per domain.
+
+    Returns:
+        A 3-tuple ``(fc2_output, topk_weights, expanded_idx_to_permuted_idx)``
+        for deferred finalization: concatenated per-domain BF16 FC2 rows of
+        shape ``[2 * half_rows, hidden]``, BF16 top-k routing weights of shape
+        ``[rows, top_k]``, and the flat int32 map of shape ``[rows * top_k]``
+        from expanded ``(token, slot)`` indices into ``fc2_output``.
     """
     rows, hidden = x.shape
     experts = w._spec.num_experts
@@ -153,6 +184,10 @@ def dual_domain_apply(x, w, logits, kwargs):
     caller = torch.cuda.current_stream(x.device)
     for stream in streams:
         stream.wait_stream(caller)
+    # FlashInfer 0.7.7 only accepts a per-domain SM count through its column-
+    # sharded localized_weights path (which requires intermediate_size % 256 == 0).
+    # Expert-sharded bodies launch through forward_from_metadata on each domain
+    # stream without an SM-count override until FlashInfer exposes one.
     try:
         for stream, slot, scratch, local in zip(
             streams, slots, workspaces, options, strict=True

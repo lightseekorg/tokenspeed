@@ -39,6 +39,7 @@ class _ExpertPartition:
     num_local_experts: int = 512
     top_k: int = 10
     ep_rank: int = 0
+    hidden_size: int = 2560
 
 
 class _PackedExperts(torch.nn.Module):
@@ -265,39 +266,129 @@ def test_fused_from_logits_replay(routing, recipe):
     )
 
 
+class _RawNvfp4Experts(torch.nn.Module):
+    """Unshuffled NVFP4 expert weights consumed by ``moe_process_weights``."""
+
+    def __init__(self, generator: torch.Generator) -> None:
+        super().__init__()
+        from flashinfer.tllm_enums import RoutingMethodType
+
+        self._spec = _ExpertPartition()
+        self._routing_method_type = RoutingMethodType.RenormalizeNaive
+        self._normalize_topk_weights = True
+        self._routing_logits_dtype = torch.bfloat16
+        self._correction_bias = None
+        self._n_group = 0
+        self._topk_group = 0
+        self._routed_scaling_factor = 1.0
+        self.intermediate_size_per_partition = 640
+        self.peer_weights = None
+        self.tp_size = 1
+        self.ep_size = 1
+        self.activation = "silu"
+        self.swiglu_arg = None
+        self.swiglu_beta = None
+
+        def packed(rows, cols):
+            return torch.nn.Parameter(
+                torch.randint(
+                    256,
+                    (512, rows, cols),
+                    generator=generator,
+                    device="cuda",
+                    dtype=torch.uint8,
+                ),
+                requires_grad=False,
+            )
+
+        def scales(rows, cols):
+            # Finite, nonuniform E4M3 block scales in [1/32, 1/8).
+            return torch.nn.Parameter(
+                torch.randint(
+                    0x10,
+                    0x20,
+                    (512, rows, cols),
+                    generator=generator,
+                    device="cuda",
+                    dtype=torch.uint8,
+                ).view(torch.float8_e4m3fn),
+                requires_grad=False,
+            )
+
+        self.w13_weight = packed(1280, 1280)
+        self.w13_weight_scale = scales(1280, 160)
+        self.w13_weight_scale_2 = torch.nn.Parameter(
+            torch.ones((512, 2), device="cuda", dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.w2_weight = packed(2560, 320)
+        self.w2_weight_scale = scales(2560, 40)
+        self.w2_weight_scale_2 = torch.nn.Parameter(
+            torch.ones(512, device="cuda", dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.w13_input_scale = torch.nn.Parameter(
+            torch.ones(1, device="cuda", dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.w2_input_scale = torch.nn.Parameter(
+            torch.ones(512, device="cuda", dtype=torch.float32),
+            requires_grad=False,
+        )
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="requires SM107",
 )
 def test_dual_domain_graph_after_weight_resume(tmp_path):
-    from flashinfer import ActivationType, fp4_quantize
+    from flashinfer import fp4_quantize
     from flashinfer.locality_domain import get_localized_domains
     from tokenspeed_kernel.ops.moe import flashinfer as backend
-    from tokenspeed_kernel.ops.moe._flashinfer.dual_domain import dual_domain_apply
+    from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
     from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
-    from tokenspeed_kernel.thirdparty.cuda.locality_weights import LocalizedWeight
+    from tokenspeed_kernel.platform import pdl_enabled
+
+    plan = moe_plan(
+        weight_dtype="nvfp4",
+        input_dtype=torch.bfloat16,
+        activation="swiglu",
+        requires_deferred_finalize=True,
+        routing_mode="kernel_routing",
+        ep_size=1,
+        ispp=640,
+        hidden=2560,
+        swiglu_form="standard",
+        activation_clamped=False,
+        expert_id_repeats=False,
+        num_experts=512,
+        top_k=10,
+        internal_activation_dtype="input",
+        fast_math=True,
+        combine_order="rank",
+        features=frozenset(),
+        solution="flashinfer_dual_domain",
+    )
+    assert plan["apply_kernel_name"] == "flashinfer_dual_domain_nvfp4_moe_apply"
 
     generator = torch.Generator(device="cuda").manual_seed(181)
-    weights = _PackedExperts(generator)
+    weights = _RawNvfp4Experts(generator)
+    prepared = moe_process_weights(plan, weights)
+    assert prepared.storage is not None
+
     domains = get_localized_domains(weights.g1_alphas.device)
-    owned = []
-
-    def localize(tensor):
-        storage = LocalizedWeight(tensor)
-        placed = storage.view()
-        assert torch.equal(placed, tensor)
-        assert [domains.pointer_domain(part) for part in placed.chunk(2)] == [0, 1]
-        owned.append(storage)
-        return placed
-
-    weights.gemm1_weights_fp4_shuffled = localize(weights.gemm1_weights_fp4_shuffled)
-    weights.gemm1_scales_fp4_shuffled = localize(weights.gemm1_scales_fp4_shuffled)
-    weights.gemm2_weights_fp4_shuffled = localize(weights.gemm2_weights_fp4_shuffled)
-    weights.gemm2_scales_fp4_shuffled = localize(weights.gemm2_scales_fp4_shuffled)
-    kwargs = backend._nvfp4_runner_kwargs(
-        weights, weights._spec, ActivationType.Swiglu.value, True
+    localized_params = (
+        weights.gemm1_weights_fp4_shuffled,
+        weights.gemm1_scales_fp4_shuffled,
+        weights.gemm2_weights_fp4_shuffled,
+        weights.gemm2_scales_fp4_shuffled,
     )
+    addresses = [[part.data_ptr() for part in p.chunk(2)] for p in localized_params]
+    for param in localized_params:
+        assert [domains.pointer_domain(part) for part in param.chunk(2)] == [0, 1]
+
     x, logits = _sample(generator, 0.25, use_4over6=False)
+    enable_pdl = pdl_enabled()
 
     def finalize(result):
         fc2, scores, row_map = result
@@ -306,7 +397,9 @@ def test_dual_domain_graph_after_weight_resume(tmp_path):
         )
 
     def candidate():
-        return finalize(dual_domain_apply(x, weights, logits, kwargs))
+        return finalize(
+            moe_apply(plan, x, weights, logits, do_finalize=False, routing_staged=False)
+        )
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -338,6 +431,38 @@ def test_dual_domain_graph_after_weight_resume(tmp_path):
         ]
         assert len(fc1) == len(set(fc1)) == 2
         assert sorted(fc1) == sorted(fc2)
+
+        # Calls outside the 33-512 deferred range fall back to the hybrid path
+        # on the same localized contiguous weights.
+        small_q, small_sf = fp4_quantize(
+            x[:16],
+            weights.w13_input_scale_quant,
+            is_sf_swizzled_layout=False,
+            enable_pdl=enable_pdl,
+        )
+        small_ref = backend._flashinfer_trtllm_nvfp4_moe_apply(
+            x[:16],
+            weights,
+            logits[:16],
+            None,
+            None,
+            True,
+            enable_pdl,
+            routed=False,
+            x_quantized=(small_q, small_sf),
+        )
+        small_actual = moe_apply(
+            plan,
+            x[:16],
+            weights,
+            logits[:16],
+            do_finalize=True,
+            routing_staged=False,
+        )
+        torch.testing.assert_close(
+            small_actual, small_ref, atol=0.015625, rtol=0.015625
+        )
+
         for _ in range(2):
             x_new, logits_new = _sample(generator, 0.5, use_4over6=False)
             x.copy_(x_new)
@@ -346,7 +471,7 @@ def test_dual_domain_graph_after_weight_resume(tmp_path):
                 x,
                 weights.w13_input_scale_quant,
                 is_sf_swizzled_layout=False,
-                enable_pdl=True,
+                enable_pdl=enable_pdl,
             )
             ref = finalize(
                 backend._flashinfer_trtllm_nvfp4_moe_apply(
@@ -356,16 +481,22 @@ def test_dual_domain_graph_after_weight_resume(tmp_path):
                     None,
                     None,
                     False,
-                    True,
+                    enable_pdl,
                     routed=False,
                     x_quantized=(q, sf),
                 )
             )
             stream.synchronize()
-            for storage in owned:
-                storage.release_storage(backup=True)
-            for storage in owned:
-                storage.resume_storage(backup=True)
+            prepared.storage.release_storage(backup=True)
+            prepared.storage.resume_storage(backup=True)
+            assert [
+                [part.data_ptr() for part in p.chunk(2)] for p in localized_params
+            ] == addresses
+            for param in localized_params:
+                assert [domains.pointer_domain(part) for part in param.chunk(2)] == [
+                    0,
+                    1,
+                ]
             graph.replay()
             torch.testing.assert_close(output, ref, atol=0.015625, rtol=0.015625)
 
