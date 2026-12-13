@@ -3562,6 +3562,10 @@ def _try_gluon_largem_gfx950(
     )
 
 
+# Rows past the K3.1 decode batches (48 requests x 6 verify tokens).
+_GLUON_MM_MIN_M_GFX1250 = 288
+
+
 def _try_gluon_largem_gfx1250(
     activation: torch.Tensor,
     weight: torch.Tensor,
@@ -3593,18 +3597,43 @@ def _try_gluon_largem_gfx1250(
                 or not out.is_contiguous()
             )
         )
-        or not use_gluon_largem_gfx1250(
-            int(activation.shape[0]),
-            int(activation.shape[1]),
-            int(weight.shape[0]),
-        )
     ):
         return None
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+        _LARGEM_MIN_M,
+        _LARGEM_SHAPES,
+        gluon_mm_a16w16_gfx1250,
         gluon_mm_a16w16_largem_gfx1250,
+        use_gluon_mm_a16w16_gfx1250,
+        use_gluon_wmma_dense_gfx1250,
     )
 
-    return gluon_mm_a16w16_largem_gfx1250(activation, weight, out=out)
+    m, k, n = (
+        int(activation.shape[0]),
+        int(activation.shape[1]),
+        int(weight.shape[0]),
+    )
+    if use_gluon_largem_gfx1250(m, k, n):
+        return gluon_mm_a16w16_largem_gfx1250(activation, weight, out=out)
+    # Past a large-M shape's row limit the vendor GEMM measured as fast or
+    # faster (_LARGEM_MAX_M); keep it there.
+    if m >= _LARGEM_MIN_M and (k, n) in _LARGEM_SHAPES:
+        return None
+    # Where no Gluon decode/mid-M tile takes the rows, mm() falls back to the
+    # vendor GEMM, which has no tuned table on gfx1250; the general Gluon GEMM
+    # beats it there. Over 14 K3.1 TP8 projections at 23 row counts from 384
+    # to 8192 (MI455X, cold weights): 1.12x summed; e.g. the dense MLP gate/up
+    # at 384 rows 130 -> 35 us, the DSA projection (3808 x 7168) at 1024 rows
+    # 86 -> 36 us, q_b (6400 x 1536) at 2048 rows 68 -> 20 us; at most 8%
+    # slower in one cell (3808 x 7168 at 2560 rows); the mid-M tiles' rows
+    # are unchanged.
+    if (
+        m > _GLUON_MM_MIN_M_GFX1250
+        and not use_gluon_wmma_dense_gfx1250(m, k, n)
+        and use_gluon_mm_a16w16_gfx1250(m, k, n)
+    ):
+        return gluon_mm_a16w16_gfx1250(activation, weight, torch.bfloat16, out=out)
+    return None
 
 
 def _validate_fallback_projection(
