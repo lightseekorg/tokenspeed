@@ -322,6 +322,10 @@ public:
             const CacheEntry* peer = entry().common_peer;
             return peer != nullptr && peer->block_ref.IsOwnedBy(pool);
         }
+        // Acquires the paired common copy when it belongs to `pool`, or
+        // returns an empty CacheBlockRef otherwise. On success, the peer stays
+        // pinned (including Host boundary pin accounting) until the returned
+        // reference and any copies of it are released.
         CacheBlockRef AcquireCommonCopy(const BlockPool& pool) const {
             if (!HasCommonCopy(pool)) return {};
             CacheEntry& peer = *entry().common_peer;

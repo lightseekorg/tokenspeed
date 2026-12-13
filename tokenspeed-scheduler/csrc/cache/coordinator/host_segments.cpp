@@ -1879,11 +1879,14 @@ HostCache::HostAllocationBatch HostCache::acquireHostPlacement(const HostPlaceme
         if (plan.victims.size() - i > kPrefetchDistance) {
             const auto& future = plan.victims[i + kPrefetchDistance];
             host.PrefetchRelease(future.location);
-            store_.Groups()[future.group_id].Index().PrefetchEvictions(host, nullptr, &future.location, nullptr);
+            store_.Groups()[future.group_id].Index().PrefetchEvictions(host, /*slot=*/nullptr,
+                                                                       /*entry=*/&future.location,
+                                                                       /*removal=*/nullptr);
         }
         if (plan.victims.size() - i > kPrefetchDistance / 2) {
             const auto& future = plan.victims[i + kPrefetchDistance / 2];
-            store_.Groups()[future.group_id].Index().PrefetchEvictions(host, nullptr, nullptr, &future.location);
+            store_.Groups()[future.group_id].Index().PrefetchEvictions(host, /*slot=*/nullptr, /*entry=*/nullptr,
+                                                                       /*removal=*/&future.location);
         }
         // A checkpoint takes the other State groups' at its hash along.
         if (store_.Groups()[group_id].Index().Contains(*store_.HostPool(), location)) {
