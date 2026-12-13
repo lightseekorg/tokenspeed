@@ -855,6 +855,78 @@ def test_spawned_host_inherits_start_context_environment(
         proc.join(timeout=10)
 
 
+@pytest.mark.parametrize(
+    "role,mib,global_mode,per_size,env,set_default",
+    [
+        ("decode", 512, "always [madvise] never", "[inherit]", {}, True),
+        ("prefill", 512, "[never]", "[always]", {}, True),
+        ("null", 512, "[madvise]", "[inherit]", {}, True),
+        ("encode", 512, "[always]", "[inherit]", {}, True),
+        ("decode", 1024, "[never]", "[madvise]", {}, True),
+        ("decode", 512, "[always]", None, {}, True),
+        ("decode", 512, "[always]", "always inherit madvise [never]", {}, False),
+        ("decode", 512, "[never]", "[inherit]", {}, False),
+        ("decode", 512, "[never]", None, {}, False),
+        ("decode", 2, "[always]", "[inherit]", {}, False),
+        ("decode", None, "[always]", None, {}, False),
+        ("decode", 512, None, "[inherit]", {}, False),
+        ("decode", 512, "[always]", "unreadable policy", {}, False),
+        ("decode", 512, "[always]", None, {"MIMALLOC_ALLOW_THP": "1"}, False),
+        ("prefill", 512, "[always]", None, {"mimalloc_allow_thp": "2"}, False),
+    ],
+)
+def test_host_thp_policy(
+    tmp_path, monkeypatch, role, mib, global_mode, per_size, env, set_default
+):
+    def parent_options():
+        return {
+            k: v for k, v in os.environ.items() if k.upper() == "MIMALLOC_ALLOW_THP"
+        }
+
+    for key in parent_options():
+        monkeypatch.delenv(key)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    monkeypatch.setattr("tokenspeed.runtime.engine.rust_host._THP_ROOT", tmp_path)
+    if mib is not None:
+        (tmp_path / "hpage_pmd_size").write_text(f"{mib << 20}\n")
+    if global_mode is not None:
+        (tmp_path / "enabled").write_text(global_mode)
+    if per_size is not None:
+        directory = tmp_path / f"hugepages-{mib * 1024}kB"
+        directory.mkdir()
+        (directory / "enabled").write_text(per_size)
+
+    binary = _fake_host(
+        tmp_path,
+        """
+        import os
+        connection.recv_bytes()
+        thp = {k: v for k, v in os.environ.items() if k.upper() == "MIMALLOC_ALLOW_THP"}
+        connection.send({"status": "ready", "thp": thp})
+        time.sleep(600)
+        """,
+    )
+    args = ServerArgs(
+        model="x",
+        disaggregation_mode=role,
+        disaggregation_transfer_backend="mooncake",
+    )
+    args.mapping.rank = 0
+    proc, reader = start_rust_host(
+        binary, args, PortArgs.init_new(args), nullcontext(), None, False
+    )
+    try:
+        (ready,) = receive_ready_messages([reader], [proc])
+        assert ready["thp"] == ({"MIMALLOC_ALLOW_THP": "0"} if set_default else env)
+        assert parent_options() == env
+    finally:
+        reader.close()
+        proc.terminate()
+        proc.join(timeout=10)
+
+
 def test_a_host_that_dies_before_ready_fails_the_launch(tmp_path):
     binary = _fake_host(tmp_path, "connection.recv()\nsys.exit(3)\n")
     proc, reader = start_rust_host(binary, *_rank_args(0), nullcontext(), None, False)
