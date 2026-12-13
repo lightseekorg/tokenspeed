@@ -642,14 +642,14 @@ Per-request cost and feedback details are logged at debug level.
 Reader decision details are available in `tokenspeed:peer_decisions_total`.
 Local admission, no-attempt, and post-landing reuse-miss reasons count once at
 request termination and describe the last observed choice (`admission`,
-`lookup_miss`, `incompatible`, `local_sufficient`, `local_blocked`,
-`landing_ready_hold_expired`, `landing_evicted`, `landing_cache_cleared`,
-`landing_admission_fallback`, `landing_unknown`, or `unknown`). When a
-completed Host landing is unused or only partially reused at first prefill
-commit, the lost remote tokens are also accumulated in
+`lookup_miss`, `lookup_timeout`, `incompatible`, `local_sufficient`,
+`local_blocked`, `landing_ready_hold_expired`, `landing_evicted`,
+`landing_cache_cleared`, `landing_admission_fallback`, `landing_unknown`, or
+`unknown`). When a completed Host landing is unused or only partially reused at
+first prefill commit, the lost remote tokens are also accumulated in
 `tokenspeed:peer_unreused_tokens_total` under the same `landing_*` `reason`
-label. Incompatible lookup replies are classified when received, using their
-existing progress protocol and namespace identity.
+label. Incompatible lookup replies and lookup timeouts are classified when
+observed on rank 0.
 
 At first prefill dispatch, the total prefix hit ratio includes the confirmed
 Device peer interval that the forward skips beyond the reader's local hit.

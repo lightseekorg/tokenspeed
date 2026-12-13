@@ -106,6 +106,7 @@ def test_public_argument_defaults():
                 ("index_topk", "slots"),
                 ("index_query_rope_quant", "num_live_rows"),
                 ("new_index_metadata", "immutable_index_k"),
+                ("selection_table", "active_only"),
                 ("selected_attention_fp8", "out"),
                 ("prefill_workspace_rows", "rope_io"),
                 ("swa_rope_scatter", "prefill_counts"),
