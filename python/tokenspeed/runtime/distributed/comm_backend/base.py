@@ -378,6 +378,27 @@ class CommBackend(ABC):
 
         return False
 
+    def defers_all_reduce_to_mhc_post(self) -> bool:
+        """Whether a deferred producer all-reduce completes in all_reduce_mhc_post.
+
+        Such a backend fuses the reduction with the mHC post alone, and the
+        consumer computes its own input; otherwise all_reduce_mhc_norm fuses
+        the post and the consumer's input norm.
+        """
+        return False
+
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Whether ``all_reduce_mhc_post`` fuses a producer output shaped like ``x``.
+
+        Selects fusion before the producer runs: ``x`` describes the
+        anticipated [T, H] BF16 output, in producer-direct or ordinary memory.
+        The answer depends on that spec, the group, the backend configuration
+        (platform, routing, deterministic and batch-invariant collectives) and
+        the prepared state. The configuration must stay fixed and alike on
+        every rank until the fused operation runs, so every rank agrees.
+        """
+        return False
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,
@@ -385,6 +406,7 @@ class CommBackend(ABC):
         post: torch.Tensor,
         comb: torch.Tensor,
         group: Group,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Sum ``tensor`` over ``group`` and apply the hc=4 mHC post in one step.
 
@@ -395,6 +417,8 @@ class CommBackend(ABC):
             post: FP32 post coefficients [T, 4].
             comb: FP32 combination [T, 4 input, 4 output].
             group: Global ranks participating in the reduction.
+            addend: Optional BF16 [T, H] second term of this rank's partial
+                (tensor + addend, rounded as a BF16 add).
 
         Returns:
             The new BF16 residual streams [T, 4, H], or None when the backend

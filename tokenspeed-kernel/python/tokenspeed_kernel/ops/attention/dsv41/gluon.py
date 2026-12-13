@@ -72,12 +72,14 @@ if current_platform().is_amd:
         "index_shards": frozenset({1}),
         "native_indexer": frozenset({False}),
     }
-    # The gfx950 wrapper resolves the selected rows' slots into slots.out and
-    # takes queries packed ahead (the decode monokernel's front).
+    # The gfx950 wrapper resolves the selected rows' slots into slots.out,
+    # takes queries packed ahead (the decode monokernel's front), and applies
+    # an IndexQueryInput's RoPE and weight scale in its query pack.
     _GFX950_INDEX_TRAITS = {
         **_INDEX_TRAITS,
         "supports_selection_slots": frozenset({True}),
         "supports_prepared_index_query": frozenset({True}),
+        "supports_index_query_input": frozenset({True}),
     }
 
     @register_kernel(
@@ -318,6 +320,8 @@ if current_platform().is_amd:
             select_rows=select_rows_gfx950,
             select_blocks=select_blocks_gfx950,
             legacy_tiles=False,
+            rows_within_blocks=True,
+            group_requests=True,
         )
 
     @register_kernel(
@@ -404,4 +408,6 @@ if current_platform().is_amd:
             select_rows=select_rows_gfx1250,
             select_blocks=index_block_select,
             legacy_tiles=True,
+            rows_within_blocks=False,
+            group_requests=False,
         )
