@@ -578,7 +578,16 @@ class ModelExecutorConfig:
             else 1
         )
         rope_parameters = get_rope_parameters(model_config.hf_text_config)
-        model_is_mrope = bool(rope_parameters and "mrope_section" in rope_parameters)
+        model_is_mrope = bool(
+            rope_parameters
+            and (
+                "mrope_section" in rope_parameters
+                or any(
+                    isinstance(v, dict) and "mrope_section" in v
+                    for v in rope_parameters.values()
+                )
+            )
+        )
 
         warn_past_rope_table(
             model,
