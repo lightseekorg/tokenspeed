@@ -1499,8 +1499,9 @@ class DeepseekV41Indexer(nn.Module):
             precomputed_weights: Optional tensor of precomputed indexer head
                 weights; ``None`` computes the weights with ``weights_proj``.
             defer_rope: Whether the query's consumer takes a deferred
-                ``IndexQueryInput`` on CDNA4, as the decode selection does;
-                the prefill paths read rotated queries.
+                ``IndexQueryInput`` on CDNA4, as the decode selection and
+                ``prepare_index_query`` do; the other prefill paths read
+                rotated queries.
 
         Returns:
             Tuple of ``(query, weights)`` produced by
@@ -1527,11 +1528,7 @@ class DeepseekV41Indexer(nn.Module):
             return IndexQueryInput(q, positions, prefill_cos_sin, self.scale), weights
         if (
             q.is_cuda
-            and (
-                current_platform().is_blackwell
-                # gfx950's Gluon scorer packs a 32-head IndexQueryInput itself.
-                or (current_platform().is_cdna4 and self.n_local_heads == 32)
-            )
+            and current_platform().is_blackwell
             and q.dtype == weights.dtype == torch.bfloat16
             and self.head_dim == 128
             and rotary.dim == 64
@@ -2533,8 +2530,10 @@ class DeepseekV41Attention(nn.Module):
         if indexer is not None:
             if overlap:
                 weights.record_stream(torch.cuda.current_stream())
+            # prepare_index_query takes the deferred query: on gfx950 it packs
+            # it for the scorer.
             index_q, weights = indexer.query_from_projections(
-                index_q, weights, positions, self.rotary_emb, False
+                index_q, weights, positions, self.rotary_emb, True
             )
             index_q, weights = backend.prepare_index_query(
                 self.layer_id, index_q, weights

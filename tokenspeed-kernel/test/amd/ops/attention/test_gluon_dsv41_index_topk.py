@@ -933,7 +933,7 @@ def _fused_runtime_rotated(q, weights, positions, table, scale):
 def test_index_query_rope_quant_matches_gluon_pack(tokens):
     q, weights, positions, table, scale = _fused_query(tokens)
     expected = gluon_indexer._pack_index_q(
-        *_fused_runtime_rotated(q, weights, positions, table, scale)
+        *_fused_runtime_rotated(q, weights, positions, table, scale), None, None
     )
     (data, scales), folded = dsv41.index_query_rope_quant(
         q, weights, positions, table, scale, torch.float32
