@@ -33,6 +33,7 @@ import torch.distributed as dist
 import tqdm
 from tokenspeed_kernel.workspace import capture_session
 
+from tokenspeed.runtime.distributed.comm_manager import scattered_moe_source_rows
 from tokenspeed.runtime.execution._draft_overlap import (
     DRAFT_GRAPH_OVERLAP_ENV,
     DecodeGraphOverlap,
@@ -1289,6 +1290,391 @@ class ForwardStepRunner:
             # Block drafters also need them before a live decode publishes tables.
             self.drafter.round_block_tables = tables
 
+    def _padding_slot(self) -> int:
+        if self.config.spec_algo in ("DFLASH", "DSPARK"):
+            return int(self.config.max_req_pool_size)
+        return 0
+
+    def _collect_backend_mega_ops(
+        self,
+        backend,
+        padded_bs: int,
+        actual_bs: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        forward_mode: ForwardMode,
+        block_tables: dict | None,
+        for_graph_replay: bool,
+    ):
+        collector = getattr(backend, "collect_mega_decode_ops", None)
+        if collector is not None:
+            return collector(
+                padded_bs,
+                actual_bs,
+                req_pool_indices,
+                seq_lens,
+                forward_mode=forward_mode,
+                block_tables=block_tables or {},
+                num_extends=0,
+                for_graph_replay=for_graph_replay,
+            )
+        full_backend = getattr(backend, "full_attn_backend", None)
+        linear_backend = getattr(backend, "linear_attn_backend", None)
+        if full_backend is None or linear_backend is None:
+            return None
+        full_res = self._collect_backend_mega_ops(
+            full_backend,
+            padded_bs,
+            actual_bs,
+            req_pool_indices,
+            seq_lens,
+            forward_mode=forward_mode,
+            block_tables=block_tables,
+            for_graph_replay=for_graph_replay,
+        )
+        if full_res is None:
+            return None
+        lin_res = self._collect_backend_mega_ops(
+            linear_backend,
+            padded_bs,
+            actual_bs,
+            req_pool_indices,
+            seq_lens,
+            forward_mode=forward_mode,
+            block_tables=block_tables,
+            for_graph_replay=for_graph_replay,
+        )
+        if lin_res is None:
+            return None
+        full_entries = list(full_res.get("table_entries", ()))
+        lin_entries = list(lin_res.get("table_entries", ()))
+        if full_res.get("kda_op") is not None and lin_res.get("kda_op") is not None:
+            return None
+        if full_res.get("kda_qsl_op") is not None and lin_res.get("kda_qsl_op") is not None:
+            return None
+        if full_res.get("tls_op") is not None and lin_res.get("tls_op") is not None:
+            return None
+        tls_op = full_res.get("tls_op")
+        tls_group_idx = int(full_res.get("tls_group_idx", -1))
+        if tls_op is None and lin_res.get("tls_op") is not None:
+            tls_op = lin_res["tls_op"]
+            lin_idx = int(lin_res.get("tls_group_idx", -1))
+            tls_group_idx = (len(full_entries) + lin_idx) if lin_idx >= 0 else -1
+        full_finalize = full_res["finalize"]
+        lin_finalize = lin_res["finalize"]
+
+        def _finalize() -> None:
+            full_finalize()
+            lin_finalize()
+
+        return {
+            "table_entries": full_entries + lin_entries,
+            "kda_op": full_res.get("kda_op") or lin_res.get("kda_op"),
+            "kda_qsl_op": full_res.get("kda_qsl_op") or lin_res.get("kda_qsl_op"),
+            "tls_op": tls_op,
+            "tls_group_idx": tls_group_idx,
+            "finalize": _finalize,
+        }
+
+    @staticmethod
+    def _unpack_mega_table_entries(entries):
+        sources = []
+        tables_dst = []
+        slots_dst = []
+        lengths_src = []
+        rows_list = []
+        live_list = []
+        widths = []
+        ratios = []
+        atoms = []
+        pages_list = []
+        page_sizes = []
+        leaf_groups = []
+        leaf_lengths = []
+        leaf_tables = []
+        floors = []
+        for idx, entry in enumerate(entries):
+            sources.append(entry["source"])
+            tables_dst.append(entry["table_dst"])
+            slots_dst.append(entry["slots_dst"])
+            lengths_src.append(entry["lengths_src"])
+            rows_list.append(int(entry["rows"]))
+            live_list.append(int(entry["live"]))
+            widths.append(int(entry["width"]))
+            ratios.append(int(entry["ratio"]))
+            atoms.append(int(entry["atoms"]))
+            pages_list.append(int(entry["pages"]))
+            page_sizes.append(int(entry["page_size"]))
+            leaf_target = entry.get("leaf_target")
+            if leaf_target is not None:
+                leaf_len, leaf_tbl, floor_val = leaf_target
+                leaf_groups.append(idx)
+                leaf_lengths.append(leaf_len)
+                leaf_tables.append(leaf_tbl)
+                floors.append(int(floor_val))
+        return {
+            "sources": sources,
+            "tables_dst": tables_dst,
+            "slots_dst": slots_dst,
+            "lengths_src": lengths_src,
+            "rows_list": rows_list,
+            "live_list": live_list,
+            "widths": widths,
+            "ratios": ratios,
+            "atoms": atoms,
+            "pages_list": pages_list,
+            "page_sizes": page_sizes,
+            "leaf_groups": leaf_groups,
+            "leaf_lengths": leaf_lengths,
+            "leaf_tables": leaf_tables,
+            "floors": floors,
+        }
+
+    def plan_mega_interstep(self, bs: int, ctx: ForwardContext):
+        """Return pre-computed interstep plan for R2 mega fusion, or ``None``."""
+        if self.device != "npu":
+            return None
+        from tokenspeed_kernel_npu.ops.metadata import mega_interstep_decode_prep_available
+
+        if not mega_interstep_decode_prep_available():
+            return None
+        if (
+            ctx.num_extends != 0
+            or bs <= 0
+            or not ctx.forward_mode.is_decode()
+            or ctx.input_num_tokens <= 0
+            or ctx.input_num_tokens % bs != 0
+        ):
+            return None
+        uniform_input_length = ctx.input_num_tokens // bs
+        use_graph = self._can_use_graph(bs, ctx)
+        padded_bs = self._padded_bs(bs, ctx) if use_graph else bs
+        if len(self.moe_source_rows) > 4:
+            return None
+        decode_query_tokens = None
+        moe_specs: list[tuple] = []
+        packed = False
+        if use_graph:
+            if self.drafter is not None:
+                decode_query_tokens = self.drafter.prepare_decode_graph_token_layout(
+                    ctx, actual_bs=bs, padded_bs=padded_bs
+                )
+            query_tokens = decode_query_tokens or padded_bs * self.max_tokens_per_req
+            packed = query_tokens != padded_bs * self.max_tokens_per_req
+            for rows in self.moe_source_rows:
+                live = ctx.global_num_tokens
+                if packed:
+                    live = [query_tokens] * self.world_size
+                elif live is None:
+                    if rows.mapping.attn.has_dp:
+                        raise ValueError(
+                            "MoE source rows require the DP scheduler token counts"
+                        )
+                    live = [ctx.input_num_tokens] * self.world_size
+                segments = scattered_moe_source_rows(
+                    rows.mapping,
+                    [query_tokens] * self.world_size,
+                    live,
+                    rows.mapping.moe.tp_ep_group,
+                )
+                counts = tuple(c for _, c in segments)
+                if len(counts) != rows.source_token_counts.numel() or any(
+                    c < 0 or c > rows.max_rows_per_rank for c in counts
+                ):
+                    raise ValueError(
+                        f"expected one source count in [0,{rows.max_rows_per_rank}] per EP rank"
+                    )
+                moe_specs.append((rows, counts))
+        mega_moe_live = (
+            self._mega_moe_live_requests
+            if use_graph and padded_bs != bs and not packed
+            else None
+        )
+        return {
+            "use_graph": use_graph,
+            "padded_bs": padded_bs,
+            "actual_bs": bs,
+            "uniform_input_length": uniform_input_length,
+            "padding_slot": self._padding_slot(),
+            "decode_query_tokens": decode_query_tokens,
+            "packed": packed,
+            "moe_specs": moe_specs,
+            "mega_moe_live_requests": mega_moe_live,
+        }
+
+    def collect_mega_decode_ops(
+        self,
+        padded_bs: int,
+        actual_bs: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        forward_mode: ForwardMode,
+        block_tables: dict | None,
+        use_graph: bool,
+        include_draft: bool = True,
+    ):
+        """Collect target (+ optional draft) decode table/KDA/TLS descriptors."""
+        if actual_bs == 0 and use_graph and not block_tables:
+            block_tables = self.placeholder_block_tables(padded_bs)
+        target_ops = self._collect_backend_mega_ops(
+            self.attn_backend,
+            padded_bs,
+            actual_bs,
+            req_pool_indices,
+            seq_lens,
+            forward_mode=forward_mode,
+            block_tables=block_tables,
+            for_graph_replay=use_graph,
+        )
+        if target_ops is None:
+            return None
+        table_entries = list(target_ops.get("table_entries", ()))
+        kda_op = target_ops.get("kda_op")
+        kda_qsl_op = target_ops.get("kda_qsl_op")
+        tls_op = target_ops.get("tls_op")
+        tls_group_idx = int(target_ops.get("tls_group_idx", -1))
+        finalizers = [target_ops["finalize"]]
+
+        if include_draft and self.draft_attn_backend is not None:
+            if self.drafter is None or not hasattr(self.drafter, "draft_seq_lens_buf"):
+                return None
+            draft_seq_lens = self.drafter.draft_seq_lens_buf[:padded_bs]
+            draft_ops = self._collect_backend_mega_ops(
+                self.draft_attn_backend,
+                padded_bs,
+                actual_bs,
+                req_pool_indices,
+                draft_seq_lens,
+                forward_mode=ForwardMode.DECODE,
+                block_tables=block_tables,
+                for_graph_replay=use_graph,
+            )
+            if draft_ops is None:
+                return None
+            if draft_ops.get("kda_op") is not None and kda_op is not None:
+                return None
+            if draft_ops.get("kda_qsl_op") is not None and kda_qsl_op is not None:
+                return None
+            if draft_ops.get("tls_op") is not None and tls_op is not None:
+                return None
+            offset = len(table_entries)
+            table_entries.extend(draft_ops.get("table_entries", ()))
+            if kda_op is None:
+                kda_op = draft_ops.get("kda_op")
+            if kda_qsl_op is None:
+                kda_qsl_op = draft_ops.get("kda_qsl_op")
+            if tls_op is None and draft_ops.get("tls_op") is not None:
+                tls_op = draft_ops["tls_op"]
+                d_idx = int(draft_ops.get("tls_group_idx", -1))
+                tls_group_idx = (offset + d_idx) if d_idx >= 0 else -1
+            draft_finalize = draft_ops["finalize"]
+            drafter = self.drafter
+            captured_tables = block_tables
+
+            def _draft_done() -> None:
+                draft_finalize()
+                drafter.round_block_tables = captured_tables
+
+            finalizers.append(_draft_done)
+
+        if len(table_entries) > 8:
+            return None
+
+        def _finalize_all() -> None:
+            for fn in finalizers:
+                fn()
+
+        return {
+            "table_entries": table_entries,
+            "unpacked_tables": self._unpack_mega_table_entries(table_entries),
+            "kda_op": kda_op,
+            "kda_qsl_op": kda_qsl_op,
+            "tls_op": tls_op,
+            "tls_group_idx": tls_group_idx,
+            "finalize": _finalize_all,
+        }
+
+    def _try_mega_prepare_decode_metadata(
+        self,
+        padded_bs: int,
+        actual_bs: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        forward_mode: ForwardMode,
+        use_graph: bool,
+        settle: Callable[[], None],
+        block_tables: dict | None,
+    ) -> bool:
+        """Fallback decode-tables fusion when caller did not run mega_interstep."""
+        if self.device != "npu":
+            return False
+        from tokenspeed_kernel_npu.ops.metadata import (
+            mega_decode_tables_and_state,
+            mega_decode_tables_and_state_available,
+        )
+
+        if not mega_decode_tables_and_state_available():
+            return False
+        target_bundle = self.collect_mega_decode_ops(
+            padded_bs,
+            actual_bs,
+            req_pool_indices,
+            seq_lens,
+            forward_mode=forward_mode,
+            block_tables=block_tables,
+            use_graph=use_graph,
+            include_draft=False,
+        )
+        if target_bundle is None or target_bundle.get("kda_qsl_op") is not None:
+            return False
+        ut = target_bundle["unpacked_tables"]
+        kda_op = target_bundle.get("kda_op") or {}
+        tls_op = target_bundle.get("tls_op") or {}
+        mega_decode_tables_and_state(
+            **ut,
+            **kda_op,
+            **tls_op,
+        )
+        target_bundle["finalize"]()
+        settle()
+        if self.draft_attn_backend is not None:
+            draft_seq_lens = self.drafter.draft_seq_lens_buf[:padded_bs]
+            draft_seq_lens.copy_(seq_lens[:padded_bs])
+            draft_ops = self._collect_backend_mega_ops(
+                self.draft_attn_backend,
+                padded_bs,
+                actual_bs,
+                req_pool_indices,
+                draft_seq_lens,
+                forward_mode=ForwardMode.DECODE,
+                block_tables=block_tables,
+                for_graph_replay=use_graph,
+            )
+            if draft_ops is not None and draft_ops.get("kda_qsl_op") is None and len(
+                draft_ops.get("table_entries", ())
+            ) <= 8:
+                dut = self._unpack_mega_table_entries(draft_ops["table_entries"])
+                dkda = draft_ops.get("kda_op") or {}
+                dtls = draft_ops.get("tls_op") or {}
+                mega_decode_tables_and_state(**dut, **dkda, **dtls)
+                draft_ops["finalize"]()
+            else:
+                self.draft_attn_backend.refresh_decode_metadata(
+                    padded_bs,
+                    actual_bs,
+                    req_pool_indices,
+                    draft_seq_lens,
+                    forward_mode=ForwardMode.DECODE,
+                    block_tables=block_tables,
+                    for_graph_replay=use_graph,
+                    num_tokens=padded_bs * self.max_tokens_per_req,
+                )
+            self.drafter.round_block_tables = block_tables
+        return True
+
     def _prepare_decode_metadata(
         self,
         padded_bs: int,
@@ -1314,6 +1700,18 @@ class ForwardStepRunner:
         # Pure decode: ctx.input_num_tokens == bs * max_tokens_per_req
         # (backends that key off their own buffers ignore it).
         cache_kwargs["num_tokens"] = padded_bs * self.max_tokens_per_req
+        if not cache_kwargs or (len(cache_kwargs) == 1 and "num_tokens" in cache_kwargs):
+            if self._try_mega_prepare_decode_metadata(
+                padded_bs,
+                actual_bs,
+                req_pool_indices,
+                seq_lens,
+                forward_mode=forward_mode,
+                use_graph=use_graph,
+                settle=settle,
+                block_tables=block_tables,
+            ):
+                return
         self.attn_backend.refresh_decode_metadata(
             padded_bs,
             actual_bs,
@@ -1466,6 +1864,7 @@ class ForwardStepRunner:
         extend_state_checkpoint_lens_cpu: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         block_tables: dict | None = None,
+        mega_prepared: bool = False,
     ):
         """
         Unified forward entry point.
@@ -1506,7 +1905,8 @@ class ForwardStepRunner:
             ctx.output_layout = ForwardOutputLayout(
                 0, 0, padded_bs, self.max_tokens_per_req
             )
-            self._pad_graph_inputs(bs, padded_bs)
+            if not mega_prepared:
+                self._pad_graph_inputs(bs, padded_bs)
             # Execution slots take no padding pass: the fill uploads every row
             # past the batch as execution_slot_padding (max_bs + 1, never a
             # request-pool padding row) with the rows themselves, so the eager
@@ -1514,7 +1914,7 @@ class ForwardStepRunner:
         seq_lens = self.input_buffers.seq_lens_buf[:padded_bs]
         req_pool_indices = self.input_buffers.req_pool_indices_buf[:padded_bs]
 
-        if use_graph:
+        if use_graph and not mega_prepared:
             self._prepare_request_token_history_graph_inputs(
                 active_bs=bs, padded_bs=padded_bs
             )
@@ -1540,16 +1940,19 @@ class ForwardStepRunner:
         # _can_use_graph already requires a decode mode, so this branches on
         # the mode alone: decode → unified refresh; extend/mixed → construct.
         if ctx.forward_mode.is_decode():
-            self._prepare_decode_metadata(
-                padded_bs,
-                bs,
-                req_pool_indices,
-                seq_lens,
-                forward_mode=ctx.forward_mode,
-                use_graph=use_graph,
-                settle=settle,
-                block_tables=block_tables,
-            )
+            if mega_prepared:
+                settle()
+            else:
+                self._prepare_decode_metadata(
+                    padded_bs,
+                    bs,
+                    req_pool_indices,
+                    seq_lens,
+                    forward_mode=ctx.forward_mode,
+                    use_graph=use_graph,
+                    settle=settle,
+                    block_tables=block_tables,
+                )
         else:
             settle()
             # Extend/mixed (and the never-in-practice eager idle): dynamic
@@ -1643,24 +2046,25 @@ class ForwardStepRunner:
                             else [ctx.input_num_tokens] * self.world_size
                         ),
                     )
-            for rows in self.moe_source_rows:
-                live = ctx.global_num_tokens
-                if packed:
-                    # The packed query layout may have several rows per request.
-                    live = [query_tokens] * self.world_size
-                elif live is None:
-                    if rows.mapping.attn.has_dp:
-                        raise ValueError(
-                            "MoE source rows require the DP scheduler token counts"
-                        )
-                    live = [ctx.input_num_tokens] * self.world_size
-                rows.upload_scattered(query_tokens, live)
+            if not mega_prepared:
+                for rows in self.moe_source_rows:
+                    live = ctx.global_num_tokens
+                    if packed:
+                        # The packed query layout may have several rows per request.
+                        live = [query_tokens] * self.world_size
+                    elif live is None:
+                        if rows.mapping.attn.has_dp:
+                            raise ValueError(
+                                "MoE source rows require the DP scheduler token counts"
+                            )
+                        live = [ctx.input_num_tokens] * self.world_size
+                    rows.upload_scattered(query_tokens, live)
             # MegaMoE's count pair assumes a uniform number of rows per
             # request. Packed prefixes vary, so that mask could drop live rows.
             live_requests = (
                 self._mega_moe_live_requests if padded_bs != bs and not packed else None
             )
-            if live_requests is not None:
+            if live_requests is not None and not mega_prepared:
                 live_requests[0].fill_(bs)
                 live_requests[1].fill_(padded_bs)
             try:

@@ -845,6 +845,141 @@ class CacheGroupRouter(AttentionBackend):
                 leaf.publish_decode_metadata(bs, seq_lens, num_extends=num_extends)
             leaf.set_request_slots(req_pool_indices[:bs])
 
+    def collect_mega_decode_ops(
+        self,
+        bs: int,
+        actual_bs: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        forward_mode: ForwardMode,
+        block_tables: Mapping[str, torch.Tensor],
+        num_extends: int = 0,
+        for_graph_replay: bool = False,
+    ):
+        """Expose GroupTableStacks + TLS descriptors for mega interstep/table prep.
+
+        Works identically in both eager decode and graph replay, and supports
+        padded batches (``0 <= actual_bs <= bs``). Returns ``None`` if any leaf
+        requires a custom fallback refresh.
+        """
+        del for_graph_replay
+        if (
+            num_extends != 0
+            or forward_mode.is_extend_or_mixed()
+            or bs <= 0
+            or actual_bs < 0
+            or actual_bs > bs
+            or bs > self.stacks.max_bs
+            or self._decode_tokens_per_req < 1
+            or self._decode_tokens_per_req > self.stacks.max_tokens_per_req
+        ):
+            return None
+        targets = {
+            gid: leaf.decode_buffer_targets(bs) for gid, leaf in self.leaves.items()
+        }
+        if any(pair is None for pair in targets.values()):
+            return None
+
+        self._check_live_delivery(actual_bs, block_tables)
+        if actual_bs:
+            sources = tuple(block_tables[gid] for gid in self.stacks.group_ids)
+        else:
+            sources_list = []
+            ph = getattr(self, "_idle_source_placeholder", None)
+            for i, gid in enumerate(self.stacks.group_ids):
+                if block_tables and gid in block_tables:
+                    sources_list.append(block_tables[gid])
+                else:
+                    if ph is None or ph.device != self.stacks.tables[i].device:
+                        ph = torch.zeros(
+                            (1, 1), dtype=torch.int32, device=self.stacks.tables[i].device
+                        )
+                        self._idle_source_placeholder = ph
+                    sources_list.append(ph)
+            sources = tuple(sources_list)
+        for source in sources:
+            if (
+                source.ndim != 2
+                or source.dtype != torch.int32
+                or source.shape[0] < actual_bs
+            ):
+                return None
+
+        tls_op = None
+        tls_gid = None
+        tls_group_idx = -1
+        table_entries = []
+        for i, gid in enumerate(self.stacks.group_ids):
+            leaf = self.leaves[gid]
+            target_pair = targets[gid]
+            assert target_pair is not None
+            leaf_target = (*target_pair, leaf.decode_seq_lens_floor)
+            if hasattr(leaf, "collect_mega_tls_descriptor"):
+                if tls_op is not None:
+                    return None
+                tls_op = leaf.collect_mega_tls_descriptor(bs)
+                if tls_op is None:
+                    return None
+                tls_gid = gid
+                tls_group_idx = i
+            table_entries.append(
+                {
+                    "source": sources[i],
+                    "table_dst": self.stacks.tables[i],
+                    "slots_dst": self.stacks.decode_locs[i],
+                    "lengths_src": seq_lens[:bs],
+                    "rows": bs,
+                    "live": actual_bs,
+                    "width": self._decode_tokens_per_req,
+                    "ratio": self.stacks._ratios[i],
+                    "atoms": self.stacks._atom_pages[i],
+                    "pages": self.stacks._max_num_pages[i],
+                    "page_size": self.stacks.page_sizes_cpu[i],
+                    "leaf_target": leaf_target,
+                }
+            )
+
+        def _finalize() -> None:
+            self.publish_mega_decode_ops(
+                bs,
+                req_pool_indices,
+                seq_lens,
+                num_extends=num_extends,
+                tls_gid=tls_gid,
+            )
+
+        return {
+            "table_entries": table_entries,
+            "kda_op": None,
+            "kda_qsl_op": None,
+            "tls_op": tls_op,
+            "tls_group_idx": tls_group_idx,
+            "finalize": _finalize,
+        }
+
+    def publish_mega_decode_ops(
+        self,
+        bs: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        num_extends: int = 0,
+        tls_gid: str | None = None,
+    ) -> None:
+        """Update Python-side router/leaf views after mega prep populated GPU buffers."""
+        if num_extends == 0:
+            self._prefill_request_layout = None
+        self.sparse_topk.clear()
+        self._decode_request_offset = num_extends
+        self._publish_decode_locations(bs, self._decode_tokens_per_req)
+        for gid, leaf in self.leaves.items():
+            if gid == tls_gid and hasattr(leaf, "publish_mega_tls_metadata"):
+                leaf.publish_mega_tls_metadata(bs, seq_lens, num_extends=num_extends)
+            else:
+                leaf.publish_decode_metadata(bs, seq_lens, num_extends=num_extends)
+            leaf.set_request_slots(req_pool_indices[:bs])
+
     def _fill_decode_stacks(
         self,
         bs: int,

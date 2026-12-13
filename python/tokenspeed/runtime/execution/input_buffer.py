@@ -152,6 +152,7 @@ class InputBuffers:
         # Host-only: tokens of each extend row's chunk before its in-forward
         # State checkpoint, 0 for none.
         self.extend_state_checkpoint_lens_cpu = torch.zeros(max_bs, dtype=torch.int32)
+        self._mega_h2d_dev: torch.Tensor | None = None
         self._pad_tape = self._record_pad_tape()
 
     def prepare_request_token_history_inputs(
@@ -387,6 +388,32 @@ class InputBuffers:
         tape.finalize()
         return tape
 
+    @staticmethod
+    def _bulk_layout(*specs) -> tuple[list[tuple[int, int, torch.dtype]], int]:
+        align = 8
+        offsets, off = [], 0
+        for numel, dtype in specs:
+            nbytes = int(numel) * dtype.itemsize
+            offsets.append((off, int(numel), dtype))
+            off += (nbytes + align - 1) // align * align
+        return offsets, off
+
+    def mega_h2d_stage_device(self, total_bytes: int) -> torch.Tensor:
+        """Persistent device scratch buffer for 1x bulk H2D per step."""
+        buf = self._mega_h2d_dev
+        if buf is None or buf.numel() < total_bytes:
+            cap = max(int(total_bytes), 64 * 1024)
+            buf = torch.empty(cap, dtype=torch.int8, device=self.device)
+            self._mega_h2d_dev = buf
+        return buf[:total_bytes]
+
+    def alloc_bulk_pinned(self, *specs) -> tuple[torch.Tensor, list[torch.Tensor], list[tuple[int, int, torch.dtype]]]:
+        """Allocate ONE fresh per-step pinned host buffer (overlap-safe) and its typed slices."""
+        offsets, off = self._bulk_layout(*specs)
+        bulk = torch.empty(off, dtype=torch.int8, pin_memory=True)
+        views = [bulk[o : o + n * dt.itemsize].view(dt) for o, n, dt in offsets]
+        return bulk, views, offsets
+
     def _bulk_pinned(self, *specs):
         """One pinned allocation for this step, sliced per (numel, dtype).
 
@@ -396,14 +423,11 @@ class InputBuffers:
         step is event-fenced by the caching host allocator; bulking keeps
         it to ONE allocation instead of one per field.
         """
-        align = 8
-        offsets, off = [], 0
-        for numel, dtype in specs:
-            nbytes = numel * dtype.itemsize
-            offsets.append((off, numel, dtype))
-            off += (nbytes + align - 1) // align * align
-        bulk = torch.empty(off, dtype=torch.int8, pin_memory=True)
-        return [bulk[o : o + n * dt.itemsize].view(dt) for o, n, dt in offsets]
+        _, views, _ = self.alloc_bulk_pinned(*specs)
+        return views
+
+    def set_fresh_execution_slots_count(self, num_fresh: int) -> None:
+        self._fresh_execution_slots = self._row_slots[0, :num_fresh]
 
     def _stage_row_slots(
         self,
@@ -506,34 +530,66 @@ class InputBuffers:
         )
         packed_extend = num_extends > 0 and uses_packed_prefill_metadata(self.device)
         if not packed_extend:
-            row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
-                (3 * self.max_bs, torch.int64),
-                (len(input_lengths), torch.int32),
+            uniform_decode = (
+                num_extends == 0
+                and batch_size > 0
+                and total_tokens > 0
+                and total_tokens % batch_size == 0
             )
-            req_pool_indices_cpu = self._stage_row_slots(
-                row_slots_cpu,
-                fresh_execution_slots,
-                execution_slots,
-                req_pool_indices,
-            )
-            input_lengths_cpu.copy_(torch.as_tensor(input_lengths, dtype=torch.int32))
-            self.state_write_req_pool_indices_buf[:batch_size].copy_(
-                req_pool_indices_cpu,
-                non_blocking=True,
-            )
-
-            self.input_lengths_buf[:batch_size].copy_(
-                input_lengths_cpu,
-                non_blocking=True,
-            )
-            if last_token_rows is not None:
-                torch.cumsum(
-                    self.input_lengths_buf[:batch_size],
-                    dim=0,
-                    dtype=torch.int32,
-                    out=last_token_rows,
+            if uniform_decode:
+                uniform_len = total_tokens // batch_size
+                (row_slots_cpu,) = self._bulk_pinned((3 * self.max_bs, torch.int64))
+                req_pool_indices_cpu = self._stage_row_slots(
+                    row_slots_cpu,
+                    fresh_execution_slots,
+                    execution_slots,
+                    req_pool_indices,
                 )
-                last_token_rows.sub_(1)
+                self.state_write_req_pool_indices_buf[:batch_size].copy_(
+                    req_pool_indices_cpu,
+                    non_blocking=True,
+                )
+                self.input_lengths_buf[:batch_size].fill_(uniform_len)
+                if last_token_rows is not None:
+                    torch.arange(
+                        uniform_len - 1,
+                        total_tokens,
+                        uniform_len,
+                        dtype=torch.int32,
+                        device=last_token_rows.device,
+                        out=last_token_rows,
+                    )
+            else:
+                row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
+                    (3 * self.max_bs, torch.int64),
+                    (len(input_lengths), torch.int32),
+                )
+                req_pool_indices_cpu = self._stage_row_slots(
+                    row_slots_cpu,
+                    fresh_execution_slots,
+                    execution_slots,
+                    req_pool_indices,
+                )
+                input_lengths_cpu.copy_(
+                    torch.as_tensor(input_lengths, dtype=torch.int32)
+                )
+                self.state_write_req_pool_indices_buf[:batch_size].copy_(
+                    req_pool_indices_cpu,
+                    non_blocking=True,
+                )
+
+                self.input_lengths_buf[:batch_size].copy_(
+                    input_lengths_cpu,
+                    non_blocking=True,
+                )
+                if last_token_rows is not None:
+                    torch.cumsum(
+                        self.input_lengths_buf[:batch_size],
+                        dim=0,
+                        dtype=torch.int32,
+                        out=last_token_rows,
+                    )
+                    last_token_rows.sub_(1)
             if runtime_states.has_request_token_history:
                 self.prepare_request_token_history_inputs(
                     batch_size=batch_size,
@@ -552,6 +608,7 @@ class InputBuffers:
             )
         )
 
+        used_mega_load = False
         if num_extends > 0:
             # Fresh bulk pinned per step (see _bulk_pinned: persistent staging races overlap scheduling).
             self.extend_prefix_lens_cpu[:num_extends] = torch.as_tensor(
@@ -675,6 +732,7 @@ class InputBuffers:
             )
 
         # Determine input_ids and forward_mode
+        used_mega_load = False
         if num_extends > 0:
             prefill_token_count = sum(input_lengths[:num_extends])
             if not packed_extend:
@@ -875,6 +933,7 @@ class InputBuffers:
                 0, decode_req_pool_indices, False
             )
 
+        used_mega_load = False
         if num_extends > 0:
             prefill_token_count = sum(forward_op.input_lengths[:num_extends])
             if num_extends < batch_size:
@@ -913,26 +972,59 @@ class InputBuffers:
                     "decode forward",
                 )
             width = runtime_states.future_input_map.shape[1]
-            torch.index_select(
-                runtime_states.future_input_map,
-                0,
-                req_pool_indices_device,
-                out=self.input_ids_buf[:total_tokens].view(-1, width),
-            )
+            if (
+                decode_input_ids is None
+                and num_extends == 0
+                and batch_size > 0
+                and raw_ids is None
+                and torch.device(self.device).type == "npu"
+            ):
+                from tokenspeed_kernel_npu.ops.metadata import (
+                    mega_decode_load_inputs,
+                    mega_decode_load_inputs_available,
+                )
+
+                if mega_decode_load_inputs_available():
+                    col0_max_id = max(runtime_states.input_vocab_size - 1, 0)
+                    tail_max_id = (
+                        max(
+                            min(runtime_states.vocab_size, runtime_states.input_vocab_size)
+                            - 1,
+                            0,
+                        )
+                        if width > 1
+                        else col0_max_id
+                    )
+                    mega_decode_load_inputs(
+                        runtime_states.future_input_map,
+                        req_pool_indices_device,
+                        self.input_ids_buf[:total_tokens],
+                        col0_max_id,
+                        tail_max_id,
+                    )
+                    used_mega_load = True
+            if not used_mega_load:
+                torch.index_select(
+                    runtime_states.future_input_map,
+                    0,
+                    req_pool_indices_device,
+                    out=self.input_ids_buf[:total_tokens].view(-1, width),
+                )
 
         width = runtime_states.future_input_map.shape[1]
-        if (
-            num_extends < batch_size
-            and width > 1
-            and runtime_states.vocab_size < runtime_states.input_vocab_size
-        ):
-            # Only draft columns index output probabilities. Column 0 may be
-            # an explicit input-only token, as may any token in the prompt.
-            prefill_tokens = sum(forward_op.input_lengths[:num_extends])
-            candidates = target[prefill_tokens:total_tokens].view(-1, width)[:, 1:]
-            # Preserve the verifier's defensive output bound even when the
-            # embedding admits a larger input-only token range.
-            candidates.clamp_(0, runtime_states.vocab_size - 1)
+        if not used_mega_load:
+            if (
+                num_extends < batch_size
+                and width > 1
+                and runtime_states.vocab_size < runtime_states.input_vocab_size
+            ):
+                # Only draft columns index output probabilities. Column 0 may be
+                # an explicit input-only token, as may any token in the prompt.
+                prefill_tokens = sum(forward_op.input_lengths[:num_extends])
+                candidates = target[prefill_tokens:total_tokens].view(-1, width)[:, 1:]
+                # Preserve the verifier's defensive output bound even when the
+                # embedding admits a larger input-only token range.
+                candidates.clamp_(0, runtime_states.vocab_size - 1)
 
         # Defensive clamp of the target-model IDs into the valid vocab range.
         # Decode IDs come from future_input_map, written by the previous
@@ -946,7 +1038,7 @@ class InputBuffers:
         self.fill_ngram_inputs(
             ngram_inputs, total_tokens, runtime_states, forward_op, raw_ids=raw_ids
         )
-        if raw_ids is None:
+        if raw_ids is None and not used_mega_load:
             self.input_ids_buf[:total_tokens].clamp_(0, vocab_size - 1)
 
     def fill_dummy_decode_buffers(self, batch_size: int, total_tokens: int):
