@@ -237,7 +237,7 @@ from tokenspeed.runtime.multimodal.inputs import (
     MultimodalForwardContext,
 )
 from tokenspeed.runtime.utils import add_prefix
-from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 
 logger = logging.getLogger(__name__)
@@ -3870,16 +3870,21 @@ def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) 
 
 
 def _v41_supports_reduce_fusion(
-    x: torch.Tensor, norm_weight: torch.Tensor, group: Group
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    group: Group,
+    shifted_weight: torch.Tensor | None,
 ) -> bool:
     """Whether the consumer's HC join can take the producer's all-reduce.
 
     The backend fuses the post and the next input norm (all_reduce_mhc_norm),
     or the post alone (all_reduce_mhc_post) and the consumer computes its
-    input (defers_all_reduce_to_mhc_post).
+    input (defers_all_reduce_to_mhc_post). A consumer with a prepared shifted
+    join keeps the post: the join runs the post, input norm and mixes in
+    fewer launches than the fused post and the separate input and mixes.
     """
     if defers_all_reduce_to_mhc_post():
-        return supports_all_reduce_mhc_post(x, group)
+        return shifted_weight is None and supports_all_reduce_mhc_post(x, group)
     return supports_all_reduce_mhc_norm(x, norm_weight, group)
 
 
@@ -4118,7 +4123,6 @@ class DeepseekV41DecoderLayer(nn.Module):
         """
         if (
             self.ffn_norm.weight.dtype != torch.bfloat16
-            or global_server_args_dict["disaggregation_mode"] == "decode"
             or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
         ):
             return
@@ -4291,7 +4295,10 @@ class DeepseekV41DecoderLayer(nn.Module):
             if decode_hc and x.shape[0] <= _MHC_FFN_MAX_ROWS
             else None
         )
-        prefer_ffn_overlap = decode_hc and can_overlap
+        # Decode graphs on HIP run the coefficient branch in line, so the
+        # fused join is faster there; eager decode takes it too, which keeps
+        # the warmups on the captured kernels.
+        prefer_ffn_overlap = decode_hc and can_overlap and graph_branches_overlap()
         # A MegaMHC join can write the FFN's MegaMoE inputs directly, but only
         # outside graph capture: a replay at a padded batch needs the staging
         # kernel to mask its filler rows (mega_moe_live_requests).
@@ -4352,10 +4359,12 @@ class DeepseekV41DecoderLayer(nn.Module):
             # All V4.1 norms share storage metadata. Admission only inspects
             # the layout; execution uses the consumer's own weight and epsilon.
             # This topology preserves rows and produces contiguous BF16.
+            # The next layer's attention join is prepared as this layer's.
             and _v41_supports_reduce_fusion(
                 x,
                 self.ffn_norm.weight,
                 self.comm_manager.mapping.moe.tp_ep_group,
+                self.hc_attn_shifted_weight,
             )
         )
         # The next layer's Engram rows read only its hash IDs and the table, so
@@ -4695,7 +4704,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.hc_sinkhorn_iters,
-            prefer_overlap=attn_overlap,
+            # The coefficient branch only where graphs overlap it, as
+            # prefer_ffn_overlap in forward.
+            prefer_overlap=attn_overlap and graph_branches_overlap(),
             # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
             quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
             and (
@@ -4778,6 +4789,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                     x if x.shape[0] == attn_rows else x[:attn_rows],
                     self.ffn_norm.weight,
                     self.attn.mapping.attn.head_tp_group,
+                    self.hc_ffn_shifted_weight,
                 )
             )
             x = self.attn(

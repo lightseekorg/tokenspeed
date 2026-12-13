@@ -2408,12 +2408,15 @@ def test_single_pass_two_layer_chain_and_comb_orientation(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("post_only", [False, True])
 @pytest.mark.parametrize("fusion", ["unavailable", "success", "error"])
 @pytest.mark.parametrize(
     "mode", [ForwardMode.EXTEND, ForwardMode.DECODE, ForwardMode.MIXED]
 )
-def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode, post_only):
+def test_cross_layer_reduction_uses_consumer_norm(
+    monkeypatch, fusion, mode, post_only, prepared
+):
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     monkeypatch.setattr(v41, "defers_all_reduce_to_mhc_post", lambda: post_only)
     torch.manual_seed(91)
@@ -2440,6 +2443,10 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode, pos
             layer.comm_manager, "post_mlp_comm", lambda x, r, ctx: (x, r)
         )
     producer, consumer = layers
+    if prepared:
+        # A prepared shifted join keeps the post where the backend fuses only
+        # the post; the producer stands in for the next layer's preparation.
+        producer.hc_attn_shifted_weight = torch.empty(1)
     with torch.no_grad():
         consumer.attn_norm.weight.fill_(0.7)
     consumer.attn_norm.variance_epsilon = 1e-5
@@ -2525,14 +2532,15 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode, pos
             assert engram_rows is None
         return pending.finish(residual), pre, tap
 
-    admitted = mode.is_decode() and fusion != "unavailable"
+    consulted = mode.is_decode() and not (prepared and post_only)
+    admitted = consulted and fusion != "unavailable"
     if admitted and fusion == "error":
         with pytest.raises(RuntimeError, match="mHC execution failed"):
             run()
         assert events == ["join", "join", "fusion"]
         return
     actual = run()
-    assert admission.call_count == int(mode.is_decode())
+    assert admission.call_count == int(consulted)
     assert events == (
         ["join", "join", "fusion"]
         if admitted

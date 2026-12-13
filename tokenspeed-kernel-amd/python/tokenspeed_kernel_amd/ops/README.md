@@ -4697,10 +4697,11 @@ keep ordinary caching so the next pre-mapping can read the new streams from
 cache. The collapse runs one token per CTA so the optional RMSNorm reduces the
 whole row once.
 
-### gfx950 shifted mHC boundary (prefill)
+### gfx950 shifted mHC boundary
 
 `mhc_shifted_post_pre_norm` and `mhc_shifted_post_pre_norm_quantize_fp8` run
-DeepSeek V4.1's whole hc=4 sublayer boundary for prefill-sized batches: the
+DeepSeek V4.1's whole hc=4 sublayer boundary for decode- and prefill-sized
+batches: the
 post-mapping, the collapse of the new streams with the previous pre-mix and
 its RMSNorm, and the next sublayer's pre/post/combination coefficients. The
 unfused operations above read the new residual three times; this reads x and
@@ -4718,8 +4719,9 @@ the old residual once.
   input, FP32 next pre, post and combination; the quantized variant adds
   group-32 E4M3 codes `[T, H]` and uint8 UE8M0 scales `[T, H / 32]`, rounded
   like `mhc_apply_pre_fp8_group32`.
-- Fewer than `SHIFTED_MIN_TOKENS` (4096) rows return `None`: there the boundary
-  is latency bound and the unfused path overlaps its mixes with the sublayer.
+- More than `SHIFTED_DECODE_MAX_TOKENS` (1536) and fewer than
+  `SHIFTED_MIN_TOKENS` (4096) rows return `None`: there the unfused path,
+  which can overlap its mixes with the sublayer, is faster.
 - The new residual and the collapse round like `mhc_post` and
   `mhc_apply_pre` (only the RMS reduction order differs, a rare one-ulp BF16
   difference); the coefficients are within 1e-4 of the unfused mixes.
@@ -4743,6 +4745,24 @@ VGPRs, two waves a SIMD). Above 2048 rows x and the residual use streaming
 the gates and Sinkhorn coefficients (the mixes reduction's arithmetic) and
 applies the collapse RMSNorm in place, four tokens a CTA, with the optional
 group-32 codes.
+
+Decode-sized batches are latency bound. Up to 768 rows with H = 5120 on a
+256-CU device, `gluon_mega_mhc_gfx950` (mega_mhc) runs the whole boundary in
+one launch of distributed split tiles. The 16-token blocks are split
+over H, and CTA b runs on XCD b % 8, so a block's splits exchange partials
+through one L2. Each split publishes its partials, counts itself in on a
+per-block arrival counter, and waits (device-scope polls) until all are in;
+every split of a block must be resident at once. Split s then runs the gates
+and Sinkhorn of some of the block's tokens, and the splits normalize their
+columns (with PAIR, the gate splits stage their collapse and a partner split
+normalizes it). The prepared weight holds the two BF16 terms and a copy packed
+as MFMA operands. The configurations per row range (splits, waves, column
+chunks, PAIR, the residual's cache policy) differ with and without codes.
+
+From 769 to 1536 rows, each CTA of the main kernel takes one K tile
+(`SINGLE_TILE`, no pair loop), and `gluon_mhc_shifted_finish_decode_gfx950`
+finishes one token a CTA: it reads the whole collapse row and sums its squares
+itself.
 
 ### gfx950 Qwen4 hyper-connection mix
 
