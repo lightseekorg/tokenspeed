@@ -25,8 +25,9 @@
 //! without waiting on the device, commits the forwards that are more than
 //! `in_flight_depth` rounds old, and feeds the results back to the
 //! scheduler in one `advance`. Depth 0 commits a forward in the round that
-//! dispatched it; depth 1 is the overlap schedule. Those two advances are
-//! the scheduler's only feedback.
+//! dispatched it. Depth 1 overlaps consecutive forwards. After dispatch,
+//! the loop can process requests, cache acknowledgments and PD transfers
+//! while it waits for the oldest forward. Planning resumes next round.
 //!
 //! Every rank of a replica -- an attention-TP group, across every pipeline
 //! stage -- runs the same scheduler. The replica's first member owns the
@@ -156,6 +157,19 @@ fn decode_rows(bytes: &[u8]) -> Option<Vec<Vec<i32>>> {
 
 /// How long an idle loop waits for a request before checking `stop` again.
 const IDLE_WAIT: Duration = Duration::from_millis(10);
+
+/// How long to wait for a forward before checking for other work again.
+const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// What the control thread can do while waiting to commit a forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitWait {
+    /// Wait only for results when scheduling is frozen or a plan is
+    /// already built but has yet to reach the data plane.
+    Blocking,
+    /// After dispatch, handle requests, cache acknowledgments and PD transfers.
+    ServiceControl,
+}
 
 /// How long the scheduler's active page count is reused before it is taken
 /// again.
@@ -756,6 +770,9 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     scheduler: ArcMutexGuard<RawMutex, Scheduler>,
     data_plane: D,
     frontend: F,
+    /// The first `Control` message read during a forward and every message
+    /// after it in the same batch. Process these first next round.
+    next_round_inputs: Vec<EngineRequest>,
     outputs: OutputProcessor,
     config: LoopConfig,
     ranks: Ranks,
@@ -932,6 +949,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             data_plane,
             replay_retirements,
             frontend,
+            next_round_inputs: Vec::new(),
             outputs,
             config,
             ranks,
@@ -1212,12 +1230,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut released: Vec<String> = Vec::new();
 
         let received = if self.owns_frontend() {
-            let wait = (submitted.is_empty()
+            let mut received = std::mem::take(&mut self.next_round_inputs);
+            received.extend(submitted);
+            let wait = (received.is_empty()
                 && (self.idle() || self.waiting_for_embeddings())
                 && self.dp_idle)
                 .then_some(IDLE_WAIT);
             let _span = profile::span("Frontend::receive");
-            let mut received = submitted;
             let frontend = &mut self.frontend;
             received.extend(match wait {
                 Some(_) => ArcMutexGuard::unlocked(&mut self.scheduler, || frontend.receive(wait)),
@@ -1238,11 +1257,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             peer_reports,
             replay_completed,
         } = self.relay(stop_requested, received)?;
-        let mut busy = self.agree_replay_retirements(replay_completed) || !messages.is_empty();
+        let mut busy = self.agree_replay_retirements(replay_completed);
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&peer_reports)?;
-        self.process_inputs(messages, decisions, &mut outputs, &mut released)?;
+        busy |= self.process_inputs(messages, decisions, &mut outputs, &mut released)?;
         // A reload past its timeout expires on every replica member in the same round.
         if self.controls.reload_pending() {
             let timed_out = self.controls.reload_timed_out(Instant::now());
@@ -1270,7 +1289,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // Frozen: what is dispatched commits, no forward is planned, and
             // the attention-DP ranks stay in step. With memory released not
             // even an idle forward may run: the weights are unmapped.
-            self.commit_down_to(0, &mut events, &mut outputs, &mut released)?;
+            self.commit_down_to(
+                0,
+                &mut events,
+                &mut outputs,
+                &mut released,
+                CommitWait::Blocking,
+            )?;
             // Cache and storage work still progresses: the tick forbade
             // forwards, so the plan carries nothing else.
             let plan = self
@@ -1379,12 +1404,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         decisions: Vec<ts_pd::readiness::Decision>,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
-    ) -> Result<(), LoopError> {
+    ) -> Result<bool, LoopError> {
+        let mut busy = !messages.is_empty() || !decisions.is_empty();
         self.admit(messages, outputs, released)?;
         self.apply_pause_transitions(outputs, released)?;
         self.promote_embeddings(decisions, outputs, released)?;
-        self.drain_grammar_queue(outputs, released)?;
-        self.drain_staged(outputs, released)
+        // A grammar or embedding can become ready without new input.
+        // Report the resulting load change before the next heartbeat.
+        busy |= self.drain_grammar_queue(outputs, released)?;
+        busy |= self.drain_staged(outputs, released)?;
+        Ok(busy)
     }
 
     fn advance_head_feedback(
@@ -1463,6 +1492,105 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         self.send_outputs_and_load(std::mem::take(outputs));
         Ok(changed)
+    }
+
+    /// Process requests, cache acknowledgments and PD transfers without
+    /// planning another forward.
+    /// Return whether the loop found work to do.
+    fn service_control_during_forward(
+        &mut self,
+        events: &mut Vec<ForwardEvent>,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<bool, LoopError> {
+        debug_assert!(self.forward_allowed(!self.controls.memory_released()));
+        // Once a control request is queued for next round, leave new
+        // messages in the frontend so they cannot overtake it.
+        let received = if self.owns_frontend() && self.next_round_inputs.is_empty() {
+            let mut received = self.frontend.receive(None);
+            if let Some(first_control) = received
+                .iter()
+                .position(|message| matches!(message, EngineRequest::Control(_)))
+            {
+                self.next_round_inputs = received.split_off(first_control);
+            }
+            received
+        } else {
+            Vec::new()
+        };
+        let Relayed {
+            messages,
+            decisions,
+            storage_reports,
+            peer_reports,
+            replay_completed,
+            ..
+        } = self.relay(false, received)?;
+        let mut busy = self.agree_replay_retirements(replay_completed);
+        busy |= self.peer_round(&peer_reports)?;
+        busy |= self.process_inputs(messages, decisions, outputs, released)?;
+        busy |= self.advance_head_feedback(&storage_reports, true)?;
+        self.poll_transfers(events, outputs, released)?;
+        busy |= self.advance_tail_feedback(events)?;
+        if busy || !outputs.is_empty() || !released.is_empty() {
+            busy |= self.publish_progress(outputs, released)?;
+        } else if self
+            .last_load_report
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+        {
+            self.send_outputs_and_load(Vec::new());
+        }
+        Ok(busy)
+    }
+
+    /// Wait until every rank in this replica can commit the oldest forward.
+    /// All ranks must agree before any rank leaves the loop because handling
+    /// new requests also uses replica collectives.
+    fn wait_for_oldest_forward(
+        &mut self,
+        events: &mut Vec<ForwardEvent>,
+        outputs: &mut Vec<StreamedOutput>,
+        released: &mut Vec<String>,
+    ) -> Result<(), LoopError> {
+        let _span = profile::span("EventLoop::wait_for_oldest_forward");
+        let mut timeout = CONTROL_POLL_INTERVAL;
+        loop {
+            let all_ranks_ready = {
+                let _window = self
+                    .peer
+                    .as_ref()
+                    .filter(|_| self.copies_confirmed_at.is_none())
+                    .and_then(|peer| {
+                        peer.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
+                    });
+                let pending = &self.in_flight.front().expect("non-empty").2;
+                let data_plane = &self.data_plane;
+                let local_ready = ArcMutexGuard::unlocked(&mut self.scheduler, || {
+                    data_plane.wait_for_completion(pending, timeout)
+                })?;
+                if self.ranks.replica.size() == 1 {
+                    local_ready
+                } else {
+                    let mesh = &mut self.ranks.mesh;
+                    let replica = &self.ranks.replica;
+                    ArcMutexGuard::unlocked(&mut self.scheduler, || {
+                        mesh.all_reduce(replica, &[i64::from(local_ready)], Reduce::Min)
+                    })?[0]
+                        != 0
+                }
+            };
+            if all_ranks_ready {
+                return Ok(());
+            }
+            let busy = self.service_control_during_forward(events, outputs, released)?;
+            // Check for completion immediately after doing work. If idle,
+            // sleep until the forward finishes or it is time to poll again.
+            timeout = if busy {
+                Duration::ZERO
+            } else {
+                CONTROL_POLL_INTERVAL
+            };
+        }
     }
 
     fn send_outputs_and_load(&mut self, outputs: Vec<StreamedOutput>) {
@@ -1588,8 +1716,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         );
 
         if dp.as_ref().is_some_and(|dp| dp.idle_forward) {
-            // What was dispatched commits first, as no local batch follows.
-            self.commit_down_to(0, events, outputs, released)?;
+            // An idle forward has no local batch to overlap. Commit earlier
+            // forwards before dispatching this plan or reading more input.
+            self.commit_down_to(0, events, outputs, released, CommitWait::Blocking)?;
         }
         // Gathered before this round's commits: a commit may end requests
         // the batch still names.
@@ -1611,8 +1740,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .as_ref()
             .and_then(|batch| self.grammar_advance(batch));
         if grammar_advance.is_some() && self.config.eager_grammar && !self.in_flight.is_empty() {
-            // The bitmask fill reads matchers only a pending commit advances.
-            self.commit_down_to(0, events, outputs, released)?;
+            // Commit the previous tokens before this plan reads the grammar
+            // matchers to fill its bitmask. New requests can wait until dispatch.
+            self.commit_down_to(0, events, outputs, released, CommitWait::Blocking)?;
         }
         let dispatch = Dispatch {
             retirement_id,
@@ -1685,7 +1815,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             0
         };
-        self.commit_down_to(depth, events, outputs, released)?;
+        self.commit_down_to(depth, events, outputs, released, CommitWait::ServiceControl)?;
         Ok(device_work || storage_work || shared_l2_work || remote_decode_work)
     }
 
@@ -2133,15 +2263,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         &mut self,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
-    ) -> Result<(), LoopError> {
+    ) -> Result<bool, LoopError> {
         let Some(grammars) = self.grammars.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         if self.grammar_queue.is_empty() {
             if grammars.has_compiled() {
                 grammars.retain(&[], &HashSet::new());
             }
-            return Ok(());
+            return Ok(false);
         }
         let now = Instant::now();
         let timeout = grammars.compile_timeout();
@@ -2172,7 +2302,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let n = self.grammar_queue.len();
         let (ready, failed, invalid) = (&agreed[..n], &agreed[n..2 * n], &agreed[2 * n..]);
         if ready.iter().all(|&r| r == 0) && failed.iter().all(|&f| f == 0) {
-            return Ok(());
+            return Ok(false);
         }
         // A grammar unusable on any rank fails its request the same way on
         // every rank: with the first member's reason, as its frontend sees.
@@ -2261,7 +2391,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if let Some(grammars) = self.grammars.as_mut() {
             grammars.retain(&admitted, &waiting_keys);
         }
-        self.route(submissions, outputs, released)
+        self.route(submissions, outputs, released)?;
+        Ok(true)
     }
 
     /// Send admitted requests on: EPD ones wait for their embeddings, the
@@ -2369,7 +2500,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         &mut self,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
-    ) -> Result<(), LoopError> {
+    ) -> Result<bool, LoopError> {
         if self
             .embeddings
             .as_ref()
@@ -2381,7 +2512,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
         }
         if self.staged.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // A later pipeline stage receives nothing: it agrees with whatever
         // the first decides (landed, the MIN's neutral value).
@@ -2491,9 +2622,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.staged = leftover;
         if self.controls.admit_blocked() {
             self.withheld.extend(admitted);
-            return Ok(());
+        } else {
+            self.submit(admitted, outputs, released)?;
         }
-        self.submit(admitted, outputs, released)
+        Ok(self.staged.len() != staged_count)
     }
 
     /// Hand admitted requests to the scheduler: a disaggregated request's
@@ -4436,9 +4568,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         events: &mut Vec<ForwardEvent>,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
+        wait_mode: CommitWait,
     ) -> Result<(), LoopError> {
         while self.in_flight.len() > depth {
             let _span = profile::span("EventLoop::commit");
+            if wait_mode == CommitWait::ServiceControl {
+                self.wait_for_oldest_forward(events, outputs, released)?;
+            }
             let (batch, input_logprobs, pending) = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
             let result = {

@@ -583,6 +583,8 @@ struct WireRoom {
     cancel_pending: bool,
     /// Keep the cancellation acknowledgment pending, as an in-flight write does.
     hold_cancel: bool,
+    /// Delay reporting a successful KV transfer until the test opens the gate.
+    transfer_gate: Option<Arc<Gate>>,
     /// The decode engine admits the pages once the prefill engine dispatched
     /// a forward of this room's prompt.
     preallocated_once_dispatched: bool,
@@ -686,6 +688,10 @@ impl TransferPeer for FakePeer {
                         // The KV left this prefill rank, or arrived from
                         // every one.
                         let sent = room.preallocated.is_some()
+                            && room
+                                .transfer_gate
+                                .as_ref()
+                                .is_none_or(|gate| *gate.open.lock().unwrap())
                             && match role {
                                 Role::Prefill => room.sent_by.contains(&rank),
                                 _ => room.sent_by.len() == prefill_ranks,
@@ -1806,6 +1812,7 @@ struct Rank {
     scheduler: Arc<Mutex<Option<SharedScheduler>>>,
     released: Arc<Mutex<Vec<(String, i32)>>>,
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    commits: Arc<Mutex<usize>>,
     forward_gate: Arc<Gate>,
     /// What the rank's cache acknowledgments wait on.
     ack_gate: Arc<Gate>,
@@ -2647,6 +2654,7 @@ async fn start_ranks_with(
                 scheduler: Arc::default(),
                 released: device.released.clone(),
                 plans: device.plans.clone(),
+                commits: device.commits.clone(),
                 forward_gate: device.forward_gate.clone(),
                 ack_gate: device.ack_gate.clone(),
                 acknowledged: device.acknowledged.clone(),
@@ -3617,6 +3625,7 @@ async fn assert_pending_work_reported_before_forward_completion(
         }
     })
     .await;
+    engine.ranks[0].ack_gate.open();
     engine.ranks[0].forward_gate.open();
     assert_eq!(tokens(&collect(stream).await), [1000]);
     assert!(
@@ -3649,6 +3658,9 @@ async fn shared_l2_cached_work_reaches_frontend_before_forward_completion() {
                 held: HashMap::from([("cached-work".to_owned(), 2)]),
                 ..FakePool::default()
             }))),
+            // Let the test observe the waiting request before the cache
+            // acknowledgment triggers a report that shows it running.
+            held_cache_acks: true,
             ..Setup::default()
         },
     )
@@ -3656,9 +3668,339 @@ async fn shared_l2_cached_work_reaches_frontend_before_forward_completion() {
     assert_pending_work_reported_before_forward_completion(engine, 1).await;
 }
 
+fn reports_waiting_load(engine: &Engine, waiting_requests: i64, uncached_tokens: i64) -> bool {
+    engine
+        .client
+        .fresh_loads(Duration::from_secs(3))
+        .iter()
+        .any(|(_, load)| {
+            load.num_waiting == waiting_requests
+                && load.num_waiting_uncached_tokens == Some(uncached_tokens)
+        })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_waiting_tokens_when_grammar_or_embeddings_become_ready() {
+    let mut constrained = request("grammar", 8, budget(6));
+    constrained.sampling_params.regex = Some("a(b|x)".to_owned());
+    for (next, expected) in [
+        (constrained, [0, 1, 8]),
+        (epd_request("img-0"), [1000, 1001, 1002]),
+    ] {
+        let engine = start_ranks_with(
+            Layout::Single,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                grammar: true,
+                epd_receive_enabled: true,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let rank = &engine.ranks[0];
+        *rank.forward_gate.open.lock().unwrap() = false;
+        let mut first = request("first", 32, budget(1));
+        first.input_ids = Some(vec![77; 32]);
+        let first = engine.client.generate(first).await.unwrap();
+        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+            while rank.plans.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let next = engine.client.generate(next).await.unwrap();
+            // Measure the reporting delay from the moment the scheduler
+            // queues the request, after grammar compilation or embedding transfer.
+            let scheduler = rank.scheduler.lock().unwrap().clone().unwrap();
+            while scheduler.lock().sizes().waiting == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let report = tokio::time::timeout(Duration::from_millis(500), async {
+                while !reports_waiting_load(&engine, 1, 8) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            (next, report)
+        })
+        .await;
+        rank.forward_gate.open();
+        let (next, report) = observed.expect("the next request never reached the scheduler");
+        report.expect("waiting tokens were missing from the load report after 500 ms");
+        assert_eq!(tokens(&collect(first).await), [1000]);
+        assert_eq!(tokens(&collect(next).await), expected);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn uncached_work_reaches_frontend_before_forward_completion() {
     assert_pending_work_reported_before_forward_completion(start_engine(0).await, 33).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_a_new_request_during_a_forward_without_dispatching_it() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        let engine = start_ranks(layout, 0, Tiers::DeviceOnly).await;
+        for rank in &engine.ranks {
+            *rank.forward_gate.open.lock().unwrap() = false;
+        }
+        let first = engine
+            .client
+            .generate(request("in-flight", 33, budget(1)))
+            .await
+            .unwrap();
+        let client = &engine.client;
+        let wait_for_load = |predicate: fn(&ts_client::EngineLoad) -> bool| async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some((_, load)) = client
+                        .fresh_loads(Duration::from_secs(3))
+                        .into_iter()
+                        .find(|(_, load)| predicate(load))
+                    {
+                        break load;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        };
+        wait_for_load(|load| {
+            load.num_running == 0
+                && load.num_waiting == 1
+                && load.num_waiting_uncached_tokens == Some(33)
+        })
+        .await
+        .expect("first request load never reported");
+        let second = engine
+            .client
+            .generate(request("arrived-mid-forward", 17, budget(1)))
+            .await
+            .unwrap();
+        let reported = wait_for_load(|load| {
+            load.num_running == 1
+                && load.num_waiting == 1
+                && load.num_waiting_uncached_tokens == Some(17)
+        })
+        .await;
+        for rank in &engine.ranks {
+            assert_eq!(
+                rank.plans.lock().unwrap().len(),
+                1,
+                "waiting for forward completion must not dispatch another forward"
+            );
+            assert_eq!(
+                *rank.commits.lock().unwrap(),
+                0,
+                "the first forward committed before the gate opened"
+            );
+            rank.forward_gate.open();
+        }
+        assert_eq!(tokens(&collect(first).await), [1000]);
+        assert_eq!(tokens(&collect(second).await), [1000]);
+        assert!(
+            reported.is_ok(),
+            "load report omitted the second request while the first forward ran for {layout:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_sent_after_pause_during_a_forward_waits_for_resume() {
+    let engine = start_ranks(Layout::Single, 0, Tiers::DeviceOnly).await;
+    *engine.ranks[0].forward_gate.open.lock().unwrap() = false;
+    let first = engine
+        .client
+        .generate(request("in-flight", 33, budget(1)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if engine.ranks[0].plans.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first forward was never dispatched");
+
+    // Send the pause first. The next request must wait behind it even
+    // if the frontend delivers the two messages in separate batches.
+    let (pause_outcome, mut second) =
+        tokio::join!(async { control(&engine, pause("keep")).await }, async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let second = engine
+                .client
+                .generate(request("after-pause", 17, budget(1)))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            // The scheduler should still see only the first request.
+            assert_eq!(engine.ranks[0].plans.lock().unwrap().len(), 1);
+            assert!(
+                engine
+                    .client
+                    .fresh_loads(Duration::from_secs(3))
+                    .into_iter()
+                    .all(|(_, load)| load.num_waiting_uncached_tokens != Some(17)),
+                "the request after pause entered the waiting queue too early"
+            );
+            engine.ranks[0].forward_gate.open();
+            second
+        });
+    assert_eq!(tokens(&collect(first).await), [1000]);
+    assert_eq!(pause_outcome, [("PauseSchedulerReqOutput", true)]);
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), second.next())
+            .await
+            .is_err(),
+        "request after pause must not run before resume"
+    );
+    assert_eq!(
+        control(&engine, resume()).await,
+        [("ResumeSchedulerReqOutput", true)]
+    );
+    assert_eq!(tokens(&collect(second).await), [1000]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tp_ranks_report_new_work_and_commit_only_when_all_are_ready() {
+    let engine = start_ranks(Layout::Tp(2), 0, Tiers::DeviceOnly).await;
+    // Rank 0 has its result before rank 1. Both must keep handling requests.
+    *engine.ranks[1].forward_gate.open.lock().unwrap() = false;
+
+    let first = engine
+        .client
+        .generate(request("in-flight", 33, budget(1)))
+        .await
+        .unwrap();
+    let client = &engine.client;
+    let wait_for_load = |predicate: fn(&ts_client::EngineLoad) -> bool| async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some((_, load)) = client
+                    .fresh_loads(Duration::from_secs(3))
+                    .into_iter()
+                    .find(|(_, load)| predicate(load))
+                {
+                    break load;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.ranks[0].plans.lock().unwrap().is_empty()
+            || engine.ranks[1].plans.lock().unwrap().is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first forward never dispatched on both ranks");
+
+    let second = engine
+        .client
+        .generate(request("arrived-while-rank1-slow", 17, budget(1)))
+        .await
+        .unwrap();
+    let reported = wait_for_load(|load| {
+        load.num_running == 1
+            && load.num_waiting == 1
+            && load.num_waiting_uncached_tokens == Some(17)
+    })
+    .await;
+    assert!(
+        reported.is_ok(),
+        "load report omitted the second request while rank 1 was still running"
+    );
+    for (idx, rank) in engine.ranks.iter().enumerate() {
+        assert_eq!(
+            rank.plans.lock().unwrap().len(),
+            1,
+            "rank {idx} dispatched an extra forward while waiting"
+        );
+        assert_eq!(
+            *rank.commits.lock().unwrap(),
+            0,
+            "rank {idx} committed before the slow peer completed"
+        );
+    }
+    engine.ranks[1].forward_gate.open();
+    assert_eq!(tokens(&collect(first).await), [1000]);
+    assert_eq!(tokens(&collect(second).await), [1000]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn eager_grammar_waits_for_prefill_before_reading_new_requests() {
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            grammar: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    // Cache the grammar so compilation cannot delay the next request.
+    let mut warmup_req = request("g-warmup", 8, budget(1));
+    warmup_req.sampling_params.regex = Some("a(b|x)".to_owned());
+    let warmup = engine.client.generate(warmup_req).await.unwrap();
+    assert_eq!(tokens(&collect(warmup).await), [0]);
+    let plans_before = engine.ranks[0].plans.lock().unwrap().len();
+    let commits_before = *engine.ranks[0].commits.lock().unwrap();
+
+    // With depth 1 the loop can plan decode while prefill is running.
+    // Eager grammar needs the prefill result before decode can start.
+    *engine.ranks[0].forward_gate.open.lock().unwrap() = false;
+
+    let mut constrained_req = request("g-mid-plan", 8, budget(4));
+    constrained_req.sampling_params.regex = Some("a(b|x)".to_owned());
+    let constrained = engine.client.generate(constrained_req).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.ranks[0].plans.lock().unwrap().len() == plans_before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("constrained prefill never dispatched");
+    // Give the next round time to start waiting for the prefill result.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Reading the new request here would add 19 waiting tokens to the load
+    // report before the loop has dispatched the decode it already planned.
+    let probe = engine
+        .client
+        .generate(request("probe-mid-plan", 19, budget(3)))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let probe_in_queue = engine
+        .client
+        .fresh_loads(Duration::from_secs(3))
+        .into_iter()
+        .any(|(_, load)| load.num_waiting_uncached_tokens == Some(19) || load.num_waiting >= 1);
+    assert!(
+        !probe_in_queue,
+        "the scheduler queued a new request while waiting for the prefill result"
+    );
+    assert_eq!(
+        engine.ranks[0].plans.lock().unwrap().len(),
+        plans_before + 1,
+        "decode started before the prefill result was ready"
+    );
+    assert_eq!(
+        *engine.ranks[0].commits.lock().unwrap(),
+        commits_before,
+        "prefill committed before the gate opened"
+    );
+
+    engine.ranks[0].forward_gate.open();
+    assert_eq!(tokens(&collect(constrained).await), [0, 1, 8]);
+    assert_eq!(tokens(&collect(probe).await), [1000, 1001, 1002]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5567,6 +5909,115 @@ fn disaggregated(
         bootstrap_port: Some(8998),
         bootstrap_room: Some(room),
         ..request(rid, prompt_len, budget(max_new_tokens))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_a_completed_kv_transfer_while_the_next_prefill_runs() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        let prefill_ranks = match layout {
+            Layout::Single => 1,
+            Layout::Tp(ranks) => ranks,
+            _ => unreachable!(),
+        };
+        let transfer_gate = Arc::new(Gate::default());
+        let wire = Arc::new(Mutex::new(Wire {
+            prefill_ranks,
+            rooms: HashMap::from([(
+                7,
+                WireRoom {
+                    transfer_gate: Some(transfer_gate.clone()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }));
+        let pd = |role| {
+            Some(Pd {
+                role,
+                wire: wire.clone(),
+            })
+        };
+        let prefill = start_ranks_with(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                pd: pd(Role::Prefill),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let decode = start_ranks_with(
+            Layout::Single,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                pd: pd(Role::Decode),
+                ..Setup::default()
+            },
+        )
+        .await;
+
+        let first_prefill = prefill
+            .client
+            .generate(disaggregated("pd-transfer", 7, 16, 1))
+            .await
+            .unwrap();
+        let first_decode = decode
+            .client
+            .generate(disaggregated("pd-transfer", 7, 16, 1))
+            .await
+            .unwrap();
+        wait_for_room(&wire, 7, |room| {
+            room.preallocated.is_some() && room.sent_by.len() == prefill_ranks
+        })
+        .await;
+
+        for rank in &prefill.ranks {
+            *rank.forward_gate.open.lock().unwrap() = false;
+        }
+        let second_prefill = prefill
+            .client
+            .generate(disaggregated("pd-in-flight", 8, 16, 1))
+            .await
+            .unwrap();
+        let second_decode = decode
+            .client
+            .generate(disaggregated("pd-in-flight", 8, 16, 1))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if prefill
+                    .ranks
+                    .iter()
+                    .all(|rank| rank.plans.lock().unwrap().len() == 2)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("second prefill was never dispatched");
+
+        transfer_gate.open();
+        let first_result =
+            tokio::time::timeout(Duration::from_secs(2), collect(first_prefill)).await;
+        for rank in &prefill.ranks {
+            assert_eq!(
+                *rank.commits.lock().unwrap(),
+                1,
+                "the second prefill committed before its gate opened"
+            );
+            rank.forward_gate.open();
+        }
+        let first_chunks = first_result.expect("the first transfer waited for the next prefill");
+        assert_eq!(tokens(&first_chunks), [1000]);
+        assert_eq!(tokens(&collect(first_decode).await), [1000]);
+        assert_eq!(tokens(&collect(second_prefill).await), [1000]);
+        assert_eq!(tokens(&collect(second_decode).await), [1000]);
     }
 }
 

@@ -835,7 +835,10 @@ scheduler's state advances, and why:
   blocks it creates go back to the pool's client.
 * **Tail of the round** — forward results and PD transfer events, funneled
   through the round's single `events` list, through `advance`; all events
-  must advance before the *next* round plans.
+  must advance before the *next* round plans. While a forward runs,
+  `service_control_during_forward` uses the same calls to apply peer
+  updates (`advance_peer`), cache acknowledgments (`advance_head`) and
+  completed PD transfers (`advance`).
 * **Peer holder synchronization** — in coordinated mode, after a lock-release
   window where `ts-peer-servicer` may have answered `Lookup`/`Pin`/`Release`
   RPCs (`warm_up`, `gate()` when single-member with no in-flight forward or
@@ -910,15 +913,31 @@ NaN guard's flags, the next inputs and where the grammars ended. Every stage
 then commits the same result against its own mirrored plan, so its finishes
 and aborts are the last stage's.
 
-## Principle 5: publishing drains, once per round
+After dispatch, `commit_down_to` calls `wait_for_oldest_forward` before
+each commit. Each rank waits up to 2 ms for its result. The ranks then
+check whether the entire replica is ready. If any rank is still waiting,
+all ranks handle new requests, aborts, cache and storage acknowledgments,
+PD transfers and load reports together. After doing work they check the
+forward again immediately. Planning resumes next round.
 
-KV event publishing has drain semantics: cache mutations accumulate inside
-the C++ scheduler across any number of calls (advance,
-`next_execution_plan`), so on ranks with KV-event tracking enabled, a single
-`drain_kv_events` after the round's last scheduler mutation publishes
-everything the round produced, in order, as one batch. The batch is the round's
-net change: a block evicted and cached again within the round produces no
-event. Do not add per-mutation publish calls. They only fragment batches. Only
+The first `Control` message and the rest of its batch go into
+`next_round_inputs`. The frontend owner stops reading until the next round
+and processes those messages first. For example, a request sent after a
+pause must wait behind the pause.
+
+When scheduling is frozen or the loop has built a plan but has yet to
+dispatch it (idle DP forward or eager grammar), `commit_down_to` waits
+only for results. This keeps new input from changing scheduler state
+between planning and dispatch.
+
+## Principle 5 — Publish KV events in batches
+
+The C++ scheduler accumulates cache changes between calls to
+`drain_kv_events`. With KV tracking enabled, `publish_progress` drains
+them once at the end of the round and whenever the loop publishes work
+while waiting for a forward. Each batch records the net change since the
+previous drain. A block evicted and cached again between two drains
+produces no event. Draining after each mutation would fragment batches. Only
 each replica's leader (attention-TP rank 0 on the first pipeline stage) with a
 publishing backend (`None` or `"zmq"`) enables scheduler KV-event recording and
 draining; non-leader TP/PP ranks and `"null"` mirror the scheduler without
@@ -2087,9 +2106,11 @@ waiting queue, so their sum is the output processor's live request count.
 After ingress and shared-L2 lookups, the replica's frontend owner publishes its
 current request and cache load before planning can wait for a forward. This lets
 routing replace full-prompt dispatch estimates with cache-adjusted pending work
-while the device runs. After the round's scheduler mutations and releases,
-token outputs carry the updated snapshot;
-a changed snapshot is also sent in an empty output batch. Client cancellation
+while the device runs. When a grammar finishes compiling or an embedding
+arrives during a forward, the scheduler may queue a request without new
+frontend input. The loop reports the new load immediately, even if it has
+no tokens to send. Token outputs also carry the latest load after the
+scheduler processes completions and releases. Client cancellation
 can reap the final request without producing a final token, so reporting only
 nonempty outputs would leave routing and drain checks with a stale running
 count. An unchanged idle load is sent at most once per second as a heartbeat,
@@ -2127,14 +2148,12 @@ reads a report's age as a generate-serving engine's liveness
 (`EngineClient::stale_engines`); an engine that has not reported yet counts
 from the completed group handshake, so its first report is not required
 before the bound, and a rank that dies before reporting is still named once
-the bound has passed. The bound must exceed the report cadence described
-earlier in this section and any round delay a healthy rank can have: a round
-publishes its report at the end, so a blocked round pauses it for as long as
-the weight load, memory release or resume, forward reload, or single forward
-it runs. A heartbeat
-emitted off the round would tell a blocked rank from a dead one; until one
-exists, the caller's age bound only bounds how long that ambiguity is
-tolerated, and it cannot tell the two apart. A quiet subset while other
+the bound has passed. Allow enough time for the reporting interval and
+any delays on a healthy rank. After dispatch, the loop continues to report
+load changes and send one-second heartbeats while it waits for a forward.
+Weight loads, memory release or resume, forward reload and blocking commits
+can still delay a report. Since the loop sends its own heartbeats, the
+client cannot tell a blocked rank from a dead one. A quiet subset while other
 engines keep reporting points at those engines; the whole group quiet points
 at a blocked group rather than at every rank dying at once. A caller that
 acts on the signal must also stop routing to the engine, which the client
