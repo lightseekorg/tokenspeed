@@ -96,7 +96,7 @@ impl DiskFile {
         let Ok(length) = libc::off_t::try_from(size) else {
             return Err(FileError::Size(size));
         };
-        if size == 0 || size % ALIGNMENT as u64 != 0 {
+        if size == 0 || !size.is_multiple_of(ALIGNMENT as u64) {
             return Err(FileError::Size(size));
         }
         let (file, meta) = open_and_lock(path)?;

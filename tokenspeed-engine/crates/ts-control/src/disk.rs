@@ -377,7 +377,7 @@ impl DiskTier {
     ) -> Result<Self, DiskError> {
         let alignment = ALIGNMENT;
         let host = settings.host;
-        let aligned = |value: usize| value % alignment == 0;
+        let aligned = |value: usize| value.is_multiple_of(alignment);
         if !aligned(host.base) || host.len != settings.host_layout.bytes() {
             return Err(DiskError::Settings(format!(
                 "the Host pool at {:#x}, {} bytes, is unaligned or does not match its layout ({} bytes)",

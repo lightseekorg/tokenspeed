@@ -710,7 +710,7 @@ impl TransferPeer for FakePeer {
 
         let mut wire = self.wire.lock().unwrap();
         let mut events = Vec::new();
-        let mut agreed = agreed.chunks_exact(2);
+        let mut agreed = agreed.as_chunks::<2>().0.iter();
         let deferred = self.deferred && role == Role::Prefill;
         self.tracked
             .retain_mut(|(rid, room, bootstrapped, failed)| {

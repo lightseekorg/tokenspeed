@@ -343,7 +343,7 @@ mod tests {
 
     impl Write for PeriodicWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if (self.writes.fetch_add(1, Ordering::SeqCst) + 1) % 10 == 0 {
+            if (self.writes.fetch_add(1, Ordering::SeqCst) + 1).is_multiple_of(10) {
                 thread::sleep(Duration::from_millis(50));
             }
             self.output.lock().unwrap().extend_from_slice(buf);

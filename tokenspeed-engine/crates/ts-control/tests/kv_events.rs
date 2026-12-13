@@ -1021,7 +1021,7 @@ result = ts.Scheduler(cfg)
     let mut cursor = 0usize;
     let mut round = 0usize;
     while cursor < pending_specs.len() || round < 200 {
-        if cursor < pending_specs.len() && round % 2 == 0 {
+        if cursor < pending_specs.len() && round.is_multiple_of(2) {
             let take = (1 + (next_u64() % 3) as usize).min(pending_specs.len() - cursor);
             sched
                 .submit_requests(&pending_specs[cursor..cursor + take])

@@ -1318,7 +1318,7 @@ impl Holder {
         let Some(slots) = total_slots.checked_sub(source.pack_slots) else {
             return Err("invalid peer ring packing reservation".to_owned());
         };
-        if slots == 0 || source.slot_bytes % ts_disk::ALIGNMENT != 0 {
+        if slots == 0 || !source.slot_bytes.is_multiple_of(ts_disk::ALIGNMENT) {
             return Err("the staging ring holds no aligned slot".to_owned());
         }
         if source
