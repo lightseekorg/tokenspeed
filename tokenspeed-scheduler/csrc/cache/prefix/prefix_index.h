@@ -323,7 +323,11 @@ public:
             return peer != nullptr && peer->block_ref.IsOwnedBy(pool);
         }
         CacheBlockRef AcquireCommonCopy(const BlockPool& pool) const {
-            return HasCommonCopy(pool) ? entry().common_peer->block_ref : CacheBlockRef{};
+            if (!HasCommonCopy(pool)) return {};
+            CacheEntry& peer = *entry().common_peer;
+            CacheBlockRef copy = peer.block_ref;
+            noteHostPinned(*cache_index_->common_peer, peer);
+            return copy;
         }
         // The boundary-tree node the entry holds (TrackBoundaries), still
         // counting the entry; null in an index never bound.

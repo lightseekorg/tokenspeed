@@ -1901,6 +1901,8 @@ Its responsibilities:
   admission. It rechecks capacity after enough removals to close the parent
   shortfall, then checks each restoration. The eviction commit prefetches
   future locations and reads paired copies from the existing common index.
+  Acquiring a paired Host copy for write-back pins its boundary until the
+  last external reference is released, just like a Host lookup by key.
   With a mutation callback or GDS, counters recheck peer residency after
   removal because the callback can change the other tier.
   The boundary tree counts each node's closed-group duplicates as entries
