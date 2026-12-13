@@ -785,3 +785,507 @@ def test_memory_saver_rejects_unregistrable_coupled_host_budget():
             enable_memory_saver=True,
             storage_plan=storage,
         )
+
+
+@pytest.mark.parametrize("io_backend", ["direct", "kernel"])
+def test_independent_offload_gpu_only_snapshot_retract_restore_decode_parity(
+    io_backend,
+):
+    """End-to-end C++ Scheduler + multi-region GPU CacheArena + SparseKVOffload +
+    HostCacheExecutor forced retract -> CoW partial tail restore -> decode parity."""
+    from unittest.mock import patch
+
+    from tokenspeed_engine import scheduler as ts
+
+    from tokenspeed.runtime.cache.l2 import executor as executor_module
+    from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
+    from tokenspeed.runtime.cache.transfer.ops import RestoreOp, SnapshotOp
+    from tokenspeed.runtime.engine.scheduler_utils import (
+        cache_ops_from_plan,
+        make_config,
+        pool_to_cache_groups,
+    )
+    from tokenspeed.runtime.execution.slot_state import (
+        pack_slot_rows,
+        slot_state_image_bytes,
+        unpack_slot_rows,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+
+    full_group = CacheGroupSpec(
+        group_id="full_attention",
+        attn_kind="full_history",
+        rows_per_page=8,
+        entry_stride_tokens=1,
+        transfer_policy="full_suffix",
+        replayable=False,
+    )
+    index_group = CacheGroupSpec(
+        group_id="dsa_index_k",
+        attn_kind="full_history",
+        rows_per_page=8,
+        entry_stride_tokens=1,
+        transfer_policy="full_suffix",
+        replayable=False,
+    )
+    state_group = CacheGroupSpec(
+        group_id="linear_state",
+        attn_kind="state",
+        transfer_policy="latest_snapshot",
+        replayable=False,
+    )
+    swa_group = CacheGroupSpec(
+        group_id="draft_swa",
+        attn_kind="sliding_window",
+        sliding_window_tokens=16,
+        rows_per_page=8,
+        entry_stride_tokens=1,
+        transfer_policy="full_suffix",
+        replayable=False,
+    )
+    groups = (full_group, index_group, state_group, swa_group)
+    layout = pack(
+        (
+            (
+                full_group,
+                (
+                    CacheFieldSpec(
+                        "layer.0.latent_kv", "latent", (8, 1, 32), "bfloat16"
+                    ),
+                ),
+            ),
+            (
+                index_group,
+                (CacheFieldSpec("layer.0.index_k", "index", (8, 1, 16), "bfloat16"),),
+            ),
+            (
+                state_group,
+                (CacheFieldSpec("layer.1.state", "state", (1, 4, 16), "float32"),),
+            ),
+            (
+                swa_group,
+                (CacheFieldSpec("layer.2.k", "swa", (8, 1, 16), "bfloat16"),),
+            ),
+        ),
+        prefix_granularity=8,
+        cache_blocks_per_lcm_block={
+            "full_attention": 1,
+            "dsa_index_k": 2,
+            "linear_state": 1,
+            "draft_swa": 2,
+        },
+        alignment=256,
+        max_padding_fraction=float("inf"),
+    )
+    offload_cfg = KVOffloadConfig(
+        field_ids=("layer.0.latent_kv",),
+        hot_tokens=32,
+        reserved_tokens=8,
+        request_slots=4,
+        topk=4,
+        queries=1,
+        host_budget_bytes=max(256 << 10, 4 * mmap.PAGESIZE),
+        overlap=True,
+        cyclic_tokens=0,
+        selection_consumers=(),
+        independent_group_ids=("full_attention",),
+        device_rows=256,
+    )
+    counts = independent_offload_page_counts(layout, offload_cfg)
+    memory_plan = layout.bind(8, independent_group_page_counts=counts)
+    storage = plan_cache_storage(
+        memory_plan, groups, offload=offload_cfg, device="cuda"
+    )
+    arena = CacheArena(
+        memory_plan,
+        "cuda",
+        cache_group_specs=groups,
+        storage_plan=storage,
+    )
+
+    class _TestPool(CachePool):
+        def __init__(self, shared_arena):
+            self.arena = shared_arena
+            self.layer_num = 3
+            self._field_layer_offset = 0
+            self.load_tracker = None
+
+        def get_key_buffer(self, layer_id: int):
+            raise NotImplementedError
+
+        def get_value_buffer(self, layer_id: int):
+            raise NotImplementedError
+
+        def get_kv_buffer(self, layer_id: int):
+            raise NotImplementedError
+
+        def set_kv_buffer(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def register_layerwise_load_tracker(self, tracker):
+            self.load_tracker = tracker
+
+    class _CudaSlotState:
+        def __init__(self):
+            self.rows = torch.zeros((4, 6), dtype=torch.int32, device="cuda")
+
+        def slot_state_bytes(self) -> int:
+            return slot_state_image_bytes((self.rows[0],))
+
+        def export_slot_state(
+            self, slot: int, out: torch.Tensor, stream, *, admission_id: int
+        ) -> None:
+            del admission_id
+            pack_slot_rows((self.rows[slot],), out, stream)
+
+        def import_slot_state(
+            self, slot: int, src: torch.Tensor, stream, *, admission_id: int
+        ) -> None:
+            del admission_id
+            unpack_slot_rows((self.rows[slot],), src, stream)
+
+    pool = _TestPool(arena)
+    slot_state = _CudaSlotState()
+    snapshot_req = RetractionPoolRequest(
+        host_gb=0.0,
+        ratio=1.0,
+        max_retracted_requests=2,
+        tail_lcm_blocks_per_request=4,
+    )
+    with patch.object(executor_module, "_HOST_MEM_HEADROOM_BYTES", 0):
+        host_exec = executor_module.HostCacheExecutor(
+            pool,
+            l2_tier=False,
+            host_ratio=0.0,
+            host_size_gb=0,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            snapshot_pool=snapshot_req,
+            slot_state_exporters=(slot_state,),
+            io_backend=io_backend,
+            block_alignment=256,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            world_cpu_group=None,
+        )
+
+    assert host_exec.host_group_packing[0] == 0
+    assert all(p > 0 for p in host_exec.host_group_packing[1:])
+
+    contract = arena.runtime_contract
+    sched_cfg = make_config(
+        num_device_pages=contract.num_lcm_blocks + 1,
+        max_scheduled_tokens=64,
+        max_batch_size=2,
+        prefix_granularity=8,
+        num_host_pages=0,
+        disable_l2_cache=True,
+        enable_l3_storage=False,
+        role="null",
+        prefix_cache_evict_policy="lru",
+        evict_host_tail_checkpoints_first=False,
+        prefix_cache_gds_prefill_cost=None,
+        prefix_cache_gds_disk_block_costs=(),
+        max_resident_requests=2,
+        num_snapshot_pages=host_exec.num_snapshot_pages,
+        host_group_packing=host_exec.host_group_packing,
+        max_retracted_requests=host_exec.max_retracted_requests,
+        storage_config=None,
+        num_disk_pages=0,
+        disk_config=None,
+        host_write_policy="write_through",
+        prefill_decode_interval=0,
+        prefill_decode_min_interval=0,
+        max_consecutive_prefill_rounds=0,
+        prefill_interval_min_decoding=0,
+        cache_groups=pool_to_cache_groups(pool),
+        disable_prefix_cache=False,
+        debug_force_retraction_interval=1,
+        debug_force_retraction_max_per_request=1,
+    )
+    scheduler = ts.Scheduler(sched_cfg)
+    req = ts.RequestSpec()
+    req.request_id = "r_e2e"
+    req.admission_id = 7
+    req.tokens = list(range(1, 17))  # 16 prompt tokens (2 full pages)
+    req.max_new_tokens = 4
+    scheduler.submit_requests([req])
+
+    host_kv = arena.field("layer.0.latent_kv")
+    index_k = arena.field("layer.0.index_k").view(-1, 8, 1, 16)
+    linear_state = arena.field("layer.1.state")
+    draft_swa = arena.field("layer.2.k").view(-1, 8, 1, 16)
+    offload_state = arena.offload.fields["layer.0.latent_kv"]
+
+    execution_stream = torch.cuda.Stream()
+    fence_stream = torch.cuda.Stream()
+    usable_host_pages = contract.group_page_counts["full_attention"] - 1
+
+    def _find_forward(plan):
+        for op in plan.forward:
+            if len(op.request_ids) > 0:
+                return op
+        return None
+
+    def _gather_rows(req_slot: int, history_rows: list[int], write_row: int):
+        req_t = torch.tensor([req_slot], dtype=torch.int32, device="cuda")
+        topk_t = torch.tensor([history_rows], dtype=torch.int32, device="cuda")
+        pos_t = torch.tensor([17], dtype=torch.int32, device="cuda")
+        full_t = torch.tensor([write_row], dtype=torch.int32, device="cuda")
+        arena.offload.begin(req_t, num_extends=0, stream=execution_stream)
+        read_idx, _ = arena.offload.resolve("layer.0.latent_kv", topk_t, pos_t, full_t)
+        with torch.cuda.stream(execution_stream):
+            gathered = offload_state.device.index_select(0, read_idx.reshape(-1).long())
+        execution_stream.synchronize()
+        arena.offload.clear_step_state()
+        return gathered.cpu()
+
+    torch.manual_seed(42)
+    stored = False
+    restored = False
+    decoded_after_restore = False
+    pre_host_pages = None
+    pre_host_full0 = None
+    pre_host_full1 = None
+    pre_host_tail = None
+    pre_host_tail_page = None
+    pre_index_gold = None
+    pre_state_gold = None
+    pre_swa_gold = None
+    pre_slot_gold = None
+    golden_gathered = None
+    restore_cow_pair = None
+
+    for step in range(12):
+        plan = scheduler.next_execution_plan()
+        assert not plan.aborts
+        device_ops = cache_ops_from_plan(
+            plan, request_admission=lambda _rid: 7, record_observations=False
+        ).device
+
+        # 1. Stream-ordered snapshot stores (must exclude independent Host group 0).
+        snap_ops = [op for op in device_ops if isinstance(op, SnapshotOp)]
+        if snap_ops:
+            assert len(snap_ops) == 1
+            assert all(t.group_id != 0 for t in snap_ops[0].transfers)
+            assert scheduler.active_lcm_blocks() == 0
+            assert (
+                scheduler.cache_group_available_pages("full_attention")
+                < usable_host_pages
+            )
+            host_exec.submit_write_backs(
+                device_ops,
+                prerequisite_stream=execution_stream,
+                fence_stream=fence_stream,
+            )
+            torch.cuda.synchronize()
+            done_events = host_exec.poll_results()
+            assert [int(e.op_id) for e in done_events] == [int(snap_ops[0].op_id)]
+            ev = ts.ExecutionEvent()
+            for done in done_events:
+                ev.add_event(done)
+            scheduler.advance(ev)
+            stored = True
+
+            # Simulate GPU pool + slot-state reuse by clobbering all GPU pages & slots.
+            index_k.zero_()
+            linear_state.zero_()
+            draft_swa.zero_()
+            slot_state.rows.zero_()
+            torch.cuda.synchronize()
+
+        # 2. Device/Host page CoW copies and page zeroing (exact device.py order).
+        copies = {
+            gid: pairs
+            for gid, pairs in plan.pages_to_copy_arrays().items()
+            if len(pairs)
+        }
+        if copies:
+            arena.copy_blocks(copies)
+        zeroes = {
+            gid: np.asarray(page_ids, dtype=np.int32)
+            for gid, page_ids in dict(plan.pages_to_zero).items()
+            if len(page_ids)
+        }
+        if zeroes:
+            arena.zero_blocks(zeroes)
+
+        # 3. Snapshot restores (must exclude group 0 and CoW the published partial tail).
+        restore_ops = [op for op in device_ops if isinstance(op, RestoreOp)]
+        if restore_ops:
+            assert stored
+            assert len(restore_ops) == 1
+            assert all(t.group_id != 0 for t in restore_ops[0].transfers)
+            assert "full_attention" in copies
+            assert copies["full_attention"].shape == (1, 2)
+            restore_cow_pair = tuple(int(x) for x in copies["full_attention"][0])
+            assert restore_cow_pair[0] == pre_host_pages[2]
+            assert restore_cow_pair[1] != pre_host_pages[2]
+
+            host_exec.submit_load_backs(device_ops, prerequisite_stream=fence_stream)
+            torch.cuda.synchronize()
+            done_events = host_exec.poll_results()
+            assert [int(e.op_id) for e in done_events] == [int(restore_ops[0].op_id)]
+            ev = ts.ExecutionEvent()
+            for done in done_events:
+                ev.add_event(done)
+            scheduler.advance(ev)
+            restored = True
+
+        # 4. Forward execution step.
+        batch = _find_forward(plan)
+        if batch is not None and len(batch.request_ids) > 0:
+            tables = dict(batch.block_tables)
+            host_pages = list(tables["full_attention"][0])
+            idx_pages = list(tables["dsa_index_k"][0])
+            state_pages = list(tables["linear_state"][0])
+            swa_pages = list(tables["draft_swa"][0])
+            req_slot = int(batch.request_pool_indices[0])
+
+            if not stored and batch.num_extends() == 0:
+                # First decode step (computes 17th token -> 2 full pages + 1-token partial tail at slot 2).
+                pre_host_pages = list(host_pages)
+                pre_host_full0 = torch.randn((8, 1, 32), dtype=torch.bfloat16)
+                pre_host_full1 = torch.randn((8, 1, 32), dtype=torch.bfloat16)
+                pre_host_tail = torch.randn((8, 1, 32), dtype=torch.bfloat16)
+                host_kv[host_pages[0] * 8 : (host_pages[0] + 1) * 8].copy_(
+                    pre_host_full0
+                )
+                host_kv[host_pages[1] * 8 : (host_pages[1] + 1) * 8].copy_(
+                    pre_host_full1
+                )
+                # Write token 16 (row 0 of partial tail page) through SparseKVOffload commit path!
+                tail_row = host_pages[2] * 8
+                req_t = torch.tensor([req_slot], dtype=torch.int32, device="cuda")
+                topk_t = torch.tensor(
+                    [
+                        [
+                            host_pages[0] * 8,
+                            host_pages[0] * 8 + 3,
+                            host_pages[1] * 8 + 5,
+                            tail_row,
+                        ]
+                    ],
+                    dtype=torch.int32,
+                    device="cuda",
+                )
+                pos_t = torch.tensor([16], dtype=torch.int32, device="cuda")
+                full_t = torch.tensor([tail_row], dtype=torch.int32, device="cuda")
+                arena.offload.begin(req_t, num_extends=0, stream=execution_stream)
+                _, hot_write = arena.offload.resolve(
+                    "layer.0.latent_kv", topk_t, pos_t, full_t
+                )
+                with torch.cuda.stream(execution_stream):
+                    offload_state.device[hot_write[0].long()].copy_(
+                        pre_host_tail[0].to("cuda")
+                    )
+                arena.offload.commit(
+                    torch.tensor([1], dtype=torch.int32, device="cuda")
+                )
+                execution_stream.synchronize()
+                arena.offload.synchronize()
+                assert torch.equal(host_kv[tail_row], pre_host_tail[0])
+                pre_host_tail_page = host_kv[
+                    host_pages[2] * 8 : (host_pages[2] + 1) * 8
+                ].clone()
+
+                # Populate GPU pages and slot state.
+                pre_index_gold = [
+                    torch.randn((8, 1, 16), dtype=torch.bfloat16, device="cuda")
+                    for _ in range(3)
+                ]
+                for s in range(3):
+                    index_k[idx_pages[s]].copy_(pre_index_gold[s])
+                pre_state_gold = torch.randn(
+                    (1, 4, 16), dtype=torch.float32, device="cuda"
+                )
+                linear_state[state_pages[1]].copy_(pre_state_gold)
+                pre_swa_gold = {
+                    s: torch.randn((8, 1, 16), dtype=torch.bfloat16, device="cuda")
+                    for s, p in enumerate(swa_pages[:3])
+                    if p > 0
+                }
+                for s, val in pre_swa_gold.items():
+                    draft_swa[swa_pages[s]].copy_(val)
+                pre_slot_gold = torch.tensor(
+                    [101, 202, 303, 404, 505, 606], dtype=torch.int32, device="cuda"
+                )
+                slot_state.rows[req_slot].copy_(pre_slot_gold)
+                torch.cuda.synchronize()
+
+                # Baseline SparseKVOffload gather covering both full pages and the partial tail.
+                golden_gathered = _gather_rows(
+                    req_slot,
+                    [
+                        host_pages[0] * 8 + 1,
+                        host_pages[1] * 8 + 7,
+                        tail_row,
+                        host_pages[0] * 8 + 4,
+                    ],
+                    host_pages[2] * 8 + 1,
+                )
+            elif restored:
+                # Verify full Host pages stayed in place and published partial tail CoW'd cleanly.
+                assert host_pages[0] == pre_host_pages[0]
+                assert host_pages[1] == pre_host_pages[1]
+                assert host_pages[2] == restore_cow_pair[1]
+                assert host_pages[2] != pre_host_pages[2]
+                assert torch.equal(
+                    host_kv[host_pages[0] * 8 : (host_pages[0] + 1) * 8], pre_host_full0
+                )
+                assert torch.equal(
+                    host_kv[host_pages[1] * 8 : (host_pages[1] + 1) * 8], pre_host_full1
+                )
+                assert torch.equal(
+                    host_kv[host_pages[2] * 8 : (host_pages[2] + 1) * 8],
+                    pre_host_tail_page,
+                )
+                # Original published tail page stays immutable for prefix hitters.
+                assert torch.equal(
+                    host_kv[pre_host_pages[2] * 8 : (pre_host_pages[2] + 1) * 8],
+                    pre_host_tail_page,
+                )
+
+                # Verify restored GPU pages (index_k, linear_state, draft_swa) and slot state.
+                for s in range(3):
+                    assert torch.equal(index_k[idx_pages[s]], pre_index_gold[s])
+                assert torch.equal(linear_state[state_pages[1]], pre_state_gold)
+                for s, val in pre_swa_gold.items():
+                    assert torch.equal(draft_swa[swa_pages[s]], val)
+                assert torch.equal(slot_state.rows[req_slot], pre_slot_gold)
+
+                # Invalidate offload cache residency on rebound slot (matches runtime bind_stop_criteria).
+                arena.offload.reset_requests(
+                    torch.tensor([req_slot], dtype=torch.int64, device="cuda"),
+                    stream=execution_stream,
+                )
+                restored_tail_row = host_pages[2] * 8
+                post_gathered = _gather_rows(
+                    req_slot,
+                    [
+                        host_pages[0] * 8 + 1,
+                        host_pages[1] * 8 + 7,
+                        restored_tail_row,
+                        host_pages[0] * 8 + 4,
+                    ],
+                    host_pages[2] * 8 + 1,
+                )
+                assert torch.equal(post_gathered, golden_gathered)
+                decoded_after_restore = True
+
+            ext = ts.ForwardEvent.ExtendResult()
+            ext.request_id = "r_e2e"
+            ext.tokens = [500 + step]
+            scheduler.advance(ts.ExecutionEvent().add_event(ext))
+            if decoded_after_restore:
+                break
+
+    assert stored and restored and decoded_after_restore
+    fin = ts.ForwardEvent.Finish()
+    fin.request_id = "r_e2e"
+    scheduler.advance(ts.ExecutionEvent().add_event(fin))
+    scheduler.next_execution_plan()
+    assert scheduler.clear_cache()
+    assert scheduler.cache_group_available_pages("full_attention") == usable_host_pages
+    assert scheduler.empty_lcm_blocks() == arena.runtime_contract.num_lcm_blocks

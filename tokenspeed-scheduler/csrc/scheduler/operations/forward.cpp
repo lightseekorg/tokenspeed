@@ -1481,9 +1481,47 @@ std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(ExecutionPla
 // chosen victim to quiesce rather than sacrificing a worse-ranked request. The
 // caller decides which residents to offer (maybeRetractForCapacity offers
 // none its own round has dispatched work for).
+namespace {
+
+bool hasRetainedInPlaceSlots(const Request& request) {
+    const auto* retracted = request.GetIf<fsm::Retracted>();
+    if (retracted == nullptr) {
+        return false;
+    }
+    for (const ImageTable& table : retracted->image.tables) {
+        if (std::ranges::any_of(table.slots, &ImageSlot::RetainedInPlace)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
                                                 CacheCoordinator::AdmissionShortfall shortfall) const {
     ProfileSpan profile_span{"Scheduler::chooseVictim"};
+    // When an L1-mapped Host pool is short, GPU-only snapshot retraction keeps
+    // those Host pages pinned in place and cannot free them. Prefer aborting a
+    // Retracted request that still pins in-place Host pages (newest retracted
+    // first) before aborting an active resident.
+    if (config_.HasSnapshotPool() && shortfall.l1_mapped_host) {
+        Request* retracted_victim = nullptr;
+        std::int64_t newest_epoch = std::numeric_limits<std::int64_t>::min();
+        for (Request* request : candidates) {
+            if (!hasRetainedInPlaceSlots(*request)) {
+                continue;
+            }
+            const std::int64_t epoch = request->GetIf<fsm::Retracted>()->RetractionEpoch();
+            if (retracted_victim == nullptr || epoch > newest_epoch) {
+                retracted_victim = request;
+                newest_epoch = epoch;
+            }
+        }
+        if (retracted_victim != nullptr) {
+            return VictimChoice{.victim = retracted_victim, .shortfall = ImageShortfall::kL1MappedHost};
+        }
+    }
     const auto retractable = [ignore_exemption](const Request& request) {
         return request.IsAnyOf<fsm::Prefilling, fsm::PrefillDone, fsm::Decoding>() &&
                (ignore_exemption || !request.ReserveCoversGeneration(kRetractionSafeSteps));
@@ -1513,16 +1551,19 @@ Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candid
     std::ranges::stable_sort(ranked,
                              [](const Request* a, const Request* b) { return a->TokenSize() > b->TokenSize(); });
     const bool l1_mapped_host_only = shortfall.L1MappedHostOnly();
-    const auto decode_rank = [l1_mapped_host_only](const DecodeCandidate& candidate) {
+    const bool l1_mapped_host_short = shortfall.l1_mapped_host;
+    const auto decode_rank = [l1_mapped_host_only, l1_mapped_host_short](const DecodeCandidate& candidate) {
         if (l1_mapped_host_only) {
-            return std::tuple<std::int32_t, std::int32_t, std::int32_t, std::string_view>{
+            return std::tuple<bool, std::int32_t, std::int32_t, std::int32_t, std::string_view>{
+                false,
                 -candidate.capacity.l1_mapped_host_blocks,
                 -candidate.capacity.shared_lcm_blocks,
                 candidate.request->GeneratedTokens(),
                 candidate.request->Id(),
             };
         }
-        return std::tuple<std::int32_t, std::int32_t, std::int32_t, std::string_view>{
+        return std::tuple<bool, std::int32_t, std::int32_t, std::int32_t, std::string_view>{
+            l1_mapped_host_short && candidate.capacity.l1_mapped_host_blocks == 0,
             -candidate.capacity.shared_lcm_blocks,
             -candidate.capacity.l1_mapped_host_blocks,
             candidate.request->GeneratedTokens(),
@@ -1535,14 +1576,18 @@ Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candid
     for (const DecodeCandidate& candidate : decodes) {
         ranked.push_back(candidate.request);
     }
+    if (config_.HasSnapshotPool() && shortfall.l1_mapped_host) {
+        return ranked.empty() ? VictimChoice{}
+                              : VictimChoice{.victim = ranked.front(), .shortfall = ImageShortfall::kL1MappedHost};
+    }
     VictimChoice newest_choice{.victim = newest};
     for (Request* request : ranked) {
-        const std::optional<ImageShortfall> shortfall = imageShortfall(*request);
-        if (!shortfall) {
+        const std::optional<ImageShortfall> image_shortfall = imageShortfall(*request);
+        if (!image_shortfall) {
             return VictimChoice{.victim = request};
         }
         if (request == newest) {
-            newest_choice.shortfall = shortfall;
+            newest_choice.shortfall = image_shortfall;
         }
     }
     return newest_choice;
@@ -1771,6 +1816,11 @@ void Scheduler::onImageDoesNotFit(Request& victim, ImageShortfall shortfall, Pla
                 (tier_transfers_.HasAnyInFlight() ? "copies in flight" : "no copy in flight") +
                 "; raise --kvstore-size (or --kvstore-ratio when no size is given))";
             break;
+        case ImageShortfall::kL1MappedHost:
+            detail =
+                "an L1 mapped Host pool is short and GPU-only snapshot retraction keeps its Host pages pinned in "
+                "place; aborting to free Host pages (raise host_gb in --kv-offload-config)";
+            break;
     }
     spdlog::warn(
         "[Scheduler] capacity abort: request {} ({} tokens) cannot be imaged -- {}; aborting it to free its "
@@ -1909,7 +1959,11 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
         // hashing and planning images that would all wait. With any quiescent
         // one, retain the full ranking and fit probe: a better-ranked busy
         // victim must not be bypassed.
-        if (std::ranges::none_of(offered, [this](const Request* request) {
+        if (std::ranges::none_of(offered, [this, blocker_shortfall](const Request* request) {
+                if (config_.HasSnapshotPool() && blocker_shortfall.l1_mapped_host &&
+                    hasRetainedInPlaceSlots(*request)) {
+                    return true;
+                }
                 return request->IsAnyOf<fsm::Prefilling, fsm::PrefillDone, fsm::Decoding>() &&
                        request->ResultsInFlight() == 0 && !pdTransferInFlight(*request);
             })) {

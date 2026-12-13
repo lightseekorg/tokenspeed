@@ -145,7 +145,9 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
             disk_pool_->RegisterGroup(group.Id(), disk_pool_->Packing(group.Id()), spec.shard_count);
         }
         // Packing belongs to the pool; cyclic owner count stays the same across tiers.
-        if (snapshot_pool_ != nullptr) {
+        // L1 mapped host groups stay in place on Host across retraction and are
+        // never placed in snapshot_pool_.
+        if (snapshot_pool_ != nullptr && !spec.l1_mapped_host_blocks) {
             snapshot_pool_->RegisterGroup(group.Id(), snapshot_pool_->Packing(group.Id()), spec.shard_count);
         }
         if (group.Matcher().IsPrefixClosed() && host_pool_ != nullptr) {

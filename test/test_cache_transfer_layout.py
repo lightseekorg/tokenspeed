@@ -351,6 +351,158 @@ def test_merged_owner_keeps_aliased_field_on_target():
     assert combined.consumers == (("layer.0.k",), ("layer.1.k",), ())
 
 
+def test_storage_plan_multi_region_layout_binds_device_regions_and_combines_draft():
+    plan = SimpleNamespace(
+        num_lcm_blocks=4,
+        planes=(),
+        groups=(
+            SimpleNamespace(group_id="host_kv", cache_blocks_per_lcm_block=1),
+            SimpleNamespace(group_id="index_k", cache_blocks_per_lcm_block=4),
+            SimpleNamespace(group_id="state", cache_blocks_per_lcm_block=1),
+            SimpleNamespace(group_id="draft_swa", cache_blocks_per_lcm_block=2),
+        ),
+        fields=(
+            SimpleNamespace(
+                group_id="host_kv",
+                field_id="layer.0.latent_kv",
+                plane_id="host_plane",
+                field_offset_bytes=0,
+                page_stride_bytes=1024,
+                payload_bytes=1024,
+            ),
+            SimpleNamespace(
+                group_id="index_k",
+                field_id="layer.0.index_k",
+                plane_id="dev_a",
+                field_offset_bytes=0,
+                page_stride_bytes=256,
+                payload_bytes=128,
+            ),
+            SimpleNamespace(
+                group_id="state",
+                field_id="layer.1.state",
+                plane_id="dev_b",
+                field_offset_bytes=0,
+                page_stride_bytes=512,
+                payload_bytes=512,
+            ),
+            SimpleNamespace(
+                group_id="draft_swa",
+                field_id="layer.2.k",
+                plane_id="dev_b",
+                field_offset_bytes=0,
+                page_stride_bytes=256,
+                payload_bytes=192,
+            ),
+        ),
+    )
+    storage_plan = SimpleNamespace(
+        regions=(
+            SimpleNamespace(region_id="host_plane", placement="host"),
+            SimpleNamespace(region_id="dev_a", placement="device"),
+            SimpleNamespace(region_id="dev_b", placement="device"),
+        ),
+        fields=(
+            SimpleNamespace(
+                field_id="layer.0.latent_kv", region_id="host_plane", offset_bytes=0
+            ),
+            SimpleNamespace(
+                field_id="layer.0.index_k", region_id="dev_a", offset_bytes=64
+            ),
+            SimpleNamespace(
+                field_id="layer.1.state", region_id="dev_b", offset_bytes=128
+            ),
+            SimpleNamespace(field_id="layer.2.k", region_id="dev_b", offset_bytes=2048),
+        ),
+    )
+    host_buf = object()
+    dev_a_buf = object()
+    dev_b_buf = object()
+    regions = {"host_plane": host_buf, "dev_a": dev_a_buf, "dev_b": dev_b_buf}
+
+    target = layout_from_lcm_plan(
+        plan,
+        consumers=(("layer.0.index_k",), ("layer.1.state",)),
+        group_ids=("index_k", "state"),
+        field_ids=frozenset({"layer.0.index_k", "layer.1.state"}),
+        storage_plan=storage_plan,
+        regions=regions,
+    )
+    draft = layout_from_lcm_plan(
+        plan,
+        consumers=(("layer.2.k",),),
+        group_ids=("draft_swa",),
+        field_ids=frozenset({"layer.2.k"}),
+        storage_plan=storage_plan,
+        regions=regions,
+    )
+
+    assert target.buffers == (dev_a_buf, dev_b_buf)
+    assert target.groups[0].fields == (CacheField("layer.0.index_k", 0, 64, 256, 128),)
+    assert target.groups[1].fields == (CacheField("layer.1.state", 1, 128, 512, 512),)
+    assert draft.groups[0].fields == (CacheField("layer.2.k", 1, 2048, 256, 192),)
+
+    combined = combine_cache_transfer_layouts(
+        target, draft, group_ids=("index_k", "state", "draft_swa")
+    )
+    assert combined.buffers == (dev_a_buf, dev_b_buf)
+    assert tuple(g.group_id for g in combined.groups) == (
+        "index_k",
+        "state",
+        "draft_swa",
+    )
+    assert combined.groups[0].fields[0].device_buffer_index == 0
+    assert combined.groups[1].fields[0].device_buffer_index == 1
+    assert combined.groups[2].fields[0].device_buffer_index == 1
+
+    # Selecting a field placed in a Host region is rejected.
+    with pytest.raises(ValueError, match="non-device region"):
+        layout_from_lcm_plan(
+            plan,
+            consumers=(("layer.0.latent_kv",),),
+            group_ids=("host_kv",),
+            field_ids=frozenset({"layer.0.latent_kv"}),
+            storage_plan=storage_plan,
+            regions=regions,
+        )
+
+    # Missing regions or missing device regions are rejected.
+    with pytest.raises(ValueError, match="requires allocated regions"):
+        layout_from_lcm_plan(
+            plan,
+            consumers=(("layer.0.index_k",),),
+            field_ids=frozenset({"layer.0.index_k"}),
+            storage_plan=storage_plan,
+            regions=None,
+        )
+    host_only_storage = SimpleNamespace(
+        regions=(SimpleNamespace(region_id="host_plane", placement="host"),),
+        fields=storage_plan.fields,
+    )
+    with pytest.raises(ValueError, match="at least one device region"):
+        layout_from_lcm_plan(
+            plan,
+            consumers=(("layer.0.index_k",),),
+            field_ids=frozenset({"layer.0.index_k"}),
+            storage_plan=host_only_storage,
+            regions=regions,
+        )
+
+    # Multi-region target and draft with distinct device buffers are rejected.
+    other_draft = layout_from_lcm_plan(
+        plan,
+        consumers=(("layer.2.k",),),
+        group_ids=("draft_swa",),
+        field_ids=frozenset({"layer.2.k"}),
+        storage_plan=storage_plan,
+        regions={"host_plane": host_buf, "dev_a": dev_a_buf, "dev_b": object()},
+    )
+    with pytest.raises(ValueError, match="share one arena"):
+        combine_cache_transfer_layouts(
+            target, other_draft, group_ids=("index_k", "state", "draft_swa")
+        )
+
+
 @pytest.mark.parametrize(
     ("draft_fields", "error"),
     (

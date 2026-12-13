@@ -35,12 +35,14 @@
 #include <vector>
 
 #include "cache/coordinator/admission_planner.h"
+#include "cache/coordinator/lone_request_admission.h"
 #include "cache/coordinator/parent_fit_eviction.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/prefix/segmented_location_index.h"
 #include "cache_test_access.h"
 #include "integration_test_helper.h"
 #include "scheduler/capacity_model.h"
+#include "scheduler/operations/group_demands.h"
 
 namespace tokenspeed::test {
 namespace {
@@ -261,29 +263,28 @@ TEST_F(IndependentPoolRetractionTest, SnapshotsAndRestoresPagesAlongsideGpuState
     bool stored = false;
     bool restored = false;
     bool decoded = false;
+    std::vector<std::int32_t> original_host_pages;
     for (int i = 0; i < 12 && !decoded; ++i) {
         const auto plan = PlanOnce();
         ASSERT_TRUE(plan.aborts.empty());
         if (const auto* store = FindSnapshotStore(plan)) {
             ASSERT_FALSE(store->group_ids.empty());
-            EXPECT_TRUE(std::ranges::find(store->group_ids.front(), kHostGroup) != store->group_ids.front().end());
+            EXPECT_TRUE(std::ranges::find(store->group_ids.front(), kHostGroup) == store->group_ids.front().end())
+                << "L1 mapped host pages stay in place instead of copying to snapshot_pool_";
             EXPECT_TRUE(std::ranges::find(store->group_ids.front(), kFirstStateGroup) !=
                         store->group_ids.front().end());
             EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+            EXPECT_LT(scheduler_->CacheGroupAvailablePages("full_attention"), 9)
+                << "in-place Host data pages remain pinned while retracted";
             stored = true;
         }
         if (const auto* restore = FindRestore(plan)) {
             ASSERT_TRUE(stored);
             ASSERT_FALSE(restore->group_ids.empty());
-            bool history_restored = false;
-            for (std::size_t j = 0; j < restore->group_ids.front().size(); ++j) {
-                if (restore->group_ids.front()[j] == kHostGroup) {
-                    EXPECT_GE(restore->dst_pages.front()[j], 1);
-                    EXPECT_LE(restore->dst_pages.front()[j], 9);
-                    history_restored = true;
-                }
-            }
-            EXPECT_TRUE(history_restored);
+            EXPECT_TRUE(std::ranges::find(restore->group_ids.front(), kHostGroup) == restore->group_ids.front().end())
+                << "L1 mapped host pages restore in place without snapshot transfers";
+            EXPECT_TRUE(std::ranges::find(restore->group_ids.front(), kFirstStateGroup) !=
+                        restore->group_ids.front().end());
             restored = true;
         }
         AckImageStores(plan);
@@ -291,6 +292,16 @@ TEST_F(IndependentPoolRetractionTest, SnapshotsAndRestoresPagesAlongsideGpuState
         if (const auto* batch = FindForwardBatch(plan); !batch->request_ids.empty()) {
             EXPECT_EQ(batch->request_ids, std::vector<std::string>{"r"});
             ExpectHistoryPages(*batch, 9);
+            const auto host_pages = batch->BlockTables().at("full_attention").front();
+            if (original_host_pages.empty()) {
+                original_host_pages = host_pages;
+            } else if (restored) {
+                ASSERT_GE(host_pages.size(), 3u);
+                // Full completed prefix pages retain their exact in-place Host page IDs.
+                for (std::size_t p = 0; p < 3; ++p) {
+                    EXPECT_EQ(host_pages[p], original_host_pages[p]);
+                }
+            }
             SendForwardDone("r", {42 + i});
             decoded = restored && batch->NumExtends() == 0;
         }
@@ -1351,8 +1362,23 @@ TEST(IndependentPoolTest, VictimRankingFollowsBottleneckPool) {
                 }
             }
         }
+        if (l1_mapped_host_short_only) {
+            EXPECT_EQ(store, nullptr)
+                << "Host-only shortfall must abort instead of taking a GPU-only snapshot that frees 0 Host data pages";
+            EXPECT_FALSE(plan.aborts.empty());
+            if (!plan.aborts.empty()) {
+                EXPECT_EQ(plan.aborts.front().reason, AbortReason::kImageDoesNotFit);
+                return plan.aborts.front().request_id;
+            }
+            return std::string{};
+        }
+        EXPECT_TRUE(plan.aborts.empty());
         EXPECT_NE(store, nullptr);
-        return store != nullptr ? store->request_ids.front() : std::string{};
+        if (store != nullptr) {
+            EXPECT_TRUE(std::ranges::find(store->group_ids.front(), kHostGroup) == store->group_ids.front().end());
+            return store->request_ids.front();
+        }
+        return std::string{};
     };
 
     EXPECT_EQ(run_scenario(/*l1_mapped_host_short_only=*/true), "host_heavy");
@@ -1542,6 +1568,445 @@ TEST(IndependentPoolTest, SegmentedLocationIndexForEachParentSliceHonorsFirstPar
 
     EXPECT_TRUE(index.ForEachParentSlice(kFirstParent, collect));
     EXPECT_EQ(visited, (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 303}, {41, 410}}));
+}
+
+TEST(IndependentPoolTest, RejectsNonZeroSnapshotHostPackingForL1MappedHostGroup) {
+    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/12);
+    SetTestSnapshotPool(config);
+    config = WithHostPackingFromDevice(config);
+    EXPECT_EQ(config.host_group_packing[kHostGroup], 0);
+    EXPECT_NO_THROW(config.Validate());
+
+    config.host_group_packing[kHostGroup] = 1;
+    EXPECT_THROW(config.Validate(), std::invalid_argument);
+}
+
+TEST(IndependentPoolTest, GpuOnlySnapshotCopiesPublishedWritableTailAndKeepsFullPagesInPlace) {
+    for (const bool disable_prefix_cache : {false, true}) {
+        SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/16);
+        config.disable_prefix_cache = disable_prefix_cache;
+        config.debug_force_retraction_interval = 1;
+        config.debug_force_retraction_max_per_request = 1;
+        SetTestSnapshotPool(config);
+        config = WithHostPackingFromDevice(config);
+        Scheduler scheduler{config};
+        const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
+
+        // 4 prompt tokens + 1 decode step => retracted in Decoding at 5 computed tokens:
+        // with prefix_granularity=2, slots 0 and 1 are full pages and slot 2 is a partial writable tail.
+        scheduler.SubmitRequests({RequestSpec{
+            .request_id = "tail_req",
+            .tokens = {1, 2, 3, 4},
+            .max_new_tokens = 4,
+        }});
+
+        std::vector<std::int32_t> pages_before_retract;
+        bool stored = false;
+        bool restored = false;
+        bool decoded_after_restore = false;
+        std::vector<std::pair<std::int32_t, std::int32_t>> restore_host_copies;
+
+        const auto find_store = [](const ExecutionPlan& p) -> const SnapshotStoreBatch* {
+            for (const auto& op : p.Operations()) {
+                if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                    if (const auto* batch = std::get_if<SnapshotStoreBatch>(cache_op)) {
+                        return batch;
+                    }
+                }
+            }
+            return nullptr;
+        };
+        const auto find_restore = [](const ExecutionPlan& p) -> const SnapshotRestoreBatch* {
+            for (const auto& op : p.Operations()) {
+                if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                    if (const auto* batch = std::get_if<SnapshotRestoreBatch>(cache_op)) {
+                        return batch;
+                    }
+                }
+            }
+            return nullptr;
+        };
+
+        for (int step = 0; step < 12 && !decoded_after_restore; ++step) {
+            const auto plan = scheduler.NextExecutionPlan(options);
+            ASSERT_TRUE(plan.aborts.empty());
+            if (const auto* store = find_store(plan)) {
+                ASSERT_FALSE(store->group_ids.empty());
+                EXPECT_TRUE(std::ranges::find(store->group_ids.front(), kHostGroup) == store->group_ids.front().end());
+                EXPECT_EQ(scheduler.ActiveLcmBlocks(), 0);
+                stored = true;
+            }
+            if (const auto* restore = find_restore(plan)) {
+                ASSERT_TRUE(stored);
+                EXPECT_TRUE(std::ranges::find(restore->group_ids.front(), kHostGroup) ==
+                            restore->group_ids.front().end());
+                if (const auto it = plan.pages_to_copy.find("full_attention"); it != plan.pages_to_copy.end()) {
+                    restore_host_copies = it->second;
+                }
+                restored = true;
+            }
+            for (const auto& op : plan.Operations()) {
+                if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                    if (const auto* batch = std::get_if<SnapshotStoreBatch>(cache_op)) {
+                        for (std::uint32_t id : batch->op_ids) {
+                            scheduler.Advance(ExecutionEvent{}.With(cache::SnapshotDone{.op_id = id}));
+                        }
+                    } else if (const auto* batch = std::get_if<SnapshotRestoreBatch>(cache_op)) {
+                        for (std::uint32_t id : batch->op_ids) {
+                            scheduler.Advance(ExecutionEvent{}.With(cache::RestoreDone{.op_id = id}));
+                        }
+                    }
+                }
+            }
+            if (const auto* batch = FindForwardBatch(plan); batch != nullptr && !batch->request_ids.empty()) {
+                const auto host_pages = batch->BlockTables().at("full_attention").front();
+                if (!stored) {
+                    pages_before_retract = host_pages;
+                } else if (restored) {
+                    ASSERT_GE(pages_before_retract.size(), 3u);
+                    ASSERT_GE(host_pages.size(), 3u);
+                    // Full pages (slots 0 and 1) stay in place without copy.
+                    EXPECT_EQ(host_pages[0], pages_before_retract[0]);
+                    EXPECT_EQ(host_pages[1], pages_before_retract[1]);
+                    // Retraction publishes the completed prefix (including the partial tail at slot 2)
+                    // regardless of disable_prefix_cache, so restore must CoW slot 2 to a fresh Host page
+                    // so the indexed tail stays immutable.
+                    ASSERT_EQ(restore_host_copies.size(), 1u);
+                    EXPECT_EQ(restore_host_copies.front().first, pages_before_retract[2]);
+                    EXPECT_EQ(restore_host_copies.front().second, host_pages[2]);
+                    EXPECT_NE(host_pages[2], pages_before_retract[2]);
+                    decoded_after_restore = true;
+                }
+                scheduler.Advance(
+                    ExecutionEvent{}.With(forward::ExtendResult{.request_id = "tail_req", .tokens = {100 + step}}));
+            }
+        }
+        ASSERT_TRUE(decoded_after_restore);
+
+        // When prefix caching is enabled, verify the published tail page stayed immutable and hittable.
+        if (!disable_prefix_cache) {
+            scheduler.SubmitRequests({RequestSpec{
+                .request_id = "tail_hitter",
+                .tokens = {1, 2, 3, 4, 100, 999},
+                .max_new_tokens = 2,
+            }});
+            const auto hit_plan = scheduler.NextExecutionPlan(options);
+            const auto* hit_batch = FindForwardBatch(hit_plan);
+            ASSERT_NE(hit_batch, nullptr);
+            ASSERT_EQ(hit_batch->request_ids, std::vector<std::string>{"tail_hitter"});
+            EXPECT_EQ(hit_batch->extend_prefix_lens, std::vector<std::int32_t>{5});
+            const auto hitter_pages = hit_batch->BlockTables().at("full_attention").front();
+            EXPECT_EQ(hitter_pages[0], pages_before_retract[0]);
+            EXPECT_EQ(hitter_pages[1], pages_before_retract[1]);
+            const auto copies_it = hit_plan.pages_to_copy.find("full_attention");
+            ASSERT_NE(copies_it, hit_plan.pages_to_copy.end());
+            ASSERT_EQ(copies_it->second.size(), 1u);
+            EXPECT_EQ(copies_it->second.front().first, pages_before_retract[2]);
+            EXPECT_EQ(copies_it->second.front().second, hitter_pages[2]);
+            scheduler.Advance(
+                ExecutionEvent{}.With(forward::ExtendResult{.request_id = "tail_hitter", .tokens = {200}}));
+            scheduler.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "tail_hitter"}));
+        }
+
+        scheduler.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "tail_req"}));
+        (void)scheduler.NextExecutionPlan(options);
+        EXPECT_TRUE(scheduler.ClearCache());
+        EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 16);
+    }
+}
+
+TEST(IndependentPoolTest, LoneRequestRestorePreservesRetainedInPlaceHostBlocks) {
+    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/6);
+    config.disable_prefix_cache = false;
+    SetTestSnapshotPool(config);
+    config = WithHostPackingFromDevice(config);
+    Scheduler scheduler{config};
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
+    BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
+    LoneRequestAdmission lone{coordinator};
+
+    const auto make_tables = [&]() {
+        std::vector<BlockTable> tables(config.cache_groups.size());
+        std::vector<GroupDemand> demands =
+            MakeGroupDemands(tables, config.cache_groups, GroupDemand{.extent = DenseGrowth{5}},
+                             StateStep{.kind = StateStep::Kind::kRotate});
+        auto admitted =
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                              /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
+                              /*session_id=*/{}, /*cache_group_id=*/{});
+        EXPECT_TRUE(admitted.has_value());
+        return std::pair{std::move(tables), admitted->access_epoch};
+    };
+
+    // Case 1: Unpublished unique writable tail (5 tokens => slots 0, 1 full, slot 2 partial) stays in place
+    // with zero pages_to_copy and zero new Host allocations, even when the Host pool has 0 free blocks.
+    {
+        auto [tables, access_epoch] = make_tables();
+        const std::vector<std::int32_t> original_host_pages(tables[kHostGroup].PageIds().begin(),
+                                                            tables[kHostGroup].PageIds().end());
+        ASSERT_EQ(original_host_pages.size(), 3u);
+
+        std::vector<std::vector<ImageSlot>> no_host_l2(config.cache_groups.size());
+        auto taken = coordinator.TakeImage(tables, /*num_tokens=*/5, no_host_l2);
+        ASSERT_TRUE(taken.has_value());
+        for (const BlockTransfer& transfer : taken->store_pairs) {
+            EXPECT_NE(transfer.group_id, kHostGroup);
+        }
+        // Release the request's live tables and pin every remaining Host page so 0 Host pages are free.
+        tables.clear();
+        auto host_pin = pool.AcquireBlocks(kHostGroup, pool.NumAvailableSlots(kHostGroup));
+        ASSERT_EQ(pool.NumAvailableSlots(kHostGroup), 0);
+
+        std::vector<BlockTable> restored_tables(config.cache_groups.size());
+        std::vector<GroupDemand> restore_demands = MakeGroupDemands(
+            restored_tables, config.cache_groups, GroupDemand{.extent = DenseGrowth{0}, .reserve_tokens = 1},
+            StateStep{.kind = StateStep::Kind::kKeep});
+        auto restored = lone.Restore(taken->image, restore_demands, /*copy_in_point=*/std::nullopt, access_epoch);
+        ASSERT_TRUE(restored.has_value());
+        EXPECT_TRUE(restored->pages_to_copy[kHostGroup].empty());
+        EXPECT_TRUE(restored->new_page_ids[kHostGroup].empty());
+        EXPECT_EQ(std::vector<std::int32_t>(restored_tables[kHostGroup].PageIds().begin(),
+                                            restored_tables[kHostGroup].PageIds().end()),
+                  original_host_pages);
+        for (const BlockTransfer& transfer : restored->snapshot_pairs) {
+            EXPECT_NE(transfer.group_id, kHostGroup);
+        }
+    }
+
+    // Case 2: Published partial tail CoWs via pages_to_copy while full pages stay in place under lone restore.
+    {
+        auto [tables, access_epoch] = make_tables();
+        const std::vector<std::int32_t> original_host_pages(tables[kHostGroup].PageIds().begin(),
+                                                            tables[kHostGroup].PageIds().end());
+        ASSERT_EQ(original_host_pages.size(), 3u);
+
+        const std::vector<std::int32_t> tokens = {11, 12, 13, 14, 15};
+        const std::array<std::span<const std::int32_t>, 2> full_pages{
+            std::span<const std::int32_t>(tokens).subspan(0, 2),
+            std::span<const std::int32_t>(tokens).subspan(2, 2),
+        };
+        const std::vector<std::string> hashes = ComputePrefixHashes(full_pages, "");
+        ASSERT_EQ(hashes.size(), 2u);
+        const ContentHash tail_hash =
+            HashPrefixPage(std::span<const std::int32_t>(tokens).subspan(4, 1), ContentHash{hashes.back()});
+        const CompletedPages completed{
+            .tokens = tokens,
+            .prefix_hashes = hashes,
+            .first_new_prefix_page = 0,
+            .tail = TailPublication{.tail_tokens = 1, .hash = tail_hash},
+            .publish_state = true,
+            .stream_completed_to_host = false,
+        };
+        coordinator.CacheCompletedBlocks(
+            tables, RequestProgress{.completed_pages = completed, .num_computed_tokens = 5}, access_epoch);
+
+        std::vector<std::vector<ImageSlot>> no_host_l2(config.cache_groups.size());
+        auto taken = coordinator.TakeImage(tables, /*num_tokens=*/5, no_host_l2);
+        ASSERT_TRUE(taken.has_value());
+        tables.clear();
+
+        // Leave exactly 1 free Host block for the published tail's CoW copy.
+        auto host_pin = pool.AcquireBlocks(kHostGroup, pool.NumAvailableSlots(kHostGroup) - 1);
+        ASSERT_EQ(pool.NumAvailableSlots(kHostGroup), 1);
+
+        std::vector<BlockTable> restored_tables(config.cache_groups.size());
+        std::vector<GroupDemand> restore_demands = MakeGroupDemands(
+            restored_tables, config.cache_groups, GroupDemand{.extent = DenseGrowth{0}, .reserve_tokens = 1},
+            StateStep{.kind = StateStep::Kind::kKeep});
+        auto restored = lone.Restore(taken->image, restore_demands, /*copy_in_point=*/std::nullopt, access_epoch);
+        ASSERT_TRUE(restored.has_value());
+        EXPECT_EQ(restored_tables[kHostGroup].PageIds()[0], original_host_pages[0]);
+        EXPECT_EQ(restored_tables[kHostGroup].PageIds()[1], original_host_pages[1]);
+        EXPECT_NE(restored_tables[kHostGroup].PageIds()[2], original_host_pages[2]);
+        ASSERT_EQ(restored->pages_to_copy[kHostGroup].size(), 1u);
+        EXPECT_EQ(restored->pages_to_copy[kHostGroup].front().first, original_host_pages[2]);
+        EXPECT_EQ(restored->pages_to_copy[kHostGroup].front().second, restored_tables[kHostGroup].PageIds()[2]);
+    }
+    EXPECT_TRUE(scheduler.ClearCache());
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 6);
+}
+
+TEST(IndependentPoolTest, AbortingRetractedRequestFreesPinnedInPlaceHostPages) {
+    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/10);
+    config.debug_force_retraction_interval = 1;
+    config.debug_force_retraction_max_per_request = 1;
+    SetTestSnapshotPool(config);
+    config = WithHostPackingFromDevice(config);
+    Scheduler scheduler{config};
+    const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
+
+    scheduler.SubmitRequests({RequestSpec{
+        .request_id = "victim",
+        .tokens = MakeAlignedTokens(3, /*page_size=*/2, /*start=*/1),
+        .max_new_tokens = 4,
+    }});
+
+    bool retracted = false;
+    for (int step = 0; step < 6 && !retracted; ++step) {
+        const auto plan = scheduler.NextExecutionPlan(options);
+        for (const auto& op : plan.Operations()) {
+            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                if (const auto* store = std::get_if<SnapshotStoreBatch>(cache_op)) {
+                    for (std::uint32_t id : store->op_ids) {
+                        scheduler.Advance(ExecutionEvent{}.With(cache::SnapshotDone{.op_id = id}));
+                    }
+                    retracted = true;
+                    break;
+                }
+            }
+        }
+        if (retracted) {
+            break;
+        }
+        if (const auto* batch = FindForwardBatch(plan); batch != nullptr && !batch->request_ids.empty()) {
+            scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "victim", .tokens = {50}}));
+        }
+    }
+    ASSERT_TRUE(retracted);
+    EXPECT_EQ(scheduler.ActiveLcmBlocks(), 0);
+    EXPECT_LT(scheduler.CacheGroupAvailablePages("full_attention"), 10);
+
+    // Abort while Retracted: in-place Host pins must release immediately and ClearCache must succeed.
+    scheduler.Advance(ExecutionEvent{}.With(forward::Abort{.request_id = "victim"}));
+    (void)scheduler.NextExecutionPlan(options);
+    EXPECT_TRUE(scheduler.ClearCache());
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 10);
+    EXPECT_EQ(scheduler.EmptyLcmBlocks(), 32);
+}
+
+TEST(IndependentPoolTest, HostShortfallAbortsRetractedInPlaceRequestBeforeLiveDecode) {
+    SchedulerConfig config;
+    config.role = Role::kFused;
+    config.prefix_granularity = 2;
+    config.max_scheduled_tokens = 32;
+    config.max_batch_size = 4;
+    config.max_resident_requests = 4;
+    config.device_allocator.total_pages = 33;
+    config.disable_l2_cache = true;
+    config.disable_prefix_cache = true;
+    config.debug_force_retraction_interval = 3;
+    config.debug_force_retraction_max_per_request = 1;
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "full_attention",
+        .block_granularity = 2,
+        .total_pages = 13,  // 12 usable L1 mapped host blocks
+        .attn_kind = AttnKind::kFull,
+        .l1_mapped_host_pool = true,
+    });
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "gpu_kv",
+        .block_granularity = 2,
+        .total_pages = 33,
+        .cache_blocks_per_lcm_block = 1,
+        .attn_kind = AttnKind::kFull,
+    });
+    SetTestSnapshotPool(config);
+    config = WithHostPackingFromDevice(config);
+    Scheduler scheduler{config};
+    const Scheduler::PlanOptions prefill_options{.allow_prefill = true, .apply_prefill_watermark = false};
+    const Scheduler::PlanOptions decode_options{.allow_prefill = false, .apply_prefill_watermark = false};
+
+    // Plan 1: admit r1 (4 tokens -> 3 blocks), r2 (6 tokens -> 4 blocks), and r3 (8 tokens -> 5 blocks) together so
+    // they consume all 12 Host blocks (no declared max_new_tokens headroom).
+    scheduler.SubmitRequests({
+        RequestSpec{
+            .request_id = "r1",
+            .tokens = MakeAlignedTokens(2, /*page_size=*/2, /*start=*/1),
+            .max_new_tokens = 0,
+        },
+        RequestSpec{
+            .request_id = "r2",
+            .tokens = MakeAlignedTokens(3, /*page_size=*/2, /*start=*/101),
+            .max_new_tokens = 0,
+        },
+        RequestSpec{
+            .request_id = "r3",
+            .tokens = MakeAlignedTokens(4, /*page_size=*/2, /*start=*/201),
+            .max_new_tokens = 0,
+        },
+    });
+    {
+        const auto plan = scheduler.NextExecutionPlan(prefill_options);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        ASSERT_EQ(batch->request_ids.size(), 3u);
+        scheduler.Advance(ExecutionEvent{}
+                              .With(forward::ExtendResult{.request_id = "r1", .tokens = {300}})
+                              .With(forward::ExtendResult{.request_id = "r2", .tokens = {301}})
+                              .With(forward::ExtendResult{.request_id = "r3", .tokens = {302}}));
+    }
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
+
+    // Plan 2: decode #1 moves r1, r2, r3 into Decoding (5, 7, 9 computed tokens in 3, 4, 5 Host blocks).
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        ASSERT_EQ(batch->request_ids.size(), 3u);
+        scheduler.Advance(ExecutionEvent{}
+                              .With(forward::ExtendResult{.request_id = "r1", .tokens = {310}})
+                              .With(forward::ExtendResult{.request_id = "r2", .tokens = {311}})
+                              .With(forward::ExtendResult{.request_id = "r3", .tokens = {312}}));
+    }
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
+
+    // Plan 3: forced retraction suspends oldest Decoding request r1 (5 computed tokens -> 3 in-place Host blocks
+    // pinned, including its published partial tail), while live r2 and r3 run decode #2 to fill their 4 and 5 blocks
+    // completely (8 and 10 computed tokens).
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        ASSERT_TRUE(plan.aborts.empty());
+        bool retracted_r1 = false;
+        for (const auto& op : plan.Operations()) {
+            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                if (const auto* store = std::get_if<SnapshotStoreBatch>(cache_op)) {
+                    ASSERT_EQ(store->request_ids, std::vector<std::string>{"r1"});
+                    for (std::uint32_t id : store->op_ids) {
+                        scheduler.Advance(ExecutionEvent{}.With(cache::SnapshotDone{.op_id = id}));
+                    }
+                    retracted_r1 = true;
+                }
+            }
+        }
+        ASSERT_TRUE(retracted_r1);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"r2", "r3"}));
+        scheduler.Advance(ExecutionEvent{}
+                              .With(forward::ExtendResult{.request_id = "r2", .tokens = {321}})
+                              .With(forward::ExtendResult{.request_id = "r3", .tokens = {322}}));
+    }
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
+
+    // Plan 4: r1's restore cannot allocate a CoW Host page with 0 free Host blocks so r1 stays Retracted; both r2 and
+    // r3 need +1 Host block for their next decode step, so both are offered alongside retracted r1. Even though live
+    // decode r3 holds more Host blocks (5 vs 3), Host shortfall must abort retracted r1 first.
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        ASSERT_EQ(plan.aborts.size(), 1u);
+        EXPECT_EQ(plan.aborts.front().request_id, "r1");
+        EXPECT_EQ(plan.aborts.front().reason, AbortReason::kImageDoesNotFit);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->request_ids, std::vector<std::string>{"r2"});
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r2", .tokens = {331}}));
+    }
+    // Plan 5: both live decodes r2 and r3 survive and decode together on the freed Host pages.
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        EXPECT_TRUE(plan.aborts.empty());
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"r2", "r3"}));
+        scheduler.Advance(ExecutionEvent{}
+                              .With(forward::ExtendResult{.request_id = "r2", .tokens = {341}})
+                              .With(forward::ExtendResult{.request_id = "r3", .tokens = {342}}));
+    }
+    scheduler.Advance(
+        ExecutionEvent{}.With(forward::Finish{.request_id = "r2"}).With(forward::Finish{.request_id = "r3"}));
+    (void)scheduler.NextExecutionPlan(decode_options);
+    EXPECT_TRUE(scheduler.ClearCache());
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 12);
 }
 
 }  // namespace

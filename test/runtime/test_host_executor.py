@@ -63,6 +63,7 @@ def _replicated_contract(layout, *, num_lcm_blocks=None):
         },
         num_lcm_blocks=num_lcm_blocks,
         token_capacity=num_lcm_blocks,
+        independent_group_ids=frozenset(),
     )
 
 
@@ -1173,6 +1174,7 @@ class TestGroupAwareWireTest:
                 ),
             ),
             virtual_block_counts={"group": 3},
+            independent_group_ids=frozenset(),
         )
         storage = SimpleNamespace(
             host_cache_block_bytes=(16,),
@@ -1567,6 +1569,7 @@ class TestHostMemoryShareTest:
                 ),
             ),
             virtual_block_counts={"group": 1 + device_lcm_blocks},
+            independent_group_ids=frozenset(),
         )
         storage = SimpleNamespace(
             host_cache_block_bytes=(host_lcm_block_bytes,),
@@ -2707,6 +2710,7 @@ class TestCompactLayoutRoundTripTest:
             virtual_block_counts={"full": 1 + 4 * 2},
             num_lcm_blocks=4,
             token_capacity=4,
+            independent_group_ids=frozenset(),
         )
         arena = SimpleNamespace(
             cache_group_specs=contract.group_specs,
@@ -3313,6 +3317,340 @@ class TestCompactLayoutRoundTripTest:
                 executor.fence_pending_transfers(fence_stream)
                 assert _sample_marker() == 1
                 torch.cuda.synchronize()
+
+
+class TestIndependentHostGroupSnapshotTest:
+    """GPU-only snapshot transfers over multi-region independent-offload arenas."""
+
+    def _build_arena_and_pool(self, *, independent: bool):
+        import mmap
+
+        torch = import_module("torch")
+        if not torch.cuda.is_available():
+            pytest.skip("requires CUDA")
+        from tokenspeed_kernel.platform import current_platform
+
+        if not current_platform().is_hopper_plus:
+            pytest.skip("sparse KV offload CuTe kernels require NVIDIA SM90+")
+        from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+        from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+        from tokenspeed.runtime.layers.attention.kv_cache.offload_config import (
+            KVOffloadConfig,
+        )
+        from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+            CacheFieldSpec,
+            pack,
+        )
+        from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+            CacheGroupSpec,
+        )
+        from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
+            independent_offload_page_counts,
+            plan_cache_storage,
+        )
+
+        full_group = CacheGroupSpec(
+            group_id="full_attention",
+            attn_kind="full_history",
+            rows_per_page=8,
+            entry_stride_tokens=1,
+            transfer_policy="full_suffix",
+            replayable=False,
+        )
+        index_group = CacheGroupSpec(
+            group_id="dsa_index_k",
+            attn_kind="full_history",
+            rows_per_page=8,
+            entry_stride_tokens=1,
+            transfer_policy="full_suffix",
+            replayable=False,
+        )
+        state_group = CacheGroupSpec(
+            group_id="linear_state",
+            attn_kind="state",
+            transfer_policy="latest_snapshot",
+            replayable=False,
+        )
+        groups = (full_group, index_group, state_group)
+        layout = pack(
+            (
+                (
+                    full_group,
+                    (
+                        CacheFieldSpec(
+                            "layer.0.latent_kv", "latent", (8, 1, 32), "bfloat16"
+                        ),
+                    ),
+                ),
+                (
+                    index_group,
+                    (
+                        CacheFieldSpec(
+                            "layer.0.index_k", "index", (8, 1, 16), "bfloat16"
+                        ),
+                    ),
+                ),
+                (
+                    state_group,
+                    (CacheFieldSpec("layer.1.state", "state", (1, 4, 16), "float32"),),
+                ),
+            ),
+            prefix_granularity=8,
+            cache_blocks_per_lcm_block={
+                "full_attention": 1,
+                "dsa_index_k": 2,
+                "linear_state": 1,
+            },
+            alignment=256,
+            max_padding_fraction=float("inf"),
+        )
+        config = KVOffloadConfig(
+            field_ids=("layer.0.latent_kv",),
+            hot_tokens=32,
+            reserved_tokens=8,
+            request_slots=4,
+            topk=8,
+            queries=1,
+            host_budget_bytes=max(128 << 10, 4 * mmap.PAGESIZE),
+            overlap=True,
+            cyclic_tokens=0,
+            selection_consumers=(),
+            independent_group_ids=("full_attention",) if independent else (),
+            device_rows=256,
+        )
+        if independent:
+            counts = independent_offload_page_counts(layout, config)
+            memory_plan = layout.bind(4, independent_group_page_counts=counts)
+        else:
+            memory_plan = layout.bind(4)
+        storage = plan_cache_storage(memory_plan, groups, offload=config, device="cuda")
+        arena = CacheArena(
+            memory_plan,
+            "cuda",
+            cache_group_specs=groups,
+            storage_plan=storage,
+        )
+
+        class _TestPool(CachePool):
+            def __init__(self, shared_arena):
+                self.arena = shared_arena
+                self.layer_num = 2
+                self._field_layer_offset = 0
+                self.load_tracker = None
+
+            def get_key_buffer(self, layer_id: int):
+                raise NotImplementedError
+
+            def get_value_buffer(self, layer_id: int):
+                raise NotImplementedError
+
+            def get_kv_buffer(self, layer_id: int):
+                raise NotImplementedError
+
+            def set_kv_buffer(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def register_layerwise_load_tracker(self, tracker):
+                self.load_tracker = tracker
+
+        return arena, _TestPool(arena)
+
+    def test_coupled_offload_still_rejects_cache_transfer_layout(self):
+        _, pool = self._build_arena_and_pool(independent=False)
+        with pytest.raises(ValueError, match="independent_host_groups"):
+            pool.cache_transfer_layout()
+
+    @pytest.mark.parametrize("io_backend", ["direct", "kernel"])
+    def test_gpu_only_snapshot_round_trip_and_guards(self, io_backend):
+        torch = import_module("torch")
+        executor_module = import_module("tokenspeed.runtime.cache.l2.executor")
+        from tokenspeed.runtime.cache.transfer.ops import (
+            CacheTransfer,
+            HostTier,
+            RestoreOp,
+            SnapshotOp,
+        )
+        from tokenspeed.runtime.execution.slot_state import (
+            pack_slot_rows,
+            slot_state_image_bytes,
+            unpack_slot_rows,
+        )
+
+        class _CudaSlotState:
+            def __init__(self):
+                self.rows = torch.zeros((4, 4), dtype=torch.int32, device="cuda")
+
+            def slot_state_bytes(self) -> int:
+                return slot_state_image_bytes((self.rows[0],))
+
+            def export_slot_state(
+                self, slot: int, out: torch.Tensor, stream, *, admission_id: int
+            ) -> None:
+                del admission_id
+                pack_slot_rows((self.rows[slot],), out, stream)
+
+            def import_slot_state(
+                self, slot: int, src: torch.Tensor, stream, *, admission_id: int
+            ) -> None:
+                del admission_id
+                unpack_slot_rows((self.rows[slot],), src, stream)
+
+        arena, pool = self._build_arena_and_pool(independent=True)
+        snapshot_pool = RetractionPoolRequest(
+            host_gb=0.0,
+            ratio=1.0,
+            max_retracted_requests=2,
+            tail_lcm_blocks_per_request=2,
+        )
+        slot_state = _CudaSlotState()
+
+        # Host L2 tier is rejected when independent Host groups exist.
+        with patch.object(executor_module, "_HOST_MEM_HEADROOM_BYTES", 0):
+            with pytest.raises(ValueError, match="Host L2 cache is unsupported"):
+                executor_module.HostCacheExecutor(
+                    pool,
+                    l2_tier=True,
+                    host_ratio=1.0,
+                    host_size_gb=0,
+                    host_register_chunk_bytes=0,
+                    host_register_serialize=False,
+                    snapshot_pool=snapshot_pool,
+                    slot_state_exporters=(slot_state,),
+                    io_backend=io_backend,
+                    block_alignment=256,
+                    attn_tp_rank=0,
+                    kvp_rank=0,
+                    nprocs_per_node=1,
+                    world_cpu_group=None,
+                )
+
+            executor = executor_module.HostCacheExecutor(
+                pool,
+                l2_tier=False,
+                host_ratio=0.0,
+                host_size_gb=0,
+                host_register_chunk_bytes=0,
+                host_register_serialize=False,
+                snapshot_pool=snapshot_pool,
+                slot_state_exporters=(slot_state,),
+                io_backend=io_backend,
+                block_alignment=256,
+                attn_tp_rank=0,
+                kvp_rank=0,
+                nprocs_per_node=1,
+                world_cpu_group=None,
+            )
+
+        # Group 0 (full_attention) is independent Host -> packing 0; GPU groups > 0.
+        assert len(executor.host_group_packing) == 3
+        assert executor.host_group_packing[0] == 0
+        assert executor.host_group_packing[1] > 0
+        assert executor.host_group_packing[2] > 0
+        assert tuple(g.group_id for g in executor.layout.groups) == (
+            "dsa_index_k",
+            "linear_state",
+        )
+
+        # Populate Host KV (must stay untouched), GPU index/state pages, and slot state.
+        host_kv = arena.field("layer.0.latent_kv")
+        index_k = arena.field("layer.0.index_k").view(-1, 8, 1, 16)
+        linear_state = arena.field("layer.1.state")
+
+        torch.manual_seed(17)
+        host_sentinel = torch.randn((8, 1, 32), dtype=torch.bfloat16)
+        host_kv[8:16].copy_(host_sentinel)
+        index_src = torch.randn((8, 1, 16), dtype=torch.bfloat16, device="cuda")
+        state_src = torch.randn((1, 4, 16), dtype=torch.float32, device="cuda")
+        index_k[1].copy_(index_src)
+        linear_state[1].copy_(state_src)
+        slot_state.rows[1].copy_(torch.tensor([11, 22, 33, 44], dtype=torch.int32))
+        torch.cuda.synchronize()
+
+        execution_stream = torch.cuda.Stream()
+        fence_stream = torch.cuda.Stream()
+
+        # Passing independent Host group 0 in SnapshotOp or RestoreOp raises ValueError.
+        with pytest.raises(ValueError, match="independent Host group 0"):
+            executor.submit_write_backs(
+                [
+                    SnapshotOp(
+                        op_id=99,
+                        request_id="bad",
+                        admission_id=99,
+                        request_pool_index=1,
+                        snapshot_slot=1,
+                        transfers=(CacheTransfer(0, 1, 1, "", 0),),
+                    )
+                ],
+                prerequisite_stream=execution_stream,
+                fence_stream=fence_stream,
+            )
+        with pytest.raises(ValueError, match="independent Host group 0"):
+            executor.submit_load_backs(
+                [
+                    RestoreOp(
+                        op_id=100,
+                        request_id="bad",
+                        admission_id=99,
+                        request_pool_index=2,
+                        snapshot_slot=1,
+                        transfers=(CacheTransfer(0, 1, 1, "", 0),),
+                        source_tier=(HostTier.SNAPSHOT_POOL,),
+                    )
+                ],
+                prerequisite_stream=fence_stream,
+            )
+
+        # Snapshot scheduler groups 1 (dsa_index_k) and 2 (linear_state) into distinct
+        # snapshot-pool parents (host blocks 1 and 2).
+        snap = SnapshotOp(
+            op_id=1,
+            request_id="r1",
+            admission_id=1,
+            request_pool_index=1,
+            snapshot_slot=1,
+            transfers=(
+                CacheTransfer(1, 1, 1, "", 0),
+                CacheTransfer(2, 1, 2, "", 0),
+            ),
+        )
+        executor.submit_write_backs(
+            [snap],
+            prerequisite_stream=execution_stream,
+            fence_stream=fence_stream,
+        )
+        torch.cuda.synchronize()
+        assert [int(e.op_id) for e in executor.poll_results()] == [1]
+
+        # Clobber GPU pages and target restore destinations; Host KV stays untouched.
+        index_k[1].zero_()
+        index_k[2].zero_()
+        linear_state[1].zero_()
+        linear_state[2].zero_()
+        slot_state.rows[2].zero_()
+        torch.cuda.synchronize()
+
+        restore = RestoreOp(
+            op_id=2,
+            request_id="r1",
+            admission_id=1,
+            request_pool_index=2,
+            snapshot_slot=1,
+            transfers=(
+                CacheTransfer(1, 1, 2, "", 0),
+                CacheTransfer(2, 2, 2, "", 0),
+            ),
+            source_tier=(HostTier.SNAPSHOT_POOL, HostTier.SNAPSHOT_POOL),
+        )
+        executor.submit_load_backs([restore], prerequisite_stream=fence_stream)
+        torch.cuda.synchronize()
+        assert [int(e.op_id) for e in executor.poll_results()] == [2]
+
+        # Bitwise parity of restored GPU pages, slot state, and untouched in-place Host KV.
+        assert torch.equal(index_k[2], index_src)
+        assert torch.equal(linear_state[2], state_src)
+        assert slot_state.rows[2].tolist() == [11, 22, 33, 44]
+        assert torch.equal(host_kv[8:16], host_sentinel)
 
 
 if __name__ == "__main__":

@@ -136,6 +136,7 @@ def _contract(layout, shard_counts):
         },
         num_lcm_blocks=layout.num_lcm_blocks,
         token_capacity=layout.num_lcm_blocks * 16,
+        independent_group_ids=frozenset(),
     )
 
 
@@ -1189,6 +1190,7 @@ def _round_trip_two_ranks(io_backend, executors):
         virtual_block_counts={"full": 1 + 2 * 2 * 2},
         num_lcm_blocks=2,
         token_capacity=32,
+        independent_group_ids=frozenset(),
     )
     initial = torch.arange(128, dtype=torch.uint8)
     buffers = {rank: initial.cuda() for rank in (0, 1)}

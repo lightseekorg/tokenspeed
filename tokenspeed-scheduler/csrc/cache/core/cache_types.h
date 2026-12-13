@@ -406,8 +406,12 @@ struct ImageSlot {
     // eviction ranks it as it did the original.
     std::int32_t logical_block_index{-1};
     CacheBoundaryKind boundary_kind{CacheBoundaryKind::kChunk};
+    // True when `block` stays in place in DevicePool's L1 mapped host pool
+    // across retraction (zero snapshot copies; pinned until restore or abort).
+    bool in_place{false};
 
     bool InHostCache() const noexcept { return !key.content_hash.empty(); }
+    bool RetainedInPlace() const noexcept { return in_place; }
 };
 
 // One cache group's table as it stood at retraction, truncated to the slots

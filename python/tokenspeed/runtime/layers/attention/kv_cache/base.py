@@ -446,8 +446,31 @@ class CachePool(ABC):
     def _build_cache_transfer_layout(self, field_ids, consumers):
         from tokenspeed.runtime.cache.transfer.layout import layout_from_lcm_plan
 
+        storage_plan = None
+        regions = None
         if isinstance(self.arena, CacheArena) and self.arena.offload is not None:
-            raise ValueError("KV offloading does not support L2 or snapshot transfers")
+            independent = self.arena.runtime_contract.independent_group_ids
+            if not independent:
+                raise ValueError(
+                    "KV offloading without independent_host_groups does not "
+                    "support L2 or snapshot transfers"
+                )
+            field_ids = frozenset(
+                field.field_id
+                for field in self.arena.plan.fields
+                if field.field_id in field_ids and field.group_id not in independent
+            )
+            consumers = tuple(
+                tuple(fid for fid in consumer if fid in field_ids)
+                for consumer in consumers
+            )
+            if not field_ids:
+                raise ValueError(
+                    "GPU-only snapshot transfers require at least one "
+                    "device-resident cache field"
+                )
+            storage_plan = self.arena.storage_plan
+            regions = self.arena.regions
 
         local_group_ids = {
             field.group_id
@@ -461,10 +484,12 @@ class CachePool(ABC):
         )
         return layout_from_lcm_plan(
             self.arena.plan,
-            self.arena.buffer,
+            None if storage_plan is not None else self.arena.buffer,
             consumers=consumers,
             group_ids=scheduler_group_ids or None,
             field_ids=field_ids,
+            storage_plan=storage_plan,
+            regions=regions,
         )
 
     @torch.no_grad()

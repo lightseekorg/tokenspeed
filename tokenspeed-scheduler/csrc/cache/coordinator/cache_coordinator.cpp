@@ -1815,6 +1815,10 @@ std::optional<CacheCoordinator::SnapshotPoolPlan> CacheCoordinator::planSnapshot
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         const GroupAllocator& allocator = store_.Groups()[i].Allocator();
         plan.spans[i] = dataSpan(tables[i], store_.Geometry()[i], num_tokens);
+        if (store_.DevicePool().IsL1MappedHostGroup(store_.Groups()[i].Id())) {
+            _assert(host_served_slots[i].empty(), "L1 mapped host groups do not use Host L2");
+            continue;
+        }
         std::vector<std::uint8_t> served(static_cast<std::size_t>(plan.spans[i].num_blocks), 0);
         for (const ImageSlot& slot : host_served_slots[i]) {
             _assert(slot.InHostCache(), "a Host-served snapshot slot carries the key it is published under");
@@ -1914,6 +1918,20 @@ std::optional<CacheCoordinator::ImageTaken> CacheCoordinator::TakeImage(
             .available_tokens = plan->spans[i].available_tokens,
             .slots = host_cached_slots[i],
         };
+        if (store_.DevicePool().IsL1MappedHostGroup(store_.Groups()[i].Id())) {
+            _assert(host_cached_slots[i].empty(), "L1 mapped host groups do not use Host L2");
+            const std::span<const CacheBlockRef> blocks = tables[i].Blocks();
+            shape.slots.reserve(static_cast<std::size_t>(plan->spans[i].num_blocks));
+            for (std::int32_t slot = 0; slot < plan->spans[i].num_blocks; ++slot) {
+                const CacheBlockRef& block = blocks[static_cast<std::size_t>(slot)];
+                if (!block) {
+                    continue;
+                }
+                shape.slots.push_back(ImageSlot{.slot_index = slot, .block = block, .in_place = true});
+            }
+            image.image.tables.push_back(std::move(shape));
+            continue;
+        }
         std::vector<CacheBlockRef> snapshot_blocks =
             store_.SnapshotPool()->AcquireBlocksInBuckets(store_.Groups()[i].Id(), plan->private_buckets[i]);
         FatalCheck(snapshot_blocks.size() == plan->private_buckets[i].size(),
