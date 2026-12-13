@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel import workspace
+from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
 from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
     launch_gfx950_logits,
     launch_gfx1250_logits,
@@ -32,10 +33,7 @@ from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
     select_rows_gfx950,
     select_rows_gfx1250,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import (
-    index_block_select,
-    rope_inplace,
-)
+from tokenspeed_kernel.ops.attention.dsv41.triton import index_block_select
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -378,7 +376,7 @@ if current_platform().is_amd:
         # This kernel rotates only the output, so an unrotated q is rotated
         # in place first.
         if query_cos_sin is not None:
-            rope_inplace(q, positions, query_cos_sin)
+            dsv41_triton.rope_inplace(q, positions, query_cos_sin)
         return _dsv41_selected_gfx1250(
             q,
             swa_cache,

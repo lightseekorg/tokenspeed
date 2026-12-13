@@ -1848,10 +1848,11 @@ def rmsnorm_fp8_group32_buffers(
             False, the first element is None.
 
     Returns:
-        The normalized rows (or None), the E4M3 codes and the scales, as
-        ``triton_rmsnorm_fp8_group32_ue8m0`` returns them, then the number of
-        row programs to launch and the scale row stride
-        ``_rmsnorm_fp8_group32_ue8m0`` takes.
+        A tuple (normalized, quantized, scales, rows, scale_stride):
+        normalized is the BF16 normalized rows or None, quantized the E4M3
+        codes, scales the group-32 scales in scale_layout, rows the number of
+        row programs to launch, and scale_stride the scale row stride that
+        _rmsnorm_fp8_group32_ue8m0 takes.
     """
     if scale_layout not in ("canonical", "swizzled", "packed", "packed_int16"):
         raise ValueError(f"unsupported group-32 scale layout: {scale_layout!r}")

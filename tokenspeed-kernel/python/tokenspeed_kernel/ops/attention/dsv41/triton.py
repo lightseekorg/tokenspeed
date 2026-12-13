@@ -2404,11 +2404,15 @@ def _decode_swa_rows(
     norm_eps,
     n,
 ):
-    """Check one SWA row a decode token for _swa_rope_insert_row's in-launch writes.
+    """Check that there is one SWA row per decode token.
+
+    The rows are for the in-launch writes of _swa_rope_insert_row.
 
     Returns:
-        The cache as flat pages of bytes, the rows a page, the quantization
-        group and the value bytes a row.
+        A tuple (flat_cache, rows_per_page, group, value_bytes_per_row):
+        flat_cache is the cache viewed as [pages, page bytes], rows_per_page
+        the rows in a page, group the quantization group size, and
+        value_bytes_per_row the value bytes in a row.
     """
     if cache_format not in _PAGED_FORMATS["swa"].values():
         raise ValueError(f"{cache_format!r} is not a SWA row format")
@@ -2641,8 +2645,8 @@ def rmsnorm_quantize_fp8_group32_swa_scatter(
             one BF16 [512] SWA row for each row of values.
 
     Returns:
-        The normalized BF16 rows (or None), the E4M3 codes and the scales, as
-        triton_rmsnorm_fp8_group32_ue8m0 returns them.
+        A tuple (normalized, codes, scales), as triton_rmsnorm_fp8_group32_ue8m0
+        returns it, where normalized is the BF16 normalized rows or None.
     """
     normalized, quantized, scales, rows, scale_stride = (
         quantization_triton.rmsnorm_fp8_group32_buffers(

@@ -1758,13 +1758,14 @@ def rmsnorm_quantize_fp8_group32_swa_scatter(
         swa, swa_positions, swa_cos_sin_cache, swa_cache, slots, cache_format,
         norm_weight, norm_eps: As :func:`swa_rope_scatter`'s ``values``,
             ``positions``, ``cos_sin_cache``, ``cache``, ``slots``,
-            ``cache_format``, ``norm_weight`` and ``norm_eps``; a SWA row a
-            row of ``values``.
+            ``cache_format``, ``norm_weight`` and ``norm_eps``; each SWA row
+            corresponds to a row of ``values``.
         solution: Optional registered implementation restriction.
 
     Returns:
-        ``rmsnorm_quantize_fp8_group32``'s normalized rows (or None), E4M3
-        codes and scales.
+        A tuple (normalized, codes, scales) returned by
+        rmsnorm_quantize_fp8_group32, where normalized is the BF16 normalized
+        rows or None, codes the E4M3 codes and scales the group-32 scales.
     """
     kernel = select_kernel(
         "attention",
