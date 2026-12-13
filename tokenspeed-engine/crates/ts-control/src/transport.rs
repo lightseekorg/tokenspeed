@@ -76,6 +76,15 @@ pub enum TransportError {
     /// The frontend's INIT named no input or output address.
     #[error("INIT carried no input or output address")]
     NoAddresses,
+    /// The frontend accepted no connection at an address its INIT named
+    /// within the init timeout.
+    #[error("no connection to the frontend at {address} within {timeout:?}")]
+    ConnectTimeout {
+        /// The address the INIT named.
+        address: String,
+        /// How long the engine waited.
+        timeout: Duration,
+    },
     /// The I/O runtime could not start.
     #[error("starting the transport runtime: {0}")]
     Runtime(#[from] std::io::Error),
@@ -105,6 +114,8 @@ fn runtime(name: &str) -> Result<Runtime, TransportError> {
 
 /// Complete the handshake as engine `engine_index`, registering with
 /// `ready`, and return the connected input and output sockets.
+/// `init_timeout` bounds the wait for INIT, and then the wait for the
+/// connections to the addresses it names.
 async fn dial(
     handshake_address: &str,
     engine_index: u16,
@@ -146,13 +157,20 @@ async fn dial(
         return Err(TransportError::NoAddresses);
     };
 
+    // A socket's connect only starts dialing, and only a connection that
+    // completed its handshake reports its end. Wait for both, so a frontend
+    // gone after its INIT fails the registration instead of leaving the
+    // engine serving no one.
+    let connected_by = Instant::now() + init_timeout;
     let input = Input::connect(input_address, identity).await?;
+    connected(&input.socket, input_address, connected_by, init_timeout).await?;
     input
         .socket
         .send(Message::multipart(encode_frames(ready)))
         .await?;
     let output = Socket::new(SocketType::Push, Options::default());
     output.connect(output_address).await?;
+    connected(&output, output_address, connected_by, init_timeout).await?;
     tracing::info!(
         engine_index,
         input_address,
@@ -160,6 +178,25 @@ async fn dial(
         "connected to the frontend"
     );
     Ok((input, output))
+}
+
+/// Wait until `socket` completed its handshake with the frontend at
+/// `address`, giving up at `deadline`, `timeout` after INIT.
+async fn connected(
+    socket: &Socket,
+    address: &str,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<(), TransportError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match socket.wait_connected(1, remaining).await {
+        Ok(_) => Ok(()),
+        Err(omq_tokio::Error::Timeout) => Err(TransportError::ConnectTimeout {
+            address: address.to_owned(),
+            timeout,
+        }),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The engine's input socket. A restarted frontend binds new addresses,
@@ -322,7 +359,9 @@ pub struct EngineTransport {
 
 impl EngineTransport {
     /// Connect as engine `engine_index` to the frontend's handshake socket
-    /// and register with `ready`.
+    /// and register with `ready`. `init_timeout` bounds the wait for the
+    /// frontend's INIT, and then the wait for the connections to the
+    /// addresses it names.
     pub fn connect(
         handshake_address: &str,
         engine_index: u16,
@@ -657,7 +696,9 @@ pub struct EncodeIntake {
 
 impl EncodeIntake {
     /// Connect as engine `engine_index` to the frontend's handshake socket
-    /// and register with `ready`.
+    /// and register with `ready`. `init_timeout` bounds the wait for the
+    /// frontend's INIT, and then the wait for the connections to the
+    /// addresses it names.
     pub fn connect(
         handshake_address: &str,
         engine_index: u16,
