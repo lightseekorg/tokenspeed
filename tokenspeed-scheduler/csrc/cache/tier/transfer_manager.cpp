@@ -309,9 +309,11 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
     // A segment publishes at the last ACK it waits for, in drain order,
     // less the members that became dead meanwhile.
     WriteBackStats& eviction_stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kEviction)];
-    for (auto segment = in_flight_segments_.begin(); segment != in_flight_segments_.end();) {
+    auto pending = in_flight_segments_.begin();
+    for (auto segment = pending; segment != in_flight_segments_.end(); ++segment) {
         if (!std::ranges::all_of(segment->stores, &StoreWait::Landed)) {
-            ++segment;
+            if (pending != segment) *pending = std::move(*segment);
+            ++pending;
             continue;
         }
         const std::size_t num_members = segment->segment.members.size();
@@ -320,8 +322,8 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
         eviction_stats.cancelled += num_members - settled.size();
         published.insert(published.end(), std::make_move_iterator(settled.begin()),
                          std::make_move_iterator(settled.end()));
-        segment = in_flight_segments_.erase(segment);
     }
+    in_flight_segments_.erase(pending, in_flight_segments_.end());
     return published;
 }
 
@@ -531,6 +533,9 @@ std::vector<std::unordered_set<std::int32_t>> TierTransferManager::LoadBackDesti
 
 TierTransferManager::InFlightHostBlocks TierTransferManager::inFlightHostBlocks() const {
     InFlightHostBlocks by_key;
+    std::size_t tickets = 0;
+    for (const auto& [op_id, write_back] : write_backs_) tickets += write_back.tickets.size();
+    by_key.reserve(tickets);
     for (const auto& [op_id, write_back] : write_backs_) {
         for (const StoreTicket& ticket : write_back.tickets) {
             // Every drain dedupes against in-flight keys (StartPendingStores
