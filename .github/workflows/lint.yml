@@ -32,6 +32,7 @@ jobs:
           changed_files="$RUNNER_TEMP/tokenspeed-lint-changed-files.txt"
           scheduler_cpp_files='^tokenspeed-scheduler/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$'
           scheduler_cpp_config='^(tokenspeed-scheduler/(\.clang-(format|tidy)|(.*/)?CMakeLists\.txt|.*\.cmake)|\.github/workflows/lint\.yml)$'
+          engine_files='^(tokenspeed-engine/|\.pre-commit-config\.yaml$|\.github/workflows/lint\.yml$)'
 
           list_changed_files() {
             if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
@@ -46,22 +47,30 @@ jobs:
           }
 
           if ! list_changed_files > "$changed_files" || [[ ! -s "$changed_files" ]]; then
-            echo "::warning::Unable to classify changed files; running scheduler C++ lint"
+            echo "::warning::Unable to classify changed files; running scheduler C++ lint and rustfmt"
             changed=true
-          elif grep -Eq \
-            -e "$scheduler_cpp_files" \
-            -e "$scheduler_cpp_config" \
-            "$changed_files"; then
-            changed=true
+            engine_changed=true
           else
             changed=false
+            engine_changed=false
+            if grep -Eq \
+              -e "$scheduler_cpp_files" \
+              -e "$scheduler_cpp_config" \
+              "$changed_files"; then
+              changed=true
+            fi
+            if grep -Eq "$engine_files" "$changed_files"; then
+              engine_changed=true
+            fi
           fi
 
           # CI validates merged code; branch protection is a local commit guard.
-          if [[ "$changed" == "true" ]]; then
-            pre_commit_skip=no-commit-to-branch
-          else
-            pre_commit_skip=no-commit-to-branch,clang-format
+          pre_commit_skip=no-commit-to-branch
+          if [[ "$changed" != "true" ]]; then
+            pre_commit_skip+=,clang-format
+          fi
+          if [[ "$engine_changed" != "true" ]]; then
+            pre_commit_skip+=,rustfmt
           fi
           {
             echo "changed=$changed"
