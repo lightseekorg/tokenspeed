@@ -29,6 +29,28 @@ repos:
     hooks:
       - id: clang-format
         files: ^tokenspeed-scheduler/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$
+  - repo: local
+    hooks:
+      # CI checks the same formatting with `cargo fmt --all --check`. Run from
+      # tokenspeed-engine/ so rustup resolves rust-toolchain.toml and rustfmt
+      # resolves rustfmt.toml. When pre-commit provisioned its own rustenv (no
+      # system cargo), keep RUSTUP_HOME inside that env instead of ~/.rustup.
+      - id: rustfmt
+        name: rustfmt
+        language: rust
+        entry: >-
+          bash -c 'set -euo pipefail;
+          [ "$#" -gt 0 ] || exit 0;
+          bin=$(command -v rustfmt) || { echo "rustfmt not found on PATH" >&2; exit 1; };
+          case "$bin" in */rustenv-*/bin/rustfmt)
+            export CARGO_HOME="${bin%/bin/rustfmt}";
+            export RUSTUP_HOME="$CARGO_HOME/rustup";
+            unset RUSTUP_TOOLCHAIN ;;
+          esac;
+          cd tokenspeed-engine && exec rustfmt "${@#tokenspeed-engine/}"' --
+        files: ^tokenspeed-engine/.*\.rs$
+        # rustfmt also formats the modules a file declares.
+        require_serial: true
   - repo: https://github.com/PyCQA/isort
     rev: 8.0.1
     hooks:
