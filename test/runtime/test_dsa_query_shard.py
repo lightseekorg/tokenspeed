@@ -792,42 +792,42 @@ def test_the_row_sharded_arm_takes_every_extend_whose_gathers_fit_the_workspace(
         backend._history_fits_workspace(_owners([1]))
 
 
-def _batch(extend_lens: list[int], history_lens: list[int]) -> dsa.HistoryPageOwners:
-    """Requests of ``extend_lens`` new rows over ``history_lens`` history
-    rows whose gathers take one page each (always within the workspace)."""
-    count = len(extend_lens)
-    return dsa.HistoryPageOwners(
-        extend_lens=extend_lens,
-        history_lens=history_lens,
-        pages=[torch.zeros(0, dtype=torch.int64)] * count,
-        owners=[torch.zeros(0, dtype=torch.int64)] * count,
-        counts=[torch.tensor([1])] * count,
-        degree=1,
-    )
-
-
 def test_a_short_extend_on_a_long_prefix_keeps_the_sharded_arm():
     """The row-sharded arm takes an extend while its rows pay for gathering
-    the history, at most ``_ROW_SHARD_ROWS_PER_HISTORY_TOKEN`` history tokens
-    per extend row over the batch, and only while every gather fits."""
+    the history: at most ``_ROW_SHARD_ROWS_PER_HISTORY_TOKEN`` history tokens
+    per extend row, summed over the batch."""
     backend = _history_backend(256)
     backend._history_rows_sharded = True
-    backend.preallocate_history_gather_workspace(256)
     per_row = dsa._ROW_SHARD_ROWS_PER_HISTORY_TOKEN
-    assert backend._row_shards_kvp_extend(_batch([10], [10 * per_row]))
-    assert backend._row_shards_kvp_extend(_batch([10], [10 * per_row - 1]))
-    assert not backend._row_shards_kvp_extend(_batch([10], [10 * per_row + 1]))
-    # The batch's rows and histories count together.
-    assert backend._row_shards_kvp_extend(_batch([4, 6], [5 * per_row, 5 * per_row]))
-    assert not backend._row_shards_kvp_extend(
-        _batch([4, 6], [5 * per_row, 5 * per_row + 1])
-    )
-    # A fresh prompt (rows equal to its history) passes the crossover; its
-    # gather must still fit.
-    capacity = backend.history_gather_workspace().rows // backend.kernel_page_size
-    fresh = _batch([64], [64])
-    fresh.counts[0] = torch.tensor([capacity + 1])
-    assert not backend._row_shards_kvp_extend(fresh)
+    assert backend._row_shards_kvp_extend(rows=10, history_tokens=10 * per_row)
+    assert backend._row_shards_kvp_extend(rows=10, history_tokens=10 * per_row - 1)
+    assert not backend._row_shards_kvp_extend(rows=10, history_tokens=10 * per_row + 1)
+
+
+def test_a_failing_rows_term_skips_the_page_owner_count(monkeypatch):
+    """A batch whose rows do not pay for its histories keeps the sharded arm
+    on the host sums alone: the page owners are never counted, and the
+    extend tiles its KVP index at the owned width as the sharded arm does.
+    When the rows term holds, the owners are counted and the plan made."""
+    counted = []
+    owners = dsa.DSABackend._history_page_owners
+
+    def count(self, **kwargs):
+        counted.append(kwargs["num_extends"])
+        return owners(self, **kwargs)
+
+    monkeypatch.setattr(dsa.DSABackend, "_history_page_owners", count)
+    # The batch has 10 rows over 16 history tokens.
+    monkeypatch.setattr(dsa, "_ROW_SHARD_ROWS_PER_HISTORY_TOKEN", 1)
+    backend = _row_sharded_pair(0, 64)
+    _init_history(backend)
+    assert counted == []
+    assert backend.history_prefill_plan() is None
+    assert backend.prefill_index_columns() is not None
+    monkeypatch.setattr(dsa, "_ROW_SHARD_ROWS_PER_HISTORY_TOKEN", 2)
+    _init_history(backend)
+    assert counted == [3]
+    assert backend.history_prefill_plan() is not None
 
 
 def test_the_history_arm_attends_gathered_groups_with_the_querys_heads(monkeypatch):

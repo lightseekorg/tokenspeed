@@ -136,8 +136,9 @@ back. That arm's workspace holds `min(context_len, 128k)` tokens, and a
 group's gather takes the group size times its busiest owner's page count. An
 extend takes it only if its rows pay for the gather (a measured bound on
 history tokens per extend row: a short extend on a long prefix keeps the
-sharded arm) and every request's owner-padded gather fits
-(`_row_shards_kvp_extend`); otherwise it keeps the sharded arm. No default values: the runner
+sharded arm; `_row_shards_kvp_extend`, on host sums) and then every
+request's owner-padded gather fits (`_history_fits_workspace`, which counts
+page owners only once the first holds); otherwise it keeps the sharded arm. No default values: the runner
 passes the `[:num_extends]` slices of its input buffers on every call (the
 idle replay passes the empty `[:0]` slices), so a node that reads a field
 can never see a silently-defaulted one. This is deliberate — a `= False`

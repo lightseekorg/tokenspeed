@@ -1538,14 +1538,24 @@ class DSABackend(PagedAttentionBackend):
             and num_extends > 0
             and page_table_cpu is not None
         ):
-            histories = self._history_page_owners(
-                num_extends=num_extends,
-                page_table_cpu=page_table_cpu,
-                extend_seq_lens_cpu=extend_seq_lens_cpu,
-                extend_prefix_lens_cpu=extend_prefix_lens_cpu,
-            )
-            if not self._history_rows_sharded or self._row_shards_kvp_extend(histories):
-                self.history_prefill = self._plan_history_prefill(histories)
+            extend = extend_seq_lens_cpu[:num_extends]
+            # The host sums decide first: a short extend on a long prefix costs what the sharded arm always did.
+            if not self._history_rows_sharded or self._row_shards_kvp_extend(
+                rows=int(extend.sum()),
+                history_tokens=int(
+                    (extend_prefix_lens_cpu[:num_extends] + extend).sum()
+                ),
+            ):
+                histories = self._history_page_owners(
+                    num_extends=num_extends,
+                    page_table_cpu=page_table_cpu,
+                    extend_seq_lens_cpu=extend_seq_lens_cpu,
+                    extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+                )
+                if not self._history_rows_sharded or self._history_fits_workspace(
+                    histories
+                ):
+                    self.history_prefill = self._plan_history_prefill(histories)
         # Target mixed batches carry decode rows needing the per-token plan.
         # A draft's plan is rebuilt by the wrapper's refresh_decode_metadata
         # after this init (the unified draft contract).
@@ -1624,18 +1634,16 @@ class DSABackend(PagedAttentionBackend):
         when the forward is not one."""
         return self.history_prefill
 
-    def _row_shards_kvp_extend(self, histories: HistoryPageOwners) -> bool:
-        """Whether a pure KVP extend over ``histories`` takes the row-sharded
+    def _row_shards_kvp_extend(self, *, rows: int, history_tokens: int) -> bool:
+        """Whether a pure KVP extend of ``rows`` rows over ``history_tokens``
+        history tokens (both summed over its requests) may take the row-sharded
         arm over gathered histories rather than the sharded arm: its rows must
-        pay for gathering the history (``_ROW_SHARD_ROWS_PER_HISTORY_TOKEN``
-        history tokens per extend row at most), and every request's gather
-        must fit the workspace (:meth:`_history_fits_workspace`)."""
-        rows = sum(histories.extend_lens)
-        history_tokens = sum(histories.history_lens)
-        return (
-            rows * _ROW_SHARD_ROWS_PER_HISTORY_TOKEN >= history_tokens
-            and self._history_fits_workspace(histories)
-        )
+        pay for gathering the history, at most
+        ``_ROW_SHARD_ROWS_PER_HISTORY_TOKEN`` history tokens per extend row.
+        Host arithmetic only; the arm also needs every request's gather to fit
+        the workspace (:meth:`_history_fits_workspace`), which counts page
+        owners and so runs only when this holds."""
+        return rows * _ROW_SHARD_ROWS_PER_HISTORY_TOKEN >= history_tokens
 
     def _history_fits_workspace(self, histories: HistoryPageOwners) -> bool:
         """Whether every request's gather of a pure KVP extend over
