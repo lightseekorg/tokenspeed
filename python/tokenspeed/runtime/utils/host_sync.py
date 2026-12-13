@@ -69,8 +69,8 @@ def host_to_device(
         A contiguous tensor on ``device``.
     """
     device = torch.device(device)
-    pin = device.type == "cuda"
-    if pin and torch.cuda.is_current_stream_capturing():
+    pin = device.type in ("cuda", "npu")
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("host_to_device cannot run under CUDA graph capture")
     if isinstance(values, torch.Tensor):
         if values.device.type != "cpu":

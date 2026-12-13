@@ -1050,6 +1050,7 @@ mod ffi {
             allow_prefill: bool,
             apply_prefill_watermark: bool,
         ) -> UniquePtr<ExecutionPlan>;
+        fn prepare_peer_only(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
         fn advance(scheduler: Pin<&mut Scheduler>, events: &[ForwardEvent]) -> Result<()>;
         fn advance_head(
             scheduler: Pin<&mut Scheduler>,
@@ -1445,6 +1446,12 @@ impl Scheduler {
             allow_prefill,
             apply_prefill_watermark,
         ))
+    }
+
+    /// Advance peer lookups and Host-tier landings without planning a forward.
+    pub fn prepare_peer_only(&mut self) -> ExecutionPlan {
+        let _span = profile::span("Scheduler::prepare_peer_only");
+        ExecutionPlan(ffi::prepare_peer_only(self.pinned()))
     }
 
     /// Feed forward results back. Fails, applying none of `events`' later

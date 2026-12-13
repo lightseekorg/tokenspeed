@@ -376,12 +376,19 @@ class EmbeddingPublisher:
                 if slot is not None:
                     slots.append(slot)
         if slots:
-            event = None
-            if self._device.type in ("cuda", "npu"):
-                event = torch.get_device_module(self._device.type).Event()
-                event.record()
-            with self._lock:
-                self._copies.append((event, slots))
+            if getattr(self, "_signal_emitter", None) is not None:
+                if self._device.type in ("cuda", "npu"):
+                    cur = torch.get_device_module(self._device.type).current_stream()
+                    self._signal_emitter.emit_epd_release(slots, stream=cur)
+                else:
+                    self._signal_emitter.emit_epd_release(slots, immediate=True)
+            else:
+                event = None
+                if self._device.type in ("cuda", "npu"):
+                    event = torch.get_device_module(self._device.type).Event()
+                    event.record()
+                with self._lock:
+                    self._copies.append((event, slots))
 
     def rebuild(
         self,
@@ -453,6 +460,9 @@ class EmbeddingPublisher:
                 non_blocking=self._pools.http_rvq,
             )
         return embedding
+
+    def set_signal_emitter(self, emitter) -> None:
+        self._signal_emitter = emitter
 
     def released(self) -> list[int]:
         """The slots whose rows ``publish`` finished copying out, once each."""

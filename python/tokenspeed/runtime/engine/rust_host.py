@@ -956,6 +956,26 @@ class HostDataPlane:
         # on.
         self._grammar_entries: HostGrammarEntries | None = None
         self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
+        self._signal_emitter = None
+
+    def set_signal_poller(self, handle: Any) -> None:
+        """Bind Rust's zero-GIL mapped/pinned host signal poller."""
+        from tokenspeed.runtime.engine.host_signal_emitter import (
+            HostSignalEmitter,
+            host_signal_poller_disabled,
+        )
+
+        if host_signal_poller_disabled():
+            return
+        device = getattr(getattr(self._device, "_executor", None), "device", None)
+        if device is None or torch.device(device).type not in ("cuda", "npu"):
+            return
+        emitter = HostSignalEmitter(handle, torch.device(device))
+        self._signal_emitter = emitter
+        if hasattr(self._device, "set_signal_emitter"):
+            self._device.set_signal_emitter(emitter)
+        if self._epd is not None and hasattr(self._epd, "set_signal_emitter"):
+            self._epd.set_signal_emitter(emitter)
 
     @staticmethod
     def control_thread_guard() -> AbstractContextManager:
@@ -1195,6 +1215,8 @@ class HostDataPlane:
         self._gc_hooks.note_round(forwarded=results is not None or idle_forward)
         if results is None:
             return None
+        if self._signal_emitter is not None:
+            self._signal_emitter.emit_forward_done(results.copy_event)
         return _Dispatched(
             results,
             ForwardMode.from_num_extends(

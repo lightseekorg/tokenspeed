@@ -1306,6 +1306,51 @@ std::string Scheduler::l1MappedHostPoolSummary() const {
     return out;
 }
 
+ExecutionPlan Scheduler::PreparePeerOnly() {
+    ProfileSpan profile_span{"Scheduler::PreparePeerOnly"};
+    ExecutionPlan plan;
+    if (!peer_exports_) {
+        return plan;
+    }
+    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
+    // Cap heavy preparePeer work per round while an async overlap forward is in
+    // flight so a burst of 70K-144K arrivals cannot hold the scheduler mutex
+    // past peer_prefix_answer_timeout_ms (default 50 ms). Prioritize answered
+    // peer hits (whose holder soft-leases are already ticking) before fresh
+    // lookups; remaining requests are processed in the immediately following
+    // round after peer_round() services incoming holder/reader messages.
+    constexpr std::size_t kMaxPeerOnlyRequestsPerRound = 2;
+    std::size_t budget = kMaxPeerOnlyRequestsPerRound;
+    {
+        ProfileSpan prepare_span{"Scheduler::preparePeer"};
+        // Pass 1: prioritize answered peer hits awaiting Host landing.
+        for (const auto& request : requests_) {
+            if (budget == 0) break;
+            const auto* submitted = request->GetIf<fsm::Submitted>();
+            if (submitted == nullptr) continue;
+            if (peer_host_landings_ && submitted->admission.peer_hit && forward_allowed_) {
+                preparePeer(*request);
+                --budget;
+            }
+        }
+        // Pass 2: probe and dispatch fresh peer lookups with remaining budget.
+        for (const auto& request : requests_) {
+            if (budget == 0) break;
+            const auto* submitted = request->GetIf<fsm::Submitted>();
+            if (submitted == nullptr || submitted->admission.peer_prepared) continue;
+            preparePeer(*request);
+            --budget;
+        }
+    }
+    if (!peer_host_fetches_.empty()) {
+        coordinator_.CollectDeadEntries();
+        for (PeerFetchOperation& fetch : std::exchange(peer_host_fetches_, {})) {
+            plan.peer_fetches.push_back(std::move(fetch));
+        }
+    }
+    return plan;
+}
+
 void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty) {
     // Retained and terminal-unknown storage only protect their own addresses;
     // waiting for them cannot make a blocked request progress.

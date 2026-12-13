@@ -136,9 +136,18 @@ def prepare_qcp_prefill_gather_metadata(
     # read later by runtime.gather_history using these owner-local slots.
     source_pages = torch.tensor(tuple(owners[rank].values()), dtype=torch.int64)
     slots = (source_pages[:, None] * page_size + torch.arange(page_size)).reshape(-1)
+    target_device = torch.device(device)
+    if target_device.type != "cpu":
+        return (
+            packed.contiguous()
+            .pin_memory()
+            .to(device=target_device, non_blocking=True),
+            slots.contiguous().pin_memory().to(device=target_device, non_blocking=True),
+            tuple(len(owner) * page_size for owner in owners),
+        )
     return (
-        packed.to(device=device),
-        slots.to(device=device),
+        packed.to(device=target_device),
+        slots.to(device=target_device),
         tuple(len(owner) * page_size for owner in owners),
     )
 
