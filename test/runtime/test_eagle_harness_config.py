@@ -21,6 +21,7 @@
 """EAGLE-Harness server arguments: the trees and chains it serves and the
 settings it refuses."""
 
+import json
 import os
 import subprocess
 import sys
@@ -41,10 +42,12 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import eagle_harness_sampled_m
 
 import tokenspeed.runtime.execution.drafter.eagle_harness.config as harness_config
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    DEFAULT_TREE_VERIFY_WINDOW,
     _routes_experts,
     chain_table_width,
     chain_width_table,
     check_cost_tp_size,
+    cost_data_verify_width,
     decode_graph_floors,
     first_rank_value,
 )
@@ -267,6 +270,52 @@ class TestEagleHarnessConfig:
         # A ladder above --max-num-seqs ends at it.
         ladder = floors(cudagraph_capture_sizes=[1, 32, 128])
         assert ladder == {1: 0, 32: 1, 63: 32, 64: 63}
+
+    def test_tree_verify_window_default(self, tmp_path):
+        """An EAGLE-Harness tree without --speculative-num-draft-tokens
+        verifies up to 32, limited by its tree and its cost data; an explicit
+        window always wins."""
+        harness = {
+            "speculative_exec_mode": 0,
+            "speculative_data_path": str(tmp_path),
+            "max_num_seqs": 4,
+        }
+
+        def tree(topk=4, steps=12, nodes=None, **overrides):
+            return self._resolve_tree(
+                "EAGLE4", topk, steps, nodes, **{**harness, **overrides}
+            )
+
+        assert DEFAULT_TREE_VERIFY_WINDOW == 32
+        # No cost data yet (or unreadable): the default.
+        assert cost_data_verify_width(str(tmp_path)) is None
+        assert tree().speculative_num_draft_tokens == 32
+        # The user's window wins, narrower or wider.
+        assert tree(nodes=16).speculative_num_draft_tokens == 16
+        assert tree(nodes=48).speculative_num_draft_tokens == 48
+        # A tree of fewer nodes: 1 + 2 + (2 - 1) * 2 * 2 = 7.
+        assert tree(topk=2, steps=2).speculative_num_draft_tokens == 7
+
+        def cost(widths):
+            for bs in (1, 8):
+                d = tmp_path / "cost" / f"bs_{bs}" / "model_llm"
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "model_interval_0.json").write_text(
+                    json.dumps({"index": [w - 1 for w in widths]})
+                )
+
+        # Cost data measured to 16 serves window 16; to 32, window 32.
+        cost([1, 4, 8, 16])
+        assert cost_data_verify_width(str(tmp_path)) == 16
+        assert tree().speculative_num_draft_tokens == 16
+        assert tree(nodes=32).speculative_num_draft_tokens == 32
+        # Exec mode 2 measures into the run directory: not limited by it.
+        assert tree(speculative_exec_mode=2).speculative_num_draft_tokens == 32
+        cost([1, 4, 8, 16, 32])
+        assert tree().speculative_num_draft_tokens == 32
+        # Other trees still need their node budget.
+        with pytest.raises(ValueError, match="node budget"):
+            self._resolve_tree("EAGLE3", 4, 5, None)
 
     def test_moe_targets(self):
         # Dense variants of some configs set the expert counts to None.
