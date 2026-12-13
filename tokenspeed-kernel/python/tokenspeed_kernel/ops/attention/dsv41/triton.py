@@ -2612,7 +2612,24 @@ def _rmsnorm_fp8_group32_swa_insert(
         )
 
 
-@_register_rope("dsv41_rmsnorm_quantize_fp8_group32_swa_scatter")
+# Registered for gfx950 only: its caller drops the query RoPE launch, which
+# pays off where the selected attention rotates the query itself.
+@register_kernel(
+    "attention",
+    "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+    name="triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+    solution="triton",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=frozenset(
+        {format_signature(values=dense_tensor_format(torch.bfloat16))}
+    ),
+    traits={},
+    priority=Priority.PORTABLE,
+)
 def rmsnorm_quantize_fp8_group32_swa_scatter(
     values,
     weight,

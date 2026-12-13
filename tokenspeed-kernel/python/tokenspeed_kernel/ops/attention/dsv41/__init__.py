@@ -135,6 +135,7 @@ __all__ = [
     "rope_pad_query",
     "rope_pad_query_swa_scatter",
     "rmsnorm_quantize_fp8_group32_swa_scatter",
+    "has_rmsnorm_quantize_fp8_group32_swa_scatter",
     "rope_quantize_fp8_grouped",
     "verify_layout",
     "select_verify_budget",
@@ -1729,6 +1730,22 @@ def rope_pad_query_swa_scatter(
         norm_eps,
         heads_out,
     )
+
+
+def has_rmsnorm_quantize_fp8_group32_swa_scatter(values: torch.Tensor) -> bool:
+    """Whether this device has a registered kernel for rmsnorm_quantize_fp8_group32_swa_scatter."""
+    if values.device.type == "cpu":
+        return False
+    try:
+        select_kernel(
+            "attention",
+            "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+            dense_format_signature(("values",), (values.dtype,)),
+            traits={},
+        )
+    except NoKernelFoundError:
+        return False
+    return True
 
 
 def rmsnorm_quantize_fp8_group32_swa_scatter(

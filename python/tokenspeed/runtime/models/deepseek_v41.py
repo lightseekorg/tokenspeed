@@ -2972,7 +2972,7 @@ class DeepseekV41Attention(nn.Module):
         ):
             # Write the scales in a layout every projection sharing them reads
             # as given. Narrowing forces canonical: only it selects by row.
-            normalized = None
+            q_norm_result = None
             if (
                 mode.is_decode()
                 and not fused_decode
@@ -2984,7 +2984,7 @@ class DeepseekV41Attention(nn.Module):
                 # are written in the q latent's norm launch, and the attention
                 # rotates the query itself.
                 self.rotary_emb._prepare_cache(swa.device)
-                normalized = backend.write_decode_swa_with_q_norm(
+                q_norm_result = backend.write_decode_swa_with_q_norm(
                     self.layer_id,
                     swa,
                     qr,
@@ -2999,9 +2999,9 @@ class DeepseekV41Attention(nn.Module):
                     swa_norm_weight=self.kv_norm.weight,
                     swa_norm_eps=self.kv_norm.variance_epsilon,
                 )
-            decode_query_rope = normalized is not None
+            decode_query_rope = q_norm_result is not None
             if decode_query_rope:
-                qr, q_input, q_scale = normalized
+                qr, q_input, q_scale = q_norm_result
             else:
                 qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
                     qr,

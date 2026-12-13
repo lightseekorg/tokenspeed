@@ -50,7 +50,6 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
-from tokenspeed_kernel import platform
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
     CompressorWrite,
@@ -2927,9 +2926,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             returns it, where normalized is the BF16 normalized rows or None
             when return_normalized is False.
 
-            The whole result is None when the backend does not fuse the write
-            here (only gfx950 does, for 512-wide rows with 64-wide RoPE) or
-            the rows are not the refreshed decode window. Then nothing was
+            The whole result is None when no kernel fuses the write here
+            (one is registered for gfx950, for 512-wide rows with 64-wide
+            RoPE) or the rows are not the refreshed decode window. Then nothing was
             written: the caller normalizes the latent, and forward_v41 writes
             the rows as before.
         """
@@ -2938,10 +2937,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         if not forward_mode.is_decode():
             raise ValueError("write_decode_swa_with_q_norm takes decode rows only")
         if not (
-            platform.current_platform().is_cdna4
-            and swa_kv.is_cuda
-            and swa_kv.shape[-1] == 512
+            swa_kv.shape[-1] == 512
             and swa_rope_cache.shape[-1] == 64
+            and dsv41.has_rmsnorm_quantize_fp8_group32_swa_scatter(q_latent)
         ):
             return None
         n = positions.numel()

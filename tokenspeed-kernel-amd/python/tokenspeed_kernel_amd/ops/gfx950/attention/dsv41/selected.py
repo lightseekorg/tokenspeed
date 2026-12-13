@@ -1300,14 +1300,17 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         raise ValueError("prefill_indices requires prefill_kv")
     rope = rope_cos_sin is not None
     query_rope = query_cos_sin is not None
-    for table in (rope_cos_sin, query_cos_sin):
+    for name, table in (
+        ("rope_cos_sin", rope_cos_sin),
+        ("query_cos_sin", query_cos_sin),
+    ):
         if table is not None and (
             table.ndim != 2
             or table.dtype != torch.float32
             or table.stride(1) != 1
             or table.shape[1] not in (2, 4, 8, 16, 32, 64)
         ):
-            raise ValueError("RoPE tables must be FP32 [positions, rope_dim]")
+            raise ValueError(f"{name} must be FP32 [positions, rope_dim]")
     if rope or query_rope:
         _integers(rope_positions, (q.shape[0],), "rope_positions")
     elif rope_positions is not None:
