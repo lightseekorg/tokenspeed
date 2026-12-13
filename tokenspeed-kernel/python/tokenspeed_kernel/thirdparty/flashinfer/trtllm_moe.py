@@ -362,13 +362,13 @@ def allocate_dual_domain_routing(ids, weights, *, num_experts, tile_n):
     return storage, slots
 
 
-def _allocate_routing_storage(ids, weights, num_experts, tile_n, domains):
+def _allocate_routing_storage(ids, weights, experts_per_domain, tile_n, domains):
     import torch
     from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot
 
     routes = ids.numel()
     # One tile per reachable expert, then any remaining completely filled tiles.
-    reached = min(num_experts, routes)
+    reached = min(experts_per_domain, routes)
     max_tiles = reached + (routes - reached) // tile_n
 
     def ints(per_domain):
@@ -380,8 +380,8 @@ def _allocate_routing_storage(ids, weights, num_experts, tile_n, domains):
         expanded_idx_to_permuted_idx=ids.new_empty(routes, dtype=torch.int32),
         permuted_idx_to_token_idx=ints(max_tiles * tile_n + 1),
         expert_weights=weights,
-        expert_count_histogram=ints(max(2 * num_experts, 512)),
-        num_tokens_per_expert=ints(num_experts),
+        expert_count_histogram=ints(max(2 * experts_per_domain, 512)),
+        num_tokens_per_expert=ints(experts_per_domain),
         cta_idx_xy_to_batch_idx=ints(max_tiles),
         cta_idx_xy_to_mn_limit=ints(max_tiles),
         num_non_exiting_ctas=ints(1),

@@ -426,7 +426,7 @@ replay. Performance depends on routing; benchmark the intended workload.
 
 The SM107 routing frontend also has a two-domain entry for two equal expert
 ranges. It computes global top-k and activation quantization once. Each
-FlashInfer body receives tile counts, local expert IDs and permuted token rows
+FlashInfer body receives tile counts, local expert IDs, and permuted token rows
 for its range. Both bodies share the inverse map into a joined FC2 output.
 The caller supplies the second body's starting row so unused workspace at
 the end of the first body is handled correctly. This kernel entry can be

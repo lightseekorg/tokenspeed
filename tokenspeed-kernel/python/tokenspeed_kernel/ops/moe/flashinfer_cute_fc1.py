@@ -566,6 +566,11 @@ if platform.is_nvidia:
         )
 
     def _localize_nvfp4_weights(plan, w):
+        """Prepare unsharded standard NVFP4 experts for BF16 renormalized routing.
+
+        Rebind the shuffled expert parameters to verified domain-local halves
+        and return their storage owner for weight release and resume.
+        """
         from flashinfer.locality_domain import get_localized_domains
         from flashinfer.tllm_enums import RoutingMethodType
         from tokenspeed_kernel.thirdparty.cuda.locality_weights import (
@@ -655,7 +660,12 @@ if platform.is_nvidia:
         enable_pdl: bool,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Select native TRT-LLM or CuTe FC1 by the physical input row count.
+        """Dispatch hybrid MoE by physical row count and prepared weight placement.
+
+        The dual-domain provider runs its two localized halves for 33–512
+        contiguous BF16 rows with BF16 logits and deferred finalization when
+        it owns activation quantization. Other calls use native TRT-LLM or
+        the large-row CuTe FC1 path.
 
         Args:
             plan: Hybrid execution plan returned by `moe_plan`.

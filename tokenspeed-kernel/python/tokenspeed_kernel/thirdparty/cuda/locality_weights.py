@@ -81,7 +81,9 @@ class LocalizedWeight:
         try:
             for domain, prop in enumerate(self.properties):
                 address = self.base + domain * self.span
-                handle = vmm.allocate_from_properties(self.span, prop)
+                handle = vmm.allocate_device_from_properties(
+                    self.span, prop, device=self.device.index
+                )
                 try:
                     vmm.map_handle(address, self.span, handle)
                     self.mapped.append(address)

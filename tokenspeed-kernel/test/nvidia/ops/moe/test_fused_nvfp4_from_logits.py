@@ -281,19 +281,19 @@ def test_dual_domain_graph_after_weight_resume(tmp_path):
     weights = _PackedExperts(generator)
     domains = get_localized_domains(weights.g1_alphas.device)
     owned = []
-    for name in (
-        "gemm1_weights_fp4_shuffled",
-        "gemm1_scales_fp4_shuffled",
-        "gemm2_weights_fp4_shuffled",
-        "gemm2_scales_fp4_shuffled",
-    ):
-        tensor = getattr(weights, name)
+
+    def localize(tensor):
         storage = LocalizedWeight(tensor)
         placed = storage.view()
         assert torch.equal(placed, tensor)
         assert [domains.pointer_domain(part) for part in placed.chunk(2)] == [0, 1]
-        setattr(weights, name, placed)
         owned.append(storage)
+        return placed
+
+    weights.gemm1_weights_fp4_shuffled = localize(weights.gemm1_weights_fp4_shuffled)
+    weights.gemm1_scales_fp4_shuffled = localize(weights.gemm1_scales_fp4_shuffled)
+    weights.gemm2_weights_fp4_shuffled = localize(weights.gemm2_weights_fp4_shuffled)
+    weights.gemm2_scales_fp4_shuffled = localize(weights.gemm2_scales_fp4_shuffled)
     kwargs = backend._nvfp4_runner_kwargs(
         weights, weights._spec, ActivationType.Swiglu.value, True
     )
@@ -378,7 +378,25 @@ def _test_localized_storage_release():
     domains = get_localized_domains(torch.device("cuda", 0))
     # An unaligned half size exercises the gap before the logical first expert.
     cpu = torch.arange(8194, dtype=torch.int32).reshape(2, -1)
-    storage = LocalizedWeight(cpu.cuda())
+    source = cpu.cuda()
+    torch.cuda.empty_cache()
+    baseline = torch.cuda.memory_reserved()
+    # Keep a fully reclaimable segment. Simulate driver pressure without
+    # exhausting the GPU shared by the test runner.
+    reserve = torch.empty(32 << 20, device="cuda", dtype=torch.uint8)
+    del reserve
+    assert torch.cuda.memory_reserved() > baseline
+    create = cu.cuMemCreate
+
+    def create_under_pressure(size, prop, flags):
+        if torch.cuda.memory_reserved() > baseline:
+            return cu.CUresult.CUDA_ERROR_OUT_OF_MEMORY, None
+        return create(size, prop, flags)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cu, "cuMemCreate", create_under_pressure)
+        storage = LocalizedWeight(source)
+    del source
     view = storage.view()
     addresses = [part.data_ptr() for part in view.chunk(2)]
     for _ in range(2):

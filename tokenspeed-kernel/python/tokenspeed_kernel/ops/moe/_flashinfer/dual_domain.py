@@ -69,6 +69,13 @@ _layouts = {}
 
 
 def dual_domain_apply(x, w, logits, kwargs):
+    """Route BF16 rows from logits and run the two halves of localized NVFP4 weights.
+
+    kwargs carries the FlashInfer runner options and expert tensors. Warm each
+    geometry before capture to cache its workspace layout. Scratch belongs to
+    the call. Both domain streams rejoin the caller before it consumes the
+    returned FC2 rows, top-k weights, and inverse row map.
+    """
     rows, hidden = x.shape
     experts = w._spec.num_experts
     ids = torch.empty((rows, w._spec.top_k), device=x.device, dtype=torch.int32)

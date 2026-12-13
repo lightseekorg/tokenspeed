@@ -70,9 +70,14 @@ class ExpertWeightShard:
 class ExpertWeightStorage(Protocol):
     """External device mappings participating in the weights release region."""
 
-    def release_storage(self, *, backup: bool) -> None: ...
+    def release_storage(self, *, backup: bool) -> None:
+        """Unmap resident storage, reserving its addresses; save contents if backup is true."""
 
-    def resume_storage(self, *, backup: bool) -> None: ...
+    def resume_storage(self, *, backup: bool) -> None:
+        """Remap released storage at its original addresses; restore saved contents if requested.
+
+        After discard, the caller must reload weights before reading them.
+        """
 
 
 @dataclass(frozen=True)

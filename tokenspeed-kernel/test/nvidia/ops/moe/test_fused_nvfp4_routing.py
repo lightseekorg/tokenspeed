@@ -240,20 +240,22 @@ def test_dual_domain_routing_replay(rows, tile):
             experts = expected[mask] % 256
             counts = experts.bincount(minlength=256)
             tiles = (counts + tile - 1) // tile
-            n = int(tiles.sum())
+            num_tiles = int(tiles.sum())
             assert torch.equal(slot.num_tokens_per_expert.cpu(), counts.int())
-            assert slot.num_non_exiting_ctas.item() == n
-            assert slot.total_num_padded_tokens.item() == n * tile
-            tile_experts = slot.cta_idx_xy_to_batch_idx[:n].long().cpu()
+            assert slot.num_non_exiting_ctas.item() == num_tiles
+            assert slot.total_num_padded_tokens.item() == num_tiles * tile
+            tile_experts = slot.cta_idx_xy_to_batch_idx[:num_tiles].long().cpu()
             assert torch.equal(tile_experts.bincount(minlength=256), tiles)
             dest = joined[mask] - i * second_output_row
             assert dest.unique().numel() == dest.numel()
-            assert ((dest >= 0) & (dest < n * tile)).all()
+            assert ((dest >= 0) & (dest < num_tiles * tile)).all()
             assert torch.equal(tile_experts[dest // tile], experts)
-            tokens = slot.permuted_idx_to_token_idx[: n * tile].cpu()
+            tokens = slot.permuted_idx_to_token_idx[: num_tiles * tile].cpu()
             assert torch.equal(tokens[dest], mask.nonzero()[:, 0].int())
-            valid = torch.zeros(n * tile, dtype=torch.bool)
+            valid = torch.zeros(num_tiles * tile, dtype=torch.bool)
             valid[dest] = True
-            limits = slot.cta_idx_xy_to_mn_limit[:n].cpu().repeat_interleave(tile)
-            assert torch.equal(valid, torch.arange(n * tile) < limits)
+            limits = (
+                slot.cta_idx_xy_to_mn_limit[:num_tiles].cpu().repeat_interleave(tile)
+            )
+            assert torch.equal(valid, torch.arange(num_tiles * tile) < limits)
             assert (tokens[~valid] == -1).all()
