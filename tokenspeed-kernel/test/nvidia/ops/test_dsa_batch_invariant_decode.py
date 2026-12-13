@@ -147,6 +147,9 @@ def test_writes_the_given_output():
     expected, _ = _decode(BI, q, kv, slots, counts, width=8, return_lse=True)
     assert result.data_ptr() == out.data_ptr()
     assert torch.equal(out, expected.reshape(16, 96, RANK))
+    # FlashInfer runs unvalidated: an output of another dtype is refused first.
+    with pytest.raises(ValueError, match="bfloat16 on the query device"):
+        _decode(BI, q, kv, slots, counts, width=8, return_lse=True, out=out.float())
 
 
 def test_a_row_count_first_met_under_capture_is_refused():

@@ -500,6 +500,9 @@ def _flashinfer_batch_invariant_dsa_impl(
             f"the query ({q.dtype}) and the cache ({kv_cache.dtype}) must share "
             "a dtype"
         )
+    # The run below skips FlashInfer's validation, so a wrong buffer would take raw BF16 bytes.
+    if out is not None and (out.dtype != torch.bfloat16 or out.device != q.device):
+        raise ValueError("out must have dtype bfloat16 on the query device")
     num_heads = q.shape[-2]
     rows = q.numel() // (num_heads * q.shape[-1])
     plan, seen = _batch_invariant_plan(q, num_heads, qk_rope_head_dim)
