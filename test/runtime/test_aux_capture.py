@@ -517,5 +517,16 @@ def test_last_layer_is_tapped_at_the_final_norm(model_cls):
     assert lm.model.layers_to_capture == [1, 5]
 
 
+@pytest.mark.parametrize(
+    "model_cls", [Qwen3_5ForConditionalGeneration, Qwen3_5MoeForCausalLM]
+)
+def test_qwen35_refuses_eagle3_ids_the_loop_never_taps(model_cls):
+    lm = _bare(model_cls)
+    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
+
+    with pytest.raises(ValueError, match=r"got \[-1, 3, 5\]"):
+        lm.set_eagle3_layers_to_capture([-1, 0, 3, 4, 5])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
