@@ -66,14 +66,21 @@ mod ffi {
         fn new_matcher(compiled: &Compiled, max_rollback_tokens: i32)
             -> Result<UniquePtr<Matcher>>;
         fn matcher_accept_token(matcher: Pin<&mut Matcher>, token: i32) -> bool;
-        fn matcher_fill_bitmask(
+        /// # Safety
+        ///
+        /// `data` must point to `rows * width` writable int32 values.
+        unsafe fn matcher_fill_bitmask(
             matcher: Pin<&mut Matcher>,
             data: usize,
             rows: i64,
             width: i64,
             row: i32,
         ) -> Result<()>;
-        fn matcher_traverse_draft_tree(
+        /// # Safety
+        ///
+        /// `bitmask` must point to `draft_tokens.len() * width` writable
+        /// int32 values.
+        unsafe fn matcher_traverse_draft_tree(
             matcher: Pin<&mut Matcher>,
             next_node: &[i64],
             next_sibling: &[i64],
@@ -285,13 +292,16 @@ impl Matcher {
             Kind::Grammar(matcher, Some(guard)) => unsafe {
                 guard.fill_bitmask(matcher.pin_mut(), data, rows, width, row)
             },
-            Kind::Grammar(matcher, None) => Ok(ffi::matcher_fill_bitmask(
-                matcher.pin_mut(),
-                data,
-                rows,
-                width,
-                row,
-            )?),
+            // SAFETY: the caller's contract.
+            Kind::Grammar(matcher, None) => unsafe {
+                Ok(ffi::matcher_fill_bitmask(
+                    matcher.pin_mut(),
+                    data,
+                    rows,
+                    width,
+                    row,
+                )?)
+            },
             // SAFETY: the caller's contract.
             Kind::Thinking(budget) => unsafe {
                 budget.fill_bitmask(data, rows, width, i64::from(row))
@@ -316,14 +326,17 @@ impl Matcher {
         width: i64,
     ) -> Result<(), Error> {
         if let Kind::Grammar(matcher, None) = &mut self.0 {
-            return Ok(ffi::matcher_traverse_draft_tree(
-                matcher.pin_mut(),
-                next_node,
-                next_sibling,
-                draft_tokens,
-                bitmask,
-                width,
-            )?);
+            // SAFETY: the caller's contract.
+            return unsafe {
+                Ok(ffi::matcher_traverse_draft_tree(
+                    matcher.pin_mut(),
+                    next_node,
+                    next_sibling,
+                    draft_tokens,
+                    bitmask,
+                    width,
+                )?)
+            };
         }
         // xgrammar's walk cannot consult a guard or a budget.
         // SAFETY: the caller's contract.

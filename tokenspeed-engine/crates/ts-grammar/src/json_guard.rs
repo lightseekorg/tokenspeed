@@ -261,7 +261,8 @@ impl Guard {
         width: i64,
         row: i32,
     ) -> Result<(), Error> {
-        ffi::matcher_fill_bitmask(matcher, data, rows, width, row)?;
+        // SAFETY: the caller's contract.
+        unsafe { ffi::matcher_fill_bitmask(matcher, data, rows, width, row) }?;
         // SAFETY: xgrammar just filled row `row` of this bitmask.
         unsafe { self.clear_reserved(data, width, i64::from(row)) };
         Ok(())
