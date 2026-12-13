@@ -1525,8 +1525,9 @@ class DeepseekV41Indexer(nn.Module):
             precomputed_weights: Optional tensor of precomputed indexer head
                 weights; ``None`` computes the weights with ``weights_proj``.
             defer_rope: Whether the query's consumer takes a deferred
-                ``IndexQueryInput`` on CDNA4, as the decode selection does;
-                the prefill paths read rotated queries.
+                ``IndexQueryInput`` on CDNA4, as the decode selection and
+                ``prepare_index_query`` do; the other prefill paths read
+                rotated queries.
 
         Returns:
             Tuple of ``(query, weights)`` produced by
@@ -1609,7 +1610,7 @@ class DeepseekV41Indexer(nn.Module):
             )
         if (
             key.is_cuda
-            and current_platform().is_blackwell
+            and (current_platform().is_blackwell or current_platform().is_cdna4)
             and key.dtype == torch.bfloat16
             and self.head_dim == 128
             and rotary.dim == 64
@@ -2260,7 +2261,7 @@ class DeepseekV41Attention(nn.Module):
             main_k = latent
         elif (
             latent.is_cuda
-            and current_platform().is_blackwell
+            and (current_platform().is_blackwell or current_platform().is_cdna4)
             and latent.dtype == torch.bfloat16
             and latent.shape[-1] == 512
             and self.rotary_emb.dim == 64
@@ -2555,8 +2556,10 @@ class DeepseekV41Attention(nn.Module):
         if indexer is not None:
             if overlap:
                 weights.record_stream(torch.cuda.current_stream())
+            # prepare_index_query takes the deferred query: on gfx950 it packs
+            # it for the scorer.
             index_q, weights = indexer.query_from_projections(
-                index_q, weights, positions, self.rotary_emb, False
+                index_q, weights, positions, self.rotary_emb, True
             )
             index_q, weights = backend.prepare_index_query(
                 self.layer_id, index_q, weights
@@ -3297,6 +3300,7 @@ class DeepseekV41Attention(nn.Module):
                 and mode.is_decode()
                 and self.head_dim == 512
                 and self.n_local_heads != self.n_kernel_heads
+                and backend.pads_decode_query_heads
             ):
                 padded = None
                 # The query's RoPE and this step's SWA rows in one launch, on
