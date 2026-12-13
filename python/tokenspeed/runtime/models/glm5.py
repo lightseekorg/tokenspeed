@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -30,6 +31,8 @@ import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.dsa import (
     MXFP4_INDEX_QUERY_FORMAT,
+    dsa_decode_dcp_records_supported,
+    dsa_decode_dcp_records_workspace_bytes,
     dsa_decode_topk,
     dsa_prefill_topk,
     dsa_quantize_index_query_mxfp4,
@@ -179,6 +182,31 @@ def _prefill_query_requests(
         row_starts.long(),
         right=True,
     ).to(torch.int32)
+
+
+@functools.cache
+def _dcp_decode_records_bytes(
+    max_rows: int, heads: int, topk: int, kv_lora_rank: int, qk_rope_head_dim: int
+) -> int:
+    """Largest workspace ``dsa_decode_dcp_records`` writes for up to
+    ``max_rows`` rows of ``heads`` gathered heads, over an FP8 or a BF16
+    cache; zero where no records leaf serves the decode. Cached: every layer
+    of a model asks alike."""
+    largest = 0
+    for rows in range(1, max_rows + 1):
+        for dtype in (torch.float8_e4m3fn, torch.bfloat16):
+            sizes = dict(
+                tokens=rows,
+                heads=heads,
+                topk=topk,
+                q_dtype=dtype,
+                kv_dtype=dtype,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+            )
+            if dsa_decode_dcp_records_supported(**sizes):
+                largest = max(largest, dsa_decode_dcp_records_workspace_bytes(**sizes))
+    return largest
 
 
 def scorers_take_quantized_index_queries(
@@ -619,6 +647,39 @@ class GlmDsaSparseAttentionMixin:
             self.index_query_fp8
             and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
         )
+
+    def kvp_decode_exchange_bytes(self, max_rows: int) -> int:
+        """Bytes one rank lends to this layer's largest KVP decode exchange
+        of up to ``max_rows`` rows (``prepare_decode_exchange``'s
+        ``pull_bytes``): the query heads' gather (at most two bytes a value),
+        where the layer selects its own top-k the index candidates' gather
+        (an int32 position and an FP32 score each) or an owned top-k's score
+        gather with the query riding it, and the partials' exchange, whose
+        workspace leads with the records where the records core serves the
+        decode. Zero without KVP."""
+        degree = self.mapping.attn.kvp_size
+        if max_rows <= 0 or degree <= 1:
+            return 0
+        rank = self.kv_lora_rank
+        query = max_rows * self.num_local_heads * (rank + self.qk_rope_head_dim) * 2
+        candidates = (
+            0
+            if self.indexer is None
+            else max(
+                max_rows * self.index_topk * 8, max_rows * self.index_topk * 4 + query
+            )
+        )
+        # combine_attention_partials' records: one BF16 latent and its LSE
+        # word per row and head, for every rank.
+        partials = degree * max_rows * self.num_local_heads * (rank // 2 + 1) * 4
+        records = _dcp_decode_records_bytes(
+            max_rows,
+            degree * self.num_local_heads,
+            self.index_topk,
+            rank,
+            self.qk_rope_head_dim,
+        )
+        return max(query, candidates, partials, records)
 
     def _get_decode_topk_workspace(
         self,
@@ -2604,6 +2665,13 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         # a prefill's rows and the ranks all-gather the selection: the
         # long-prefix prefill indexer's cost divides by the TP size.
         self.prefill_topk_tp_split = True
+        # KVP decode selects each rank's share of the target's top-k as local
+        # slots: only the target's own shared layers read it (same placement),
+        # and the NextN head computes its first step's top-k itself
+        # (compute_dsa_topk_first_step). The NextN keeps whole-group slots: a
+        # mixed round hands its later steps prefill rows' global slots beside
+        # the decode rows' (_prepare_dsa_topk_for_mtp_decode).
+        self.owned_decode_topk = not is_nextn
         # NextN may reuse the prior draft's top-k; shared layers lack indexer weights.
         self.skip_indexer_topk = (
             True if is_nextn else _glm_dsa_skip_indexer_topk(config, layer_id)

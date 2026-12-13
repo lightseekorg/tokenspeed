@@ -1804,8 +1804,16 @@ takes it from 32 rows (`_DECODE_CORE_MIN_ROWS`), where it replaced the
 64-key-tile core; below that it keeps the 32-key-tile dense core, whose
 split schedule Kimi-K3.1's projected decode repeats bit for bit. The
 projected decode of any other value shape takes it from 8 rows
-(`_PROJECTED_DECODE_CORE_MIN_ROWS`). Decodes that return an LSE (KVP
-partials, whose bits the DCP records repeat) keep the dense core.
+(`_PROJECTED_DECODE_CORE_MIN_ROWS`). Token-major decodes that return an LSE
+(KVP partials) keep the dense core. The KVP records launcher takes it from
+32 rows (`_RECORDS_DECODE_CORE_MIN_ROWS`) where the row kernel does not:
+over the rank-major query gather (`Q_LOCAL_HEADS`), every split writes a DCP
+record, a row splits only as far as its live tiles fill
+`_records_decode_core_split_tiles` each (so a one-split row's record is
+final), and the records reduction merges the rest. On MI355X with a rank's
+share of a 2048-key selection live it takes 30 us against the dense core's
+36 at 32 rows of 64 heads (GLM-5.3 KVP4) and 30 against 48 at 96 rows;
+below 32 rows its few 32-head programs lose to the dense core.
 
 #### Contract
 
