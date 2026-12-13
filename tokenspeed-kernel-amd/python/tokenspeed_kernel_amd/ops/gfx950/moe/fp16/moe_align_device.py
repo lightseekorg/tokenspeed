@@ -255,12 +255,13 @@ def _chunk_scatter_kernel(
         )
 
 
-@gluon.jit(do_not_specialize=("N", "sentinel", "zero_numel"))
+@gluon.jit(do_not_specialize=("N", "em_max", "nb_max", "sentinel", "zero_numel"))
 def _prepare_small_kernel(
     exp_ptr,
     N,
     num_experts,
     block_m,
+    em_max,  # rows of sti_ptr and sw_ptr
     nb_max,
     sti_ptr,
     sw_ptr,
@@ -275,8 +276,6 @@ def _prepare_small_kernel(
     BLOCK_G: gl.constexpr,
     BLOCK_E: gl.constexpr,
     BLOCK_NB: gl.constexpr,
-    MAX_BLOCKS_PER_EXPERT: gl.constexpr,
-    EM_MAX: gl.constexpr,
     INIT_TILE: gl.constexpr,
     ZERO_BLOCK: gl.constexpr,
     EXPERT_START: gl.constexpr,
@@ -284,7 +283,9 @@ def _prepare_small_kernel(
 ):
     """Initialize outputs and construct small-route offsets in one workgroup.
 
-    Workgroups after the first only clear the caller's output.
+    Workgroups after the first only clear the caller's output. The bounds
+    that follow ``block_m`` are run-time values, so one route bucket compiles
+    one sorter whatever row tile its caller picks.
     """
     LG: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     LE: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
@@ -295,18 +296,23 @@ def _prepare_small_kernel(
         _zero_block(zero_ptr, zero_numel, pid - 1, ZERO_BLOCK, NW)
         return
 
-    for r0 in gl.static_range(0, EM_MAX, INIT_TILE):
+    # Whole tiles store unmasked; only the last rows need the bound.
+    whole = em_max // INIT_TILE * INIT_TILE
+    for r0 in range(0, whole, INIT_TILE):
         r = r0 + gl.arange(0, INIT_TILE, layout=LI)
-        gl.store(
-            sti_ptr + r,
-            gl.full([INIT_TILE], sentinel, gl.int32, layout=LI),
-            mask=r < EM_MAX,
-        )
-        gl.store(
-            sw_ptr + r,
-            gl.full([INIT_TILE], 0.0, gl.float32, layout=LI),
-            mask=r < EM_MAX,
-        )
+        gl.store(sti_ptr + r, gl.full([INIT_TILE], sentinel, gl.int32, layout=LI))
+        gl.store(sw_ptr + r, gl.full([INIT_TILE], 0.0, gl.float32, layout=LI))
+    r = whole + gl.arange(0, INIT_TILE, layout=LI)
+    gl.store(
+        sti_ptr + r,
+        gl.full([INIT_TILE], sentinel, gl.int32, layout=LI),
+        mask=r < em_max,
+    )
+    gl.store(
+        sw_ptr + r,
+        gl.full([INIT_TILE], 0.0, gl.float32, layout=LI),
+        mask=r < em_max,
+    )
 
     g = gl.arange(0, BLOCK_G, layout=LG)
     gmask = g < N
@@ -343,7 +349,8 @@ def _prepare_small_kernel(
             mask=(block_ids >= num_blocks) & (block_ids < nb_max),
         )
 
-    for block_offset in gl.static_range(0, MAX_BLOCKS_PER_EXPERT):
+    # As many passes as the fullest expert has blocks.
+    for block_offset in range(0, gl.max(blocks_pe, 0)):
         gl.store(
             sei_ptr + block_start + block_offset,
             e_ids,
@@ -407,9 +414,16 @@ def moe_align_block_size_device(
     *,
     expert_start: int = 0,
     output_to_zero: torch.Tensor | None = None,
+    min_route_bucket: int = 1,
 ):
     """Fully-device MoE block alignment (pure Gluon). Same return contract as
     the torch ``moe_align_block_size``.
+
+    The small-route sorter's static bounds follow the routed slots'
+    power-of-two bucket alone, so each bucket compiles one sorter; ``block_m``
+    only sets run-time bounds. ``min_route_bucket`` (a power of two) is the
+    smallest bucket: a caller that also aligns small batches raises it, and
+    they share one sorter.
 
     ``topk_ids`` may use global expert IDs. ``expert_start`` identifies the
     first expert owned by this rank; routes outside the contiguous local range
@@ -431,7 +445,7 @@ def moe_align_block_size_device(
 
     # Bucket static preparation bounds so changing live route counts does not
     # compile a new sorter for each token count. Consumers read num_valid_ids.
-    route_bucket = triton.next_power_of_2(max(1, N))
+    route_bucket = max(min_route_bucket, triton.next_power_of_2(max(1, N)))
     EM_max = route_bucket + num_experts * block_m
     nb_max = triton.cdiv(EM_max, block_m) + 1
     BLOCK_E = triton.next_power_of_2(num_experts + 1)  # +1 so the dump bin is in-range
@@ -451,6 +465,7 @@ def moe_align_block_size_device(
             N,
             num_experts,
             block_m,
+            EM_max,
             nb_max,
             sti,
             sw,
@@ -462,15 +477,10 @@ def moe_align_block_size_device(
             sentinel,
             zero_target,
             zero_numel,
-            BLOCK_G=triton.next_power_of_2(N),
+            BLOCK_G=route_bucket,
             BLOCK_E=BLOCK_E,
             BLOCK_NB=256,
-            # N is the flattened route count (token rows * top-k), not a GEMM dimension.
-            # block_m is routed rows per expert block; this matches the worst
-            # case, where all routes hit one expert.
-            MAX_BLOCKS_PER_EXPERT=triton.cdiv(route_bucket, block_m),
-            EM_MAX=EM_max,
-            INIT_TILE=triton.next_power_of_2(min(1024, EM_max)),
+            INIT_TILE=1024,
             ZERO_BLOCK=_ZERO_BLOCK,
             EXPERT_START=expert_start,
             NW=4,

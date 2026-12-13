@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp16._grid import n16k32_offsets
 
 
 @gluon.jit
@@ -95,6 +96,8 @@ def gluon_bf16_moe_stage2_kernel(
     # Per-channel FP8 weights and per-row FP8 activations: widen raw codes,
     # apply both scales after the dot, and leave route weighting to the combine.
     CHANNEL_FP8: gl.constexpr,
+    # Block-FP8 weights packed into N16/K32 tiles instead of row-major.
+    PACKED_N16K32: gl.constexpr,
 ):
     pid = gl.program_id(axis=0)
     num_pid_n = gl.cdiv(N, BLOCK_N)
@@ -167,6 +170,9 @@ def gluon_bf16_moe_stage2_kernel(
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma_layout)
     A_K_STEP = BLOCK_K * stride_ak
     B_K_STEP = BLOCK_K * stride_bk
+    if PACKED_N16K32:
+        b_off = n16k32_offsets(offs_bk, offs_bn, K).to(gl.int32)
+        B_K_STEP = (BLOCK_K // 32) * 512
 
     # ---- Single-buffered K-loop (short K; memory-bound epilogue) -------
     num_k = gl.cdiv(K, BLOCK_K)
@@ -258,8 +264,11 @@ def gluon_bf16_moe_stage2_kernel(
 def gluon_bf16_moe_reduce_kernel(
     partials_ptr,  # (num_tokens, topk, D) bf16
     out_ptr,  # (num_tokens, D)       bf16
+    route_ids_ptr,  # (num_tokens, topk)    int32, read with MASK_ROUTES
     num_tokens,
     N,
+    expert_start,
+    num_experts,
     stride_pt,
     stride_ps,
     stride_pn,
@@ -268,8 +277,14 @@ def gluon_bf16_moe_reduce_kernel(
     TOP_K: gl.constexpr,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
+    MASK_ROUTES: gl.constexpr,
 ):
-    """Sum the per-(token, slot) partials over the topk dim (fp32 accumulate)."""
+    """Sum the per-(token, slot) partials over the topk dim (fp32 accumulate).
+
+    With ``MASK_ROUTES``, a slot whose expert ID in ``route_ids_ptr`` is outside
+    ``[expert_start, expert_start + num_experts)`` adds zero: stage 2 wrote no
+    partial for it.
+    """
     pid = gl.program_id(axis=0)
     num_pid_n = gl.cdiv(N, BLOCK_N)
     pid_m = pid // num_pid_n
@@ -290,6 +305,18 @@ def gluon_bf16_moe_reduce_kernel(
     )
     for s in gl.static_range(0, TOP_K):
         v = gl.load(base + s * stride_ps, mask=mask, other=0.0)
+        if MASK_ROUTES:
+            # Select after loading: the two loads then share one round trip.
+            expert = (
+                gl.load(
+                    route_ids_ptr + offs_m * TOP_K + s,
+                    mask=offs_m < num_tokens,
+                    other=-1,
+                )
+                - expert_start
+            )
+            routed = (expert >= 0) & (expert < num_experts)
+            v = gl.where(routed[:, None], v, 0.0)
         acc += v.to(gl.float32)
 
     out_ptrs = (
@@ -323,14 +350,29 @@ def invoke_stage2(
     atomic: bool | None = None,
     expert_parallel: bool = False,
     w2_scale: torch.Tensor | None = None,
+    *,
+    packed_n16k32: bool,
+    route_ids: torch.Tensor | None,
+    expert_start: int,
 ):
     """Launch bf16 MoE stage 2 (down GEMM + routed weight) then reduce over topk.
 
     ``atomic`` selects the decode atomic-accumulate path (``stage2_decode_kernel``),
     which drops the partials scratch + reduce by ``buffer_atomic_add``-ing each
     slot straight into the output. ``None`` (default) -> auto: on at
-    ``num_tokens <= 1`` (a ~1.22x stage-2 win at M=1; beyond M=1 the topk-way
-    atomic contention on shared output rows makes it slower).
+    ``num_tokens <= 1`` with BF16 weights (a ~1.22x stage-2 win at M=1; beyond
+    M=1 the topk-way atomic contention on shared output rows makes it slower).
+    The atomic path takes BF16 weights only.
+
+    ``packed_n16k32`` reads FP8 ``w2`` packed into N16/K32 tiles
+    (``pack_fp8_weight_n16k32``) instead of row-major.
+
+    ``route_ids`` is the contiguous int32 ``[num_tokens, topk]`` expert IDs the
+    routes were aligned from, or None when every one of them is an expert of
+    this rank (``expert_start`` is its first). With it, the reduction skips
+    the slots of other experts and of IDs that name none, which the aligner
+    dropped; without it and without ``expert_parallel``, such a slot's partial
+    is uninitialized.
     """
     assert inter_states.dtype == torch.bfloat16
     weight_fp8 = w2_scale is not None
@@ -347,7 +389,15 @@ def invoke_stage2(
     assert out.shape == (num_tokens, D)
 
     if atomic is None:
-        atomic = num_tokens <= 1
+        atomic = num_tokens <= 1 and not weight_fp8
+    assert not (atomic and weight_fp8), "the atomic stage 2 takes BF16 weights only"
+    if packed_n16k32:
+        assert weight_fp8 and BLOCK_K % 32 == 0 and BLOCK_N % 16 == 0
+    mask_routes = route_ids is not None
+    if mask_routes:
+        assert not atomic, "the atomic stage 2 has no route mask"
+        assert route_ids.dtype == torch.int32 and route_ids.is_contiguous()
+        assert route_ids.shape == (num_tokens, topk)
     if atomic:
         from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.stage2_decode_kernel import (
             invoke_stage2_decode,
@@ -376,9 +426,12 @@ def invoke_stage2(
     assert I_r % BLOCK_K == 0, f"I ({I_r}) must be a multiple of BLOCK_K ({BLOCK_K})"
     assert D % BLOCK_N == 0, f"D ({D}) must be a multiple of BLOCK_N ({BLOCK_N})"
 
-    # Non-EP routing writes every (token, slot) pair exactly once. EP filters
-    # remote routes, so those partial rows must start at zero before reduction.
-    partials_factory = torch.zeros if expert_parallel else torch.empty
+    # Non-EP routing writes every (token, slot) pair of a local expert exactly
+    # once. EP filters remote routes, so those partial rows must start at zero
+    # before reduction, unless the reduction skips them by ``route_ids``.
+    partials_factory = (
+        torch.zeros if expert_parallel and not mask_routes else torch.empty
+    )
     partials = partials_factory(
         (num_tokens, topk, D), dtype=torch.bfloat16, device=out.device
     )
@@ -419,6 +472,7 @@ def invoke_stage2(
         NUM_WARPS=num_warps,
         WEIGHT_FP8=weight_fp8,
         CHANNEL_FP8=False,
+        PACKED_N16K32=packed_n16k32,
         num_warps=num_warps,
     )
 
@@ -427,8 +481,11 @@ def invoke_stage2(
     gluon_bf16_moe_reduce_kernel[rgrid](
         partials,
         out,
+        route_ids if mask_routes else sorted_token_ids,
         num_tokens,
         D,
+        expert_start,
+        w2.shape[0],
         partials.stride(0),
         partials.stride(1),
         partials.stride(2),
@@ -437,6 +494,7 @@ def invoke_stage2(
         TOP_K=topk,
         BLOCK_M=R_BLOCK_M,
         BLOCK_N=R_BLOCK_N,
+        MASK_ROUTES=mask_routes,
         num_warps=4,
     )
     return out
@@ -496,6 +554,7 @@ def launch_gluon_fp8_channel_stage2_gfx950(
         NUM_WARPS=4,
         WEIGHT_FP8=False,
         CHANNEL_FP8=True,
+        PACKED_N16K32=False,
         num_warps=4,
         enable_fp_fusion=False,
     )

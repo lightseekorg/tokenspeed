@@ -72,3 +72,22 @@ def get_pids(
         pid_n = (pid % num_pid_in_group) // group_size_m
 
     return pid_m, pid_n
+
+
+@gluon.jit
+def n16k32_offsets(offs_k, offs_n, K):
+    """Element offsets of ``[k, n]`` (``offs_k [BK]`` within a 32-aligned K
+    block, ``offs_n [BN]`` absolute output rows) in one expert's FP8 bank
+    packed into N16/K32 tiles (``fp8.weight_preprocess.pack_fp8_weight_n16k32``)
+    with reduction width ``K``. A K block of ``BK`` values advances the bank
+    by ``BK // 32`` tiles of 512 bytes."""
+    k = offs_k[:, None]
+    n = offs_n[None, :]
+    tile = (n // 16) * (K // 32) + k // 32
+    offsets = (tile * 512 + ((k % 32) // 16) * 256 + (n % 16) * 16 + k % 16).to(
+        gl.int32
+    )
+    # Each 16 values of a row along K are contiguous from a multiple of 16,
+    # which the divisions hide from the alignment analysis (direct-to-LDS
+    # copies need whole 16-byte vectors).
+    return gl.max_contiguous(gl.multiple_of(offsets, [16, 1]), [16, 1])

@@ -72,6 +72,7 @@ def _raw_down(a, b, block_m):
         NUM_WARPS=4,
         WEIGHT_FP8=False,
         CHANNEL_FP8=True,
+        PACKED_N16K32=False,
         num_warps=4,
         enable_fp_fusion=False,
     )
