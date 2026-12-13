@@ -25,7 +25,7 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr, TcpListener},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -121,7 +121,10 @@ impl Claim<'_> {
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        if let Some(entry) = self.inbox.0.lock().unwrap().get_mut(&self.key) {
+        // A claim may drop while its handler unwinds: take the lock even if
+        // poisoned, since a second panic would abort the process.
+        let mut pending = self.inbox.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = pending.get_mut(&self.key) {
             entry.receiving = false;
         }
     }
