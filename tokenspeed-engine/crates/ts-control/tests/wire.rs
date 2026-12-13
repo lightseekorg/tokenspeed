@@ -32,7 +32,7 @@ use ts_client::{ClientConfig, ClientListener, EngineClient, LoadBalance, Routing
 use ts_control::{
     encode::Intake,
     event_loop::Frontend,
-    transport::{EncodeIntake, EngineTransport},
+    transport::{EncodeIntake, EngineTransport, TransportError},
 };
 use ts_wire::{
     frames::{REQUEST_CONTROL, REQUEST_ENCODE},
@@ -153,6 +153,70 @@ async fn a_ranks_hello_says_how_many_engines_dial_with_it() {
     );
     assert_eq!(hello.engine_count, Some(4));
     assert!(engine.join().unwrap().is_err());
+}
+
+/// Register as engine 0 with a frontend whose INIT names `input` and
+/// `output`, waiting `init_timeout`; the result and how long it took.
+async fn register_after_init(
+    input: &str,
+    output: &str,
+    init_timeout: Duration,
+) -> (Result<(), TransportError>, Duration) {
+    let handshake_address = ipc("init");
+    let handshake = omq_tokio::Socket::new(omq_tokio::SocketType::Router, Default::default());
+    handshake.bind(handshake_address.as_str()).await.unwrap();
+    let engine = thread::spawn(move || {
+        let mut ready = ready();
+        ready.declare_scheduler();
+        let started = Instant::now();
+        // A transport closes its sockets on its own runtime, so one that
+        // connected is dropped here, off the test's.
+        let result = EngineTransport::connect(&handshake_address, 0, ready, init_timeout).map(drop);
+        (result, started.elapsed())
+    });
+    let hello: Vec<bytes::Bytes> = handshake.recv().await.unwrap().iter().collect();
+    let init = ts_wire::HandshakeInitMessage {
+        addresses: ts_wire::handshake::HandshakeAddresses {
+            inputs: vec![input.to_owned()],
+            outputs: vec![output.to_owned()],
+            ..Default::default()
+        },
+        parallel_config: Default::default(),
+    };
+    let mut reply = vec![hello[0].clone()];
+    reply.extend(ts_wire::encode_frames(&init));
+    handshake
+        .send(omq_tokio::Message::multipart(reply))
+        .await
+        .unwrap();
+    engine.join().unwrap()
+}
+
+/// A frontend can go away after its INIT, or name addresses nothing listens
+/// on. The engine then fails to register within its init timeout instead of
+/// serving a frontend that never connects, whether the input or only the
+/// output finds no one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frontend_that_never_connects_after_init_fails_the_registration() {
+    let input = omq_tokio::Socket::new(omq_tokio::SocketType::Router, Default::default());
+    let live_input = ipc("live-input");
+    input.bind(live_input.as_str()).await.unwrap();
+    let (nobody_input, nobody_output) = (ipc("nobody-input"), ipc("nobody-output"));
+    let init_timeout = Duration::from_millis(500);
+    for (input, missing) in [
+        (&nobody_input, &nobody_input),
+        (&live_input, &nobody_output),
+    ] {
+        let (result, elapsed) = register_after_init(input, &nobody_output, init_timeout).await;
+        assert!(
+            matches!(
+                &result,
+                Err(TransportError::ConnectTimeout { address, .. }) if address == missing
+            ),
+            "{result:?}"
+        );
+        assert!(elapsed < init_timeout * 4, "{elapsed:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
