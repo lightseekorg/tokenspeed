@@ -29,6 +29,17 @@ repos:
     hooks:
       - id: clang-format
         files: ^tokenspeed-scheduler/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$
+  - repo: local
+    hooks:
+      # CI checks the same formatting with `cargo fmt --all --check`. The
+      # edition comes from tokenspeed-engine/rustfmt.toml.
+      - id: rustfmt
+        name: rustfmt
+        language: rust
+        entry: rustfmt
+        files: ^tokenspeed-engine/.*\.rs$
+        # rustfmt also formats the modules a file declares.
+        require_serial: true
   - repo: https://github.com/PyCQA/isort
     rev: 8.0.1
     hooks:
