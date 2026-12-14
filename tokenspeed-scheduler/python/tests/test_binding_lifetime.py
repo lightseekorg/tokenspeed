@@ -20,12 +20,14 @@
 
 """Scheduler construction and interpreter shutdown regressions."""
 
+import gc
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 from conftest import _make_k3_config
-from tokenspeed_scheduler import Scheduler
+from tokenspeed_scheduler import RequestSpec, Scheduler
 
 
 def test_scheduler_requires_explicit_config():
@@ -36,6 +38,37 @@ def test_scheduler_requires_explicit_config():
 def test_scheduler_accepts_keyword_config():
     scheduler = Scheduler(config=_make_k3_config())
     assert scheduler.waiting_size() == 0
+
+
+def test_plan_batch_views_keep_plan_and_arrays_alive():
+    scheduler = Scheduler(config=_make_k3_config())
+    spec = RequestSpec()
+    spec.request_id = "view-life"
+    spec.tokens = [10, 11, 12, 13, 14, 15]
+    spec.max_new_tokens = 4
+    scheduler.submit_requests([spec])
+
+    plan = scheduler.next_execution_plan()
+    batch = plan.forward[0]
+    input_ids = batch.input_ids
+    tables = batch.block_tables_arrays()
+    expected_ids = np.array(input_ids, copy=True)
+    expected_tables = {gid: np.array(arr, copy=True) for gid, arr in tables.items()}
+
+    # Drop the ExecutionPlan and force GC; views and ndarrays must stay valid.
+    del plan
+    gc.collect()
+    assert batch.request_ids == ["view-life"]
+    assert np.array_equal(input_ids, expected_ids)
+    for gid, expected in expected_tables.items():
+        assert np.array_equal(tables[gid], expected)
+
+    # Drop the ForwardBatch view too; ndarrays must still keep backing storage alive.
+    del batch
+    gc.collect()
+    assert np.array_equal(input_ids, expected_ids)
+    for gid, expected in expected_tables.items():
+        assert np.array_equal(tables[gid], expected)
 
 
 @pytest.mark.parametrize("freeze_gc", [False, True])

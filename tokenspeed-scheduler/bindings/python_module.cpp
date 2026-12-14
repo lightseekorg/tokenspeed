@@ -926,21 +926,31 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("host_blocks", &tokenspeed::DiskOperation::host_blocks)
         .def_ro("disk_blocks", &tokenspeed::DiskOperation::disk_blocks);
 
-    auto collect_forward = [](const tokenspeed::ExecutionPlan& plan) -> nb::list {
+    // Expose plan batches as views tied to the ExecutionPlan instead of deep
+    // copies (Item 41): every exposed field on ForwardBatch and CacheOperation
+    // is read-only, and reference_internal keeps the plan alive for as long as
+    // any batch view or zero-copy ndarray taken from it is referenced.
+    auto collect_forward = [](nb::handle self) -> nb::list {
+        const auto& plan = nb::cast<const tokenspeed::ExecutionPlan&>(self);
         nb::list result;
         for (const auto& op : plan.Operations()) {
-            if (auto* f = std::get_if<tokenspeed::ForwardBatch>(&op)) {
-                result.append(nb::cast(*f, nb::rv_policy::copy));
+            if (const auto* f = std::get_if<tokenspeed::ForwardBatch>(&op)) {
+                result.append(nb::cast(*f, nb::rv_policy::reference_internal, self));
             }
         }
         return result;
     };
 
-    auto collect_cache = [](const tokenspeed::ExecutionPlan& plan) -> nb::list {
+    auto collect_cache = [](nb::handle self) -> nb::list {
+        const auto& plan = nb::cast<const tokenspeed::ExecutionPlan&>(self);
         nb::list result;
         for (const auto& op : plan.Operations()) {
-            if (auto* c = std::get_if<tokenspeed::CacheOperation>(&op)) {
-                std::visit([&result](const auto& inner) { result.append(nb::cast(inner, nb::rv_policy::copy)); }, *c);
+            if (const auto* c = std::get_if<tokenspeed::CacheOperation>(&op)) {
+                std::visit(
+                    [&result, self](const auto& inner) {
+                        result.append(nb::cast(inner, nb::rv_policy::reference_internal, self));
+                    },
+                    *c);
             }
         }
         return result;
@@ -970,18 +980,20 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_prop_ro("cache", collect_cache)
         .def_ro("aborts", &tokenspeed::ExecutionPlan::aborts)
         .def_prop_ro("remote_decode",
-                     [](const tokenspeed::ExecutionPlan& plan) -> nb::object {
+                     [](nb::handle self) -> nb::object {
+                         const auto& plan = nb::cast<const tokenspeed::ExecutionPlan&>(self);
                          if (!plan.remote_decode) {
                              return nb::none();
                          }
-                         return nb::cast(*plan.remote_decode, nb::rv_policy::copy);
+                         return nb::cast(*plan.remote_decode, nb::rv_policy::reference_internal, self);
                      })
         .def_prop_ro("remote_prefill",
-                     [](const tokenspeed::ExecutionPlan& plan) -> nb::object {
+                     [](nb::handle self) -> nb::object {
+                         const auto& plan = nb::cast<const tokenspeed::ExecutionPlan&>(self);
                          if (!plan.remote_prefill) {
                              return nb::none();
                          }
-                         return nb::cast(*plan.remote_prefill, nb::rv_policy::copy);
+                         return nb::cast(*plan.remote_prefill, nb::rv_policy::reference_internal, self);
                      })
         // Peer landings this plan starts: the host READs them into their
         // destination blocks once the plan's device work before them ran (the
@@ -1049,9 +1061,12 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
 
     nb::class_<tokenspeed::Scheduler>(m, "Scheduler")
         .def(nb::init<tokenspeed::SchedulerConfig>(), nb::arg("config"))
-        .def("submit_requests",
-             nb::overload_cast<const std::vector<tokenspeed::RequestSpec>&>(&tokenspeed::Scheduler::SubmitRequests),
-             nb::arg("request_specs"))
+        .def(
+            "submit_requests",
+            [](tokenspeed::Scheduler& s, std::vector<tokenspeed::RequestSpec> request_specs) {
+                s.SubmitRequests(std::move(request_specs));
+            },
+            nb::arg("request_specs"))
         .def(
             "next_execution_plan",
             [](tokenspeed::Scheduler& s) {
@@ -1079,29 +1094,37 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             // tuple SharedL2Pool.lookup returns behind the id of the request it answers. Returns the proxy
             // blocks created: [(group_id, host_block, bucket, pool_page)].
             [](tokenspeed::Scheduler& s,
-               const std::vector<
+               std::vector<
                    std::tuple<std::string, std::uint64_t, std::int32_t, std::int32_t, std::optional<SharedL2TailTuple>,
-                              std::vector<std::tuple<SharedL2KeyTuple, std::int32_t, std::int32_t>>>>& answers) {
+                              std::vector<std::tuple<SharedL2KeyTuple, std::int32_t, std::int32_t>>>>
+                   answers) {
                 std::vector<tokenspeed::SharedL2Answer> converted;
                 converted.reserve(answers.size());
-                for (const auto& [request_id, ticket, num_tokens, kv_tokens, tail, pages] : answers) {
+                for (auto& [request_id, ticket, num_tokens, kv_tokens, tail, pages] : answers) {
                     tokenspeed::SharedL2Answer& answer =
-                        converted.emplace_back(tokenspeed::SharedL2Answer{.request_id = request_id,
+                        converted.emplace_back(tokenspeed::SharedL2Answer{.request_id = std::move(request_id),
                                                                           .ticket = ticket,
                                                                           .num_tokens = num_tokens,
                                                                           .kv_tokens = kv_tokens,
                                                                           .tail = SharedL2Tail(tail)});
-                    std::vector<SharedL2KeyTuple> keys;
-                    keys.reserve(pages.size());
+                    answer.keys.reserve(pages.size());
+                    answer.buckets.reserve(pages.size());
+                    answer.pool_pages.reserve(pages.size());
                     for (const auto& [key, bucket, pool_page] : pages) {
-                        keys.push_back(key);
+                        const auto& [namespace_id, group_id, content_hash, page_offset] = key;
+                        answer.keys.push_back(
+                            tokenspeed::CacheKey{.namespace_id = namespace_id,
+                                                 .group_id = group_id,
+                                                 .content_hash = tokenspeed::ContentHash{content_hash},
+                                                 .page_offset = page_offset});
                         answer.buckets.push_back(bucket);
                         answer.pool_pages.push_back(pool_page);
                     }
-                    answer.keys = SharedL2Keys(keys);
                 }
+                const std::vector<tokenspeed::SharedL2ProxyBlock> blocks = s.ApplySharedL2Answers(converted);
                 std::vector<std::tuple<std::uint32_t, std::int32_t, std::int32_t, std::int32_t>> created;
-                for (const tokenspeed::SharedL2ProxyBlock& block : s.ApplySharedL2Answers(converted)) {
+                created.reserve(blocks.size());
+                for (const tokenspeed::SharedL2ProxyBlock& block : blocks) {
                     created.emplace_back(block.group_id, block.host_block, block.bucket, block.pool_page);
                 }
                 return created;
@@ -1111,9 +1134,13 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             "cannot take raises: the runtime stops serving on it.")
         .def("drain_kv_events",
              [](tokenspeed::Scheduler& s) {
+                 // The drained events are call-owned temporaries; move them into
+                 // their Python objects instead of copying token_ids/block_hashes.
                  nb::list result;
                  for (auto& event : s.DrainKvEvents()) {
-                     std::visit([&result](auto& inner) { result.append(nb::cast(inner, nb::rv_policy::copy)); }, event);
+                     std::visit(
+                         [&result](auto& inner) { result.append(nb::cast(std::move(inner), nb::rv_policy::move)); },
+                         event);
                  }
                  return result;
              })
@@ -1262,12 +1289,12 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def(
             "commit",
             [](SharedL2Pool& pool, std::uint64_t client, std::uint64_t ticket,
-               const std::vector<SharedL2CheckpointTuple>& checkpoints) {
+               std::vector<SharedL2CheckpointTuple> checkpoints) {
                 std::vector<tokenspeed::CheckpointTree::Checkpoint> converted;
                 converted.reserve(checkpoints.size());
-                for (const auto& [tokens, prefix_hashes, tail, access_epoch] : checkpoints) {
+                for (auto& [tokens, prefix_hashes, tail, access_epoch] : checkpoints) {
                     converted.push_back({.tokens = SharedL2Tokens(tokens),
-                                         .prefix_hashes = prefix_hashes,
+                                         .prefix_hashes = std::move(prefix_hashes),
                                          .tail = SharedL2Tail(tail),
                                          .access_epoch = access_epoch});
                 }
