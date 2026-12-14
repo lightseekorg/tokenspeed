@@ -268,8 +268,13 @@ The server logs the window it picks; an explicit
 from its own run directory: across nodes, set the window explicitly.
 
 The server logs the table it runs (`EAGLE-Harness verify width table`).
-Chains, and platforms whose rounds chain on the device (CUDA), always verify
-the full window.
+Chains, platforms whose rounds chain on the device (CUDA), servers without
+decode graphs (`--enforce-eager`) and batch sizes no decode graph serves
+(past `--max-cudagraph-capture-size`, or between capture sizes under
+`--disable-cuda-graph-padding`) always verify the full window, and no table
+caps their trees. Attention DP and vocabulary-sharded or DP-sampled logits
+verify the full window too, but an explicit
+`TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees.
 
 ## Draft-prob rejection sampling
 

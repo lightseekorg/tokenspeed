@@ -526,14 +526,14 @@ class EagleHarness(Eagle4):
         caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
         # Full-window verifies gain nothing from a table: its caps would only
         # shrink each round's tree. Only an explicit table still applies.
-        # (Chains and device-chained rounds publish no verify_num: there even
-        # an explicit table caps nothing.)
+        # (Chains, device-chained rounds and eager decodes never verify
+        # narrower: there even an explicit table caps nothing.)
         full_only = self._verify_full_only()
         if full_only and caps.w_table is not None:
             publishes = publishes_verify_num(
                 harness.compute_intensity, self._device_chain_available
             )
-            if caps.source == "env" and publishes:
+            if caps.source == "env" and publishes and not self.harness.eager_decode:
                 logger.warning(
                     "EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_W_TABLE caps the "
                     "trees, but these rounds verify the full window "
@@ -578,6 +578,7 @@ class EagleHarness(Eagle4):
             device=self.device,
             file_group=file_group,
             w_table=caps.w_table,
+            graph_batch_sizes=self._graph_batch_sizes(),
         )
 
     def _allocate(
@@ -954,17 +955,32 @@ class EagleHarness(Eagle4):
         )
         return tuple(bs * w for w in widths)
 
+    def _graph_batch_sizes(self) -> frozenset[int] | None:
+        """The live batch sizes a decode graph serves (``decode_graph_floors``;
+        none under ``eager_decode``; None: any, under attention DP). The
+        others verify eagerly, at the full window."""
+        if self.harness.eager_decode:
+            return frozenset()
+        floors = self.harness.decode_graph_floors
+        if not floors:
+            return None
+        return frozenset(
+            bs for padded, floor in floors for bs in range(floor + 1, padded + 1)
+        )
+
     def _verify_full_only(self) -> bool:
         """Whether every verify graph forwards the full window: chains, and
         rounds chained on the device (the host never waits for their
-        ``verify_num``). So do attention DP ranks, whose decode graphs are
-        padded globally (the harness has no DP-local graphs): every rank must
+        ``verify_num``), and eager decodes (``--enforce-eager``, or a backend
+        without decode graphs: an eager forward verifies the full window).
+        So do attention DP ranks, whose decode graphs are padded globally (the harness has no DP-local graphs): every rank must
         replay the same width, but each reads its own round's ``verify_num``.
         And so does a target whose decode logits come as a vocabulary shard
         or a DP sampling layout plan, which ``pad_verify_rows`` cannot pad."""
         processor = self._target_logits_processor
         return (
             self.harness.compute_intensity == "chain_intensity"
+            or self.harness.eager_decode
             or self._device_chain_available
             or self.draft_model_runner.mapping.attn.dp_size > 1
             or (
