@@ -851,10 +851,10 @@ scheduler's state advances, and why:
   it, right before the plan, in `shared_l2_round`, which `round_with` calls
   (`apply_shared_l2_answers`, one call). An answer is not an event: the proxy
   blocks it creates go back to the pool's client.
-* **Async head commit (peer-enabled non-DP overlap engines)** — when
-  `async_complete()` is active (`peer.is_some() && dp.is_none() &&
-  in_flight_depth > 0`), head forwards whose pinned host signal words have
-  landed on every replica rank commit in `commit_ready()` before
+* **Async head commit (peer-enabled non-DP prefill overlap engines)** — when
+  `async_complete()` is active (`peer.is_some() && role == Prefill &&
+  dp.is_none() && in_flight_depth > 0`), head forwards whose pinned host signal
+  words have landed on every replica rank commit in `commit_ready()` before
   `plan_and_dispatch`. Because those forwards were left in flight across the
   previous round's tail, their completion events must advance through
   `advance` (and their finished requests must release through
@@ -1925,9 +1925,9 @@ For orientation, one `EventLoop::round`:
    and join the attention-DP agreement.
    Otherwise: with a shared L2 pool, look the waiting prompts not asked yet
    up in one request, wait for the reply and apply the answers
-   (`shared_l2_round`). Under `async_complete()` (peer-enabled non-DP overlap
-   engines), commit any head forwards that all replica ranks report ready
-   (`commit_ready`, advancing their events and releasing finished requests
+   (`shared_l2_round`). Under `async_complete()` (peer-enabled non-DP prefill
+   overlap engines), commit any head forwards that all replica ranks report
+   ready (`commit_ready`, advancing their events and releasing finished requests
    before planning); if the in-flight queue is still saturated
    (`in_flight.len() > in_flight_depth`), run `prepare_peer_only` and poll
    transfers without planning a forward, and yield briefly in

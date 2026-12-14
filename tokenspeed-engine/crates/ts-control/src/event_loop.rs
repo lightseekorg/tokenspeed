@@ -1422,7 +1422,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 )?;
                 self.poll_transfers(&mut events, &mut outputs, &mut released)?;
             }
-            if stop && !self.in_flight.is_empty() {
+            if async_complete && stop && !self.in_flight.is_empty() {
                 self.commit_down_to(0, &mut events, &mut outputs, &mut released)?;
             }
         }
@@ -4473,12 +4473,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// head of the next round via host signal words rather than stalling
     /// inside `plan_and_dispatch`.
     ///
-    /// Scoped to peer-enabled non-DP overlap engines, where blocking inside
-    /// `complete()` starves peer lookup/landing admission behind an in-flight
-    /// forward. Non-peer decode and fused servers keep the blocking
+    /// Scoped to peer-enabled non-DP prefill overlap engines, where blocking
+    /// inside `complete()` stalls peer lookup/landing admission behind a long
+    /// prefill forward. Fused, decode, and non-peer engines keep the blocking
     /// `commit_down_to` path with no polling sleep.
     fn async_complete(&self) -> bool {
         self.peer.is_some()
+            && self.outputs.role() == crate::output::Role::Prefill
             && self.ranks.dp.is_none()
             && self.config.in_flight_depth > 0
             && self.data_plane.supports_async_complete()

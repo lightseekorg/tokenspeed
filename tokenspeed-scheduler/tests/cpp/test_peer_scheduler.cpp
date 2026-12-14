@@ -2612,7 +2612,12 @@ TEST(PeerSchedulerTest, PreparePeerOnlyPrioritizesLandingsAndCapsBudgetPerRound)
     ASSERT_EQ(ans.num_tokens, static_cast<std::int32_t>(prefix.size()));
     Send(reader, cache::PeerLookupAnswered{.lease = ans.lease, .num_tokens = ans.num_tokens});
 
-    // Submit 4 fresh requests behind r0.
+    // Submit no-holder and self-holder requests ahead of 4 fresh peer requests:
+    // non-progressing requests must not consume PreparePeerOnly's budget.
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = "local0", .tokens = prompt, .max_new_tokens = 1},
+         RequestSpec{.request_id = "local1", .tokens = prompt, .max_new_tokens = 1},
+         RequestSpec{.request_id = "self0", .peer_holder = "reader", .tokens = prompt, .max_new_tokens = 1}});
     for (int i = 1; i <= 4; ++i) {
         std::vector<std::int32_t> p = prefix;
         p.insert(p.end(), {910 + i, 920 + i});
@@ -2622,7 +2627,8 @@ TEST(PeerSchedulerTest, PreparePeerOnlyPrioritizesLandingsAndCapsBudgetPerRound)
                                            .max_new_tokens = 1}});
     }
 
-    // Round 1: budget is 2 -> Pass 1 lands r0 (1), Pass 2 looks up r1 (1).
+    // Round 1: budget is 2 -> Pass 1 lands r0 (1), Pass 2 skips local0/local1/self0
+    // without spending budget and looks up r1 (1).
     const ExecutionPlan p1 = reader.PreparePeerOnly();
     EXPECT_TRUE(p1.Operations().empty());
     ASSERT_EQ(p1.peer_fetches.size(), 1u);
@@ -2647,7 +2653,78 @@ TEST(PeerSchedulerTest, PreparePeerOnlyPrioritizesLandingsAndCapsBudgetPerRound)
     EXPECT_EQ(l3[0].request_id, "r4");
 }
 
-TEST(PeerDiskInterleavingTest, PreparePeerOnlyDoesNotBurnDiskWaitPlans) {
+TEST(PeerDiskInterleavingTest, PeerDiskWaitUsesPeerClockDeadlineAcrossNextPlanAndPreparePeerOnly) {
+    Scheduler holder{PeerConfigFor("holder")};
+    const std::vector<std::int32_t> full_prefix = MakeAlignedTokens(8, kP);
+    WarmOnHolder(holder, full_prefix);
+
+    SchedulerConfig cfg = PeerConfigFor("reader", /*hybrid=*/false);
+    cfg.device_allocator.total_pages = 17;
+    cfg.cache_groups.front().total_pages = 17;
+    cfg.host_allocator.total_pages = 33;
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    cfg.disk_allocator.total_pages = 33;
+    cfg.disk_config = DiskConfig{.max_operations = 4,
+                                 .max_blocks_per_operation = 32,
+                                 .max_host_blocks = 4,
+                                 .max_write_host_blocks = 4,
+                                 .max_queued_cleanings = 32,
+                                 .min_prefetch_tokens = 2 * kP,
+                                 .wait_timeout_us = 10'000,
+                                 .ready_timeout_us = 50};
+    cfg.max_batch_size = 1;
+    cfg.max_resident_requests = 1;
+    SetTestSnapshotPool(cfg);
+    Scheduler reader{cfg};
+
+    Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
+    Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
+    const std::vector<std::int32_t> short_prefix(full_prefix.begin(), full_prefix.begin() + 3 * kP);
+    const std::vector<std::int32_t> other_disk = MakeAlignedTokens(4, kP, 5000);
+    SeedAndCleanToDisk(reader, {{"s1", short_prefix}, {"s2", other_disk}});
+    ASSERT_TRUE(SchedulerTestAccess::Coordinator(reader).ClearDeviceCache());
+    EvictHostTokens(reader, short_prefix);
+    EvictHostTokens(reader, other_disk);
+
+    // Occupy the 1 resident slot and exhaust all 4 Disk read credits with `hog`.
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = "blk", .tokens = MakeAlignedTokens(2, kP, 8000), .max_new_tokens = 4}});
+    ASSERT_EQ(PrefillRows(Plan(reader)).size(), 1u);
+    std::vector<std::int32_t> hog = other_disk;
+    hog.insert(hog.end(), {7001, 7002});
+    std::vector<std::int32_t> peer_toks = full_prefix;
+    peer_toks.insert(peer_toks.end(), {9001, 9002});
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = "hog", .tokens = hog, .max_new_tokens = 1},
+         RequestSpec{.request_id = "r-peer", .peer_holder = "holder", .tokens = peer_toks, .max_new_tokens = 1}});
+
+    const auto reads_a = ExtractDiskOps(Plan(reader));
+    ASSERT_EQ(reads_a.size(), 1u);
+    EXPECT_TRUE(reader.TakePeerLookups().empty());
+
+    // Neither repeated NextExecutionPlan() calls nor repeated PreparePeerOnly()
+    // calls (e.g. 500 us async_complete polling rounds) may prematurely expire
+    // the Disk wait before peer_now_us_ reaches the 10 ms deadline.
+    for (int round = 1; round <= 10; ++round) {
+        Send(reader, cache::PeerTick{.now_us = 1 + round * 500, .expire = false});
+        Plan(reader);
+        EXPECT_TRUE(reader.TakePeerLookups().empty()) << "NextExecutionPlan expired disk wait early on round " << round;
+        const ExecutionPlan peer_only = reader.PreparePeerOnly();
+        EXPECT_TRUE(peer_only.peer_fetches.empty());
+        EXPECT_TRUE(reader.TakePeerLookups().empty()) << "PreparePeerOnly expired disk wait early on round " << round;
+    }
+
+    // Once peer_now_us_ reaches the deadline (1 + 10'000 = 10'001), PreparePeerOnly
+    // proceeds to query the peer holder cleanly.
+    Send(reader, cache::PeerTick{.now_us = 10'001, .expire = false});
+    const ExecutionPlan expired_plan = reader.PreparePeerOnly();
+    EXPECT_TRUE(expired_plan.peer_fetches.empty());
+    const auto lookups = reader.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    EXPECT_EQ(lookups[0].request_id, "r-peer");
+}
+
+TEST(PeerDiskInterleavingTest, PreparePeerOnlyDoesNotStarveLaterRequestsBehindDiskWaiters) {
     Scheduler holder{PeerConfigFor("holder")};
     const std::vector<std::int32_t> full_prefix = MakeAlignedTokens(8, kP);
     WarmOnHolder(holder, full_prefix);
@@ -2672,6 +2749,7 @@ TEST(PeerDiskInterleavingTest, PreparePeerOnlyDoesNotBurnDiskWaitPlans) {
     Scheduler reader{cfg};
 
     Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
+    Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
     const std::vector<std::int32_t> short_prefix(full_prefix.begin(), full_prefix.begin() + 2 * kP);
     const std::vector<std::int32_t> other_disk = MakeAlignedTokens(4, kP, 5000);
     SeedAndCleanToDisk(reader, {{"s1", short_prefix}, {"s2", other_disk}});
@@ -2685,33 +2763,36 @@ TEST(PeerDiskInterleavingTest, PreparePeerOnlyDoesNotBurnDiskWaitPlans) {
     ASSERT_EQ(PrefillRows(Plan(reader)).size(), 1u);
     std::vector<std::int32_t> hog = other_disk;
     hog.insert(hog.end(), {7001, 7002});
+    reader.SubmitRequests({RequestSpec{.request_id = "hog", .tokens = hog, .max_new_tokens = 1}});
+    ASSERT_EQ(ExtractDiskOps(Plan(reader)).size(), 1u);
+
+    // Put 2 Disk-waiting requests (`dw0`, `dw1`, `storage_prepared = false`) ahead
+    // of 3 already storage-prepared peer requests (`r-after1..3`).
     std::vector<std::int32_t> peer_toks = full_prefix;
     peer_toks.insert(peer_toks.end(), {9001, 9002});
     reader.SubmitRequests(
-        {RequestSpec{.request_id = "hog", .tokens = hog, .max_new_tokens = 1},
-         RequestSpec{.request_id = "r-peer", .peer_holder = "holder", .tokens = peer_toks, .max_new_tokens = 1}});
+        {RequestSpec{.request_id = "dw0", .peer_holder = "holder", .tokens = peer_toks, .max_new_tokens = 1},
+         RequestSpec{.request_id = "dw1", .peer_holder = "holder", .tokens = peer_toks, .max_new_tokens = 1},
+         RequestSpec{.request_id = "r-after1", .peer_holder = "holder", .tokens = peer_toks, .max_new_tokens = 1},
+         RequestSpec{.request_id = "r-after2", .peer_holder = "holder", .tokens = peer_toks, .max_new_tokens = 1},
+         RequestSpec{.request_id = "r-after3", .peer_holder = "holder", .tokens = peer_toks, .max_new_tokens = 1}});
+    SchedulerTestAccess::MarkStoragePrepared(reader, "r-after1");
+    SchedulerTestAccess::MarkStoragePrepared(reader, "r-after2");
+    SchedulerTestAccess::MarkStoragePrepared(reader, "r-after3");
 
-    const auto reads_a = ExtractDiskOps(Plan(reader));
-    ASSERT_EQ(reads_a.size(), 1u);
-    EXPECT_TRUE(reader.TakePeerLookups().empty());
+    // PreparePeerOnly round 1: dw0 and dw1 defer on Disk without spending budget,
+    // so r-after1 and r-after2 both issue lookups (budget = 2).
+    EXPECT_TRUE(reader.PreparePeerOnly().peer_fetches.empty());
+    const auto l1 = reader.TakePeerLookups();
+    ASSERT_EQ(l1.size(), 2u);
+    EXPECT_EQ(l1[0].request_id, "r-after1");
+    EXPECT_EQ(l1[1].request_id, "r-after2");
 
-    // Repeated PreparePeerOnly() rounds (far beyond kMaxPeerDiskWaitPlans=4)
-    // must NOT burn disk_wait_plans because prepareDisk() did not run.
-    for (int round = 0; round < 10; ++round) {
-        const ExecutionPlan peer_only = reader.PreparePeerOnly();
-        EXPECT_TRUE(peer_only.peer_fetches.empty());
-        EXPECT_TRUE(reader.TakePeerLookups().empty()) << "PreparePeerOnly bypassed disk wait on round " << round;
-    }
-
-    // Once Disk credits are freed, r-peer still prefetches from Disk first.
-    Send(reader, cache::DiskDone{.op_id = reads_a[0].op_id, .success = true});
-    Send(reader, forward::Abort{.request_id = "hog"});
-    const auto reads_b = ExtractDiskOps(Plan(reader));
-    ASSERT_EQ(reads_b.size(), 1u);
-    Send(reader, cache::DiskDone{.op_id = reads_b[0].op_id, .success = true});
-    Plan(reader);
-    EXPECT_EQ(reader.GetDiskStats().ready_requests, 1u);
-    EXPECT_EQ(reader.TakePeerLookups().size(), 1u);
+    // PreparePeerOnly round 2: dw0 and dw1 still spend 0 budget; r-after3 issues its lookup.
+    EXPECT_TRUE(reader.PreparePeerOnly().peer_fetches.empty());
+    const auto l2 = reader.TakePeerLookups();
+    ASSERT_EQ(l2.size(), 1u);
+    EXPECT_EQ(l2[0].request_id, "r-after3");
 }
 
 }  // namespace

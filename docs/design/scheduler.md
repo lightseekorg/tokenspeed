@@ -1764,9 +1764,13 @@ A full landing quota alone does not advance either GDS watermark. Actual cache
 evictions follow the ordinary tier policy. When an overlap forward queue is
 saturated under `async_complete`, the event loop calls `PreparePeerOnly()`
 instead of `NextExecutionPlan()`: it runs `preparePeer` with a per-round budget
-of 2 requests (prioritizing answered peer hits awaiting Host landing before
-fresh lookups), emits no forward or device cache work, and leaves
-`disk_wait_plans` untouched because `prepareDisk` did not run in that round.
+of 2 actual landings/lookups (prioritizing answered peer hits awaiting Host
+landing before fresh lookups, without spending budget on non-progressing or
+Disk-waiting requests) and emits no forward or device cache work. Deferring
+peer lookup while local Disk read credits are transiently busy uses a deadline
+on `peer_now_us_` (`min(50 ms, disk_config.wait_timeout_us)`) so both
+`NextExecutionPlan()` and `PreparePeerOnly()` share identical timeout semantics
+independent of round cadence.
 
 **Reserve: the decode slot, nothing else.** The completing chunk reserves
 `decode_input_tokens` like every role, because the drafter writes the first

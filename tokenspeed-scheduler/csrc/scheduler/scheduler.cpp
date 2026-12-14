@@ -1100,7 +1100,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     }
     if (peer_exports_) {
         ProfileSpan profile_span{"Scheduler::preparePeer"};
-        for (const auto& request : requests_) preparePeer(*request, /*count_disk_wait=*/true);
+        for (const auto& request : requests_) preparePeer(*request);
     }
     std::vector<Request*> candidates;
     candidates.reserve(requests_.size());
@@ -1329,8 +1329,9 @@ ExecutionPlan Scheduler::PreparePeerOnly() {
             const auto* submitted = request->GetIf<fsm::Submitted>();
             if (submitted == nullptr) continue;
             if (peer_host_landings_ && submitted->admission.peer_hit && forward_allowed_) {
-                preparePeer(*request, /*count_disk_wait=*/false);
-                --budget;
+                if (preparePeer(*request)) {
+                    --budget;
+                }
             }
         }
         // Pass 2: probe and dispatch fresh peer lookups with remaining budget.
@@ -1338,8 +1339,9 @@ ExecutionPlan Scheduler::PreparePeerOnly() {
             if (budget == 0) break;
             const auto* submitted = request->GetIf<fsm::Submitted>();
             if (submitted == nullptr || submitted->admission.peer_prepared) continue;
-            preparePeer(*request, /*count_disk_wait=*/false);
-            --budget;
+            if (preparePeer(*request)) {
+                --budget;
+            }
         }
     }
     if (!peer_host_fetches_.empty()) {

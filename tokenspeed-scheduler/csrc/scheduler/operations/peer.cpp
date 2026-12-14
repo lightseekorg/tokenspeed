@@ -78,7 +78,7 @@ bool Scheduler::awaitsStateCommit(std::uint32_t group, std::int32_t page) const 
 
 namespace {
 
-constexpr std::int32_t kMaxPeerDiskWaitPlans = 4;
+constexpr std::int64_t kMaxPeerDiskWaitUs = 50'000;
 
 }  // namespace
 
@@ -418,10 +418,10 @@ void Scheduler::startPeerHostLanding(Request& request) {
                                           std::move(tail)});
 }
 
-void Scheduler::preparePeer(Request& request, bool count_disk_wait) {
+bool Scheduler::preparePeer(Request& request) {
     auto* submitted = request.GetIf<fsm::Submitted>();
     if (submitted == nullptr) {
-        return;
+        return false;
     }
     if (!peer_frozen_targets_.empty() && !request.PeerHolder().empty()) {
         // A failed read still owns Host blocks and may occupy the reader's
@@ -431,16 +431,17 @@ void Scheduler::preparePeer(Request& request, bool count_disk_wait) {
         submitted->admission.peer_hit.reset();
         submitted->admission.peer_prepared = true;
         request.peer_local_reason = "local_blocked";
-        return;
+        return false;
     }
     // A prompt its holder answered lands into Host before its admission; not
     // while frozen, so a flush or a weight update waits for no new landing.
     if (peer_host_landings_ && submitted->admission.peer_hit && forward_allowed_) {
+        const std::size_t fetches_before = peer_host_fetches_.size();
         startPeerHostLanding(request);
-        return;
+        return peer_host_fetches_.size() > fetches_before;
     }
     if (submitted->admission.peer_prepared) {
-        return;
+        return false;
     }
     const PeerConfig& limits = *config_.peer_config;
     const std::string& holder = request.PeerHolder();
@@ -450,21 +451,24 @@ void Scheduler::preparePeer(Request& request, bool count_disk_wait) {
     if (holder.empty() || self_holder || config_.role == Role::kD) {
         if (self_holder) request.peer_local_reason = "local_sufficient";
         submitted->admission.peer_prepared = true;
-        return;
+        return false;
     }
     // When a request is still queued behind resident capacity and local Disk
     // genuinely has resumable blocks beyond `local` waiting on transient in-flight
-    // Disk I/O credits, wait briefly for `prepareDisk` before querying the peer
-    // holder; never defer when forward admission has free slots right now (which
-    // would admit the request locally without querying the peer) or indefinitely.
+    // Disk I/O credits, wait briefly (on the peer clock, independent of round
+    // cadence) for `prepareDisk` before querying the peer holder; never defer
+    // when forward admission has free slots right now (which would admit the
+    // request locally without querying the peer) or indefinitely.
     if (disk_transfers_ && storage_allowed_ && coordinator_.Disk().NumDiskCachedBlocks() > 0 &&
         !submitted->admission.storage_prepared && disk_transfers_->HasProgressPending() &&
-        (!forward_allowed_ || req_pool_allocator_.AvailableSlots() == 0) &&
-        submitted->admission.disk_wait_plans < kMaxPeerDiskWaitPlans) {
-        if (count_disk_wait) {
-            ++submitted->admission.disk_wait_plans;
+        (!forward_allowed_ || req_pool_allocator_.AvailableSlots() == 0)) {
+        const std::int64_t wait_us = std::min(kMaxPeerDiskWaitUs, config_.disk_config->wait_timeout_us);
+        if (!submitted->admission.peer_disk_wait_deadline_us) {
+            submitted->admission.peer_disk_wait_deadline_us = PeerDeadline(peer_now_us_, wait_us);
         }
-        return;
+        if (peer_now_us_ < *submitted->admission.peer_disk_wait_deadline_us) {
+            return false;
+        }
     }
     submitted->admission.peer_prepared = true;
     const std::int32_t grain = config_.prefix_granularity;
@@ -479,11 +483,11 @@ void Scheduler::preparePeer(Request& request, bool count_disk_wait) {
     const std::int32_t local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
     if (max_tokens - local < limits.min_fetch_tokens) {
         request.peer_local_reason = "local_sufficient";
-        return;
+        return false;
     }
     if (static_cast<std::uint32_t>(next_peer_lease_) == std::numeric_limits<std::uint32_t>::max()) {
         request.peer_local_reason = "local_blocked";
-        return;
+        return false;
     }
     PeerLeaseId lease{.reader = limits.name, .id = ++next_peer_lease_};
     peer_lookups_.push_back(PeerLookupRequest{.request_id = request.Id(),
@@ -506,6 +510,7 @@ void Scheduler::preparePeer(Request& request, bool count_disk_wait) {
         request.GetIf<fsm::PeerLooking>()->host_grant = grant;
         peer_host_grants_.emplace(lease, grant);
     }
+    return true;
 }
 
 }  // namespace tokenspeed

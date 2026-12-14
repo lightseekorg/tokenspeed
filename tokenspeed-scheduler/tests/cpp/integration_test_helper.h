@@ -68,6 +68,9 @@ struct SchedulerTestAccess {
     static bool PromptHashed(Scheduler& scheduler, const std::string& request_id) {
         return scheduler.findRequest(request_id)->prompt_prefix_hashes_.has_value();
     }
+    static void MarkStoragePrepared(Scheduler& scheduler, const std::string& request_id) {
+        scheduler.findRequest(request_id)->AdmissionResourcesPtr()->storage_prepared = true;
+    }
     // A capacity retraction of a quiescent resident past its victim probe
     // (Scheduler::retractVictim), aborting it as its callers do when the image
     // is refused, built into `plan`. Returns the refusal, if any.
