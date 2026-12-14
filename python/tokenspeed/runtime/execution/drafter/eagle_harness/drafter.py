@@ -1392,6 +1392,7 @@ def pad_verify_rows(
     Raises:
         NotImplementedError: The outputs carry a vocabulary shard or other
             per-row data this does not pad.
+        ValueError: ``rows`` does not split evenly across ``num_requests``.
     """
     if (
         logits_output.vocab_shard is not None
@@ -1402,6 +1403,10 @@ def pad_verify_rows(
         raise NotImplementedError(
             "a narrower EAGLE-Harness verify pads logits rows only, not vocabulary "
             "shards, layout plans or full-vocabulary scores"
+        )
+    if rows % num_requests:
+        raise ValueError(
+            f"{rows} verify rows do not split across {num_requests} requests"
         )
     window = rows // num_requests
 
