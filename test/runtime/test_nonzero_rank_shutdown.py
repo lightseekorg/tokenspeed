@@ -94,6 +94,7 @@ if __name__ == "__main__":
         nprocs_per_node=2,
         nnodes=2,
         has_pp=False,
+        gpu_id=0,
     )
     args = NS(
         mapping=mapping,
