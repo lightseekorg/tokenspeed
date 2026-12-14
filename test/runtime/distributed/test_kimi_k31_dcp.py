@@ -216,8 +216,9 @@ def _selection_case(
     """History past index_topk: the group selects what one rank holding the
     whole history selects, and attends it to the same output; with
     ``value_tail`` its prefill and decode project every source first and merge
-    the values in the fused tail. ``heads`` per rank and
-    ``dsa_kernel_solution`` as ``_sharded_layer``."""
+    the values in the fused tail, except a row-sharded prefill, which projects
+    the rows it hands back. ``heads`` per rank and ``dsa_kernel_solution`` as
+    ``_sharded_layer``."""
     from test.runtime.test_kimi_k31 import (
         _assert_close_to_reference,
         _k31_attention_stack,
@@ -275,7 +276,14 @@ def _selection_case(
     run = dict(prompt=prompt, spec_width=spec_width, blocks=blocks)
     if value_tail:
         assert sharded[0].owned_decode_value_weight() is not None
+        from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
         tail, projecting = _prepare_value_tail(sharded[0], heads)
+        (leaf,) = [
+            leaf for leaf in sharded[2].leaves.values() if isinstance(leaf, DSABackend)
+        ]
+        # A row-sharded prefill projects the rows it hands back, without the tail.
+        calls, rounds = (2, 2) if leaf._history_rows_sharded else (3, 4)
         torch.cuda.synchronize()
         before = int(tail.mailbox.ctrl[0])
         with projecting as tail_calls:
@@ -284,8 +292,8 @@ def _selection_case(
             )
         torch.cuda.synchronize()
         # The prefill, the eager decode and the captured one; the replay too.
-        assert tail_calls.call_count >= 3
-        assert int(tail.mailbox.ctrl[0]) - before >= 4
+        assert tail_calls.call_count >= calls
+        assert int(tail.mailbox.ctrl[0]) - before >= rounds
     else:
         *outputs, (slots, counts) = _prefill_then_decode_twice(*sharded, hidden, **run)
     *expected, (expected_slots, expected_counts) = _prefill_then_decode_twice(

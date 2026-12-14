@@ -2273,7 +2273,9 @@ class DSABackend(PagedAttentionBackend):
             )
             if self.step_counter is not None:
                 self.step_counter.record_cache()
-            return out.reshape(-1, heads * layer.v_head_dim)
+            return _projected(
+                out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
+            )
         if topk_slots.shape[0] != q.shape[0]:
             raise RuntimeError(
                 "DSA sparse prefill metadata token mismatch: "
