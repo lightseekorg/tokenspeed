@@ -1293,7 +1293,7 @@ thread in a collective the trainer drives or an SDK read; a DP peer that had
 not yet dequeued its copy would keep looping and wait for this rank in the
 per-round agreement, a deadlock. One operation completes per round. Before a
 weight load's cache flush and load, the replica MIN-reduces each rank's device
-prerequisites (weights resident, KV released under discard, an SDK update
+prerequisites (model admission, weights resident, KV released under discard, an SDK update
 under discard): a refusal on any rank means no rank flushes or loads, so a
 ready rank never enters a loading collective its peer skips, and every rank's
 weights and caches stay untouched for a retry. A refused cache flush likewise
