@@ -58,7 +58,7 @@ each stage run in parallel. The workflow treats a stage with no matching tasks
 as satisfied.
 
 Pull requests and manual runs start each hardware workflow on its own. Pushes
-to `main` start the `Main CI` workflow instead, which calls AMD MI350 Tests,
+to `main` start the `Main Tests` workflow instead, which calls AMD MI350 Tests,
 AMD MI450 Tests, AMD Kernel Benchmark, NVIDIA B200 Tests, NVIDIA GB200 Tests,
 NVIDIA GB300 Tests and Ascend NPU Tests on the same commit. The next `main`
 commit waits until all of them finish, and only the newest waiting commit is
@@ -906,7 +906,7 @@ the run covers dispatcher changes before merge. The workflow skips fork pull
 requests until the coordinator pool uses ephemeral runners with a protected
 approval environment. Use the manual `Slurm Dispatch` workflow after review.
 New commits cancel the older run for the same pull request. On `main`, the
-workflow runs inside `Main CI`.
+workflow runs inside `Main Tests`.
 
 Submission is fail-closed and requires the repository variable
 `TOKENSPEED_CI_GB300_SLURM_PER_COMMIT_ENABLED` to equal `true`. The dedicated
@@ -917,8 +917,8 @@ bootstrap only, leave the switch unset. After dispatcher support reaches
 `main`, set it to `true` and re-run the merge commit's workflow.
 
 `Retry Failed Latest Main CI` also covers `NVIDIA GB300 Tests` through
-`Main CI`. Its hourly or manual scan retries failed jobs from completed, failed
-`Main CI` runs on the latest `main` commit, using the original run and commit. The retry workflow
+`Main Tests`. Its hourly or manual scan retries failed jobs from completed,
+failed `Main Tests` runs on the latest `main` commit, using the original run and commit. The retry workflow
 stops after three total attempts (the original plus two retries). The scan
 skips older commits.
 

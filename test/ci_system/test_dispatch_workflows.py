@@ -611,7 +611,7 @@ def test_amd_kernel_benchmarks_run_in_their_own_workflow():
     assert workflow["name"] == "AMD Kernel Benchmark"
     triggers = workflow.get("on") or workflow.get(True)
     assert "labeled" not in triggers["pull_request"]["types"]
-    # Main CI calls it for pushes to main.
+    # Main Tests calls it for pushes to main.
     assert "push" not in triggers
     assert "workflow_call" in triggers
     jobs = workflow["jobs"]
