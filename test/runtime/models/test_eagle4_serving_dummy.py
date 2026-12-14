@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -348,7 +349,7 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
             ), (result.spec_verify_ct, result.accept_draft_tokens)
 
 
-def test_eagle_harness_large_batch_keeps_greedy_outputs(checkpoints: Path):
+def test_eagle_harness_large_batch_keeps_greedy_outputs(checkpoints: Path, capfd):
     """An EAGLE-Harness tree batch past 128 requests (the ranking's grouped
     single-column and split column-mean orders) serves every request's
     greedy tokens of plain decoding; requests of different lengths finish
@@ -367,7 +368,19 @@ def test_eagle_harness_large_batch_keeps_greedy_outputs(checkpoints: Path):
     ]
     lengths = [8 + (5 * i) % 24 for i in range(num_seqs)]
     plain = _serve(_engine_args(checkpoints, None, num_seqs), prompts, lengths)
-    harness = _serve(_engine_args(checkpoints, "harness", num_seqs), prompts, lengths)
+    capfd.readouterr()
+    harness = _serve(
+        _engine_args(checkpoints, "harness", num_seqs) + ["--decode-log-interval", "1"],
+        prompts,
+        lengths,
+    )
+    # The engine logs every decode round's batch: the rounds ran past 128 requests.
+    logs = "".join(capfd.readouterr())
+    print(logs, end="")
+    running = [
+        int(n) for n in re.findall(r"Decode batch\..*?#running-req: (\d+)", logs)
+    ]
+    assert running and max(running) > 128, running[:8]
     for n, a, b in zip(lengths, plain, harness):
         assert len(a.output_ids) == len(b.output_ids) == n
         assert b.output_ids == a.output_ids, (n, a.output_ids, b.output_ids)
