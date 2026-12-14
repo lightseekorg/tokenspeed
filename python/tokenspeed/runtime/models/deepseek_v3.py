@@ -210,7 +210,7 @@ def absorb_mla_kv_b_proj(self_attn) -> None:
         ).to(kv_b_proj.orig_dtype)
     self_attn.w_kc, self_attn.w_vc = _prepare_mla_kv_b_proj_weights(w, self_attn)
     # A GLM DSA attention's KVP W_UV replica follows a re-derived w_vc.
-    if getattr(self_attn, "group_value_weight", None) is not None:
+    if self_attn.group_value_weight is not None:
         self_attn.refresh_group_value_weight()
 
 
@@ -779,6 +779,7 @@ class DeepseekV3AttentionMLA(nn.Module):
 
         self.w_kc = None
         self.w_vc = None
+        self.group_value_weight: torch.Tensor | None = None
         self.absorption_kernel_plan = (
             plan_dense_gemm(
                 mode="bmm",

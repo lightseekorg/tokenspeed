@@ -72,6 +72,7 @@ class _Attention(nn.Module):
         self.v_head_dim = VDIM
         self.w_kc: torch.Tensor | None = None
         self.w_vc: torch.Tensor | None = None
+        self.group_value_weight: torch.Tensor | None = None
 
 
 def _fp8_config(block: list[int] | None) -> Fp8Config:
