@@ -222,6 +222,31 @@ def test_refusals_state_the_valid_ids(model_cls):
         lm.set_dflash_layers_to_capture([n])
 
 
+def test_a_single_valid_layer_id_is_not_shown_as_a_range():
+    # Two layers and no final-norm tap: DFLASH can only name layer 0.
+    lm = _entry(LongcatFlashForCausalLM, num_layers=2)
+
+    with pytest.raises(ValueError, match=r"valid ids are -1 to 0\.$"):
+        lm.set_eagle3_layers_to_capture([1])
+    with pytest.raises(ValueError, match=r"valid ids are 0\.$"):
+        lm.set_dflash_layers_to_capture([1])
+
+
+@pytest.mark.parametrize(
+    "model_cls, num_layers, valid",
+    [
+        (LlamaForCausalLM, 2, "0, and 1 (the final norm's residual)"),
+        (LlamaForCausalLM, 1, "0 (the final norm's residual)"),
+        (LongcatFlashForCausalLM, 1, "none"),
+    ],
+)
+def test_dflash_valid_ids_on_one_and_two_layer_models(model_cls, num_layers, valid):
+    lm = _entry(model_cls, num_layers=num_layers)
+
+    with pytest.raises(ValueError, match=rf"valid ids are {re.escape(valid)}\.$"):
+        lm.set_dflash_layers_to_capture([5])
+
+
 @pytest.mark.parametrize("model_cls", _MIGRATED)
 def test_dflash_refuses_negative_and_repeated_ids(model_cls):
     lm = _entry(model_cls)

@@ -142,7 +142,11 @@ class AuxCaptureModelMixin:
         return False
 
     def capture_indices(self) -> set[int]:
-        """The capture indices this backbone's forward produces a tap for."""
+        """The capture indices this backbone's forward produces a tap for.
+
+        The layer indices form one contiguous range, which the refusal
+        message in :class:`AuxCaptureCausalLMMixin` relies on.
+        """
         num_layers = len(self.layers)
         indices = set(range(num_layers))
         if self.taps_final_norm_residual:
@@ -278,7 +282,11 @@ class AuxCaptureCausalLMMixin:
         """
         num_layers = len(self.model.layers)
         tappable = self.model.capture_indices()
-        layer_tap_ids = sorted(c - 1 for c in tappable if first_id < c < num_layers)
+        # Id i is tapped at capture index i + 1; ids from first_id up to
+        # num_layers - 2 name a layer input.
+        layer_tap_ids = sorted(
+            c - 1 for c in tappable if first_id <= c - 1 <= num_layers - 2
+        )
         has_final = num_layers + 1 in tappable
         invalid = [
             val
@@ -287,7 +295,10 @@ class AuxCaptureCausalLMMixin:
         ]
         if not invalid:
             return
-        valid = [f"{layer_tap_ids[0]} to {layer_tap_ids[-1]}"] if layer_tap_ids else []
+        valid = []
+        if layer_tap_ids:
+            first, last = layer_tap_ids[0], layer_tap_ids[-1]
+            valid.append(str(first) if first == last else f"{first} to {last}")
         if has_final:
             valid.append(f"{final_id} (the final norm's residual)")
         raise ValueError(
