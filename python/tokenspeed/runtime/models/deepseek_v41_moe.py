@@ -61,7 +61,7 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
 from tokenspeed.runtime.moe.expert_location import get_global_expert_location_metadata
 from tokenspeed.runtime.utils import add_prefix
-from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -839,7 +839,7 @@ class DeepseekV4MoE(nn.Module):
         # beside the router, top-k and sorting, whose small grids leave CUs idle.
         # Captured after the routed experts, it takes the graph's side queue and
         # the routed chain and the join keep the capturing queue.
-        hip_fork = torch.version.hip is not None
+        hip_fork = not graph_branches_overlap()
         if not hip_fork:
             with nvtx_range("moe_select_experts"):
                 topk_output = self._compute_topk_output(hidden_states, input_ids)
