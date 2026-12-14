@@ -45,6 +45,14 @@ namespace tokenspeed {
 class Request {
 public:
     Request(const RequestSpec& spec, std::int32_t prefix_granularity, bool awaits_bootstrap);
+    Request(RequestSpec&& spec, std::int32_t prefix_granularity, bool awaits_bootstrap);
+
+    // FSM states hold a raw pointer to token_container_, so Request cannot
+    // copy or relocate.
+    Request(const Request&) = delete;
+    Request& operator=(const Request&) = delete;
+    Request(Request&&) = delete;
+    Request& operator=(Request&&) = delete;
 
     // Last reason a hinted reader kept local admission available. Emitted only when it takes it.
     const char* peer_local_reason{nullptr};

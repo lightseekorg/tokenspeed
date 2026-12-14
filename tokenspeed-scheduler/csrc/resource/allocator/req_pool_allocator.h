@@ -24,6 +24,8 @@
 #include <deque>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace tokenspeed {
@@ -58,14 +60,14 @@ struct ReqPoolIndex {
     ReqPoolIndex& operator=(const ReqPoolIndex&) = delete;
 
     // move construct
-    ReqPoolIndex(ReqPoolIndex&& other) noexcept;
+    inline ReqPoolIndex(ReqPoolIndex&& other) noexcept;
 
     // move assignment
-    ReqPoolIndex& operator=(ReqPoolIndex&& other) noexcept;
+    inline ReqPoolIndex& operator=(ReqPoolIndex&& other) noexcept;
 
-    ~ReqPoolIndex();
+    inline ~ReqPoolIndex();
 
-    bool valid() const;
+    inline bool valid() const noexcept;
     std::uint64_t generation() const;
     std::uint64_t previous_admission_id() const;
     // Called once when an allocated request row is bound to its admission.
@@ -78,8 +80,8 @@ struct ReqPoolIndex {
 private:
     friend class ReqPoolAllocator;
 
-    ReqPoolIndex(std::int32_t slot, ReqPoolAllocator* allocator);
-    void release() noexcept;
+    ReqPoolIndex(std::int32_t slot, ReqPoolAllocator* allocator) noexcept : slot_(slot), allocator_(allocator) {}
+    inline void release() noexcept;
     ReqPoolAllocator* allocator_{nullptr};
 };
 
@@ -99,8 +101,8 @@ public:
     // Install before the first allocation, including when replacing a sink.
     void SetEventSink(SlotEventSink* sink);
 
-    std::int32_t Size() const;
-    std::int32_t AvailableSlots() const;
+    std::int32_t Size() const noexcept;
+    std::int32_t AvailableSlots() const noexcept;
 
 private:
     void deallocate(std::int32_t slot);
@@ -127,6 +129,38 @@ private:
     SlotEventSink* event_sink_{nullptr};
     bool allocated_{false};
 };
+
+// Hot-path RAII moves and empty-handle destructions stay inline so every FSM
+// state transition avoids out-of-line calls when moving or dropping handles.
+inline ReqPoolIndex::ReqPoolIndex(ReqPoolIndex&& other) noexcept
+    : slot_(std::exchange(other.slot_, -1)), allocator_(std::exchange(other.allocator_, nullptr)) {}
+
+inline ReqPoolIndex& ReqPoolIndex::operator=(ReqPoolIndex&& other) noexcept {
+    if (this != &other) {
+        release();
+        slot_ = std::exchange(other.slot_, -1);
+        allocator_ = std::exchange(other.allocator_, nullptr);
+    }
+    return *this;
+}
+
+inline ReqPoolIndex::~ReqPoolIndex() {
+    release();
+}
+
+inline bool ReqPoolIndex::valid() const noexcept {
+    return allocator_ != nullptr;
+}
+
+inline void ReqPoolIndex::release() noexcept {
+    if (allocator_ != nullptr) {
+        allocator_->deallocate(slot_);
+        allocator_ = nullptr;
+    }
+}
+
+static_assert(std::is_nothrow_move_constructible_v<ReqPoolIndex> && std::is_nothrow_move_assignable_v<ReqPoolIndex>,
+              "ReqPoolIndex moves must be noexcept for FSM variant transitions");
 
 // The slot-state blob slots of retracted requests: the same RAII slot pool,
 // sized by SchedulerConfig::max_retracted_requests, slots numbered from 1 like

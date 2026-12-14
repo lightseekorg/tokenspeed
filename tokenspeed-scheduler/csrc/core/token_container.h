@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace tokenspeed {
@@ -43,9 +44,15 @@ public:
 
     explicit TokenContainer(const std::vector<std::int32_t>& new_tokens)
         : tokens_{new_tokens}, num_prefill_tokens_(static_cast<std::int32_t>(new_tokens.size())) {}
+    explicit TokenContainer(std::vector<std::int32_t>&& new_tokens) noexcept
+        : tokens_{std::move(new_tokens)}, num_prefill_tokens_(static_cast<std::int32_t>(tokens_.size())) {}
 
+    // FSM states hold raw pointers to Request::token_container_, so it must
+    // neither copy nor relocate.
     TokenContainer(const TokenContainer&) = delete;
     TokenContainer& operator=(const TokenContainer&) = delete;
+    TokenContainer(TokenContainer&&) = delete;
+    TokenContainer& operator=(TokenContainer&&) = delete;
 
     void Extend(std::span<const std::int32_t> new_tokens);
     void Extend(std::initializer_list<std::int32_t> new_tokens) {
@@ -56,10 +63,10 @@ public:
     // Full prefix pages [first_page, past_end_page), all of them complete.
     std::vector<std::span<const std::int32_t>> PrefixPages(std::int32_t prefix_granularity, std::int32_t first_page,
                                                            std::int32_t past_end_page) const;
-    std::int32_t Size() const { return static_cast<std::int32_t>(tokens_.size()); }
-    std::int32_t PrefillSize() const { return num_prefill_tokens_; }
-    std::span<const std::int32_t> TokenSlice(Window window) const;
-    std::int32_t LastToken() const { return tokens_.back(); }
+    std::int32_t Size() const noexcept { return static_cast<std::int32_t>(tokens_.size()); }
+    std::int32_t PrefillSize() const noexcept { return num_prefill_tokens_; }
+    std::span<const std::int32_t> TokenSlice(Window window) const noexcept;
+    std::int32_t LastToken() const noexcept { return tokens_.back(); }
 
 private:
     std::vector<std::int32_t> tokens_;

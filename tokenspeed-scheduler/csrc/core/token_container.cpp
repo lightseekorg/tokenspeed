@@ -54,7 +54,7 @@ std::vector<std::span<const std::int32_t>> TokenContainer::PrefixPages(std::int3
     return result;
 }
 
-std::span<const std::int32_t> TokenContainer::TokenSlice(Window window) const {
+std::span<const std::int32_t> TokenContainer::TokenSlice(Window window) const noexcept {
     return {tokens_.data() + window.begin, static_cast<std::size_t>(window.size)};
 }
 

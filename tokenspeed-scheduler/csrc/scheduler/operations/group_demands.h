@@ -69,7 +69,7 @@ struct PrefillReserve {
     std::int32_t swa_prompt_after_hit_tokens{0};
 
     // The decode slot when the chunk completes the prompt, else 0.
-    std::int32_t DecodeTokens() const { return completes_prefill ? decode_input_tokens : 0; }
+    constexpr std::int32_t DecodeTokens() const noexcept { return completes_prefill ? decode_input_tokens : 0; }
 };
 
 // Sets every History group's reserve_tokens from the round's PrefillReserve,

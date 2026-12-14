@@ -217,6 +217,6 @@ private:
     std::vector<std::size_t> bucket_counts_;
 };
 
-std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional<std::uint64_t> parent_hash);
+std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional<std::uint64_t> parent_hash) noexcept;
 
 }  // namespace tokenspeed

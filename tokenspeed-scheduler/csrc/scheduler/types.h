@@ -66,7 +66,7 @@ struct SchedulerConfig {
         // Page 0 is the null placeholder, so usable = total - 1. Validate
         // rejects a negative total_pages, which could wrap this.
         std::int32_t total_pages{};
-        std::int32_t NumUsableBlocks() const { return total_pages - 1; }
+        constexpr std::int32_t NumUsableBlocks() const noexcept { return total_pages - 1; }
     };
     AllocatorConfig host_allocator;
     AllocatorConfig device_allocator;
@@ -103,9 +103,9 @@ struct SchedulerConfig {
     // Required when either Host pool exists; no capacity is reserved by group.
     std::vector<std::int32_t> host_group_packing{};
 
-    bool HasHostCache() const { return !disable_l2_cache && host_allocator.total_pages > 1; }
-    bool HasDiskCache() const { return disk_allocator.total_pages > 1; }
-    bool HasSnapshotPool() const { return snapshot_allocator.total_pages > 1; }
+    constexpr bool HasHostCache() const noexcept { return !disable_l2_cache && host_allocator.total_pages > 1; }
+    constexpr bool HasDiskCache() const noexcept { return disk_allocator.total_pages > 1; }
+    constexpr bool HasSnapshotPool() const noexcept { return snapshot_allocator.total_pages > 1; }
     // The Host pool's blocks in its densest group: its usable parents times
     // the largest host_group_packing. The bound on the Host credits of L3
     // and the Disk tier, which count blocks in any group:
@@ -131,7 +131,7 @@ struct SchedulerConfig {
     // to Host: it would copy every landed prompt. Under write-back it writes
     // back what its admissions evict, as every role does, and its remote
     // admission loads a Host hit below the landing (ProbeDecodePrefix).
-    bool StreamsDeviceCacheToHost() const {
+    constexpr bool StreamsDeviceCacheToHost() const noexcept {
         return HasHostCache() && role != Role::kD && host_write_policy == HostWritePolicy::kWriteThrough;
     }
 
@@ -142,7 +142,7 @@ struct SchedulerConfig {
     // allocation evicted it, and a Host copy of it would never be read. A
     // retraction publishes its victim regardless; with a Host cache the
     // image's L2 leg is built from that publication.
-    bool PublishesCompletedPages() const { return !disable_prefix_cache; }
+    constexpr bool PublishesCompletedPages() const noexcept { return !disable_prefix_cache; }
 
     std::int32_t max_scheduled_tokens{};
     // Sum of ceil((cached prefix + this chunk) / prefix_granularity) across
@@ -278,7 +278,7 @@ struct SchedulerConfig {
     // branch rank as it does: 0 only the newest request's, 1 the previous
     // turn's too. Below CheckpointTree::kMaxDistance.
     std::int32_t checkpoint_retention_leaf_distance{0};
-    std::int64_t CheckpointRetentionRequests() const {
+    constexpr std::int64_t CheckpointRetentionRequests() const noexcept {
         return checkpoint_retention_requests.value_or(
             std::min<std::int64_t>(std::int64_t{16} * max_batch_size, kMaxCheckpointRetentionRequests));
     }

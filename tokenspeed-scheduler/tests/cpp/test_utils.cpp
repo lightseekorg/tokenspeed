@@ -21,11 +21,18 @@
 #include <gtest/gtest.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <variant>
+#include <vector>
 
+#include "core/token_container.h"
+#include "fsm/states.h"
+#include "scheduler/scheduler.h"
 #include "utils.h"
 
 namespace tokenspeed::test {
@@ -78,6 +85,70 @@ TEST(CheckedInt32Test, NarrowsInRangeAndThrowsPastIt) {
               std::numeric_limits<std::int32_t>::min());
     EXPECT_THROW((void)CheckedInt32(std::int64_t{1} << 31), std::runtime_error);
     EXPECT_THROW((void)CheckedInt32(-(std::int64_t{1} << 31) - 1), std::runtime_error);
+}
+
+TEST(UtilsConceptTest, IsAlternativeOfMatchesExactVariantAlternativesOnly) {
+    using V = std::variant<int, double>;
+    static_assert(IsAlternativeOf<int, V>);
+    static_assert(IsAlternativeOf<double, V>);
+    static_assert(!IsAlternativeOf<float, V>);
+    static_assert(!IsAlternativeOf<std::string, V>);
+    static_assert(!IsAlternativeOf<int, int>);
+
+    fsm::State state = fsm::ToState(fsm::Finished{});
+    EXPECT_TRUE(std::holds_alternative<fsm::Finished>(state));
+}
+
+TEST(TokenContainerTest, RvalueConstructionMovesBufferAndSpanExtendAppends) {
+    std::vector<std::int32_t> prompt{10, 20, 30, 40};
+    const std::int32_t* original_data = prompt.data();
+    TokenContainer container(std::move(prompt));
+    EXPECT_EQ(container.PrefillSize(), 4);
+    EXPECT_EQ(container.Size(), 4);
+    EXPECT_EQ(container.TokenSlice({.begin = 0, .size = 4}).data(), original_data);
+
+    const std::array<std::int32_t, 2> appended{50, 60};
+    container.Extend(appended);
+    EXPECT_EQ(container.Size(), 6);
+    EXPECT_EQ(container.PrefillSize(), 4);
+    EXPECT_EQ(container.LastToken(), 60);
+}
+
+TEST(SubmitRequestsTest, RvalueBatchMovesPromptAndLeavesCallerIntactOnRejection) {
+    SchedulerConfig config{};
+    config.prefix_granularity = 4;
+    config.device_allocator.total_pages = 32;
+    config.host_allocator.total_pages = 1;
+    config.snapshot_allocator.total_pages = 1;
+    config.max_retracted_requests = 0;
+    config.max_scheduled_tokens = 64;
+    config.max_batch_size = 4;
+    config.max_resident_requests = 4;
+    config.decode_input_tokens = 1;
+    config.disable_l2_cache = true;
+    config.role = Role::kFused;
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "full",
+        .block_granularity = 4,
+        .total_pages = 32,
+        .attn_kind = AttnKind::kFull,
+    });
+    Scheduler scheduler(config);
+
+    // Rejected batch: duplicate id in second spec must leave the first spec unmoved.
+    std::vector<RequestSpec> bad_batch;
+    bad_batch.push_back(RequestSpec{.request_id = "dup", .tokens = {1, 2, 3, 4}, .max_new_tokens = 2});
+    bad_batch.push_back(RequestSpec{.request_id = "dup", .tokens = {5, 6, 7, 8}, .max_new_tokens = 2});
+    EXPECT_THROW(scheduler.SubmitRequests(std::move(bad_batch)), std::invalid_argument);
+    EXPECT_EQ(scheduler.WaitingSize(), 0u);
+    EXPECT_EQ(bad_batch[0].tokens, (std::vector<std::int32_t>{1, 2, 3, 4}));  // NOLINT(bugprone-use-after-move)
+
+    // Valid rvalue batch submits cleanly.
+    std::vector<RequestSpec> good_batch;
+    good_batch.push_back(RequestSpec{.request_id = "req-1", .tokens = {1, 2, 3, 4, 5}, .max_new_tokens = 2});
+    scheduler.SubmitRequests(std::move(good_batch));
+    EXPECT_EQ(scheduler.WaitingSize(), 1u);
+    EXPECT_EQ(scheduler.RequestTokenSize("req-1"), 5);
 }
 
 }  // namespace

@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -191,8 +193,18 @@ inline std::int32_t CheckedInt32(std::int64_t value, const char* message = "valu
     return static_cast<std::int32_t>(value);
 }
 
+namespace detail {
+
 template <typename T, typename Variant>
-concept IsAlternativeOf = requires(Variant v) { std::get<T>(v); };
+struct IsAlternativeOfImpl : std::false_type {};
+
+template <typename T, typename... Ts>
+struct IsAlternativeOfImpl<T, std::variant<Ts...>> : std::bool_constant<(std::same_as<T, Ts> || ...)> {};
+
+}  // namespace detail
+
+template <typename T, typename Variant>
+concept IsAlternativeOf = detail::IsAlternativeOfImpl<T, Variant>::value;
 
 template <typename T>
 concept CanExtendTokenContainer =

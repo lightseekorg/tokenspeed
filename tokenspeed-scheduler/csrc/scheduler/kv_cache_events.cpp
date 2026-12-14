@@ -40,7 +40,7 @@ constexpr std::uint8_t kHostBit = 1u << static_cast<std::size_t>(KvEventMedium::
 constexpr std::uint8_t kDiskBit = 1u << static_cast<std::size_t>(KvEventMedium::kDisk);
 constexpr std::uint8_t kLowerMediaBits = static_cast<std::uint8_t>(kHostBit | kDiskBit);
 
-std::uint8_t residentMask(const std::array<bool, kNumKvEventMedia>& resident) noexcept {
+constexpr std::uint8_t residentMask(const std::array<bool, kNumKvEventMedia>& resident) noexcept {
     std::uint8_t mask = 0;
     if (resident[static_cast<std::size_t>(KvEventMedium::kDevice)]) mask |= kDeviceBit;
     if (resident[static_cast<std::size_t>(KvEventMedium::kHost)]) mask |= kHostBit;
@@ -48,18 +48,18 @@ std::uint8_t residentMask(const std::array<bool, kNumKvEventMedia>& resident) no
     return mask;
 }
 
-void MixByte(std::uint64_t& hash, std::uint8_t byte) {
+constexpr void MixByte(std::uint64_t& hash, std::uint8_t byte) noexcept {
     hash ^= byte;
     hash *= kFnvPrime;
 }
 
-void MixUint64(std::uint64_t& hash, std::uint64_t value) {
+constexpr void MixUint64(std::uint64_t& hash, std::uint64_t value) noexcept {
     for (std::size_t i = 0; i < sizeof(value); ++i) {
         MixByte(hash, static_cast<std::uint8_t>((value >> (i * 8)) & 0xffu));
     }
 }
 
-void MixInt32(std::uint64_t& hash, std::int32_t value) {
+constexpr void MixInt32(std::uint64_t& hash, std::int32_t value) noexcept {
     const auto raw = static_cast<std::uint32_t>(value);
     for (std::size_t i = 0; i < sizeof(raw); ++i) {
         MixByte(hash, static_cast<std::uint8_t>((raw >> (i * 8)) & 0xffu));
@@ -68,7 +68,7 @@ void MixInt32(std::uint64_t& hash, std::int32_t value) {
 
 }  // namespace
 
-std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional<std::uint64_t> parent_hash) {
+std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional<std::uint64_t> parent_hash) noexcept {
     std::uint64_t hash = kFnvOffsetBasis;
     MixByte(hash, parent_hash.has_value() ? 1 : 0);
     if (parent_hash.has_value()) {

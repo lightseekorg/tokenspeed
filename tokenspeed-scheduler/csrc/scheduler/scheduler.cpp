@@ -29,6 +29,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -662,15 +663,25 @@ void Scheduler::SetCacheEventSink(std::shared_ptr<CacheEventSink> sink) {
 }
 
 void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
+    submitRequestsImpl(request_specs);
+}
+
+void Scheduler::SubmitRequests(std::vector<RequestSpec>&& request_specs) {
+    submitRequestsImpl(std::move(request_specs));
+}
+
+template <typename SpecList>
+void Scheduler::submitRequestsImpl(SpecList&& request_specs) {
     ProfileSpan profile_span{"Scheduler::SubmitRequests"};
-    std::unordered_set<std::string> request_ids;
+    std::unordered_set<std::string_view> request_ids;
     request_ids.reserve(request_specs.size());
-    std::vector<std::unique_ptr<Request>> pending_requests;
-    pending_requests.reserve(request_specs.size());
     const std::int32_t max_token_limit = CapacityModel::MaxRequestTokenLimit(config_);
     const bool awaits_bootstrap = config_.role == Role::kD ||
                                   (config_.role == Role::kP && config_.decode_allocation_policy !=
                                                                    SchedulerConfig::DecodeAllocationPolicy::kDeferred);
+    // Validate the whole batch before constructing or moving any Request so a
+    // rejected batch neither copies prompts nor mutates an rvalue caller's
+    // specs.
     for (const RequestSpec& spec : request_specs) {
         if (cache_event_sink_ && spec.admission_id == 0) {
             throw std::invalid_argument("cache events require the control plane admission identity");
@@ -711,7 +722,17 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
             throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) +
                                         " exceeds cache capacity " + std::to_string(cache_limit));
         }
-        pending_requests.push_back(std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
+    }
+
+    std::vector<std::unique_ptr<Request>> pending_requests;
+    pending_requests.reserve(request_specs.size());
+    for (auto& spec : request_specs) {
+        if constexpr (std::is_lvalue_reference_v<SpecList>) {
+            pending_requests.push_back(std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
+        } else {
+            pending_requests.push_back(
+                std::make_unique<Request>(std::move(spec), config_.prefix_granularity, awaits_bootstrap));
+        }
     }
 
     // With prefix caching, every first admission reads the prompt's page
@@ -745,10 +766,10 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
 
     submitted_requests_ = submitted_requests_ || !pending_requests.empty();
     requests_.reserve(requests_.size() + pending_requests.size());
-    for (std::size_t i = 0; i < request_specs.size(); ++i) {
-        const bool inserted = requests_by_id_.emplace(request_specs[i].request_id, pending_requests[i].get()).second;
+    for (std::unique_ptr<Request>& request : pending_requests) {
+        const bool inserted = requests_by_id_.emplace(request->Id(), request.get()).second;
         FatalCheck(inserted, "validated request id became duplicate before insertion");
-        requests_.push_back(std::move(pending_requests[i]));
+        requests_.push_back(std::move(request));
     }
 }
 

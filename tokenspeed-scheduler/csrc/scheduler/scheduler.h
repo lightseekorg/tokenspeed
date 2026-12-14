@@ -119,6 +119,12 @@ class Scheduler {
 public:
     explicit Scheduler(SchedulerConfig config);
     Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy);
+    // Members hold references to pools, requests, and a mutation sink capturing
+    // `this`, so Scheduler cannot copy or relocate.
+    Scheduler(const Scheduler&) = delete;
+    Scheduler& operator=(const Scheduler&) = delete;
+    Scheduler(Scheduler&&) = delete;
+    Scheduler& operator=(Scheduler&&) = delete;
     // Detaches the KV event sink first: members destroyed after the KV event
     // index (in-flight transfers, pending Host stores) still release holds.
     ~Scheduler();
@@ -134,6 +140,7 @@ public:
     static constexpr std::int64_t kNoProgressAbortPlans{4096};
 
     void SubmitRequests(const std::vector<RequestSpec>& request_specs);
+    void SubmitRequests(std::vector<RequestSpec>&& request_specs);
     // Install before submission. The scheduler keeps the sink alive through
     // destruction of every request and in-flight slot owner.
     void SetCacheEventSink(std::shared_ptr<CacheEventSink> sink);
@@ -437,6 +444,8 @@ public:
 
 private:
     friend struct SchedulerTestAccess;
+    template <typename SpecList>
+    void submitRequestsImpl(SpecList&& request_specs);
     bool clearCache(bool include_host);
     bool cacheIsClearable(bool include_host) const;
     bool canPrepareStorageClear(bool allow_quarantined_disk) const;

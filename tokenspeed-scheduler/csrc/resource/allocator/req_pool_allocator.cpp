@@ -26,31 +26,6 @@
 
 namespace tokenspeed {
 
-ReqPoolIndex::ReqPoolIndex(std::int32_t slot, ReqPoolAllocator* allocator) : slot_(slot), allocator_(allocator) {}
-
-ReqPoolIndex::ReqPoolIndex(ReqPoolIndex&& other) noexcept
-    : slot_(std::exchange(other.slot_, -1)), allocator_(std::exchange(other.allocator_, nullptr)) {}
-
-ReqPoolIndex& ReqPoolIndex::operator=(ReqPoolIndex&& other) noexcept {
-    if (this != &other) {
-        release();
-        slot_ = std::exchange(other.slot_, -1);
-        allocator_ = std::exchange(other.allocator_, nullptr);
-    }
-    return *this;
-}
-
-ReqPoolIndex::~ReqPoolIndex() {
-    release();
-}
-
-void ReqPoolIndex::release() noexcept {
-    if (allocator_) {
-        allocator_->deallocate(slot_);
-        allocator_ = nullptr;
-    }
-}
-
 void ReqPoolIndex::BindOwner(std::string_view request_id, std::uint64_t admission_id) {
     if (!valid() || allocator_->slot_history_[slot_ - 1].bound) {
         throw std::logic_error("request pool ownership requires a fresh allocated handle");
@@ -69,10 +44,6 @@ void ReqPoolIndex::BindOwner(std::string_view request_id, std::uint64_t admissio
     if (allocator_->event_sink_) {
         allocator_->event_sink_->OnSlotAssigned(history.ownership(slot_));
     }
-}
-
-bool ReqPoolIndex::valid() const {
-    return allocator_ != nullptr;
 }
 
 std::uint64_t ReqPoolIndex::generation() const {
@@ -119,10 +90,10 @@ ReqPoolIndex ReqPoolAllocator::Allocate() {
     return ReqPoolIndex{slot, this};
 }
 
-std::int32_t ReqPoolAllocator::Size() const {
+std::int32_t ReqPoolAllocator::Size() const noexcept {
     return size_;
 }
-std::int32_t ReqPoolAllocator::AvailableSlots() const {
+std::int32_t ReqPoolAllocator::AvailableSlots() const noexcept {
     return static_cast<std::int32_t>(free_slots_.size());
 }
 

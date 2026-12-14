@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -27,6 +28,7 @@
 #include "fsm/pd_states.h"
 #include "fsm/peer_states.h"
 #include "fsm/storage_states.h"
+#include "utils.h"
 
 // Put resources into each particular state
 namespace tokenspeed::fsm {
@@ -35,13 +37,22 @@ using State = std::variant<Bootstrapping, Submitted, Prefetching, PeerLooking, P
                            PrefillAwaitingResult, PrefillAwaitingDestination, PrefillDone, Decoding, PdTransferring,
                            Retracted, Restoring, Finishing, Finished>;
 
-inline State ToState(State state) {
-    return state;
+static_assert(std::is_nothrow_move_constructible_v<State> && std::is_nothrow_move_assignable_v<State>,
+              "fsm::State must be nothrow-movable so std::variant transitions never copy or go valueless");
+
+inline State ToState(State&& state) noexcept {
+    return std::move(state);
+}
+
+template <typename StateT>
+    requires IsAlternativeOf<std::remove_cvref_t<StateT>, State>
+inline State ToState(StateT&& state) noexcept(std::is_nothrow_constructible_v<State, StateT&&>) {
+    return State{std::forward<StateT>(state)};
 }
 
 template <typename... StateTs>
-State ToState(std::variant<StateTs...>&& state) {
-    return std::visit([](auto&& inner) -> State { return State{std::forward<decltype(inner)>(inner)}; },
+inline State ToState(std::variant<StateTs...>&& state) noexcept {
+    return std::visit([](auto&& inner) noexcept -> State { return State{std::forward<decltype(inner)>(inner)}; },
                       std::move(state));
 }
 
