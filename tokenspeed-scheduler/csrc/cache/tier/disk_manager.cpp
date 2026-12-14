@@ -1541,7 +1541,7 @@ void DiskTransferManager::StartCleaning() {
                     if (!candidate) break;
                     ++raw_steps;
                     if (last_seen_epoch && candidate->last_access_epoch != *last_seen_epoch) {
-                        last_completed_epoch = *last_seen_epoch;
+                        last_completed_epoch = last_seen_epoch;
                     }
                     last_seen_epoch = candidate->last_access_epoch;
                     const auto& index = store.Groups()[candidate->group_id].Index();
@@ -1735,7 +1735,7 @@ void DiskTransferManager::StartCleaning() {
                     if (!candidate) break;
                     ++raw_steps;
                     if (last_seen_epoch && candidate->last_access_epoch != *last_seen_epoch) {
-                        last_completed_epoch = *last_seen_epoch;
+                        last_completed_epoch = last_seen_epoch;
                     }
                     last_seen_epoch = candidate->last_access_epoch;
                     const auto& index = store.Groups()[candidate->group_id].Index();

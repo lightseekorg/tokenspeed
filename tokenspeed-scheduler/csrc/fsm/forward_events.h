@@ -324,7 +324,7 @@ struct ExtendResultEvent : InvalidTransitionHandler<ExtendResultEvent> {
         requires CanExtendTokenContainer<State>
     std::remove_cvref_t<State> operator()(State&& state) {
         state.ExtendResultTokens(result_tokens_);
-        return std::move(state);
+        return std::forward<State>(state);
     }
 
     // Only the FINAL chunk's result carries a token (an intermediate chunk
