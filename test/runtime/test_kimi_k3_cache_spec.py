@@ -257,7 +257,9 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
         ),
     )
 
-    def on(*, is_amd: bool, is_nvidia: bool = False, sharding: str | None = None) -> None:
+    def on(
+        *, is_amd: bool, is_nvidia: bool = False, sharding: str | None = None
+    ) -> None:
         """``sharding`` is the core the row_shard query selects, if any."""
         monkeypatch.setattr(
             dsa_configs,
