@@ -308,9 +308,7 @@ def _rider_rows_land_token_major(rank, size, rendezvous):
         eligible=True,
     )
     generator = torch.Generator(device=device).manual_seed(5000 + rank)
-    # (rows, head bytes, row bytes, pitch): K3.1's 8 rows of 12 x 576 FP8 heads
-    # behind 2048 FP32 scores, a 512-row call wide enough for every SM, and a
-    # pitch with no padding.
+    # (rows, head bytes, row bytes, pitch): K3.1 at 8 and 512 rows, and an unpadded pitch.
     cases = (
         (8, 8 * 8192, 6912, 128 * 576),
         (512, 512 * 8192, 6912, 128 * 576),

@@ -795,7 +795,7 @@ def select_owned_dsa_topk(
     query_group_size: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
-    rider_pitch: int | None = None,
+    rider_pitch: int | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """This rank's share of :func:`select_dsa_topk`'s selection over
     ``metadata``'s rows, as local cache slots, for rows that
