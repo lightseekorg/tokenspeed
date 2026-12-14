@@ -169,8 +169,8 @@ The result is not bit-identical to merging first: each source's values are
 rounded to BF16 before the merge instead of the merged latent. Against an
 FP64 merge and projection of the same BF16 partials (eight ranks, 8 to 2,048
 rows) the cosine is 0.999996, as merging first, and the maximum error
-0.57-0.76% of the output's maximum, against 0.47-0.66% merging first: within
-the 2^-7 bound of the gfx950 tail below.
+0.57% to 0.76% of the output's maximum, against 0.47% to 0.66% merging first:
+within the 2^-7 bound of the gfx950 tail below.
 
 ### gfx950: projection first (`create_gluon_dcp_value_tail`)
 
