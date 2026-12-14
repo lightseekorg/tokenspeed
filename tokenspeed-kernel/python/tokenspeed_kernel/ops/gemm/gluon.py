@@ -698,7 +698,7 @@ if platform.is_amd:
         priority=Priority.SPECIALIZED,
         traits={
             # Shapes with measured decode GEMM configs.
-            "n": frozenset({384}),
+            "n": frozenset({128, 384}),
             "k": frozenset({5120}),
             "has_tokens": frozenset({True}),
             "hidden_inner_stride_one": frozenset({True}),
