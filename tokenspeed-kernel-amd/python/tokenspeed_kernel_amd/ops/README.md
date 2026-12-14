@@ -5100,7 +5100,7 @@ scaled MFMAs with FP32 accumulation. Gate/up applies
 that intermediate to MXFP8 for down projection. The combine companion sums
 FP32 down outputs in route-slot order and rounds once to BF16.
 
-The provider uses a fixed 16-row, 64-column, 256-reduction tile for both
+The provider uses a fixed 16-row, 64-column, 512-reduction tile for both
 projections. The aligner pads each expert to the same 16-row granularity.
 This configuration improves all measured TP4/TP8 projection shapes without
 specializing on live batch counts. The launcher accepts explicit tile

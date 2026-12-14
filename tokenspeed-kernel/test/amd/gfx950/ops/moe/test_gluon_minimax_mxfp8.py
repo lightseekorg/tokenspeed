@@ -491,7 +491,7 @@ def test_projection_offsets_beyond_int32(large_axis):
         limit=7.0,
         block_m=16,
         block_n=64,
-        block_k=256,
+        block_k=512,
     )
     offset = expert * columns * hidden if large_axis == "expert" else token * columns
     assert offset > 1 << 31

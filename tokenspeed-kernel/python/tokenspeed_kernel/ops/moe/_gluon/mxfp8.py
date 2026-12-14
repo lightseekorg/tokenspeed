@@ -184,7 +184,7 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
         limit=w.swiglu_arg.limit,
         block_m=16,
         block_n=64,
-        block_k=256,
+        block_k=512,
     )
     iq, scales = quantize_mxfp8(intermediate, solution="triton")
     down = launch_gluon_mxfp8_precomputed_moe_apply_gfx950(
@@ -203,7 +203,7 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
         limit=w.swiglu_arg.limit,
         block_m=16,
         block_n=64,
-        block_k=256,
+        block_k=512,
     )
     return launch_gluon_mxfp8_precomputed_moe_apply_combine_gfx950(
         down, ids, routes, experts=experts
