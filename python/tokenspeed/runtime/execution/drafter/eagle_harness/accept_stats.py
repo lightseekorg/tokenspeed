@@ -1,0 +1,145 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""EAGLE-Harness acceptance curves for tuning the verify width
+(``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``, off by default; logged with the
+round stats).
+
+A verify tree lists its nodes in rank order (root first, every node after
+its ancestors), so the accepted path of a round verified at width ``W``
+also gives the accepted length the round would have had at every narrower
+width ``w``: the path's nodes in the first ``w`` slots. Per cost data batch
+size and verify width this books, over the requests of clean rounds (same
+batch as the round that drafted the tree, no prefill), the actual accepted
+length at each width ``w <= W`` next to the policy's prediction (its ranked
+scores' prefix sums, which size the verify), and the rounds' host time.
+"""
+
+from __future__ import annotations
+
+import time
+
+import torch
+
+__all__ = ["AcceptStats"]
+
+
+class AcceptStats:
+    """Actual and predicted accepted lengths per verify width.
+
+    ``draft`` (inside the decode graph) copies the verify's accepted paths
+    into :attr:`path`; the host books them at the next round's start.
+
+    Args:
+        window: The verify window (widest verify, slots per request).
+        cost_batch_size: Live batch size -> cost data batch size.
+        max_bs: The largest batch.
+        device: The accepted paths' device.
+    """
+
+    def __init__(
+        self, window: int, cost_batch_size, max_bs: int, device: torch.device
+    ) -> None:
+        self.window = window
+        self.path = torch.full((max_bs, window), -1, dtype=torch.int32, device=device)
+        self.cost_batch_size = cost_batch_size
+        self.device = device
+        # (cost batch size, verify width) -> float64 [3, window]:
+        # actual sums, predicted sums, [requests, flat rounds, ...] in row 2.
+        self._sums: dict[tuple[int, int], torch.Tensor] = {}
+        # (cost batch size, verify width) -> [rounds, host seconds].
+        self._times: dict[tuple[int, int], list[float]] = {}
+        self._widths = torch.arange(1, window + 1, device=device)
+        self._tree_bs: int | None = None
+        self._verify_width: int | None = None
+        self._last: tuple[float, int, int | None] | None = None
+
+    def open_round(self, bs: int, extends: bool) -> None:
+        """At a round's start (the tree it drafts is verified by the next
+        forward); books the last round's host time at its verify width."""
+        now = time.perf_counter()
+        last, self._last = self._last, (now, bs, None if extends else bs)
+        if last is not None and last[2] == bs and not extends:
+            width = self._verify_width
+            if width is not None:
+                key = (self.cost_batch_size[bs], width)
+                t = self._times.setdefault(key, [0, 0.0])
+                t[0] += 1
+                t[1] += now - last[0]
+        self._tree_bs = None if extends else bs
+
+    def verify_width(self, width: int) -> None:
+        """The width the pending tree is verified at."""
+        self._verify_width = width
+
+    def accepted(
+        self, bs: int, num_extends: int, ranked: torch.Tensor, flat: torch.Tensor
+    ) -> None:
+        """Book the verified round of ``bs`` requests whose accepted paths
+        :attr:`path` holds (flat indices, -1 past the path), before the next
+        round opens: ``ranked`` the policy's published prefix sums of the
+        tree's ranked scores, ``flat`` its flat flag."""
+        width = self._verify_width
+        if num_extends > 0 or width is None or self._tree_bs != bs or bs <= 0:
+            return
+        n = self.window
+        key = (self.cost_batch_size[bs], width)
+        sums = self._sums.get(key)
+        if sums is None:
+            sums = self._sums[key] = torch.zeros(
+                (3, n), dtype=torch.float64, device=self.device
+            )
+        path = self.path[:bs]
+        valid = path >= 0
+        slots = torch.where(valid, path % n, n)
+        # Accepted length at width w: the path's slots below w (root included).
+        actual = (slots[:, :, None] < self._widths[None, None, :]).sum(dim=(0, 1))
+        keep = (flat.reshape(()) == 0).to(torch.float64)
+        sums[0].add_(actual.to(torch.float64) * keep)
+        sums[1].add_(ranked[:n].to(torch.float64) * (bs * keep))
+        sums[2, 0].add_(bs * keep)
+        sums[2, 1].add_(1 - keep)
+
+    def summary(self) -> str:
+        """Per ``bs<B> w<W>``: rounds, mean round ms, and at widths 4, 8 and
+        16 (up to W) the actual / predicted accepted length per request."""
+        parts = []
+        for key in sorted(set(self._sums) | set(self._times)):
+            bucket, width = key
+            rounds, seconds = self._times.get(key, [0, 0.0])
+            text = f"bs{bucket} w{width} {rounds}r"
+            if rounds:
+                text += f" {1000 * seconds / rounds:.2f}ms"
+            sums = self._sums.get(key)
+            if sums is not None:
+                s = sums.cpu()
+                requests = float(s[2, 0])
+                if requests > 0:
+                    curve = " ".join(
+                        f"{w}:{float(s[0, w - 1]) / requests:.3f}/"
+                        f"{float(s[1, w - 1]) / requests:.3f}"
+                        for w in (1, 2, 4, 8, 16)
+                        if w <= width
+                    )
+                    text += f" {int(requests)}q [{curve}]"
+                if float(s[2, 1]) > 0:
+                    text += f" flat {int(s[2, 1])}"
+            parts.append(text)
+        return " | ".join(parts)

@@ -57,6 +57,9 @@ from tokenspeed_kernel.ops.attention.tree import (
     tree_decode_query_dtype,
     tree_window_attention,
 )
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_device_chain_available,
+)
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     check_chain_measure_shape,
@@ -73,6 +76,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     draft_widths,
+    verify_graph_width,
     verify_widths,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
@@ -122,8 +126,9 @@ def attention_samples(
     kernel serves the cache (``mha`` on gfx950), serving and this timing run
     it instead: one pass over the prefix and the window.
 
-    Serving forwards all ``rows`` whatever the round's width, so one timing
-    per context stands for every swept width.
+    Each sample stands for every width in ``widths``: the caller times each
+    verify graph's rows once (``verify_graph_width``: serving forwards a
+    round's width at the narrowest captured width holding it).
 
     Returns:
         A sample per (context, width): microseconds over ``repeat`` layers.
@@ -363,13 +368,25 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     repeat = 8 if args.fast else 16
     if args.context_stop >= 16384:
         repeat = max(repeat // 2, 1)
-    for kind, widths, rows, window, shape, sliding in (
-        ("llm", verifies, args.num_draft_tokens, args.num_draft_tokens,
-         (heads, kv_heads, head_dim), 0),
+    # A verify width forwards the rows of the narrowest verify graph holding it.
+    full_only = ci == "chain_intensity" or eagle_harness_device_chain_available()
+    verify_rows: dict[int, list[int]] = {}
+    for w in verifies:
+        rows = verify_graph_width(
+            batch_size, w, args.num_draft_tokens, full_only=full_only
+        )
+        verify_rows.setdefault(rows, []).append(w)
+    timings = [
+        ("llm", widths, rows, args.num_draft_tokens, (heads, kv_heads, head_dim), 0)
+        for rows, widths in sorted(verify_rows.items())
+    ]
+    timings.append(
         ("slm", drafts, args.topk, (args.num_steps - 1) * args.topk,
-         (d_heads, d_kv_heads, d_head_dim), d_window),
-    ):  # fmt: skip
-        records = attention_samples(
+         (d_heads, d_kv_heads, d_head_dim), d_window)
+    )  # fmt: skip
+    records = []
+    for kind, widths, rows, window, shape, sliding in timings:
+        records += attention_samples(
             attention_backend=args.attention_backend,
             kv_cache_dtype=_KV_CACHE_DTYPES[args.kv_cache_dtype], batch_size=batch_size, rows=rows, window=window,
             num_q_heads=shape[0] // tp, num_kv_heads=max(1, shape[1] // tp),
@@ -377,7 +394,7 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
             context_stop=args.context_stop, fast=args.fast, repeat=repeat,
             widths=widths, category=f"cache_{kind}",
         )  # fmt: skip
-        save_records(test, records)
+    save_records(test, records)
     rates = []
     for kind, widths, max_q, layers, window_layers, sliding in (
         ("slm", drafts, args.topk, 1, 1 if d_window else 0, d_window),
