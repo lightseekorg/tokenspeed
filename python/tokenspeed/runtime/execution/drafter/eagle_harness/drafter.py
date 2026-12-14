@@ -1057,7 +1057,10 @@ class EagleHarness(Eagle4):
             if isinstance(self.policy, DevicePolicy):
                 # The finalize below is captured without a warm-up round.
                 self.policy.warm_up_verify_publish()
-            # The warm-ups left no round's verify_num in the mirror.
+            # The mirror may still hold the last served round's verify_num
+            # (the warm-up stores nothing): forgetting every slot keeps it
+            # unread until _open_round names new slots and the policy's round
+            # count moves past its tag.
             self._forget_round_slots(None)
             for sampled in samples:
                 graph = torch.cuda.CUDAGraph(keep_graph=chain is not None)
@@ -1077,7 +1080,9 @@ class EagleHarness(Eagle4):
 
     @override
     def release_round_graphs(self) -> None:
-        # A recapture follows, which resets the mirror.
+        # A recapture follows; the mirror keeps the last round's verify_num,
+        # unread until _open_round names new slots and the policy's round
+        # count moves past its tag.
         self._forget_round_slots(None)
         if self._chain is not None:
             self._chain.release()
