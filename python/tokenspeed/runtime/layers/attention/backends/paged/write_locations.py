@@ -203,7 +203,7 @@ def _extend_locs_kernel(
         pos = prefix + offs
         page_idx = pos // page_size
         overflow = page_idx >= max_num_pages
-        page_idx = tl.minimum(page_idx, max_num_pages - 1)
+        page_idx = tl.where(overflow, 0, page_idx)
         page = tl.load(
             tables_ptr + g * stride_g + req * stride_b + page_idx,
             mask=mask,
@@ -309,9 +309,11 @@ def _gather_slots(
     """Torch reference of the slot rule for one group's
     ``[max_bs, max_num_pages]`` table."""
     max_num_pages = table.shape[1]
+    if max_num_pages == 0:
+        return torch.zeros(pos.shape, dtype=torch.int64, device=pos.device)
     page_idx = pos // page_size
     overflow = page_idx >= max_num_pages
-    page = table[req, page_idx.clamp_max(max_num_pages - 1)].to(torch.int64)
+    page = table[req, page_idx.masked_fill(overflow, 0)].to(torch.int64)
     loc = page * page_size + pos % page_size
     return torch.where(overflow | (page <= 0), torch.zeros_like(loc), loc)
 
@@ -492,24 +494,9 @@ def extend_write_locations(
         raise ValueError("write locations require an int64 destination")
     if total_tokens == 0 or tables.shape[0] == 0 or bs == 0:
         return out
-    cu_extend = torch.zeros(bs + 1, dtype=torch.int32, device=tables.device)
-    torch.cumsum(extend_seq_lens, dim=0, out=cu_extend[1:])
-    if tables.is_cuda:
-        _extend_locs_kernel[(tables.shape[0], bs)](
-            tables,
-            page_sizes,
-            extend_prefix_lens,
-            extend_seq_lens,
-            cu_extend,
-            out,
-            tables.stride(0),
-            tables.stride(1),
-            tables.shape[2],
-            out.stride(0),
-            BLOCK=128,
-        )
-        return out
     if tables.device.type == "npu":
+        cu_extend = torch.zeros(bs + 1, dtype=torch.int32, device=tables.device)
+        torch.cumsum(extend_seq_lens, dim=0, out=cu_extend[1:])
         num_groups = tables.shape[0]
         npu_cores = _npu_vector_core_count(tables.device.index or 0)
         tiles = max(
@@ -533,6 +520,27 @@ def extend_write_locations(
             BLOCK=256,
         )
         return out
+    if tables.shape[2] == 0:
+        # No column can be used as a safe load address.
+        out[:, :total_tokens].zero_()
+        return out
+    cu_extend = torch.zeros(bs + 1, dtype=torch.int32, device=tables.device)
+    torch.cumsum(extend_seq_lens, dim=0, out=cu_extend[1:])
+    if tables.is_cuda:
+        _extend_locs_kernel[(tables.shape[0], bs)](
+            tables,
+            page_sizes,
+            extend_prefix_lens,
+            extend_seq_lens,
+            cu_extend,
+            out,
+            tables.stride(0),
+            tables.stride(1),
+            tables.shape[2],
+            out.stride(0),
+            BLOCK=128,
+        )
+        return out
     _validate_cpu_page_sizes(page_sizes_cpu, tables.shape[0])
     lens = extend_seq_lens.to(torch.int64)
     req = torch.arange(bs, device=tables.device).repeat_interleave(lens)
@@ -542,5 +550,5 @@ def extend_write_locations(
     )
     for g in range(tables.shape[0]):
         page_size = int(page_sizes[g]) if page_sizes_cpu is None else page_sizes_cpu[g]
-        out[g] = _gather_slots(tables[g], req, pos, page_size)
+        out[g, :total_tokens] = _gather_slots(tables[g], req, pos, page_size)
     return out
