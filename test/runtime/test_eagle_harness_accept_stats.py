@@ -20,9 +20,16 @@
 
 """EAGLE-Harness acceptance curves (CPU)."""
 
-import torch
+import os
+import sys
 
-from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import torch  # noqa: E402
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (  # noqa: E402
     AcceptStats,
 )
 
