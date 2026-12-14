@@ -433,10 +433,11 @@ std::vector<CacheKey> CacheStore::KeysForGroup(std::span<const std::string> cont
     std::vector<CacheKey> keys;
     keys.reserve(content_hashes.size() * static_cast<std::size_t>(blocks_per_boundary));
     for (const std::string& content_hash : content_hashes) {
+        const ContentHash parsed_hash{content_hash};
         for (std::int32_t offset = 0; offset < blocks_per_boundary; ++offset) {
             keys.push_back(CacheKey{
                 .group_id = group_id,
-                .content_hash = ContentHash{content_hash},
+                .content_hash = parsed_hash,
                 .page_offset = offset,
             });
         }
