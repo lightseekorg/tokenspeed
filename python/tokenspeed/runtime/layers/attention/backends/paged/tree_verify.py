@@ -107,8 +107,6 @@ class TreeVerifyInputs:
         nodes, request-major."""
         if self._narrow(bs, rows):
             return self.narrow_mask[: bs * rows]
-        if rows != self.num_nodes and bs == 1:
-            return self.mask[:rows]
         return self.mask[: bs * rows]
 
     def row_ancestors(self, bs: int, rows: int) -> torch.Tensor:

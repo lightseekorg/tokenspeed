@@ -1507,6 +1507,12 @@ def test_a_narrower_verify_of_a_batch_pads_each_requests_rows() -> None:
         full = full.view(bs, NODES, *row.shape[1:])
         assert torch.equal(full[:, :width], row.view(bs, width, *row.shape[1:]))
         assert not full[:, width:].any()
+    with pytest.raises(ValueError, match="do not split"):
+        pad_verify_rows(
+            LogitsProcessorOutput(next_token_logits=logits),
+            bs * NODES + 1,
+            num_requests=bs,
+        )
 
 
 @needs_host_chain
