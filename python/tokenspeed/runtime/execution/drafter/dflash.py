@@ -2293,8 +2293,8 @@ class DFlash(BaseDrafter):
         local_next_tokens: torch.Tensor | None = None,
     ) -> bool:
         if (
-            self.device.type != "npu"
-            or self._dist_argmax_state is not None
+            getattr(getattr(self, "device", None), "type", None) != "npu"
+            or getattr(self, "_dist_argmax_state", None) is not None
             or not hasattr(self.lm_head, "weight")
             or not hasattr(self.lm_head, "shard_indices")
             or not has_draft_local_argmax_pack()
@@ -2358,10 +2358,11 @@ class DFlash(BaseDrafter):
             target_next = next_tokens
             target_ids = block_ids
             packed_view = gathered_packed.view(tp_size, chunk_len)
-        publish_indices = self._publish_state_req_indices
+        publish_indices = getattr(self, "_publish_state_req_indices", None)
+        runtime_states = getattr(self, "runtime_states", None)
         can_publish = (
             publish_indices is not None
-            and self.runtime_states is not None
+            and runtime_states is not None
             and int(publish_indices.shape[0]) == int(target_next.shape[0])
         )
         draft_reduce_and_publish_npu(
@@ -2370,10 +2371,10 @@ class DFlash(BaseDrafter):
             target_next,
             indices=publish_indices if can_publish else None,
             future_input_map=(
-                self.runtime_states.future_input_map if can_publish else None
+                runtime_states.future_input_map if can_publish else None
             ),
             spec_candidates_ready=(
-                self.runtime_states.spec_candidates_ready if can_publish else None
+                runtime_states.spec_candidates_ready if can_publish else None
             ),
         )
         if can_publish:
@@ -2399,9 +2400,10 @@ class DFlash(BaseDrafter):
             )
             bs = int(draft_hidden.shape[0])
             num_steps = int(draft_hidden.shape[1]) - 1
+            device = getattr(self, "device", None)
             if (
                 projected is None
-                and self.device.type == "npu"
+                and getattr(device, "type", None) == "npu"
                 and bs > 0
                 and num_steps > 0
                 and getattr(
@@ -2449,20 +2451,22 @@ class DFlash(BaseDrafter):
                     )
             else:
                 target_next = next_tokens
+            publish_indices = getattr(self, "_publish_state_req_indices", None)
+            runtime_states = getattr(self, "runtime_states", None)
             if (
-                self._publish_state_req_indices is not None
-                and self.runtime_states is not None
+                publish_indices is not None
+                and runtime_states is not None
                 and int(target_next.shape[0]) > 0
-                and int(self._publish_state_req_indices.shape[0]) == int(target_next.shape[0])
-                and self.device.type == "npu"
+                and int(publish_indices.shape[0]) == int(target_next.shape[0])
+                and getattr(device, "type", None) == "npu"
                 and getattr(
                     _npu_dflash_ops, "has_write_spec_candidates_drafted_npu", lambda: False
                 )()
             ):
                 _npu_dflash_ops.write_spec_candidates_drafted_npu(
-                    self.runtime_states.future_input_map,
-                    self.runtime_states.spec_candidates_ready,
-                    self._publish_state_req_indices,
+                    runtime_states.future_input_map,
+                    runtime_states.spec_candidates_ready,
+                    publish_indices,
                     target_next,
                 )
                 self._published_in_draft = True
@@ -2475,9 +2479,11 @@ class DFlash(BaseDrafter):
             block_ids=block_ids,
             block_logits=block_logits,
         )
-        if not self._published_in_draft and not (
-            self.device.type == "npu"
+        device = getattr(self, "device", None)
+        if not getattr(self, "_published_in_draft", False) and not (
+            getattr(device, "type", None) == "npu"
             and draft_hidden.shape[0] > 0
+            and hasattr(self.draft_sampler, "_shard_ranks")
             and self.draft_sampler._shard_ranks is None
             and has_mega_draft_sample_q()
         ):
@@ -2509,18 +2515,21 @@ class DFlash(BaseDrafter):
                 require_full_vocab=True,
             )
             block_logits = logits.view(num_steps, bs, logits.shape[-1])
+        device = getattr(self, "device", None)
         if (
-            self.device.type == "npu"
+            getattr(device, "type", None) == "npu"
             and bs > 0
+            and hasattr(sampler, "_shard_ranks")
             and sampler._shard_ranks is None
             and has_mega_draft_sample_q()
-            and sampler._state_write_req_pool_indices_buf is not None
+            and getattr(sampler, "_state_write_req_pool_indices_buf", None) is not None
         ):
-            publish_indices = self._publish_state_req_indices
+            publish_indices = getattr(self, "_publish_state_req_indices", None)
+            runtime_states = getattr(self, "runtime_states", None)
             can_publish = (
                 publish_indices is not None
                 and block_ids is not None
-                and self.runtime_states is not None
+                and runtime_states is not None
                 and int(publish_indices.shape[0]) == bs
             )
             write_slots = (
@@ -2541,10 +2550,10 @@ class DFlash(BaseDrafter):
                 round_offsets=sampler._round_offsets,
                 block_anchor_ids=block_ids,
                 future_input_map=(
-                    self.runtime_states.future_input_map if can_publish else None
+                    runtime_states.future_input_map if can_publish else None
                 ),
                 spec_candidates_ready=(
-                    self.runtime_states.spec_candidates_ready if can_publish else None
+                    runtime_states.spec_candidates_ready if can_publish else None
                 ),
                 inverse_vocab_map=sampler._inverse_vocab_map,
                 step=0,

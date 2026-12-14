@@ -768,3 +768,37 @@ def test_dflash_run_extend_clears_mega_post_verify_state(monkeypatch):
         for call in ast.walk(rs_fn)
     )
     _ = dflash_mod
+
+
+def test_dflash_sample_block_with_minimal_greedy_proposal_stub():
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    class GreedyProposal:
+        def propose(self, logits, *, step, out=None):
+            winners = logits.argmax(-1)
+            if out is not None:
+                out.copy_(winners.transpose(0, 1))
+                return out
+            return winners
+
+    draft = object.__new__(DFlash)
+    draft.draft_sampler = GreedyProposal()
+    draft.hidden_size = 2
+    draft.spec_num_tokens = 4
+    draft.lm_head = torch.nn.Linear(2, 4, bias=False)
+    with torch.no_grad():
+        draft.lm_head.weight.copy_(torch.tensor([[1, 1], [0, 0], [0, 0], [0, 0]]))
+    draft.logits_processor = SimpleNamespace(
+        _get_logits=lambda rows, lm_head, metadata, **kwargs: lm_head(rows)
+    )
+
+    hidden = torch.ones(2, 4, 2)
+    ids = torch.tensor([[2, 0, 0, 0], [3, 0, 0, 0]])
+    tokens = torch.empty_like(ids)
+    draft._sample_block(hidden, ids, tokens)
+    assert torch.equal(tokens, ids)
+
+    winners = torch.tensor([[1, 2], [2, 3], [3, 1]])
+    logits = torch.nn.functional.one_hot(winners, num_classes=4).float()
+    draft._sample_block(hidden, ids, tokens, block_logits=logits)
+    assert torch.equal(tokens, torch.cat((ids[:, :1], winners.T), dim=1))

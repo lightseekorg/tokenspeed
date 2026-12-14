@@ -118,6 +118,7 @@ from tokenspeed.runtime.execution.types import (
     RequestHistorySeeds,
     StopCriteria,
 )
+from tokenspeed.runtime.execution.workspace import workspace_pool
 from tokenspeed.runtime.sampling.backends.ascend_full import AscendFullSamplingBackend
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.grammar.capturable_grammar import (
