@@ -29,9 +29,13 @@ round time: ``AL(W) / t(W, L)``, where
   first ``W`` ranked nodes: the acceptance curves
   ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` logs (exact counterfactuals:
   a tree lists its nodes in rank order);
-* ``t(W, L)`` is the round's host time logged with the curves at the
-  calibration's width, plus the target's verify cost difference (measure_run's
-  cost data) from that width at the calibration's context to ``W`` at ``L``.
+* ``t(W, L)`` is the round's host time logged with the curves at width
+  ``R`` (``W`` itself when well measured, else the widest well-measured
+  width), plus the target's verify cost difference (measure_run's cost
+  data) ``cost(W, L) - cost(R, 0)``. The reference is taken at the first
+  context interval (a logged round's context is unknown), so an estimate
+  carries the offset ``cost(R, L_calib) - cost(R, 0)`` of a calibration at
+  mean context ``L_calib``.
 
 Calibrate, then build::
 
@@ -144,8 +148,8 @@ def _interp(points: dict[int, float], w: int) -> float | None:
 
 
 def _cost_context(cost_data: dict[int, BatchCost]) -> int:
-    """The longest mean cached length the cost data tells apart: interval
-    ``n - 1`` of ``n`` starts at ``n * step``."""
+    """The start of the last interval the cost data tells apart: interval
+    ``n - 1`` of ``n`` starts at ``n * step`` (and holds longer contexts)."""
     return max(len(c.intervals) * c.cache_length_step for c in cost_data.values())
 
 
@@ -159,10 +163,10 @@ def build_w_table(
     min_rounds: int = MIN_ROUNDS,
 ) -> tuple[WTable, dict[int, list[dict[int, tuple[float, float, float]]]]]:
     """Per batch size with cost data and acceptance curves and per context
-    bucket of ``step`` tokens up to ``max_context`` (0: as far as the cost
-    data tells apart): the verify graph width (of those the cost data
-    measured) with the most accepted tokens per round time (module
-    docstring).
+    bucket of ``step`` tokens up to the one holding ``max_context`` (0: the
+    cost data's last interval start, so every interval is scored): the verify
+    graph width (of those the cost data measured) with the most accepted
+    tokens per round time (module docstring).
 
     The curve is the widest well-measured verify's (``min_rounds``), with
     widths past it from wider verifies; a round at width ``W`` takes the
@@ -178,7 +182,8 @@ def build_w_table(
             curve.
     """
     max_context = max_context or _cost_context(cost_data)
-    buckets = max(1, -(-max_context // step))
+    # The last bucket holds max_context (and, read past the table, longer).
+    buckets = max_context // step + 1
     rows, report = [], {}
     for bs in sorted(accept):
         cost = cost_data.get(bs)
@@ -296,7 +301,8 @@ def main(argv: list[str] | None = None) -> None:
         "--max-context",
         type=int,
         default=0,
-        help="the last bucket's start (default: as far as the cost data measured)",
+        help="a context the last bucket holds (default: the cost data's last "
+        "interval start)",
     )
     b.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
     a = ap.parse_args(argv)
