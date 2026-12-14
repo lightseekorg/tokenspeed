@@ -5496,8 +5496,9 @@ class ServerArgs:
             default=ServerArgs.linear_attn_history_capacity,
             help="FP32 decode records per execution slot and GDN or KDA layer, "
             "including the full verify window. Supported KDA targets and GDN "
-            f"speculative verify default to {DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY}; "
-            "GDN ordinary decode (verify width 1) retains history only when set.",
+            "verify windows wider than one token default to "
+            f"{DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY}; GDN at verify width 1 "
+            "retains history only when set.",
         )
         legacy_history_args = parser.add_argument_group(
             "Deprecated linear-attention capacity options"

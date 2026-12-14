@@ -47,8 +47,8 @@ logger = logging.getLogger(__name__)
 @cache
 def _log_width1_history_skip_once() -> None:
     logger.info(
-        "GDN retained history is not auto-enabled for a verify width of 1 "
-        "(ordinary decode); set --linear-attn-history-capacity to opt in"
+        "GDN retained history is not auto-enabled for a verify width of 1; "
+        "set --linear-attn-history-capacity to opt in"
     )
 
 
@@ -102,9 +102,10 @@ class QwenGDNRecipe(CacheRecipe):
         and fits in the default capacity; returns ``None`` for unsupported
         recipes, non-CUDA devices, disabled ReplaySSM, single-round deferred
         mode (``--enable-deferred-gdn-state``), prefill-only disaggregation,
-        ordinary decode (verify width 1, where no candidates are replayed),
-        verify widths wider than the default, or unsupported kernel/runtime modes
-        (draft tree, decode monokernel, pipeline parallelism > 1, or
+        verify width 1 (ordinary decode or MTP with
+        ``--speculative-num-steps 0``, where no candidates are replayed),
+        verify widths wider than the default, or unsupported kernel/runtime
+        modes (draft tree, decode monokernel, pipeline parallelism > 1, or
         unsupported dtypes).
 
         When ``configured`` is an explicit integer, returns ``None`` for
@@ -162,8 +163,9 @@ class QwenGDNRecipe(CacheRecipe):
                 self.attn_config.dtype, state_dtype=state_dtype, verify_width=width
             ):
                 if configured is None and width == 1:
-                    # Ordinary decode never replays rejected candidates, so
-                    # the per-step ring upkeep is pure overhead there.
+                    # A verify width of 1 (ordinary decode, or MTP with
+                    # --speculative-num-steps 0) never replays rejected
+                    # candidates, so the per-step ring upkeep is pure overhead.
                     _log_width1_history_skip_once()
                     return None
                 capacity = (
