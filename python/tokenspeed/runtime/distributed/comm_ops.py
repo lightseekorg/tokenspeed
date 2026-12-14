@@ -1005,24 +1005,27 @@ def all_gather_float_words_single(
 
 
 def all_gather_float_words_rider(
-    output: torch.Tensor,
-    rows_out: torch.Tensor,
     input: torch.Tensor,
     group: Group,
+    *,
+    rows: int,
     row_bytes: int,
+    pitch: int,
     backend: CommBackend | None = None,
-) -> bool:
+) -> tuple[torch.Tensor, torch.Tensor] | None:
     """:func:`all_gather_float_words_single` of a head plus rows, the rows token-major.
 
-    Each rank's ``input`` is a head of words, then rows of ``row_bytes``. The
-    heads land in ``output`` in rank order; row ``t`` of rank ``r`` at
-    ``rows_out[t, r * row_bytes :]``, the rest of ``rows_out`` zero. False where
-    the backend does not, leaving both for the caller's gather.
+    Each rank's ``input`` is a head of words, then ``rows`` rows of
+    ``row_bytes``. Returns the heads as uint8 ``[ranks, head bytes]`` in rank
+    order, and uint8 ``[rows, pitch]`` with row ``t`` of rank ``r`` at
+    ``[t, r * row_bytes :]`` and zeros after. None where the backend does not
+    serve these sizes, which every rank decides alike; nothing is allocated
+    then, and the caller gathers.
     """
     if backend is None:
         backend = get_global_backend()
     return backend.all_gather_float_words_rider(
-        output, rows_out, input, group, row_bytes
+        input, group, rows=rows, row_bytes=row_bytes, pitch=pitch
     )
 
 

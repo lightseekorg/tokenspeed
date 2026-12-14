@@ -960,26 +960,34 @@ class AutoBackend(CommBackend):
 
     def all_gather_float_words_rider(
         self,
-        output: torch.Tensor,
-        rows_out: torch.Tensor,
         input: torch.Tensor,
         group: Group,
+        *,
+        rows: int,
         row_bytes: int,
-    ) -> bool:
+        pitch: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         state = self._small_exchanges.get(group)
-        # Only the size decides, which every rank of a call shares.
-        if state is None or not state.serves(
-            input.numel() * input.element_size(), floats=True
+        payload = input.numel() * input.element_size()
+        # Only the sizes decide, which every rank of a call shares.
+        if state is None or not state.serves_rider(
+            payload, rows=rows, row_bytes=row_bytes, pitch_bytes=pitch
         ):
-            return False
+            return None
         from tokenspeed_kernel.ops.communication.cute_dsl import (
             cute_dsl_ll_all_gather_floats_rider,
         )
 
-        cute_dsl_ll_all_gather_floats_rider(
-            state, _aligned(input), output, rows_out, row_bytes
+        heads = torch.empty(
+            (len(group), payload - rows * row_bytes),
+            dtype=torch.uint8,
+            device=input.device,
         )
-        return True
+        rows_out = torch.empty((rows, pitch), dtype=torch.uint8, device=input.device)
+        cute_dsl_ll_all_gather_floats_rider(
+            state, _aligned(input), heads, rows_out, row_bytes
+        )
+        return heads, rows_out
 
     def _small_exchange(
         self, output: torch.Tensor, input: torch.Tensor, group: Group, gather: bool

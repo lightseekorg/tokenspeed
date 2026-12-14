@@ -423,7 +423,7 @@ class RiderGather:
                 i = i + stride
         mine = peers[rank]
         parity_row = parity * self.ranks
-        # 32-bit indices: a call moves at most 2**31 units, and 64-bit divides dominate the loop.
+        # 32-bit (64-bit divides dominate): calls move < 2**31 units; serves_rider bounds the zeroing.
         rows = (units - lead) // row_units
         width = pitch - Int32(self.ranks) * row_units
         k = Int32(block) * THREADS + Int32(tid)
@@ -446,7 +446,7 @@ class RiderGather:
         k = Int32(block) * THREADS + Int32(tid)
         while k < rows * width:
             t = k // width
-            _store_zero_unit(rows_out + (Int64(t) * Int64(pitch) + Int64(Int32(self.ranks) * row_units + k - t * width)) * UNIT)  # fmt: skip
+            _store_zero_unit(rows_out + (Int64(t) * Int64(pitch) + Int64(Int32(self.ranks) * row_units + (k - t * width))) * UNIT)  # fmt: skip
             k = k + step
         cute.arch.sync_threads()
         if tid == 0:
@@ -601,6 +601,28 @@ class LLExchangeState:
         """
         cap = self.float_cap_bytes if floats else self.cap_bytes
         return 0 < payload_bytes <= cap and payload_bytes % UNIT == 0
+
+    def serves_rider(
+        self, payload_bytes: int, *, rows: int, row_bytes: int, pitch_bytes: int
+    ) -> bool:
+        """Whether :meth:`launch_rider` serves a float gather of ``payload_bytes``
+        whose last ``rows`` rows of ``row_bytes`` land token-major in a
+        ``[rows, pitch_bytes]`` matrix. Sizes only, so every rank of a call
+        decides alike."""
+        lead = payload_bytes - rows * row_bytes
+        # The zeroing loop's 32-bit index covers rows * pitch units plus one grid stride.
+        stride = max(self.sms, MAX_CTAS) * THREADS
+        return (
+            self.serves(payload_bytes, floats=True)
+            and rows > 0
+            and row_bytes > 0
+            and row_bytes % UNIT == 0
+            and lead >= 0
+            and lead % UNIT == 0
+            and pitch_bytes % UNIT == 0
+            and pitch_bytes >= self.ranks * row_bytes
+            and rows * (pitch_bytes // UNIT) + stride < 2**31
+        )
 
     def launch_rider(
         self,

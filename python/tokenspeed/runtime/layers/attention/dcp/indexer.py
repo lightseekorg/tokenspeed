@@ -1024,16 +1024,11 @@ def _gather_owned_payload(
     rows token-major ``[rows, rider_pitch]`` where the gather lands them
     there, else ``[ranks, rows, width]``; None without a rider."""
     if rider is not None and rider_pitch is not None:
-        heads = torch.empty(
-            (len(group), head_bytes), device=send.device, dtype=torch.uint8
+        landed = all_gather_float_words_rider(
+            send, group, rows=rows, row_bytes=rider.shape[1], pitch=rider_pitch
         )
-        token_major = torch.empty(
-            (rows, rider_pitch), device=send.device, dtype=torch.uint8
-        )
-        if all_gather_float_words_rider(
-            heads, token_major, send, group, rider.shape[1]
-        ):
-            return heads, token_major
+        if landed is not None:
+            return landed
     gathered = torch.empty(
         (len(group), send.numel()), device=send.device, dtype=torch.uint8
     )

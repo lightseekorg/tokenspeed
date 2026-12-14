@@ -189,21 +189,23 @@ class CommBackend(ABC):
 
     def all_gather_float_words_rider(
         self,
-        output: torch.Tensor,
-        rows_out: torch.Tensor,
         input: torch.Tensor,
         group: Group,
+        *,
+        rows: int,
         row_bytes: int,
-    ) -> bool:
-        """Gather float words whose trailing rows land token-major, or return False.
+        pitch: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Gather float words whose trailing rows land token-major, or return None.
 
-        Each rank's ``input`` is a head of words, then rows of ``row_bytes``.
-        The heads land in ``output`` in rank order; row ``t`` of rank ``r`` at
-        ``rows_out[t, r * row_bytes :]``, and the bytes of ``rows_out`` past the
-        ranks' rows are zero. False leaves both untouched for the caller's
-        gather.
+        Each rank's ``input`` is a head of words, then ``rows`` rows of
+        ``row_bytes``. Returns uint8 ``[ranks, head bytes]`` holding the heads in
+        rank order, and uint8 ``[rows, pitch]`` holding row ``t`` of rank ``r``
+        at ``[t, r * row_bytes :]`` and zeros past the ranks' rows. None, decided
+        from the sizes alone so every rank agrees, leaves the gather to the
+        caller and allocates nothing.
         """
-        return False
+        return None
 
     def try_shard_exchange(
         self, tensor: torch.Tensor, group: Group, inverse: bool

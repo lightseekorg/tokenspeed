@@ -453,30 +453,35 @@ def _worker(
                 torch.testing.assert_close(ridden_counts, counts, rtol=0, atol=0)
                 assert torch.equal(gathered, gathered_riders(rider))
 
-                # Asked for a padded token-major matrix, the rider lands there where the gather can.
-                pitch = degree * rider.shape[1] + 16
-                pitched, pitched_counts, token_major = select_owned_dsa_topk(
-                    query,
-                    weights,
-                    plane,
-                    metadata=metadata,
-                    q_scales=scales,
-                    rider=rider,
-                    rider_ready=None,
-                    rider_pitch=pitch,
-                    out=torch.empty_like(out),
-                    lens_out=torch.empty_like(lens_out),
-                    **kwargs,
-                )
-                _assert_same_rows(pitched, expected)
-                torch.testing.assert_close(pitched_counts, counts, rtol=0, atol=0)
+                # The rider lands token-major where the gather serves the pitch, else rank-major (part units).
                 riders = gathered_riders(rider)
-                if token_major.dim() == 3:
-                    assert torch.equal(token_major, riders)
-                else:
-                    want = torch.zeros_like(token_major)
-                    want[:, : pitch - 16] = riders.transpose(0, 1).reshape(rows, -1)
-                    assert torch.equal(token_major, want)
+                for pitch in (
+                    degree * rider.shape[1] + 16,
+                    degree * rider.shape[1] + 4,
+                ):
+                    pitched, pitched_counts, token_major = select_owned_dsa_topk(
+                        query,
+                        weights,
+                        plane,
+                        metadata=metadata,
+                        q_scales=scales,
+                        rider=rider,
+                        rider_ready=None,
+                        rider_pitch=pitch,
+                        out=torch.empty_like(out),
+                        lens_out=torch.empty_like(lens_out),
+                        **kwargs,
+                    )
+                    _assert_same_rows(pitched, expected)
+                    torch.testing.assert_close(pitched_counts, counts, rtol=0, atol=0)
+                    if pitch % 16 or token_major.dim() == 3:
+                        assert torch.equal(token_major, riders)
+                    else:
+                        want = torch.zeros_like(token_major)
+                        want[:, : degree * rider.shape[1]] = riders.transpose(
+                            0, 1
+                        ).reshape(rows, -1)
+                        assert torch.equal(token_major, want)
 
         # Capture a forward's build and owned selection at the last bs, as a
         # decode graph holds them, its rider riding along, and replay it

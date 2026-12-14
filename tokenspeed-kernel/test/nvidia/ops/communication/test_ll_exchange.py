@@ -318,6 +318,28 @@ def _rider_rows_land_token_major(rank, size, rendezvous):
         score_cap_bytes=0,
     )
     generator = torch.Generator(device=device).manual_seed(5000 + rank)
+    # Sizes alone decide, so every rank declines alike and the caller gathers instead.
+    assert state.serves_rider(
+        8 * 8192 + 8 * 6912, rows=8, row_bytes=6912, pitch_bytes=128 * 576
+    )
+    for payload, rows, row_bytes, pitch in (
+        (16 + 2 * 8, 2, 8, size * 16),  # rows of 8 bytes
+        (48 + 5 * 64, 5, 64, size * 64 + 8),  # a pitch that is not whole units
+        (48 + 5 * 64, 5, 64, size * 64 - 16),  # a pitch short of every rank's row
+        (80, 1 << 20, 0, 1 << 16),  # empty rows
+        (16 + (1 << 16) * 16, 1 << 16, 16, 1 << 19),  # past the 32-bit zeroing bound
+    ):
+        assert not state.serves_rider(
+            payload, rows=rows, row_bytes=row_bytes, pitch_bytes=pitch
+        )
+    with pytest.raises(ValueError):
+        cute_dsl_ll_all_gather_floats_rider(
+            state,
+            _bytes(64, generator, device),
+            torch.empty(size * 48, dtype=torch.uint8, device=device),
+            torch.empty((), dtype=torch.uint8, device=device),
+            16,
+        )
     # (rows, head bytes, row bytes, pitch): K3.1 at 8 and 512 rows, and an unpadded pitch.
     cases = (
         (8, 8 * 8192, 6912, 128 * 576),

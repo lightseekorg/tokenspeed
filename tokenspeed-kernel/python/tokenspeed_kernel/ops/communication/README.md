@@ -324,6 +324,19 @@ per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 (46.3 us), 1.84 MiB 31.5 us (47.7 us), 3.69 MiB 59.4 us (72.2 us), and
 7.38 MiB 124 us (137 us).
 
+`cute_dsl_ll_all_gather_floats_rider` is the same float gather for a payload
+that is a head of float words followed by `rows` rows of `row_bytes` (the owned
+decode top-k's scores, then its query rider). The heads land rank-major in
+`out`; row `t` of rank `r` lands token-major at `rows_out[t, r * row_bytes :]`,
+and the same launch zeroes the rest of each `[rows, pitch]` row, so a padded
+token-major matrix needs no relayout after the gather.
+`LLExchangeState.serves_rider` decides from the sizes alone, alike on every
+rank: the float gather's cap and 16-byte units, whole-unit rows and pitch, a
+pitch of at least `ranks * row_bytes`, and the zeroing loop's 32-bit bound on
+`rows * pitch`. `AutoBackend.all_gather_float_words_rider` allocates its
+outputs only when the gather serves them and returns None otherwise, so an
+oversized or ineligible payload keeps `all_gather_float_words_single`.
+
 `cute_dsl_ll_broadcast` overwrites a tensor of whole 32-bit words on every
 rank with one root rank's, in place, through the same LL units: the root stores
 each unit into every peer's slot of the call's parity (one store through the
