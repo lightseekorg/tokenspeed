@@ -292,6 +292,7 @@ def _seed_private(
     TILE: tl.constexpr,
 ):
     count = tl.load(selected + batch).to(tl.int64)
+    tl.static_assert(D * D % TILE == 0)
     tiles: tl.constexpr = HV * D * D // TILE
     for work in tl.range(
         tl.program_id(0).to(tl.int64), count * L * tiles, tl.num_programs(0)
@@ -421,6 +422,7 @@ def prepare_fp16_history(
         writes.size(0),
         128,
     )
+    # Copy 32 contiguous rows per tile to amortize the slot and page lookups.
     _seed_private[(2 * current_platform().sm_count,)](
         selected,
         fi_slots,
@@ -435,7 +437,7 @@ def prepare_fp16_history(
         layers,
         hv,
         dim,
-        512,
+        32 * dim,
     )
 
 
