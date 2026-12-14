@@ -361,6 +361,12 @@ for more work. A required failure fails the pack after the other tasks
 finish. Missing results fail the task. The workflow retains changed-path
 selection and waits for both unit-test routes before model tests.
 
+The pack action uses `exec` so the Slurm dispatcher receives cancellation
+signals sent to the step PID. During admission or polling, the dispatcher
+requests cancellation of the pack's allocation. A separate step reports
+availability only after a successful dispatch step. Only `unavailable`
+allows the workflow to try another route.
+
 Tests using four or more GPUs, model tests, and other vendors retain their existing routes.
 Fork pull requests retain the B200 route. The GB200 route uses the existing
 Slurm dispatcher, independently of exclusions for legacy GB200 GitHub runners.
