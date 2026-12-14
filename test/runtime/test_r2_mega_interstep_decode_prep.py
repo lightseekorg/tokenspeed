@@ -30,6 +30,7 @@ import re
 import sys
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 
 try:
     import torch
@@ -42,17 +43,26 @@ WORKTREES_ROOT = TOKENSPEED_ROOT.parent
 
 
 def _resolve_companion_repo(package_name: str, suffix: str) -> Path | None:
-    spec = importlib.util.find_spec(package_name)
-    if spec is not None and spec.origin is not None:
-        return Path(spec.origin).resolve().parents[1]
+    marker = "src" if suffix == "kernel" else "tokenspeed_longcat"
+    candidates: list[Path] = []
     name = TOKENSPEED_ROOT.name
     if name.endswith("-tokenspeed"):
         prefix = name[: -len("-tokenspeed")]
-        candidate = WORKTREES_ROOT / f"{prefix}-{suffix}"
-        if candidate.exists():
+        candidates.append(WORKTREES_ROOT / f"{prefix}-{suffix}")
+    candidates.extend(
+        [
+            WORKTREES_ROOT / f"ts-{suffix}",
+            WORKTREES_ROOT / f"flash-npu-{suffix}",
+            WORKTREES_ROOT / suffix,
+        ]
+    )
+    for candidate in candidates:
+        if (candidate / marker).is_dir():
             return candidate
-    for candidate in (WORKTREES_ROOT / f"ts-{suffix}", WORKTREES_ROOT / suffix):
-        if candidate.exists():
+    spec = importlib.util.find_spec(package_name)
+    if spec is not None and spec.origin is not None:
+        candidate = Path(spec.origin).resolve().parents[1]
+        if (candidate / marker).is_dir():
             return candidate
     return None
 
@@ -257,16 +267,47 @@ class R2ContractAndUnitTests(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        # On CPU host without flash_ops, availability checks must return False.
-        if importlib.util.find_spec("flash_ops") is None:
+
+        # Always test the missing-op gate with _native_op patched to None.
+        with unittest.mock.patch.object(mod, "_native_op", return_value=None):
             self.assertFalse(mod.mega_interstep_decode_prep_available())
             self.assertFalse(mod.apply_stop_conditions_available())
+            with self.assertRaises(RuntimeError):
+                mod.apply_stop_conditions()
+            with self.assertRaises(RuntimeError):
+                mod.mega_interstep_decode_prep(
+                    positions=torch.empty((1,), dtype=torch.int64),
+                    seq_lens=torch.empty((1,), dtype=torch.int32),
+                    req_pool_indices=torch.empty((1,), dtype=torch.int64),
+                    valid_cache_lengths=torch.empty((1,), dtype=torch.int32),
+                    input_ids=torch.empty((1,), dtype=torch.int32),
+                    bs=1,
+                    padded_bs=1,
+                    uniform_input_length=1,
+                    total_tokens=1,
+                    max_bs=1,
+                    max_num_tokens=1,
+                )
 
-        fmap = torch.tensor([[10, 99, 250], [5, -3, 12]], dtype=torch.int32)
-        idx = torch.tensor([0, 1], dtype=torch.int64)
-        out = torch.empty((6,), dtype=torch.int32)
-        mod.mega_decode_load_inputs(fmap, idx, out, 100, 50)
-        self.assertEqual(out.tolist(), [10, 50, 50, 5, 0, 12])
+            fmap = torch.tensor([[10, 99, 250], [5, -3, 12]], dtype=torch.int32)
+            idx = torch.tensor([0, 1], dtype=torch.int64)
+            out = torch.empty((6,), dtype=torch.int32)
+            mod.mega_decode_load_inputs(fmap, idx, out, 100, 50)
+            self.assertEqual(out.tolist(), [10, 50, 50, 5, 0, 12])
+
+        # On NPU with flash_ops loaded, verify the native kernel on NPU tensors.
+        if (
+            hasattr(torch, "npu")
+            and torch.npu.is_available()
+            and mod._native_op("npu_mega_decode_load_inputs") is not None
+        ):
+            fmap_npu = torch.tensor(
+                [[10, 99, 250], [5, -3, 12]], dtype=torch.int32, device="npu"
+            )
+            idx_npu = torch.tensor([0, 1], dtype=torch.int64, device="npu")
+            out_npu = torch.empty((6,), dtype=torch.int32, device="npu")
+            mod.mega_decode_load_inputs(fmap_npu, idx_npu, out_npu, 100, 50)
+            self.assertEqual(out_npu.cpu().tolist(), [10, 50, 50, 5, 0, 12])
 
     def test_real_router_and_plugin_collect_mega_decode_ops_and_idle_aliasing(self):
         if torch is None:

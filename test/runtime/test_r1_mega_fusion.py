@@ -181,19 +181,19 @@ def test_router_mega_draft_step_descriptor_and_can_run_mega_without_capture_gate
         PagedAttentionBackend,
     )
     from tokenspeed.runtime.layers.attention.backends.paged.router import (
-        PagedRouterBackend,
+        CacheGroupRouter,
     )
 
     class _Leaf(PagedAttentionBackend):
         def __init__(self):
             self.forward_decode_metadata = object()
-            self.seq_lens_buf = torch.zeros((4,), dtype=torch.int64)
+            self.decode_seq_lens_buffer = torch.zeros((4,), dtype=torch.int64)
             self.block_decode_expansion = 1
             self.spec_num_tokens = 8
             self.max_context_len = 4096
 
     leaf = _Leaf()
-    router = object.__new__(PagedRouterBackend)
+    router = object.__new__(CacheGroupRouter)
     router.leaves = {"full": leaf}
     router.stacks = SimpleNamespace(
         tables=torch.zeros((1, 4, 16), dtype=torch.int32),
@@ -202,7 +202,7 @@ def test_router_mega_draft_step_descriptor_and_can_run_mega_without_capture_gate
     )
     desc = router.mega_draft_step_descriptor()
     assert desc is not None
-    assert desc["leaf_seq_lens"] is leaf.seq_lens_buf
+    assert desc["leaf_seq_lens"] is leaf.decode_seq_lens_buffer
     assert desc["leaf_min_len"] == 8
     assert desc["leaf_max_len"] == 4096
 
@@ -381,6 +381,7 @@ def test_dflash_shared_dp_head_fused_publish_with_unequal_total(monkeypatch):
     drafter = object.__new__(DFlash)
     drafter._shares_dp_head = True
     drafter.draft_sampler = None
+    drafter._dist_argmax_state = None
     drafter.spec_num_tokens = 4
     drafter.hidden_size = 8
     drafter.device = SimpleNamespace(type="npu")
@@ -459,6 +460,7 @@ def test_dflash_sample_block_from_q_publishes_with_snapshotted_indices(monkeypat
 
     drafter = object.__new__(DFlash)
     drafter.device = SimpleNamespace(type="npu")
+    drafter.spec_num_tokens = 4
     drafter._published_in_draft = False
     drafter._publish_state_req_indices = None
     drafter.runtime_states = SimpleNamespace(
