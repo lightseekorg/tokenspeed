@@ -21,7 +21,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
 from itertools import pairwise
 
 import torch
@@ -830,6 +831,206 @@ def qsa_block_topk_stream(
     )
 
 
+def _qsa_four_query_live_path(
+    *,
+    num_requests: int,
+    num_blocks: int,
+    page_size: int,
+    supported_layout: bool,
+    fits_logits: bool,
+    live_page_counts: Sequence[int],
+    sm_count: int,
+    is_sm107: bool,
+) -> str:
+    if len(live_page_counts) != num_requests:
+        raise ValueError("QSA live page counts must have one entry per query run")
+    if any(
+        type(page_count) is not int
+        or page_count < 0
+        or page_count * page_size > num_blocks
+        for page_count in live_page_counts
+    ):
+        raise ValueError("QSA live page counts must fit the compressed-cache table")
+    # Four-query SM107 measurements favor materialized scores when a long
+    # table's live history is short or sparsely occupies the streaming grid.
+    maximum = max(live_page_counts)
+    total = sum(live_page_counts)
+    sparse = maximum > 2 and 3 * total <= sm_count * (maximum - 2)
+    short = maximum * page_size <= 8256 and total * page_size <= 4096 * sm_count
+    if (
+        fits_logits
+        and supported_layout
+        and is_sm107
+        and num_blocks >= 32768
+        and num_requests <= sm_count
+        and (sparse or short)
+    ):
+        return "logits"
+    return "stream"
+
+
+@dataclass(frozen=True)
+class QSATopKAutoPlan:
+    """The automatic path policy for one fixed query/table geometry."""
+
+    rows: int
+    num_blocks: int
+    page_size: int
+    queries_per_request: int | None
+    supported_layout: bool
+    fits_logits: bool
+    sm_count: int
+    is_sm107: bool
+
+    def path(self, live_page_counts: Sequence[int] | None) -> str:
+        min_stream_rows = 512 if self.num_blocks >= 16384 else 8192
+        # Odd request widths cannot share K in the power-of-two logits tile:
+        # gcd(width, tile width) is one. Streaming shares K across queries.
+        if (
+            self.queries_per_request is not None
+            and self.queries_per_request > 1
+            and self.queries_per_request % 2
+            and self.num_blocks >= 8192
+        ):
+            min_stream_rows = 192 if self.queries_per_request == 3 else 384
+        elif self.queries_per_request == 4 and self.num_blocks >= 32768:
+            min_stream_rows = 384
+        prefer_stream = self.supported_layout and self.rows >= min_stream_rows
+        shape_path = "stream" if prefer_stream or not self.fits_logits else "logits"
+        if (
+            shape_path != "stream"
+            or self.queries_per_request != 4
+            or not live_page_counts
+        ):
+            return shape_path
+        return _qsa_four_query_live_path(
+            num_requests=len(live_page_counts),
+            num_blocks=self.num_blocks,
+            page_size=self.page_size,
+            supported_layout=self.supported_layout,
+            fits_logits=self.fits_logits,
+            live_page_counts=live_page_counts,
+            sm_count=self.sm_count,
+            is_sm107=self.is_sm107,
+        )
+
+    def needs_dual_decode_graph(self) -> bool:
+        """Whether live page counts can choose either path at this graph width."""
+        if self.queries_per_request != 4 or not self.fits_logits:
+            return False
+        return (
+            self.path(None) == "stream"
+            and self.path((0,) * (self.rows // 4)) == "logits"
+        )
+
+
+def qwen4_exp_qsa_block_topk_auto_plan(
+    *,
+    rows: int,
+    num_q_heads: int,
+    head_dim: int,
+    key_slots: int,
+    num_blocks: int,
+    page_size: int,
+    block_topk: int,
+    queries_per_request: int | None,
+    max_partial_bytes: int,
+    max_logits_bytes: int,
+) -> QSATopKAutoPlan:
+    """Plan automatic routing from the fixed graph geometry, without tensors.
+
+    Args:
+        rows: Physical query rows, including graph padding.
+        num_q_heads: Query heads per row.
+        head_dim: Width of each query and key head.
+        key_slots: Allocated compressed-cache slots.
+        num_blocks: Logical compressed-block capacity of the page table.
+        page_size: Compressed blocks per cache page.
+        block_topk: Blocks selected per row.
+        queries_per_request: Uniform query-run width, or None for ragged rows.
+        max_partial_bytes: Global scratch budget for streaming selection.
+        max_logits_bytes: Score-matrix budget for automatic routing.
+
+    Returns:
+        The path policy and second-graph requirement for this geometry.
+    """
+    from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+        can_use_cute_dsl_qwen4_exp_qsa_block_topk_geometry,
+    )
+
+    supported_layout = can_use_cute_dsl_qwen4_exp_qsa_block_topk_geometry(
+        num_q_heads=num_q_heads,
+        head_dim=head_dim,
+        key_slots=key_slots,
+        num_blocks=num_blocks,
+        page_size=page_size,
+        block_topk=block_topk,
+        rows=rows,
+        queries_per_request=queries_per_request,
+        max_partial_bytes=max_partial_bytes,
+    )
+    platform = current_platform()
+    return QSATopKAutoPlan(
+        rows=rows,
+        num_blocks=num_blocks,
+        page_size=page_size,
+        queries_per_request=queries_per_request,
+        supported_layout=supported_layout,
+        fits_logits=rows * num_blocks * 4 <= max_logits_bytes,
+        sm_count=platform.sm_count,
+        is_sm107=platform.is_nvidia and platform.arch_version == ArchVersion(10, 7),
+    )
+
+
+def qwen4_exp_qsa_block_topk_check_plan(
+    plan: QSATopKAutoPlan,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    complete_blocks: torch.Tensor,
+    *,
+    page_size: int,
+    block_topk: int,
+    queries_per_request: int | None,
+    max_partial_bytes: int,
+) -> None:
+    """Check that actual tensors still satisfy a static capture plan's layout.
+
+    Args:
+        plan: Automatic-routing plan made before the tensors were available.
+        query: Queries shaped ``[rows, heads, head_dim]``.
+        key_cache: Compressed keys shaped ``[slots, 1, head_dim]``.
+        page_table: Physical compressed-cache page ids.
+        request_indices: Owning request per query row.
+        complete_blocks: Fully compressed block count per row.
+        page_size: Compressed blocks per cache page.
+        block_topk: Blocks selected per row.
+        queries_per_request: Uniform query-run width, or None for ragged rows.
+        max_partial_bytes: Global scratch budget for streaming selection.
+
+    Raises:
+        RuntimeError: The tensor layout differs from the planned layout.
+    """
+    from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+        can_use_cute_dsl_qwen4_exp_qsa_block_topk,
+    )
+
+    supported_layout = can_use_cute_dsl_qwen4_exp_qsa_block_topk(
+        query,
+        key_cache,
+        page_table,
+        request_indices,
+        complete_blocks,
+        page_size=page_size,
+        block_topk=block_topk,
+        queries_per_request=queries_per_request,
+        max_partial_bytes=max_partial_bytes,
+    )
+    if supported_layout != plan.supported_layout:
+        raise RuntimeError("QSA tensor layout differs from its automatic-routing plan")
+
+
 def qwen4_exp_qsa_block_topk(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -846,6 +1047,7 @@ def qwen4_exp_qsa_block_topk(
     enable_pdl: bool,
     solution: str | None,
     override: str | None,
+    live_page_counts: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Select the highest-scoring compressed blocks through kernel selection.
 
@@ -866,6 +1068,9 @@ def qwen4_exp_qsa_block_topk(
             excluding the output. Grouped CuTe streaming needs no scratch.
         max_logits_bytes: Score-matrix budget for ``auto``. Exceeding it
             selects streaming regardless of query size.
+        live_page_counts: Optional compressed-cache page count per live request,
+            excluding graph padding. Complete four-query SM107 verification can
+            use these for selector policy; other layouts retain shape routing.
         path: ``"logits"`` materializes FP32 scores then radix-selects;
             ``"stream"`` fuses scoring and selection. ``"auto"`` uses the
             query-row count, table capacity and supported layout, independently
@@ -914,38 +1119,35 @@ def qwen4_exp_qsa_block_topk(
             (rows, block_topk), -1, dtype=torch.int32, device=query.device
         )
 
-    supported_layout = can_use_cute_dsl_qwen4_exp_qsa_block_topk(
-        query,
-        key_cache,
-        page_table,
-        request_indices,
-        complete_blocks,
-        page_size=page_size,
-        block_topk=block_topk,
-        queries_per_request=queries_per_request,
-        max_partial_bytes=max_partial_bytes,
-    )
     if path == "auto":
-        # Keep shape routing independent of live device frontiers.
-        min_stream_rows = 512 if num_blocks >= 16384 else 8192
-        # Odd request widths cannot share K in the power-of-two logits tile:
-        # gcd(width, tile width) is one. Streaming shares K across queries.
-        # Smaller grids retain logits; widths above three need more rows to
-        # offset the partially filled streaming query tiles on SM107.
-        if (
-            queries_per_request is not None
-            and queries_per_request > 1
-            and queries_per_request % 2
-            and num_blocks >= 8192
-        ):
-            min_stream_rows = 192 if queries_per_request == 3 else 384
-        # Four-query requests keep logits for shorter contexts and small
-        # grids; past these bounds, avoiding the logits pass is faster.
-        elif queries_per_request == 4 and num_blocks >= 32768:
-            min_stream_rows = 384
-        prefer_stream = supported_layout and rows >= min_stream_rows
-        fits_logits = rows * num_blocks * 4 <= max_logits_bytes
-        path = "stream" if prefer_stream or not fits_logits else "logits"
+        plan = qwen4_exp_qsa_block_topk_auto_plan(
+            rows=rows,
+            num_q_heads=query.shape[1],
+            head_dim=query.shape[2],
+            key_slots=key_cache.shape[0],
+            num_blocks=num_blocks,
+            page_size=page_size,
+            block_topk=block_topk,
+            queries_per_request=queries_per_request,
+            max_partial_bytes=max_partial_bytes,
+            max_logits_bytes=max_logits_bytes,
+        )
+        # Ordinary auto follows actual tensor support; capture checks its
+        # static plan separately.
+        supported_layout = can_use_cute_dsl_qwen4_exp_qsa_block_topk(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            page_size=page_size,
+            block_topk=block_topk,
+            queries_per_request=queries_per_request,
+            max_partial_bytes=max_partial_bytes,
+        )
+        plan = replace(plan, supported_layout=supported_layout)
+        # Host spans complement shape routing without reading device frontiers.
+        path = plan.path(live_page_counts)
         # A logits startup must still prepare later stream calls. Stream calls
         # share the warmup in qsa_block_topk_stream below.
         if (
@@ -1034,6 +1236,9 @@ __all__ = [
     "qsa_prefill_reads_fp8_cache",
     "qsa_sparse_attention",
     "QSASparseMetadata",
+    "QSATopKAutoPlan",
     "QSAWorkspace",
     "qwen4_exp_qsa_block_topk",
+    "qwen4_exp_qsa_block_topk_auto_plan",
+    "qwen4_exp_qsa_block_topk_check_plan",
 ]

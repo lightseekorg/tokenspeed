@@ -157,6 +157,15 @@ inline void FatalCheck(bool condition, const char* message = "Fatal check failed
     }
 }
 
+#ifdef __clang_analyzer__
+// The static analyzer stops inlining a few calls deep, where a failed check
+// would look like it returns; expose the noreturn failure at every call site.
+#define _assert(condition, ...) \
+    ((condition) ? void() : ::tokenspeed::detail::AssertFailed("", ::tokenspeed::SourceLocation::current()))
+#define FatalCheck(condition, ...) \
+    ((condition) ? void() : ::tokenspeed::detail::FatalCheckFailed("", ::tokenspeed::SourceLocation::current()))
+#endif
+
 // (value + divisor - 1) / divisor, which is ceil(value / divisor) for
 // value >= 0 and divisor > 0, summed in int64: in int32 the sum overflows
 // once value is within divisor - 1 of INT32_MAX. The quotient fits in int32.

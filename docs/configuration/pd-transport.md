@@ -199,28 +199,47 @@ The `deferred` policy has the following known limits:
   allocated or one of the two timeouts fails it.
 - **Prefill failure after notice:** If a prefill server stops after its
   notice, the Decode server fails the request at its waiting timeout. Pages
-  it had already allocated go back only when the prefill ranks acknowledge
-  the cancellation, which a dead prefill process never does, as under `early`.
+  it has already advertised follow the same retirement policy as under `early`.
 
 ## Failed decode receive retirement
 
-After a receive fails or is cancelled, its destination KV pages stay pinned
-until every writer acknowledges cancellation or the transport establishes a
-remote-write fence. A request error alone does not permit reuse. RDMA can
-revoke a registration; TCP cannot currently provide that guarantee when a
-Prefill process dies before acknowledging.
+Decode sends cancellation when a receive fails or is cancelled. The first
+attempt to send `Cancel` starts its acknowledgment deadline, including a
+refused enqueue or unavailable connection. Retries do not extend the deadline.
+This wait is independent of the earlier receive timeout.
 
-You can set `--disaggregation-retirement-timeout SECONDS` on Decode servers
-to fail the engine if a cancelled receive remains unfenced for that long. The
-deadline starts at cancellation or failure, not at request arrival. The
-timeout never releases unfenced pages, and every member of the attention
-replica agrees to fail. The existing launcher cleans up the engine's ranks;
-an external supervisor must restart that complete engine. Other requests on
-that engine can fail as well, so configure routing, retry behavior, and
-restart budgets together. If you rely on RDMA revocation first, allow more
-time than `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` plus transport cleanup.
+`--disaggregation-retirement-timeout SECONDS` sets this wait on Decode
+(default: 60 seconds; must be positive). A room can retire when every target
+acknowledges, or when this deadline expires. Decode ranks agree before reporting
+`Stopped`; the scheduler releases the request's KV after its remaining local
+forwards finish. A room that never advertised landing pages can retire locally.
 
-Omitting this option preserves the existing wait-for-fence behavior. It does
-not change fused or Prefill serving, normal request timeouts, or successful
-cancellation. A `ts_decode_retirement_timeout` error identifies this recovery
-cause; it is not a successful cancellation acknowledgement.
+The timeout affects only that receive. It does not stop the Decode engine or
+replace the shared registration. The old
+`--disaggregation-unsafe-retirement-on-timeout` option remains accepted for
+configuration compatibility and is no longer needed to enable this behavior.
+
+Timeout retirement logs `event=ts_decode_kv_timeout_release`, with missing
+targets and wait time. The replica leader increments
+[`tokenspeed:decode_kv_timeout_releases_total`](observability.md) once per room.
+This measures permission to reuse KV, not physical deallocation. A remote
+write can still be active at the deadline; preventing accesses from continuing
+after transport completion or deregistration belongs to the transport.
+
+Prefill holds each queued or executing write's source pages until its
+synchronous transport call returns. Success and error both end that call's
+ownership. An error fails that request without putting the destination cache
+into a cooldown. Cancellation prevents the next grid or span batch from
+starting. Already admitted calls finish before Prefill acknowledges cancellation
+and retires its source pages.
+
+Use a transport library whose synchronous WRITE entry points complete their
+submitted work and retries before returning, including errors. The application
+does not add a permanent hold after a returned error. A call that has not
+returned still owns its source. The existing
+`TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS` setting applies to EPD and no longer
+changes this PD lifecycle.
+
+Memory-saver release continues to drain local work and deregister the KV arena
+before unmapping it. A past request timeout does not prevent later release
+or resume.

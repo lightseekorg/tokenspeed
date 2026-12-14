@@ -494,15 +494,15 @@ def test_decoder_layer_hands_each_projection_its_own_quant(
         token_to_kv_pool=None,
         bs=129,
     )
-    positions = {} if kind == "linear" else {"positions": torch.arange(129).cuda()}
+    positions = torch.arange(129).cuda()
 
     def run():
         launches.clear()
         out = layer(
+            positions=positions,
             hidden_states=hidden_states.clone(),
             residual=None if residual is None else residual.clone(),
             ctx=ctx,
-            **positions,
         )
         return out, Counter(launches)
 

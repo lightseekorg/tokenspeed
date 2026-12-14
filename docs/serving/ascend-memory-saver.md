@@ -291,17 +291,28 @@ The native host and Python runtime negotiate the following control guarantees:
 | `WEIGHT_UPDATE_PROTOCOL` (v2) | Weight-load preflight, result agreement, and commit. Memory operations use the usual drain and synchronization. |
 | `WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL` (v3) | Adds agreement on release and resume direction, tags, and transition ID; readiness and drain checks; and device-completion acknowledgements from all participating ranks. |
 
-The Ascend saver selects v3. CUDA, ROCm, and disabled savers use v2. Within an
-Ascend serving instance, ranks agree on the selected version over Gloo before
-saver-specific HCCL setup. Both versions exchange ordinary address strings when
-the native mesh starts.
+Enabled memory savers on Ascend, CUDA, and ROCm require v3, with or without
+Peer KV. Update the native host and Python runtime together; a v2 host is
+rejected before the device is built. Disabled savers and encode-only workers
+retain v2. Within an Ascend serving instance, ranks agree on the selected
+version over Gloo before saver-specific HCCL setup. Both versions exchange
+ordinary address strings when the native mesh starts.
 
 Send each participating ingress the same direction, canonical tags, and optional
 single-string `transition_id`. Direct-wire clients use the same field and can
 assign `rid` independently for each request. Use a fresh ID for each operation,
 or omit it for ordered calls. Success waits for every TP rank's device
-completion. A pre-device refusal changes no mappings. HCCL stays resident, and
-the server rejects communication release tags before any memory is released.
+completion. A pre-device refusal changes no mappings. A device failure on any
+participant prevents a success reply for the whole memory domain; the failed
+domain must be rebuilt by deployment supervision.
+
+On Ascend, HCCL stays resident and communication release tags are rejected
+before any memory is released. CUDA and ROCm keep their supported region order:
+NCCL, when suspendable, is released last and resumed first. Completion agreement
+uses the host's CPU collective mesh, which stays available while NCCL is
+suspended. Partial wake operations confirm only the requested regions; forwards
+remain blocked until every required region is resident and deferred workspace
+and graph restoration finishes.
 
 ### Partial disk update limits
 

@@ -880,6 +880,18 @@ class ModelExecutor:
                 f"Sampled rows stay vocab-sharded: the sampler selects "
                 f"{shard_top_k} candidates per shard instead of gathering logits"
             )
+        if (
+            self._pp_is_last_stage
+            and self.drafter is not None
+            and self.full_vocab_topk is None
+            and not self._samples_from_vocab_shard
+            and not self.sampling_backend.config.enable_output_logprobs
+            and not self.sampling_backend.config.enable_output_cumulative_probs
+        ):
+            if self.sampling_backend.supports_deferred_nan_audit:
+                self.nan_guard.enable_deferred_logits_audit()
+            if self.sampling_backend.supports_untransposed_logits:
+                self.model_runner.model.logits_processor.allow_untransposed_decode_logits()
         # After the target's shard decision: a drafter sharded alike records q over its shard.
         self._init_sampled_drafting(config, spec_num_tokens)
         self._simulated_accept_length = parse_simulated_accept_length(
@@ -1561,6 +1573,11 @@ class ModelExecutor:
             self.attn_backend.warmup_prefill_kernels()
             if self.draft_attn_backend not in (None, self.attn_backend):
                 self.draft_attn_backend.warmup_prefill_kernels()
+        if not self.config.prefill_only:
+            # Prefill-only roles never run a decode round.
+            self.attn_backend.warmup_decode_kernels()
+            if self.draft_attn_backend not in (None, self.attn_backend):
+                self.draft_attn_backend.warmup_decode_kernels()
 
         seen_arenas: set[int] = set()
         for pool in (self.token_to_kv_pool, self.draft_token_to_kv_pool):
@@ -1627,6 +1644,7 @@ class ModelExecutor:
             self.runtime_states.valid_cache_lengths
         )
 
+        # The accepted-input commit of _update_runtime_state.
         tail = self.runtime_states.ngram_accepted_tokens
         if tail is not None:
             commit_ngram_inputs(
@@ -1639,6 +1657,15 @@ class ModelExecutor:
                 ib.ngram_prefix_buf[:1],
                 tail,
                 self.runtime_states.ngram_needs_seed,
+                self.runtime_states.valid_cache_lengths,
+                0,
+                padding_index,
+            )
+        else:
+            advance_accepted_frontier(
+                padding_slots,
+                ib.input_lengths_buf[:1],
+                ones_i32,
                 self.runtime_states.valid_cache_lengths,
                 0,
                 padding_index,
@@ -3151,7 +3178,7 @@ class ModelExecutor:
                     # Only an extend plans from host tables.
                     host_tables=num_extends > 0,
                 )
-                block_tables = dict(cache_metadata.tables(active_forward_op=forward_op))
+                block_tables = cache_metadata.tables(active_forward_op=forward_op)
                 if num_extends > 0:
                     block_tables_cpu = dict(
                         cache_metadata.tables_cpu(active_forward_op=forward_op)

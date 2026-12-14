@@ -129,6 +129,18 @@ def _cross_rank(rank, init_method):
             route_weights = torch.full((3, 1), 0.5, device="npu")
             x = torch.zeros((3, _SIZE), device="npu", dtype=torch.bfloat16)
             x[:, 0] = 2
+            with pytest.raises(ValueError, match="4096 source rows per rank"):
+                moe_apply(
+                    plan,
+                    x,
+                    layer,
+                    None,
+                    topk_ids=ids,
+                    topk_weights=route_weights,
+                    max_num_tokens_per_gpu=4097,
+                    low_latency=True,
+                    routing_staged=False,
+                )
             result = moe_apply(
                 plan,
                 x,

@@ -195,8 +195,10 @@ def warmup_dense_kpool_decode_fallback(topk_pools: int, device: torch.device) ->
 
 @triton.jit(
     # The draft and verify forwards run 1 and K + 1 query rows a request:
-    # runtime, so both share one binary.
+    # runtime, so both share one binary. A mixed batch's decode lengths are
+    # a slice at its first decode request.
     do_not_specialize=["num_tokens", "q_len_per_req"],
+    do_not_specialize_on_alignment=["seq_lens"],
 )
 def _kpool_decode_metadata_kernel(
     seq_lens,

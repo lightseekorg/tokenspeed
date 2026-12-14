@@ -332,7 +332,7 @@ impl PythonDataPlane {
     /// `shared_l2_handle` is the rank's, whether or not it joined a pool.
     pub(crate) fn start(
         plane: Py<PyAny>,
-        streams: Option<Streams>,
+        streams: Option<Arc<Streams>>,
         cache_events: Option<CacheEvents>,
         replay_retirement: bool,
         shared_l2_handle: Py<shared_l2::Handle>,
@@ -366,7 +366,7 @@ impl PythonDataPlane {
                         shared.fail(describe(py, &error));
                         return;
                     }
-                    forward_loop(py, plane, queue, &shared, streams.as_ref());
+                    forward_loop(py, plane, queue, &shared, streams.as_deref());
                 })
             })
             .map_err(|error| format!("starting the forward thread: {error}"))?;

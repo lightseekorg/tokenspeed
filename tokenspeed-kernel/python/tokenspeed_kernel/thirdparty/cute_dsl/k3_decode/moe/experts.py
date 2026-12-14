@@ -10,8 +10,7 @@ tokens) is the grouped engine over a wide workspace (``WIDE_UNITS`` unit slots, 
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int8, Int16, Int32, Int64, Uint8, Uint32, Uint64
-
-from ..common.primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     acquire_tensormap,
     alloc,
     asm,
@@ -50,7 +49,7 @@ from ..common.primitives import (
     wait,
     wait_tmem,
 )
-from ..common.twoshot import push
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.twoshot import push
 
 shuffle = cute.arch.shuffle_sync
 
