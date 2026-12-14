@@ -756,11 +756,10 @@ class DevicePolicy:
         if not self.publishes_verify_num and self.verify_cap != [verify_num] * (
             max_bs + 1
         ):
+            rounds = "chains" if self.chain else "device-chained tree rounds"
             logger.warning(
-                "EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP=%s is ignored: "
-                "%s verify the full window",
-                cap_spec,
-                "chains" if self.chain else "device-chained tree rounds",
+                f"EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP={cap_spec} is "
+                f"ignored: {rounds} verify the full window"
             )
             self.verify_cap = [verify_num] * (max_bs + 1)
         self._tables = _build_tables(self, cost_data, max_bs)
