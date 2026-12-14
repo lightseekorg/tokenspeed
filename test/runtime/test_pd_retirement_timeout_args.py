@@ -53,7 +53,6 @@ def parse_args(argv):
 def test_omitted_timeout_selects_the_native_default(role):
     args = DecodeArgs(model="unused", disaggregation_mode=role)
     assert args.disaggregation_retirement_timeout is None
-    assert args.disaggregation_unsafe_retirement_on_timeout is False
 
 
 @pytest.mark.parametrize("role", ["null", "prefill", "encode"])
@@ -76,6 +75,11 @@ def test_retirement_timeout_must_be_finite_and_positive(timeout):
         )
 
 
+def test_cli_uses_native_default_without_retirement_deadline():
+    args = parse_args(["--model", "unused", "--disaggregation-mode", "decode"])
+    assert args.disaggregation_retirement_timeout is None
+
+
 def test_cli_preserves_explicit_retirement_deadline():
     args = parse_args(
         [
@@ -88,23 +92,3 @@ def test_cli_preserves_explicit_retirement_deadline():
         ]
     )
     assert args.disaggregation_retirement_timeout == 12.5
-    assert args.disaggregation_unsafe_retirement_on_timeout is False
-
-
-@pytest.mark.parametrize(
-    "legacy_timeout_args", [[], ["--disaggregation-retirement-timeout", "12.5"]]
-)
-def test_deprecated_flag_preserves_the_explicit_ack_timeout(legacy_timeout_args):
-    args = parse_args(
-        [
-            "--model",
-            "unused",
-            "--disaggregation-mode",
-            "decode",
-            "--disaggregation-unsafe-retirement-on-timeout",
-            *legacy_timeout_args,
-        ]
-    )
-    assert args.disaggregation_retirement_timeout == (
-        12.5 if legacy_timeout_args else None
-    )

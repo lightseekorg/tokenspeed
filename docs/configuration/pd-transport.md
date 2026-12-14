@@ -220,9 +220,7 @@ a cache identity change, or loss of the Prefill node. Exhausting the retries
 does not prove remote writes have stopped. Use a fresh room for every request.
 
 The timeout affects only that receive. It does not stop the Decode engine or
-replace the shared registration. The old
-`--disaggregation-unsafe-retirement-on-timeout` option remains accepted for
-configuration compatibility and is no longer needed to enable this behavior.
+replace the shared registration.
 
 Timeout retirement logs `event=ts_decode_kv_timeout_release`, with missing
 targets and wait time. The replica leader increments
