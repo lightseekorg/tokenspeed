@@ -80,7 +80,8 @@ class AcceptStats:
 
     def open_round(self, bs: int, extends: bool) -> None:
         """At a round's start (the tree it drafts is verified by the next
-        forward); books the last round's host time at its verify width."""
+        forward); books the last round's host time at its verify width and
+        clears the pending width."""
         now = time.perf_counter()
         last, self._last = self._last, (now, bs, None if extends else bs)
         if last is not None and last[2] == bs and not extends:
@@ -90,6 +91,8 @@ class AcceptStats:
                 t = self._times.setdefault(key, [0, 0.0])
                 t[0] += 1
                 t[1] += now - last[0]
+        # Consumed: a verify that sets no width books nothing, not a stale one.
+        self._verify_width = None
         self._tree_bs = None if extends else bs
 
     def verify_width(self, width: int) -> None:

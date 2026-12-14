@@ -60,12 +60,19 @@ def test_skips_unclean_rounds():
     stats = _stats()
     flat = torch.zeros(1, dtype=torch.int32)
     ranked = torch.ones(8)
+    # No tree drafted yet, then a prefill round: each verify sets its width,
+    # so only the round's state skips it.
     stats.verify_width(4)
-    # No tree drafted yet, then a prefill round, then a batch change.
     stats.accepted(2, 0, ranked, flat)
     stats.open_round(2, extends=True)
+    stats.verify_width(4)
     stats.accepted(2, 0, ranked, flat)
     stats.open_round(3, extends=False)
+    # The round's open consumed the width: a verify that set none books nothing.
+    stats.accepted(3, 0, ranked, torch.ones(1, dtype=torch.int32))
+    assert stats.summary() == ""
+    # A batch change, then a mixed round.
+    stats.verify_width(4)
     stats.accepted(2, 0, ranked, flat)
     stats.accepted(3, 1, ranked, flat)
     assert stats.summary() == ""
