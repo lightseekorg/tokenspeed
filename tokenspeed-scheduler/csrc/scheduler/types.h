@@ -99,9 +99,16 @@ struct SchedulerConfig {
     std::optional<std::int32_t> debug_force_retraction_max_per_request;
 
     std::vector<CacheGroupConfig> cache_groups{};
-    // Virtual children per compact Host parent, shared by L2 and snapshots.
+    // Virtual children per compact Host parent for L2 and Disk.
     // Required when either Host pool exists; no capacity is reserved by group.
     std::vector<std::int32_t> host_group_packing{};
+    // An empty override means the snapshot pool shares the compact layout.
+    // Encoded prefix blocks and raw snapshot blocks can have different sizes.
+    std::vector<std::int32_t> snapshot_group_packing{};
+
+    const std::vector<std::int32_t>& SnapshotGroupPacking() const {
+        return snapshot_group_packing.empty() ? host_group_packing : snapshot_group_packing;
+    }
 
     bool HasHostCache() const { return !disable_l2_cache && host_allocator.total_pages > 1; }
     bool HasDiskCache() const { return disk_allocator.total_pages > 1; }

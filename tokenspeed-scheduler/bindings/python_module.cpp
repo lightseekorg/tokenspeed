@@ -300,6 +300,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                 &tokenspeed::SchedulerConfig::debug_force_retraction_max_per_request)
         .def_rw("cache_groups", &tokenspeed::SchedulerConfig::cache_groups)
         .def_rw("host_group_packing", &tokenspeed::SchedulerConfig::host_group_packing)
+        .def_rw("snapshot_group_packing", &tokenspeed::SchedulerConfig::snapshot_group_packing)
         .def_rw("disable_l2_cache", &tokenspeed::SchedulerConfig::disable_l2_cache)
         .def_rw("host_write_policy", &tokenspeed::SchedulerConfig::host_write_policy)
         .def_rw("enable_l3_storage", &tokenspeed::SchedulerConfig::enable_l3_storage)

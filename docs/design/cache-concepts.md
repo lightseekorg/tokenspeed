@@ -284,6 +284,10 @@ bytes per cached token at an assumed State checkpoint density
 The scheduler receives their virtual packing explicitly, including each group's
 shard count. Enabling either Host pool requires `host_group_packing` with one
 value per group, in `cache_groups` order; Device packing is never a fallback.
+When prefix blocks use a different representation, supply the raw
+`snapshot_group_packing` separately. An empty vector means both pools
+share the same packing. Validate each tier's block IDs against its own
+parent count and packing before constructing the pools.
 A block reference's owner pool determines its exported block ID;
 the same location can encode different IDs on Device and Host. Placement,
 eviction's shadow fit and snapshot sizing all use the destination pool's

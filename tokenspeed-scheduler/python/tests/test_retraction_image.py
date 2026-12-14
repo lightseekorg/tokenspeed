@@ -367,3 +367,51 @@ def test_under_write_back_the_image_copies_every_published_slot() -> None:
     assert scheduler.retracted_size() == 0
     assert scheduler.decoding_size() == 1
     assert scheduler.host_pool_pinned_blocks() == 0
+
+
+@pytest.mark.parametrize("packing", [[0], [-1], [1, 1], [1 << 30]])
+def test_invalid_snapshot_packing(packing):
+    cfg = _make_config()
+    cfg.snapshot_group_packing = packing
+    with pytest.raises(ValueError, match="packing|int32"):
+        ts.Scheduler(cfg)
+
+
+@pytest.mark.parametrize("prompt_tokens", [9, 10])
+def test_raw_snapshot_capacity_is_independent_of_prefix_packing(prompt_tokens):
+    # Two prefix slots plus three raw snapshot slots hold five pages. A
+    # sixth would fit only if the snapshot incorrectly used prefix packing.
+    cfg = _make_config()
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
+    cfg.num_host_pages = 2
+    cfg.host_group_packing = [2]
+    cfg.num_snapshot_pages = 4
+    cfg.snapshot_group_packing = [1]
+    cfg.debug_force_retraction_interval = 1
+    cfg.debug_force_retraction_max_per_request = 1
+    scheduler = ts.Scheduler(cfg)
+    scheduler.submit_requests([_spec("a", list(range(prompt_tokens)))])
+    for token in (123, 124):
+        plan = scheduler.next_execution_plan()
+        assert tuple(_find_forward_op(plan).request_ids) == ("a",)
+        _advance(scheduler, "a", [token])
+    plan = scheduler.next_execution_plan()
+    if prompt_tokens == 10:
+        assert not plan.cache
+        assert scheduler.retracted_size() == 0
+        assert tuple(_find_forward_op(plan).request_ids) == ("a",)
+        return
+    [snapshot] = _ops(plan, ts.Cache.SnapshotOp)
+    [store] = _ops(plan, ts.Cache.WriteBackOp)
+    assert sorted(store.dst_pages[0]) == [1, 2]
+    assert sorted(snapshot.dst_pages[0]) == [1, 2, 3]
+    _ack_write_backs(scheduler, plan, {})
+    done = ts.Cache.SnapshotDoneEvent()
+    done.op_id = int(snapshot.op_ids[0])
+    _ack(scheduler, done)
+    [restore] = _ops(scheduler.next_execution_plan(), ts.Cache.RestoreOp)
+    restored = ts.Cache.RestoreDoneEvent()
+    restored.op_id = int(restore.op_ids[0])
+    _ack(scheduler, restored)
+    assert scheduler.retracted_size() == 0
+    assert scheduler.host_pool_pinned_blocks() == 0

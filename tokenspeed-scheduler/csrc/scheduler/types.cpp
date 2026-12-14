@@ -426,22 +426,26 @@ void SchedulerConfig::Validate() const {
             "Scheduler: prefill_interval_min_decoding (--prefill-interval-min-decoding) requires "
             "max_consecutive_prefill_rounds (--max-consecutive-prefill-rounds) > 0");
     }
-    if (HasHostCache() || HasSnapshotPool()) {
-        if (host_group_packing.size() != cache_groups.size()) {
+    if (!snapshot_group_packing.empty() && !HasSnapshotPool()) {
+        throw std::invalid_argument("Scheduler: snapshot packing requires a snapshot pool");
+    }
+    const auto validate_packing = [&](const auto& packing, std::int64_t parents) {
+        if (packing.size() != cache_groups.size()) {
             throw std::invalid_argument("Scheduler: Host pools require explicit packing for every cache group");
         }
         for (std::size_t i = 0; i < cache_groups.size(); ++i) {
-            const std::int32_t packing = host_group_packing[i];
-            if (packing <= 0 || packing % cache_groups[i].shard_count != 0) {
+            if (packing[i] <= 0 || packing[i] % cache_groups[i].shard_count != 0) {
                 throw std::invalid_argument("Scheduler: Host packing must be positive and divisible by shard_count");
             }
-            const std::int64_t parents =
-                std::max({host_allocator.NumUsableBlocks(), snapshot_allocator.NumUsableBlocks(),
-                          disk_allocator.NumUsableBlocks()});
-            if (parents * packing > std::numeric_limits<std::int32_t>::max()) {
+            if (parents * packing[i] > std::numeric_limits<std::int32_t>::max()) {
                 throw std::invalid_argument("Scheduler: Host cache block ids exceed int32 range");
             }
         }
+    };
+    if (HasHostCache() || HasSnapshotPool()) {
+        validate_packing(host_group_packing,
+                         std::max(host_allocator.NumUsableBlocks(), disk_allocator.NumUsableBlocks()));
+        if (HasSnapshotPool()) validate_packing(SnapshotGroupPacking(), snapshot_allocator.NumUsableBlocks());
     } else if (!host_group_packing.empty()) {
         throw std::invalid_argument("Scheduler: Host packing requires an L2 or snapshot pool");
     }
