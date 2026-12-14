@@ -172,12 +172,23 @@ def _make_mxfp4_moe_module(
         raw["w2_scale"].clone(),
         requires_grad=False,
     )
-    if w13_bias is not None:
-        module.w13_weight_bias = torch.nn.Parameter(
-            w13_bias.clone(), requires_grad=False
-        )
-    if w2_bias is not None:
-        module.w2_weight_bias = torch.nn.Parameter(w2_bias.clone(), requires_grad=False)
+    # Like a real MoELayer, a bias-free module declares both biases as None.
+    module.register_parameter(
+        "w13_weight_bias",
+        (
+            None
+            if w13_bias is None
+            else torch.nn.Parameter(w13_bias.clone(), requires_grad=False)
+        ),
+    )
+    module.register_parameter(
+        "w2_weight_bias",
+        (
+            None
+            if w2_bias is None
+            else torch.nn.Parameter(w2_bias.clone(), requires_grad=False)
+        ),
+    )
     return module
 
 
