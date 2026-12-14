@@ -4923,7 +4923,7 @@ never reaches memory.
   `R` a
   power-of-two head of 32 to 256 (the largest power of two not above `R`,
   capped at 256) plus an optional power-of-two tail of at least 32, so each
-  part fills whole 32-deep MFMA K steps: e.g. 128, 160, 256, 288, 320, 512.
+  part fills whole 32-deep MFMA K steps: for example 128, 160, 256, 288, 320, 512.
   Prefill batches need `H` divisible by 256 and `R` divisible by 32 and at
   least 96. Returns the mixed `[rows, H]` and the inject logits `[rows, 4]`
   (or `None`) in the input dtype.
