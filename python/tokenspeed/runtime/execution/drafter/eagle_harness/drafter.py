@@ -86,6 +86,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.device_chain import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     DevicePolicy,
+    publishes_verify_num,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.lanes import (
     Eagle4TreeLanes,
@@ -529,9 +530,8 @@ class EagleHarness(Eagle4):
         # an explicit table caps nothing.)
         full_only = self._verify_full_only()
         if full_only and caps.w_table is not None:
-            publishes = (
-                harness.compute_intensity != "chain_intensity"
-                and not self._device_chain_available
+            publishes = publishes_verify_num(
+                harness.compute_intensity, self._device_chain_available
             )
             if caps.source == "env" and publishes:
                 logger.warning(
