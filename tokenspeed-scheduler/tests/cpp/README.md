@@ -221,29 +221,60 @@ python3 test/ci_system/scheduler_perf_guard.py timing \
 
 `TOKENSPEED_SCHEDULER_SANITIZE` lists sanitizers to build the core library
 with, and with it every test, benchmark and binding that links the core. It is
-empty, meaning no sanitizer, by default. To run the C++ tests under
-AddressSanitizer (with LeakSanitizer) and UndefinedBehaviorSanitizer:
+empty, meaning no sanitizer, by default.
+
+CI (`.github/workflows/scheduler-cpp-test.yml`) runs the whole C++ suite three
+ways on every change to the scheduler:
+
+| Job | Build | Fails on |
+|---|---|---|
+| `gcc` | default flags, `TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS=ON` | any test failure, any compiler warning (see below) |
+| `asan-ubsan` | `-O1 -g1`, `address;undefined` | AddressSanitizer, LeakSanitizer and UBSan reports |
+| `tsan` | `-O1 -g1`, `thread` | ThreadSanitizer reports (data races, lock-order inversions, races on freed memory) |
+
+The sanitized jobs build without `NDEBUG`, so the debug-only invariant checks
+run too. To reproduce the `asan-ubsan` job locally:
 
 ```bash
-cmake -S tokenspeed-scheduler -B tokenspeed-scheduler/build/sanitize \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+cmake -S tokenspeed-scheduler -B tokenspeed-scheduler/build/asan \
+  -G Ninja -DCMAKE_CXX_FLAGS="-O1 -g1" \
   -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON \
   -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF \
   "-DTOKENSPEED_SCHEDULER_SANITIZE=address;undefined"
-cmake --build tokenspeed-scheduler/build/sanitize \
-  --target tokenspeed_scheduler_tests -j 8
+cmake --build tokenspeed-scheduler/build/asan --target tokenspeed_scheduler_tests
+cd tokenspeed-scheduler/build/asan
+ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1:strict_string_checks=1 \
 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-  tokenspeed-scheduler/build/sanitize/tokenspeed_scheduler_tests
+  ctest --output-on-failure -j 8
+```
+
+and the `tsan` job:
+
+```bash
+cmake -S tokenspeed-scheduler -B tokenspeed-scheduler/build/tsan \
+  -G Ninja -DCMAKE_CXX_FLAGS="-O1 -g1" \
+  -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON \
+  -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF \
+  -DTOKENSPEED_SCHEDULER_SANITIZE=thread
+cmake --build tokenspeed-scheduler/build/tsan --target tokenspeed_scheduler_tests
+cd tokenspeed-scheduler/build/tsan
+TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+  setarch "$(uname -m)" -R ctest --output-on-failure -j 8
 ```
 
 ASan stops at its first report and LeakSanitizer reports leaks at exit; UBSan
 only prints its reports unless `halt_on_error=1` is set. The compiler's
 sanitizer runtime libraries must be installed. When the environment sets
 `LD_PRELOAD`, ASan refuses to start because its runtime does not come first:
-run the tests with the compiler's `libasan` first in `LD_PRELOAD`. The build
-runs the test binary too, to list its tests for `gtest_discover_tests`; there,
-set `ASAN_OPTIONS=verify_asan_link_order=0` instead, since preloading ASan
-into CMake and Ninja would make LeakSanitizer fail them.
+run the tests with the compiler's `libasan` first in `LD_PRELOAD`. The tests
+are listed when CTest runs (`gtest_discover_tests(... DISCOVERY_MODE
+PRE_TEST)`), so the build itself never runs a sanitized binary.
+
+GCC 13's ThreadSanitizer aborts at startup with `FATAL: ThreadSanitizer:
+unexpected memory mapping` on kernels with 32 bits of mmap randomization
+(`vm.mmap_rnd_bits`), as on recent Ubuntu. `setarch -R` disables address-space
+randomization for the run without root; CI lowers `vm.mmap_rnd_bits` to 28
+instead.
 
 `FixedSlotResource.FreeSlotsArePoisonedUntilHandedOut` runs only in an ASan
 build and is skipped otherwise. `cache/core/fixed_slot_resource.h` detects ASan
@@ -253,3 +284,14 @@ with `__asan_poison_memory_region`: the slot's memory stays allocated, yet ASan
 reports a read through a stale pointer to the freed node. The test checks with
 `__asan_address_is_poisoned` that freed slots are poisoned and handed-out slots
 are not. Make sure the run reports it as passed, not skipped.
+
+# Compiler warnings
+
+The scheduler's own targets (the core library, the tests, the benchmarks and
+the Python extension; not GoogleTest or nanobind) build with `-Wall -Wextra
+-Wno-missing-field-initializers`: designated initializers that leave members at
+their defaults are idiomatic here. `TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS=ON`
+adds `-Werror`. Under GCC it keeps reporting, without failing on, the
+flow-sensitive warnings that misfire inside libstdc++ at `-O2`
+(`maybe-uninitialized`, `free-nonheap-object`, `array-bounds`,
+`stringop-overflow`) and GCC 13's `dangling-reference`.

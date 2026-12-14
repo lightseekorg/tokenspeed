@@ -45,6 +45,12 @@ outputs below `2**-126` can differ. The AMD per-layer chain normalizes with the
 Triton RMSNorm, whose reduction order differs, so the fused write there matches
 it to rounding only.
 
+## MLA latent writes
+
+`set_mla_kv_buffer_triton` picks its launch shape, and so its kernel, from
+the row count. A prefill writes as many rows as it commits, so under kernel
+warmup (`warm_variants`) one write compiles every shape.
+
 ## Range clearing
 
 `kvcache.zero_byte_ranges` dispatches by physical placement. Device allocations

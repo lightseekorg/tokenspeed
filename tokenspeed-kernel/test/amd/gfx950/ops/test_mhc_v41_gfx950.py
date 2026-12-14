@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel import workspace
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre,
@@ -238,11 +239,19 @@ def _within_ulps(actual, expected, ulps: int = 1) -> None:
     assert differing < 1e-3, differing
 
 
-# Rows from the kernel's minimum, a tail of neither 32 nor 4, a split count
-# change, and a hidden size whose last finish pass is partial.
+# Decode-sized rows (one per mega_mhc configuration, 138 with blocks that
+# share an XCD and a partial 32-row group), rows from the kernel's minimum, a
+# tail of neither 32 nor 4, a split count change, and a hidden size whose last
+# finish pass is partial.
 @pytest.mark.parametrize(
     "tokens,hidden",
     [
+        (6, 5120),
+        (138, 5120),
+        (384, 5120),
+        (500, 5120),
+        (768, 5120),
+        (mhc.SHIFTED_DECODE_MAX_TOKENS, 5120),
         (mhc.SHIFTED_MIN_TOKENS, 5120),
         (4100, 5120),
         (6001, 5120),
@@ -289,9 +298,10 @@ def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(
 
 
 def test_gluon_mhc_shifted_post_pre_norm_declines() -> None:
-    args = _shifted_args(64, seed=5)
+    args = _shifted_args(mhc.SHIFTED_DECODE_MAX_TOKENS + 1, seed=5)
     prepared = prepare_mhc_shifted_weight(args[5])
-    # Below the kernel's batch size the unfused path serves the boundary.
+    # Between the decode and the prefill batch sizes the unfused path serves
+    # the boundary.
     assert try_mhc_shifted_post_pre_norm(*args[:5], prepared, *args[6:]) is None
     assert (
         try_mhc_shifted_post_pre_norm_quantize_fp8(*args[:5], prepared, *args[6:])
@@ -310,14 +320,71 @@ def test_gluon_mhc_shifted_post_pre_norm_no_recompile_across_batches() -> None:
         rows = [t[:tokens] for t in args[:5]]
         mhc.launch_gluon_mhc_shifted_post_pre_norm_gfx950(*rows, *args[5:], quantize)
 
-    # Warm the cached and the streaming variants, with and without codes.
+    # Warm each mega_mhc configuration and the decode, cached and streaming
+    # joins, with and without codes.
     for quantize in (False, True):
-        run(2048, quantize)
-        run(4096, quantize)
+        for tokens in (6, 200, 384, 512, 768, 1536, 2048, 4096):
+            run(tokens, quantize)
     with assert_no_triton_compile(
+        mhc.gluon_mega_mhc_gfx950,
         mhc.gluon_mhc_shifted_post_pre_norm_gfx950,
         mhc.gluon_mhc_shifted_post_pre_norm_finish_gfx950,
+        mhc.gluon_mhc_shifted_finish_decode_gfx950,
     ):
-        for tokens in (33, 640, 2047, 4097, 4100, 6001, 8192):
+        counts = (1, 16, 33, 144, 250, 320, 400, 640, 1000, 1535, 2047, 4097, 4100)
+        for tokens in (*counts, 6001, 8192):
             for quantize in (False, True):
                 run(tokens, quantize)
+
+
+def test_gluon_mega_mhc_replays_in_a_graph() -> None:
+    """Repeated graph replays of mega_mhc match eager and re-arm the counters."""
+    args = list(_shifted_args(768, seed=13))
+    args[5] = prepare_mhc_shifted_weight(args[5])
+    for tokens in (6, 300, 768):
+        rows = [t[:tokens] for t in args[:5]]
+        assert mhc._mega_mhc_config(tokens, 5120, True, rows[1].device) is not None
+        # The eager launch allocates the arrival counters the graph reuses.
+        eager = [
+            t.clone()
+            for t in mhc.launch_gluon_mhc_shifted_post_pre_norm_gfx950(
+                *rows, *args[5:], True
+            )
+        ]
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = mhc.launch_gluon_mhc_shifted_post_pre_norm_gfx950(
+                *rows, *args[5:], True
+            )
+        # Every replay leaves the counters re-armed for the next.
+        for _ in range(3):
+            graph.replay()
+            torch.cuda.synchronize()
+            for actual, expected in zip(captured, eager, strict=True):
+                assert torch.equal(actual, expected)
+
+
+def test_mega_mhc_counters_stay_in_the_registered_region() -> None:
+    """mega_mhc's persistent counters are allocated in the registered region."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    pool = torch.cuda.MemPool()
+    region = workspace._STATE_REGION
+    cached = mhc._MEGA_MHC_COUNTERS.pop(device, None)
+    workspace.set_zeroed_state_region(lambda: torch.cuda.use_mem_pool(pool))
+    try:
+        counters = mhc._mega_mhc_counters(device)
+    finally:
+        workspace.set_zeroed_state_region(region)
+        mhc._MEGA_MHC_COUNTERS.pop(device, None)
+        if cached is not None:
+            mhc._MEGA_MHC_COUNTERS[device] = cached
+    assert counters is not None
+    pointer = counters.data_ptr()
+    pools = {
+        tuple(segment["segment_pool_id"])
+        for segment in torch.cuda.memory_snapshot()
+        if segment["device"] == device.index
+        and segment["address"] <= pointer < segment["address"] + segment["total_size"]
+    }
+    assert pools == {tuple(pool.id)}

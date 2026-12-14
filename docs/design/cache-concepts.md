@@ -163,7 +163,8 @@ retry path until `TargetRetired` and `RELEASE(Abort)` are emitted.
 
 A reader with frozen versioned Device targets pauses new peer reads across
 holders. The scheduler suppresses new lookups and discards answered but
-unreserved peer hits before admission, recording `reader_retirement_pending`.
+unreserved peer hits before admission, recording `local_blocked` (which
+consolidates reader-side capacity and retirement blocks).
 Requests continue through local cache matching and prefill with the remaining
 capacity. In-flight reads and holder serving keep their existing lifetimes.
 Only retirement of the last frozen target enables peer reads for new requests
