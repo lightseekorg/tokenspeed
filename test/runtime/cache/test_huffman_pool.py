@@ -30,7 +30,8 @@ import torch
 
 
 def _check_pool():
-    from tokenspeed.runtime.cache.l2.huffman_pool import HuffmanPool, OnlineCalibration
+    from tokenspeed.runtime.cache.l2.huffman.config import OnlineCalibration
+    from tokenspeed.runtime.cache.l2.huffman.pool import HuffmanPool
     from tokenspeed.runtime.cache.l2.layerwise_load import LayerwiseLoadTracker
     from tokenspeed.runtime.cache.transfer.layout import (
         CacheField,

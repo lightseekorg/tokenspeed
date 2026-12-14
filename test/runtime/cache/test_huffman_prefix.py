@@ -93,14 +93,14 @@ def _advance(scheduler, event):
 
 
 def _exercise(*, compressed_prefix: bool):
-    from dataclasses import replace
+    from tempfile import TemporaryDirectory
 
     import numpy as np
     from tokenspeed_engine import scheduler as ts
 
-    from tokenspeed.runtime.cache.l2.calibrate_kv import calibrate
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
-    from tokenspeed.runtime.cache.l2.huffman_config import HuffmanSettings
+    from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
+    from tokenspeed.runtime.cache.l2.huffman.tables import calibrate
     from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
     from tokenspeed.runtime.cache.transfer.layout import (
         CacheField,
@@ -200,17 +200,18 @@ def _exercise(*, compressed_prefix: bool):
     if compressed_prefix:
         # The first write must contain a compressed and a raw block to test
         # partial tail returns. Online calibration starts with raw writes.
-        config = HuffmanSettings.from_json(
-            '{"packing":3,"tail_count":4,"online":{"groups_per_kind":1,"target_pages":2}}'
-        ).resolve(
-            combine_cache_transfer_layouts(target, draft, group_ids=("kv", "aux")),
-            specs,
-            parent_bytes=16384,
-        )
         pages = np.empty((2, 2, 2, 64, 16), dtype=np.uint8)
         pages[:, :, 0].fill(8)
         pages[:, :, 1].fill(17)
-        config = replace(config, calibration=calibrate(pages, groups_per_kind=1))
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "table.npz"
+            calibrate(pages, groups_per_kind=1).save(path)
+            settings = HuffmanSettings(packing=3, tail_count=4, table_path=str(path))
+            config = settings.resolve(
+                combine_cache_transfer_layouts(target, draft, group_ids=("kv", "aux")),
+                specs,
+                parent_bytes=16384,
+            )
     executor = HostCacheExecutor(
         pool,
         draft_pool=draft_pool,

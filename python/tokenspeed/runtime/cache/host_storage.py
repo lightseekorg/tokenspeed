@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 
 if TYPE_CHECKING:
-    from tokenspeed.runtime.cache.l2.huffman_storage import HostTailBinding
+    from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
     from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (

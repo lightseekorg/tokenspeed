@@ -25,36 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tokenspeed.runtime.cache.l2.huffman import HuffmanTables, KVCalibrator
-
-
-def calibrate(pages: np.ndarray, *, groups_per_kind: int) -> HuffmanTables:
-    """Aggregate byte counts without staging the full dump in memory."""
-    if (
-        pages.ndim != 5
-        or pages.shape[1] != 2
-        or not pages.size
-        or pages.dtype != np.uint8
-    ):
-        raise ValueError("expected uint8 [pages, 2, layers, tokens, channels]")
-    n, _, layers, tokens, channels = pages.shape
-    builder = KVCalibrator(
-        layers=layers,
-        channels=channels,
-        groups_per_kind=groups_per_kind,
-        target_pages=n,
-    )
-    offsets = np.arange(channels, dtype=np.int64) * 256
-    counts = np.zeros((2, layers, channels, 256), dtype=np.int64)
-    for page in pages:
-        for kind, layer in np.ndindex(2, layers):
-            symbols = page[kind, layer] + offsets
-            counts[kind, layer] += np.bincount(
-                symbols.ravel(), minlength=channels * 256
-            ).reshape(channels, 256)
-    table = builder.observe(counts, pages=n, tokens_per_page=tokens)
-    assert table is not None
-    return table
+from tokenspeed.runtime.cache.l2.huffman.tables import calibrate
 
 
 def main() -> None:

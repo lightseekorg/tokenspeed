@@ -31,13 +31,11 @@ import torch
 from tokenspeed_kernel.ops.kvcache.host_transfer import BlockTransferBatch
 
 from tokenspeed.runtime.cache.host_storage import HostCacheStorage
-from tokenspeed.runtime.cache.l2.huffman_config import HuffmanConfig
-from tokenspeed.runtime.cache.l2.huffman_pool import HuffmanPool
-from tokenspeed.runtime.cache.l2.huffman_storage import HostTailBinding, HuffmanLayout
+from tokenspeed.runtime.cache.l2.huffman.config import HuffmanConfig
+from tokenspeed.runtime.cache.l2.huffman.pool import HuffmanPool
+from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding, HuffmanLayout
 from tokenspeed.runtime.cache.l2.prefix import PrefixLoad, PrefixWrite, TransferRows
-from tokenspeed.runtime.cache.transfer.lanes import (
-    HostTransferLane,
-)
+from tokenspeed.runtime.cache.transfer.lanes import HostTransferLane
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 from tokenspeed.runtime.utils import get_device_module
 from tokenspeed.runtime.utils.host_sync import host_to_device
@@ -50,7 +48,7 @@ if TYPE_CHECKING:
 device_module = get_device_module()
 
 
-def _group_rows(rows, num_groups: int) -> BlockTransferBatch:
+def _group_rows(rows: TransferRows, num_groups: int) -> BlockTransferBatch:
     """Bucket translated restore triples in the same order as columnar L2 loads."""
     if isinstance(rows, BlockTransferBatch):
         return rows
@@ -126,11 +124,9 @@ class HuffmanPrefix:
     def shutdown(self) -> None:
         self._pool.finish_calibration()
 
-    def _split(self, batch: BlockTransferBatch):
+    def _ordinary_batch(self, batch: BlockTransferBatch) -> BlockTransferBatch:
         # Check all local coordinates against the reduced prefix capacity
         # before touching the shared allocation, including ordinary groups.
-        ordinary_host = list(batch.host_groups)
-        ordinary_device = list(batch.device_groups)
         for host, dev, packing, group in zip(
             batch.host_groups,
             batch.device_groups,
@@ -147,12 +143,16 @@ class HuffmanPrefix:
                 )
             ):
                 raise ValueError("block outside prefix transfer layout")
+        ordinary_host = list(batch.host_groups)
+        ordinary_device = list(batch.device_groups)
         i = self.group_index
         ordinary_host[i] = ordinary_host[i][:0]
         ordinary_device[i] = ordinary_device[i][:0]
         return BlockTransferBatch.from_group_pairs(ordinary_device, ordinary_host)
 
-    def _upload(self, batch: BlockTransferBatch, ids: np.ndarray):
+    def _upload(
+        self, batch: BlockTransferBatch, ids: np.ndarray
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         i = self.group_index
         pairs = np.column_stack((batch.device_groups[i], batch.host_groups[i]))
         device = self._pool.arena.device
@@ -164,7 +164,7 @@ class HuffmanPrefix:
                 host_to_device(torch.from_numpy(ids), dtype=torch.int32, device=device),
             )
 
-    def _transfer(self, ordinary: BlockTransferBatch, stream, submit) -> None:
+    def _transfer_ordinary(self, ordinary: BlockTransferBatch, stream, submit) -> None:
         if ordinary:
             submit(
                 ordinary,
@@ -181,13 +181,13 @@ class HuffmanPrefix:
     ) -> PrefixWrite:
         """Submit a granted write. A launch failure must not produce a store ACK."""
         batch = _group_rows(rows, len(self._layout.groups))
-        ordinary = self._split(batch)
+        ordinary = self._ordinary_batch(batch)
         blocks = batch.host_groups[self.group_index].copy()
         stream.wait_stream(prerequisite_stream)
         ticket = self.binding.tails.begin_write(blocks.tolist())
         try:
             with device_module.stream(stream):
-                self._transfer(ordinary, stream, lane.start_d2h)
+                self._transfer_ordinary(ordinary, stream, lane.start_d2h)
                 if blocks.size:
                     pairs, ids = self._upload(
                         batch, np.asarray(ticket.ids, dtype=np.int32)
@@ -233,13 +233,13 @@ class HuffmanPrefix:
         layer_ready: Callable[[int], None],
     ) -> None:
         batch = _group_rows(rows, len(self._layout.groups))
-        ordinary = self._split(batch)
+        ordinary = self._ordinary_batch(batch)
         ids = np.asarray(
             self.binding.tails.read_ids(batch.host_groups[self.group_index].tolist()),
             dtype=np.int32,
         )
         with device_module.stream(stream):
-            self._transfer(ordinary, stream, lane.start_h2d)
+            self._transfer_ordinary(ordinary, stream, lane.start_h2d)
             # The last consumer's event also fences whole-graph replay.
             # Even consumers without K/V must therefore publish in order.
             next_layer = 0

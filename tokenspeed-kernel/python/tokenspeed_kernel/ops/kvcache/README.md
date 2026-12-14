@@ -290,7 +290,8 @@ A Device block holds the same number of codec pages as a Host block.
 
 `huffman_host` copies the used words of each slot and accesses a separate
 tail only for a raw page. Reads use the stream directory to fetch just
-the selected layers. Keep slot-relative offsets intact through decoding. Parent rows and tails can have trailing padding.
+the selected layers. Keep slot-relative offsets intact through decoding.
+Parent rows and tails can have trailing padding.
 The Host block ID is one-based and the tail index is zero-based. The pool
 owner validates and pins the mappings for the lifetime of the transfer.
 Do not read the marker as a completion flag. Wait for stream completion

@@ -225,8 +225,19 @@ configuration is
   A later write installs the finished table for subsequent encoding.
   For reuse, replace
   `"online":{...}` with `"table_path":"/path/to/table.npz"` on the worker.
-  Use the [calibration tool](../design/cache-concepts.md#calibrating-byte-codes-for-host-kv)
-  with the same model, field order and byte channels.
+
+For offline calibration, save a representative sample as a uint8 NumPy
+array with axes `[page, K/V, layer, token, byte channel]`, keys first.
+Use the serving model's consumer order and omit padding and unused rows.
+
+```sh
+python -m tokenspeed.runtime.cache.l2.calibrate_kv pages.npy tables.npz --groups-per-kind 16
+```
+
+Choose at most one group per layer-channel pair and at most 128 per kind.
+The saved table covers all 256 byte values, including unseen ones. Reuse it
+across starts with the same model and layout. A shape check cannot detect
+a change in field order.
 
 ### Requirements and deployment
 

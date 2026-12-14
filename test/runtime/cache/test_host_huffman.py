@@ -25,8 +25,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tokenspeed.runtime.cache.l2.calibrate_kv import calibrate
-from tokenspeed.runtime.cache.l2.huffman import MAX_BITS, HuffmanTables, KVCalibrator
+from tokenspeed.runtime.cache.l2.huffman.tables import (
+    MAX_BITS,
+    HuffmanTables,
+    KVCalibrator,
+    calibrate,
+)
 
 
 def histogram(pages: np.ndarray) -> np.ndarray:

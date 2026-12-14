@@ -26,15 +26,21 @@ import numpy as np
 import pytest
 
 from tokenspeed.runtime.cache.host_storage import HostCachePlan
-from tokenspeed.runtime.cache.l2.calibrate_kv import calibrate
-from tokenspeed.runtime.cache.l2.huffman_config import HuffmanSettings
-from tokenspeed.runtime.cache.l2.huffman_storage import HuffmanLayout
+from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
+from tokenspeed.runtime.cache.l2.huffman.storage import HuffmanLayout
+from tokenspeed.runtime.cache.l2.huffman.tables import calibrate
 from tokenspeed.runtime.cache.transfer.layout import (
     CacheField,
     CacheGroupLayout,
     CacheTransferLayout,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+_ONLINE = {
+    "packing": 3,
+    "tail_count": 8,
+    "online": {"groups_per_kind": 4, "target_pages": 7},
+}
 
 
 def _layout():
@@ -72,9 +78,7 @@ def test_online_uses_compact_parent_and_charges_overflow_against_host_budget():
     raw = HostCachePlan.build(layout, group_specs=specs, block_alignment=1)
     size = raw.parent_bytes
     assert raw.packing == raw.virtual_packing == (1, 2)
-    settings = HuffmanSettings.from_json(
-        '{"packing":3,"tail_count":8,"online":{"groups_per_kind":4,"target_pages":7}}'
-    )
+    settings = HuffmanSettings.from_json(json.dumps(_ONLINE))
     config = settings.resolve(layout, specs, parent_bytes=size)
     assert (config.group_id, config.channels, config.tokens_per_page, config.parts) == (
         "kv",
@@ -93,6 +97,7 @@ def test_online_uses_compact_parent_and_charges_overflow_against_host_budget():
         alignment=config.alignment,
     )
     assert (plan.parents, plan.packing, plan.blocks) == (11, 3, 33)
+    assert plan.tail_bytes == 2820 and plan.tail_stride == 2944
     assert plan.parents * size + plan.tail_stride * plan.tail_count <= 12 * size
 
 
@@ -123,13 +128,8 @@ def test_offline_table_uses_participating_layers_and_byte_channels(tmp_path):
     ],
 )
 def test_invalid_options_rejected_at_parse(override):
-    value = {
-        "packing": 3,
-        "tail_count": 8,
-        "online": {"groups_per_kind": 4, "target_pages": 7},
-    }
     with pytest.raises(ValueError, match="--kvstore-huffman-config"):
-        HuffmanSettings.from_json(json.dumps(value | override))
+        HuffmanSettings.from_json(json.dumps(_ONLINE | override))
 
 
 @pytest.mark.parametrize(
@@ -143,11 +143,20 @@ def test_invalid_options_rejected_at_parse(override):
     ],
 )
 def test_incompatible_geometry_fails_before_allocation(override):
-    value = {
-        "packing": 3,
-        "tail_count": 8,
-        "online": {"groups_per_kind": 4, "target_pages": 7},
-    }
-    settings = HuffmanSettings.from_json(json.dumps(value | override))
+    settings = HuffmanSettings.from_json(json.dumps(_ONLINE | override))
     with pytest.raises(ValueError):
         settings.resolve(*_layout(), parent_bytes=32768)
+
+
+@pytest.mark.parametrize("parents, error", [(1, ValueError), (2**30, OverflowError)])
+def test_tail_reservation_requires_addressable_prefix_blocks(parents, error):
+    with pytest.raises(error):
+        HuffmanLayout.plan(
+            total_parents=parents,
+            parent_bytes=8192,
+            block_bytes=4096,
+            parts=2,
+            slot_bytes=1280,
+            tail_count=6,
+            alignment=128,
+        )

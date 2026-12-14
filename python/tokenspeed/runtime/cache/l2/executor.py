@@ -126,8 +126,8 @@ from tokenspeed.runtime.utils.pinned_host_observation import (
 )
 
 if TYPE_CHECKING:
-    from tokenspeed.runtime.cache.l2.huffman_config import HuffmanConfig
-    from tokenspeed.runtime.cache.l2.huffman_storage import HostTailBinding
+    from tokenspeed.runtime.cache.l2.huffman.config import HuffmanConfig
+    from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding
 
 logger = get_colorful_logger(__name__)
 device_module = get_device_module()
@@ -635,7 +635,7 @@ class HostCacheExecutor:
                 )
             prefix_packing = self.host_storage.group_packing
             if huffman_config is not None:
-                from tokenspeed.runtime.cache.l2.huffman_prefix import HuffmanPrefix
+                from tokenspeed.runtime.cache.l2.huffman.prefix import HuffmanPrefix
 
                 huffman = HuffmanPrefix(
                     self.layout,

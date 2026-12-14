@@ -76,8 +76,8 @@ class HuffmanLayout:
         tail_bytes = block_bytes // parts - slot_bytes + 4
         if tail_bytes < 4 or slot_bytes * parts > parent_bytes or tail_count < parts:
             raise ValueError("invalid Host head or tail capacity")
-        stride = -(-tail_bytes // alignment) * alignment
-        tail_parents = -(-(stride * tail_count) // parent_bytes)
+        stride = (tail_bytes + alignment - 1) // alignment * alignment
+        tail_parents = (stride * tail_count + parent_bytes - 1) // parent_bytes
         parents = total_parents - tail_parents
         if parents < 1:
             raise ValueError("tail reservation leaves no prefix parents")

@@ -77,28 +77,39 @@ class HuffmanTables:
     lengths: np.ndarray
 
     def __post_init__(self) -> None:
-        g, n = self.groups, self.lengths
-        if g.dtype != np.uint8 or g.ndim != 3 or g.shape[0] != 2 or not g.size:
+        groups, lengths = self.groups, self.lengths
+        if (
+            groups.dtype != np.uint8
+            or groups.ndim != 3
+            or groups.shape[0] != 2
+            or not groups.size
+        ):
             raise ValueError("expected uint8 groups [2, layers, channels]")
         if (
-            n.dtype != np.uint8
-            or n.ndim != 2
-            or n.shape[1] != _SYMBOLS
-            or not 0 < len(n) <= 256
-            or len(n) % 2
+            lengths.dtype != np.uint8
+            or lengths.ndim != 2
+            or lengths.shape[1] != _SYMBOLS
+            or not 0 < len(lengths) <= 256
+            or len(lengths) % 2
         ):
             raise ValueError(
                 "expected an equal number of K and V codebooks of 256 bytes"
             )
-        split = len(n) // 2
-        if g[0].max() >= split or g[1].min() < split or g[1].max() >= len(n):
+        split = len(lengths) // 2
+        if (
+            groups[0].max() >= split
+            or groups[1].min() < split
+            or groups[1].max() >= len(lengths)
+        ):
             raise ValueError("invalid K or V group")
-        if n.min() < 1 or n.max() > MAX_BITS:
+        if lengths.min() < 1 or lengths.max() > MAX_BITS:
             raise ValueError("invalid code length")
         # Kraft equality means every decoder entry is covered exactly once.
-        if np.any((1 << (MAX_BITS - n.astype(np.int32))).sum(axis=1) != 1 << MAX_BITS):
+        if np.any(
+            (1 << (MAX_BITS - lengths.astype(np.int32))).sum(axis=1) != 1 << MAX_BITS
+        ):
             raise ValueError("incomplete or oversubscribed codebook")
-        g.flags.writeable = n.flags.writeable = False
+        groups.flags.writeable = lengths.flags.writeable = False
 
     def codes(self) -> np.ndarray:
         """Return right-aligned canonical codes indexed by group and byte."""
@@ -185,3 +196,32 @@ class KVCalibrator:
         )
         self._counts = None
         return self.tables
+
+
+def calibrate(pages: np.ndarray, *, groups_per_kind: int) -> HuffmanTables:
+    """Aggregate byte counts without staging the full dump in memory."""
+    if (
+        pages.ndim != 5
+        or pages.shape[1] != 2
+        or not pages.size
+        or pages.dtype != np.uint8
+    ):
+        raise ValueError("expected uint8 [pages, 2, layers, tokens, channels]")
+    n, _, layers, tokens, channels = pages.shape
+    builder = KVCalibrator(
+        layers=layers,
+        channels=channels,
+        groups_per_kind=groups_per_kind,
+        target_pages=n,
+    )
+    offsets = np.arange(channels, dtype=np.int64) * 256
+    counts = np.zeros((2, layers, channels, 256), dtype=np.int64)
+    for page in pages:
+        for kind, layer in np.ndindex(2, layers):
+            symbols = page[kind, layer] + offsets
+            counts[kind, layer] += np.bincount(
+                symbols.ravel(), minlength=channels * 256
+            ).reshape(channels, 256)
+    table = builder.observe(counts, pages=n, tokens_per_page=tokens)
+    assert table is not None
+    return table

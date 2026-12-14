@@ -1082,106 +1082,34 @@ A load-back's source is a published Host entry. L3 may return partial or
 missing objects before admission; publication requires complete rows and proven
 native retirement. The existing group matcher chooses the reusable boundary.
 
-### Calibrating byte codes for Host KV
+### Lossless Host KV compression
 
-The calibration API in `runtime/cache/l2/huffman.py` models **byte values**,
-independently for keys and values. Each pool collects histograms indexed by
-kind, layer, byte channel and symbol. Submit completed write-back batches once,
-in order, with the number of valid pages and tokens per page. Padding and
-unused rows must be excluded. Calibration consumes counts on the CPU and does
-not retain request data or allocate device storage.
+`HostCachePlan` derives raw packing and field offsets from the merged target
+and draft layout. The executor selects a `PrefixTransfer` once at startup.
+Both implementations share the same streams, consumer tracking and ACK queue.
 
-`KVCalibrator.observe` returns `None` until the target page count is met. It
-includes the whole batch that crosses the threshold, then returns the same
-tables for the rest of the pool lifetime. Keep earlier writes readable as raw
-bytes. Never reinterpret an existing page with a newly built table. The pool
-geometry is fixed before calibration. Code lengths alone do not determine the
-space needed for aligned blocks, headers or overflow storage.
+`HuffmanPrefix` reserves whole Host parents for overflow tails before
+advertising capacity. Only the selected full-history group uses denser
+slots in the remaining parents. Other groups and retraction snapshots
+keep raw packing. The [scheduler](scheduler.md) owns the tail reservations.
+The executor reports actual spills after the write fence and before the
+first ACK in that batch. A failed submission drains without acknowledging
+a partial copy.
 
-For offline calibration, supply a uint8 NumPy array with axes
-`[page, K/V, layer, token, byte channel]`, keys first. For example, run
+`HuffmanPool` orders K/V pairs by consumer. Each direction has bounded scratch
+in the memory saver's `cache_transfer` region. A load uses committed IDs and
+copies ordinary fields first. It publishes each consumer after its last
+scatter, including consumers without KV fields. Image restores wait for
+both tiers without publishing layer events.
 
-```sh
-python -m tokenspeed.runtime.cache.l2.calibrate_kv pages.npy tables.npz --groups-per-kind 16
-```
+The pool loads a saved codebook or samples the first configured number of
+pages, excluding warmup. A worker waits for the histogram copy and builds
+the table while writes continue in raw format. A later write uploads the
+table on the writer stream before encoding. Its fence orders subsequent
+reads. Raw pages remain readable without a table.
 
-Choose at most one group per layer-channel pair and at most 128 per kind.
-The output contains a format version, the channel assignments and canonical
-code lengths. Load it with `HuffmanTables.load` using the expected layer and
-channel counts. Each group covers all 256 symbols, including unseen bytes.
-Sort by length and then byte value to reconstruct the canonical codes.
-The offline tool and the incremental API use the same builder. Enable serving explicitly with
-[`--kvstore-huffman-config`](../configuration/cache-tiers.md#lossless-host-kv-compression).
-
-### Bounded Host KV transfers
-
-`HuffmanPool` in `runtime/cache/l2/huffman_pool.py` moves one prefix group
-between a shared Device arena and pinned Host slots. The group supplies one
-K/V pair per participating layer. The pool follows layout consumer order
-even when the physical order differs. Snapshots use their original layout.
-
-Choose `OnlineCalibration` or supply compatible `HuffmanTables` at construction.
-Online calibration samples exactly the first requested number of codec pages
-and copies the aggregate histogram once into pinned CPU memory. A worker
-waits for the copy and builds the tables. Until a subsequent write sees
-them ready, all pages use the raw format. On that write the writer stream
-uploads the tables before encoding. Its completion fence also protects
-readers of compressed pages. Raw pages never consult the tables.
-An offline table skips sampling. Use the same field order and model for
-offline calibration as for serving.
-
-The transfer owner supplies validated block pairs and reserves a tail for
-each page that might overflow. Use one ordered stream per direction and
-fence source reuse, acknowledgements and tail recycling on completion.
-Each direction has independent scratch sized by the chunk limit. The
-transfer pool, codebooks and scratch use the memory saver's backed
-`cache_transfer` region. Reads transfer the first layer alone, then group adjacent layers to reduce
-launch overhead. A group signals its consumers after its last chunk. Any other fields for
-that consumer must also be ready before compute starts.
-
-### Prefix capacity and raw tails
-
-`HuffmanPrefix` uses one existing pinned allocation. Deduct whole parents
-for aligned raw tails first. In the remaining parents, the compressed
-group packs as many fixed-size slots as fit. Other groups retain their raw
-geometry. Only advertise the reduced parent count. Snapshot storage is
-separate and keeps its raw packing, even for the same group.
-
-`HostCacheExecutor` selects a `PrefixTransfer` once at startup. `RawPrefix`
-and `HuffmanPrefix` use the same stream ordering, consumer trackers, failure
-retirement and ACK queue. A prepared load supplies its resolved transport
-and either ready flags or a submission that records per-consumer events.
-An image restore uses neither, waiting for one ACK across both tiers.
-A write can attach feedback to its fence. The executor runs it once before
-acknowledging any operation in that batch.
-
-At startup, `HostCachePlan` computes the merged Host field offsets, parent
-size and raw packing once. The prefix and snapshot allocations share this
-geometry. The storage objects retain only the layout metadata. Check the
-compressed slot and tail budget before allocating either buffer.
-
-A single-rank `HostCacheExecutor` can take a `HuffmanConfig` for one
-kernel-backed L2 group. It advertises only prefix parents and translates
-their block IDs with the new packing. The snapshot pool and its translation
-keep the original packing. The device builder exports a CPU-only `HostTailBinding` through
-`HostCacheResources`. Before constructing the scheduler the host checks the
-advertised capacity, sets the snapshot packing and reserves the tail pool.
-It binds the resulting `scheduler.host_tails` before the control thread takes
-ownership. Both ends check the group geometry. The scheduler
-reserves the worst case before granting destinations and owns all tail
-IDs through the last Host reference (see [scheduler](scheduler.md)).
-A completed write fence protects Device source reuse. Poll it once to
-report which parts have a zero length word (raw), then send the normal
-write ACK. A failed submission drains the stream and propagates the error.
-It must never acknowledge a partial copy.
-
-Loads use only committed IDs. Ordinary fields run first on the same
-stream, then KV publishes in consumer order, including consumers with
-no KV fields. The caller holds all sources through load completion.
-The executor warms an unassigned block before serving without training the
-codebook on it. A prefix hit signals target and draft events after the last
-scatter for each consumer. An image restore uses the same decoder without
-publishing layer events.
+See [configuration and calibration](../configuration/cache-tiers.md#lossless-host-kv-compression)
+and the [page format](../../tokenspeed-kernel/python/tokenspeed_kernel/ops/kvcache/README.md#huffman-coding-for-byte-pages).
 
 ### Retraction image: two Host tiers, one executor, one ownership translation
 

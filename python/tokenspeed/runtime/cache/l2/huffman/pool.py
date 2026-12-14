@@ -35,8 +35,8 @@ from tokenspeed_kernel.ops.kvcache.huffman import (
     kv_byte_histogram,
 )
 
-from tokenspeed.runtime.cache.l2.huffman import HuffmanTables, KVCalibrator
-from tokenspeed.runtime.cache.l2.huffman_config import OnlineCalibration
+from tokenspeed.runtime.cache.l2.huffman.config import OnlineCalibration
+from tokenspeed.runtime.cache.l2.huffman.tables import HuffmanTables, KVCalibrator
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 

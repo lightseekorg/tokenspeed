@@ -3447,7 +3447,7 @@ class ServerArgs:
                     f"{', '.join(unsupported)}"
                 )
         if self.kvstore_huffman_config is not None:
-            from tokenspeed.runtime.cache.l2.huffman_config import HuffmanSettings
+            from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
 
             HuffmanSettings.from_json(self.kvstore_huffman_config)
             if (

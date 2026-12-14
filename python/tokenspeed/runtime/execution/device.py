@@ -2499,7 +2499,7 @@ def build_device_side(
             )
         }
         if server_args.kvstore_huffman_config is not None:
-            from tokenspeed.runtime.cache.l2.huffman_config import HuffmanSettings
+            from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
 
             huffman_config = HuffmanSettings.from_json(
                 server_args.kvstore_huffman_config

@@ -30,8 +30,8 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
-from tokenspeed.runtime.cache.l2.huffman import HuffmanTables
-from tokenspeed.runtime.cache.l2.huffman_storage import HuffmanLayout
+from tokenspeed.runtime.cache.l2.huffman.storage import HuffmanLayout
+from tokenspeed.runtime.cache.l2.huffman.tables import HuffmanTables
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.cache.host_storage import HostCachePlan
@@ -166,21 +166,6 @@ class HuffmanSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             )
         if self.tail_count < parts:
             raise ValueError("tail_count must cover at least one whole KV block")
-        if self.online is not None:
-            if self.online.groups_per_kind > layers * channels:
-                raise ValueError("more Huffman groups than layer-channel pairs")
-            # Before calibration every page uses a tail. A partly reserved block
-            # cannot be submitted to complete the sample.
-            if self.online.target_pages > self.tail_count // parts * parts:
-                raise ValueError(
-                    "tail_count cannot cover the online calibration sample"
-                )
-            calibration = self.online
-        else:
-            assert self.table_path is not None
-            calibration = HuffmanTables.load(
-                Path(self.table_path), layers=layers, channels=channels
-            )
         # Bound each direction's raw scratch to 32 MiB or one larger block.
         chunk_blocks = min(
             layout.num_lcm_blocks * group.cache_blocks_per_lcm_block,
@@ -194,7 +179,27 @@ class HuffmanSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             alignment=alignment,
             channels=channels,
             tokens_per_page=tokens,
-            calibration=calibration,
+            calibration=self._resolve_calibration(
+                layers=layers, channels=channels, parts=parts
+            ),
             chunk_blocks=chunk_blocks,
             layers_per_chunk=min(4, layers),
+        )
+
+    def _resolve_calibration(
+        self, *, layers: int, channels: int, parts: int
+    ) -> OnlineCalibration | HuffmanTables:
+        if self.online is not None:
+            if self.online.groups_per_kind > layers * channels:
+                raise ValueError("more Huffman groups than layer-channel pairs")
+            # Before calibration every page uses a tail. A partly reserved block
+            # cannot be submitted to complete the sample.
+            if self.online.target_pages > self.tail_count // parts * parts:
+                raise ValueError(
+                    "tail_count cannot cover the online calibration sample"
+                )
+            return self.online
+        assert self.table_path is not None
+        return HuffmanTables.load(
+            Path(self.table_path), layers=layers, channels=channels
         )
