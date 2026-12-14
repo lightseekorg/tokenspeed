@@ -543,6 +543,7 @@ def test_idle_graph_grammar_adds_an_identity_batch():
         forward_step=step,
         config=SimpleNamespace(output_length=1),
         capturable_grammar=grammar,
+        _wait_prev_d2h_event=lambda: None,
     )
     idle(
         executor,

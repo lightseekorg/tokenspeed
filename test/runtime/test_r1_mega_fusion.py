@@ -1442,7 +1442,10 @@ def test_execute_idle_forward_waits_prev_d2h_event():
     ex.token_to_kv_pool = SimpleNamespace()
     ex.config = SimpleNamespace(output_length=4)
     ex.grammar_runtime = None
-    ex.runtime_states = SimpleNamespace(valid_cache_lengths=torch.zeros((4,), dtype=torch.int32))
+    ex.runtime_states = SimpleNamespace(
+        valid_cache_lengths=torch.zeros((4,), dtype=torch.int32),
+        vocab_size=32,
+    )
     ex.input_buffers = SimpleNamespace(
         req_pool_indices_buf=torch.zeros((4,), dtype=torch.int64),
         extend_prefix_lens_buf=torch.zeros((0,), dtype=torch.int32),
