@@ -348,9 +348,6 @@ def narrowing(saver):
 
 def capacity(saver):
     from tokenspeed.runtime.layers.attention.backends.state.kda import KdaAttnBackend
-    from tokenspeed.runtime.layers.attention.backends.state.mamba import (
-        MambaForwardMetadata,
-    )
 
     class Backend(KdaAttnBackend):
         """A weight-free state consumer using production capacity/checkpoint allocation."""
@@ -361,6 +358,7 @@ def capacity(saver):
             self.cache_pool = EmptyPool(Arena(saver))
             self.device = "cuda"
             self.forward_metadata = None
+            self.spec_num_tokens = 1
             self._state_group_ids = ("state",)
             self.states = torch.zeros(4, 2, device="cuda")
             self._prefill_metadata = {}
@@ -385,39 +383,11 @@ def capacity(saver):
         def _refresh_captured_prefill(self, metadata):
             pass
 
-        def init_forward_metadata(
-            self,
-            *,
-            bs,
-            extend_seq_lens,
-            extend_seq_lens_cpu,
-            req_pool_indices,
-            **kwargs,
-        ):
-            bounds = torch.cat(
-                (
-                    torch.zeros(1, dtype=torch.int32, device="cuda"),
-                    extend_seq_lens[:bs].cumsum(0).int(),
-                )
-            )
-            self.forward_metadata = MambaForwardMetadata(
-                query_start_loc=bounds,
-                scan_query_start_loc=bounds.long(),
-                query_start_loc_int64=bounds.long(),
-                extend_seq_lens_cpu=extend_seq_lens_cpu[:bs].clone(),
-                cu_extend_seq_lens_cpu=torch.cat(
-                    (
-                        torch.zeros(1, dtype=torch.int64),
-                        extend_seq_lens_cpu[:bs].long().cumsum(0),
-                    )
-                ),
-                req_pool_indices=req_pool_indices[:bs],
-                state_in_blocks_by_group={
-                    "state": torch.zeros(bs, dtype=torch.int32, device="cuda")
-                },
-                state_out_blocks_by_group={
-                    "state": torch.ones(bs, dtype=torch.int32, device="cuda")
-                },
+        def init_forward_metadata(self, *, bs, **kwargs):
+            # The toy pool delivers no cache-group tables: one two-slot state table.
+            table = torch.tensor([[0, 1]] * bs, dtype=torch.int32, device="cuda")
+            super().init_forward_metadata(
+                bs=bs, block_tables={"state": table}, **kwargs
             )
 
     class Inner(torch.nn.Module):
@@ -426,7 +396,8 @@ def capacity(saver):
             self.embed_tokens = torch.nn.Embedding(4, 16, device="cuda")
 
         def forward(self, input_ids, positions, ctx, *, input_embeds):
-            metadata = ctx.attn_backend.forward_metadata
+            # As the KDA forward reads its scan plan.
+            metadata = ctx.attn_backend._eager_prefill_metadata()
             result = input_embeds + metadata.query_start_loc[-1]
             if metadata.prefill_scan_plan is not None:
                 result = result + metadata.prefill_scan_plan.cu_chunks[-1]
@@ -442,14 +413,37 @@ def capacity(saver):
     contexts = {
         bucket: graph.make_dummy_batch(bucket, 1) for bucket, _ in graph._captures
     }
+    # A capture-time dummy batch's metadata, read as its warmup forward reads it.
+    retained.append(backend._eager_prefill_metadata())
+
+    def extend(req_pool_indices, lens, lens_cpu):
+        """Init arguments of an extend of ``lens`` new tokens per request, no prefix."""
+        zeros = torch.zeros_like(lens_cpu)
+        return dict(
+            bs=lens_cpu.numel(),
+            num_extends=lens_cpu.numel(),
+            req_pool_indices=req_pool_indices,
+            seq_lens=lens,
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens=lens,
+            extend_seq_lens_cpu=lens_cpu,
+            extend_prefix_lens=torch.zeros_like(lens),
+            extend_prefix_lens_cpu=zeros,
+            extend_replay_lens_cpu=zeros,
+            extend_prompt_lens_cpu=lens_cpu,
+            extend_with_prefix=False,
+            query_shard=None,
+        )
+
     # Grow checkpoint scratch through the backend's ordinary uncaptured-shape
     # entry while earlier retained views still reference the old allocation.
     with saver.named_region("attention_state"):
         backend.init_forward_metadata(
-            bs=1,
-            extend_seq_lens=torch.tensor([64], device="cuda"),
-            extend_seq_lens_cpu=torch.tensor([64]),
-            req_pool_indices=graph.input_buffers.req_pool_indices_buf[:1],
+            **extend(
+                graph.input_buffers.req_pool_indices_buf[:1],
+                torch.tensor([64], dtype=torch.int32, device="cuda"),
+                torch.tensor([64], dtype=torch.int32),
+            )
         )
     backend.prepare_prefill_metadata(64, 1, ForwardMode.EXTEND, capture=False)
     retained.append(backend.forward_metadata)
@@ -465,6 +459,15 @@ def capacity(saver):
                 continue
             with saver.named_region("attention_state"):
                 graph.make_dummy_batch(bucket, bs)
+            # A serving extend's metadata, replaced unread by the retained capacity.
+            ib = graph.input_buffers
+            backend.init_forward_metadata(
+                **extend(
+                    ib.req_pool_indices_buf[:bs],
+                    ib.extend_seq_lens_buf[:bs],
+                    ib.extend_seq_lens_cpu[:bs].clone(),
+                )
+            )
             backend.prepare_prefill_metadata(
                 bucket, bs, ForwardMode.EXTEND, capture=False
             )

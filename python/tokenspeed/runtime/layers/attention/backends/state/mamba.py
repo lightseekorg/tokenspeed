@@ -105,6 +105,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
 from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
 from tokenspeed.runtime.utils.host_sync import host_to_device
 from tokenspeed.runtime.utils.tensor import upload_packed
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+    allocating_in_named_region,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -194,17 +197,6 @@ def _build_cu_extend_seq_lens_cpu(
     return bounds
 
 
-@dataclass(frozen=True)
-class _DeferredPrefillScan:
-    """An eager extend's convolution and scan-plan inputs, built on first use."""
-
-    metadata: MambaForwardMetadata
-    query_start_loc: torch.Tensor
-    extend_seq_lens_cpu: torch.Tensor
-    # None where the forward scans without a whole-batch plan (a split MIXED).
-    scan_query_start_loc: torch.Tensor | None
-
-
 @dataclass
 class MambaForwardMetadata:
     query_start_loc: torch.Tensor | None
@@ -245,6 +237,9 @@ class MambaForwardMetadata:
     # from scan_query_start_loc (``_build_prefill_scan_plan``); None for scans
     # that plan inside each launch.
     prefill_scan_plan: Any = None
+    # The convolution schedule and scan plan above are still to build, on the
+    # eager forward's first read (``_eager_prefill_metadata``).
+    plans_on_first_read: bool = False
 
     @property
     def prefill_token_extent(self) -> int | None:
@@ -324,8 +319,6 @@ class MambaAttnBackend(AttentionBackend):
     # Whether a chain verify's conv update writes dense q/k/v rows and the
     # ReplaySSM payload (GDN's q | k | v channels and scalar a/b gates).
     _verify_conv_writes_rows: bool = False
-    # The last eager extend's deferred convolution and scan-plan inputs.
-    _deferred_prefill_scan: _DeferredPrefillScan | None = None
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig):
         super().__init__(config, spec)
@@ -1174,14 +1167,6 @@ class MambaAttnBackend(AttentionBackend):
             scan_state_checkpoints=scan_state_checkpoints,
             scan_checkpoint_rows=scan_checkpoint_rows,
         )
-        # A prefill-graph replay swaps in capacity metadata that plans its own.
-        self._deferred_prefill_scan = _DeferredPrefillScan(
-            metadata=self.forward_metadata,
-            query_start_loc=query_start_loc,
-            extend_seq_lens_cpu=extend_seq_lens_cpu,
-            scan_query_start_loc=None if split_mixed else scan_query_start_loc,
-        )
-
         if split_mixed:
             self._prepare_mixed_verify_metadata(
                 bs,
@@ -1191,6 +1176,12 @@ class MambaAttnBackend(AttentionBackend):
                 block_tables,
                 state_checkpoints=state_checkpoints,
             )
+        else:
+            # A prefill-graph replay swaps in capacity metadata that plans its own.
+            self.forward_metadata.plans_on_first_read = True
+            if allocating_in_named_region():
+                # Metadata a managed region retains (startup capture) plans inside it.
+                self._eager_prefill_metadata()
         # The split decode tail refreshes its own metadata first; publish the
         # complete forward's extend layout only after that refresh finishes.
         self._prefill_request_layout = request_layout
@@ -2846,19 +2837,17 @@ class MambaAttnBackend(AttentionBackend):
         """``forward_metadata``, with an eager extend's convolution metadata
         and scan plan built on first use (a replay's capacity metadata carries
         its own)."""
-        deferred = self._deferred_prefill_scan
         metadata = self.forward_metadata
-        if deferred is not None and deferred.metadata is metadata:
+        if metadata.plans_on_first_read:
             metadata.conv_prefill_metadata = build_causal_conv1d_prefill_metadata(
-                deferred.query_start_loc,
-                deferred.extend_seq_lens_cpu,
+                metadata.query_start_loc,
+                metadata.extend_seq_lens_cpu,
                 CAUSAL_CONV1D_BLOCK_M,
             )
-            if deferred.scan_query_start_loc is not None:
-                metadata.prefill_scan_plan = self._build_prefill_scan_plan(
-                    deferred.scan_query_start_loc
-                )
-            self._deferred_prefill_scan = None
+            metadata.prefill_scan_plan = self._build_prefill_scan_plan(
+                metadata.scan_query_start_loc
+            )
+            metadata.plans_on_first_read = False
         return metadata
 
     def _build_prefill_scan_plan(self, scan_query_start_loc: torch.Tensor) -> Any:
