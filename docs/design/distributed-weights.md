@@ -172,6 +172,11 @@ of these, so it continues to reject Mooncake/disk updates and `discard` at
 startup. An Ascend peer-weight owner outside this tree must make the same
 opt-in in the same release, otherwise its online updates are refused. On Ascend
 NPU, peer weights additionally support eager `decode` and aggregated (`null`)
-roles (`--enforce-eager`). All owners must remain available for the instance
+roles (`--enforce-eager`) with local expert execution. On an aggregated
+NPU worker, an owner-aligned EP group can instead run graph decode on its
+resident expert shards while prefill reads the full peer views eagerly. These
+ranks coordinate each forward so every rank selects the same execution path.
+See [expert weight sharing](../serving/parallelism/expert-weight-sharing.md)
+for the supported configuration. All owners must remain available for the instance
 lifetime; deployment must terminate the instance on worker failure. Independent
 forwarding does not provide owner replacement or recovery after an owner fails.

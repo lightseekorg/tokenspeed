@@ -300,6 +300,63 @@ def test_peer_weights_accept_cuda_memory_saver(policy, extra):
     assert args.weight_memory_policy == policy
 
 
+SHARED_EP8 = [
+    "--model",
+    "x",
+    "--device",
+    "npu",
+    "--world-size",
+    "8",
+    "--nprocs-per-node",
+    "8",
+    "--data-parallel-size",
+    "8",
+    "--attn-tp-size",
+    "1",
+    "--dense-tp-size",
+    "1",
+    "--ep-size",
+    "8",
+    "--moe-tp-size",
+    "1",
+    "--moe-weight-sharing-size",
+    "8",
+    "--disaggregation-mode",
+    "null",
+    "--disable-prefill-graph",
+    "--disable-pdl",
+    "--numerics",
+    "rl-bitwise",
+    "--speculative-algorithm",
+    "DFLASH",
+    "--speculative-draft-model-path",
+    "draft",
+]
+
+
+def test_owner_aligned_ep_accepts_aggregated_graph_decode(tmp_path):
+    (tmp_path / "config.json").write_text(
+        '{"model_type":"llama","architectures":["LlamaForCausalLM"]}'
+    )
+    args = prepare_server_args(SHARED_EP8 + ["--model", str(tmp_path)])
+    assert args.mapping.uses_shared_expert_decode_ep
+    assert args.mapping.requires_forward_coordination
+    assert not args.enforce_eager
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        ["--disaggregation-mode", "decode"],
+        ["--numerics", "auto"],
+        ["--speculative-algorithm", "EAGLE3"],
+    ],
+)
+def test_owner_aligned_ep_rejects_incompatible_serving_modes(override):
+    with pytest.raises(ValueError, match="owner-aligned EP decode requires"):
+        prepare_server_args(SHARED_EP8 + override)
+
+
 @pytest.mark.parametrize("role", ["decode", "null"])
 def test_peer_weights_accept_npu_eager_decode_and_aggregated_roles(role):
     args = prepare_server_args(
