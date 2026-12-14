@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 from types import SimpleNamespace
@@ -1465,6 +1466,24 @@ def test_eagle_taps_are_the_full_stream_after_each_named_block(
         assert torch.equal(taps[1], stream_after(3))
         # Not the stream entering the named block.
         assert not torch.equal(taps[0], outputs[0][1])
+
+    class RecordingSink:
+        """A DFLASH capture sink that keeps what the target hands it."""
+
+        def __init__(self) -> None:
+            self.seen: list[tuple[int, torch.Tensor]] = []
+
+        def on_target_capture(self, capture_idx: int, hidden: torch.Tensor) -> None:
+            self.seen.append((capture_idx, hidden.clone()))
+
+    # An armed sink receives each DFLASH tap as the forward produces it.
+    sink = RecordingSink()
+    _, taps = model.model(
+        tokens, None, dataclasses.replace(ctx, target_capture_sink=sink)
+    )
+
+    assert [capture_idx for capture_idx, _ in sink.seen] == [0, 1]
+    assert all(torch.equal(seen, tap) for (_, seen), tap in zip(sink.seen, taps))
 
 
 if __name__ == "__main__":

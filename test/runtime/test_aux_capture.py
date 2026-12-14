@@ -57,6 +57,7 @@ from tokenspeed.runtime.models.glm5 import (  # noqa: E402
 from tokenspeed.runtime.models.gpt_oss import GptOssForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.llama import LlamaForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.longcat_flash import (  # noqa: E402
+    LongcatFlashForCausalLM,
     _RuntimeLongcatDecoderLayer,
     _RuntimeLongcatModel,
 )
@@ -563,6 +564,23 @@ def test_capture_refuses_ids_no_layer_outputs(model_cls, draft):
     with pytest.raises(ValueError, match=f"{draft} target layer ids must be unique"):
         set_layers([1, 1])
     assert "layers_to_capture" not in vars(lm.model)
+
+
+@pytest.mark.parametrize("draft", ["EAGLE3", "DFLASH"])
+def test_longcat_refuses_the_last_layer_its_loop_never_taps(draft):
+    lm = _bare(LongcatFlashForCausalLM)
+    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
+    set_layers = {
+        "EAGLE3": lm.set_eagle3_layers_to_capture,
+        "DFLASH": lm.set_dflash_layers_to_capture,
+    }[draft]
+
+    with pytest.raises(ValueError, match=r"not the final norm; got ids \[3\]"):
+        set_layers([0, 3])
+
+    set_layers([2, 0])
+
+    assert lm.model.layers_to_capture == [1, 3]
 
 
 if __name__ == "__main__":
