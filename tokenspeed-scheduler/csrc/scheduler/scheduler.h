@@ -119,6 +119,8 @@ class Scheduler {
 public:
     explicit Scheduler(SchedulerConfig config);
     Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy);
+    // Detaches the KV event sink first: members destroyed after the KV event
+    // index (in-flight transfers, pending Host stores) still release holds.
     ~Scheduler();
 
     // The stall diagnostic (docs/design/scheduler.md §2): consecutive plans

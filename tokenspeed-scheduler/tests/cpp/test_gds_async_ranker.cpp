@@ -49,11 +49,11 @@ struct TestChain {
 
     static TestChain Make(std::int32_t seed_base, std::int32_t num_pages) {
         TestChain chain;
-        chain.tokens.resize(static_cast<std::size_t>(num_pages * kPage));
+        chain.tokens.resize(static_cast<std::size_t>(num_pages) * kPage);
         std::iota(chain.tokens.begin(), chain.tokens.end(), seed_base);
         ContentHash prior;
         for (std::int32_t p = 0; p < num_pages; ++p) {
-            prior = HashPrefixPage(std::span{chain.tokens}.subspan(static_cast<std::size_t>(p * kPage), kPage), prior);
+            prior = HashPrefixPage(std::span{chain.tokens}.subspan(static_cast<std::size_t>(p) * kPage, kPage), prior);
             chain.hashes.push_back(prior.ToString());
         }
         return chain;
@@ -146,7 +146,8 @@ TEST(GdsAsyncRankerTest, UnifiedReplicaAwareOrderingHostDiskUnbacked) {
     BlockPool device{64, {1, 1}};
     BlockPool host{64, {1, 1}};
     BlockPool disk{64, {1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, /*write_back=*/true, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, /*write_back_evictions=*/true, 0);
     // Use explicit divisors K_host = 100.0, K_disk = 10.0 and tiny Disk block cost so benefit stays clearly positive.
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}, 100.0, 10.0));
 
@@ -199,7 +200,8 @@ TEST(GdsAsyncRankerTest, UnifiedQueueHotBackedCanOutrankCheapColdUnbacked) {
     const auto specs = HybridSpecs();
     BlockPool device{64, {1, 1}};
     BlockPool host{64, {1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/false, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/false, 0);
     // With K_host = 2.0 and a positive quadratic term, a long Host-backed checkpoint has higher
     // effective score C(0, 32) / 2.0 / s than a short unbacked checkpoint C(0, 4) / s.
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.01, 1000.0}, {}, 2.0, 64.0));
@@ -227,7 +229,8 @@ TEST(GdsAsyncRankerTest, StaleSnapshotInterceptsPinLostHostCopyAndNewSharedBranc
     const auto specs = HybridSpecs();
     BlockPool device{64, {1, 1}};
     BlockPool host{64, {1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/false, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/false, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
 
     // 3 checkpoints before freezing the snapshot:
@@ -370,8 +373,10 @@ TEST(GdsAsyncRankerTest, MirroredRanksPinExactEpochDeterministically) {
     const auto specs = HybridSpecs();
     BlockPool dev0{64, {1, 1}}, host0{64, {1, 1}};
     BlockPool dev1{64, {1, 1}}, host1{64, {1, 1}};
-    auto rank0 = MakeCoordinator(specs, kPage, dev0, false, &host0, nullptr, nullptr, false, /*write_back=*/true, 0);
-    auto rank1 = MakeCoordinator(specs, kPage, dev1, false, &host1, nullptr, nullptr, false, /*write_back=*/true, 0);
+    auto rank0 =
+        MakeCoordinator(specs, kPage, dev0, false, &host0, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
+    auto rank1 =
+        MakeCoordinator(specs, kPage, dev1, false, &host1, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
     const auto gds_cfg = PrefixCacheEvictionConfig::Gds({0.5, 0.01});
     rank0.ConfigureEviction(gds_cfg);
     rank1.ConfigureEviction(gds_cfg);
@@ -482,7 +487,8 @@ TEST(GdsAsyncRankerTest, PlanTieredHostAllocationSyncRetryPreviewMatchesCommit) 
     const auto specs = HybridSpecs();
     BlockPool device{64, {1, 1}};
     BlockPool host{12, {1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/true, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
 
     auto& store = CacheCoordinatorTestAccess::Store(cache);
@@ -519,7 +525,8 @@ TEST(GdsAsyncRankerTest, RecoveryIndexLazyDirtyLeafFlushMatchesImmediate) {
     const auto specs = HybridSpecs();
     BlockPool device{64, {1, 1}};
     BlockPool host{64, {1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/true, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
 
     const auto c1 = TestChain::Make(100, 3);
@@ -559,7 +566,8 @@ TEST(GdsAsyncRankerTest, PromotedNonStrictLeafParentDoesNotBreakLowerTierChildOn
     const auto specs = HybridSpecs();
     BlockPool device{32, {1, 1}};
     BlockPool host{16, {1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/true, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
 
     // Lineage: parent P (2 pages) -> child C (4 pages).
@@ -617,7 +625,8 @@ TEST(GdsAsyncRankerTest, PostDropHostCleanupPreservesLiveLowerTierDescendantHost
     BlockPool host{32, {1, 1}};
     // WB disabled so Device eviction of P goes straight to logical drop -> markCheckpointDropped(P) ->
     // evictCheckpointExclusiveHostBlocks(P).
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/false, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/false, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
 
     // Lineage: parent P (2 pages) -> child C (4 pages).
@@ -671,7 +680,8 @@ TEST(GdsAsyncRankerTest, ConsumeUnbackedUnitDoesNotPartiallyEvictPageWithPinnedG
     };
     BlockPool device{32, {1, 1, 1}};
     BlockPool host{32, {1, 1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/true, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
 
     // Publish chain A (2 pages, lower score -> popped first) and chain B (4 pages, fallback victim).
@@ -720,7 +730,8 @@ TEST(GdsAsyncRankerTest, HostRollbackRestoresPromotedHostHeapAndTrace) {
     // Tight Host pool: 8 blocks total = 2 (HP pages 0,1) + 1 (HP state) + 2 (HC pages 2,3) + 1 (HC state)
     // + 2 (1-page high-score HH: 1 KV + 1 State) -> 0 free Host blocks.
     BlockPool host{8, {1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/true, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
     // Super-linear prefill cost so a long checkpoint has higher benefit/block than a short one.
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.01, 10.0}));
 
@@ -871,7 +882,8 @@ TEST(GdsAsyncRankerTest, SlidingWindowGroupRouteAvailabilityAndHostUsage) {
     };
     BlockPool device{64, {1, 1, 1}};
     BlockPool host{64, {1, 1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/true, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
 
     // Publish 4-page chain (16 tokens; active SWA window covers pages 2 and 3).
@@ -932,7 +944,8 @@ TEST(GdsAsyncRankerTest, VisitGdsHostCleaningCandidatesSkipsCheckpointEvictedInS
     BlockPool device{32, {1, 1}};
     BlockPool host{32, {1, 1}};
     BlockPool disk{32, {1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, /*write_back=*/true, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, /*write_back_evictions=*/true, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
 
     const auto c1 = TestChain::Make(100, 3);
@@ -987,7 +1000,8 @@ TEST(GdsAsyncRankerTest, ParentDevicePagesWriteBackAfterChildMovedToHostInEarlie
     const auto specs = HybridSpecs();
     BlockPool device{16, {1, 1}};
     BlockPool host{16, {1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/true, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
 
     const auto chain_c = TestChain::Make(100, 4);
@@ -1053,7 +1067,8 @@ TEST(GdsAsyncRankerTest, SlidingWindowSinkBlockRouteAvailabilityAndHostUsage) {
     };
     BlockPool device{64, {1, 1, 1}};
     BlockPool host{64, {1, 1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/true, 0);
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
 
     // Publish 4-page chain (16 tokens): active SWA window covers pages 2-3, sink covers page 0 (below win_first).

@@ -42,7 +42,7 @@ private:
     template <typename State>
     Prefetching start(State&& state) {
         state.admission.storage_prepared = true;
-        return Prefetching{std::move(state), std::move(lease_), deadline_us_, max_tokens_, std::move(tail_)};
+        return Prefetching{std::forward<State>(state), std::move(lease_), deadline_us_, max_tokens_, std::move(tail_)};
     }
     StorageLease lease_;
     std::int64_t deadline_us_;

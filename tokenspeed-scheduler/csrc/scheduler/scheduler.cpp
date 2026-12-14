@@ -180,6 +180,13 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     }
 }
 
+Scheduler::~Scheduler() {
+    // The sink reads kv_event_boundaries_, which is destroyed before the
+    // coordinator and the transfer managers whose in-flight segments release
+    // boundary holds (and so report mutations) on their way out.
+    coordinator_.SetCacheMutationSink(nullptr);
+}
+
 Request* Scheduler::findRequest(const std::string& request_id) {
     const auto it = requests_by_id_.find(request_id);
     return it == requests_by_id_.end() ? nullptr : it->second;
@@ -431,7 +438,7 @@ void Scheduler::registerKvEventPrefixPages(Request& request, std::span<const std
     bool have_prev_hash = (begin == 0);
     if (begin > 0) {
         if (auto cached = request.CachedKvEventBlockHash(begin - 1)) {
-            prev_hash = *cached;
+            prev_hash = cached;
             have_prev_hash = true;
         } else if (const KvEventBoundary* prev_boundary =
                        kv_event_boundaries_.Find(ContentHash{prefix_hashes[begin - 1]})) {
@@ -573,7 +580,7 @@ void Scheduler::registerKvEventTail(Request& request, std::span<const std::strin
     if (full_pages > 0) {
         const auto parent_page = static_cast<std::size_t>(full_pages - 1);
         if (auto cached = request.CachedKvEventBlockHash(parent_page)) {
-            parent_hash = *cached;
+            parent_hash = cached;
             have_parent_hash = true;
         } else if (const KvEventBoundary* prev_boundary =
                        kv_event_boundaries_.Find(ContentHash{prefix_hashes[parent_page]})) {
@@ -642,12 +649,6 @@ void Scheduler::markKvEventBoundaryForReconcile(KvEventBoundary* boundary) {
         boundary->needs_reconcile = true;
         kv_event_boundaries_to_reconcile_.push_back(boundary);
     }
-}
-
-Scheduler::~Scheduler() {
-    // Pending Host stores release boundary holds during member destruction,
-    // after the KV event index is gone. Stop callbacks while it is still live.
-    coordinator_.SetCacheMutationSink(nullptr);
 }
 
 void Scheduler::SetCacheEventSink(std::shared_ptr<CacheEventSink> sink) {

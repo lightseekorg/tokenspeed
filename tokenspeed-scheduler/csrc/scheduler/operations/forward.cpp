@@ -655,7 +655,7 @@ std::optional<Scheduler::ColdFirstChunkAdmission> Scheduler::tryAdmitLoneFirstCh
         return std::nullopt;
     }
     CheckpointMaterializationPlan cold_plan = PlanCheckpointMaterialization(
-        state_checkpoint, /*first_pos=*/0, cold_tokens, /*junction_tokens=*/0, config_.max_scheduled_tokens,
+        state_checkpoint, /*first_pos=*/0, cold_tokens, /*junction=*/0, config_.max_scheduled_tokens,
         coordinator_.PrefixGranularity(), checkpoints_.production, config_.cache_groups);
     if (cold_plan.NeedsExtraOutput()) {
         cold_plan = cold_plan.WithoutExtraOutput();

@@ -65,13 +65,13 @@ protected:
     }
 };
 
-TEST_F(KvCacheLifecycleTestSuite, Construct_AndSubmit_Waiting) {
+TEST_F(KvCacheLifecycleTestSuite, ConstructAndSubmitWaiting) {
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));
     EXPECT_EQ(scheduler_->WaitingSize(), 1u);
     EXPECT_EQ(scheduler_->DecodingSize(), 0u);
 }
 
-TEST_F(KvCacheLifecycleTestSuite, SingleRequest_PrefillDecodeFinish) {
+TEST_F(KvCacheLifecycleTestSuite, SingleRequestPrefillDecodeFinish) {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/2));

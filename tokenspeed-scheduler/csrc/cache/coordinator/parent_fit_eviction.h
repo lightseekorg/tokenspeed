@@ -240,7 +240,7 @@ inline ParentFitOutcome PlanParentFitEviction(
         std::optional<std::uint64_t> min_epoch;
         const auto consider_epoch = [&](std::optional<std::uint64_t> epoch) {
             if (epoch && (!min_epoch || *epoch < *min_epoch)) {
-                min_epoch = *epoch;
+                min_epoch = epoch;
             }
         };
 
