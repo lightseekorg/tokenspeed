@@ -39,6 +39,23 @@ pytestmark = pytest.mark.skipif(
 _TOP_K_DISABLED = 1 << 30
 
 
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_top_p_mantissa_carry(enable_pdl: bool) -> None:
+    # The first 4096 values have mass 0.75. Each mantissa is 2**22, so
+    # their sum wraps the low word four times and leaves it exactly zero.
+    probs = torch.full((2, 8192), 2**-14, device="cuda", dtype=torch.float32)
+    probs[:, :4096] *= 3
+    ks = torch.full((2,), _TOP_K_DISABLED, device="cuda", dtype=torch.int32)
+    ps = torch.tensor([0.75, 0.75 + 2**-24], device="cuda", dtype=torch.float32)
+    expected = probs.clone()
+    expected[0, :4096] = 1 / 4096
+    expected[0, 4096:] = 0
+    got = fused_topk_topp_renorm(
+        probs, ks, ps, enable_pdl=enable_pdl, in_place_skip=False
+    )
+    torch.testing.assert_close(got, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     "rows,vocab",
     [(4, 8191), (32, 163840), (4, 4092), (4, 4100), (128, 248320), (192, 248320)],
