@@ -1870,30 +1870,24 @@ class ServerArgs:
                 raise ValueError(
                     "Peer expert weights require auto, safetensors, or dummy checkpoint loading"
                 )
-            if self.device == "npu":
-                if self.disaggregation_mode not in ("prefill", "decode", "null"):
+            if self.mapping.uses_shared_expert_decode_ep:
+                if self.disaggregation_mode != "null":
                     raise ValueError(
-                        "Peer expert weights require prefill, decode, or aggregated serving"
+                        "DWDP prefill with owner-aligned EP decode uses an aggregated worker"
                     )
-            elif self.disaggregation_mode != "prefill":
+                if self.numerics not in BITWISE_ENVELOPES:
+                    raise ValueError(
+                        "DWDP prefill with EP decode requires batch-invariant numerics "
+                        "(for example --numerics rl-bitwise)"
+                    )
+            elif self.device != "npu" and self.disaggregation_mode != "prefill":
                 raise ValueError(
                     "Peer expert weights currently require a prefill instance"
                 )
-            if self.mapping.uses_shared_expert_decode_ep:
-                if not (
-                    self.device == "npu"
-                    and self.disaggregation_mode == "null"
-                    and self.numerics == "rl-bitwise"
-                    and self.speculative_algorithm == "DFLASH"
-                    and self.disable_prefill_graph
-                    and self.dense_weight_sharing_size is None
-                    and self.mapping.attn.dp_size == self.mapping.moe.ep_size
-                ):
-                    raise ValueError(
-                        "DWDP prefill with owner-aligned EP decode requires an aggregated "
-                        "NPU rl-bitwise DFlash worker, attention DP across all EP ranks, "
-                        "eager prefill and resident dense weights"
-                    )
+            elif self.disaggregation_mode not in ("prefill", "decode", "null"):
+                raise ValueError(
+                    "Peer expert weights require prefill, decode, or aggregated serving"
+                )
             elif self.mapping.requires_forward_coordination:
                 raise ValueError(
                     "Peer expert weights require fully local execution groups"

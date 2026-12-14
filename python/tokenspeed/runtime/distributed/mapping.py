@@ -754,6 +754,12 @@ class Mapping(MappingBase):
             and self.moe.tp_size == 1
         )
 
+    def reads_peer_experts(self, *, all_decode_or_idle: bool) -> bool:
+        """A coordinated decode step reads its resident EP shard on every rank."""
+        return self.moe_weight_sharing_size is not None and not (
+            all_decode_or_idle and self.uses_shared_expert_decode_ep
+        )
+
     @property
     def requires_forward_coordination(self) -> bool:
         return self.has_attn_dp and (

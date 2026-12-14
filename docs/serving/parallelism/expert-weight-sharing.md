@@ -27,17 +27,30 @@ sizing. Live checkpoint replacement requires restarting these workers.
 For more information about storage ownership and stream-ordering invariants,
 see [distributed immutable weights](../../design/distributed-weights.md).
 
-## Share the expert store with NPU decode
+## Share the expert store with decode
 
-An aggregated NPU model that supports both layouts can use local DWDP prefill
-and expert-parallel decode in one worker. For eight ranks, set
-`--disaggregation-mode null --data-parallel-size 8 --attn-tp-size 1
---dense-tp-size 1 --ep-size 8 --moe-tp-size 1 --moe-weight-sharing-size 8
---disable-prefill-graph --numerics rl-bitwise --speculative-algorithm DFLASH`.
-Configure the draft model and decode graph capture sizes for the deployment.
-The expert ownership group and the decode EP group must agree. The host
-coordinates forward modes across these ranks. The model adapter selects the
-prefill weight view or the owned decode shard for each forward.
+An aggregated worker can run local DWDP prefill and expert-parallel decode when
+its model adapter implements both weight views. Set the expert sharing size
+equal to the decode EP size, with MoE TP1. Multiple EP groups can tile the DP
+workers. For example, DP8 with EP4 gives ranks 0–3 and 4–7 separate stores,
+each containing one copy of the routed experts.
+
+The host coordinates every forward, including idle ranks. Any prefill work
+selects the full expert views and local row counts. An all-decode/idle round
+uses the resident shards and the row counts of each EP group. The adapter
+selects graph or eager implementations for its device and shapes. The fused
+layout requires a batch-invariant numerics envelope. In RL deployments use
+`--numerics rl-bitwise` and qualify against the trainer's logits for the same
+checkpoint, precision and teacher-forced token sequence.
+
+The exercised Ascend adapter uses DFlash and eager prefill. Its eight-rank
+configuration uses `--disaggregation-mode null --data-parallel-size 8
+--attn-tp-size 1 --dense-tp-size 1 --ep-size 8 --moe-tp-size 1
+--moe-weight-sharing-size 8 --disable-prefill-graph --numerics rl-bitwise
+--speculative-algorithm DFLASH`. Configure the draft model and graph sizes
+for the deployment. CUDA adapters also need a decode kernel bound to the
+owned shard before capture. Support for dedicated DWDP prefill alone covers
+only the full expert view.
 
 ## Start the K3 DWDP16 prefill role
 

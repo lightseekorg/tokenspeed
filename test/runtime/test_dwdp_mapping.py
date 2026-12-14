@@ -110,23 +110,76 @@ def test_collective_compute_still_requires_coordination():
         )
 
 
-@pytest.mark.parametrize("rank", range(8))
-def test_dwdp_prefill_and_ep8_decode_share_the_owner_group(rank):
-    mapping = Mapping(
-        rank=rank,
-        world_size=8,
-        attn_tp_size=1,
-        attn_dp_size=8,
-        dense_tp_size=1,
-        moe_tp_size=1,
-        moe_ep_size=8,
-        moe_weight_sharing_size=8,
-    )
-    assert mapping.uses_shared_expert_decode_ep
-    assert mapping.requires_forward_coordination
-    assert mapping.moe.ep_group == mapping.moe_weight_group == tuple(range(8))
-    assert mapping.moe.ep_rank == rank
-    assert mapping.attn.tp_group == (rank,)
+@pytest.mark.parametrize("world,ep", [(4, 2), (4, 4), (8, 4), (8, 8), (16, 8)])
+def test_dwdp_prefill_and_ep_decode_share_the_owner_group(world, ep):
+    for rank in range(world):
+        mapping = Mapping(
+            rank=rank,
+            world_size=world,
+            attn_tp_size=1,
+            attn_dp_size=world,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=ep,
+            moe_weight_sharing_size=ep,
+        )
+        assert mapping.uses_shared_expert_decode_ep
+        assert mapping.requires_forward_coordination
+        assert (
+            mapping.moe.ep_group
+            == mapping.moe_weight_group
+            == tuple(range(rank // ep * ep, (rank // ep + 1) * ep))
+        )
+        assert mapping.moe.ep_rank == rank % ep
+        assert mapping.attn.tp_group == (rank,)
+
+
+@pytest.mark.parametrize("all_decode", [False, True])
+def test_shared_decode_groups_use_the_coordinated_phase_and_their_own_rows(all_decode):
+    counts = [0, 2, 1, 0, 3, 0, 0, 1]
+    # A single extend on rank 6 switches every rank, including idle ranks.
+    if not all_decode:
+        counts[6] = 17
+    for rank, local in enumerate(counts):
+        mapping = Mapping(
+            rank=rank,
+            world_size=8,
+            attn_tp_size=1,
+            attn_dp_size=8,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=4,
+            moe_weight_sharing_size=4,
+        )
+        modes = [ForwardMode.DECODE if rows else ForwardMode.IDLE for rows in counts]
+        if not all_decode:
+            modes[6] = ForwardMode.EXTEND
+        ctx = ForwardContext(
+            None,
+            None,
+            int(local > 0),
+            int(modes[rank] == ForwardMode.EXTEND),
+            local,
+            modes[rank],
+            None,
+        )
+        metadata = DpForwardMetadata(
+            global_num_tokens=counts,
+            global_batch_size=[int(n > 0) for n in counts],
+            global_num_decodes=[int(mode == ForwardMode.DECODE) for mode in modes],
+            global_forward_mode=[mode.value for mode in modes],
+            all_decode_or_idle=all_decode,
+            all_extend=False,
+            need_idle_forward=True,
+        )
+        ctx.apply_dp_metadata(metadata, required=mapping.requires_forward_coordination)
+        assert mapping.reads_peer_experts(
+            all_decode_or_idle=ctx.all_decode_or_idle
+        ) == (not all_decode)
+        manager = CommManager(mapping, 0, True, False, False, query_sharded=False)
+        assert manager.moe_tp_ep_group_scattered_num_tokens(ctx) == [
+            counts[peer] for peer in mapping.moe.ep_group
+        ]
 
 
 BASE = [
@@ -300,61 +353,55 @@ def test_peer_weights_accept_cuda_memory_saver(policy, extra):
     assert args.weight_memory_policy == policy
 
 
-SHARED_EP8 = [
-    "--model",
-    "x",
-    "--device",
-    "npu",
-    "--world-size",
-    "8",
-    "--nprocs-per-node",
-    "8",
-    "--data-parallel-size",
-    "8",
-    "--attn-tp-size",
-    "1",
-    "--dense-tp-size",
-    "1",
-    "--ep-size",
-    "8",
-    "--moe-tp-size",
-    "1",
-    "--moe-weight-sharing-size",
-    "8",
-    "--disaggregation-mode",
-    "null",
-    "--disable-prefill-graph",
-    "--disable-pdl",
-    "--numerics",
-    "rl-bitwise",
-    "--speculative-algorithm",
-    "DFLASH",
-    "--speculative-draft-model-path",
-    "draft",
-]
-
-
-def test_owner_aligned_ep_accepts_aggregated_graph_decode(tmp_path):
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+@pytest.mark.parametrize("world,ep", [(4, 4), (8, 4), (8, 8)])
+def test_owner_aligned_ep_accepts_aggregated_decode(tmp_path, device, world, ep):
     (tmp_path / "config.json").write_text(
         '{"model_type":"llama","architectures":["LlamaForCausalLM"]}'
     )
-    args = prepare_server_args(SHARED_EP8 + ["--model", str(tmp_path)])
+    args = prepare_server_args(
+        BASE
+        + [
+            "--model",
+            str(tmp_path),
+            "--device",
+            device,
+            "--sampling-backend",
+            "greedy",
+            "--numerics",
+            "rl-bitwise",
+            "--nnodes",
+            "1",
+            "--world-size",
+            str(world),
+            "--nprocs-per-node",
+            str(world),
+            "--data-parallel-size",
+            str(world),
+            "--ep-size",
+            str(ep),
+            "--moe-weight-sharing-size",
+            str(ep),
+            "--disaggregation-mode",
+            "null",
+            "--disable-prefill-graph",
+            "--disable-pdl",
+        ]
+    )
     assert args.mapping.uses_shared_expert_decode_ep
     assert args.mapping.requires_forward_coordination
     assert not args.enforce_eager
 
 
-@pytest.mark.parametrize(
-    "override",
-    [
-        ["--disaggregation-mode", "decode"],
-        ["--numerics", "auto"],
-        ["--speculative-algorithm", "EAGLE3"],
-    ],
-)
-def test_owner_aligned_ep_rejects_incompatible_serving_modes(override):
-    with pytest.raises(ValueError, match="owner-aligned EP decode requires"):
-        prepare_server_args(SHARED_EP8 + override)
+def test_owner_aligned_ep_requires_batch_invariant_numerics():
+    with pytest.raises(ValueError, match="batch-invariant numerics"):
+        prepare_server_args(BASE + ["--ep-size", "16", "--disaggregation-mode", "null"])
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_owner_aligned_ep_requires_aggregated_worker(role):
+    with pytest.raises(ValueError, match="aggregated worker"):
+        prepare_server_args(BASE + ["--ep-size", "16", "--disaggregation-mode", role])
 
 
 @pytest.mark.parametrize("role", ["decode", "null"])
