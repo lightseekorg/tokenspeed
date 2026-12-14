@@ -248,8 +248,8 @@ def _selection_case(
         ]
         assert leaf._dcp_padded_decode_query
     if fused_query:
-        sharded[0].fuse_query_projections()
-        whole[0].fuse_query_projections()
+        sharded[0].prepare_indexer_projections()
+        whole[0].prepare_indexer_projections()
     prompt = 1200
     hidden = torch.randn(
         prompt + 2 * spec_width,
