@@ -35,7 +35,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (  #
 
 
 def _stats() -> AcceptStats:
-    return AcceptStats(8, {1: 1, 2: 2, 3: 4, 4: 4}, 4, torch.device("cpu"))
+    return AcceptStats(8, [0, 1, 2, 4, 4], 4, torch.device("cpu"))
 
 
 def test_counterfactual_curve():
@@ -49,6 +49,8 @@ def test_counterfactual_curve():
     )
     ranked = torch.arange(1, 9, dtype=torch.float32)
     stats.accepted(2, 0, ranked, torch.zeros(1, dtype=torch.int32))
+    # Booked into the sums allocated with the drafter: nothing allocates here.
+    assert stats._sums[(2, 8)].data_ptr() == stats._all_sums[1, 7].data_ptr()
     stats.open_round(2, extends=False)
     text = stats.summary()
     assert text.startswith("bs2 w8 1r")
@@ -82,7 +84,7 @@ def test_skips_unclean_rounds():
 
 
 def test_curve_reaches_a_window_of_32():
-    stats = AcceptStats(32, {1: 1}, 1, torch.device("cpu"))
+    stats = AcceptStats(32, [0, 1], 1, torch.device("cpu"))
     stats.open_round(1, extends=False)
     stats.verify_width(32)
     # Accepts slots 0, 3, 20.
