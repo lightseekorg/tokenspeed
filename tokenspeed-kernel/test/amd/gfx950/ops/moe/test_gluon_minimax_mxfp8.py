@@ -471,10 +471,10 @@ def test_projection_offsets_beyond_int32(large_axis):
     scales[token].fill_(127)
     weights[expert].fill_(0.125)
     weight_scales[expert].fill_(127)
-    sorted_ids = torch.full((32,), tokens, device="cuda", dtype=torch.int32)
+    sorted_ids = torch.full((16,), tokens, device="cuda", dtype=torch.int32)
     sorted_ids[0] = token
     sorted_experts = torch.tensor([expert], device="cuda", dtype=torch.int32)
-    valid = torch.tensor([32], device="cuda", dtype=torch.int32)
+    valid = torch.tensor([16], device="cuda", dtype=torch.int32)
     output = launch_gluon_mxfp8_precomputed_moe_apply_gfx950(
         codes,
         scales,
@@ -489,7 +489,9 @@ def test_projection_offsets_beyond_int32(large_axis):
         alpha=1.702,
         beta=1.0,
         limit=7.0,
-        block_m=32,
+        block_m=16,
+        block_n=64,
+        block_k=256,
     )
     offset = expert * columns * hidden if large_axis == "expert" else token * columns
     assert offset > 1 << 31

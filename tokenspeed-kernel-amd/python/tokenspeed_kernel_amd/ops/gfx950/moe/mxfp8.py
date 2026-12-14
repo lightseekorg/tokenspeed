@@ -64,7 +64,10 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
     if expert < 0:
         return
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=4, instr_shape=[32, 32, 64], transposed=True, warps_per_cta=[1, 4]
+        version=4,
+        instr_shape=[16, 16, 128] if BM == 16 else [32, 32, 64],
+        transposed=True,
+        warps_per_cta=[1, 4],
     )
     a_dot: gl.constexpr = gl.DotOperandLayout(0, mfma, 16)
     b_dot: gl.constexpr = gl.DotOperandLayout(1, mfma, 16)
@@ -188,6 +191,8 @@ def launch_gluon_mxfp8_precomputed_moe_apply_gfx950(
     beta: float,
     limit: float,
     block_m: int,
+    block_n: int,
+    block_k: int,
 ) -> torch.Tensor:
     """Project sorted routes, applying generalized SwiGLU for the gate/up leg.
 
@@ -197,6 +202,10 @@ def launch_gluon_mxfp8_precomputed_moe_apply_gfx950(
     order. Gate/up returns BF16 ``[tokens*top_k,I]``; down returns FP32 routes.
     Counts remain on-device. The caller handles zero-token batches.
     """
+    if block_m not in (16, 32):
+        raise ValueError("MXFP8 expert row tiles must be 16 or 32")
+    if block_n not in (64, 128, 256) or block_k not in (128, 256, 512):
+        raise ValueError("Unsupported MXFP8 projection tile")
     n = weights.shape[1] // 2 if gate_up else weights.shape[1]
     # Invalid routes are absent from the sorted plan. Initialize their activation
     # rows because the common quantizer processes the whole intermediate tensor.
@@ -209,7 +218,7 @@ def launch_gluon_mxfp8_precomputed_moe_apply_gfx950(
     # Scaled MFMA interprets E4M3 bytes directly. Byte loads also give masked
     # tails an exact zero without an unsupported integer-to-FP8 cast.
     gluon_mxfp8_precomputed_moe_apply_gfx950[
-        (triton.cdiv(sorted_ids.numel(), block_m), triton.cdiv(n, 128))
+        (triton.cdiv(sorted_ids.numel(), block_m), triton.cdiv(n, block_n))
     ](
         codes.view(torch.uint8),
         scales.view(torch.uint8),
@@ -228,8 +237,8 @@ def launch_gluon_mxfp8_precomputed_moe_apply_gfx950(
         BETA=beta,
         LIMIT=limit,
         BM=block_m,
-        BN=128,
-        BK=128,
+        BN=block_n,
+        BK=block_k,
         num_warps=4,
         num_stages=2,
         enable_fp_fusion=False,

@@ -5100,6 +5100,12 @@ scaled MFMAs with FP32 accumulation. Gate/up applies
 that intermediate to MXFP8 for down projection. The combine companion sums
 FP32 down outputs in route-slot order and rounds once to BF16.
 
+The provider uses a fixed 16-row, 64-column, 256-reduction tile for both
+projections. The aligner pads each expert to the same 16-row granularity.
+This configuration improves all measured TP4/TP8 projection shapes without
+specializing on live batch counts. The launcher accepts explicit tile
+dimensions for kernel tuning; they are static throughout serving.
+
 Dimensions are multiples of 32; column/reduction tile tails are masked.
 Token counts remain runtime values. Expert and route offsets are widened
 before multiplication. Invalid routes produce zero, and duplicate experts

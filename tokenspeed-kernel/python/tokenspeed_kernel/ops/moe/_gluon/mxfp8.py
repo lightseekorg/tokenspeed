@@ -147,7 +147,7 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
     experts, twice_intermediate, hidden = w.w13_weight.shape
     # The reused sorter stores padded row counts as int32.
     route_bucket = 1 << (max(1, tokens * top_k) - 1).bit_length()
-    if route_bucket + experts * 32 >= 1 << 31:
+    if route_bucket + experts * 16 >= 1 << 31:
         raise ValueError("Padded route count exceeds the aligner int32 range")
     if topk_ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("Route IDs must be int32 or int64")
@@ -163,8 +163,9 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
         topk_ids = torch.where((topk_ids >= 0) & (topk_ids < experts), topk_ids, -1)
     ids = topk_ids.to(torch.int32).contiguous()
     routes = topk_weights.to(torch.float32).contiguous()
+    # A fixed tile improves both decode and prefill without batch-size specialization.
     sorted_ids, sorted_experts, _, num_valid = moe_align_block_size_device(
-        ids, routes, experts, 32
+        ids, routes, experts, 16
     )
     xq, xs = quantize_mxfp8(x, solution="triton")
     intermediate = launch_gluon_mxfp8_precomputed_moe_apply_gfx950(
@@ -181,7 +182,9 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
         alpha=w.swiglu_arg.alpha,
         beta=w.swiglu_beta,
         limit=w.swiglu_arg.limit,
-        block_m=32,
+        block_m=16,
+        block_n=64,
+        block_k=256,
     )
     iq, scales = quantize_mxfp8(intermediate, solution="triton")
     down = launch_gluon_mxfp8_precomputed_moe_apply_gfx950(
@@ -198,7 +201,9 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
         alpha=w.swiglu_arg.alpha,
         beta=w.swiglu_beta,
         limit=w.swiglu_arg.limit,
-        block_m=32,
+        block_m=16,
+        block_n=64,
+        block_k=256,
     )
     return launch_gluon_mxfp8_precomputed_moe_apply_combine_gfx950(
         down, ids, routes, experts=experts
