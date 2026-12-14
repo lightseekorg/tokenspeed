@@ -99,8 +99,10 @@ CASES = [
     (12, 6, False, False),
     (24, 6, False, False),
     (24, 6, True, False),
+    (48, 6, True, False),
     (6, 6, False, True),
     (12, 6, False, True),
+    (48, 6, False, True),
 ]
 
 
@@ -241,7 +243,8 @@ def _assert_moe_close(got, want):
     the regular GEMM, so some E4M3 codes of its SiLU output sit one step off.
     An output element then moves by up to about one BF16 step of the
     output's largest magnitude, whatever its own size: at most 0.0063 of
-    that magnitude past the relative bound, measured at 1 to 24 rows. So
+    that magnitude past the relative bound, measured at 1 to 24 rows (the
+    48-row case also passes). So
     every element must lie within 2^-6 of its value plus 2^-7 of the largest
     magnitude (one BF16 step there).
     """

@@ -974,10 +974,14 @@ def _bootstrap_args(*, device: str, memory_saver: bool, role: str) -> ServerArgs
 @pytest.mark.parametrize(
     "device,role,memory_saver,protocol,required",
     [
-        ("cuda", "null", True, None, 2),
-        ("cuda", "null", True, 1, 2),
-        ("cuda", "null", True, 2, None),
+        ("cuda", "null", True, None, 3),
+        ("cuda", "null", True, 1, 3),
+        ("cuda", "null", True, 2, 3),
+        ("cuda", "null", True, 3, None),
         ("cuda", "prefill", True, 3, None),
+        ("cuda", "decode", True, 3, None),
+        ("cuda", "null", False, None, None),
+        ("cuda", "encode", True, 2, None),
         ("npu", "null", True, None, 3),
         ("npu", "null", True, 1, 3),
         ("npu", "null", True, 2, 3),
@@ -993,9 +997,6 @@ def test_host_protocol_and_capability_agree_before_device_build(
     monkeypatch, device, role, memory_saver, protocol, required
 ):
     from tokenspeed.runtime.engine import rust_host
-    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-        TorchMemorySaverAdapter,
-    )
 
     if memory_saver and device == "npu":
         # The bootstrap only needs the backend capability before device setup.
@@ -1008,10 +1009,7 @@ def test_host_protocol_and_capability_agree_before_device_build(
         module.AscendMemorySaverAdapter = NpuSaver
         monkeypatch.setitem(sys.modules, module.__name__, module)
 
-    expected = memory_saver and device == "npu" and role != "encode"
-    assert TorchMemorySaverAdapter.adapter_class(
-        memory_saver, device=device
-    ).requires_replica_memory_transitions is (device == "npu" and memory_saver)
+    expected = memory_saver and role != "encode"
     built = object()
     build = mock.Mock(return_value=built)
     monkeypatch.setattr(

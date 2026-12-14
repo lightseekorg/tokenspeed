@@ -60,6 +60,11 @@ if current_platform().is_ascend_950 and all(
             # Prenorm projects four streams in whole 256-element K blocks.
             {"hidden_size_align": frozenset({64})},
         ),
+        (
+            "normalized_dot_gate",
+            format_signature(residual=bf16),
+            {"hidden_size_align": frozenset({128})},
+        ),
     ):
         name = f"ascend_tile_{mode}"
         register_kernel(

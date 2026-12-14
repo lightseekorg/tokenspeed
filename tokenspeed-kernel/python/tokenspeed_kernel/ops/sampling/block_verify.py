@@ -66,6 +66,7 @@ def block_speculative_sampling(
     uniform_samples_for_final_sampling,
     target_probs,
     draft_probs,
+    draft_pool_indices,
     reject_draft_prob_threshold,
 ):
     """Write an accepted prefix and one residual/bonus token in chain layout.
@@ -78,15 +79,40 @@ def block_speculative_sampling(
         uniform_samples: Float32 [B,N] independent prefix coins in [0,1).
         uniform_samples_for_final_sampling: Float32 [B], residual/bonus coins.
         target_probs: Contiguous float32 [B,N,V] normalized target laws.
-        draft_probs: Contiguous float32 [B,N,V]; first K rows are proposal laws.
+        draft_probs: Contiguous float32 [P,N,V] pool-indexed proposal laws;
+            first K rows per slot are proposal laws.
+        draft_pool_indices: Contiguous 1D int32/int64 [B] slot indices into
+            ``draft_probs`` on the same device as ``target_probs``.
         reject_draft_prob_threshold: Values above this mark unavailable proposals.
 
     Returns:
         None. Writes the three output buffers in place.
     """
-    if target_probs.ndim != 3 or draft_probs.shape != target_probs.shape:
+    if target_probs.ndim != 3 or draft_probs.ndim != 3:
         raise ValueError(
-            "block verification needs matching [B,N,V] probability tensors"
+            "block verification needs 3D [B,N,V] / [P,N,V] probability tensors"
+        )
+    if draft_probs.shape[1:] != target_probs.shape[1:]:
+        raise ValueError(
+            "block verification needs matching [*,N,V] probability geometry"
+        )
+    if (
+        draft_pool_indices.ndim != 1
+        or draft_pool_indices.shape[0] != target_probs.shape[0]
+    ):
+        raise ValueError(
+            "draft_pool_indices must be 1D with length matching target_probs batch size"
+        )
+    if draft_pool_indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("draft_pool_indices must be int32 or int64")
+    if not draft_pool_indices.is_contiguous():
+        raise ValueError("draft_pool_indices must be contiguous")
+    if (
+        draft_probs.device != target_probs.device
+        or draft_pool_indices.device != target_probs.device
+    ):
+        raise ValueError(
+            "target_probs, draft_probs, and draft_pool_indices must be on the same device"
         )
     if target_probs.dtype != torch.float32 or draft_probs.dtype != torch.float32:
         raise ValueError("block verification probabilities must be float32")
@@ -114,6 +140,7 @@ def block_speculative_sampling(
         uniform_samples_for_final_sampling=uniform_samples_for_final_sampling,
         target_probs=target_probs,
         draft_probs=draft_probs,
+        draft_pool_indices=draft_pool_indices,
         reject_draft_prob_threshold=reject_draft_prob_threshold,
     )
 
@@ -136,18 +163,20 @@ def torch_block_verify(
     uniform_samples_for_final_sampling,
     target_probs,
     draft_probs,
+    draft_pool_indices,
     reject_draft_prob_threshold,
 ):
     """CPU oracle: the module docstring's steps 1-5, one request at a time."""
     bs, n, vocab = target_probs.shape
     accept_index.fill_(-1)
     for b in range(bs):
+        draft_b = int(draft_pool_indices[b])
         # Step 1: prefix ratios; k shrinks to the first sentinel proposal.
         k = n - 1
         ratios = [1.0]
         for i in range(k):
             token = int(candidates[b, i + 1])
-            q = float(draft_probs[b, i, token]) if 0 <= token < vocab else -1.0
+            q = float(draft_probs[draft_b, i, token]) if 0 <= token < vocab else -1.0
             if q <= 0 or q > reject_draft_prob_threshold:
                 k = i
                 break
@@ -161,7 +190,7 @@ def torch_block_verify(
                 h = r
             else:
                 z = float(
-                    (r * target_probs[b, i + 1] - draft_probs[b, i + 1])
+                    (r * target_probs[b, i + 1] - draft_probs[draft_b, i + 1])
                     .clamp_min(0)
                     .sum()
                 )
@@ -176,7 +205,8 @@ def torch_block_verify(
             law = target_probs[b, accepted]
         else:
             law = (
-                ratios[accepted] * target_probs[b, accepted] - draft_probs[b, accepted]
+                ratios[accepted] * target_probs[b, accepted]
+                - draft_probs[draft_b, accepted]
             ).clamp_min(0)
             if float(law.sum()) <= 0:
                 # Zero-probability rejection reached through fp32 rounding:

@@ -14,7 +14,6 @@ from tokenspeed.runtime.configs.model_config import (
 )
 from tokenspeed.runtime.models.qwen3_omni import (
     Qwen3OmniMoeForConditionalGeneration,
-    Qwen3OmniMoeTextModel,
     _ensure_layer_types,
     _shared_vision_config,
 )
@@ -285,6 +284,7 @@ class _IdentityDecoderLayer(nn.Module):
         hidden_states,
         ctx,
         residual,
+        aux_hidden_states=None,
     ):
         # The layer contributes nothing; the residual stream carries its input.
         stream = hidden_states if residual is None else hidden_states + residual
@@ -332,12 +332,15 @@ class TestQwen3OmniModelHelpers:
             )
 
     def test_deepstack_is_injected_after_early_decoder_layers(self):
-        model = Qwen3OmniMoeTextModel.__new__(Qwen3OmniMoeTextModel)
+        model_cls = Qwen3OmniMoeForConditionalGeneration.model_cls
+        model = model_cls.__new__(model_cls)
         nn.Module.__init__(model)
         model.config = SimpleNamespace(hidden_size=2)
         model.embed_tokens = nn.Embedding(4, 2)
         model.layers = nn.ModuleList([_IdentityDecoderLayer(), _IdentityDecoderLayer()])
         model.norm = nn.Identity()
+        model.layers_to_capture = []
+        model._dflash_capture_idx_map = {}
         ctx = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: False))
 
         hidden_states, _ = model(

@@ -400,13 +400,15 @@ def sha_stage(mb, task, INTER: gl.constexpr, STAGE: gl.constexpr):
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
+    # Up to 16 rows a chunk: a chunk's poll holds at most 8 pairs a thread
+    # (a poll of every row held 64 at 48 rows and stalled).
+    RC: gl.constexpr = 16 if RP > 16 else RP
     gl_: gl.constexpr = moe_input._group_layout(gl.num_warps())
-    # Every split's gate and up partials of the rows in one poll: [RP, 16
-    # (split, gate / up; 10 used), 32 columns].
+    # Every split's gate and up partials of a chunk's rows in one poll: [RC,
+    # 16 (split, gate / up; 10 used), 32 columns].
     pl: gl.constexpr = gl.BlockedLayout(
         [1, 1, 4], [1, 8, 8], [gl.num_warps(), 1, 1], [2, 1, 0]
     )
-    pr = gl.arange(0, RP, gl.SliceLayout(1, gl.SliceLayout(2, pl)))[:, None, None]
     pq = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(2, pl)))[None, :, None]
     pc = (
         task * ACT_COLUMNS
@@ -415,40 +417,46 @@ def sha_stage(mb, task, INTER: gl.constexpr, STAGE: gl.constexpr):
         ]
     )
     q = gl.minimum(pq, 2 * SPLITS - 1)
-    got = mb.poll(
-        "shp", mb.row_offset(pr) + (q // 2) * (2 * INTER) + (q % 2) * INTER + pc
-    ).to(gl.float32, bitcast=True)
-    parts = ()
-    for k in gl.static_range(2 * SPLITS):
-        parts += (gl.convert_layout(gl.sum(gl.where(pq == k, got, 0.0), axis=1), gl_),)
-    # The splits in split order (the regular GEMM's fold).
-    gate = parts[0]
-    up = parts[1]
-    for k in gl.static_range(1, SPLITS):
-        gate += parts[2 * k]
-        up += parts[2 * k + 1]
-    mb.stamp(STAGE, trace.READY)
-    gate = gate.to(gl.bfloat16).to(gl.float32)
-    up = up.to(gl.bfloat16).to(gl.float32)
-    gate = gl.minimum(gate, LIMIT)
-    up = gl.minimum(gl.maximum(up, -LIMIT), LIMIT)
-    h = (gate * (1.0 / (1.0 + gl.exp(-gate))) * up).to(gl.bfloat16).to(gl.float32)
-    codes, e = moe_input._quantize_e4m3(h)
-    words = mx.pack_bytes(codes)  # [RP, 8]
     wl: gl.constexpr = gl.BlockedLayout([1, 2], [16, 4], [gl.num_warps(), 1], [1, 0])
-    words = gl.convert_layout(words, wl)
-    wr = gl.arange(0, RP, gl.SliceLayout(1, wl))
-    wj = gl.arange(0, 8, gl.SliceLayout(0, wl))
-    mb.store_words(
-        "hsw",
-        (2 * mb.row_offset(wr) + task * 8)[:, None] + wj[None, :],
-        words,
-        mask=(wr < R)[:, None],
-    )
     el: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    e = gl.convert_layout(e, el)
-    er = gl.arange(0, RP, el)
-    mb.store_words("hsw", 2 * mb.row_offset(er) + INTER // 4 + task, e, mask=er < R)
+    for c in gl.static_range(RP // RC):
+        pr = c * RC + gl.arange(0, RC, gl.SliceLayout(1, gl.SliceLayout(2, pl)))
+        pr = gl.minimum(pr, R - 1)[:, None, None]
+        got = mb.poll(
+            "shp", mb.row_offset(pr) + (q // 2) * (2 * INTER) + (q % 2) * INTER + pc
+        ).to(gl.float32, bitcast=True)
+        parts = ()
+        for k in gl.static_range(2 * SPLITS):
+            parts += (
+                gl.convert_layout(gl.sum(gl.where(pq == k, got, 0.0), axis=1), gl_),
+            )
+        # The splits in split order (the regular GEMM's fold).
+        gate = parts[0]
+        up = parts[1]
+        for k in gl.static_range(1, SPLITS):
+            gate += parts[2 * k]
+            up += parts[2 * k + 1]
+        if c == 0:
+            mb.stamp(STAGE, trace.READY)
+        gate = gate.to(gl.bfloat16).to(gl.float32)
+        up = up.to(gl.bfloat16).to(gl.float32)
+        gate = gl.minimum(gate, LIMIT)
+        up = gl.minimum(gl.maximum(up, -LIMIT), LIMIT)
+        h = (gate * (1.0 / (1.0 + gl.exp(-gate))) * up).to(gl.bfloat16).to(gl.float32)
+        codes, e = moe_input._quantize_e4m3(h)
+        words = mx.pack_bytes(codes)  # [RC, 8]
+        words = gl.convert_layout(words, wl)
+        wr = c * RC + gl.arange(0, RC, gl.SliceLayout(1, wl))
+        wj = gl.arange(0, 8, gl.SliceLayout(0, wl))
+        mb.store_words(
+            "hsw",
+            (2 * mb.row_offset(wr) + task * 8)[:, None] + wj[None, :],
+            words,
+            mask=(wr < R)[:, None],
+        )
+        e = gl.convert_layout(e, el)
+        er = c * RC + gl.arange(0, RC, el)
+        mb.store_words("hsw", 2 * mb.row_offset(er) + INTER // 4 + task, e, mask=er < R)
     mb.raise_flag("hflag_s", task)
     mb.stamp(STAGE, trace.END)
 

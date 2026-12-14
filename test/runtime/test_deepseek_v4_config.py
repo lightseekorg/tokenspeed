@@ -274,6 +274,8 @@ class TestDeepseekV4Config:
             "_forward_shared_experts",
             "forward_mega_moe",
             "forward_normal",
+            "forward_normal_split",
+            "_forward_normal",
         ):
             setattr(moe, name, MethodType(getattr(DeepseekV4MoE, name), moe))
         return moe
@@ -314,6 +316,7 @@ class TestDeepseekV4Config:
             use_mega_moe=False,
             eplb_routing=None,
             static_dispatch=None,
+            mapping=SimpleNamespace(attn=SimpleNamespace(has_dp=False)),
             n_shared_experts=1,
             shared_experts=shared_experts,
             stream_fork=stream_fork,
@@ -585,6 +588,33 @@ class TestDeepseekV4Config:
             actual, hidden_states * 2 + hidden_states + 3, atol=0, rtol=0
         )
 
+    def test_deepseek_v4_moe_split_returns_unsummed_outputs(self):
+        hidden_states = torch.ones(2, 3, dtype=torch.bfloat16)
+        input_ids = torch.arange(2)
+        moe = self._make_fake_deepseek_v4_moe(
+            hidden_states,
+            input_ids,
+            StreamFork(None),
+            [],
+            norm_topk_prob=True,
+        )
+        moe.experts = Mock(return_value=hidden_states * 2)
+        # Even where the finalize could add the shared expert, the split
+        # outputs stay apart.
+        moe.experts.supports_deferred_cuda_finalize = True
+        with patch.object(
+            deepseek_v4_model,
+            "moe_finalize_fuse_shared",
+            side_effect=lambda gemm2_out, *args, **kwargs: gemm2_out + args[2],
+        ):
+            routed, shared = moe.forward_normal_split(hidden_states, input_ids, 2, 2)
+        torch.testing.assert_close(routed, hidden_states * 2, atol=0, rtol=0)
+        torch.testing.assert_close(shared, hidden_states + 3, atol=0, rtol=0)
+        moe.shared_experts = None
+        routed, shared = moe.forward_normal_split(hidden_states, input_ids, 2, 2)
+        torch.testing.assert_close(routed, hidden_states * 2, atol=0, rtol=0)
+        assert shared is None
+
     @pytest.mark.parametrize("mega_moe", [False, True])
     def test_deepseek_v4_shared_expert_tp_group(self, mega_moe):
         mapping = Mapping(
@@ -656,10 +686,13 @@ class TestDeepseekV4Config:
             assert (kwargs["topk_output"]) is not None
             return hidden_states + 1
 
+        routed_experts.plan = {"decode_low_latency_rows": None}
+
         moe = SimpleNamespace(
             use_mega_moe=True,
             eplb_routing=None,
             static_dispatch=None,
+            mapping=SimpleNamespace(attn=SimpleNamespace(has_dp=False)),
             config=SimpleNamespace(num_experts_per_tok=2, norm_topk_prob=True),
             n_shared_experts=1,
             shared_experts=shared_experts,
@@ -690,7 +723,7 @@ class TestDeepseekV4Config:
         moe = self._make_fake_mega_deepseek_v4_moe(
             hidden_states, input_ids, SharedExperts(), calls
         )
-        ctx = object()
+        ctx = SimpleNamespace(forward_mode=None)
 
         class FakeCommManager:
             def pre_dense_comm(self, states, actual_ctx):
@@ -718,7 +751,7 @@ class TestDeepseekV4Config:
         calls = []
         hidden_states = torch.ones(2, 3)
         input_ids = torch.arange(2)
-        ctx = object()
+        ctx = SimpleNamespace(forward_mode=None)
 
         class SharedExperts:
             tp_rank = 1

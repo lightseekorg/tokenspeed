@@ -57,14 +57,17 @@ class SamplingWorkspace:
     residuals: torch.Tensor
     rejected_ids: torch.Tensor
     sample_positions: torch.Tensor
+    mega_scratch: torch.Tensor | None = None
 
     @classmethod
     def create(cls, max_rows: int, vocab_size: int, device: torch.device | str):
-        return cls(
-            *torch.ops.custom.npu_sampling_workspace(
-                max_rows, vocab_size, torch.device(device)
-            )
+        dev = torch.device(device)
+        base = torch.ops.custom.npu_sampling_workspace(max_rows, vocab_size, dev)
+        mega_rows = max(int(max_rows), 1)
+        mega_scratch = torch.empty(
+            (max(48 * 256, mega_rows * 64),), dtype=torch.float32, device=dev
         )
+        return cls(*base, mega_scratch=mega_scratch)
 
 
 def fused_topk_topp_renorm(probs, top_ks, top_ps, *, out=None):
@@ -252,10 +255,96 @@ def prepare_sampling_scores(
     )
 
 
+def has_mega_verify_sampling() -> bool:
+    """Return whether native AscendC ``custom::npu_mega_verify_sampling`` is available."""
+    return getattr(torch.ops.custom, "npu_mega_verify_sampling", None) is not None
+
+
+def mega_verify_sampling(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_length: torch.Tensor,
+    logits: torch.Tensor,
+    slots: torch.Tensor,
+    counts: torch.Tensor,
+    bias: torch.Tensor,
+    repetition: torch.Tensor,
+    frequency: torch.Tensor,
+    presence: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    candidates: torch.Tensor | None,
+    coins: torch.Tensor,
+    final_coins: torch.Tensor,
+    workspace: SamplingWorkspace,
+    *,
+    has_bias: torch.Tensor | None = None,
+    nan_flags: torch.Tensor | None = None,
+    vocab_size: int = -1,
+    threshold_single: float = 1.0,
+    threshold_acc: float = 1.0,
+    sanitize_nan_inf: bool,
+    audit_nan: bool,
+    add_one_to_accept_length: bool,
+    accumulate_counts: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-launch AscendC verify-sampling kernel for 2-D or 3-D sharded logits.
+
+    Fuses deferred NaN audit/sanitization, pooled penalty/bias/temperature
+    scoring, top-k/top-p/min-p filtering, speculative chain acceptance,
+    optional ``+1`` accept-length increment, and optional accepted-prefix count
+    accumulation. ``logits`` may be either 2-D ``[rows, vocab]`` or a zero-copy
+    3-D untransposed view ``[rows, tp_size, vocab_shard]`` with ``vocab_size``
+    naming the true vocabulary width.
+    """
+    op = getattr(torch.ops.custom, "npu_mega_verify_sampling", None)
+    if op is None:
+        raise RuntimeError(
+            "Missing custom::npu_mega_verify_sampling; rebuild flash_ops"
+        )
+    if workspace.mega_scratch is None:
+        raise RuntimeError("SamplingWorkspace.mega_scratch is not initialized")
+    if audit_nan and nan_flags is None:
+        raise ValueError("audit_nan=True requires nan_flags")
+    return op(
+        predicts,
+        accept_index,
+        accept_length,
+        logits,
+        slots,
+        counts,
+        bias,
+        has_bias,
+        repetition,
+        frequency,
+        presence,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        candidates,
+        coins,
+        final_coins,
+        nan_flags,
+        workspace.mega_scratch,
+        int(vocab_size),
+        float(threshold_single),
+        float(threshold_acc),
+        bool(sanitize_nan_inf),
+        bool(audit_nan),
+        bool(add_one_to_accept_length),
+        bool(accumulate_counts),
+    )
+
+
 __all__ = [
     "SamplingWorkspace",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
+    "has_mega_verify_sampling",
+    "mega_verify_sampling",
     "min_p_renorm_prob",
     "prepare_sampling_scores",
     "sample_from_probs",

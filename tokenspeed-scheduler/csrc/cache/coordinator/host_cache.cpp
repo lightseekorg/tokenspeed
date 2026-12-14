@@ -409,6 +409,7 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     // store's whose Device entry left before the ACK, one it starts without a
     // parent, until a publication through its hash gives it its boundary (and,
     // past page 0, links it).
+    const std::uint64_t prev_membership = index.Membership(*store_.HostPool());
     index.Register(*store_.HostPool(), block_ref, key, metadata.eviction.last_access_epoch,
                    metadata.eviction.logical_block_index, metadata.eviction.boundary_kind, /*newly_cached=*/nullptr,
                    metadata.session);
@@ -417,11 +418,49 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     if (metadata.demoted) {
         index.MarkDemoted(*store_.HostPool(), key, CacheStore::kDemotedAccessEpoch);
     }
+    BoundaryTree::Node* node = nullptr;
     if (store_.GroupIsState(key.group_id)) {
-        BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
+        node = store_.Boundaries().Find(key.content_hash);
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
         node->latest_state_access_epoch =
             std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
+    }
+    if (store_.DiskPool() != nullptr && !metadata.demoted && index.Membership(*store_.HostPool()) != prev_membership) {
+        if (node == nullptr) {
+            node = store_.Boundaries().Find(key.content_hash);
+        }
+        const bool on_disk = (node == nullptr || node->OnDisk()) && index.Contains(*store_.DiskPool(), key);
+        if (!on_disk) {
+            const bool is_primary_group =
+                store_.UsesGds() || store_.NumStateGroups() == 0 || store_.GroupIsState(key.group_id);
+            if (is_primary_group &&
+                store_.CouldAdmitForDiskCleaning(node, metadata.eviction.logical_block_index, key.group_id)) {
+                store_.NoteQualifyingHostInsert();
+            }
+            bool has_disk_descendant =
+                node != nullptr && node->checkpoint_boundaries_in_subtree[BoundaryTree::kDisk] > 0;
+            if (!has_disk_descendant && store_.NumStateGroups() == 0 && node != nullptr &&
+                node->first_child != nullptr) {
+                // In KV-only mode there are no State checkpoints, so check
+                // boundedly whether any descendant already lives on Disk.
+                constexpr std::size_t kMaxDescendantChecks = 64;
+                std::size_t checked = 0;
+                std::vector<const BoundaryTree::Node*> stack{node->first_child};
+                while (!stack.empty()) {
+                    const BoundaryTree::Node* cur = stack.back();
+                    stack.pop_back();
+                    if (cur->OnDisk() || ++checked >= kMaxDescendantChecks) {
+                        has_disk_descendant = true;
+                        break;
+                    }
+                    if (cur->next_sibling != nullptr) stack.push_back(cur->next_sibling);
+                    if (cur->first_child != nullptr) stack.push_back(cur->first_child);
+                }
+            }
+            if (has_disk_descendant) {
+                store_.NoteRepairHostInsert();
+            }
+        }
     }
 }
 

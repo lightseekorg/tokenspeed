@@ -818,6 +818,11 @@ def _create_attn_config(
         config = dataclasses.replace(
             config, components=config.components + (linear_attn,)
         )
+    if _resolve_attn_side(model_config, requested_backend=None).is_qsa:
+        from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
+
+        qsa = QSAConfig.generate(server_args, model_config, is_draft)
+        config = dataclasses.replace(config, components=config.components + (qsa,))
     return config
 
 
@@ -1194,7 +1199,7 @@ def _create_draft_components(
 
 def _prepare_fixed_workspaces(
     *,
-    server_args,
+    verify_width: int,
     config,
     backend,
     draft_backend,
@@ -1206,7 +1211,8 @@ def _prepare_fixed_workspaces(
     draft_pool_options: object | None = None,
 ) -> None:
     """Allocate the fixed workspaces the recipe reserved from the cache budget
-    (``CacheRecipe.workspace_bytes``) and check the bytes agree.
+    (``CacheRecipe.workspace_bytes``) and check the bytes agree. The verify
+    width is the target backend's resolved width, including one for ordinary decode.
 
     The verify workspaces of the paged-state families, Qwen4-Exp's QSA BF16
     prefill scratch (``qsa_bf16_scratch``, the target's) and the history
@@ -1225,7 +1231,6 @@ def _prepare_fixed_workspaces(
         qwen4_exp_backend,
     )
 
-    width = int(server_args.speculative_num_draft_tokens or 1)
     prefill_bytes = backend.preallocate_prefill_workspace(pool_options)
     if draft_backend is not None:
         prefill_bytes += draft_backend.preallocate_prefill_workspace(draft_pool_options)
@@ -1237,7 +1242,9 @@ def _prepare_fixed_workspaces(
     if isinstance(backend, Qwen4ExpBackend) or (
         uses_paged_state_verify and expected_bytes > actual_bytes
     ):
-        actual_bytes += backend.preallocate_verify_workspace(config.max_bs, width)
+        actual_bytes += backend.preallocate_verify_workspace(
+            config.max_bs, verify_width
+        )
         allocated = True
     elif is_inkling:
         actual_bytes += backend.fixed_workspace_bytes()
@@ -1698,7 +1705,7 @@ def create_attn_components(
             side_backend.set_cache_pool(side_pool)
 
         _prepare_fixed_workspaces(
-            server_args=server_args,
+            verify_width=int(config.speculative_num_draft_tokens or 1),
             config=config,
             backend=backend,
             draft_backend=draft_attn_backend,

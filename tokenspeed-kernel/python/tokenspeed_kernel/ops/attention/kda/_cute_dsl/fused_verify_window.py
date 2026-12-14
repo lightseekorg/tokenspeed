@@ -40,6 +40,11 @@ every CTA of the cluster, and each CTA adds the head's four sums in order,
 as the one-token kernel does. Both exchanges are asynchronous stores that
 the receiving CTA's mbarrier counts, so a CTA waits only for its own rows.
 
+A whole-head tile of an FP32 checkpoint multiplies on tensor cores instead
+(``tensor_product``): the tile and the factored and history rows times M as
+two 1xTF32 tcgen05 MMA chains into TMEM, while the norms, coefficients and
+solve stay FP32.
+
 Before the programmatic dependency wait a CTA reads only what the previous
 launch does not write: the batch layout, its checkpoint tile and f_b rows
 (bulk copies into shared memory, or a whole-head tile's MMA fragments into
@@ -53,10 +58,12 @@ from __future__ import annotations
 import functools
 
 import cutlass
+import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cuda.bindings.driver import CUstream
-from cutlass import BFloat16, Float32, Int32, Int64, const_expr, cute
+from cutlass import BFloat16, Float32, Int32, Int64, TFloat32, const_expr, cute
 from cutlass._mlir.dialects import llvm
+from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental.cuda import tensor_map as tmap
 from quack.compile_utils import make_fake_tensor
@@ -86,6 +93,7 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     _ldg_b32x2,
     _ldg_b32x4,
     _lds_bf16x4,
+    _lds_f32x4,
     _load,
     _make_s0_tmap,
     _round_up,
@@ -124,6 +132,8 @@ MAX_WINDOW = 16
 WIDE_WINDOW_MAX_PAIRS = 192
 # The head's value channels in groups of one warp; the norm adds their sums in order.
 NORM_GROUPS = DIM // 32
+# TMEM columns a tensor-core product allocates (the hardware minimum; it uses at most 32).
+PRODUCT_TMEM_COLUMNS = 32
 
 
 from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
@@ -272,9 +282,122 @@ def _store_shared_f32(byte_addr: Int32, value: Float32, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _copy_async_16(dst_byte_addr: Int32, src_byte_addr: Int64, *, loc=None, ip=None):
+    """Start copying 16 bytes from global to shared memory (``cp.async``)."""
+    _asm(
+        None,
+        [Int32(dst_byte_addr), Int64(src_byte_addr)],
+        "cp.async.cg.shared.global [$0], [$1], 16;",
+        "r,l,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _arrive_when_copied(barrier_addr: Int32, *, loc=None, ip=None):
+    """Arrive on the mbarrier once this thread's ``cp.async`` copies have landed."""
+    _asm(
+        None,
+        [Int32(barrier_addr)],
+        "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];",
+        "r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _round_tf32(x: Float32, *, loc=None, ip=None) -> Float32:
+    """``x`` rounded to the nearest TF32 value, ties away from zero."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(x)],
+            "{ .reg .b32 t; cvt.rna.tf32.f32 t, $1; mov.b32 $0, t; }",
+            "=f,f",
+            False,
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def _select(condition: Int32, a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """``a`` where ``condition`` is nonzero, else ``b``."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Int32(condition), Float32(a), Float32(b)],
+            "{ .reg .pred p; setp.ne.b32 p, $1, 0; selp.f32 $0, $2, $3, p; }",
+            "=f,r,f,f",
+            False,
+            loc,
+            ip,
+        )
+    )
+
+
+@cute.jit
+def _scattered_warp_sums(values, lane: Int32) -> Float32:
+    """Reduce 16 values per lane over the warp; lanes 2 i and 2 i + 1 end with the sum of values[i].
+
+    Each exchange step keeps the half of the values its lane bit selects and
+    adds the partner's copy of it (16 shuffles instead of 16 full reductions).
+    """
+    sums = list(values)
+    for offset in (16, 8, 4, 2):
+        half = len(sums) // 2
+        upper = Int32((lane & offset) != 0)
+        kept = []
+        for i in cutlass.range_constexpr(half):
+            keep = _select(upper, sums[i + half], sums[i])
+            send = _select(upper, sums[i], sums[i + half])
+            kept.append(
+                keep
+                + cute.arch.shuffle_sync_bfly(
+                    send, offset=offset, mask=-1, mask_and_clamp=31
+                )
+            )
+        sums = kept
+    return sums[0] + cute.arch.shuffle_sync_bfly(
+        sums[0], offset=1, mask=-1, mask_and_clamp=31
+    )
+
+
+@dsl_user_op
+def _tcgen05_fence(after: bool, *, loc=None, ip=None):
+    """Order tcgen05 operations after (``after``) or before a thread synchronization."""
+    kind = "after" if after else "before"
+    _asm(None, [], f"tcgen05.fence::{kind}_thread_sync;", "", True, loc, ip)
+
+
+@dsl_user_op
+def _tmem_load_row16(taddr: Int32, *, loc=None, ip=None):
+    """Sixteen FP32 columns of this thread's TMEM lane from ``taddr``, waited for."""
+    outputs = ",".join(f"${i}" for i in range(16))
+    value = _asm(
+        llvm.StructType.get_literal([T.f32()] * 16),
+        [Int32(taddr)],
+        f"tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{outputs}}}, [$16]; "
+        "tcgen05.wait::ld.sync.aligned;",
+        "=f," * 16 + "r",
+        True,
+        loc,
+        ip,
+    )
+    return _unpack(value, 16, loc, ip)
+
+
 class FusedVerifyWindow(RecoverSsmVerify):
     """Multi-token verify with fused producers for one head count, window and value tile.
 
+    ``tensor_product`` (whole-head tiles only) multiplies on tensor cores
+    (``_project_window_on_tensor_cores``).
     ``smem_floor`` is the least shared memory a CTA claims, which bounds how
     many CTAs share an SM (0 for what the kernel needs). ``copy_records``
     (64-row tiles with room for records only) bulk-copies each accepted
@@ -294,6 +417,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         smem_floor: int,
         copy_records: bool,
         enable_pdl: bool,
+        tensor_product: bool,
         compile_row_pitch: bool = False,
         *,
         state_is_f32: bool,
@@ -385,6 +509,25 @@ class FusedVerifyWindow(RecoverSsmVerify):
         if gated_norm:
             self.norm_words = _round_up(NORM_GROUPS * window, 4)
             self.smem_bytes += 4 * self.norm_words + 16
+        # The tensor-core product's N, M's columns padded to the M = 128 MMA's multiple of 16.
+        self.mma_width = _round_up(2 * window, 16)
+        # Its small MMA's A rows (factored, then history); warp 0 reads their products.
+        self.small_rows = self.extra_rows + self.history_rows
+        if tensor_product:
+            assert value_tile_rows == DIM and factored and not copy_records
+            assert self.small_rows <= 32
+            self.tensor_product = True
+            # The tile holds the small rows, then the base rows, both swizzled K-major.
+            tile_words = (self.small_rows + DIM) * DIM
+            self.smem_bytes += 4 * (tile_words - self.tile_words)
+            self.tile_words = tile_words
+            # M's place holds the base B (Dc M) and the small B (M), swizzled K-major.
+            self.smem_bytes += 4 * DIM * (2 * self.mma_width - self.column_words)
+            self.column_words = 2 * self.mma_width
+            # Each warp's squared-key and query sums wait in the coefficients' words.
+            assert NORM_GROUPS * 2 * window <= 2 * window * window
+            # The tile's 1 KiB alignment, the two mbarriers and the TMEM address.
+            self.smem_bytes += 1024 + 32
 
     def _ring_row_offset(self, row: Int32, qkv_ring_row_stride: Int64):
         """Elements from a slot's first ring row to its row ``row``."""
@@ -454,6 +597,26 @@ class FusedVerifyWindow(RecoverSsmVerify):
             gate_ptr = gate.iterator
             norm_weight_ptr = norm_weight.iterator
             gate_token_stride = gate.stride[0]
+        tiled_mma = a_layout = b_layout = small_layout = None
+        if const_expr(self.tensor_product):
+            tiled_mma = sm100_utils.make_trivial_tiled_mma(
+                Float32,
+                Float32,
+                OperandMajorMode.K,
+                OperandMajorMode.K,
+                Float32,
+                tcgen05.CtaGroup.ONE,
+                (DIM, self.mma_width),
+                tcgen05.OperandSource.SMEM,
+            )
+            shape = (DIM, self.mma_width, DIM)
+            a_layout = sm100_utils.make_smem_layout_a(tiled_mma, shape, Float32, 1)
+            b_layout = sm100_utils.make_smem_layout_b(tiled_mma, shape, Float32, 1)
+            # A's layout with key blocks of small_rows rows: rows past them read other rows, unused.
+            small_layout = cute.make_layout(
+                ((DIM, 8), 1, (4, DIM // 32), 1),
+                stride=((32, 1), 0, (8, self.small_rows * 32), 0),
+            )
         args = (
             qkv.iterator,
             conv_weights.iterator,
@@ -508,7 +671,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
                 use_pdl=self.enable_pdl,
             )
         else:
-            self.kernel(*args).launch(
+            self.kernel(*args, tiled_mma, a_layout, b_layout, small_layout).launch(
                 grid=grid,
                 block=[THREADS, 1, 1],
                 cluster=[self.cluster, 1, 1],
@@ -582,6 +745,10 @@ class FusedVerifyWindow(RecoverSsmVerify):
             correction_position_stride,
             out_token_stride,
             gate_token_stride,
+            None,
+            None,
+            None,
+            None,
         )
 
     @cute.kernel
@@ -615,6 +782,10 @@ class FusedVerifyWindow(RecoverSsmVerify):
         correction_position_stride: Int64,
         out_token_stride: Int64,
         gate_token_stride: Int64,
+        tiled_mma,
+        a_layout,
+        b_layout,
+        small_layout,
     ):
         self._kernel_body(
             None,
@@ -647,6 +818,10 @@ class FusedVerifyWindow(RecoverSsmVerify):
             correction_position_stride,
             out_token_stride,
             gate_token_stride,
+            tiled_mma,
+            a_layout,
+            b_layout,
+            small_layout,
         )
 
     @cute.jit
@@ -682,6 +857,10 @@ class FusedVerifyWindow(RecoverSsmVerify):
         correction_position_stride: Int64,
         out_token_stride: Int64,
         gate_token_stride: Int64,
+        tiled_mma,
+        a_layout,
+        b_layout,
+        small_layout,
     ):
         K = self.key_dim
         V = self.value_dim
@@ -714,8 +893,14 @@ class FusedVerifyWindow(RecoverSsmVerify):
             & (valid_tokens > 0)
         )
         if tidx == 0:
-            cute.arch.mbarrier_init(shared.state_barrier, 1)
+            # A tensor-core tile's base rows land by every thread's copies.
+            cute.arch.mbarrier_init(
+                shared.state_barrier, THREADS if self.tensor_product else 1
+            )
             cute.arch.mbarrier_init(shared.weight_barrier, 1)
+            if const_expr(self.tensor_product):
+                cute.arch.mbarrier_init(shared.mma_barriers, 1)
+                cute.arch.mbarrier_init(shared.mma_barriers + 1, 1)
             if const_expr(self.use_tma_s0):
                 for bi in cutlass.range_constexpr(3):
                     cute.arch.mbarrier_init(shared.s0_barriers + bi, 1)
@@ -785,7 +970,11 @@ class FusedVerifyWindow(RecoverSsmVerify):
                         VT * GATE_RANK * 2,
                         Int32(shared.weight_barrier.toint()),
                     )
-            if const_expr(self.use_tma_s0):
+            if const_expr(self.tensor_product):
+                self._copy_base_tile_swizzled(
+                    shared, retained, live_page, head, warp, lane
+                )
+            elif const_expr(self.use_tma_s0):
                 self._start_tma_s0_prologue(shared, s0_tmap, live_page, head, tidx)
                 if const_expr(self.use_tma_gate):
                     if tidx == 0:
@@ -910,6 +1099,15 @@ class FusedVerifyWindow(RecoverSsmVerify):
         cute.arch.griddepcontrol_wait()
         if const_expr(self.cluster > 1):
             cute.arch.cluster_wait()
+        tmem = None
+        if const_expr(self.tensor_product):
+            # Past the wait and before the trigger, so no neighbouring launch holds every column.
+            if live:
+                if warp == 0:
+                    cute.arch.alloc_tmem(PRODUCT_TMEM_COLUMNS, shared.tmem.iterator)
+                    cute.arch.relinquish_tmem_alloc_permit()
+                cute.arch.barrier()
+            tmem = cute.arch.retrieve_tmem_ptr(Float32, 16, shared.tmem.iterator)
         cute.arch.griddepcontrol_launch_dependents()
 
         if valid_tokens > 0:
@@ -1074,30 +1272,56 @@ class FusedVerifyWindow(RecoverSsmVerify):
                     shared.sums[self.sums.beta + tidx] = _div(
                         Float32(1.0), Float32(1.0) + _exp(-raw_beta.to(Float32))
                     )
-                decay_steps, projections = self._project_window(
-                    shared,
-                    tidx,
-                    warp,
-                    lane,
-                    gate_bias,
-                    gate_scale,
-                    lower_bound,
-                    retained,
-                    slot,
-                    head,
-                    count,
-                    value_start,
-                    Int32(value_tile == 0),
-                    valid_tokens,
-                    history_keys,
-                    history_decays,
-                    history_us,
-                    self.preload_history_channel,
-                    tmem_warp,
-                    s0_tmap,
-                    live_page,
-                    early_gates,
-                )
+                projections = None
+                decay_steps = None
+                if const_expr(self.tensor_product):
+                    projections = self._project_window_on_tensor_cores(
+                        shared,
+                        tidx,
+                        warp,
+                        lane,
+                        gate_bias,
+                        gate_scale,
+                        lower_bound,
+                        retained,
+                        slot,
+                        head,
+                        count,
+                        valid_tokens,
+                        history_keys,
+                        history_decays,
+                        history_us,
+                        tmem,
+                        tiled_mma,
+                        a_layout,
+                        b_layout,
+                        small_layout,
+                    )
+                else:
+                    decay_steps, projections = self._project_window(
+                        shared,
+                        tidx,
+                        warp,
+                        lane,
+                        gate_bias,
+                        gate_scale,
+                        lower_bound,
+                        retained,
+                        slot,
+                        head,
+                        count,
+                        value_start,
+                        Int32(value_tile == 0),
+                        valid_tokens,
+                        history_keys,
+                        history_decays,
+                        history_us,
+                        self.preload_history_channel,
+                        tmem_warp,
+                        s0_tmap,
+                        live_page,
+                        early_gates,
+                    )
 
                 # Phase 3, one thread per value channel. A tile smaller than the
                 # CTA leaves whole warps without one (VT is a multiple of 32, so
@@ -1697,6 +1921,351 @@ class FusedVerifyWindow(RecoverSsmVerify):
                         offset = self.token_gate + t * K + key + 8 * (i // 2)
                         _store_shared_bf16(shared.tokens_addr + offset * 2, acc[i])
 
+    def _swizzled(self, rows: int, row, key):
+        """Element offset of (row, key) in a K-major, 128-byte-swizzled operand of ``rows`` rows.
+
+        Key block b (keys 32 b to 32 b + 31) of the operand's rows is
+        contiguous, rows of 128 bytes, and its 16-byte chunk c of row r sits
+        at chunk c ^ (r % 8).
+        """
+        return (
+            key // 32 * (rows * 32)
+            + row * 32
+            + ((key % 32) // 4 ^ (row % 8)) * 4
+            + key % 4
+        )
+
+    @cute.jit
+    def _copy_base_tile_swizzled(
+        self,
+        shared,
+        retained: tuple,
+        page: Int64,
+        head: Int32,
+        warp: Int32,
+        lane: Int32,
+    ):
+        """Copy the live page's [V, K] base past the small rows of the tile, as the base MMA's A.
+
+        Lane l of warp w copies the 16 bytes of keys 4 l to 4 l + 3 of rows
+        w, w + 4, ..., so each warp reads whole rows; the state barrier
+        completes when every thread's copies have landed.
+        """
+        K = self.key_dim
+        state = retained[0]
+        base = state.iterator + (page * state.stride[0] + Int64(head) * state.stride[1])
+        start = shared.tile_addr + self.small_rows * DIM * 4
+        for i in cutlass.range_constexpr(DIM // 4):
+            row = warp + 4 * i
+            dst = start + self._swizzled(DIM, row, lane * 4) * 4
+            _copy_async_16(dst, (base + row * K + lane * 4).toint())
+        _arrive_when_copied(Int32(shared.state_barrier.toint()))
+
+    @cute.jit
+    def _key_channel_on_tensor_cores(
+        self,
+        shared,
+        key: Int32,
+        warp: Int32,
+        lane: Int32,
+        gate_bias: Float32,
+        gate_scale: Float32,
+        lower_bound: Float32,
+        count: Int32,
+        history_keys,
+        history_decays,
+    ):
+        """Phase 1 for one key channel of a tensor-core tile; returns its gate steps.
+
+        Writes this key of both B operands (Dc M for the base rows, M for the
+        small rows) and of the small rows (the factored rows k_t e^-G_t and
+        q_t e^-G_t, then the history rows w_p as ``_store_history_rows``
+        does), each rounded to TF32, and this warp's sums of the window's
+        squared keys and queries.
+        """
+        W = self.window
+        N = self.mma_width
+        rows = self.small_rows
+        raw_gates, raw_keys, raw_queries = self._load_key_channel(shared, key)
+        steps, prefix_hi, prefix_lo = self._gate_prefix(
+            raw_gates, gate_bias, gate_scale, lower_bound
+        )
+        columns = [Float32(0.0) for _ in range(N)]
+        factored = [Float32(0.0) for _ in range(self.extra_rows)]
+        squares = []
+        for t in cutlass.range_constexpr(W):
+            # e^(hi + lo) and e^-(hi + lo) to first order in lo.
+            decay = _exp(prefix_hi[t])
+            decay = decay + decay * prefix_lo[t]
+            growth = _exp(-prefix_hi[t])
+            growth = growth - growth * prefix_lo[t]
+            columns[t] = raw_keys[t] * decay
+            columns[W + t] = raw_queries[t] * decay
+            factored[t] = raw_keys[t] * growth
+            factored[W + t] = raw_queries[t] * growth
+            squares.append(raw_keys[t] * raw_keys[t])
+        for t in cutlass.range_constexpr(W):
+            squares.append(raw_queries[t] * raw_queries[t])
+        # The history rows and the records' total decay Dc, as ``_store_history_rows``.
+        total = Float32(1.0)
+        block = self.history_rows // 4
+        for step in cutlass.range_constexpr(self.history_rows):
+            p = self.history_rows - 1 - step
+            if (p // block) * block < count:
+                row = Float32(0.0)
+                if p < count:
+                    row = history_keys[p] * total
+                    total = total * history_decays[p]
+                shared.tile[self._swizzled(rows, self.extra_rows + p, key)] = (
+                    _round_tf32(row)
+                )
+        for r in cutlass.range_constexpr(self.extra_rows):
+            shared.tile[self._swizzled(rows, r, key)] = _round_tf32(factored[r])
+        for n in cutlass.range_constexpr(N):
+            offset = self._swizzled(N, n, key)
+            shared.columns[offset] = _round_tf32(columns[n] * total)
+            shared.columns[DIM * N + offset] = _round_tf32(columns[n])
+        for _ in cutlass.range_constexpr(16 - 2 * W):
+            squares.append(Float32(0.0))
+        total_square = _scattered_warp_sums(squares, lane)
+        if (lane % 2 == 0) & (lane < 4 * W):
+            shared.sums[self.sums.correction_coeffs + warp * 2 * W + lane // 2] = (
+                total_square
+            )
+        return steps
+
+    @cute.jit
+    def _issue_products(
+        self, shared, tmem, tiled_mma, a_layout, b_layout, small_layout
+    ):
+        """Issue both 1xTF32 MMA chains, each committed to its mbarrier.
+
+        First the small rows @ M into TMEM columns N to 2 N (mbarrier 0),
+        then the base rows @ Dc M into columns 0 to N (mbarrier 1).
+        """
+        N = self.mma_width
+        accumulator = tiled_mma.make_fragment_C(
+            tiled_mma.partition_shape_C((DIM, N))
+        ).layout
+        small = cute.make_tensor(
+            cute.recast_ptr(shared.tile.iterator, a_layout.inner, dtype=TFloat32),
+            small_layout,
+        )
+        base = cute.make_tensor(
+            cute.recast_ptr(
+                shared.tile.iterator + self.small_rows * DIM,
+                a_layout.inner,
+                dtype=TFloat32,
+            ),
+            a_layout.outer,
+        )
+        plain = cute.make_tensor(
+            cute.recast_ptr(
+                shared.columns.iterator + DIM * N, b_layout.inner, dtype=TFloat32
+            ),
+            b_layout.outer,
+        )
+        decayed = cute.make_tensor(
+            cute.recast_ptr(shared.columns.iterator, b_layout.inner, dtype=TFloat32),
+            b_layout.outer,
+        )
+        chains = (
+            (small, plain, cute.make_tensor(tmem + N, accumulator)),
+            (base, decayed, cute.make_tensor(tmem, accumulator)),
+        )
+        for chain in cutlass.range_constexpr(2):
+            a, b, d = chains[chain]
+            fragment_a = tiled_mma.make_fragment_A(a)
+            fragment_b = tiled_mma.make_fragment_B(b)
+            tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+            for k in cutlass.range_constexpr(DIM // 8):
+                cute.gemm(
+                    tiled_mma,
+                    d,
+                    fragment_a[(None, None, k, 0)],
+                    fragment_b[(None, None, k, 0)],
+                    d,
+                )
+                tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+            with cute.arch.elect_one():
+                tcgen05.commit(shared.mma_barriers + chain)
+
+    @cute.jit
+    def _finalize_on_warp(self, shared, tmem, lane: Int32):
+        """Warp 0: the coefficients from the small rows' products, as ``_finalize_coefficients``.
+
+        Lane r reads product row r. Lanes below 2 W sum the warps' squares
+        into |k_t|^2 (lane t) or |q_t|^2 (lane W + t) and form rk_t or rq_t;
+        key row lane j then stores a_tj and b_tj for every t, and the
+        history lanes store their D rows (``_add_history_sums``).
+        """
+        W = self.window
+        K = self.key_dim
+        table = self.sums
+        columns = self.padded_columns
+        values = _tmem_load_row16(Int32(tmem.toint()) + self.mma_width)
+        square = Float32(0.0)
+        if lane < 2 * W:
+            square = shared.sums[table.correction_coeffs + lane]
+            for w in cutlass.range_constexpr(1, NORM_GROUPS):
+                square = (
+                    square + shared.sums[table.correction_coeffs + w * 2 * W + lane]
+                )
+        # Every lane has read the squares before the coefficients overwrite them.
+        cute.arch.sync_warp()
+        scale = _rsqrt(square + Float32(1e-6))
+        key_scales = [
+            cute.arch.shuffle_sync(scale, t, mask=-1, mask_and_clamp=31)
+            for t in range(W)
+        ]
+        query_scales = [
+            cute.arch.shuffle_sync(scale, W + t, mask=-1, mask_and_clamp=31)
+            * Float32(K**-0.5)
+            for t in range(W)
+        ]
+        if lane < W:
+            for t in cutlass.range_constexpr(W):
+                if t > lane:
+                    shared.sums[table.correction_coeffs + t * W + lane] = (
+                        key_scales[t] * scale * values[t]
+                    )
+                if t >= lane:
+                    shared.sums[table.output_coeffs + t * W + lane] = (
+                        query_scales[t] * scale * values[W + t]
+                    )
+            shared.sums[table.key_scale + lane] = scale
+        elif lane < 2 * W:
+            shared.sums[table.query_scale + lane - W] = scale * Float32(K**-0.5)
+        if const_expr(self.history_rows > 0):
+            if (lane >= self.extra_rows) & (lane < self.small_rows):
+                p = lane - self.extra_rows
+                for c in cutlass.range_constexpr(columns):
+                    shared.history[p * columns + c] = values[c]
+
+    @cute.jit
+    def _add_history_sums(self, shared, count: Int32, history_us, sums: cute.Tensor):
+        """Add the records' share sum_p u_p D[p, :] of this value channel's P row to ``sums``.
+
+        As ``_add_history_products`` for one whole-head tile, into registers.
+        """
+        columns = self.padded_columns
+        block = self.history_rows // 4
+        for b in cutlass.range_constexpr(4):
+            first = b * block
+            if first < count:
+                for j in cutlass.range_constexpr(block):
+                    u = history_us[first + j]
+                    for vector in cutlass.range_constexpr(self.column_vectors):
+                        products = _lds_f32x4(
+                            shared.history_addr
+                            + ((first + j) * columns + 4 * vector) * 4
+                        )
+                        for pair in cutlass.range_constexpr(2):
+                            c = 4 * vector + 2 * pair
+                            sums[c], sums[c + 1] = cute.arch.fma_packed_f32x2(
+                                (u, u),
+                                (products[2 * pair], products[2 * pair + 1]),
+                                (sums[c], sums[c + 1]),
+                            )
+
+    @cute.jit
+    def _project_window_on_tensor_cores(
+        self,
+        shared,
+        tidx: Int32,
+        warp: Int32,
+        lane: Int32,
+        gate_bias: Float32,
+        gate_scale: Float32,
+        lower_bound: Float32,
+        retained: tuple,
+        record_slot: Int64,
+        record_head: Int32,
+        record_start: Int32,
+        valid_tokens: Int32,
+        early_keys,
+        early_decays,
+        early_us,
+        tmem,
+        tiled_mma,
+        a_layout,
+        b_layout,
+        small_layout,
+    ):
+        """``_project_window`` of a whole-head tile with every product on tensor cores.
+
+        P = base @ (Dc M) + sum_p u_p (w_p . M), the pair sums and the
+        history products come from two 1xTF32 MMA chains (TMEM columns 0 to
+        N and N to 2 N); the key and query norms, the coefficients (warp 0),
+        the records' share and the solve stay FP32 on CUDA cores. Returns
+        this value channel's P row; the TMEM is freed before returning.
+        """
+        has_history = self.history_rows > 0
+        # Phase 1, one thread per key.
+        steps = self._key_channel_on_tensor_cores(
+            shared,
+            tidx,
+            warp,
+            lane,
+            gate_bias,
+            gate_scale,
+            lower_bound,
+            record_start,
+            early_keys,
+            early_decays,
+        )
+        self._store_decay_records(
+            retained,
+            record_slot,
+            record_head,
+            record_start,
+            Int32(1),
+            valid_tokens,
+            tidx,
+            steps,
+        )
+        # The operands this thread wrote, then the base rows every thread copied.
+        cute.arch.fence_view_async_shared()
+        cute.arch.mbarrier_wait(shared.state_barrier, 0)
+        cute.arch.fence_view_async_shared()
+        cute.arch.barrier()
+        if warp == 0:
+            self._issue_products(
+                shared, tmem, tiled_mma, a_layout, b_layout, small_layout
+            )
+
+        if warp == 0:
+            cute.arch.mbarrier_wait(shared.mma_barriers, 0)
+            _tcgen05_fence(True)
+            self._finalize_on_warp(shared, tmem, lane)
+        cute.arch.barrier()
+        sums = cute.make_rmem_tensor((self.padded_columns,), Float32)
+        sums.fill(0.0)
+        if const_expr(has_history):
+            if record_start > 0:
+                self._add_history_sums(shared, record_start, early_us, sums)
+        self._store_key_records(
+            shared,
+            retained,
+            record_slot,
+            record_head,
+            record_start,
+            Int32(1),
+            valid_tokens,
+            tidx,
+        )
+
+        cute.arch.mbarrier_wait(shared.mma_barriers + 1, 0)
+        _tcgen05_fence(True)
+        row = _tmem_load_row16(Int32(tmem.toint()) + (warp * 32 << 16))
+        projections = [row[c] + sums[c] for c in range(self.padded_columns)]
+        _tcgen05_fence(False)
+        cute.arch.barrier()
+        if warp == 0:
+            _tcgen05_fence(True)
+            cute.arch.dealloc_tmem(tmem, PRODUCT_TMEM_COLUMNS)
+        return projections
+
     @cute.jit
     def _normalize(
         self,
@@ -1771,6 +2340,7 @@ def _compile(
     index_dtype: torch.dtype,
     smem_floor: int,
     compile_row_pitch: bool,
+    tensor_product: bool,
     copy_records: bool,
     enable_pdl: bool,
 ):
@@ -1824,6 +2394,7 @@ def _compile(
         smem_floor,
         copy_records,
         enable_pdl,
+        tensor_product,
         compile_row_pitch,
         state_is_f32=(state_dtype == torch.float32),
         state_aligned_16b=state_aligned_16b,
@@ -1887,6 +2458,7 @@ def _record_copy_smem(
         0,
         True,
         False,
+        False,
         state_is_f32=False,
         state_aligned_16b=False,
     ).smem_bytes
@@ -1945,15 +2517,50 @@ def _window_value_tile_rows(
     fastest while the grid holds at most two CTAs per SM, which
     ``_smem_floor`` spreads over all SMs (4 requests: 7.9 us, 8.5 us on 64-row
     tiles; 8 requests: 8.7 us, 9.5 us).
+
+    Also on SM107, whole-head tiles replace the table's 64-row tiles (windows
+    of 2 or 3 tokens) where they fit one CTA per SM and 64-row tiles do not:
+    those put two CTAs on some SMs and split the head's token work and gate
+    projection between them (212 SMs, W = 8 when its table still had 64-row
+    tiles, 9 to 16 requests: 1.5 to 2.3 us faster; 16 requests: 12.0 us,
+    14.3 us on 64-row tiles).
     """
+    rows = _value_tile_rows(batch, heads, window, DIM)
+    if window > 8 or current_platform().arch_version != ArchVersion(10, 7):
+        return rows
     sms, _ = _two_per_sm(device.index)
-    if (
-        window <= 8
-        and current_platform().arch_version == ArchVersion(10, 7)
-        and batch * heads * (DIM // 32) <= 2 * sms
-    ):
+    if batch * heads * (DIM // 32) <= 2 * sms:
         return 32
-    return _value_tile_rows(batch, heads, window, DIM)
+    if rows == 64 and batch * heads <= sms < 2 * batch * heads:
+        return DIM
+    return rows
+
+
+def _multiplies_on_tensor_cores(
+    value_tile_rows: int,
+    window: int,
+    capacity: int,
+    factored: bool,
+    state_dtype: torch.dtype,
+) -> bool:
+    """Whether a launch multiplies its tile by M on tensor cores (``tensor_product``).
+
+    Whole-head tiles of an FP32 checkpoint with factored rows do, on GPUs
+    with tcgen05, for windows of 4 to 8 tokens whose factored and history
+    rows fit one warp's TMEM lanes.
+    """
+    small_rows = _round_up(2 * window, 16) + _round_up(max(capacity - window, 0), 16)
+    return (
+        value_tile_rows == DIM
+        and factored
+        # Each warp's squared-key and query sums wait in the 2 W^2 coefficient words.
+        and window >= NORM_GROUPS
+        # The two chains' MMA columns share one TMEM allocation.
+        and 2 * _round_up(2 * window, 16) <= PRODUCT_TMEM_COLUMNS
+        and small_rows <= 32
+        and state_dtype == torch.float32
+        and current_platform().is_blackwell
+    )
 
 
 def fused_verify_window_serves(
@@ -2201,6 +2808,9 @@ def fused_verify_window(
         # Compile row pitch only where register pressure allows (32-row or copy-records 64-row).
         qkv_ring.rows.stride(1) == qkv_ring.rows.shape[2]
         and (value_tile_rows == 32 or copy_records),
+        _multiplies_on_tensor_cores(
+            value_tile_rows, window, capacity, factored, checkpoint_state.dtype
+        ),
         copy_records,
         pdl_enabled(),
     )

@@ -1427,6 +1427,7 @@ def test_route_sort_contract_gfx950(
         use_minimum_route_chunks=use_minimum_route_chunks,
         runtime_rows=False,
         deterministic_order=False,
+        single_chunk=False,
     )
     valid_extent, reported_tokens = num_valid.cpu().tolist()
     assert reported_tokens == num_tokens
@@ -1500,6 +1501,7 @@ def test_package_prefill_sort_localizes_ep_routes_gfx950() -> None:
             out=output,
             runtime_rows=False,
             deterministic_order=False,
+            single_chunk=False,
         )
     )
 
@@ -1543,6 +1545,7 @@ def test_package_prefill_low_density_route_capacity_gfx950() -> None:
         use_minimum_route_chunks=False,
         runtime_rows=False,
         deterministic_order=False,
+        single_chunk=False,
     )
 
     expected_capacity = _max_padded_route_capacity(
@@ -1802,6 +1805,7 @@ def test_stage2_logical_k_ignores_padding_gfx950(
         use_minimum_route_chunks=False,
         runtime_rows=False,
         deterministic_order=False,
+        single_chunk=False,
     )
     output_storage = torch.full(
         (tokens, n + 16), 42, dtype=torch.bfloat16, device="cuda"
@@ -1912,6 +1916,7 @@ def test_stage2_logical_k_ignores_padding_gfx950(
             input_sorted=input_sorted,
             a_format=a_format,
             wide_tile=False,
+            out_initialized=False,
         )
 
     result = run()
@@ -1989,6 +1994,7 @@ def test_deferred_stage2_masks_uninitialized_remote_routes_gfx950() -> None:
                 use_minimum_route_chunks=False,
                 runtime_rows=False,
                 deterministic_order=False,
+                single_chunk=False,
             )
             a_scale = _make_gdot128_scale_alias(
                 swizzle_cdna4_mxfp4_scale(
@@ -2026,6 +2032,7 @@ def test_deferred_stage2_masks_uninitialized_remote_routes_gfx950() -> None:
                         input_sorted=False,
                         a_format="e2m1",
                         wide_tile=False,
+                        out_initialized=False,
                     )
                 )
             initialized, uninitialized = outputs
@@ -3081,6 +3088,7 @@ def test_route_sort_reuses_compilation_gfx950(use_minimum_route_chunks: bool) ->
             use_minimum_route_chunks=use_minimum_route_chunks,
             runtime_rows=False,
             deterministic_order=False,
+            single_chunk=False,
         )
         assert valid[1].item() == tokens
         counts = torch.bincount(ids.flatten().to(torch.int64), minlength=16)

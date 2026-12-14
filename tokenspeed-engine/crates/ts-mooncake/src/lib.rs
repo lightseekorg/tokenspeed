@@ -28,12 +28,16 @@
 //! are loaded at run time, so building the host needs no Mooncake, an engine
 //! without PD never loads the first and one without the L3 store never loads
 //! the second.
+//!
+//! The synchronous WRITE entries must retire all work submitted by the call
+//! before returning, including partial submission and errors. A failed write
+//! can have modified part of the destination.
 
 // The crate is the FFI boundary to the library.
 #![allow(unsafe_code)]
 
 use std::{
-    ffi::{c_char, c_int, c_void, CString},
+    ffi::{c_char, c_int, c_void, CStr, CString},
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{Arc, Mutex},
@@ -105,6 +109,12 @@ pub enum Error {
         /// The engine's status.
         status: c_int,
     },
+    /// The owner cancelled before admitting this native write.
+    #[error("write cancelled before native submission")]
+    WriteCancelled,
+    /// A write descriptor cannot be represented by the transport.
+    #[error("invalid write descriptor: {0}")]
+    InvalidWrite(&'static str),
     /// The columns of a transfer disagree.
     #[error("transfer columns disagree: {0}")]
     Shape(&'static str),
@@ -237,6 +247,7 @@ fn c_string(value: &str, name: &'static str) -> Result<CString, Error> {
 /// Every operation may be called from several threads at once, as the
 /// Python binding's are.
 pub struct Engine {
+    max_page_address: u64,
     library: Arc<Library>,
     raw: NonNull<c_void>,
     session_id: String,
@@ -294,6 +305,13 @@ impl Engine {
             format!("{hostname}:{port}")
         };
         Ok(Self {
+            // Ascend Direct's page ABI checks signed 64-bit addresses. Other
+            // devices can use the high bit of an address in a signed row.
+            max_page_address: if protocol.to_bytes() == b"ascend_direct" {
+                i64::MAX as u64
+            } else {
+                u64::MAX
+            },
             library,
             raw,
             session_id,
@@ -388,6 +406,23 @@ impl Engine {
         if sources.len() != destinations.len() || sources.len() != lengths.len() {
             return Err(Error::Shape("sources, destinations and lengths"));
         }
+        let mut total = 0u64;
+        for ((&src, &dst), &len) in sources.iter().zip(destinations).zip(lengths) {
+            if len == 0 {
+                continue;
+            }
+            if src == 0
+                || dst == 0
+                || src.checked_add(len).is_none()
+                || dst.checked_add(len).is_none()
+            {
+                return Err(Error::InvalidWrite("span address range"));
+            }
+            total = total
+                .checked_add(len)
+                .filter(|&n| n <= i64::MAX as u64)
+                .ok_or(Error::InvalidWrite("span batch length"))?;
+        }
         let target_c = c_string(target, "target")?;
         // SAFETY: the columns hold `sources.len()` entries each and outlive
         // the call; the addresses are registered by the two engines.
@@ -422,8 +457,37 @@ impl Engine {
             return Err(Error::Shape("source and destination pages"));
         }
         let target_c = c_string(target, "target")?;
-        let fields: Vec<i64> = grid.fields.iter().flatten().copied().collect();
-        // SAFETY: as in `write`; `fields` holds five values per field.
+        self.submit_page_grid(&target_c, grid, max_batch_size)
+    }
+
+    /// Validate the full grid and ask its owner once before the synchronous
+    /// WRITE. Mooncake finishes an admitted grid in internal batches of at most
+    /// `max_batch_size` descriptors (zero means one batch).
+    pub fn write_pages_while(
+        &self,
+        target: &str,
+        grid: &PageGrid,
+        max_batch_size: usize,
+        may_submit: impl FnOnce() -> bool,
+    ) -> Result<(), Error> {
+        let target_c = c_string(target, "target")?;
+        if grid.checked_write_count(self.max_page_address)? == 0 {
+            return Ok(());
+        }
+        if !may_submit() {
+            return Err(Error::WriteCancelled);
+        }
+        self.submit_page_grid(&target_c, grid, max_batch_size)
+    }
+
+    fn submit_page_grid(
+        &self,
+        target_c: &CStr,
+        grid: &PageGrid,
+        max_batch_size: usize,
+    ) -> Result<(), Error> {
+        // SAFETY: callers validated the page column lengths. All three
+        // columns outlive the synchronous call; each field contains five i64s.
         let status = unsafe {
             (self.library.write_pages)(
                 self.raw.as_ptr(),
@@ -431,14 +495,14 @@ impl Engine {
                 grid.src_pages.as_ptr(),
                 grid.dst_pages.as_ptr(),
                 grid.src_pages.len(),
-                fields.as_ptr(),
+                grid.fields.as_flattened().as_ptr(),
                 grid.fields.len(),
                 max_batch_size,
             )
         };
         if status != 0 {
             return Err(Error::Transfer {
-                target: target.to_owned(),
+                target: target_c.to_string_lossy().into_owned(),
                 status,
             });
         }
@@ -577,4 +641,49 @@ pub struct PageGrid {
     /// Per field: source base, source page stride, destination base,
     /// destination page stride, length.
     pub fields: Vec<[i64; 5]>,
+}
+
+impl PageGrid {
+    fn checked_write_count(&self, max_address: u64) -> Result<usize, Error> {
+        if self.src_pages.len() != self.dst_pages.len() {
+            return Err(Error::Shape("source and destination pages"));
+        }
+        if self.src_pages.is_empty() || self.fields.is_empty() {
+            return Ok(0);
+        }
+        // With nonnegative strides, the largest page bounds every address in
+        // a column. Validate the entire grid before passing it to Mooncake.
+        let max_page = |pages: &[i64]| {
+            pages.iter().try_fold(0, |max, &page| {
+                u64::try_from(page)
+                    .map(|value| max.max(value))
+                    .map_err(|_| Error::InvalidWrite("negative page index"))
+            })
+        };
+        let src_max = max_page(&self.src_pages)?;
+        let dst_max = max_page(&self.dst_pages)?;
+        let mut total = 0u128;
+        for &[src, src_stride, dst, dst_stride, len] in &self.fields {
+            if len <= 0 {
+                return Err(Error::InvalidWrite("nonpositive page length"));
+            }
+            total += (len as u128) * self.src_pages.len() as u128;
+            if total > i64::MAX as u128 {
+                return Err(Error::InvalidWrite("page grid length"));
+            }
+            for (base, stride, max) in [(src, src_stride, src_max), (dst, dst_stride, dst_max)] {
+                if base == 0 || stride < 0 {
+                    return Err(Error::InvalidWrite("page base or stride"));
+                }
+                let end = (base as u64) as u128 + (max as u128) * stride as u128 + len as u128;
+                if end > u128::from(max_address) {
+                    return Err(Error::InvalidWrite("page address overflow"));
+                }
+            }
+        }
+        self.src_pages
+            .len()
+            .checked_mul(self.fields.len())
+            .ok_or(Error::InvalidWrite("page descriptor count"))
+    }
 }
