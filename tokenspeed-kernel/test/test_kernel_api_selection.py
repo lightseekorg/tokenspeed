@@ -7623,7 +7623,8 @@ _CASES = [
         for tokens, expected in (
             (1, "gluon_sqrt_softplus_topk_gfx950"),
             (2, "gluon_sqrt_softplus_topk_gfx950"),
-            (17, "triton_sqrt_softplus_topk"),
+            (17, "gluon_sqrt_softplus_topk_gfx950"),
+            (8192, "gluon_sqrt_softplus_topk_gfx950"),
         )
     ],
     _case(

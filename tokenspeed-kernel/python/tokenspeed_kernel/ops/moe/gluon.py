@@ -369,7 +369,6 @@ if platform.is_amd:
             for dtype in (torch.float16, torch.bfloat16, torch.float32)
         ),
         traits={
-            "tokens": frozenset({1, 2, 3, 4, 5, 6}),
             "experts": frozenset({256, 384}),
             "top_k": frozenset({6}),
             "renormalize": frozenset({False, True}),
