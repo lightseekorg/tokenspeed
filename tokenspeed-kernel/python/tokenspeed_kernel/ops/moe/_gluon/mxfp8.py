@@ -157,6 +157,10 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
         raise ValueError("Expected prepared MXFP8 weights matching the input width")
     if tokens == 0:
         return torch.empty_like(x)
+    # Preserve the invalid-ID contract before narrowing: an int64 ID such
+    # as 2**32 + 1 must not wrap into local expert 1.
+    if topk_ids.dtype == torch.int64:
+        topk_ids = torch.where((topk_ids >= 0) & (topk_ids < experts), topk_ids, -1)
     ids = topk_ids.to(torch.int32).contiguous()
     routes = topk_weights.to(torch.float32).contiguous()
     sorted_ids, sorted_experts, _, num_valid = moe_align_block_size_device(

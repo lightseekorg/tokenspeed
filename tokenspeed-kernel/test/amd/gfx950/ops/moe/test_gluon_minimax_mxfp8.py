@@ -301,7 +301,8 @@ def test_rejects_unsupported_semantics(invalid):
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 33])
-def test_invalid_and_repeated_routes(tokens):
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
+def test_invalid_and_repeated_routes(tokens, id_dtype):
     torch.manual_seed(183)
     bank = ExpertBank(4, 1056, 288)
     canonical = _canonical_weights(bank)
@@ -309,7 +310,11 @@ def test_invalid_and_repeated_routes(tokens):
     moe_process_weights(plan, bank)
     x = torch.randn(tokens, 1056, device="cuda", dtype=torch.bfloat16) * 0.1
     ids = (
-        torch.tensor([1, 1, -1, 4], dtype=torch.int32, device="cuda")
+        torch.tensor(
+            [1, 1, -1, (1 << 32) + 1 if id_dtype == torch.int64 else 4],
+            dtype=id_dtype,
+            device="cuda",
+        )
         .expand(tokens, -1)
         .contiguous()
     )
