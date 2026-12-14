@@ -109,11 +109,13 @@ from tokenspeed_kernel.ops.model.kimi_k3 import (
     prepare_kimi_k3_moe_tail,
 )
 from tokenspeed_kernel.ops.moe import (
+    kimi3_sigmoid_bias_topk_shared_down,
     kimi3_sigmoid_bias_topk_sorted,
     kimi3_sorted_routing_accepts,
     kimi3_sorted_routing_fuses_shared_down,
     kimi3_sorted_routing_scratch,
     kimi3_sorted_routing_supported,
+    kimi3_topk_carries_shared_down,
     latent_moe_decode_pipeline_available,
     latent_moe_input_projections,
     try_latent_moe_input_projections,
@@ -3892,6 +3894,8 @@ class KimiLinearMoE(nn.Module):
             and kimi3_sorted_routing_accepts(router_logits)
         )
         shared_down = None
+        # The decode router's launch on CDNA5 can carry the shared down too.
+        routed_shared_down = None
         if shared_input is not None:
             down_weight = self.shared_experts.down_proj.weight
             if fused_routing and kimi3_sorted_routing_fuses_shared_down(
@@ -3900,6 +3904,17 @@ class KimiLinearMoE(nn.Module):
                 # The routing launch carries the shared down projection, which
                 # reads neither the logits nor the routes.
                 shared_down = (shared_input, down_weight, shared_out)
+            elif (
+                not fused_routing
+                and precompute_topk
+                and not self.topk.simulate_routing
+                and self.topk.topk_config.uses_sigmoid_bias_topk
+                and self.top_k == 16
+                and kimi3_topk_carries_shared_down(
+                    router_logits, shared_input, down_weight, shared_out
+                )
+            ):
+                routed_shared_down = (shared_input, down_weight, shared_out)
             else:
                 # The shared experts hold reduce_results=False, so this partial
                 # is reduced by the layer's shared or joint reducer, not here.
@@ -3937,6 +3952,25 @@ class KimiLinearMoE(nn.Module):
                         topk_weights, topk_ids, router_logits
                     )
                     self.experts._situ_sorted_routes = tuple(sorted_routes)
+                elif routed_shared_down is not None:
+                    # The routes self.topk's CDNA5 kernel gives, bit for bit,
+                    # and the projection kimi3_shared_down_projection makes.
+                    topk_config = self.topk.topk_config
+                    topk_weights, topk_ids, shared_partial = (
+                        kimi3_sigmoid_bias_topk_shared_down(
+                            router_logits,
+                            topk_config.correction_bias,
+                            routed_scaling_factor=float(
+                                topk_config.routed_scaling_factor
+                            ),
+                            normalize_topk_weights=topk_config.renormalize,
+                            shared_down=routed_shared_down,
+                            weights_dtype=topk_config.topk_weights_dtype,
+                        )
+                    )
+                    topk_output = StandardTopKOutput(
+                        topk_weights, topk_ids, router_logits
+                    )
                 else:
                     topk_output = self.topk(
                         hidden_states,

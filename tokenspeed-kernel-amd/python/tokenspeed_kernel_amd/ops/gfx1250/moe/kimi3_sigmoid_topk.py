@@ -32,10 +32,15 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import _wmma_tdm_dense_tile
 
 cdna5 = gl.amd.cdna5
 
-__all__ = ["kimi3_sigmoid_bias_topk_gfx1250"]
+__all__ = [
+    "kimi3_sigmoid_bias_topk_carries_shared_down_gfx1250",
+    "kimi3_sigmoid_bias_topk_gfx1250",
+    "kimi3_sigmoid_bias_topk_shared_down_gfx1250",
+]
 
 _NUM_EXPERTS = 896
 _TOPK = 16
@@ -43,7 +48,8 @@ _NUM_WARPS = 4
 
 
 @gluon.jit
-def _kimi3_sigmoid_bias_topk_gfx1250_kernel(
+def _kimi3_sigmoid_bias_topk_row(
+    row,
     logits,
     correction_bias,
     topk_ids,
@@ -73,7 +79,6 @@ def _kimi3_sigmoid_bias_topk_gfx1250_kernel(
     CANDIDATES: gl.constexpr = 64
     WARPS: gl.constexpr = gl.num_warps()
     PER_THREAD: gl.constexpr = PADDED // (32 * WARPS)
-    row = gl.program_id(0)
     logits += row * 896
     topk_ids += row * 16
     topk_weights += row * 16
@@ -179,6 +184,33 @@ def _kimi3_sigmoid_bias_topk_gfx1250_kernel(
     )
 
 
+@gluon.jit
+def _kimi3_sigmoid_bias_topk_gfx1250_kernel(
+    logits,
+    correction_bias,
+    topk_ids,
+    topk_weights,
+    logical_to_physical,
+    ROUTED_SCALING_FACTOR: gl.constexpr,
+    NORMALIZE_TOPK_WEIGHTS: gl.constexpr,
+    HAS_DISPATCH_MAP: gl.constexpr,
+    PREFILL_ROUNDING: gl.constexpr = False,
+):
+    """One program per row (``_kimi3_sigmoid_bias_topk_row``)."""
+    _kimi3_sigmoid_bias_topk_row(
+        gl.program_id(0),
+        logits,
+        correction_bias,
+        topk_ids,
+        topk_weights,
+        logical_to_physical,
+        ROUTED_SCALING_FACTOR,
+        NORMALIZE_TOPK_WEIGHTS,
+        HAS_DISPATCH_MAP,
+        PREFILL_ROUNDING,
+    )
+
+
 def kimi3_sigmoid_bias_topk_gfx1250(
     router_logits: torch.Tensor,
     correction_bias: torch.Tensor,
@@ -262,3 +294,262 @@ def kimi3_sigmoid_bias_topk_gfx1250(
         num_warps=_NUM_WARPS,
     )
     return topk_weights, topk_ids
+
+
+#: Rows of the fused launch: from two, where the decode router and the dense
+#: decode projection are the regular path's kernels, through the dense
+#: kernel's single 16-row tile.
+_SHARED_DOWN_ROWS = (2, 16)
+
+
+@gluon.jit(do_not_specialize=["tokens"])
+def _kimi3_sigmoid_bias_topk_shared_down_gfx1250_kernel(
+    logits,
+    correction_bias,
+    topk_ids,
+    topk_weights,
+    logical_to_physical,
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    stride_am,
+    stride_bn,
+    stride_om,
+    tokens,
+    ROUTED_SCALING_FACTOR: gl.constexpr,
+    NORMALIZE_TOPK_WEIGHTS: gl.constexpr,
+    HAS_DISPATCH_MAP: gl.constexpr,
+    N: gl.constexpr,
+    K: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    WARP_BASES: gl.constexpr,
+    NUM_XCDS: gl.constexpr,
+    DOWN_PROGRAMS: gl.constexpr,
+):
+    """Route the rows and project the shared experts' down in one launch.
+
+    The two only read the latent input's outputs, so neither waits on the
+    other. The first DOWN_PROGRAMS programs are the dense kernel's column
+    tiles of ``[tokens, K] x [N, K]`` (``_wmma_tdm_dense_tile``: its grid,
+    program for program, so its XCD order holds and every output keeps its
+    bits); the programs after them route one row each
+    (``_kimi3_sigmoid_bias_topk_row``).
+    """
+    program = gl.program_id(0)
+    if program < DOWN_PROGRAMS:
+        zero = program - program
+        _wmma_tdm_dense_tile(
+            program,
+            zero,
+            zero,
+            DOWN_PROGRAMS,
+            1,
+            a_ptr,
+            b_ptr,
+            out_ptr,
+            stride_am,
+            1,
+            stride_bn,
+            1,
+            stride_om,
+            1,
+            out_ptr,
+            stride_om,
+            1,
+            None,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            None,
+            0,
+            None,
+            0,
+            0,
+            0,
+            ACTUAL_M=tokens,
+            N=N,
+            BLOCK_M=16,
+            BLOCK_N=BLOCK_N,
+            BLOCK_K=BLOCK_K,
+            NUM_BUFFERS=NUM_BUFFERS,
+            K=K,
+            SPLIT_K=1,
+            WARP_BASES=WARP_BASES,
+            EVEN_N=N % BLOCK_N == 0,
+            ADD3=False,
+            GROUPS=1,
+            GATE=False,
+            NUM_XCDS=NUM_XCDS,
+        )
+    else:
+        _kimi3_sigmoid_bias_topk_row(
+            program - DOWN_PROGRAMS,
+            logits,
+            correction_bias,
+            topk_ids,
+            topk_weights,
+            logical_to_physical,
+            ROUTED_SCALING_FACTOR,
+            NORMALIZE_TOPK_WEIGHTS,
+            HAS_DISPATCH_MAP,
+            False,
+        )
+
+
+def kimi3_sigmoid_bias_topk_carries_shared_down_gfx1250(
+    router_logits: torch.Tensor,
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor | None,
+) -> bool:
+    """Whether ``kimi3_sigmoid_bias_topk_shared_down_gfx1250`` takes this
+    projection beside these logits: 2-16 rows of both, contiguous BF16
+    ``[rows, K]`` and ``[N, K]`` on the logits' device that the dense decode
+    kernel runs unsplit on four-warp tiles, and ``out``, when given, BF16
+    ``[rows, N]`` with unit inner stride and non-overlapping rows."""
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm
+
+    if (
+        router_logits.dim() != 2
+        or hidden_states.dim() != 2
+        or weight.dim() != 2
+        or hidden_states.shape[0] != router_logits.shape[0]
+        or not _SHARED_DOWN_ROWS[0] <= hidden_states.shape[0] <= _SHARED_DOWN_ROWS[1]
+        or hidden_states.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not hidden_states.is_cuda
+        or weight.device != hidden_states.device
+        or router_logits.device != hidden_states.device
+        or not hidden_states.is_contiguous()
+        or not weight.is_contiguous()
+        or weight.shape[1] != hidden_states.shape[1]
+    ):
+        return False
+    rows, k = hidden_states.shape
+    n = weight.shape[0]
+    if not mm.use_gluon_wmma_dense_decode_gfx1250(rows, k, n):
+        return False
+    _, _, warp_bases, split_k, _ = mm._dense_m16_launch(k, n)
+    if split_k != 1 or 1 << len(warp_bases) != _NUM_WARPS:
+        return False
+    return out is None or (
+        tuple(out.shape) == (rows, n)
+        and out.dtype == torch.bfloat16
+        and out.device == hidden_states.device
+        and out.stride(1) == 1
+        and out.stride(0) >= n
+    )
+
+
+def kimi3_sigmoid_bias_topk_shared_down_gfx1250(
+    router_logits: torch.Tensor,
+    correction_bias: torch.Tensor,
+    *,
+    routed_scaling_factor: float,
+    normalize_topk_weights: bool,
+    shared_down: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
+    logical_to_physical_map: torch.Tensor | None = None,
+    weights_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``kimi3_sigmoid_bias_topk_gfx1250`` and the shared experts' down
+    projection in one launch.
+
+    Args:
+        router_logits, correction_bias, routed_scaling_factor,
+        normalize_topk_weights, logical_to_physical_map, weights_dtype: As
+            ``kimi3_sigmoid_bias_topk_gfx1250``.
+        shared_down: ``(hidden_states, weight, out)`` that
+            ``kimi3_sigmoid_bias_topk_carries_shared_down_gfx1250`` accepts.
+
+    Returns:
+        ``(topk_weights, topk_ids, projection)``: the routes of
+        ``kimi3_sigmoid_bias_topk_gfx1250`` and ``hidden_states @ weight.T``
+        with the bits of ``gluon_wmma_tdm_dense_gfx1250``.
+    """
+    from tokenspeed_kernel_amd._triton import triton
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm
+
+    hidden_states, weight, out = shared_down
+    if not kimi3_sigmoid_bias_topk_carries_shared_down_gfx1250(
+        router_logits, hidden_states, weight, out
+    ):
+        raise ValueError("the top-k launch cannot carry this shared down projection")
+    tokens = router_logits.shape[0]
+    if (
+        router_logits.shape[1] != _NUM_EXPERTS
+        or router_logits.dtype != torch.float32
+        or not router_logits.is_contiguous()
+        or correction_bias.shape != (_NUM_EXPERTS,)
+        or correction_bias.dtype != torch.float32
+        or correction_bias.device != router_logits.device
+        or not correction_bias.is_contiguous()
+    ):
+        raise ValueError(
+            "Kimi K3 top-k requires contiguous GPU FP32 logits [tokens, 896] and "
+            "a contiguous colocated FP32 bias [896]"
+        )
+    if logical_to_physical_map is not None and (
+        logical_to_physical_map.shape != (_NUM_EXPERTS,)
+        or logical_to_physical_map.dtype not in (torch.int32, torch.int64)
+        or logical_to_physical_map.device != router_logits.device
+        or not logical_to_physical_map.is_contiguous()
+    ):
+        raise ValueError(
+            "Kimi K3 top-k dispatch map must be a contiguous colocated "
+            "int32/int64 [896] tensor"
+        )
+    k = hidden_states.shape[1]
+    n = weight.shape[0]
+    if out is None:
+        out = hidden_states.new_empty((tokens, n))
+    block_n, block_k, warp_bases, _, num_buffers = mm._dense_m16_launch(k, n)
+    down_programs = triton.cdiv(n, block_n)
+    topk_weights = torch.empty(
+        (tokens, _TOPK), dtype=weights_dtype, device=router_logits.device
+    )
+    topk_ids = torch.empty(
+        (tokens, _TOPK), dtype=torch.int32, device=router_logits.device
+    )
+    _kimi3_sigmoid_bias_topk_shared_down_gfx1250_kernel[(down_programs + tokens,)](
+        router_logits,
+        correction_bias,
+        topk_ids,
+        topk_weights,
+        logical_to_physical_map,
+        hidden_states,
+        weight,
+        out,
+        hidden_states.stride(0),
+        weight.stride(0),
+        out.stride(0),
+        tokens,
+        ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
+        NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
+        HAS_DISPATCH_MAP=logical_to_physical_map is not None,
+        N=n,
+        K=k,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        NUM_BUFFERS=mm._dense_num_buffers(
+            num_buffers,
+            k // block_k,
+            down_programs,
+            block_m=16,
+            block_n=block_n,
+            block_k=block_k,
+        ),
+        WARP_BASES=warp_bases,
+        NUM_XCDS=(
+            mm._LARGEM_NUM_XCDS if (n, k) in mm._DENSE_M16_XCD_WEIGHTS else 1
+        ),
+        DOWN_PROGRAMS=down_programs,
+        num_warps=_NUM_WARPS,
+        num_stages=1,
+        waves_per_eu=1,
+    )
+    return topk_weights, topk_ids, out
