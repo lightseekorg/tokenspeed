@@ -144,13 +144,15 @@ hands the heads back (the row-sharded arm).
 The row-sharded arm's workspace holds `min(context_len, 128k)` tokens, and a
 group's gather takes the group size times its busiest owner's page count.
 
-An extend takes the row-sharded arm only if its rows pay for the gather (a
-measured bound on history tokens per extend row; `_row_shards_kvp_extend`, on
-host sums) and then every request's owner-padded gather fits
+On AMD every pure KVP extend takes the gathered arm. Where the core shards
+rows, an extend takes the row-sharded arm only if its rows pay for the gather
+(a measured bound on history tokens per extend row; `_row_shards_kvp_extend`,
+on host sums) and then every request's owner-padded gather fits
 (`_history_fits_workspace`, which counts page owners only once the first
 holds). Otherwise it gathers no history and keeps the head-sharded KVP arm:
 every rank gathers the group's query heads, attends its own pages, and the
-partials merge. A short extend on a long prefix always lands there.
+partials merge. On such a core a short extend on a long prefix always lands
+there.
 
 Extend planning uses the existing CPU length mirrors for host arithmetic:
 total cache length is the cached prefix plus the current input length.
