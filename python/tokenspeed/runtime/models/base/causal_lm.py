@@ -413,49 +413,53 @@ class BaseCausalLM(nn.Module):
     def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
 
         self.require_aux_capture()
-        self.capture_aux_hidden_states = True
-
         if layer_ids is None:
-
             num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
-
+            capture_layers = [2, num_layers // 2, num_layers - 3]
         else:
-
-            self.model.layers_to_capture = [val + 1 for val in layer_ids]
+            capture_layers = self._capture_indices("EAGLE3", layer_ids)
+        self.capture_aux_hidden_states = True
+        self.model.layers_to_capture = capture_layers
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         """Capture the target hidden states a DFLASH/DSpark draft consumes.
 
-        Checkpoints name layer *outputs*, but a layer captures the residual
-        entering it -- hence the ``+ 1`` shift, same as EAGLE3. The last
-        layer's output enters no layer: it is the final norm's residual,
-        captured after the loop under EAGLE3's ``num_layers + 1`` id. Each
-        forward that wants the taps handed over as they are produced attaches
-        a ``ctx.target_capture_sink``; otherwise they are only collected.
+        Each forward that wants the taps handed over as they are produced
+        attaches a ``ctx.target_capture_sink``; otherwise they are only
+        collected.
         """
 
         self.require_aux_capture()
-        num_layers = len(self.model.layers)
-        if len(set(layer_ids)) != len(layer_ids):
-            raise ValueError("DFLASH target_layer_ids must be unique.")
-        invalid = [val for val in layer_ids if val < 0 or val >= num_layers]
-        if invalid:
-            raise ValueError(
-                "DFLASH target_layer_ids must map to capturable target layer "
-                f"outputs. Got invalid ids {invalid}; valid range is "
-                f"[0, {num_layers - 1}] for {num_layers} target layers."
-            )
-
+        capture_layers = self._capture_indices("DFLASH", layer_ids)
         self.capture_aux_hidden_states = True
-        capture_layers = sorted(
-            val + 1 if val + 1 < num_layers else num_layers + 1 for val in layer_ids
-        )
         self.model.layers_to_capture = capture_layers
         # The draft concatenates captures in ascending layer order.
         self.model._dflash_capture_idx_map = {
             layer_idx: i for i, layer_idx in enumerate(capture_layers)
         }
+
+    def _capture_indices(self, draft: str, layer_ids: list[int]) -> list[int]:
+        """Map a draft's target layer ids to the forward's capture indices.
+
+        Checkpoints name layer *outputs*, but a layer captures the residual
+        entering it -- hence the ``+ 1`` shift. The last layer's output enters
+        no layer: it is the final norm's residual, captured after the loop at
+        index ``num_layers + 1``. Returns the indices in ascending order, the
+        order in which the forward appends the taps.
+        """
+        num_layers = len(self.model.layers)
+        if len(set(layer_ids)) != len(layer_ids):
+            raise ValueError(f"{draft} target layer ids must be unique.")
+        invalid = [val for val in layer_ids if val < 0 or val >= num_layers]
+        if invalid:
+            raise ValueError(
+                f"{draft} target layer ids must map to capturable target layer "
+                f"outputs. Got invalid ids {invalid}; valid range is "
+                f"[0, {num_layers - 1}] for {num_layers} target layers."
+            )
+        return sorted(
+            val + 1 if val + 1 < num_layers else num_layers + 1 for val in layer_ids
+        )
 
     @torch.no_grad()
     def forward(

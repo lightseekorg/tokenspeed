@@ -987,6 +987,13 @@ and follow the same stream and graph lifetime rules described above.
 An output buffer must use BF16 and reside on the query device, as required by
 the underlying FlashInfer operation.
 
+`flashinfer_trtllm_dsa_prefill` declares the `row_shard` feature: one read of
+a row's selected latent KV serves every query head of the row, so a rank that
+attends a share of the rows with every head reads the selected KV once where a
+head shard reads it once per rank. The DSA runtime splits a KVP prefill over
+gathered histories by rows only where the LSE-free sparse prefill selection
+declares `row_shard`, and pads the gathered heads as above.
+
 ## Ascend fused decode resources
 
 The fused Prolog returns query, index-query and score, or writes them through
