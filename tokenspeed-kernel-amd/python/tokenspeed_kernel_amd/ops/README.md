@@ -2344,16 +2344,20 @@ CSA2 picks, for each query, the KV rows its sparse attention reads. The
 preparation, validation and tiling, and runs two steps per query tile: a
 scorer writes one row of FP32 logits per query, one per candidate column, and
 a selector turns each row into that query's sorted list of logical KV row ids.
-gfx950 runs both steps in Gluon (`gluon_dsv41_index_qtile_gfx950` when all
-queries of a tile share one page-table row, otherwise
-`gluon_dsv41_index_topk_gfx950`, then `gluon_dsv41_index_topk_select_gfx950`),
-and gfx1250 does the same (`gluon_dsv41_index_qtile_gfx1250` for Full
-scoring, `gluon_dsv41_index_topk_gfx1250` for candidate rows, then
+gfx950 runs both steps in Gluon. Its Full scorer is
+`gluon_dsv41_index_grouped_gfx950` when the rows carry request ids,
+`gluon_dsv41_index_qtile_gfx950` when all queries of a tile share one
+page-table row, and otherwise `gluon_dsv41_index_topk_gfx950`; candidate rows
+use `gluon_dsv41_index_candidates_gfx950`. Then
+`gluon_dsv41_index_topk_select_gfx950` selects the rows. gfx1250 does the
+same (`gluon_dsv41_index_qtile_gfx1250` for Full scoring,
+`gluon_dsv41_index_topk_gfx1250` for candidate rows, then
 `gluon_dsv41_index_topk_select_gfx1250`). gfx950 selects candidate blocks with
-`gluon_dsv41_index_block_max_gfx950` followed by its row selector; gfx1250
-uses the portable Triton radix select (`tokenspeed_kernel`
-`index_block_select`). Both scorers take queries packed as MXFP4 values with
-one E8M0 scale per 32 values; the adapter packs a call's queries once.
+its row selector over 8-row block maxima, which the grouped scorer writes
+(otherwise `gluon_dsv41_index_block_max_gfx950`); gfx1250 uses the portable
+Triton radix select (`tokenspeed_kernel` `index_block_select`). Both scorers
+take queries packed as MXFP4 values with one E8M0 scale per 32 values; the
+adapter packs a call's queries once.
 
 #### Contract
 
@@ -2406,6 +2410,16 @@ model-fixed selection capacities retain the existing launch policy.
 - Full selection writes finite logits only for each query's visible rows, so
   row selection reads just that prefix of the capacity-wide row (the
   per-query visible length, read on device).
+- On gfx950, Full rows with request ids and more rows than one tile holds
+  (tiles of at least 12 rows) pack their logits: each row is its visible
+  length rounded up to 64 long, in row order. A buffer of one tile holds a
+  window of these rows, and each window scores and selects the rows that start
+  in it. The window count covers capacity-wide rows, or the host bound
+  `visible_total` from `new_index_metadata` when given, so the launches do not
+  read device lengths. A bound below the rows' actual total leaves the
+  selections of the rows past it undefined.
+- The gfx950 row selector takes rows of fewer than 2**26 columns: it packs a
+  row's key counts in 26-bit fields.
 - Arena page strides are kept without copying the cache; a non-unit stride
   between page bytes, or a page stride that is not a multiple of 16 bytes, is
   normalized to contiguous storage before scoring.
@@ -2427,6 +2441,15 @@ compiled without FP contraction, so they produce the same bits.
   mode each tile also takes one scalar page lookup; with candidates it maps
   columns to pages through the candidate ids and page table. Two tiles are in
   flight. A chunk bound that is not a multiple of 32 masks its last tile.
+- The grouped scorer scores groups of 6 consecutive rows over 64-key tiles.
+  Rows of a group with the same request id share the first such row's page
+  table, so each key tile is read once for them. A group scans the tiles up to
+  its widest row's visible end. The grid is the resident waves, and the
+  programs split the groups' tiles, in group order, into shares within a tile
+  of each other; a share can span groups. When the select needs them, it also
+  writes the 8-key block maxima (three DPP maxima a tile).
+- The candidate scorer runs about three programs a CU over each row's
+  candidate tiles of 8 blocks.
 
 The gfx1250 scorers use E2M1 scaled wave32 WMMA with the 32 heads on the M
 axis. The non-transposed result layout keeps a key column's head partials in
@@ -2443,8 +2466,15 @@ keys.
   page table. It scores its whole chunk as one tile, so the dependent id,
   page and key loads are issued once per CTA.
 
-The gfx950 selector runs one 16-warp workgroup per query in a single launch
-and reads the row twice:
+The gfx950 selector reads each row's live width only. In calls of fewer than
+256 rows, rows of at most 16K columns (16 a lane) select from registers, with
+4, 8 or 16 warps by the widest row; block maxima of wider rows select in
+LDS. When the CUs
+hold at least 4 parts of each row, wider rows split by their live width into
+parts (`select_parts_gfx950`): each part selects its top-k and writes its
+picks' logits, and one merge launch selects from the parts' picks, with as few
+warps as hold them. Otherwise the selector runs one workgroup per query in
+LDS and reads the row twice:
 
 1. A histogram of the top 11 key bits finds the pivot digit of the K-th
    largest logit.
@@ -2466,11 +2496,19 @@ workgroup keeps 512 lanes and the 2048-bin histograms.
 
 Block selection takes the maximum logit of each 8-row block, forces the
 newest visible block to `+inf`, and keeps the top blocks in ascending order.
-On gfx950 one kernel writes the visible block maxima and the gfx950 row
-selector picks up to 2048 blocks. The portable Triton block select runs one
-program per query: it reads only the visible blocks, runs a four-pass MSD
-radix select (8 key bits per pass), and emits the picks in block order, so no
-sort is needed.
+On gfx950 the grouped scorer (or one kernel) writes the visible block maxima
+and the gfx950 row selector picks up to 2048 blocks. Some rows select within
+their best blocks, which hold every top-k row for finite scores: a candidate
+source with more blocks than top-k within its candidate blocks, and a Full row
+without blocks wider than `16 * topk` columns within its best `topk + 1`
+blocks (the forced newest block takes one more). Outside packed windows, such
+a Full row selects directly in tiles of more than 512 rows or when its select
+splits into at least 5 parts. The block select also gathers the picked blocks'
+logits in the same launch in packed windows and, outside them, for at most 64
+rows when it does not split; otherwise a gather kernel does. The portable
+Triton block select runs one program per query: it reads only the visible
+blocks, runs a four-pass MSD radix select (8 key bits per pass), and emits the
+picks in block order, so no sort is needed.
 
 ### gfx950 DeepSeek V4.1 selected attention
 

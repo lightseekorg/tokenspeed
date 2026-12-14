@@ -281,7 +281,7 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
         // A natural checkpoint: the state the forward that ended at this
         // point wrote (slot 1, or slot 0 behind a padded first decode), keyed
         // like the point itself.
-        if (!completed.publish_state || completed.prefix_hashes.empty() && !completed.tail) {
+        if (!completed.publish_state || (completed.prefix_hashes.empty() && !completed.tail)) {
             return ranges;
         }
         const std::int32_t boundary_tokens =
@@ -433,10 +433,11 @@ std::vector<CacheKey> CacheStore::KeysForGroup(std::span<const std::string> cont
     std::vector<CacheKey> keys;
     keys.reserve(content_hashes.size() * static_cast<std::size_t>(blocks_per_boundary));
     for (const std::string& content_hash : content_hashes) {
+        const ContentHash parsed_hash{content_hash};
         for (std::int32_t offset = 0; offset < blocks_per_boundary; ++offset) {
             keys.push_back(CacheKey{
                 .group_id = group_id,
-                .content_hash = ContentHash{content_hash},
+                .content_hash = parsed_hash,
                 .page_offset = offset,
             });
         }
