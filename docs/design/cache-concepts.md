@@ -1109,7 +1109,8 @@ table on the writer stream before encoding. Its fence orders subsequent
 reads. Raw pages remain readable without a table.
 
 See [configuration and calibration](../configuration/cache-tiers.md#lossless-host-kv-compression)
-and the [page format](../../tokenspeed-kernel/python/tokenspeed_kernel/ops/kvcache/README.md#huffman-coding-for-byte-pages).
+for setup. The kernel README describes the page format in
+`tokenspeed-kernel/python/tokenspeed_kernel/ops/kvcache/README.md`.
 
 ### Retraction image: two Host tiers, one executor, one ownership translation
 
