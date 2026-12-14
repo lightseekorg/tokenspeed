@@ -136,6 +136,46 @@ def test_aux_capture_is_the_reduced_layer_input(model_cls):
         torch.testing.assert_close(got, layer.input_stream, rtol=0, atol=0)
 
 
+class _RecordingSink:
+    """A DFLASH capture sink that keeps what the target hands it."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[int, torch.Tensor]] = []
+
+    def on_target_capture(self, capture_idx: int, hidden: torch.Tensor) -> None:
+        self.seen.append((capture_idx, hidden.clone()))
+
+
+@pytest.mark.parametrize(
+    "model_cls", [Qwen3_5ForCausalLM, DeepseekV3Model, _RuntimeLongcatModel]
+)
+def test_an_armed_sink_receives_each_tap_in_concat_order(model_cls):
+    layers = [_DeferredReduceLayer() for _ in range(4)]
+    model = SimpleNamespace(
+        layers=layers,
+        layers_to_capture=[1, 3],
+        _dflash_capture_idx_map={1: 0, 3: 1},
+        norm=None,
+    )
+    sink = _RecordingSink()
+    ctx = SimpleNamespace(
+        target_capture_sink=sink,
+        forward_mode=SimpleNamespace(is_idle=lambda: False),
+    )
+
+    _, aux = model_cls.forward(
+        model,
+        torch.zeros(3, dtype=torch.long),
+        None,
+        ctx,
+        input_embeds=torch.randn(3, 8),
+    )
+
+    assert [capture_idx for capture_idx, _ in sink.seen] == [0, 1]
+    for (_, seen), tap in zip(sink.seen, aux):
+        torch.testing.assert_close(seen, tap, rtol=0, atol=0)
+
+
 class _PassThroughLastLayer:
     """Keep rows unchanged through the last layer and its final norm."""
 

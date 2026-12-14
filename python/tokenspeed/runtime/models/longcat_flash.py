@@ -76,6 +76,9 @@ from tokenspeed.runtime.models.base import BaseCausalLM as _BaseCausalLM
 from tokenspeed.runtime.models.base.decoder_layer import (
     capture_layer_input as _capture_layer_input,
 )
+from tokenspeed.runtime.models.base.transformer_model import (
+    notify_target_capture as _notify_target_capture,
+)
 from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3AttentionMLA as _DeepseekV3AttentionMLA,
 )
@@ -911,6 +914,8 @@ class _RuntimeLongcatModel(nn.Module):
         )
         self.norm = _RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.layers_to_capture: list[int] = []
+        # DFLASH: each capture's positional tap index; set_dflash_layers_to_capture().
+        self._dflash_capture_idx_map: dict[int, int] = {}
 
     def forward(
         self,
@@ -939,6 +944,13 @@ class _RuntimeLongcatModel(nn.Module):
                 residual,
                 aux_hidden_states=aux_hidden_states if capture else None,
             )
+            if capture and ctx.target_capture_sink is not None:
+                _notify_target_capture(
+                    ctx.target_capture_sink,
+                    self._dflash_capture_idx_map,
+                    layer_id,
+                    aux_hidden_states,
+                )
 
         if not ctx.forward_mode.is_idle() and layer is not None:
             hidden_states, _ = layer.final_norm_comm.final_norm(
