@@ -260,7 +260,8 @@ extension pages and any resident, undescribed lower-tier full pages (for
 example, after an L3 read into Host) are registered at admission.
 
 For local, single-rank write-back with a compressed full-history group,
-the Host pool reserves one overflow slot per part of each new block.
+each new Host block owns a reservation for one overflow slot per part.
+A write ticket identifies that reservation without extending its lifetime.
 Both eviction segments and retraction boundaries must fit whole, even
 when every part spills. Retraction can place the remainder in the raw
 snapshot pool. After the copy fence the worker reports which parts spilled.

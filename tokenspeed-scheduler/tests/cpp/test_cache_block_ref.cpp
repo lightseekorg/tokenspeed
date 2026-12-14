@@ -18,6 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include <array>
 #include <gtest/gtest.h>
 
 #include <thread>
@@ -130,6 +131,33 @@ TEST(CacheBlockRefTest, CopySharesControlAndLastOwnerReturnsBlock) {
     }
 
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), free_before);
+}
+
+TEST(CacheBlockRefTest, LastOwnerRetiresHostReservationEvenWithOutstandingWriteTicket) {
+    BlockPool pool(1, {2}, HostTailConfig{.group = 0, .parts = 2, .capacity = 2});
+    const auto& tails = pool.Tails();
+    EXPECT_TRUE(pool.AcquireBlocks(0, 2).empty());
+    EXPECT_TRUE(pool.AcquireBlocksInBuckets(0, std::array{0, 0}).empty());
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+
+    CacheBlockRef first = pool.AcquireBlock(0);
+    const auto block = pool.ResolveCacheBlockId(0, first->Location());
+    const auto stale = tails->BeginWrite({block});
+    CacheBlockRef pin = first;
+    first.reset();
+    EXPECT_FALSE(pool.AcquireBlock(0));
+    pin.reset();
+    EXPECT_EQ(tails->Available(), 2);
+
+    CacheBlockRef replacement = pool.AcquireBlock(0);
+    ASSERT_EQ(pool.ResolveCacheBlockId(0, replacement->Location()), block);
+    const auto current = tails->BeginWrite({block});
+    EXPECT_THROW(tails->Report(stale, {1, 1}), std::logic_error);
+    tails->Report(current, {1, 0});
+    tails->Commit({block});
+    EXPECT_EQ(tails->Available(), 1);
+    replacement.reset();
+    EXPECT_EQ(tails->Available(), 2);
 }
 
 TEST(CacheBlockRefTest, CopyAssignmentReleasesPreviousBlock) {

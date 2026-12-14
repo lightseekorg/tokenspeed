@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace tokenspeed {
@@ -74,7 +75,26 @@ public:
         return free_.size();
     }
 
-    void Reserve(std::int32_t block) {
+    // A write ticket observes a row but never owns its slots. Only the
+    // block's reservation can retire the row, even if a ticket outlives it.
+    class Reservation {
+    public:
+        Reservation() = default;
+        Reservation(const Reservation&) = delete;
+        Reservation& operator=(const Reservation&) = delete;
+        Reservation(Reservation&& other) noexcept : pool_(std::exchange(other.pool_, nullptr)), block_(other.block_) {}
+        ~Reservation() noexcept {
+            if (pool_) pool_->release(block_);
+        }
+
+    private:
+        friend class HostTailPool;
+        Reservation(HostTailPool& pool, std::int32_t block) noexcept : pool_(&pool), block_(block) {}
+        HostTailPool* pool_{nullptr};
+        std::int32_t block_{0};
+    };
+
+    [[nodiscard]] Reservation Reserve(std::int32_t block) {
         std::lock_guard lock(mutex_);
         const auto count = static_cast<std::size_t>(config_.parts);
         if (free_.size() < count) throw std::logic_error("Host placement exceeded tail capacity");
@@ -83,15 +103,7 @@ public:
         row->raw.resize(count);
         if (!rows_.emplace(block, std::move(row)).second) throw std::logic_error("duplicate Host tail reservation");
         free_.resize(free_.size() - count);
-    }
-
-    void Release(std::int32_t block) noexcept {
-        std::lock_guard lock(mutex_);
-        auto it = rows_.find(block);
-        if (it == rows_.end()) return;
-        for (auto id : it->second->ids)
-            if (id >= 0) free_.push_back(id);
-        rows_.erase(it);
+        return Reservation{*this, block};
     }
 
     Write BeginWrite(const std::vector<std::int32_t>& blocks) {
@@ -159,6 +171,14 @@ public:
     }
 
 private:
+    void release(std::int32_t block) noexcept {
+        std::lock_guard lock(mutex_);
+        const auto it = rows_.find(block);
+        for (auto id : it->second->ids)
+            if (id >= 0) free_.push_back(id);
+        rows_.erase(it);
+    }
+
     const HostTailConfig config_;
     const std::int32_t parents_;
     const std::vector<std::int32_t> packing_;
