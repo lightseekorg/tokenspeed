@@ -131,6 +131,29 @@ can never see a silently-defaulted one. This is deliberate — a `= False`
 default once hid `extend_with_prefix` being swallowed by a composite's
 `**kwargs`, and FlashMLA planned a ragged prefill for a prefix-cached batch.
 
+Where the leaf prefills over gathered histories (`dsa_kvp_history_prefill`:
+on AMD, and on NVIDIA where the registry's sparse prefill core declares
+`row_shard`), it plans a pure KVP extend from the same host mirror instead:
+every rank gathers each request group's history pages from their owners into
+a fixed workspace. On AMD each rank then attends every row with its own heads.
+Where the core declares `row_shard` (one read of a row's selected KV serves
+all its heads; `dsa_kvp_history_rows_sharded`), each rank instead scores and
+attends only its share of each group's rows with every rank's heads, and
+hands the heads back (the row-sharded arm).
+
+The row-sharded arm's workspace holds `min(context_len, 128k)` tokens, and a
+group's gather takes the group size times its busiest owner's page count.
+
+On AMD every pure KVP extend takes the gathered arm. Where the core shards
+rows, an extend takes the row-sharded arm only if its rows pay for the gather
+(a measured bound on history tokens per extend row; `_row_shards_kvp_extend`,
+on host sums) and then every request's owner-padded gather fits
+(`_history_fits_workspace`, which counts page owners only once the first
+holds). Otherwise it gathers no history and keeps the head-sharded KVP arm:
+every rank gathers the group's query heads, attends its own pages, and the
+partials merge. On such a core a short extend on a long prefix always lands
+there.
+
 Extend planning uses the existing CPU length mirrors for host arithmetic:
 total cache length is the cached prefix plus the current input length.
 FlashInfer receives host CSR metadata derived from those mirrors, with fresh
