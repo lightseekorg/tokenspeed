@@ -42,7 +42,7 @@ from tokenspeed.runtime.utils.server_args import (
 )
 
 # The narrowest width a batched draft-tree verify packs (EAGLE-Harness
-# ``_BATCH_MIN_VERIFY_WIDTH``); narrower widths run padded to it.
+# ``BATCH_MIN_VERIFY_WIDTH``); narrower widths run padded to it.
 PACKED_TREE_VERIFY_MIN_NODES = 4
 
 

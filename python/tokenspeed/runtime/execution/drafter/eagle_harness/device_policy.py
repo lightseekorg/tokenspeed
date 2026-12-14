@@ -750,6 +750,11 @@ class DevicePolicy:
         self.publishes_verify_num = (
             not self.chain and not eagle_harness_device_chain_available()
         )
+        # Each live batch size's cost data batch size (the tables' nearest).
+        self.cost_batch_size = [0] + [
+            min(cost_data, key=lambda m: (abs(m - bs), -m))
+            for bs in range(1, max_bs + 1)
+        ]
         # Each live batch size's verify width cap
         # (TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP); the tables hold a tree's.
         # Only a published verify_num is capped: elsewhere a cap would only
@@ -819,6 +824,9 @@ class DevicePolicy:
         self.cumu_count = self._state[_CUMU_COUNT : _CUMU_COUNT + 1]
         self.verify_count = self._state[_VERIFY_COUNT : _VERIFY_COUNT + 1]
         self.verify_num = self._state[_VERIFY_NUM : _VERIFY_NUM + 1]
+        # The last tree round's ranked score prefix sums and flat flag (acceptance curves).
+        self.ranked = self._ranked
+        self.flat = self._state[_FLAT : _FLAT + 1]
 
     def _clamp_history(self) -> None:
         """Bounds each batch size's verify history by its cap: drafting sizes
