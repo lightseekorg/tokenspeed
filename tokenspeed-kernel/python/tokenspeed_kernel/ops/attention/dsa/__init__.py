@@ -25,6 +25,9 @@ from dataclasses import dataclass
 from typing import Callable
 
 import torch
+from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
+    candidate_record_width,
+)
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
     compact_index_pages,
 )
@@ -1666,16 +1669,16 @@ def dsa_index_candidates(
     ``logits_dtype`` selects FP32 or BF16 head reduction and score storage.
     Query rows carry request IDs and global causal lengths. Page-table columns
     retain global request order; absent pages are -1. Windows are measured in
-    global token positions. Returns global logical offsets and FP32 scores;
-    invalid candidates use (-1, -inf), mandatory candidates use +inf scores.
+    global token positions. Returns global logical offsets and scores in the
+    logits dtype unless the caller requests an FP32 output. Invalid candidates
+    use (-1, -inf), mandatory candidates use +inf scores.
     ``solution=None`` selects the best supported kernel, or force a solution.
     ``pages`` are this tile's rows of a :func:`plan_dsa_index_candidates`
     result for the same table, requests and causal lengths, at the table's
     width or planned narrower (its ``columns``).
-    ``scores_out`` (FP32 ``[rows, topk]`` with contiguous rows) receives the
-    scores, -inf for every invalid (-1) offset and NaN score, which are
-    returned as it, and the offsets come back as their own contiguous
-    matrix.
+    ``scores_out`` (FP32 or the logits dtype, ``[rows, topk]`` with contiguous
+    rows) receives the scores, -inf for every invalid (-1) offset and NaN
+    score. The offsets then come back as their own contiguous matrix.
     ``q_scales`` are FP32 per-head scales for FP8 queries, or int32 UE8M0
     scale words for mxfp4 (uint8) ones. ``index_k_format`` names the plane's
     format; None reads ``fp8_scaled`` or ``bf16`` off its dtype, so an
@@ -1684,10 +1687,13 @@ def dsa_index_candidates(
     """
     if scores_out is not None and (
         scores_out.shape != (q.shape[0], topk)
-        or scores_out.dtype != torch.float32
+        or scores_out.dtype not in (torch.float32, logits_dtype)
         or scores_out.stride(1) != 1
     ):
-        raise ValueError("candidate scores need an FP32 [rows, topk] output")
+        raise ValueError(
+            "candidate scores need an FP32 [rows, topk] output "
+            "or one matching the logits dtype"
+        )
     _check_index_candidate_inputs(
         q, weights, index_k_cache, local_page_table, query_requests, causal_lens
     )
@@ -1718,7 +1724,7 @@ def dsa_index_candidates(
         return (
             torch.empty((0, topk), device=q.device, dtype=torch.int32),
             (
-                torch.empty((0, topk), device=q.device, dtype=torch.float32)
+                torch.empty((0, topk), device=q.device, dtype=logits_dtype)
                 if scores_out is None
                 else scores_out
             ),
@@ -1782,9 +1788,8 @@ def dsa_merge_candidates(
     """Select a global top-k from every KVP rank's gathered candidates.
 
     Args:
-        records: Int32 ``[ranks, rows, candidates, 2]``, each rank's
-            ``dsa_index_candidates`` output as (global offset, FP32 score
-            bits) pairs, in the all-gather's rank-major layout.
+        records: Rank-major int32 ``[ranks, rows, candidates, 2]`` offset and
+            FP32 score pairs, or uint8 rows of int32 offsets then BF16 scores.
         topk: Entries selected per row.
         solution: None selects the best supported kernel; a name forces one.
 
@@ -1805,7 +1810,7 @@ def dsa_merge_candidates(
         traits={
             "topk": topk,
             "ranks": int(records.shape[0]),
-            "candidates": int(records.shape[2]),
+            "candidates": candidate_record_width(records),
         },
         solution=solution,
     )
@@ -1821,11 +1826,12 @@ def dsa_select_owned_candidates_supported(
     rows: int,
     topk: int,
     rank_stride: int,
+    score_dtype: torch.dtype,
     solution: str | None = None,
 ) -> bool:
     """Whether :func:`dsa_select_owned_candidates` serves gathered scores of
     ``ranks`` ranks' ``rows`` rows of ``topk`` candidates, ``rank_stride``
-    elements apart.
+    elements apart, in ``score_dtype``.
 
     Host values only, so every rank of a KVP group decides alike before the
     scores are gathered: the selection the launch makes for these sizes.
@@ -1834,7 +1840,7 @@ def dsa_select_owned_candidates_supported(
     """
     return _selects(
         "dsa_select_owned_candidates",
-        format_signature(scores=dense_tensor_format(torch.float32)),
+        format_signature(scores=dense_tensor_format(score_dtype)),
         _owned_selection_traits(
             ranks=ranks, rows=rows, topk=topk, rank_stride=rank_stride
         ),
@@ -1877,7 +1883,7 @@ def dsa_select_owned_candidates(
     the other ranks select theirs of, so no positions are exchanged.
 
     Args:
-        scores: FP32 ``[ranks, rows, candidates]``, every rank's
+        scores: BF16 or FP32 ``[ranks, rows, candidates]``, every rank's
             ``dsa_index_candidates`` scores (invalid ones ``-inf``) in the
             all-gather's rank-major layout, rows contiguous; the rank stride
             may be wider.

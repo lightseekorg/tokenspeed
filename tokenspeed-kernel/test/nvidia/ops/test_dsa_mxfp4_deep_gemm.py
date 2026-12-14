@@ -460,7 +460,7 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
             )
             counts = (selected >= 0).sum(1)
             torch.testing.assert_close(
-                scores, reference.gather(1, selected.long()).float(), rtol=0, atol=0
+                scores, reference.gather(1, selected.long()), rtol=0, atol=0
             )
     assert reference.dtype == torch.bfloat16
     assert torch.all(counts == topk)
