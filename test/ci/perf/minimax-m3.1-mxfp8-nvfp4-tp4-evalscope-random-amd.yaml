@@ -13,10 +13,8 @@ runner:
     - amd-mi35x-4gpu-test
 env:
   CI: "true"
-  AITER_FLYDSL_FORCE_REDUCE: "1"
 install:
   - bash test/ci_system/install_deps_rocm.sh
-  - AITER_USE_SYSTEM_TRITON=1 python3 -m pip install --no-build-isolation -r tokenspeed-kernel/python/requirements/rocm-aiter.txt
 server:
   command: >-
     ts serve
@@ -27,7 +25,7 @@ server:
     --dtype bfloat16
     --kv-cache-dtype bfloat16
     --attention-backend triton
-    --moe-backend aiter_mxfp8
+    --moe-backend gluon
     --max-model-len 20480
     --max-total-tokens 655360
     --max-num-seqs 64
@@ -88,7 +86,7 @@ perf:
     python3 test/random_benchmark/tokenspeed/collect_outputs.py "$OUTPUTS_DIR" --num-gpus 4 --emit-csv
 report:
   github_step_summary: true
-# Initial reference: updated-runtime arm of MI350X TP4 run 48031476332.
+# Prior AITER reference: updated-runtime arm of MI350X TP4 run 48031476332.
 # One same-host paired run, not a repeated CI distribution; allow 10% margin.
 # Values are [decode tokens/s/user (1/TPOT), output tokens/s/GPU].
 perf_threshold: 0.9

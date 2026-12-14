@@ -20,10 +20,8 @@ runner:
       TP_SIZE: "8"
 env:
   CI: "true"
-  AITER_FLYDSL_FORCE_REDUCE: "1"
 install:
   - bash test/ci_system/install_deps_rocm.sh
-  - AITER_USE_SYSTEM_TRITON=1 python3 -m pip install --no-build-isolation -r tokenspeed-kernel/python/requirements/rocm-aiter.txt
 server:
   command: >-
     ts serve
@@ -34,7 +32,7 @@ server:
     --dtype bfloat16
     --kv-cache-dtype bfloat16
     --attention-backend triton
-    --moe-backend aiter_mxfp8
+    --moe-backend gluon
     --max-model-len 20480
     --max-total-tokens 655360
     --max-num-seqs 64
@@ -69,5 +67,5 @@ eval:
     --generation-config '{"do_sample":false,"temperature":0.0,"max_tokens":16384}'
 report:
   github_step_summary: true
-# Full four-shot EvalScope GSM8K: TP4 1275/1319, TP8 1280/1319.
+# Prior AITER baseline, full four-shot EvalScope GSM8K: TP4 1275/1319, TP8 1280/1319.
 score_threshold: 0.95
