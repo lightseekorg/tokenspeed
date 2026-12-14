@@ -48,6 +48,7 @@ from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
@@ -269,6 +270,33 @@ def _draft_checkpoint(model):
         (1, h + config.dspark_markov_rank), dtype=torch.bfloat16
     )
     return weights
+
+
+def test_markov_walk_requires_identical_rows_across_the_head_group():
+    mapping = Mapping(rank=0, world_size=4, attn_tp_size=1, lm_head_tp_size=2)
+    with pytest.raises(ValueError, match="across attention DP ranks"):
+        DeepseekV41DSparkModel(_draft_config(), mapping, _quant(), "")
+
+
+def test_markov_projection_loads_the_target_vocabulary_shard(monkeypatch):
+    config = _draft_config()
+    mapping = Mapping(
+        rank=3,
+        world_size=4,
+        attn_tp_size=4,
+        moe_ep_size=4,
+        moe_tp_size=1,
+        lm_head_tp_size=2,
+    )
+    target = _loader_model(monkeypatch, config, 3, "cpu", mapping=mapping)
+    draft = DeepseekV41ForCausalLMDSpark(target.config, mapping, _quant())
+    weights = _draft_checkpoint(draft.model)
+    table = weights["mtp.2.markov_head.head.weight"]
+    table[: len(table) // 2].zero_()
+    draft.load_weights(weights.items())
+    projection = draft.model.markov_projection
+    assert projection.tp_group == target.lm_head.tp_group == (2, 3)
+    torch.testing.assert_close(projection.weight, table.chunk(2)[1], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
@@ -1501,7 +1529,6 @@ def test_tp1_ep2_draft_checkpoint_and_idle_schedule(monkeypatch, rank, mode):
     from test.runtime.test_deepseek_v41_model import _mock_loader_hardware
 
     from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
-    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.model_runner import ModelRunner
 

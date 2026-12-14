@@ -236,24 +236,25 @@ class InklingForConditionalGenerationNextN(nn.Module):
         self.model = InklingMultiTokenPredictor(
             self.text_config, mapping, prefix=add_prefix("model", prefix)
         )
+        head = mapping.lm_head
         self.lm_head = ParallelLMHead(
             self.text_config.padded_vocab_size,
             self.text_config.hidden_size,
             org_num_embeddings=self.text_config.padded_vocab_size,
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
             prefix=add_prefix("lm_head", prefix),
         )
         # do_argmax off (as base model): the distributed-argmax path skips the padded-vocab masking below.
         self.logits_processor = LogitsProcessor(
             self.text_config,
             skip_all_gather=mapping.attn.has_dp,
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
             attn_tp_size=mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            dp_lm_head_tp=mapping.attn.has_dp and head.has_tp,
         )
 
     def get_hot_token_id(self):

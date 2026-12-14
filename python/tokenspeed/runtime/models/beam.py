@@ -1511,17 +1511,17 @@ class BeamLogitsProcessor(LogitsProcessor):
     def __init__(self, config: Any, mapping: Any) -> None:
         projection_config = copy(config)
         projection_config.final_logit_softcapping = None
-        tp = mapping.attn
+        tp = mapping.lm_head
         super().__init__(
             projection_config,
-            skip_all_gather=tp.has_dp,
+            skip_all_gather=mapping.attn.has_dp,
             do_argmax=False,
             logit_scale=None,
             tp_rank=tp.tp_rank,
             tp_size=tp.tp_size,
             tp_group=tp.tp_group,
-            attn_tp_size=tp.tp_size,
-            dp_lm_head_tp=False,
+            attn_tp_size=mapping.attn.tp_size,
+            dp_lm_head_tp=mapping.attn.has_dp and tp.has_tp,
         )
         self.beam_softcap = config.final_logit_softcapping
 
@@ -1648,7 +1648,7 @@ class BeamForCausalLM(BaseCausalLM):
     def resolve_lm_head(self, config: Any, quant_config: Any, prefix: str):
         # Vocabulary-sharded BF16 head: each rank stores and multiplies its
         # slice; the shared logits processor gathers the full vocabulary.
-        tp = self.mapping.attn
+        tp = self.mapping.lm_head
         return ParallelLMHead(
             num_embeddings=config.vocab_size,
             embedding_dim=config.hidden_size,

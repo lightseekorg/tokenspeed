@@ -70,7 +70,7 @@ batch-invariant numerics option:
 | Parameter | Use |
 | --- | --- |
 | `--attn-head-tp-size W` | Shard `q_b_proj`, `kv_b_proj`, and `o_proj` by heads over `W` contiguous ranks that hold different rows. Over DP ranks: requires attention TP 1, attention DP, `W` dividing the stage world, `num_heads % W == 0`, and a decode engine (`--disaggregation-mode decode`). Over the query shards of a prefill engine: `W` equal to `--query-context-parallel-size` (see [Query context parallelism](query-context-parallelism.md#head-tp-over-the-query-shards)). |
-| `--lm-head-tp-size W` | Vocab-shard the LM head over `W` contiguous ranks. Under attention DP the default is 1 (replicated); a wider group gathers distinct DP groups' rows before the logits GEMM and transposes the vocabulary shards back. Attention TP greater than one is supported; LM-head and attention TP widths must tile each other. Without attention DP it must equal the attention TP size. A model with tied word embeddings keeps its head on the embedding's attention TP group and refuses any other width. |
+| `--lm-head-tp-size W` | Shard the vocabulary across `W` contiguous ranks within a pipeline stage. Defaults to 1 under attention DP and to attention TP otherwise. See [Shard the LM head](#shard-the-lm-head). |
 | `--dense-tp-size W` | Already shards the dense MLPs over `W` ranks (token all-gather in, token reduce-scatter out). |
 | `--tp-batch-invariant {none,attn,attn+dense}` | Make the sharded `o_proj` (`attn`) and dense `down_proj` (`attn+dense`) column-parallel on hidden so no cross-rank sum remains outside MoE; see [batch-invariant numerics](#preserve-batch-invariant-numerics). |
 
@@ -142,6 +142,20 @@ A prefill row reaching the attention is then an invariant violation and
 raises, not a configuration the operator can hit.
 
 ### Shard the LM head
+
+Without attention DP, each attention TP rank already holds the same hidden
+rows. For example, `--attn-tp-size 8 --ep-size 8 --lm-head-tp-size 4` gives
+ranks 0–3 and 4–7 one copy of the vocabulary each. Each rank loads a quarter
+of the head and gathers logits within its group of four. Sampling still
+synchronizes across the eight attention ranks. Use 1 for a full head on
+each rank. The head width must divide the stage size and is independent of
+MoE EP.
+
+Tied heads use the embedding's attention TP group. Query context parallelism
+gathers sharded rows over that same group, and `--dp-sampling` partitions
+the batch over it. These cases require the full attention TP width.
+The V4.1 DSpark Markov walk scores local rows, so its head group must
+stay within one attention replica.
 
 `--lm-head-tp-size` under attention DP gathers distinct DP groups' logits rows,
 runs the vocab-shard GEMM and transposes the shards back to each rank's own

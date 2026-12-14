@@ -134,12 +134,10 @@ def tied_lm_head_logits_processor(
     (replicated under attention DP by default) does not describe this head.
 
     Raises:
-        ValueError: ``mapping.lm_head`` is vocab-sharded over a group other
-            than attention TP (``--lm-head-tp-size``), which cannot reshard
-            the embedding.
+        ValueError: The requested LM head layout would reshard the embedding.
     """
     attn, lm_head = mapping.attn, mapping.lm_head
-    if lm_head.has_tp and lm_head.tp_group != attn.tp_group:
+    if (not attn.has_dp or lm_head.has_tp) and lm_head.tp_group != attn.tp_group:
         raise ValueError(
             "a tied LM head is the embedding, sharded over the attention TP "
             f"group; --lm-head-tp-size {lm_head.tp_size} cannot reshard it "
@@ -356,8 +354,6 @@ class BaseCausalLM(nn.Module):
         if getattr(config, "tie_word_embeddings", False):
             return self.model.embed_tokens
 
-        # mapping.lm_head follows attention TP without attention DP and is
-        # replicated (tp 1) under it unless --lm-head-tp-size widens it.
         if self.mapping.attn.has_dp and not self.mapping.lm_head.has_tp:
             return ReplicatedLinear(
                 config.hidden_size,

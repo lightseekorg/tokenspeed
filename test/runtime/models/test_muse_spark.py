@@ -2437,6 +2437,23 @@ def test_gathered_projection_reads_a_square_weight_as_out_by_in(
     torch.testing.assert_close(result, x @ linear.weight.t(), atol=2**-8, rtol=2**-7)
 
 
+def test_replicated_lm_head_scores_the_whole_vocabulary_without_attention_dp():
+    config = _tiny_config()
+    config.final_logit_softcapping = 0.0
+    owner = _stub(MuseSparkForConditionalGeneration)
+    owner.mapping = Mapping(rank=1, world_size=2, attn_tp_size=2, lm_head_tp_size=1)
+    head = owner.resolve_lm_head(config, None, "")
+    processor = owner.resolve_logits_processor(config)
+    gen = torch.Generator().manual_seed(7)
+    table = torch.randn(config.vocab_size, config.hidden_size, generator=gen)
+    head.weight_loader(head.weight, table)
+    hidden = torch.randn(3, config.hidden_size, generator=gen)
+    logits = processor._get_logits(hidden, head, None, require_full_vocab=True)
+    torch.testing.assert_close(
+        logits, hidden @ table.T * config.output_multiplier, rtol=1e-5, atol=1e-5
+    )
+
+
 def _lm_head_tp_under_attention_dp_worker(rank: int, port: int) -> None:
     """One of two ``mp.spawn`` ranks checking Muse's logits under attention DP.
 

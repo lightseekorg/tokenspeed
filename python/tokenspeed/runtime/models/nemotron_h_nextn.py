@@ -149,19 +149,20 @@ class NemotronHForCausalLMNextN(nn.Module):
         self.final_layernorm = NemotronHNorm(
             hidden, eps, mapping, config.num_hidden_layers + len(block_types)
         )
+        head = mapping.lm_head
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             hidden,
-            tp_rank=attn.tp_rank,
-            tp_size=attn.tp_size,
-            tp_group=attn.tp_group,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
         )
         self.logits_processor = LogitsProcessor(
             config,
             skip_all_gather=False,
-            tp_rank=attn.tp_rank,
-            tp_size=attn.tp_size,
-            tp_group=attn.tp_group,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
             attn_tp_size=attn.tp_size,
             dp_lm_head_tp=False,
         )

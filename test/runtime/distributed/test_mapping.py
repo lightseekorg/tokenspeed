@@ -532,11 +532,32 @@ class TestLmHeadMapping:
         assert m.lm_head.tp_rank == 3
         assert m.attn.head_tp_rank == 0
 
-    def test_explicit_width_without_dp_must_match_attention_tp(self):
-        with pytest.raises(ValueError, match="attention TP group"):
-            Mapping(rank=0, world_size=8, attn_tp_size=8, lm_head_tp_size=1)
-        with pytest.raises(ValueError, match="attention TP group"):
-            Mapping(rank=0, world_size=4, attn_tp_size=4, lm_head_tp_size=8)
+    @pytest.mark.parametrize("head_tp", [1, 2, 4, 8])
+    def test_head_replicas_stay_inside_each_pipeline_stage(self, head_tp):
+        for rank in range(16):
+            m = Mapping(
+                rank=rank,
+                world_size=16,
+                pp_size=2,
+                attn_tp_size=8,
+                moe_tp_size=1,
+                moe_ep_size=8,
+                lm_head_tp_size=head_tp,
+            )
+            first = rank // head_tp * head_tp
+            assert m.lm_head.tp_group == tuple(range(first, first + head_tp))
+            assert m.lm_head.tp_rank == rank % head_tp
+            assert m.lm_head.dp_size == 8 // head_tp
+            assert m.attn.tp_group == m.moe.ep_group
+            assert m.replicated_for_draft().lm_head.tp_group == m.lm_head.tp_group
+
+    def test_query_shards_need_the_whole_group_to_gather_rows(self):
+        with pytest.raises(ValueError, match="query-context-parallel-size"):
+            Mapping(world_size=8, attn_tp_size=8, attn_qcp_size=8, lm_head_tp_size=4)
+
+    def test_head_cannot_span_pipeline_stages(self):
+        with pytest.raises(ValueError, match="divide the stage"):
+            Mapping(world_size=8, pp_size=2, attn_tp_size=4, lm_head_tp_size=8)
 
     @pytest.mark.parametrize("rank", range(8))
     @pytest.mark.parametrize("head_tp", [1, 2, 4, 8])

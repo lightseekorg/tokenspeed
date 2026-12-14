@@ -525,11 +525,10 @@ class LinearAttnLayerMapping(MappingBase):
 class LmHeadMapping(MappingBase):
     """Parallel mapping for the vocabulary-sharded LM head.
 
-    Without attention DP the head follows the attention TP group, as it
-    always has. Under attention DP the head is replicated by default
-    (``tp_size`` 1); a wider ``tp_size`` vocab-shards it over a contiguous
-    group of attention-DP ranks, which then gather their tokens before the
-    logits GEMM and transpose the vocab shards back to their own rows.
+    Each contiguous TP group holds one copy of the vocabulary. Groups
+    within the same attention replica already have identical input rows.
+    Groups spanning multiple replicas gather their distinct rows before
+    projecting and return the vocabulary shards to the row owners.
     """
 
     def __init__(
@@ -567,13 +566,7 @@ class LmHeadMapping(MappingBase):
 def _resolve_lm_head_tp_size(
     attn: AttentionLayerMapping, lm_head_tp_size: int | None
 ) -> int:
-    """Resolve the LM-head TP width against the attention layout.
-
-    The default is today's layout: the attention TP width without attention
-    DP, replicated (1) with it. An explicit width under attention DP must
-    tile the stage world and align with attention TP groups; without DP it
-    must equal the attention TP.
-    """
+    """Default to attention TP without attention DP, or a full head per DP rank."""
     if lm_head_tp_size is None:
         return 1 if attn.has_dp else attn.tp_size
     if (
@@ -582,14 +575,12 @@ def _resolve_lm_head_tp_size(
         or lm_head_tp_size < 1
     ):
         raise ValueError("LM head TP size must be a positive integer")
-    if not attn.has_dp:
-        if lm_head_tp_size != attn.tp_size:
-            raise ValueError(
-                "without attention DP the LM head follows the attention TP "
-                f"group; got lm_head_tp_size={lm_head_tp_size} with "
-                f"attn_tp_size={attn.tp_size}"
-            )
-        return lm_head_tp_size
+    # The logits processor gathers sharded query rows over its vocabulary group.
+    if attn.has_qcp and lm_head_tp_size != attn.qcp_size:
+        raise ValueError(
+            "--lm-head-tp-size must equal --query-context-parallel-size "
+            f"when queries are sharded (got {lm_head_tp_size} and {attn.qcp_size})"
+        )
     if attn.world_size % lm_head_tp_size:
         raise ValueError(
             f"LM head TP size {lm_head_tp_size} must divide the stage world "

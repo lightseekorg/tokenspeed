@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Decode-side TP layouts under attention DP, on CPU over gloo.
+"""Decode-side TP layouts on CPU over gloo.
 
 Four ranks, attention TP 1 / DP 4, with heads, the dense MLP and the LM head
 sharded over the whole group. Rank 1 owns no rows (an idle DP rank), so every
@@ -29,8 +29,8 @@ Covered:
 * ``CommManager`` row-count helpers and the batch-invariant dense tail
   (``pre_dense_comm`` -> column-parallel ``down_proj`` -> ``post_dense_comm``)
   against a replicated dense MLP;
-* ``LogitsProcessor`` with the LM head vocab-sharded over DP ranks against a
-  replicated head;
+* LM head vocabulary sharding across DP ranks or within a single attention
+  TP group against a replicated head;
 * ``DeepseekV3AttentionMLA`` under head TP with the batch-invariant o_proj
   against the TP1 replicated layer, with core attention stubbed per row and
   head (every head of a token sees that token's own KV, as the real kernel
@@ -362,6 +362,58 @@ def _worker_lm_head(rank: int, rendezvous: str) -> None:
 def test_lm_head_tp_under_dp_matches_replicated(tmp_path):
     mp.spawn(
         _worker_lm_head, args=((tmp_path / "rv").as_uri(),), nprocs=WORLD, join=True
+    )
+
+
+def _worker_lm_head_subgroup(rank, rendezvous):
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+
+    class HeadOnlyLM(BaseCausalLM):
+        model_cls = torch.nn.Identity
+
+    layouts = [
+        Mapping(
+            rank=rank,
+            world_size=WORLD,
+            attn_tp_size=WORLD,
+            moe_tp_size=1,
+            moe_ep_size=WORLD,
+            lm_head_tp_size=width,
+        )
+        for width in (2, 1)
+    ]
+    init_gloo(rank, rendezvous, layouts[0])
+    try:
+        config = PretrainedConfig(
+            vocab_size=251, hidden_size=HIDDEN, tie_word_embeddings=False
+        )
+        gen = torch.Generator().manual_seed(17)
+        table = torch.randn(config.vocab_size, HIDDEN, generator=gen)
+        hidden = torch.randn(3, HIDDEN, generator=gen)
+        for layout in layouts:
+            model = HeadOnlyLM(config, layout)
+            head = model.lm_head
+            head.weight_loader(head.weight, table)
+            assert head.weight.shape[0] == 256 // layout.lm_head.tp_size
+            for full_vocab in (False, True):
+                logits = model.logits_processor._get_logits(
+                    hidden, head, None, require_full_vocab=full_vocab
+                )
+                torch.testing.assert_close(
+                    logits, hidden @ table.T, atol=1e-5, rtol=1e-5
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_lm_head_subgroups_without_attention_dp(tmp_path):
+    mp.spawn(
+        _worker_lm_head_subgroup,
+        args=((tmp_path / "rv").as_uri(),),
+        nprocs=WORLD,
+        join=True,
     )
 
 

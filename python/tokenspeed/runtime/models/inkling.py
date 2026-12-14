@@ -1656,25 +1656,26 @@ class InklingForConditionalGeneration(nn.Module):
         self.image_encoder = self.get_image_feature if self.visual is not None else None
         self.audio_encoder = self.get_audio_feature if self.audio is not None else None
 
+        head = mapping.lm_head
         self.lm_head = ParallelLMHead(
             text_config.padded_vocab_size,
             text_config.hidden_size,
             org_num_embeddings=text_config.padded_vocab_size,
             quant_config=quant_config,
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
             prefix=add_prefix("lm_head", prefix),
         )
         # All-gather vocab-sharded logits before sampling; do_argmax would bypass the pad masking below.
         self.logits_processor = _InklingLogitsProcessor(
             text_config,
             skip_all_gather=mapping.attn.has_dp,
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
             attn_tp_size=mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            dp_lm_head_tp=mapping.attn.has_dp and head.has_tp,
         )
 
     def get_input_embeddings(self):

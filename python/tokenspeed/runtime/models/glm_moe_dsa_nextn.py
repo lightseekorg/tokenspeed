@@ -131,7 +131,8 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
             config, mapping=self.mapping, quant_config=quant_config
         )
 
-        if self.mapping.attn.has_dp:
+        head = mapping.lm_head
+        if mapping.attn.has_dp and not head.has_tp:
             self.lm_head = ReplicatedLinear(
                 config.hidden_size,
                 config.vocab_size,
@@ -142,19 +143,19 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
-                tp_rank=self.mapping.attn.tp_rank,
-                tp_size=self.mapping.attn.tp_size,
-                tp_group=self.mapping.attn.tp_group,
+                tp_rank=head.tp_rank,
+                tp_size=head.tp_size,
+                tp_group=head.tp_group,
             )
         self.logits_processor = LogitsProcessor(
             config,
-            skip_all_gather=self.mapping.attn.has_dp,
+            skip_all_gather=mapping.attn.has_dp,
             do_argmax=True,
-            tp_rank=self.mapping.attn.tp_rank,
-            tp_size=self.mapping.attn.tp_size,
-            tp_group=self.mapping.attn.tp_group,
-            attn_tp_size=self.mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
+            attn_tp_size=mapping.attn.tp_size,
+            dp_lm_head_tp=mapping.attn.has_dp and head.has_tp,
         )
 
     prepare_dsa_topk_for_mtp_decode = staticmethod(_prepare_dsa_topk_for_mtp_decode)

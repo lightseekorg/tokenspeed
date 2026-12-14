@@ -322,12 +322,13 @@ class KimiK3NextNForCausalLM(nn.Module):
         from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
         from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 
+        head = mapping.lm_head
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
         )
         # Distributed argmax over the vocab-parallel head: every TP rank must
         # emit the SAME draft token ids (per-rank shard-local argmax silently
@@ -337,11 +338,11 @@ class KimiK3NextNForCausalLM(nn.Module):
             config,
             skip_all_gather=mapping.attn.has_dp,
             do_argmax=True,
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
             attn_tp_size=mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            dp_lm_head_tp=mapping.attn.has_dp and head.has_tp,
         )
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:

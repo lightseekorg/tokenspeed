@@ -340,6 +340,11 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
     def __init__(self, config, mapping, quant_config, prefix):
         if mapping.pp_size != 1:
             raise NotImplementedError("V4.1 DSpark requires PP=1")
+        # The Markov walk scores local rows directly. Idle DP ranks skip it.
+        if mapping.lm_head.tp_size > mapping.attn.tp_size:
+            raise ValueError(
+                "V4.1 DSpark cannot share an LM head across attention DP ranks"
+            )
         stages = int(config.dspark_num_stages)
         block_size = int(config.dspark_block_size)
         taps = tuple(config.dspark_target_layer_ids)
@@ -412,9 +417,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             padding_size=64,
             quant_config=None,
             prefix=add_prefix("markov_projection", prefix),
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            tp_rank=mapping.lm_head.tp_rank,
+            tp_size=mapping.lm_head.tp_size,
+            tp_group=mapping.lm_head.tp_group,
             use_presharded_weights=False,
         )
         self.markov_head = DSparkVanillaMarkov(

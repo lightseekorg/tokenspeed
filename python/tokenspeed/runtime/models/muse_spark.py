@@ -4303,7 +4303,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         """
         mapping = self.mapping
         dp_lm_head_tp = mapping.attn.has_dp and mapping.lm_head.has_tp
-        head = mapping.lm_head if dp_lm_head_tp else mapping.attn
+        replicated = mapping.attn.has_dp and not mapping.lm_head.has_tp
+        head = mapping.attn if replicated else mapping.lm_head
         return LogitsProcessor(
             config,
             skip_all_gather=mapping.attn.has_dp,

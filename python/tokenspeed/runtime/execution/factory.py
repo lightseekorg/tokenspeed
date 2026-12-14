@@ -333,7 +333,7 @@ def create_model_executor(
             device=config.device,
             max_req_pool_size=config.max_req_pool_size,
             vocab_size=config.vocab_size,
-            # Same TP group as LogitsProcessor.
+            # Synchronize sampled tokens across all ranks processing the same rows.
             tp_group=model_runner.mapping.attn.tp_group,
         )
 

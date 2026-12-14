@@ -159,7 +159,8 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
             quant_config=quant_config,
             decoder_prefix=f"model.layers.{self.config.num_hidden_layers}",
         )
-        if mapping.attn.has_dp:
+        head = mapping.lm_head
+        if mapping.attn.has_dp and not head.has_tp:
             self.lm_head = ReplicatedLinear(
                 self.config.hidden_size,
                 self.config.vocab_size,
@@ -170,19 +171,19 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
                 self.config.vocab_size,
                 self.config.hidden_size,
                 quant_config=quant_config,
-                tp_rank=mapping.attn.tp_rank,
-                tp_size=mapping.attn.tp_size,
-                tp_group=mapping.attn.tp_group,
+                tp_rank=head.tp_rank,
+                tp_size=head.tp_size,
+                tp_group=head.tp_group,
             )
         self.logits_processor = LogitsProcessor(
             self.config,
             skip_all_gather=mapping.attn.has_dp,
             do_argmax=True,
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
             attn_tp_size=mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            dp_lm_head_tp=mapping.attn.has_dp and head.has_tp,
         )
 
     def get_embed_and_head(self) -> tuple[torch.Tensor, torch.Tensor]:

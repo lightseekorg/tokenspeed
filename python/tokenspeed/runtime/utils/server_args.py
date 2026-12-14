@@ -1973,17 +1973,12 @@ class ServerArgs:
         logger.info(f"Parallelism configuration:\n{self.mapping!s}")
 
     def _validate_decode_tp_layouts(self):
-        """Constraints of the TP layouts over ranks holding different rows:
-        the decode-side layouts under attention DP, and head TP over the
-        query shards of a prefill engine.
+        """Validate TP layouts against the engine role, sampling and numerics.
 
-        The structural rules (head TP needs attention TP 1 or a full-TP query
-        shard, is the query-shard group under QCP, tiles the stage world; LM
-        head TP under DP needs attention TP 1) live in ``Mapping``; the
-        prefill role's rules in ``validate_qcp``. This checks what only the
-        server knows: the engine role and the batch-invariance selection. The
-        weights' quantization is checked once the checkpoint's is resolved
-        (:meth:`validate_tp_batch_invariant_weights`).
+        ``Mapping`` checks group sizes and alignment. ``validate_qcp`` checks
+        the prefill constraints for query sharding. Once the checkpoint's
+        quantization is known, :meth:`validate_tp_batch_invariant_weights`
+        checks the weight formats.
         """
         if self.head_tp_exchange_max_rows < 1:
             raise ValueError("--head-tp-exchange-max-rows must be positive")
@@ -2050,6 +2045,15 @@ class ServerArgs:
                     if attn.has_qcp
                     else ""
                 )
+            )
+        if (
+            self.dp_sampling
+            and not attn.has_dp
+            and self.mapping.lm_head.tp_size != attn.tp_size
+        ):
+            raise ValueError(
+                "--dp-sampling partitions the batch across attention TP ranks "
+                "and requires --lm-head-tp-size to equal --attn-tp-size"
             )
         if attn.has_dp and self.mapping.lm_head.has_tp and self.dp_sampling:
             raise ValueError(
@@ -6454,11 +6458,11 @@ class ServerArgs:
             "--lm-head-tp-size",
             type=int,
             default=ServerArgs.lm_head_tp_size,
-            help="Vocab-shard the LM head over this many contiguous ranks. "
-            "Under attention DP the default 1 "
-            "keeps the head replicated; a wider group gathers distinct DP rows "
-            "before the logits GEMM and transposes the vocab shards back. "
-            "Without attention DP it must equal the attention TP size.",
+            help="Shard the LM head vocabulary across contiguous ranks. "
+            "Defaults to attention TP without attention DP, or 1 with it. "
+            "The width must divide the pipeline stage size and either divide "
+            "or be a multiple of attention TP. Tied embeddings, query "
+            "sharding and --dp-sampling require the attention TP group.",
         )
         parser.add_argument(
             "--tp-batch-invariant",

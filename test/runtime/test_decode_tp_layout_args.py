@@ -32,7 +32,7 @@ from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
 from tokenspeed.runtime.utils.env import global_server_args_dict
-from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
 
 DP8 = dict(model="x", world_size=8, attn_tp_size=1, data_parallel_size=8)
 
@@ -152,6 +152,19 @@ class TestServerArgs:
                 tp_batch_invariant="dense",
             )
 
+    def test_lm_head_tp_is_independent_of_attention_and_experts(self):
+        args = prepare_server_args(
+            "--model x --tp 8 --ep-size 4 --moe-tp-size 1 --lm-head-tp-size 2".split()
+        )
+        args.mapping.rank = 5
+        assert args.mapping.attn.tp_group == tuple(range(8))
+        assert args.mapping.moe.ep_group == (4, 5, 6, 7)
+        assert args.mapping.lm_head.tp_group == (4, 5)
+
+    def test_dp_sampling_requires_the_full_attention_group(self):
+        with pytest.raises(ValueError, match="dp-sampling"):
+            ServerArgs(model="x", attn_tp_size=8, lm_head_tp_size=4, dp_sampling=True)
+
     def test_lm_head_tp_excludes_dp_sampling(self):
         with pytest.raises(ValueError, match="dp-sampling"):
             ServerArgs(**DP8, lm_head_tp_size=8, dp_sampling=True)
@@ -215,6 +228,17 @@ class TestLmHeadResolution:
         processor = model.logits_processor
         assert processor.dp_lm_head_tp and processor.skip_all_gather
         assert processor.tp_group == (0, 1, 2, 3) and processor.tp_size == 4
+
+    @pytest.mark.parametrize("head_tp", [1, 2])
+    def test_tied_head_cannot_reshard_the_embedding(self, head_tp):
+        from transformers import PretrainedConfig
+
+        config = PretrainedConfig(
+            hidden_size=16, vocab_size=64, tie_word_embeddings=True
+        )
+        mapping = Mapping(rank=2, world_size=4, attn_tp_size=4, lm_head_tp_size=head_tp)
+        with pytest.raises(ValueError, match="tied LM head"):
+            _StubModel(config, mapping)
 
     def test_attention_tp_is_unchanged(self):
         model = _causal_lm(Mapping(rank=2, world_size=4, attn_tp_size=4))
