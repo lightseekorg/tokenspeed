@@ -530,8 +530,8 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
     }
     PrefixProbe::Tier aligned = probeTierWithKeys<CacheTier::kDevice>(group_keys, closed_order, num_prefix_pages,
                                                                       /*floor_tokens=*/0, /*extra_hits=*/nullptr);
-    PrefixProbe::Tier out = aligned;
-    out.closed_kv_tokens = aligned.num_common_tokens;
+    PrefixProbe::Tier out = std::move(aligned);
+    out.closed_kv_tokens = out.num_common_tokens;
     out.num_common_tokens = 0;
     out.full_page_tokens = 0;
     out.kv_tokens = 0;
@@ -618,7 +618,7 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
         closed_order.empty()
             ? prompt.max_tokens
             : static_cast<std::int32_t>(std::min<std::int64_t>(
-                  std::int64_t{aligned.num_common_tokens} + store_.PrefixGranularity() - 1, prompt.max_tokens));
+                  std::int64_t{out.closed_kv_tokens} + store_.PrefixGranularity() - 1, prompt.max_tokens));
     ForEachCandidateBoundary(prompt, /*floor_tokens=*/0, from_tokens, visit);
     // A junction cut writes its own missing windows, so with a State group it reaches the closed coverage.
     if (!closed_order.empty() && probesStateGroup(match_order)) {
@@ -674,9 +674,94 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
             .num_common_tokens;
     host = PrefixProbe::Tier{};
     host.per_group.resize(store_.Groups().size());
-    std::vector<ContentHash> recovery_hashes;
-    recovery_hashes.reserve(prompt.prefix_hashes.size());
-    for (const auto& hash : prompt.prefix_hashes) recovery_hashes.emplace_back(hash);
+    const std::int32_t from_tokens =
+        closed_order.empty()
+            ? prompt.max_tokens
+            : static_cast<std::int32_t>(std::min<std::int64_t>(
+                  std::int64_t{host_kv_end_tokens} + store_.PrefixGranularity() - 1, prompt.max_tokens));
+    const auto finalize_host_reach = [&] {
+        // As on the Device: the closed groups' Host run past the Device's coverage is KV reach.
+        const std::int32_t host_reach =
+            host_kv_end_tokens / store_.CheckpointGranularity() * store_.CheckpointGranularity();
+        if (host_reach > device_kv_tokens && probesStateGroup(match_order)) {
+            host.kv_tokens = std::max(host.kv_tokens, host_reach);
+        }
+    };
+    if (from_tokens <= above_tokens) {
+        finalize_host_reach();
+        return HostSuffixProbe{.device = std::move(device), .host = std::move(host)};
+    }
+    const std::int32_t max_full_pages = std::min(from_tokens / store_.PrefixGranularity(), num_prefix_pages);
+    // Per-(group, tier) path-compressed first-missing cache over full-page
+    // blocks in [0, max_full_pages * per_page), lazily allocated on first probe.
+    // Every block is looked up in the index at most once across all candidate
+    // boundaries, keeping ProbeHostSuffix O(P) even when kv_settled stays false.
+    constexpr std::int32_t kUnknown = -2;
+    constexpr std::int32_t kMissing = -1;
+    std::vector<std::array<std::vector<std::int32_t>, 2>> full_block_jump(store_.Groups().size());
+    std::vector<bool> is_closed_in_order(store_.Groups().size(), false);
+    for (const std::size_t i : closed_order) {
+        is_closed_in_order[i] = true;
+    }
+    const auto contains_key = [&](std::size_t group, const CacheKey& key, CacheTier tier) {
+        const auto& index = store_.Groups()[group].Index();
+        return tier == CacheTier::kDevice ? index.Contains(store_.DevicePool(), key)
+                                          : PrefixKeyIsHit(index, *store_.HostPool(), key, extra_hits);
+    };
+    const auto first_missing_full = [&](std::size_t group, CacheTier tier, std::int32_t first,
+                                        std::int32_t end) -> std::int32_t {
+        if (first >= end) return end;
+        const std::int32_t orig_end = end;
+        if (is_closed_in_order[group]) {
+            const std::int32_t grain = store_.Geometry()[group].BlockGranularity();
+            const std::int32_t dev_known = device_kv_tokens / grain;
+            if (tier == CacheTier::kDevice) {
+                if (first < dev_known) {
+                    first = std::min(end, dev_known);
+                    if (first >= end) return orig_end;
+                }
+            } else {
+                // probeTierWithKeys<kHost> already verified [device_kv_tokens, host_kv_end_tokens)
+                // for closed_order, and every visited page_tokens <= host_kv_end_tokens.
+                const std::int32_t host_known_end = host_kv_end_tokens / grain;
+                if (end <= host_known_end) {
+                    end = std::min(end, dev_known);
+                    if (first >= end) return orig_end;
+                }
+            }
+        }
+        auto& jump = full_block_jump[group][tier == CacheTier::kDevice ? 0 : 1];
+        if (jump.empty()) {
+            const std::int32_t max_blocks = max_full_pages * store_.BlocksPerBoundary(static_cast<std::int32_t>(group));
+            jump.assign(static_cast<std::size_t>(max_blocks), kUnknown);
+        }
+        std::int32_t cur = first;
+        while (cur < end) {
+            std::int32_t state = jump[static_cast<std::size_t>(cur)];
+            if (state == kUnknown) {
+                const CacheKey& key = group_keys[group][static_cast<std::size_t>(cur)];
+                state = contains_key(group, key, tier) ? cur + 1 : kMissing;
+                jump[static_cast<std::size_t>(cur)] = state;
+            }
+            if (state == kMissing) {
+                for (std::int32_t p = first; p < cur;) {
+                    const std::int32_t next = jump[static_cast<std::size_t>(p)];
+                    jump[static_cast<std::size_t>(p)] = cur;
+                    p = next;
+                }
+                return cur;
+            }
+            cur = state;
+        }
+        if (jump[static_cast<std::size_t>(first)] != cur) {
+            for (std::int32_t p = first; p < end;) {
+                const std::int32_t next = jump[static_cast<std::size_t>(p)];
+                jump[static_cast<std::size_t>(p)] = cur;
+                p = next;
+            }
+        }
+        return orig_end;
+    };
     bool kv_settled = !has_kv;
     const auto visit = [&](std::int32_t page_tokens, std::int32_t tail_tokens, const ContentHash& published_hash) {
         const std::int32_t boundary = page_tokens + tail_tokens;
@@ -684,12 +769,24 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
                                                      published_hash, /*allow_host=*/true, extra_hits)) {
             return true;
         }
-        const auto route = ResolveRecoveryRoute(
-            store_, recovery_hashes, published_hash, boundary, /*allow_host=*/true, /*include_state=*/false,
-            [&](const CacheKey& key, CacheTier tier) {
-                const auto& index = store_.Groups()[key.group_id].Index();
-                return tier == CacheTier::kDevice ? index.Contains(store_.DevicePool(), key)
-                                                  : PrefixKeyIsHit(index, *store_.HostPool(), key, extra_hits);
+        const auto route = ResolveRecoveryRanges(
+            store_, boundary, /*allow_host=*/true, /*include_state=*/false,
+            [&](std::size_t group, std::int32_t first, std::int32_t end, CacheTier tier) -> std::int32_t {
+                if (first >= end) return end;
+                const std::int32_t per_page = store_.BlocksPerBoundary(static_cast<std::int32_t>(group));
+                const std::int32_t full_blocks = (page_tokens / store_.PrefixGranularity()) * per_page;
+                const std::int32_t full_end = std::min(end, full_blocks);
+                if (first < full_end) {
+                    const std::int32_t missing = first_missing_full(group, tier, first, full_end);
+                    if (missing < full_end) return missing;
+                }
+                for (std::int32_t block = std::max(first, full_blocks); block < end; ++block) {
+                    const CacheKey key{.group_id = static_cast<std::uint32_t>(group),
+                                       .content_hash = published_hash,
+                                       .page_offset = block % per_page};
+                    if (!contains_key(group, key, tier)) return block;
+                }
+                return end;
             });
         if (!route) return true;
         // State-only routes have no Device KV prefix, even when every empty
@@ -811,18 +908,8 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
         host.tail = holds_tail(host_tail) ? std::optional{std::move(host_tail)} : std::nullopt;
         return false;
     };
-    const std::int32_t from_tokens =
-        closed_order.empty()
-            ? prompt.max_tokens
-            : static_cast<std::int32_t>(std::min<std::int64_t>(
-                  std::int64_t{host_kv_end_tokens} + store_.PrefixGranularity() - 1, prompt.max_tokens));
     ForEachCandidateBoundary(prompt, above_tokens, from_tokens, visit);
-    // As on the Device: the closed groups' Host run past the Device's coverage is KV reach.
-    const std::int32_t host_reach =
-        host_kv_end_tokens / store_.CheckpointGranularity() * store_.CheckpointGranularity();
-    if (host_reach > device_kv_tokens && probesStateGroup(match_order)) {
-        host.kv_tokens = std::max(host.kv_tokens, host_reach);
-    }
+    finalize_host_reach();
     return HostSuffixProbe{.device = std::move(device), .host = std::move(host)};
 }
 

@@ -1,0 +1,67 @@
+name: Main Tests
+
+# Runs every hardware test workflow on the same main commit. The next main
+# commit waits until all of them finish; only the newest waiting commit is kept.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/**"
+      - "tokenspeed-kernel/**"
+      - "tokenspeed-kernel-amd/**"
+      - "tokenspeed-kernel-npu/**"
+      - "tokenspeed-mla/**"
+      - "tokenspeed-engine/**"
+      - "tokenspeed-scheduler/**"
+      - "test/**"
+      - ".github/workflows/main-tests.yml"
+      - ".github/workflows/amd-mi350-tests.yml"
+      - ".github/workflows/amd-mi450-tests.yml"
+      - ".github/workflows/amd-kernel-benchmark.yml"
+      - ".github/workflows/nvidia-b200-tests.yml"
+      - ".github/workflows/nvidia-b200-tests-pack.yml"
+      - ".github/workflows/nvidia-gb200-tests.yml"
+      - ".github/workflows/nvidia-gb300-tests.yml"
+      - ".github/workflows/ascend-npu-tests.yml"
+      - ".github/actions/run-arc/**"
+      - ".github/actions/run-slurm/**"
+      - ".github/actions/run-slurm-pack/**"
+      - ".github/actions/run-npu/**"
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: main-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  amd-mi350:
+    name: AMD MI350 Tests
+    uses: ./.github/workflows/amd-mi350-tests.yml
+    secrets: inherit
+  amd-mi450:
+    name: AMD MI450 Tests
+    uses: ./.github/workflows/amd-mi450-tests.yml
+    secrets: inherit
+  amd-kernel-benchmark:
+    name: AMD Kernel Benchmark
+    uses: ./.github/workflows/amd-kernel-benchmark.yml
+    secrets: inherit
+  nvidia-b200:
+    name: NVIDIA B200 Tests
+    uses: ./.github/workflows/nvidia-b200-tests.yml
+    secrets: inherit
+  nvidia-gb200:
+    name: NVIDIA GB200 Tests
+    uses: ./.github/workflows/nvidia-gb200-tests.yml
+    secrets: inherit
+  nvidia-gb300:
+    name: NVIDIA GB300 Tests
+    uses: ./.github/workflows/nvidia-gb300-tests.yml
+    secrets: inherit
+  ascend-npu:
+    name: Ascend NPU Tests
+    uses: ./.github/workflows/ascend-npu-tests.yml
+    secrets: inherit

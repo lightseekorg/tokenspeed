@@ -131,7 +131,8 @@ std::int32_t PeerHostLandings::PublishedPrefixTokens(const StorageLease& lease) 
     return landing.completed && !landing.host_blocks.empty() ? landing.end_tokens : 0;
 }
 
-std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_id, std::int32_t num_tokens) {
+std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_id, std::int32_t num_tokens,
+                                                     Finished* detail) {
     const auto by = by_request_.find(request_id);
     if (by == by_request_.end()) return std::nullopt;
     const auto it = landings_.find(by->second);
@@ -141,6 +142,12 @@ std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_
     landing.completed = true;
     const bool landed = num_tokens == landing.end_tokens;
     const std::int32_t landed_tokens = landed ? landing.end_tokens - landing.begin_tokens : 0;
+    if (detail != nullptr) {
+        *detail = Finished{.begin_tokens = landing.begin_tokens,
+                           .end_tokens = landing.end_tokens,
+                           .has_tail = landing.tail.has_value(),
+                           .detached = landing.detached};
+    }
     if (landed) {
         if (!landing.detached) {
             BoundaryTree::Hold publication;

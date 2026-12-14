@@ -45,6 +45,9 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.sampling.triton import (
+    dspark_block_greedy_ascend_prefers_step_major,
+)
 
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
@@ -1630,10 +1633,29 @@ class DeepseekV41DSpark(BaseDrafter):
             draft_ctx,
             confidence_hidden_out=capture,
         )
-        local_logits = self.model.local_base_logits(draft_hidden, self.lm_head.weight)
+        markov_vocab = int(self.model.markov_projection.num_embeddings_per_partition)
+        step_major = (
+            self._sampled_workspace is None
+            and self.candidates is not None
+            and dspark_block_greedy_ascend_prefers_step_major(
+                draft_hidden.device,
+                self.model.markov_head.embedding.weight,
+                self.model.markov_head.projection.weight,
+                markov_vocab,
+                self.model.markov_projection.shard_indices.num_org_elements,
+                int(self.candidates.shape[1]),
+            )
+        )
+        logits_input = (
+            draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
+        )
+        local_logits = self.model.local_base_logits(logits_input, self.lm_head.weight)
+        if step_major:
+            # Keep [batch, block, vocab] shape while each [:, step, :] slice is
+            # contiguous [batch, vocab] for zero-copy DeepGEMM + argmax.
+            local_logits = local_logits.transpose(0, 1)
         # The greedy step's shard offsets come from the Markov projection, so
         # the target head's logits must span its local vocabulary.
-        markov_vocab = int(self.model.markov_projection.num_embeddings_per_partition)
         if local_logits.shape[-1] != markov_vocab:
             raise ValueError(
                 "DSpark base logits do not span the Markov projection's local "
@@ -1651,6 +1673,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 self.candidates,
                 self.partials,
                 next_tokens[num_extends:, 1:],
+                mutate_logits=True,
             )
         else:
             slots = self.input_buffers.req_pool_indices_buf[num_extends : base_ctx.bs]

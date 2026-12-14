@@ -140,11 +140,28 @@ class _WindowAttention:
         return True
 
     @property
+    def pads_decode_query_heads(self) -> bool:
+        # AMD's workspace kernels take any head count: the gfx950 and gfx1250
+        # Gluon dsv41_dense_prefill mask query heads in 16-head groups, and the
+        # portable Triton kernel runs one program per head. There the draft's
+        # local heads (16 at TP4) skip padding to 64 heads of which 3/4 are
+        # zeros. Elsewhere padding stays the default, as before.
+        return not current_platform().is_amd
+
+    @property
     def supports_fused_prefill(self) -> bool:
         # The drafter runs its window attention as decode rows only, and
         # forward_v41 below serves the fused path for decode alone. Declaring
         # prefill support here would raise instead of falling back.
         return False
+
+    def write_decode_swa_with_q_norm(self, *args, **kwargs):
+        """Decline the fused q norm + SWA write and return None.
+
+        The draft's SWA rows feed its window workspace, not a cache, so the
+        layer normalizes the q latent and rotates the query as before.
+        """
+        return None
 
     def _workspace(self, swa, positions, swa_rope_cache, swa_norm_weight, swa_norm_eps):
         """Per-request ``[batch, window + block, head_dim]`` BF16 rows.
@@ -251,7 +268,8 @@ class _WindowAttention:
         """The target's prefill workspace kernel over ``[history, block]`` rows.
 
         ``q`` arrives 64/128-head padded from ``rope_pad_query`` with a
-        matching ``-inf``-padded sink; the caller slices the real heads. No
+        matching ``-inf``-padded sink (only the real heads on AMD, see
+        ``pads_decode_query_heads``); the caller slices the real heads. No
         paged cache is involved, so the SWA/global arguments are all None.
         """
         return dsv41.selected_attention(
