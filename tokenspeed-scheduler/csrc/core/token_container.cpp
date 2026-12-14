@@ -27,7 +27,7 @@
 
 namespace tokenspeed {
 
-void TokenContainer::Extend(const std::vector<std::int32_t>& new_tokens) {
+void TokenContainer::Extend(std::span<const std::int32_t> new_tokens) {
     tokens_.insert(tokens_.end(), new_tokens.begin(), new_tokens.end());
 }
 

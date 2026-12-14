@@ -223,13 +223,17 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
     // Every published entry of the request streams (from first_store_page on
     // under a shared L2 pool): its pages, its tail and the state checkpoint
     // published with the frontier; a demoted entry under its pages is not
-    // stored.
-    std::vector<std::string> store_hashes(
-        progress.prefix_hashes.begin() + static_cast<std::ptrdiff_t>(first_store_page), progress.prefix_hashes.end());
-    if (completed.completed_pages && completed.completed_pages->tail) {
-        store_hashes.push_back(completed.completed_pages->tail->hash.ToString());
+    // stored. Append the tail in place briefly instead of copying O(context)
+    // prefix hash strings.
+    const bool has_tail = completed.completed_pages && completed.completed_pages->tail;
+    if (has_tail) {
+        progress.prefix_hashes.push_back(completed.completed_pages->tail->hash.ToString());
     }
-    coordinator_.Host().QueueCachedBlocksForStore(store_hashes);
+    coordinator_.Host().QueueCachedBlocksForStore(
+        std::span<const std::string>{progress.prefix_hashes}.subspan(first_store_page));
+    if (has_tail) {
+        progress.prefix_hashes.pop_back();
+    }
     // A page-aligned natural State checkpoint published at finish may sit on a
     // page whose KV was already covered earlier (e.g. a prefill-only rank's
     // final prompt page): queue only its State blocks, not the KV. Skip when

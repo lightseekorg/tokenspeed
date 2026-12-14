@@ -28,6 +28,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -205,17 +206,27 @@ struct ForwardBatch {
         // Flattens every row's whole block table, which at long contexts
         // costs a plan more than choosing its batch.
         ProfileSpan profile_span{"ForwardBatch::ForwardBatch"};
-        std::stable_partition(ops.begin(), ops.end(),
-                              [](const ForwardOperation& a) { return std::holds_alternative<PrefillOperation>(a); });
         std::size_t prefill_rows = 0;
         std::size_t input_tokens = 0;
         std::size_t shifted_tokens = 0;
+        bool seen_decode = false;
+        bool needs_partition = false;
         for (const auto& op : ops) {
             if (const auto* prefill = std::get_if<PrefillOperation>(&op)) {
+                if (seen_decode) {
+                    needs_partition = true;
+                }
                 ++prefill_rows;
                 input_tokens += prefill->input_ids.size();
                 shifted_tokens += prefill->input_ids.size();
+            } else {
+                seen_decode = true;
             }
+        }
+        if (needs_partition) {
+            std::stable_partition(ops.begin(), ops.end(), [](const ForwardOperation& a) {
+                return std::holds_alternative<PrefillOperation>(a);
+            });
         }
         request_ids.reserve(ops.size());
         request_pool_indices.reserve(ops.size());
@@ -259,52 +270,77 @@ struct ForwardBatch {
                 spec_candidate_ids.push_back(std::move(decode->spec_candidate_ids));
             }
         }
-        std::map<std::string, std::pair<std::size_t, std::size_t>> columns_by_group;
-        for (auto& op : ops) {
+        struct GroupBuild {
+            std::string_view gid;
+            std::size_t columns{0};
+            std::size_t window_columns{0};
+            std::vector<std::pair<const ForwardBlockTable*, std::int32_t>> rows;
+        };
+        std::vector<GroupBuild> groups;
+        if (!ops.empty()) {
+            groups.reserve(std::visit([](const auto& inner) { return inner.block_tables.size(); }, ops.front()));
+        }
+        for (std::size_t op_idx = 0; op_idx < ops.size(); ++op_idx) {
             std::visit(
-                [&](auto& inner) {
+                [&](const auto& inner) {
+                    std::size_t hint = 0;
                     for (const auto& [gid, source] : inner.block_tables) {
-                        auto& [columns, window_columns] = columns_by_group[gid];
-                        const auto pages = source.NumPages();
-                        columns = std::max(columns, pages);
-                        window_columns = std::max(
-                            window_columns,
-                            pages - static_cast<std::size_t>(source.allocator.LeadingReleasedBlocks(source.table)));
+                        GroupBuild* group = nullptr;
+                        if (hint < groups.size() && groups[hint].gid == gid) {
+                            group = &groups[hint];
+                            ++hint;
+                        } else {
+                            for (std::size_t g = 0; g < groups.size(); ++g) {
+                                if (groups[g].gid == gid) {
+                                    group = &groups[g];
+                                    hint = g + 1;
+                                    break;
+                                }
+                            }
+                            if (group == nullptr) {
+                                groups.push_back(GroupBuild{
+                                    .gid = gid,
+                                    .rows = std::vector<std::pair<const ForwardBlockTable*, std::int32_t>>(
+                                        ops.size(), {nullptr, 0}),
+                                });
+                                group = &groups.back();
+                                hint = groups.size();
+                            }
+                        }
+                        const std::int32_t released = source.allocator.LeadingReleasedBlocks(source.table);
+                        const std::size_t pages = source.NumPages();
+                        group->columns = std::max(group->columns, pages);
+                        group->window_columns =
+                            std::max(group->window_columns, pages - static_cast<std::size_t>(released));
+                        group->rows[op_idx] = {&source, released};
                     }
                 },
-                op);
+                ops[op_idx]);
         }
-        for (const auto& group_columns : columns_by_group) {
-            // Named rather than structured bindings: the lambda below captures them.
-            const std::string& gid = group_columns.first;
-            const auto [columns, window_columns] = group_columns.second;
+        for (const GroupBuild& group : groups) {
+            const std::size_t columns = group.columns;
+            const std::size_t window_columns = group.window_columns;
             std::vector<std::int32_t> windows;
             windows.reserve(request_ids.size() * window_columns);
             std::vector<std::int32_t> spans;
             spans.reserve(2 * request_ids.size());
-            for (const auto& op : ops) {
-                std::visit(
-                    [&](const auto& inner) {
-                        std::int32_t released = 0;
-                        std::size_t pages = 0;
-                        std::size_t first = 0;
-                        if (const auto it = inner.block_tables.find(gid); it != inner.block_tables.end()) {
-                            const auto& source = it->second;
-                            released = source.allocator.LeadingReleasedBlocks(source.table);
-                            pages = source.NumPages();
-                            first = pages > window_columns ? pages - window_columns : 0;
-                            source.allocator.AppendBlockTablePageIds(source.table, windows, first);
-                            if (source.checkpoint_page_id != 0) {
-                                windows.push_back(source.checkpoint_page_id);
-                            }
-                        }
-                        windows.insert(windows.end(), window_columns - (pages - first), -1);
-                        spans.push_back(released);
-                        spans.push_back(static_cast<std::int32_t>(pages));
-                    },
-                    op);
+            for (const auto& [source_ptr, released] : group.rows) {
+                std::size_t pages = 0;
+                std::size_t first = 0;
+                if (source_ptr != nullptr) {
+                    const auto& source = *source_ptr;
+                    pages = source.NumPages();
+                    first = pages > window_columns ? pages - window_columns : 0;
+                    source.allocator.AppendBlockTablePageIds(source.table, windows, first);
+                    if (source.checkpoint_page_id != 0) {
+                        windows.push_back(source.checkpoint_page_id);
+                    }
+                }
+                windows.insert(windows.end(), window_columns - (pages - first), -1);
+                spans.push_back(released);
+                spans.push_back(static_cast<std::int32_t>(pages));
             }
-            block_tables.emplace(gid, ForwardBlockTableRows(columns, std::move(spans), std::move(windows)));
+            block_tables.try_emplace(std::string{group.gid}, columns, std::move(spans), std::move(windows));
         }
     }
 

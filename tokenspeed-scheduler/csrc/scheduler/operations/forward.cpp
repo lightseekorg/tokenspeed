@@ -78,8 +78,8 @@ void fillBlockTables(Operation& operation, Request& request, const CacheCoordina
     _assert(tables.size() == static_cast<std::size_t>(coordinator.NumGroups()),
             "forward tables/coordinator size mismatch");
     for (std::size_t i = 0; i < tables.size(); ++i) {
-        operation.block_tables.emplace(
-            group_ids[i], ForwardBlockTable{coordinator.Allocator(static_cast<std::int32_t>(i)), tables[i]});
+        operation.block_tables.try_emplace(group_ids[i], coordinator.Allocator(static_cast<std::int32_t>(i)),
+                                           tables[i]);
     }
 }
 
@@ -2686,6 +2686,10 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
     // identical on every rank -- so within a phase, older requests win.
     AdmissionFeedback feedback;
     PlanBuild build{plan, options};
+    const std::size_t expected_batch =
+        std::min<std::size_t>(candidates.size(), static_cast<std::size_t>(config_.max_batch_size));
+    build.operations.reserve(expected_batch);
+    build.scheduled.reserve(expected_batch);
     build.token_budget = config_.max_scheduled_tokens;
     build.kv_page_budget = config_.max_kv_page_num;
     switch (config_.role) {
@@ -2701,20 +2705,27 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
     }
 
     // Who the no-progress abort would take (NextExecutionPlan,
-    // docs/design/scheduler.md §1.4, §2): the request that failed for
-    // capacity, else the landed image the restore phase tried first (in a
-    // stall its restore failed, as did every other the round tried), when no
-    // other request holds pages -- there is no release left that could fund
-    // it.
-    const auto blocked =
-        std::ranges::find_if(feedback.capacity_blocked, [](const AdmissionFeedback::BlockedRequest& entry) {
-            return entry.request->IsAnyOf<fsm::Submitted, fsm::Prefilling, fsm::PrefillDone, fsm::Decoding>();
-        });
-    const std::vector<Request*> landed = rankedReadmissions(candidates);
-    Request* const stuck = blocked != feedback.capacity_blocked.end() ? blocked->request
-                           : !landed.empty()                          ? landed.front()
-                                                                      : nullptr;
-    const bool alone = stuck != nullptr && !OthersHoldPages(requests_, *stuck);
+    // docs/design/scheduler.md §1.4, §2): only needed on an empty plan where
+    // the stall streak can advance; a plan that scheduled any work resets it.
+    Request* blocked_alone = nullptr;
+    if (build.operations.empty() && build.remote_decode.empty() && build.remote_prefill.empty()) {
+        const auto blocked =
+            std::ranges::find_if(feedback.capacity_blocked, [](const AdmissionFeedback::BlockedRequest& entry) {
+                return entry.request->IsAnyOf<fsm::Submitted, fsm::Prefilling, fsm::PrefillDone, fsm::Decoding>();
+            });
+        Request* stuck = nullptr;
+        if (blocked != feedback.capacity_blocked.end()) {
+            stuck = blocked->request;
+        } else {
+            const std::vector<Request*> landed = rankedReadmissions(candidates);
+            if (!landed.empty()) {
+                stuck = landed.front();
+            }
+        }
+        if (stuck != nullptr && !OthersHoldPages(requests_, *stuck)) {
+            blocked_alone = stuck;
+        }
+    }
 
     if (!build.remote_decode.empty()) {
         plan.remote_decode.emplace(std::move(build.remote_decode));
@@ -2727,7 +2738,7 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
         .load_backs = std::move(build.load_backs),
         .snapshot_stores = std::move(build.snapshot_stores),
         .snapshot_restores = std::move(build.snapshot_restores),
-        .blocked_alone = alone ? stuck : nullptr,
+        .blocked_alone = blocked_alone,
     };
 }
 

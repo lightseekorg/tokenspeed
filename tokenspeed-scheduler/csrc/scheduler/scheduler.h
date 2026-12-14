@@ -858,7 +858,9 @@ private:
                     static_cast<std::int32_t>((end + config_.prefix_granularity - 1) / config_.prefix_granularity);
             }
             build.pushed_prefill = true;
-            build.prefilled.insert(&request);
+            if (config_.max_consecutive_prefill_rounds > 0) {
+                build.prefilled.insert(&request);
+            }
         } else if (config_.role != Role::kD) {
             build.token_budget -= operation.input_length;
         }

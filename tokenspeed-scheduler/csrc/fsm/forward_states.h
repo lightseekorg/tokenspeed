@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <variant>
@@ -265,7 +266,7 @@ struct ForwardResources {
         FatalCheck(results_in_flight > 0, "a forward result landed for a request with no forward in flight");
         --results_in_flight;
     }
-    void ExtendTokens(const std::vector<std::int32_t>& tokens) { token_container->Extend(tokens); }
+    void ExtendTokens(std::span<const std::int32_t> tokens) { token_container->Extend(tokens); }
 };
 
 template <typename State>
@@ -327,7 +328,7 @@ struct PrefillDone : RestoreMarker {
 
     PrefillInfo CurrentPrefillInfo() const { return MakePrefillInfo(resources, window); }
     std::int32_t ReserveNumTokensInNextScheduleEvent() const { return reserve_num_tokens_in_next_schedule_event_; }
-    void ExtendResultTokens(const std::vector<std::int32_t>& result_tokens) { resources.ExtendTokens(result_tokens); }
+    void ExtendResultTokens(std::span<const std::int32_t> result_tokens) { resources.ExtendTokens(result_tokens); }
 
     ForwardResources resources;
     TokenContainer::Window window{};
@@ -351,7 +352,7 @@ struct Decoding : RestoreMarker {
     void SetReserveNumTokensInNextScheduleEvent(std::int32_t value) {
         reserve_num_tokens_in_next_schedule_event_ = value;
     }
-    void ExtendResultTokens(const std::vector<std::int32_t>& result_tokens) { resources.ExtendTokens(result_tokens); }
+    void ExtendResultTokens(std::span<const std::int32_t> result_tokens) { resources.ExtendTokens(result_tokens); }
 
     ForwardResources resources;
 
@@ -460,7 +461,7 @@ struct Finishing {
     Finishing(ForwardResources resources, bool publish_completed_pages)
         : resources{std::move(resources)}, publish_completed_pages{publish_completed_pages} {}
 
-    void ExtendResultTokens(const std::vector<std::int32_t>& result_tokens) { resources.ExtendTokens(result_tokens); }
+    void ExtendResultTokens(std::span<const std::int32_t> result_tokens) { resources.ExtendTokens(result_tokens); }
 
     ForwardResources resources;
     // A cancelled request waits for its forwards too, but publishes nothing.

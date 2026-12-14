@@ -21,6 +21,7 @@
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
 #include <span>
 #include <vector>
 
@@ -46,7 +47,10 @@ public:
     TokenContainer(const TokenContainer&) = delete;
     TokenContainer& operator=(const TokenContainer&) = delete;
 
-    void Extend(const std::vector<std::int32_t>& new_tokens);
+    void Extend(std::span<const std::int32_t> new_tokens);
+    void Extend(std::initializer_list<std::int32_t> new_tokens) {
+        Extend(std::span<const std::int32_t>{new_tokens.begin(), new_tokens.size()});
+    }
 
     std::vector<std::span<const std::int32_t>> FullPrefixPages(std::int32_t prefix_granularity, bool except_last) const;
     // Full prefix pages [first_page, past_end_page), all of them complete.

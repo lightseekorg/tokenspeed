@@ -23,8 +23,10 @@
 #include <algorithm>
 #include <concepts>
 #include <cstdint>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -316,9 +318,12 @@ struct ExtendResultEvent : InvalidTransitionHandler<ExtendResultEvent> {
 
     // `await_destination`: a P prompt whose Decode destination is not
     // allocated yet parks in PrefillAwaitingDestination once its last token
-    // is real, instead of becoming PrefillDone.
-    ExtendResultEvent(std::vector<std::int32_t> result_tokens, bool await_destination)
-        : result_tokens_{std::move(result_tokens)}, await_destination_{await_destination} {}
+    // is real, instead of becoming PrefillDone. Borrows `result_tokens` for the
+    // duration of Request::Apply to avoid per-step vector copies.
+    ExtendResultEvent(std::span<const std::int32_t> result_tokens, bool await_destination) noexcept
+        : result_tokens_{result_tokens}, await_destination_{await_destination} {}
+    ExtendResultEvent(std::initializer_list<std::int32_t> result_tokens, bool await_destination) noexcept
+        : result_tokens_{result_tokens.begin(), result_tokens.size()}, await_destination_{await_destination} {}
 
     template <typename State>
         requires CanExtendTokenContainer<State>
@@ -365,7 +370,7 @@ struct ExtendResultEvent : InvalidTransitionHandler<ExtendResultEvent> {
     Finished operator()(Finished&& state) { return std::move(state); }
 
 private:
-    std::vector<std::int32_t> result_tokens_;
+    std::span<const std::int32_t> result_tokens_;
     bool await_destination_;
 };
 

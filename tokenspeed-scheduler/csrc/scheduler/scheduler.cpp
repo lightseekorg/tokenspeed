@@ -973,14 +973,19 @@ std::int32_t Scheduler::CacheGroupAvailablePages(const std::string& group_id) co
 }
 
 std::vector<std::string> Scheduler::PrefixHashesForTokens(const std::vector<std::int32_t>& tokens) const {
-    TokenContainer container(tokens);
-    std::vector<std::span<const std::int32_t>> prefix_pages =
-        container.FullPrefixPages(config_.prefix_granularity, false);
     // The last prompt token is always recomputed. Admission probes the same
     // (n - 1) / prefix_granularity candidate pages.
-    const std::int32_t candidate_prefix_pages =
-        std::max((static_cast<std::int32_t>(tokens.size()) - 1) / config_.prefix_granularity, 0);
-    prefix_pages.resize(std::min(prefix_pages.size(), static_cast<std::size_t>(candidate_prefix_pages)));
+    if (tokens.empty()) {
+        return {};
+    }
+    const std::int32_t page_size = config_.prefix_granularity;
+    const std::int32_t candidate_prefix_pages = std::max((static_cast<std::int32_t>(tokens.size()) - 1) / page_size, 0);
+    std::vector<std::span<const std::int32_t>> prefix_pages;
+    prefix_pages.reserve(static_cast<std::size_t>(candidate_prefix_pages));
+    for (std::int32_t page = 0; page < candidate_prefix_pages; ++page) {
+        prefix_pages.emplace_back(tokens.data() + static_cast<std::size_t>(page) * page_size,
+                                  static_cast<std::size_t>(page_size));
+    }
     return ComputePrefixHashes(prefix_pages, "");
 }
 
@@ -1218,11 +1223,15 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // Store legs precede loads: the runtime fences page reuse behind the
     // stream-ordered stores. Host-only storage ops keep their own completion
     // protocol; their position does not add ordering against Device copies.
-    if (!write_back_operations.empty()) {
-        plan.With(CacheOperation{WriteBackBatch{write_back_operations}});
+    const bool has_write_backs = !write_back_operations.empty();
+    const bool has_snapshot_stores = !built.snapshot_stores.empty();
+    const bool has_load_backs = !built.load_backs.empty();
+    const bool has_snapshot_restores = !built.snapshot_restores.empty();
+    if (has_write_backs) {
+        plan.With(CacheOperation{WriteBackBatch{std::move(write_back_operations)}});
     }
-    if (!built.snapshot_stores.empty()) {
-        plan.With(CacheOperation{SnapshotStoreBatch{built.snapshot_stores}});
+    if (has_snapshot_stores) {
+        plan.With(CacheOperation{SnapshotStoreBatch{std::move(built.snapshot_stores)}});
     }
     // The endpoints this plan's retractions published wait for the runtime's
     // commit, which it acknowledges under one fence for the whole plan.
@@ -1230,17 +1239,15 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         plan.state_commit_fence = next_state_commit_fence_++;
         state_commit_fences_.emplace(*plan.state_commit_fence, std::exchange(uncommitted_state_pages_, {}));
     }
-    if (!built.load_backs.empty()) {
-        plan.With(CacheOperation{LoadBackBatch{built.load_backs}});
+    if (has_load_backs) {
+        plan.With(CacheOperation{LoadBackBatch{std::move(built.load_backs)}});
     }
-    if (!built.snapshot_restores.empty()) {
-        plan.With(CacheOperation{SnapshotRestoreBatch{built.snapshot_restores}});
+    if (has_snapshot_restores) {
+        plan.With(CacheOperation{SnapshotRestoreBatch{std::move(built.snapshot_restores)}});
     }
     // Landings into Host start before admission (preparePeer), in this plan
     // whether or not it forwards.
-    for (PeerFetchOperation& fetch : std::exchange(peer_host_fetches_, {})) {
-        plan.peer_fetches.push_back(std::move(fetch));
-    }
+    plan.peer_fetches = std::exchange(peer_host_fetches_, {});
     const bool has_storage_work = !storage_operations.empty() || !disk_operations.empty();
     const bool has_shared_l2_work = !shared_l2_operations.empty();
     for (auto& operation : storage_operations) {
@@ -1253,9 +1260,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         plan.With(CacheOperation{std::move(operation)});
     }
     trackStalledRounds(num_live_requests,
-                       /*plan_is_empty=*/!builds_work && write_back_operations.empty() &&
-                           built.snapshot_stores.empty() && !has_storage_work && built.load_backs.empty() &&
-                           built.snapshot_restores.empty() && plan.aborts.empty() && !has_shared_l2_work);
+                       /*plan_is_empty=*/!builds_work && !has_write_backs && !has_snapshot_stores &&
+                           !has_storage_work && !has_load_backs && !has_snapshot_restores && plan.aborts.empty() &&
+                           !has_shared_l2_work);
     // The no-progress abort (docs/design/scheduler.md §1.4, §2), decided on
     // the diagnostic's own count: at the kNoProgressAbortPlans-th consecutive
     // stalled plan, unless lone-request compaction moved or published

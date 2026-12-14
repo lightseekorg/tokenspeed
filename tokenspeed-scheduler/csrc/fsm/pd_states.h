@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -73,7 +74,7 @@ struct PrefillAwaitingResult {
 
     PrefillInfo CurrentPrefillInfo() const { return MakePrefillInfo(resources, window); }
     std::int32_t ReserveNumTokensInNextScheduleEvent() const { return reserve_num_tokens_in_next_schedule_event_; }
-    void ExtendResultTokens(const std::vector<std::int32_t>& result_tokens) { resources.ExtendTokens(result_tokens); }
+    void ExtendResultTokens(std::span<const std::int32_t> result_tokens) { resources.ExtendTokens(result_tokens); }
 
     ForwardResources resources;
     TokenContainer::Window window{};
@@ -96,7 +97,7 @@ struct PrefillAwaitingDestination {
 
     PrefillInfo CurrentPrefillInfo() const { return MakePrefillInfo(resources, window); }
     std::int32_t ReserveNumTokensInNextScheduleEvent() const { return reserve_num_tokens_in_next_schedule_event_; }
-    void ExtendResultTokens(const std::vector<std::int32_t>& result_tokens) { resources.ExtendTokens(result_tokens); }
+    void ExtendResultTokens(std::span<const std::int32_t> result_tokens) { resources.ExtendTokens(result_tokens); }
 
     ForwardResources resources;
     TokenContainer::Window window{};

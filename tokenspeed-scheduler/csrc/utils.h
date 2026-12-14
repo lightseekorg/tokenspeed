@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -195,7 +196,7 @@ concept IsAlternativeOf = requires(Variant v) { std::get<T>(v); };
 
 template <typename T>
 concept CanExtendTokenContainer =
-    requires(T& state, std::vector<std::int32_t> tokens) { state.ExtendResultTokens(tokens); };
+    requires(T& state, std::span<const std::int32_t> tokens) { state.ExtendResultTokens(tokens); };
 
 enum class Role {
     kP,
