@@ -39,8 +39,8 @@ struct FlatHashKey;
 
 template <>
 struct FlatHashKey<CacheBlockLocation> {
-    static bool IsEmpty(CacheBlockLocation location) noexcept { return location.lcm_block_id == 0; }
-    static std::uint64_t Bits(CacheBlockLocation location) noexcept {
+    static constexpr bool IsEmpty(CacheBlockLocation location) noexcept { return location.lcm_block_id == 0; }
+    static constexpr std::uint64_t Bits(CacheBlockLocation location) noexcept {
         return static_cast<std::uint32_t>(location.lcm_block_id) |
                static_cast<std::uint64_t>(static_cast<std::uint32_t>(location.slot_index)) << 32U;
     }
@@ -48,7 +48,7 @@ struct FlatHashKey<CacheBlockLocation> {
 
 template <typename T>
 struct FlatHashKey<const T*> {
-    static bool IsEmpty(const T* pointer) noexcept { return pointer == nullptr; }
+    static constexpr bool IsEmpty(const T* pointer) noexcept { return pointer == nullptr; }
     static std::uint64_t Bits(const T* pointer) noexcept { return reinterpret_cast<std::uintptr_t>(pointer); }
 };
 
@@ -74,7 +74,9 @@ public:
 
     // The slot where the probe for `key` starts in a table of `capacity`
     // slots, a power of two. Tests use it to pick colliding keys.
-    static std::size_t HomeSlot(const Key& key, std::size_t capacity) noexcept { return hash(key) & (capacity - 1); }
+    static constexpr std::size_t HomeSlot(const Key& key, std::size_t capacity) noexcept {
+        return hash(key) & (capacity - 1);
+    }
 
     // Makes room for `count` keys without growing.
     void reserve(std::size_t count) {
@@ -88,24 +90,25 @@ public:
         rehash(capacity);
     }
 
-    Mapped* Find(const Key& key) {
+    Mapped* Find(const Key& key) noexcept {
         if (size_ == 0) {
             return nullptr;
         }
         Slot& slot = slots_[position(key)];
         return Traits::IsEmpty(slot.key) ? nullptr : &slot.mapped;
     }
-    const Mapped* Find(const Key& key) const {
+    const Mapped* Find(const Key& key) const noexcept {
         if (size_ == 0) {
             return nullptr;
         }
         const Slot& slot = slots_[position(key)];
         return Traits::IsEmpty(slot.key) ? nullptr : &slot.mapped;
     }
-    bool contains(const Key& key) const { return Find(key) != nullptr; }
+    bool contains(const Key& key) const noexcept { return Find(key) != nullptr; }
 
-    // The value at `key`, inserted as `value` when absent, and whether it was.
-    std::pair<Mapped*, bool> TryEmplace(const Key& key, const Mapped& value) {
+    // The value at `key`, emplaced from `args...` when absent, and whether it was.
+    template <typename... Args>
+    std::pair<Mapped*, bool> TryEmplace(const Key& key, Args&&... args) {
         _assert(!Traits::IsEmpty(key), "a planning lookup key cannot be the empty key");
         if (slots_.empty()) {
             rehash(kMinimumCapacity);
@@ -118,13 +121,13 @@ public:
             rehash(2 * slots_.size());
             at = position(key);
         }
-        slots_[at] = Slot{key, value};
+        slots_[at] = Slot{key, Mapped(std::forward<Args>(args)...)};
         ++size_;
         return {&slots_[at].mapped, true};
     }
 
     // The value at `key`, value-initialized when absent.
-    Mapped& operator[](const Key& key) { return *TryEmplace(key, Mapped{}).first; }
+    Mapped& operator[](const Key& key) { return *TryEmplace(key).first; }
 
     bool Erase(const Key& key) {
         if (size_ == 0) {
@@ -140,7 +143,7 @@ public:
             // Move an entry only when the hole is on its probe path, also
             // across the end of the table.
             if (((next - home) & mask) >= ((next - hole) & mask)) {
-                slots_[hole] = slots_[next];
+                slots_[hole] = std::move(slots_[next]);
                 hole = next;
             }
         }
@@ -165,7 +168,7 @@ private:
     };
 
     // The splitmix64 finalizer: every input bit reaches the low bits.
-    static std::size_t hash(const Key& key) noexcept {
+    static constexpr std::size_t hash(const Key& key) noexcept {
         std::uint64_t bits = Traits::Bits(key);
         bits ^= bits >> 30U;
         bits *= 0xbf58476d1ce4e5b9ULL;
@@ -176,7 +179,7 @@ private:
     }
 
     // The slot holding `key`, else the empty slot that ends its probe.
-    std::size_t position(const Key& key) const {
+    std::size_t position(const Key& key) const noexcept {
         const std::size_t mask = slots_.size() - 1;
         std::size_t at = HomeSlot(key, slots_.size());
         while (!Traits::IsEmpty(slots_[at].key) && !(slots_[at].key == key)) {
@@ -188,7 +191,7 @@ private:
     void rehash(std::size_t capacity) {
         std::pmr::vector<Slot> next(capacity, slots_.get_allocator());
         const std::size_t mask = capacity - 1;
-        for (const Slot& slot : slots_) {
+        for (Slot& slot : slots_) {
             if (Traits::IsEmpty(slot.key)) {
                 continue;
             }
@@ -196,7 +199,7 @@ private:
             while (!Traits::IsEmpty(next[at].key)) {
                 at = (at + 1) & mask;
             }
-            next[at] = slot;
+            next[at] = std::move(slot);
         }
         slots_.swap(next);
     }
@@ -213,8 +216,8 @@ public:
 
     void reserve(std::size_t count) { keys_.reserve(count); }
     // Whether `key` was absent.
-    bool insert(const Key& key) { return keys_.TryEmplace(key, Present{}).second; }
-    bool contains(const Key& key) const { return keys_.contains(key); }
+    bool insert(const Key& key) { return keys_.TryEmplace(key).second; }
+    bool contains(const Key& key) const noexcept { return keys_.contains(key); }
     bool Erase(const Key& key) { return keys_.Erase(key); }
     void clear() { keys_.clear(); }
     std::size_t size() const noexcept { return keys_.size(); }

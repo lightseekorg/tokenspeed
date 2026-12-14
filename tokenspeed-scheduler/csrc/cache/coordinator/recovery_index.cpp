@@ -83,7 +83,7 @@ struct RecoveryIndex::Impl {
         bool listed{false};
         std::uint64_t visited{0};
         Node(Impl& owner, RangeKey key, std::int32_t first, std::int32_t end)
-            : owner{owner}, key{key}, first{first}, past_end{end} {}
+            : owner{owner}, key{std::move(key)}, first{first}, past_end{end} {}
         ~Node() {
             owner.dirty_leaves.erase(this);
             if (left) {
@@ -102,7 +102,8 @@ struct RecoveryIndex::Impl {
         Entry entry;
         bool counted{false};
         std::uint64_t visited{0};
-        Record(ContentHash hash, std::int32_t tokens, std::size_t groups) : hash{hash}, tokens{tokens}, roots(groups) {}
+        Record(ContentHash hash, std::int32_t tokens, std::size_t groups)
+            : hash{std::move(hash)}, tokens{tokens}, roots(groups) {}
         ~Record() {
             for (const auto& group : roots)
                 for (const auto& root : group) std::erase(root->watchers, this);
@@ -138,7 +139,7 @@ struct RecoveryIndex::Impl {
     std::shared_ptr<Node> Intern(const Record& record, std::size_t group, std::int32_t first, unsigned level) {
         const auto count = std::int32_t{1} << level;
         const auto end = first + count;  // bounded by the validated interval's exclusive end
-        const RangeKey key{KeyAt(record, group, end - 1), level};
+        RangeKey key{KeyAt(record, group, end - 1), level};
         if (auto it = ranges.find(key); it != ranges.end()) {
             auto node = it->second.lock();
             FatalCheck(node && node->first == first, "one recovery range has one logical interval");
@@ -163,7 +164,7 @@ struct RecoveryIndex::Impl {
             node->leaf_position = leaves.insert(leaves.end(), node.get());
             node->listed = true;
         }
-        ranges.emplace(key, node);
+        ranges.emplace(std::move(key), node);
         return node;
     }
 

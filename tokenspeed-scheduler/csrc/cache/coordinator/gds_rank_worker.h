@@ -39,10 +39,10 @@ struct GdsRankConfig {
     std::int32_t prefix_granularity{1};
     std::size_t num_groups{0};
     std::int32_t num_state_groups{0};
-    std::vector<bool> group_is_state;
-    std::vector<bool> group_is_prefix_closed;
-    std::vector<bool> group_is_sliding;
-    std::vector<bool> group_is_replayable;
+    std::vector<std::uint8_t> group_is_state;
+    std::vector<std::uint8_t> group_is_prefix_closed;
+    std::vector<std::uint8_t> group_is_sliding;
+    std::vector<std::uint8_t> group_is_replayable;
     std::vector<std::int32_t> group_sliding_window;
     std::vector<std::int32_t> group_sink_blocks;
     std::vector<std::int32_t> group_blocks_per_boundary;
@@ -71,6 +71,8 @@ public:
     ~GdsRankWorker();
     GdsRankWorker(const GdsRankWorker&) = delete;
     GdsRankWorker& operator=(const GdsRankWorker&) = delete;
+    GdsRankWorker(GdsRankWorker&&) = delete;
+    GdsRankWorker& operator=(GdsRankWorker&&) = delete;
 
     // Must be called on the main scheduler thread before CacheStore tears down groups/trees.
     void Shutdown() noexcept;

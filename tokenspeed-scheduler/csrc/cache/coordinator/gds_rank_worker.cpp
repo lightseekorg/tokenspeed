@@ -156,12 +156,59 @@ struct GdsRankWorker::MirrorState {
     // Track exact Disk-backed clean Host keys only when Disk tier is enabled (fast O(clean) listing).
     std::unordered_set<PackedBlockKey, PackedBlockKeyHash> host_disk_clean_keys;
 
+    struct OrphanEntry {
+        bool demoted;
+        std::int32_t depth;
+        ContentHash hash;
+    };
+
+    // Worker-thread-exclusive scratch buffers reused across buildSnapshot() calls.
+    struct SnapshotScratch {
+        std::vector<std::uint8_t> visited;
+        std::vector<std::uint8_t> dev_prefix_ok;
+        std::vector<std::uint8_t> ram_prefix_ok;
+        std::vector<std::uint8_t> disk_prefix_ok;
+        std::vector<double> disk_prefix_cost;
+        std::vector<double> host_suffix_disk_cost;
+        std::vector<std::uint32_t> chain;
+
+        std::vector<std::int32_t> closed_dev_split;
+        std::vector<std::int32_t> closed_last_missing_ram;
+        std::vector<std::int32_t> closed_last_missing_disk;
+        std::vector<std::vector<std::int32_t>> swa_last_missing_dev;
+        std::vector<std::vector<std::int32_t>> swa_last_missing_ram;
+        std::vector<std::vector<std::int32_t>> swa_last_missing_disk;
+        std::vector<std::vector<std::int32_t>> swa_sink_first_missing_dev;
+        std::vector<std::vector<std::int32_t>> swa_sink_last_missing_ram;
+        std::vector<std::vector<std::int32_t>> swa_sink_last_missing_disk;
+
+        std::vector<std::uint8_t> ckpt_available;
+        std::vector<std::uint8_t> ckpt_dev_ready;
+        std::vector<std::uint8_t> ckpt_ram_ready;
+        std::vector<double> ckpt_disk_cost;
+        std::vector<std::int32_t> ckpt_split_tokens;
+        std::vector<std::uint8_t> ckpt_device_tail;
+
+        std::vector<std::int32_t> avail_ckpts_in_subtree;
+        std::vector<std::int32_t> host_state_users;
+        std::vector<std::int32_t> host_kv_users;
+        std::vector<std::uint32_t> host_kv_single_owner;
+
+        std::vector<std::uint8_t> is_live_dev_node;
+        std::vector<std::int32_t> live_dev_nodes_in_subtree;
+        std::vector<std::int32_t> remaining_children;
+        std::vector<std::uint32_t> bfs_queue;
+
+        std::vector<OrphanEntry> dev_orphans;
+    };
+
     std::uint64_t device_indexed_blocks{0};
     std::uint64_t host_indexed_blocks{0};
     std::int32_t closed_blocks_per_page{0};
     std::vector<std::uint32_t> active_swa_groups;  // non-replayable kSlidingWindow groups
     double device_watermark{0.0};
     double host_watermark{0.0};
+    SnapshotScratch scratch;
 
     explicit MirrorState(const GdsRankConfig& config) : cfg{config} {
         _assert(cfg.group_is_state.size() == cfg.num_groups, "GdsRankConfig::group_is_state size mismatch");
@@ -405,8 +452,8 @@ struct GdsRankWorker::MirrorState {
         BNode& n = bnodes[bnode_id];
         const bool was_lower_ckpt = bnodeHasLowerState(n);
 
-        const bool is_state = cfg.group_is_state[g];
-        const bool is_closed = cfg.group_is_prefix_closed[g];
+        const bool is_state = cfg.group_is_state[g] != 0;
+        const bool is_closed = cfg.group_is_prefix_closed[g] != 0;
         const std::int64_t dev_w = cfg.device_group_weights[g];
         const std::int64_t host_w = cfg.has_host_tier ? cfg.host_group_weights[g] : 0;
         const double disk_c = (cfg.has_disk_tier && g < cfg.disk_block_costs.size()) ? cfg.disk_block_costs[g] : 0.0;
@@ -706,7 +753,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::SnapshotAt(std::uint64_t t
     ready_cv_.wait(lock, [&] { return completed_epoch_ >= target_epoch || stop_; });
     // Search ring buffer for exact target_epoch (guarantees TP8 determinism even if newer
     // batches have since completed).
-    for (auto it = snapshot_ring_.rbegin(); it != snapshot_ring_.rend(); ++it) {
+    for (auto it = snapshot_ring_.crbegin(); it != snapshot_ring_.crend(); ++it) {
         if ((*it)->epoch == target_epoch) {
             return *it;
         }
@@ -821,8 +868,9 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
 }
 
 std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_t epoch) {
-    const MirrorState& m = *mirror_;
+    MirrorState& m = *mirror_;
     const GdsRankConfig& cfg = m.cfg;
+    auto& scratch = m.scratch;
     auto snap = std::make_shared<GdsRankSnapshot>();
     snap->epoch = epoch;
     snap->total_checkpoints = m.ckpt_by_hash.size();
@@ -838,38 +886,50 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
     const std::size_t num_swa = m.active_swa_groups.size();
 
     // Pass 1: Memoized top-down route availability & Disk read cost along BoundaryTree.
-    std::vector<std::uint8_t> visited(nb, 0);
-    std::vector<std::uint8_t> dev_prefix_ok(nb, 0);
-    std::vector<std::uint8_t> ram_prefix_ok(nb, 0);
-    std::vector<std::uint8_t> disk_prefix_ok(nb, 0);
-    std::vector<double> disk_prefix_cost(nb, 0.0);
-    std::vector<double> host_suffix_disk_cost(nb, 0.0);
-    std::vector<std::uint32_t> chain;
+    auto& visited = scratch.visited;
+    auto& dev_prefix_ok = scratch.dev_prefix_ok;
+    auto& ram_prefix_ok = scratch.ram_prefix_ok;
+    auto& disk_prefix_ok = scratch.disk_prefix_ok;
+    auto& disk_prefix_cost = scratch.disk_prefix_cost;
+    auto& host_suffix_disk_cost = scratch.host_suffix_disk_cost;
+    auto& chain = scratch.chain;
+    visited.assign(nb, 0);
+    dev_prefix_ok.assign(nb, 0);
+    ram_prefix_ok.assign(nb, 0);
+    disk_prefix_ok.assign(nb, 0);
+    disk_prefix_cost.assign(nb, 0.0);
+    host_suffix_disk_cost.assign(nb, 0.0);
+    chain.clear();
 
     // Additional per-node summaries allocated ONLY when the model has non-replayable SWA groups.
-    std::vector<std::int32_t> closed_dev_split;
-    std::vector<std::int32_t> closed_last_missing_ram;
-    std::vector<std::int32_t> closed_last_missing_disk;
-    std::vector<std::vector<std::int32_t>> swa_last_missing_dev;
-    std::vector<std::vector<std::int32_t>> swa_last_missing_ram;
-    std::vector<std::vector<std::int32_t>> swa_last_missing_disk;
-    std::vector<std::vector<std::int32_t>> swa_sink_first_missing_dev;
-    std::vector<std::vector<std::int32_t>> swa_sink_last_missing_ram;
-    std::vector<std::vector<std::int32_t>> swa_sink_last_missing_disk;
+    auto& closed_dev_split = scratch.closed_dev_split;
+    auto& closed_last_missing_ram = scratch.closed_last_missing_ram;
+    auto& closed_last_missing_disk = scratch.closed_last_missing_disk;
+    auto& swa_last_missing_dev = scratch.swa_last_missing_dev;
+    auto& swa_last_missing_ram = scratch.swa_last_missing_ram;
+    auto& swa_last_missing_disk = scratch.swa_last_missing_disk;
+    auto& swa_sink_first_missing_dev = scratch.swa_sink_first_missing_dev;
+    auto& swa_sink_last_missing_ram = scratch.swa_sink_last_missing_ram;
+    auto& swa_sink_last_missing_disk = scratch.swa_sink_last_missing_disk;
     if (has_swa) {
         closed_dev_split.assign(nb, 0);
         closed_last_missing_ram.assign(nb, -1);
         closed_last_missing_disk.assign(nb, -1);
-        swa_last_missing_dev.assign(num_swa, std::vector<std::int32_t>(nb, -1));
-        swa_last_missing_ram.assign(num_swa, std::vector<std::int32_t>(nb, -1));
-        swa_last_missing_disk.assign(num_swa, std::vector<std::int32_t>(nb, -1));
+        swa_last_missing_dev.resize(num_swa);
+        swa_last_missing_ram.resize(num_swa);
+        swa_last_missing_disk.resize(num_swa);
         swa_sink_first_missing_dev.resize(num_swa);
-        swa_sink_last_missing_ram.assign(num_swa, std::vector<std::int32_t>(nb, -1));
-        swa_sink_last_missing_disk.assign(num_swa, std::vector<std::int32_t>(nb, -1));
-        for (std::size_t s = 0; s < num_swa; ++s) {
-            const std::uint32_t g = m.active_swa_groups[s];
+        swa_sink_last_missing_ram.resize(num_swa);
+        swa_sink_last_missing_disk.resize(num_swa);
+        for (std::size_t si = 0; si < num_swa; ++si) {
+            const std::uint32_t g = m.active_swa_groups[si];
             const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
-            swa_sink_first_missing_dev[s].assign(nb, sink_blocks);
+            swa_last_missing_dev[si].assign(nb, -1);
+            swa_last_missing_ram[si].assign(nb, -1);
+            swa_last_missing_disk[si].assign(nb, -1);
+            swa_sink_first_missing_dev[si].assign(nb, sink_blocks);
+            swa_sink_last_missing_ram[si].assign(nb, -1);
+            swa_sink_last_missing_disk[si].assign(nb, -1);
         }
     }
 
@@ -882,7 +942,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
             chain.push_back(cur);
             cur = m.bnodes[cur].parent_id;
         }
-        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        for (auto it = chain.crbegin(); it != chain.crend(); ++it) {
             const std::uint32_t b = *it;
             const BNode& n = m.bnodes[b];
             const std::uint32_t p = n.parent_id;
@@ -998,12 +1058,16 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
     }
 
     // Pass 2: Evaluate each checkpoint's route status & Disk read cost.
-    std::vector<std::uint8_t> ckpt_available(nc, 0);
-    std::vector<std::uint8_t> ckpt_dev_ready(nc, 0);
-    std::vector<std::uint8_t> ckpt_ram_ready(nc, 0);
-    std::vector<double> ckpt_disk_cost(nc, 0.0);
-    std::vector<std::int32_t> ckpt_split_tokens;
-    std::vector<std::uint8_t> ckpt_device_tail;
+    auto& ckpt_available = scratch.ckpt_available;
+    auto& ckpt_dev_ready = scratch.ckpt_dev_ready;
+    auto& ckpt_ram_ready = scratch.ckpt_ram_ready;
+    auto& ckpt_disk_cost = scratch.ckpt_disk_cost;
+    auto& ckpt_split_tokens = scratch.ckpt_split_tokens;
+    auto& ckpt_device_tail = scratch.ckpt_device_tail;
+    ckpt_available.assign(nc, 0);
+    ckpt_dev_ready.assign(nc, 0);
+    ckpt_ram_ready.assign(nc, 0);
+    ckpt_disk_cost.assign(nc, 0.0);
     if (has_swa) {
         ckpt_split_tokens.assign(nc, 0);
         ckpt_device_tail.assign(nc, 0);
@@ -1198,10 +1262,14 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
     // A checkpoint that is already device_ready uses ZERO Host blocks (all its Host copies are
     // redundant Device duplicates!). A broken checkpoint (!ckpt_available) has 0 live route users
     // and its blocks are dead orphans (reclaimed before Disk clean copies!).
-    std::vector<std::int32_t> avail_ckpts_in_subtree(nb, 0);
-    std::vector<std::int32_t> host_state_users(nb, 0);
-    std::vector<std::int32_t> host_kv_users(nb, 0);
-    std::vector<std::uint32_t> host_kv_single_owner(nb, 0);  // XOR of cid when host_kv_users == 1
+    auto& avail_ckpts_in_subtree = scratch.avail_ckpts_in_subtree;
+    auto& host_state_users = scratch.host_state_users;
+    auto& host_kv_users = scratch.host_kv_users;
+    auto& host_kv_single_owner = scratch.host_kv_single_owner;
+    avail_ckpts_in_subtree.assign(nb, 0);
+    host_state_users.assign(nb, 0);
+    host_kv_users.assign(nb, 0);
+    host_kv_single_owner.assign(nb, 0);
     for (std::uint32_t cid = 1; cid < nc; ++cid) {
         const CkptNode& c = m.ckpts[cid];
         if (!c.alive || c.bnode_id == kInvalidId || !ckpt_available[cid]) continue;
@@ -1247,10 +1315,13 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
     // Pass 2c: Bottom-up O(nb) count of live Device-bearing checkpoint nodes in each subtree.
     // A checkpoint is a "Device leaf" iff no strict descendant still holds any live Device block
     // needed by any checkpoint — even when descendants already live on Host/Disk from earlier plans!
-    std::vector<std::uint8_t> is_live_dev_node(nb, 0);
-    std::vector<std::int32_t> live_dev_nodes_in_subtree(nb, 0);
+    auto& is_live_dev_node = scratch.is_live_dev_node;
+    auto& live_dev_nodes_in_subtree = scratch.live_dev_nodes_in_subtree;
+    is_live_dev_node.assign(nb, 0);
+    live_dev_nodes_in_subtree.assign(nb, 0);
     {
-        std::vector<std::int32_t> remaining_children(nb, 0);
+        auto& remaining_children = scratch.remaining_children;
+        remaining_children.assign(nb, 0);
         for (std::uint32_t id = 1; id < nb; ++id) {
             const BNode& n = m.bnodes[id];
             if (!n.alive) continue;
@@ -1262,7 +1333,8 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                 ++remaining_children[n.parent_id];
             }
         }
-        std::vector<std::uint32_t> q;
+        auto& q = scratch.bfs_queue;
+        q.clear();
         q.reserve(nb);
         for (std::uint32_t id = 1; id < nb; ++id) {
             if (m.bnodes[id].alive && remaining_children[id] == 0) {
@@ -1339,23 +1411,23 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                                        bn.dev_state_backed_disk == bn.dev_state_blocks &&
                                        bn.any_lower_state_blocks >= cfg.num_state_groups;
 
-        snap->ckpt_meta.emplace(c.hash, GdsRankSnapshot::CkptMeta{
-                                            .hash = c.hash,
-                                            .parent_hash = parent_hash,
-                                            .tokens = c.tokens,
-                                            .fallback_tokens = fallback_tokens,
-                                            .dev_fallback_tokens = dev_fallback_tokens,
-                                            .stamp = c.stamp,
-                                            .host_stamp = c.host_stamp,
-                                            .benefit = benefit,
-                                            .disk_read_cost = self_disk_cost,
-                                            .sequence = c.sequence,
-                                            .fresh = c.fresh,
-                                            .available = ckpt_available[cid] != 0,
-                                            .device_ready = ckpt_dev_ready[cid] != 0,
-                                            .host_backed_state = state_host_backed,
-                                            .disk_backed_state = state_disk_backed,
-                                        });
+        snap->ckpt_meta.try_emplace(c.hash, GdsRankSnapshot::CkptMeta{
+                                                .hash = c.hash,
+                                                .parent_hash = parent_hash,
+                                                .tokens = c.tokens,
+                                                .fallback_tokens = fallback_tokens,
+                                                .dev_fallback_tokens = dev_fallback_tokens,
+                                                .stamp = c.stamp,
+                                                .host_stamp = c.host_stamp,
+                                                .benefit = benefit,
+                                                .disk_read_cost = self_disk_cost,
+                                                .sequence = c.sequence,
+                                                .fresh = c.fresh,
+                                                .available = ckpt_available[cid] != 0,
+                                                .device_ready = ckpt_dev_ready[cid] != 0,
+                                                .host_backed_state = state_host_backed,
+                                                .disk_backed_state = state_disk_backed,
+                                            });
 
         // --- Device-tier exclusive segment & unified replica-aware scoring ---
         std::int64_t hb_kv_units = 0;
@@ -1603,18 +1675,14 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
     }
 
     // Pass 4: Orphans (Device and Host), redundant Device-backed Host duplicates, and Disk clean keys.
-    struct OrphanEntry {
-        bool demoted;
-        std::int32_t depth;
-        ContentHash hash;
-    };
-    std::vector<OrphanEntry> dev_orphans;
+    auto& dev_orphans = scratch.dev_orphans;
+    dev_orphans.clear();
     for (std::uint32_t id = 1; id < nb; ++id) {
         const BNode& n = m.bnodes[id];
         if (!n.alive) continue;
         if (n.ckpts_in_subtree == 0 && (n.dev_kv_blocks + n.dev_state_blocks) > 0) {
             const bool dem = (n.dev_kv_demoted + n.dev_state_demoted) > 0;
-            dev_orphans.push_back({dem, n.boundary_tokens, n.hash});
+            dev_orphans.push_back(MirrorState::OrphanEntry{dem, n.boundary_tokens, n.hash});
         }
         if (cfg.has_host_tier) {
             const bool dead_node = (avail_ckpts_in_subtree[id] == 0);
@@ -1640,7 +1708,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
             }
         }
     }
-    auto orphan_cmp = [](const OrphanEntry& a, const OrphanEntry& b) {
+    auto orphan_cmp = [](const MirrorState::OrphanEntry& a, const MirrorState::OrphanEntry& b) {
         if (a.demoted != b.demoted) return a.demoted > b.demoted;
         if (a.depth != b.depth) return a.depth > b.depth;
         return ContentHashLess(a.hash, b.hash);

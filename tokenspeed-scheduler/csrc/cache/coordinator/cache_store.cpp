@@ -596,10 +596,10 @@ void CacheStore::initGdsRanker() {
 
     for (std::size_t g = 0; g < groups_.size(); ++g) {
         const auto& spec = groups_[g].Spec();
-        cfg.group_is_state.push_back(spec.attn_kind == AttnKind::kState);
-        cfg.group_is_prefix_closed.push_back(groups_[g].Matcher().IsPrefixClosed());
-        cfg.group_is_sliding.push_back(spec.attn_kind == AttnKind::kSlidingWindow);
-        cfg.group_is_replayable.push_back(spec.replayable);
+        cfg.group_is_state.push_back(static_cast<std::uint8_t>(spec.attn_kind == AttnKind::kState));
+        cfg.group_is_prefix_closed.push_back(static_cast<std::uint8_t>(groups_[g].Matcher().IsPrefixClosed()));
+        cfg.group_is_sliding.push_back(static_cast<std::uint8_t>(spec.attn_kind == AttnKind::kSlidingWindow));
+        cfg.group_is_replayable.push_back(static_cast<std::uint8_t>(spec.replayable));
         cfg.group_sliding_window.push_back(spec.attn_kind == AttnKind::kSlidingWindow ? spec.sliding_window : 0);
         cfg.group_sink_blocks.push_back(
             spec.attn_kind == AttnKind::kSlidingWindow ? groups_[g].Allocator().KeptHeadBlocks() : 0);
