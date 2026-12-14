@@ -47,7 +47,6 @@ fn peer(library: &NativeLibrary, regions: Vec<(usize, usize)>) -> PeerConfig {
         ib_device: String::new(),
         regions,
         engine_rank: 0,
-        memory_owner: None,
         metrics: None,
     }
 }

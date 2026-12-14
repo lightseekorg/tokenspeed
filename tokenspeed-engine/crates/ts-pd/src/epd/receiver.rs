@@ -551,9 +551,7 @@ impl Receiver {
         let receiver_id = crate::new_instance_id()?;
         let http = if let Some(transport) = &rdma {
             for region in config.pool.iter().chain(&config.deepstack_pool) {
-                Transport::register_region(
-                    &transport.engine(),
-                    transport.memory_owner.as_ref(),
+                transport.engine().register(
                     region.base as usize,
                     region.slot_bytes as usize * region.slots,
                 )?;
@@ -1368,7 +1366,6 @@ mod tests {
                 ib_device: String::new(),
                 regions: Vec::new(),
                 engine_rank: 2,
-                memory_owner: None,
                 metrics: Some(library.retirement_metrics()),
             },
             incoming,

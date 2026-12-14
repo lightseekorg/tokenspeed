@@ -151,6 +151,11 @@ NPU graph task updates and replay run in inference mode because they write the
 output tensors allocated during capture. This applies to active and idle DP
 ranks; callers need not establish an inference context.
 
+DeepSeek V4.1 DSpark can use a fixed proposal count from one through the
+checkpoint block size. The draft evaluates that many rows per request. The
+target verifies those proposals plus the anchor in both eager and graph mode.
+Omitting the width uses the full trained block.
+
 ### Whole-graph draft overlap
 
 Decode graphs of an eligible configuration carry an external event
@@ -730,6 +735,17 @@ The dummy extend has no cached prefix, so the MHA backend, which sends such
 an extend to its prefill kernel, also runs its cached-prefix extend kernel on
 the same rows during this traversal; that kernel compiles every variant a
 later batch can pick.
+
+The dummy extend commits every row and fills whole KPool pools, so on its own
+rows it also runs the partial-write MLA prologue, the KPool tail write and
+every KPool selection path. Work only live requests reach (cached-prefix
+planning, state paging, the post-verify commit) compiles in the backends'
+`warmup_prefill_kernels` and `warmup_decode_kernels` hooks, which the executor
+calls after the traversal and composites forward to their children; a hook
+leaves the cache and every request's state unchanged. A mixed batch runs its
+decode rows eagerly at their own request count, on slices from its first
+decode row, so those kernels do not specialize on the alignment of sliced
+pointers and compile every request-count plan under `kernel_warmup`.
 
 GVR warmup prepares prefill selection plans for serving batches without a
 decode plan. KPool prefill also prepares its dense-decode fallback during
@@ -1403,6 +1419,8 @@ capture, using a private device generator. Preparation must remain
 asynchronous so it does not stall forward launches.
 The sampler precomputes the configured length's floor, fractional part and
 integer flag at initialization and reuses them for each buffer refresh.
+Capture preparation restores the private generator before returning, so
+capturing additional graph variants does not change the serving sequence.
 
 ### Non-speculative serving is the N == 1 case, not a second path
 
@@ -1437,8 +1455,10 @@ the verify width. The target's model config supplies the context when
 `--max-model-len` is omitted. For DeepSeek YaRN, the draft can cover up to the
 native table size (`ceil(original_max_position_embeddings * factor)`)
 regardless of its declared `max_position_embeddings`. Startup fails if the
-resolved target context exceeds that capacity. Other DFlash drafts use their
-declared context.
+resolved target context exceeds that capacity. With default RoPE, DFlash and
+DSpark keep the declared table and extend it when the target's context plus
+speculative lookahead reaches past its last row. The additional rows use the
+same frequencies and allow a final block to finish at the advertised limit.
 
 ### Sampling positions are independent of the KV frontier
 
@@ -1722,8 +1742,18 @@ Required `logits`/`stream` features keep backend overrides within the requested
 algorithm, including forced kernel names that bypass ordinary operator matching.
 CUDA selection owns its launch details and scratch. Automatic
 selection uses query rows, table capacity, and supported layouts, never the
-prefill/decode mode. The caller's logits budget forces streaming when the score
-matrix would exceed it. Explicit paths bypass that automatic budget.
+prefill/decode mode. Complete four-query target verification on SM107 also uses
+the scheduler's read-only host page spans, excluding padding and without a D2H
+read. Metadata refresh reuses the host page spans already transferred with the
+batch; QSA reads them only when live history can change the shape-selected
+kernel at that physical graph width. Only then does the target capture a logits
+companion graph, retaining the original sampler route and draft graphs. Replay
+selects after the metadata refresh. The prefill indexer's eager break uses the
+same shape-and-budget policy without live decode history. Other widths and models
+keep their existing graph keys and shape routing. Mixed/draft layouts do not
+borrow target live lengths. The caller's logits budget forces streaming when the
+score matrix would exceed it. Explicit paths bypass that budget and host policy
+without reading page spans.
 
 Blackwell CuTe streaming supports four BF16 index heads of width 128,
 64-block pages, block top-k 512, and up to 2048 page-table columns. Within
@@ -1918,7 +1948,9 @@ summarizes what each layer can and cannot access:
 | state consumers (Mamba/KDA, Inkling conv, V4.1) | their own groups' raw `block_tables[gid]` (block vocabulary) | other groups' tables, runner padding |
 
 The runner (`ForwardStepRunner`) does one thing with tables: hand the
-bridge's `block_tables` dict to the top-level backend. Capture / idle /
+bridge's read-only `block_tables` mapping to the top-level backend. It also
+carries the scheduler row spans already read during packing, so QSA's graph
+selection does not query the scheduler a second time. Capture / idle /
 prefill-graph dummy forwards use the runner's `placeholder_block_tables(bs)`
 (full-width zero tables, null page 0, slices of one persistent allocation) —
 **always-contract delivery**: the dict is complete on every path, so no
@@ -2134,6 +2166,11 @@ A drafter sharing a target head constructs its head and logits processor from
 under attention DP the head is normally replicated even when attention uses
 multiple ranks. The factory checks the two logits layouts before binding.
 
+DFlash and DSpark cast shared target embeddings to the draft decoder's
+precision before the first layer. A caller-supplied residual must match
+these hidden states in shape, dtype and device. When the caller omits the
+residual, the draft clears its own buffer in the same precision.
+
 DFlash and DSpark retain the target's head shards across attention-DP ranks.
 Their shared head projection gathers the group's request rows; greedy
 proposals select across vocabulary shards, while sampled proposals return
@@ -2142,6 +2179,9 @@ DFlash selects each proposal independently. Eager idle ranks join the same colle
 The target and drafter keep the same head storage, so no additional full head
 is retained when cache capacity is profiled. Persistent head-group walk and
 gather scratch use the memory saver's workspace region.
+On Ascend 950, V4.1 DSpark and its target project the shared BF16 vocabulary
+weights directly into FP32 logits with the registered GEMM when the numerics
+envelope allows it. The draft Markov walk consumes those FP32 logits.
 DFlash2 retains a replicated head for its rank-local candidate selector.
 
 Draft heads with uniform, unpadded vocabulary shards select shard-local

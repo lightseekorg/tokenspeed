@@ -454,6 +454,16 @@ impl Control {
             .map(|b| Report::decode(b).ok_or(PeerError::Report))
             .collect()
     }
+    fn record_decisions(&self, before: usize, round: &PeerRound) {
+        if self.rank != 0 || round.decisions.len() == before {
+            return;
+        }
+        if let Some(meter) = self.logical_meter.as_ref().or(self.meter.as_ref()) {
+            for (_, reason) in &round.decisions[before..] {
+                meter.decision(reason);
+            }
+        }
+    }
     fn receive(&mut self, received: i64, m: Message, s: &mut Scheduler, round: &mut PeerRound) {
         let now = round.now_us;
         match &m {
@@ -467,9 +477,11 @@ impl Control {
                     return;
                 }
                 if *sid != self.layout.semantic {
+                    let decisions = round.decisions.len();
                     if let Some(attempt) = self.attempts.get_mut(id) {
                         attempt.reject_discovery(round);
                     }
+                    self.record_decisions(decisions, round);
                     return;
                 }
                 let Some(source) = Replica::decode(*sid, wire.clone()) else {
@@ -550,17 +562,7 @@ impl Control {
                     let count = round.events.len();
                     let decisions = round.decisions.len();
                     a.answer(&m, received, round);
-                    if self.rank == 0 && round.decisions.len() != decisions {
-                        if let Some(meter) = &self.meter {
-                            meter.decision(
-                                round
-                                    .decisions
-                                    .last()
-                                    .expect("an answer recorded a decision")
-                                    .1,
-                            );
-                        }
-                    }
+                    self.record_decisions(decisions, round);
                     tracing::debug!(
                         rank = self.rank,
                         lease = k.lease,
@@ -738,6 +740,7 @@ impl Control {
             }
         }
         let mut outgoing = Vec::new();
+        let decisions_before_tick = round.decisions.len();
         for a in self.attempts.values_mut() {
             if self.async_host {
                 if let Some(v) = a.reserve_host(s, &self.layout, now, round)? {
@@ -759,6 +762,7 @@ impl Control {
                 outgoing.push(m);
             }
         }
+        self.record_decisions(decisions_before_tick, round);
         self.attempts.retain(|_, attempt| {
             if let Some(release) = attempt.take_pending_release(now) {
                 self.pending_releases.insert(release, now);

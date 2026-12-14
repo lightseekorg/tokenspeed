@@ -139,7 +139,6 @@ impl Settings {
                     ib_device: get("ib_device")?.extract()?,
                     regions,
                     engine_rank: rank as i64,
-                    memory_owner: None,
                     metrics: None,
                 },
                 bootstrap_url: get("bootstrap_url")?.extract()?,
@@ -217,8 +216,7 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
     let (settings, data_plane) = Python::attach(|py| {
         let built = (|| {
             let bootstrap = bootstrap.bind(py);
-            let mut settings = Settings::from_python(&bootstrap.getattr("config")?)?;
-            settings.sender.peer.memory_owner = Some(Arc::new(bootstrap.clone().unbind()));
+            let settings = Settings::from_python(&bootstrap.getattr("config")?)?;
             Ok::<_, PyErr>((settings, bootstrap.getattr("data_plane")?.unbind()))
         })();
         built.map_err(|error| python_error(py, error))
@@ -231,7 +229,7 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
         .map(|port| BootstrapServer::start(port, Registry::Addresses))
         .transpose()?;
     let exporter = if settings.metrics_enabled {
-        Some(Exporter::new(&settings.outputs)?)
+        Some(Exporter::for_serving(&settings.outputs)?)
     } else {
         None
     };

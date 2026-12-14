@@ -11,11 +11,14 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Uint32, Uint64
 from cutlass.cute.runtime import make_fake_stream
-
-from ..common.host import fake, stream, to_cute
-from ..common.mailbox import poll, rearm
-from ..common.policy import batch_table
-from ..common.primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
+    fake,
+    stream,
+    to_cute,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.mailbox import poll, rearm
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.policy import batch_table
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     alloc,
     asm,
     bits_float,
@@ -26,12 +29,22 @@ from ..common.primitives import (
     sigmoid,
     store_words,
 )
-from ..gemm.projection import PreparedProjection
-from ..gemm.ws_gemm import WsGemm
-from .experts import PLAN_BYTES, plan_chunk
-from .experts_runtime import sm_count
-from .shared import compile_down, compile_shared, situ, weight_maps
-from .tail_runtime import CAP
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.projection import (
+    PreparedProjection,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.ws_gemm import WsGemm
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.experts import (
+    PLAN_BYTES,
+    plan_chunk,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.experts_runtime import sm_count
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.shared import (
+    compile_down,
+    compile_shared,
+    situ,
+    weight_maps,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.tail_runtime import CAP
 
 
 @asm(Int32)

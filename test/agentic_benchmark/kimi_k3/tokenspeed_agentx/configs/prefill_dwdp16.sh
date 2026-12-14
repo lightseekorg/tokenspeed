@@ -62,6 +62,7 @@ exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --enforce-eager --disable-prefill-graph --prefill-graph-max-tokens 0 \
     --disable-overlap-schedule \
     --disable-kvstore --mamba-ssm-dtype bfloat16 \
+    --linear-attn-history-capacity 4 \
     --shared-l2-config "$shared_l2_config" \
     --checkpoint-retention-leaf-distance 1 \
     --trust-remote-code --language-model-only --mm-encoder-tp-mode weights \
@@ -79,6 +80,6 @@ exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --speculative-draft-model-path "$DRAFT_MODEL_PATH" \
     --speculative-num-steps 3 --speculative-num-draft-tokens 4 --speculative-eagle-topk 1 \
     --drafter-attention-backend tokenspeed_mla --sampling-backend greedy \
-    --seed 42 --host 0.0.0.0 --port 18446 \
-    --enable-metrics --metrics-port 19090 --enable-nvtx \
+    --host 0.0.0.0 --port 18446 \
+    --enable-metrics --metrics-host 0.0.0.0 --metrics-port 19090 --enable-nvtx \
     --enable-log-request-stats

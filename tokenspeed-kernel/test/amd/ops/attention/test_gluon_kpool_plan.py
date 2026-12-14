@@ -581,6 +581,7 @@ def test_plan_workspace_cap_tiles_rows_while_running_real_scorer(
             score_logits=getattr(gluon_kpool_select, _score_logits_name),
             score_plan_logits=tracked_plan_scorer,
             logical_topk=getattr(gluon_kpool_select, _logical_topk_name),
+            warm_variants=False,
         )
 
     whole = select(None)

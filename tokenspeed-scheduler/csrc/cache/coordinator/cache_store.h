@@ -43,6 +43,7 @@
 #include "cache/cache_group.h"
 #include "cache/coordinator/admission_types.h"
 #include "cache/coordinator/eviction_policy.h"
+#include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/group_geometry.h"
 #include "cache/core/active_parents.h"
 #include "cache/core/block_pool.h"
@@ -111,6 +112,7 @@ public:
         eviction_config_ = std::move(config);
         checkpoints_.SetGdsEnabled(UsesGds());
         checkpoints_.SetRecoveryIndex(UsesGds() ? &recovery_index_ : nullptr);
+        initGdsRanker();
     }
     GdsEvictionStats GdsStats() const {
         auto stats = gds_stats_;
@@ -146,6 +148,24 @@ public:
     bool WritesBackEvictions() const { return write_back_evictions_; }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
     const RecoveryIndex& RecoveryDependencies() const { return recovery_index_; }
+    GdsRankWorker* GdsRanker() const noexcept { return gds_ranker_.get(); }
+
+    class GdsPlanningRoundGuard {
+    public:
+        explicit GdsPlanningRoundGuard(GdsRankWorker* ranker) noexcept : ranker_{ranker} {
+            if (ranker_) ranker_->BeginRound();
+        }
+        ~GdsPlanningRoundGuard() {
+            if (ranker_) ranker_->EndRound();
+        }
+        GdsPlanningRoundGuard(const GdsPlanningRoundGuard&) = delete;
+        GdsPlanningRoundGuard& operator=(const GdsPlanningRoundGuard&) = delete;
+
+    private:
+        GdsRankWorker* ranker_{nullptr};
+    };
+
+    GdsPlanningRoundGuard BeginGdsPlanningRound() const noexcept { return GdsPlanningRoundGuard{gds_ranker_.get()}; }
 
     std::vector<CacheGroup>& Groups() { return groups_; }
     const std::vector<CacheGroup>& Groups() const { return groups_; }
@@ -373,10 +393,17 @@ public:
     // Drops every group, and with them the index entries holding the trees'
     // nodes, while whoever their entries point at still exists.
     void ClearGroups() {
+        // Shut down the async ranker first so tearing down checkpoints/groups
+        // never pushes into a dying worker or races with background reads.
+        checkpoints_.SetGdsRanker(nullptr);
+        if (gds_ranker_) {
+            gds_ranker_->Shutdown();
+        }
         // Stop dependency observers before destroying matchers/geometry that
         // their callbacks read. Entry RAII still releases residency afterward.
         checkpoints_.Clear();
         groups_.clear();
+        gds_ranker_.reset();
     }
 
 private:
@@ -390,6 +417,7 @@ private:
         std::int32_t num_state_groups{0};
     };
     static GroupMetadata buildGroupMetadata(std::span<const CacheGroup> groups, std::int32_t prefix_granularity);
+    void initGdsRanker();
 
     // Reuse the caller's key storage and expand only the selected groups.
     template <typename GroupRange, typename Visit>
@@ -436,6 +464,7 @@ private:
     std::vector<CacheGroup> groups_;
     const GroupMetadata metadata_;
     ActiveParents active_parents_;
+    std::unique_ptr<GdsRankWorker> gds_ranker_;
     CacheMutationSink mutation_sink_;
     std::int32_t disk_cleaning_min_tokens_{0};
     std::uint64_t qualifying_host_inserts_{0};

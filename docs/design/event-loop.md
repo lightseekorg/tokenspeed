@@ -692,6 +692,14 @@ though they compile once per tile, not per shape: their route was measured
 only inside captured graphs, so eager calls after the mark keep cuBLASLt
 (`tokenspeed-kernel/python/tokenspeed_kernel/ops/gemm/README.md`).
 
+Host allocator stalls can propagate across ranks too. On Linux, `khugepaged`
+can repeatedly rebuild large transparent huge pages in a mimalloc arena as
+the allocator releases and reuses parts of it. A page fault on the control
+or forward thread can then wait for the address space lock and delay the next
+round. PyTorch and the Rust host can each embed mimalloc, so the launcher
+[sets the rank's allocator policy](../configuration/scheduler-memory.md#host-transparent-huge-pages)
+before either library loads.
+
 A full garbage collection is a stall of the same kind, for every Python
 thread of the process at once. Startup leaves millions of long-lived Python
 objects behind (modules, parameters, captured graphs, kernel caches), and
@@ -1696,12 +1704,10 @@ backlog. The host waits outside the GIL until the last transport owner has
 completed native teardown and released the sockets. Encode ranks apply the
 same barrier to their native EPD senders, including startup failures.
 
-PD cache and EPD pool/ring registrations retain their Python bootstrap owner.
-Normal teardown destroys the engines before releasing those owners. If native
-deregistration fails, the shared Mooncake quarantine retains both the engine
-and the backing allocation owner; retaining only the registered address is not
-sufficient. The host reports that failure after the wait. Setup keeps its own
-bootstrap reference outside the teardown guard, so an error after peer startup
+Normal teardown destroys the engines before the wait completes. If native
+deregistration fails, the engine follows the shared Mooncake quarantine policy
+and the host reports that failure after the wait. Setup keeps the Python
+bootstrap outside the teardown guard, so an error after peer startup
 also waits before releasing Python memory. Only after the barrier does the host
 close the Python caches and communication groups and enter process exit. An
 HTTP-only EPD receiver has no native engine to wait for; HTTP RVQ sender jobs

@@ -163,7 +163,8 @@ retry path until `TargetRetired` and `RELEASE(Abort)` are emitted.
 
 A reader with frozen versioned Device targets pauses new peer reads across
 holders. The scheduler suppresses new lookups and discards answered but
-unreserved peer hits before admission, recording `reader_retirement_pending`.
+unreserved peer hits before admission, recording `local_blocked` (which
+consolidates reader-side capacity and retirement blocks).
 Requests continue through local cache matching and prefill with the remaining
 capacity. In-flight reads and holder serving keep their existing lifetimes.
 Only retirement of the last frozen target enables peer reads for new requests
@@ -2808,6 +2809,10 @@ The rows it re-feeds carry `extend_replay_lens_cpu` down the extend bundle
   (ratio-aware: a ratio-2 pair straddling the floor is written). The
   shared rows therefore stay exactly what the first computation produced;
   only the private groups are rewritten.
+
+DeepSeek V4.1 engines that serve prefill reserve one BF16 KV gather buffer
+when binding the cache pool and reuse it across layers. The standalone decode
+role uses paged KV. Its recipe and pool binding both use zero prefill KV rows.
 
 The same backend narrows the CED decoder to each request's prompt tail
 (`decoder_view()`); the decoder's SWA rows are decode-only state and, being

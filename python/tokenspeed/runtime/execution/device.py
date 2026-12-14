@@ -1076,26 +1076,39 @@ class DeviceHandle:
         if self._weight_memory is not None:
             self._weight_memory.before_kv_resume()
 
+    def _weight_models(self) -> list:
+        models = [self._executor.model_runner.model]
+        draft_runner = self._executor.draft_model_runner
+        if draft_runner is not None:
+            models.append(draft_runner.model)
+        return models
+
     def _peer_weight_controllers(self) -> list:
         from tokenspeed.runtime.layers.moe.peer_weights import (
             peer_weights_controller_for,
         )
 
-        models = [self._executor.model_runner.model]
-        draft_runner = self._executor.draft_model_runner
-        if draft_runner is not None:
-            models.append(draft_runner.model)
         controllers = []
-        for model in models:
+        for model in self._weight_models():
             controller = peer_weights_controller_for(model)
             if controller is not None:
                 controllers.append(controller)
         return controllers
 
+    def _external_weight_controllers(self) -> list:
+        from tokenspeed.runtime.layers.moe.expert import MoELayer
+
+        controllers = self._peer_weight_controllers()
+        for model in self._weight_models():
+            for layer in model.modules():
+                if isinstance(layer, MoELayer) and layer.weight_storage is not None:
+                    controllers.append(layer.weight_storage)
+        return controllers
+
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
         self.synchronize()
-        controllers = self._peer_weight_controllers()
+        controllers = self._external_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
         )
@@ -1112,7 +1125,7 @@ class DeviceHandle:
 
     def resume_weights(self, adapter) -> None:
         """Remap storage and restore constants; discarded parameters stay invalid."""
-        controllers = self._peer_weight_controllers()
+        controllers = self._external_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
         )
@@ -2074,6 +2087,7 @@ def build_device_side(
         prepare_word_max,
         reserve_quantized_allreduce,
     )
+    from tokenspeed.runtime.distributed.utils import in_kernel_wait_timeout_ns
     from tokenspeed.runtime.engine.scheduler_utils import log_gpu_memory_summary
     from tokenspeed.runtime.execution.distributed_initializer import (
         DistributedConfig,
@@ -2098,6 +2112,7 @@ def build_device_side(
     from tokenspeed.runtime.layers.attention.dcp.comm import (
         gather_group_value_weight,
         prepare_decode_exchange,
+        reserve_decode_exchange,
         takes_group_value_weight,
     )
     from tokenspeed.runtime.layers.attention.registry import (
@@ -2140,15 +2155,38 @@ def build_device_side(
         quantized_allreduce_widths.add(model_config.hidden_size)
         if draft_model_config is not None:
             quantized_allreduce_widths.add(draft_model_config.hidden_size)
+    # The KVP decode's DSA attentions (target and draft), and the most bytes
+    # one of their exchanges lends per rank.
+    kvp_group = tuple(server_args.mapping.attn.kvp_group)
+    dsa_attentions = (
+        [
+            module
+            for runner in (target, draft)
+            if runner is not None
+            for module in runner.model.modules()
+            if isinstance(module, GlmDsaSparseAttentionMixin)
+        ]
+        if server_args.mapping.attn.has_kvp
+        else []
+    )
+    kvp_pull_bytes = max(
+        (
+            attention.kvp_decode_exchange_bytes(max_batch_size * decode_input_tokens)
+            for attention in dsa_attentions
+        ),
+        default=0,
+    )
     with startup_phase("communication.prepare"):
-        # The quantized fused all-reduce's mailboxes join the Iris heap,
-        # which the preparations below create.
+        # The quantized fused all-reduce's mailboxes and the KVP decode's
+        # lent exchange join the Iris heap, which the preparations below create.
         for hidden_size in sorted(quantized_allreduce_widths):
             reserve_quantized_allreduce(
                 server_args.mapping.attn.tp_group,
                 hidden_size,
                 max_forward_tokens,
             )
+        if server_args.mapping.attn.has_kvp:
+            reserve_decode_exchange(kvp_group, pull_bytes=kvp_pull_bytes)
         target.prepare_communication_runtime(max_forward_tokens)
         if draft is not None:
             draft.prepare_communication_runtime(max_forward_tokens)
@@ -2165,13 +2203,6 @@ def build_device_side(
             torch.device(server_args.device, gpu_id),
         )
         if server_args.mapping.attn.has_kvp:
-            dsa_attentions = [
-                module
-                for runner in (target, draft)
-                if runner is not None
-                for module in runner.model.modules()
-                if isinstance(module, GlmDsaSparseAttentionMixin)
-            ]
             value_attentions = []
             for attention in dsa_attentions:
                 weight = attention.owned_decode_value_weight()
@@ -2180,7 +2211,6 @@ def build_device_side(
             value_heads = {
                 attention.num_local_heads for attention, _ in value_attentions
             }
-            kvp_group = tuple(server_args.mapping.attn.kvp_group)
             prepare_decode_exchange(
                 kvp_group,
                 (
@@ -2192,6 +2222,7 @@ def build_device_side(
                 decode_rows=max_batch_size * decode_input_tokens,
                 # The DSA attentions' owned decode top-k gathers float words.
                 float_words=bool(dsa_attentions),
+                pull_bytes=kvp_pull_bytes,
             )
             if takes_group_value_weight(kvp_group):
                 for attention, weight in value_attentions:
@@ -2235,19 +2266,13 @@ def build_device_side(
                 ),
                 decode_input_tokens,
             )
-            timeout_s = (
-                server_args.distributed_timeout_seconds
-                if server_args.distributed_timeout_seconds is not None
-                else DistributedConfig.distributed_timeout_seconds
-            )
             pack_bytes = 4 * words
             # The capacity is a whole number of 16-byte LL units.
             cap_bytes = -(-pack_bytes // 16) * 16
             one_hop = prepare_broadcast(
                 server_args.mapping.attn.tp_group,
                 cap_bytes,
-                # In-kernel waits end before the process groups' timeout.
-                int((timeout_s - 30 if timeout_s >= 90 else timeout_s / 2) * 1e9),
+                in_kernel_wait_timeout_ns(server_args.distributed_timeout_seconds),
                 backend=None,
             )
             if global_rank == server_args.mapping.attn.tp_group[0]:
