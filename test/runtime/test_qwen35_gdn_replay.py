@@ -597,6 +597,14 @@ def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
     assert backend._tree_node_states.shape[:2] == (BATCH, node_states)
 
 
+def _root_verify_decodes(backend):
+    """A one-row verify as served with W=0 rounds (the executor's
+    ``set_root_verify_decode``): the plain decode step writes the live state
+    pages and the commit has nothing left to write."""
+    backend.set_root_verify_decode(True)
+    assert backend._decodes_root_verify(1)
+
+
 def _verify_one_request(backend, pool, inputs, rows):
     """Verify the first ``rows`` nodes of request 0's window (four committed
     tokens ahead of a window of the backend's draft tokens)."""
@@ -611,6 +619,8 @@ def _verify_one_request(backend, pool, inputs, rows):
             "linear_attention": torch.tensor([[1, 5]], dtype=torch.int32, device=DEVICE)
         },
     )
+    if rows != backend.speculative_num_draft_tokens:
+        backend.set_verify_query_width(rows)
     return backend.forward_decode(
         None,
         None,
@@ -641,7 +651,8 @@ def _verify_one_request(backend, pool, inputs, rows):
 @pytest.mark.parametrize("replay", [False, True])
 def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
     """One request verifying the first ``rows`` nodes of a 32-node tree (the
-    EAGLE-Harness verify width buckets; one row: a W=0 round's root) outputs those rows of the full
+    EAGLE-Harness verify width buckets; one row: a W=0 round's root, on the
+    plain decode step as served) outputs those rows of the full
     verify and commits the same accepted path: the nodes come in tree order,
     so none of the first ``rows`` reads a later one."""
     nodes = 32
@@ -661,6 +672,8 @@ def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
         )
         backend.bind_tree_verify(tree)
         backend.preallocate_verify_workspace(BATCH, nodes)
+        if width == 1:
+            _root_verify_decodes(backend)
         outputs.append(_verify_one_request(backend, pool, inputs, width)[:, :rows])
         # The accepted path never leaves the verified rows.
         accept = [n for n in (0, 1, 3, 7) if n < rows]
@@ -770,6 +783,8 @@ def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(
         )
         backend.bind_tree_verify(tree)
         backend.preallocate_verify_workspace(BATCH, nodes)
+        if width == 1:
+            _root_verify_decodes(backend)
         out = _verify_requests(backend, pool, inputs, width, nodes)
         outputs.append(out.reshape(BATCH, width, -1)[:, :rows])
         # The accepted paths never leave the verified rows.
