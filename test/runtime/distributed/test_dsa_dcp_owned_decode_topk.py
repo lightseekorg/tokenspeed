@@ -295,6 +295,7 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge, logits_dtype):
                 causal,
                 placement=placement,
                 page_size=_PAGE,
+                query_group_size=_Q_LEN,
                 logits_dtype=logits_dtype,
             )
 

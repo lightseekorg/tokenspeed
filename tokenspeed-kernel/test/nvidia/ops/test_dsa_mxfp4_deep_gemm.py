@@ -269,7 +269,7 @@ def test_prefill_scores(captured_logits, heads):
 
 
 @pytest.mark.parametrize("heads", [32, 64])
-@pytest.mark.parametrize("group", [1, 4])
+@pytest.mark.parametrize("group", [1, 4, 6, 8])
 def test_index_candidates_select_owned_top_scores(heads, group):
     torch.manual_seed(2)
     pages, columns, topk = 96, 66, 1024
@@ -282,20 +282,25 @@ def test_index_candidates_select_owned_top_scores(heads, group):
         [torch.randperm(pages - 1, device="cuda")[:columns] + 1 for _ in range(4)]
     ).to(torch.int32)
     table[:, 1::2] = -1
+    table[1] = -1
     # ``group`` verify rows per request, each with its own causal length.
-    requests = torch.arange(4, device="cuda", dtype=torch.int32).repeat_interleave(
-        group
-    )
+    requests = torch.tensor(
+        [0, 1, 2, 3, -1], device="cuda", dtype=torch.int32
+    ).repeat_interleave(group)
     causal_lens = torch.tensor(
-        [n - (group - 1) + i for n in (3000, 777, 4100, 64) for i in range(group)],
+        [n - (group - 1) + i for n in (3000, 777, 4100, 64, 40) for i in range(group)],
         device="cuda",
         dtype=torch.int32,
     )
-    q, q_scales, values = _mxfp4_query(4 * group, heads)
-    weights = torch.rand(4 * group, heads, device="cuda")
+    q, q_scales, values = _mxfp4_query(5 * group, heads)
+    weights = torch.rand(5 * group, heads, device="cuda")
     inputs = (q, weights, plane, table, requests, causal_lens)
     planned = dsa_ops.plan_dsa_index_candidates(
-        *inputs, page_size=_PAGE, index_k_format="mxfp4", logits_dtype=torch.float32
+        *inputs,
+        page_size=_PAGE,
+        index_k_format="mxfp4",
+        logits_dtype=torch.float32,
+        query_group_size=group,
     )
     assert planned.kernel == "deep_gemm_dsa_index_candidates_mxfp4"
     offsets, scores = dsa_ops.dsa_index_candidates(
@@ -312,9 +317,13 @@ def test_index_candidates_select_owned_top_scores(heads, group):
         index_k_format="mxfp4",
         logits_dtype=torch.float32,
     )
-    for row in range(4 * group):
+    for row in range(5 * group):
         visible = torch.arange(int(causal_lens[row]), device="cuda")
-        page = table[int(requests[row])].long()[visible // _PAGE]
+        page = (
+            table[int(requests[row])].long()[visible // _PAGE]
+            if requests[row] >= 0
+            else torch.full_like(visible, -1)
+        )
         owned = visible[page >= 0]
         slots = page[page >= 0] * _PAGE + owned % _PAGE
         want = _reference(values[row : row + 1], weights[row : row + 1], keys[slots])[0]
@@ -325,13 +334,108 @@ def test_index_candidates_select_owned_top_scores(heads, group):
         # Every candidate is an owned, visible position carrying its score...
         where = torch.searchsorted(owned, chosen[valid])
         assert torch.equal(owned[where.clamp(max=owned.numel() - 1)], chosen[valid])
-        _assert_scores(scores[row][valid], want[where])
+        if valid.any():
+            _assert_scores(scores[row][valid], want[where])
         # ...and no position left out scores above the candidates.
         left_out = torch.ones_like(want, dtype=torch.bool)
         left_out[where] = False
         if left_out.any():
             tol = 1e-5 * want.abs().max().item() + 1e-6
             assert want[left_out].max() <= scores[row][valid].min() + tol
+
+
+def test_grouped_candidate_plan_replays_causal_page_boundaries():
+    """Grouped page tables retain new owned pages and per-query causal bounds."""
+    torch.manual_seed(31)
+    group, heads, topk = 6, 64, 1024
+    plane, _ = _mxfp4_plane(
+        torch.randn(96 * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16)
+    )
+    table = torch.arange(1, 67, device="cuda", dtype=torch.int32).repeat(3, 1)
+    table[:, 1::2] = -1
+    table[1] = -1
+    requests = torch.tensor(
+        [0, 1, 2, -1], device="cuda", dtype=torch.int32
+    ).repeat_interleave(group)
+    lengths = torch.empty(requests.numel(), dtype=torch.int32, device="cuda")
+    q, scales, _ = _mxfp4_query(requests.numel(), heads)
+    weights = torch.rand(requests.numel(), heads, device="cuda", dtype=torch.bfloat16)
+
+    def select(first, last, pages, width):
+        return dsa_ops.dsa_index_candidates(
+            q[first:last],
+            weights[first:last],
+            plane,
+            table,
+            requests[first:last],
+            lengths[first:last],
+            logits_dtype=torch.bfloat16,
+            page_size=_PAGE,
+            topk=topk,
+            softmax_scale=_SCALE,
+            initial_tokens=0,
+            local_tokens=0,
+            solution="deep_gemm",
+            pages=pages,
+            q_scales=scales[first:last],
+            query_group_size=width,
+            index_k_format="mxfp4",
+        )
+
+    def run():
+        pages = dsa_ops.plan_dsa_index_candidates(
+            q,
+            weights,
+            plane,
+            table,
+            requests,
+            lengths,
+            query_group_size=group,
+            logits_dtype=torch.bfloat16,
+            page_size=_PAGE,
+            solution="deep_gemm",
+            index_k_format="mxfp4",
+        )
+        full = select(0, requests.numel(), pages.rows(0, requests.numel()), group)
+        partial = select(
+            1, requests.numel() - 1, pages.rows(1, requests.numel() - 1), 1
+        )
+        return full, partial
+
+    def set_lengths(ends):
+        lengths.copy_(
+            torch.tensor(
+                [
+                    max(0, end - group + 1 + offset)
+                    for end in ends
+                    for offset in range(group)
+                ],
+                device="cuda",
+                dtype=torch.int32,
+            )
+        )
+
+    set_lengths([4100, 4097, 65, 0])
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        full, partial = run()
+    for ends in ([4100, 4097, 65, 0], [4097, 65, 129, 7], [65, 0, 4101, 0]):
+        set_lengths(ends)
+        graph.replay()
+        for first, last, actual in (
+            (0, requests.numel(), full),
+            (1, requests.numel() - 1, partial),
+        ):
+            reference = select(first, last, None, 1)
+            # BF16 scores can tie; either selection may choose any tied positions.
+            assert torch.equal(
+                actual[1].sort(dim=1).values, reference[1].sort(dim=1).values
+            )
+            live = actual[0] >= 0
+            assert torch.all(
+                actual[0][live] < lengths[first:last, None].expand_as(actual[0])[live]
+            )
 
 
 @pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])

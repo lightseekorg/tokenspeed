@@ -29,7 +29,9 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 
-@triton.jit(do_not_specialize=["ROWS", "COLS", "STRIDE", "OUT_COLS"])
+@triton.jit(
+    do_not_specialize=["ROWS", "COLS", "STRIDE", "OUT_COLS", "QUERY_GROUP_SIZE"]
+)
 def _compact_bounded(
     Table,
     Requests,
@@ -43,6 +45,7 @@ def _compact_bounded(
     COLS,
     STRIDE,
     OUT_COLS,
+    QUERY_GROUP_SIZE,
     PAGE: tl.constexpr,
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -53,11 +56,14 @@ def _compact_bounded(
     row = tl.program_id(0).to(tl.int64)
     req = tl.load(Requests + row)
     length = tl.load(Causal + row)
-    # Columns from ceil(length / PAGE) on start at or past the causal length.
-    end = tl.minimum(COLS, (tl.maximum(length, 0) + PAGE - 1) // PAGE)
+    # Share the last query's pages, but count only this query's visible tokens.
+    last = (row // QUERY_GROUP_SIZE + 1) * QUERY_GROUP_SIZE - 1
+    page_length = tl.maximum(tl.load(Causal + last), 0)
+    end = tl.minimum(COLS, page_length // PAGE + (page_length % PAGE != 0))
     end = tl.where((req >= 0) & (req < ROWS), end, 0)
     table = Table + req.to(tl.int64) * STRIDE
     found = 0
+    visible_pages = 0
     tokens = 0
     for start in range(0, end, BLOCK):
         col = start + tl.arange(0, BLOCK)
@@ -67,15 +73,14 @@ def _compact_bounded(
         stored = valid & (index < OUT_COLS)
         tl.store(Pages + row * OUT_COLS + index, page, mask=stored)
         tl.store(Positions + row * OUT_COLS + index, col, mask=stored)
-        # A column holds at most PAGE tokens, so int32 keeps the sum's type whatever Causal's dtype.
-        tokens += tl.sum(
-            tl.where(stored, tl.minimum(PAGE, length - col * PAGE).to(tl.int32), 0),
-            axis=0,
-        )
+        visible = tl.maximum(0, tl.minimum(PAGE, length - col * PAGE))
+        tokens += tl.sum(tl.where(stored, visible.to(tl.int32), 0), axis=0)
+        if Overflow is not None:
+            visible_pages += tl.sum((valid & (visible > 0)).to(tl.int32), axis=0)
         found += tl.sum(valid.to(tl.int32), axis=0)
     tl.store(Lengths + row, tokens)
     if Overflow is not None:
-        tl.store(Overflow + row, tl.maximum(found - OUT_COLS, 0))
+        tl.store(Overflow + row, tl.maximum(visible_pages - OUT_COLS, 0))
 
 
 @triton.jit
@@ -194,6 +199,7 @@ def _launch_compact_bounded(
     positions: torch.Tensor,
     lengths: torch.Tensor,
     overflow: torch.Tensor | None,
+    query_group_size: int,
 ) -> None:
     """Compact each row's pages into ``pages`` / ``positions`` (``[rows,
     columns]``, zero-filled by the caller), at most ``columns`` per row."""
@@ -210,6 +216,7 @@ def _launch_compact_bounded(
         table.shape[1],
         table.stride(0),
         pages.shape[1],
+        query_group_size,
         page_size,
         _COMPACT_BLOCK,
         ENABLE_PDL=enable_pdl,
@@ -223,23 +230,26 @@ def compact_index_pages(
     causal_lens: torch.Tensor,
     page_size: int,
     *,
+    query_group_size: int,
     columns: int | None = None,
     overflow: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return compact physical pages, logical page positions and local lengths.
 
-    Inputs use one request ID and causal length per query. Table entries <= 0
-    are absent pages. Outputs have fixed shapes for CUDA graph replay; lengths
-    exclude invalid requests, empty shards and the unused portion of a tail.
+    Consecutive groups of ``query_group_size`` rows belong to one request in
+    causal order. Each row lists the last query's pages but retains its own
+    visible length. Table entries <= 0 are absent pages. Outputs have fixed
+    shapes for CUDA graph replay.
 
     With ``columns`` the outputs are ``[rows, columns]`` instead of the
     table's width: a row keeps its first ``columns`` pages, its length counts
     only their tokens, and ``overflow`` (an optional ``[rows]`` int32 output)
     receives the number of pages it left out, zero when they all fit. Without
     ``columns`` (decode's static width) the outputs keep the table's width.
-    Either way a row reads only the table columns its causal length reaches,
-    and one binary serves every table and output width.
+    One binary serves every table and output width.
     """
+    if query_group_size < 1 or requests.numel() % query_group_size:
+        raise ValueError("compact index pages require complete positive query groups")
     if columns is None:
         if overflow is not None:
             raise ValueError("only pages compacted to columns can overflow")
@@ -265,6 +275,7 @@ def compact_index_pages(
         positions,
         lengths,
         overflow,
+        query_group_size,
     )
     return pages, positions, lengths
 

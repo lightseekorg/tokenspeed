@@ -360,6 +360,7 @@ def build_dcp_index_metadata(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    query_group_size: int | None,
     logits_dtype: torch.dtype,
     placement: CachePlacement,
     page_size: int,
@@ -370,6 +371,7 @@ def build_dcp_index_metadata(
 
     ``q``, ``weights`` and ``index_k_cache`` select the candidate leaf the
     pages are planned for; any indexer layer's tensors serve every layer.
+    ``query_group_size`` is the decode verify width, or None for prefill.
 
     ``columns`` (a prefill's) bounds the pages any row owns on any rank
     (``placement.max_owned_index_pages``) and plans the pages that wide, so
@@ -404,6 +406,7 @@ def build_dcp_index_metadata(
             query_requests,
             causal_lens,
             page_size=page_size,
+            query_group_size=query_group_size,
             columns=columns,
             index_k_format=index_k_format,
             logits_dtype=logits_dtype,
@@ -472,8 +475,8 @@ def select_dsa_topk(
     ``q_scales`` is the FP32 ``[rows, index_heads]`` scale of FP8 E4M3
     queries, or the int32 UE8M0 scale words of mxfp4 (uint8) ones, its rows
     aligned with ``q``'s and sliced to each tile like them; None for BF16
-    queries. With ``q_scales``, ``query_group_size``
-    consecutive rows are one request's verify window and share key tiles,
+    queries. ``query_group_size`` consecutive rows form one request's verify
+    window and share key tiles,
     each row keeping its own causal length. A tile whose first or end row is
     not a multiple of it scores its rows in groups of one.
     ``index_k_format`` names the plane's format where its dtype does not
@@ -619,6 +622,7 @@ def _tile_pages(
         metadata.query_requests[start:end],
         metadata.causal_lens[start:end],
         page_size=page_size,
+        query_group_size=None,
         columns=metadata.columns,
         index_k_format=metadata.index_k_format,
         logits_dtype=metadata.logits_dtype,

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Callable
 
 import torch
@@ -1410,9 +1411,9 @@ def dsa_prefill_dcp_records(
 class DSAIndexCandidatePages:
     """Compact owned Index-K pages planned for one ``dsa_index_candidates`` leaf.
 
-    Row ``i`` lists the physical pages its causal window owns locally
-    (``pages``), their logical page columns (``positions``) and its local
-    visible token count (``lengths``, ``[rows, 1]``), as
+    Rows in each verify group list the last query's local physical pages
+    (``pages``) and logical page columns (``positions``). Each row retains its
+    own visible token count (``lengths``, ``[rows, 1]``), as
     ``compact_index_pages`` lays them out. ``kernel`` names the leaf the pages
     were planned for; the facade refuses them for any other selection.
 
@@ -1422,21 +1423,47 @@ class DSAIndexCandidatePages:
     left out, zero for a row that fits. A row that overflows keeps its first
     pages and a length that counts only them, so scoring never leaves the
     row, but it scores less than its window.
+
+    Only complete decode batches carry a reusable scoring schedule. Build it
+    on first use because the fused decode scorer consumes the pages directly.
     """
 
     kernel: str
     pages: torch.Tensor
     positions: torch.Tensor
     lengths: torch.Tensor
+    query_group_size: int
     overflow: torch.Tensor | None = None
+    decode_page_size: int | None = None
+
+    @cached_property
+    def scoring_lengths(self) -> torch.Tensor:
+        """Nonempty scheduler rows. Selection still uses the true lengths."""
+        return self.lengths.clamp_min(1)
+
+    @cached_property
+    def scoring_plan(self) -> object | None:
+        """The selected scorer's schedule for all layers of this forward."""
+        if self.decode_page_size is None:
+            return None
+        spec = KernelRegistry.get().get_by_name(self.kernel)
+        return dsa_plan(
+            page_size=self.decode_page_size,
+            seq_lens_2d=self.scoring_lengths.view(-1, self.query_group_size),
+            solution=spec.solution,
+        )
 
     def rows(self, start: int, end: int) -> DSAIndexCandidatePages:
         """Views of rows ``[start, end)``, for a query tile of the planned rows."""
+        if start == 0 and end == self.pages.shape[0]:
+            return self
+        group = self.query_group_size
         return DSAIndexCandidatePages(
             self.kernel,
             self.pages[start:end],
             self.positions[start:end],
             self.lengths[start:end],
+            group if start % group == 0 and end % group == 0 else 1,
             None if self.overflow is None else self.overflow[start:end],
         )
 
@@ -1540,6 +1567,7 @@ def plan_dsa_index_candidates(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    query_group_size: int | None,
     logits_dtype: torch.dtype,
     page_size: int,
     solution: str | None = None,
@@ -1553,7 +1581,10 @@ def plan_dsa_index_candidates(
     traits, so any layer's tensors of the same geometry plan for every layer.
     Returns ``None`` when that leaf does not declare
     ``INDEX_CANDIDATE_PAGES_FEATURE`` (it compacts per call) or there are no
-    rows. The pages are fixed-shape device tensors derived from
+    rows. ``query_group_size`` describes consecutive verify rows of each
+    request and enables reuse of the scoring schedule across layers.
+    ``None`` describes arbitrary prefill rows planned per tile.
+    The pages are fixed-shape device tensors derived from
     ``local_page_table`` and ``causal_lens``, so a captured plan refreshes
     them from those buffers on replay.
 
@@ -1584,26 +1615,32 @@ def plan_dsa_index_candidates(
     )
     if not _declares_index_candidate_pages(kernel):
         return None
-    if columns is None:
-        pages, positions, lengths = compact_index_pages(
-            local_page_table,
-            query_requests.contiguous(),
-            causal_lens.contiguous(),
-            page_size,
+    group = 1 if query_group_size is None else query_group_size
+    overflow = (
+        None
+        if columns is None
+        else torch.empty(
+            (q.shape[0],), device=local_page_table.device, dtype=torch.int32
         )
-        return DSAIndexCandidatePages(kernel.name, pages, positions, lengths)
-    overflow = torch.empty(
-        (q.shape[0],), device=local_page_table.device, dtype=torch.int32
     )
     pages, positions, lengths = compact_index_pages(
         local_page_table,
         query_requests.contiguous(),
         causal_lens.contiguous(),
         page_size,
+        query_group_size=group,
         columns=columns,
         overflow=overflow,
     )
-    return DSAIndexCandidatePages(kernel.name, pages, positions, lengths, overflow)
+    return DSAIndexCandidatePages(
+        kernel.name,
+        pages,
+        positions,
+        lengths,
+        group,
+        overflow,
+        decode_page_size=page_size if query_group_size is not None else None,
+    )
 
 
 def _check_index_candidate_pages(
@@ -1676,6 +1713,7 @@ def dsa_index_candidates(
     ``pages`` are this tile's rows of a :func:`plan_dsa_index_candidates`
     result for the same table, requests and causal lengths, at the table's
     width or planned narrower (its ``columns``).
+    ``query_group_size`` consecutive rows belong to one request in causal order.
     ``scores_out`` (FP32 or the logits dtype, ``[rows, topk]`` with contiguous
     rows) receives the scores, -inf for every invalid (-1) offset and NaN
     score. The offsets then come back as their own contiguous matrix.
@@ -1720,6 +1758,10 @@ def dsa_index_candidates(
         _check_index_candidate_pages(
             pages, rows=q.shape[0], columns=local_page_table.shape[1]
         )
+        if pages.query_group_size != query_group_size:
+            raise ValueError(
+                "candidate pages were planned for another query group size"
+            )
     if not q.shape[0]:
         return (
             torch.empty((0, topk), device=q.device, dtype=torch.int32),
@@ -1739,11 +1781,6 @@ def dsa_index_candidates(
         index_k_format=index_k_format,
     )
     pages_kwargs = _index_candidate_pages_kwargs(kernel, pages)
-    query_kwargs = (
-        {"q_scales": q_scales, "query_group_size": query_group_size}
-        if q_scales is not None
-        else {}
-    )
     spec = KernelRegistry.get().get_by_name(kernel.name)
     writes_scores = (
         scores_out is not None
@@ -1767,7 +1804,8 @@ def dsa_index_candidates(
             local_tokens=local_tokens,
             **pages_kwargs,
             logits_dtype=logits_dtype,
-            **query_kwargs,
+            query_group_size=query_group_size,
+            **({"q_scales": q_scales} if q_scales is not None else {}),
             **({"scores_out": scores_out} if writes_scores else {}),
             **_index_k_format_kwargs(index_k_format),
         )

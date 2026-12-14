@@ -153,9 +153,11 @@ best-effort basis only, and decode graphs need a static width. That width
 still costs more than the DeepGEMM logits allocation. `compact_index_pages`
 zero-fills `[rows, columns]` int32 pages and positions, which the scorer and
 the gather then read, and runs one program per row that walks the table
-1,024 columns at a time up to the row's causal length, so a 6,000-token row
-reads 94 columns of the 16,386-column 1M decode table. DCP decode plans them
-once per forward.
+1,024 columns at a time. During DCP verification, each request's queries use
+the last query's compact page list so DeepGEMM can reuse key tiles. Each query
+retains its own visible length, including when the group crosses a page boundary.
+Full decode batches share the DeepGEMM scoring plan across layers of the
+forward. Partial tiles and prefill rows build their own schedules.
 
 A prefill runs eagerly, so it can plan narrower pages instead:
 `plan_dsa_index_candidates(columns=)` compacts each row into its first
