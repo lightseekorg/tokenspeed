@@ -58,11 +58,15 @@ def _mixed_store(executor):
             attn_kind=ts.AttnKind.State,
         ),
     ]
-    executor.huffman.configure_scheduler(cfg)
+    cfg.num_host_pages = executor.num_host_pages
+    cfg.host_group_packing = list(executor.host_group_packing)
+    if executor.huffman is not None:
+        executor.huffman.configure_scheduler(cfg)
     cfg.debug_force_retraction_interval = 1
     cfg.debug_force_retraction_max_per_request = 1
     scheduler = ts.Scheduler(cfg)
-    executor.huffman.bind(scheduler.host_tails)
+    if executor.huffman is not None:
+        executor.huffman.bind(scheduler.host_tails)
     request = ts.RequestSpec()
     request.request_id = "a"
     request.tokens = list(range(95))
@@ -85,7 +89,7 @@ def _advance(scheduler, event):
     scheduler.advance(batch)
 
 
-def _exercise():
+def _exercise(*, compressed_prefix: bool):
     from tokenspeed_engine import scheduler as ts
 
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
@@ -184,7 +188,9 @@ def _exercise():
         pool,
         draft_pool=draft_pool,
         l2_tier=True,
-        host_ratio=1.25,
+        # Two raw parents impose the same image split as four Huffman tails:
+        # two KV blocks in L2, the remaining KV and two state blocks in snapshots.
+        host_ratio=1.25 if compressed_prefix else 0.5,
         host_size_gb=0,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
@@ -203,31 +209,36 @@ def _exercise():
         nprocs_per_node=1,
         world_cpu_group=None,
         cache_observation_capacity=32,
-        huffman_config=HuffmanConfig(
-            group_id="kv",
-            parts=2,
-            slot_bytes=2560,
-            alignment=128,
-            tail_count=4,
-            channels=64,
-            tokens_per_page=16,
-            calibration=OnlineCalibration(groups_per_kind=1, target_pages=2),
-            chunk_blocks=1,
-            layers_per_chunk=1,
+        huffman_config=(
+            HuffmanConfig(
+                group_id="kv",
+                parts=2,
+                slot_bytes=2560,
+                alignment=128,
+                tail_count=4,
+                channels=64,
+                tokens_per_page=16,
+                calibration=OnlineCalibration(groups_per_kind=1, target_pages=2),
+                chunk_blocks=1,
+                layers_per_chunk=1,
+            )
+            if compressed_prefix
+            else None
         ),
     )
-    assert executor.num_host_pages == 5
-    assert executor.host_group_packing == (3, 1)
+    assert executor.num_host_pages == (5 if compressed_prefix else 3)
+    assert executor.host_group_packing == ((3, 1) if compressed_prefix else (2, 1))
     assert executor.snapshot_storage.group_packing == (2, 1)
     scheduler, plan = _mixed_store(executor)
-    tails = scheduler.host_tails
     [store] = [op for op in plan.cache if isinstance(op, ts.Cache.WriteBackOp)]
     [snapshot] = [op for op in plan.cache if isinstance(op, ts.Cache.SnapshotOp)]
-    compressed, raw = store.src_pages[0]
-    source[compressed, :4096].fill_(8)
-    source[compressed, 4096:].fill_(17)
-    source[raw] = torch.arange(256, dtype=torch.uint8).repeat(32)
-    source[snapshot.src_pages[0][0]].fill_(42)
+    assert list(store.group_ids[0]) == [0, 0]
+    assert sorted(snapshot.group_ids[0]) == [0, 1, 1]
+    first, second = store.src_pages[0]
+    source.fill_(42)
+    source[first, :4096].fill_(8)
+    source[first, 4096:].fill_(17)
+    source[second] = torch.arange(256, dtype=torch.uint8).repeat(32)
     kv.copy_(source)
     expected = {
         (tier, group, host): (source, state)[group][dev]
@@ -260,12 +271,15 @@ def _exercise():
     main.synchronize()
     acks = executor.poll_results()
     assert len(acks) == 2
-    assert tails.available == 0
-    with pytest.raises(RuntimeError, match="not ready"):
-        tails.read_ids(store.dst_pages[0])
+    if compressed_prefix:
+        tails = scheduler.host_tails
+        assert tails.available == 0
+        with pytest.raises(RuntimeError, match="not ready"):
+            tails.read_ids(store.dst_pages[0])
     for event in acks:
         _advance(scheduler, event)
-    assert tails.available == 2
+    if compressed_prefix:
+        assert tails.available == 2
     assert not executor.poll_results()
 
     def load_prefix(op_id):
@@ -277,10 +291,10 @@ def _exercise():
         kv.fill_(99)
         executor.submit_load_backs([load], prerequisite_stream=main)
         pool.tracker.wait_for_layer(0)
-        assert torch.equal(kv[1, :4096].cpu(), source[compressed, :4096])
+        assert torch.equal(kv[1, :4096].cpu(), source[first, :4096])
         draft_pool.tracker.wait_for_layer(0)
-        assert torch.equal(kv[1].cpu(), source[compressed])
-        assert torch.equal(kv[2].cpu(), source[raw])
+        assert torch.equal(kv[1].cpu(), source[first])
+        assert torch.equal(kv[2].cpu(), source[second])
         pool.tracker.wait_for_all_layers()
         executor.load_stream.synchronize()
         [ack] = executor.poll_results()
@@ -325,11 +339,14 @@ def _exercise():
     assert scheduler.retracted_size() == 0
     done.request_id = "a"
     _advance(scheduler, done)
-    assert scheduler.clear_cache() and tails.available == 4
+    assert scheduler.clear_cache()
+    if compressed_prefix:
+        assert tails.available == 4
     events, _ = executor.poll_cache_observations()
     hits = [row for row in events if row["kind"] == "prefix_load"]
     assert len(hits) == 3
-    assert all(row["h2d_batch_timing"]["backend"] == "huffman" for row in hits)
+    expected_backend = "huffman" if compressed_prefix else "triton"
+    assert all(row["h2d_batch_timing"]["backend"] == expected_backend for row in hits)
     executor.shutdown()
 
 
@@ -337,12 +354,15 @@ def _exercise():
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="memory saver subprocess requires CUDA preload hooks",
 )
-def test_mixed_prefix_release_and_resume():
+@pytest.mark.parametrize("storage", ["raw", "huffman"])
+def test_mixed_prefix_release_and_resume(storage):
     import torch_memory_saver
 
     with torch_memory_saver.configure_subprocess():
-        subprocess.run([sys.executable, str(Path(__file__).resolve())], check=True)
+        subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), storage], check=True
+        )
 
 
 if __name__ == "__main__":
-    _exercise()
+    _exercise(compressed_prefix=sys.argv[1] == "huffman")

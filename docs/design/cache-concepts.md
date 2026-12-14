@@ -1144,6 +1144,14 @@ group packs as many fixed-size slots as fit. Other groups retain their raw
 geometry. Only advertise the reduced parent count. Snapshot storage is
 separate and keeps its raw packing, even for the same group.
 
+`HostCacheExecutor` selects a `PrefixTransfer` once at startup. `RawPrefix`
+and `HuffmanPrefix` use the same stream ordering, consumer trackers, failure
+retirement and ACK queue. A prepared load supplies its resolved transport
+and either ready flags or a submission that records per-consumer events.
+An image restore uses neither, waiting for one ACK across both tiers.
+A write can attach feedback to its fence. The executor runs it once before
+acknowledging any operation in that batch.
+
 A single-rank `HostCacheExecutor` can take a `HuffmanConfig` for one
 kernel-backed L2 group. It advertises only prefix parents and translates
 their block IDs with the new packing. The snapshot pool and its translation
@@ -1162,11 +1170,9 @@ Loads use only committed IDs. Ordinary fields run first on the same
 stream, then KV publishes in consumer order, including consumers with
 no KV fields. The caller holds all sources through load completion.
 The executor warms an unassigned block before serving without training the
-codebook on it. Ordered writes use the same source fence and completion
-queue as raw copies. An ordinary load signals target and draft layer events
-after the last scatter for each consumer. An image restore uses the same
-decoder without publishing layer events. One completion covers L2, raw
-snapshot rows and slot state. Compression is opt-in at executor construction.
+codebook on it. A prefix hit signals target and draft events after the last
+scatter for each consumer. An image restore uses the same decoder without
+publishing layer events.
 
 ### Retraction image: two Host tiers, one executor, one ownership translation
 

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -34,9 +35,9 @@ from tokenspeed.runtime.cache.host_storage import HostCacheStorage
 from tokenspeed.runtime.cache.l2.huffman import HuffmanTables
 from tokenspeed.runtime.cache.l2.huffman_pool import HuffmanPool, OnlineCalibration
 from tokenspeed.runtime.cache.l2.huffman_storage import HuffmanLayout
+from tokenspeed.runtime.cache.l2.prefix import PrefixLoad, PrefixWrite, TransferRows
 from tokenspeed.runtime.cache.transfer.lanes import (
     HostTransferLane,
-    build_transfer_geometry,
 )
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 from tokenspeed.runtime.utils import get_device_module
@@ -45,6 +46,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 if TYPE_CHECKING:
     from tokenspeed_engine._host import scheduler as native
     from tokenspeed_engine.scheduler import SchedulerConfig
+    from tokenspeed_kernel.ops.kvcache.host_transfer import HostTransferGeometry
 
 device_module = get_device_module()
 
@@ -65,13 +67,16 @@ class HuffmanConfig:
     layers_per_chunk: int
 
 
-@dataclass(frozen=True, slots=True)
-class PrefixWrite:
-    """The source reuse fence and unpublished overflow reservations of one D2H."""
-
-    finish: device_module.Event
-    blocks: np.ndarray
-    reservation: native.HostTailWrite
+def _group_rows(rows, num_groups: int) -> BlockTransferBatch:
+    """Bucket translated restore triples in the same order as columnar L2 loads."""
+    if isinstance(rows, BlockTransferBatch):
+        return rows
+    devices = [[] for _ in range(num_groups)]
+    hosts = [[] for _ in range(num_groups)]
+    for group, device, host in rows:
+        devices[group].append(device)
+        hosts[group].append(host)
+    return BlockTransferBatch.from_group_pairs(devices, hosts)
 
 
 class HuffmanPrefix:
@@ -82,12 +87,15 @@ class HuffmanPrefix:
     input dependencies, and wait for a write's fence before source reuse.
     """
 
+    requires_kernel = True
+
     def __init__(
         self,
         layout: CacheTransferLayout,
         storage: HostCacheStorage,
         *,
         config: HuffmanConfig,
+        geometry: HostTransferGeometry,
         memory_saver: TorchMemorySaverAdapter,
     ):
         group_index = storage.group_ids.index(config.group_id)
@@ -124,12 +132,8 @@ class HuffmanPrefix:
             host_tails=tails,
             memory_saver=memory_saver,
         )
-        self._writer = HostTransferLane(memory_saver)
         self._reader = HostTransferLane(memory_saver)
-        with memory_saver.named_region("cache_transfer"):
-            self.ordinary_geometry = build_transfer_geometry(
-                layout, storage, io_backend="kernel"
-            )
+        self._geometry = geometry
 
     def configure_scheduler(self, config: SchedulerConfig) -> None:
         """Advertise only usable L2 parents and preserve the raw snapshot layout."""
@@ -170,6 +174,7 @@ class HuffmanPrefix:
         """Warm the codec on the current stream while Host blocks are unassigned."""
         with self._saver.named_region("cache_transfer"):
             self._pool.warmup()
+        device_module.current_stream().synchronize()
 
     def _split(self, batch: BlockTransferBatch):
         # Check all local coordinates against the reduced prefix capacity
@@ -207,27 +212,30 @@ class HuffmanPrefix:
                 torch.from_numpy(ids).to(device, non_blocking=True),
             )
 
-    def _transfer(self, ordinary: BlockTransferBatch, stream, *, write: bool) -> None:
+    def _transfer(self, ordinary: BlockTransferBatch, stream, submit) -> None:
         if ordinary:
-            submit = self._writer.start_d2h if write else self._reader.start_h2d
             submit(
                 ordinary,
                 device_buffers=self._layout.buffers,
                 host_buffer=self._storage.host_buffer,
-                geometry=self.ordinary_geometry,
+                geometry=self._geometry,
                 stream=stream,
                 prerequisite_stream=None,
                 backend="triton",
             )
 
-    def write_back(self, batch: BlockTransferBatch, stream) -> PrefixWrite:
+    def write_back(
+        self, rows: TransferRows, lane: HostTransferLane, stream, *, prerequisite_stream
+    ) -> PrefixWrite:
         """Submit a granted write. A launch failure must not produce a store ACK."""
+        batch = _group_rows(rows, len(self._layout.groups))
         ordinary = self._split(batch)
         blocks = batch.host_groups[self.group_index].copy()
+        stream.wait_stream(prerequisite_stream)
         ticket = self.tails.begin_write(blocks.tolist())
         try:
             with device_module.stream(stream):
-                self._transfer(ordinary, stream, write=True)
+                self._transfer(ordinary, stream, lane.start_d2h)
                 if blocks.size:
                     pairs, ids = self._upload(
                         batch, np.asarray(ticket.ids, dtype=np.int32)
@@ -235,33 +243,49 @@ class HuffmanPrefix:
                     self._pool.write_back(pairs, ids)
                 finish = device_module.Event()
                 finish.record(stream)
-            return PrefixWrite(finish, blocks, ticket)
+            return PrefixWrite(finish, partial(self._report_spills, blocks, ticket))
         except BaseException:
             # Even a partial launch can still be reading Device sources.
             stream.synchronize()
             raise
 
-    def complete_write(self, write: PrefixWrite) -> None:
+    def _report_spills(
+        self, blocks: np.ndarray, reservation: native.HostTailWrite
+    ) -> None:
         """Report the spill mask once after the fence, before the scheduler ACK."""
-        parent, child = np.divmod(write.blocks - 1, self.capacity.packing)
+        parent, child = np.divmod(blocks - 1, self.capacity.packing)
         words = self._pool.host_slots.numpy()[parent, child, :, 0]
         if np.any(words < 0) or np.any(words > self.capacity.slot_bytes // 4):
             raise ValueError("invalid Host slot lengths")
-        self.tails.report(
-            write.reservation, (words == 0).astype(np.uint8).ravel().tolist()
-        )
+        self.tails.report(reservation, (words == 0).astype(np.uint8).ravel().tolist())
 
-    def load(
-        self, batch: BlockTransferBatch, stream, *, layer_ready: Callable[[int], None]
-    ):
-        """Restore all groups and return the event protecting the Host sources."""
+    def prepare_load(self, rows: TransferRows, load_index: int, stream) -> PrefixLoad:
+        # All chunks reuse stream-ordered scratch, independent of the tracker index.
+        def submit(events):
+            self._load(
+                rows, self._reader, stream, lambda index: events[index].record(stream)
+            )
+
+        return PrefixLoad("huffman", True, None, submit)
+
+    def restore(self, rows: TransferRows, lane: HostTransferLane, stream) -> None:
+        self._load(rows, lane, stream, lambda _: None)
+
+    def _load(
+        self,
+        rows: TransferRows,
+        lane: HostTransferLane,
+        stream,
+        layer_ready: Callable[[int], None],
+    ) -> None:
+        batch = _group_rows(rows, len(self._layout.groups))
         ordinary = self._split(batch)
         ids = np.asarray(
             self.tails.read_ids(batch.host_groups[self.group_index].tolist()),
             dtype=np.int32,
         )
         with device_module.stream(stream):
-            self._transfer(ordinary, stream, write=False)
+            self._transfer(ordinary, stream, lane.start_h2d)
             # The last consumer's event also fences whole-graph replay.
             # Even consumers without K/V must therefore publish in order.
             next_layer = 0
@@ -277,6 +301,3 @@ class HuffmanPrefix:
                 pairs, device_ids = self._upload(batch, ids)
                 self._pool.load(pairs, device_ids, layer_ready=publish_through)
             publish_through(len(self._layout.consumers) - 1)
-            finish = device_module.Event()
-            finish.record(stream)
-            return finish

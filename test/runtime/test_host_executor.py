@@ -333,7 +333,6 @@ class TestGroupAwareWireTest:
         executor = executor_module.HostCacheExecutor.__new__(
             executor_module.HostCacheExecutor
         )
-        executor.huffman = None
         executor._cache_observations = executor_module.CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor.attn_tp_rank = 0
@@ -364,10 +363,18 @@ class TestGroupAwareWireTest:
         workspace = MagicMock()
         workspace.load_block_transfers.return_value = (1, (0, 1))
         workspace.prepare_backend.return_value = SimpleNamespace(
+            backend="triton" if device_rows is not None else "dma",
             uses_device_tables=device_rows is not None,
             layer_ready=device_rows is not None,
         )
         executor._load_workspaces = (workspace,)
+        executor._prefix = executor_module.RawPrefix(
+            executor.layout,
+            executor.host_storage,
+            geometry=geometry,
+            backend=backend,
+            workspaces=executor._load_workspaces,
+        )
         return executor_module, executor, device, geometry, workspace
 
     def test_hybrid_state_access_waits_for_layer_load(self, subtests):
@@ -549,7 +556,6 @@ class TestGroupAwareWireTest:
         HostCacheExecutor = executor_module.HostCacheExecutor
         lanes_module = _lanes_module()
         executor = HostCacheExecutor.__new__(HostCacheExecutor)
-        executor.huffman = None
         executor._cache_observations = executor_module.CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor._ready_load_acks = []
@@ -585,6 +591,13 @@ class TestGroupAwareWireTest:
             device_rows=object(),
             layer_slices=((0, 2), (2, 1)),
             num_field_rows=3,
+        )
+        executor._prefix = executor_module.RawPrefix(
+            executor.layout,
+            executor.host_storage,
+            geometry=executor._transfer_geometry,
+            backend=executor.transfer_backend,
+            workspaces=(),
         )
         return executor, device
 
@@ -933,7 +946,9 @@ class TestGroupAwareWireTest:
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
             patch.object(executor_module.device_module, "Event", return_value=finish),
-            patch.object(executor_module, "transfer_cache_blocks") as transfer,
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks"
+            ) as transfer,
             patch.object(executor_module.logger, "info") as log_info,
         ):
             executor._start_loading(
@@ -966,7 +981,9 @@ class TestGroupAwareWireTest:
                     device_rows="bound geometry",
                 )
                 workspace.prepare_backend.return_value = SimpleNamespace(
-                    uses_device_tables=uses_device_tables, layer_ready=False
+                    backend="staged_dma" if uses_device_tables else "dma",
+                    uses_device_tables=uses_device_tables,
+                    layer_ready=False,
                 )
                 events = _LoadEvents(start_event=Mock(), layer_done_events=[None, None])
                 tracker = Mock()
@@ -981,7 +998,9 @@ class TestGroupAwareWireTest:
                     patch.object(
                         module.device_module, "Event", side_effect=[Mock(), Mock()]
                     ),
-                    patch.object(module, "transfer_cache_blocks") as transfer,
+                    patch(
+                        "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks"
+                    ) as transfer,
                 ):
                     executor._start_loading(
                         [9], [(0, 1, 1)], prerequisite_stream=object()
@@ -1347,7 +1366,9 @@ class TestGroupAwareWireTest:
                 return_value=nullcontext(),
             ),
             patch.object(executor_module.device_module, "Event", return_value=finish),
-            patch.object(executor_module, "transfer_cache_blocks") as transfer,
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks"
+            ) as transfer,
         ):
             executor._start_loading([9], [(0, 2, 1)], prerequisite_stream=object())
 
@@ -1421,9 +1442,8 @@ class TestGroupAwareWireTest:
                 "Event",
                 return_value=retirement,
             ),
-            patch.object(
-                executor_module,
-                "transfer_cache_blocks",
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks",
                 side_effect=RuntimeError("layer launch failed"),
             ) as transfer,
         ):
@@ -1472,9 +1492,8 @@ class TestGroupAwareWireTest:
                 "Event",
                 return_value=retirement,
             ),
-            patch.object(
-                executor_module,
-                "transfer_cache_blocks",
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks",
                 side_effect=original_error,
             ),
         ):
@@ -3288,9 +3307,8 @@ class TestCompactLayoutRoundTripTest:
                 ),
                 transfers=(CacheTransfer(0, 1, 2, "h13", 0),),
             )
-            with patch.object(
-                self.executor_module,
-                "transfer_cache_blocks",
+            with patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks",
                 side_effect=RuntimeError("h2d kernel failed"),
             ):
                 _hold_and_mark(executor.load_stream)
