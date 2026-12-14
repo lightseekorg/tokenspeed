@@ -147,7 +147,7 @@ def test_online_w8a16_requires_model_support_and_preserves_checkpoint_metadata()
     )
     config = get_quant_config(model, LoadConfig())
     assert not config.is_checkpoint_fp8_serialized
-    assert "lm_head" in config.ignored_layers
+    assert config.ignored_layers == ["lm_head"]
     assert config.weight_block_size == [128, 128]
     with pytest.raises(ValueError, match="model-provided linear method"):
         config.get_quant_method(torch.nn.Identity(), "proj")

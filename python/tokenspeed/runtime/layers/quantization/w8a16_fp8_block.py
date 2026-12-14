@@ -66,6 +66,8 @@ class W8A16Fp8BlockConfig(Fp8Config):
     never quantizes activations or regenerates checkpoint weight scales.
     """
 
+    # Online W8A16 models own layer selection, including all exclusions.
+    ONLINE_IGNORED_LAYERS: list[str] = []
     supports_weight_discard = True
     # Model-owned online methods encode their own weights during loading.
     serialized_source = True
