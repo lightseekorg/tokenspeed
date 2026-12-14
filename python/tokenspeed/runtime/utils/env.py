@@ -469,16 +469,19 @@ class Envs:
     def npu_worker_affinity_enabled(self) -> bool:
         shared = self.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY
         legacy = self.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY
+        shared_set = bool(os.getenv(shared.name, "").strip())
         if legacy.is_set():
-            warnings.warn(
-                f"{legacy.name} is deprecated. Use {shared.name} instead. "
-                f"{shared.name} takes precedence when both are set.",
-                FutureWarning,
-                stacklevel=2,
+            action = (
+                f"Ignoring it because {shared.name} is set."
+                if shared_set
+                else f"Using it until you set {shared.name}."
             )
-            if not shared.is_set():
+            warnings.warn(
+                f"{legacy.name} is deprecated. {action}", FutureWarning, stacklevel=2
+            )
+            if not shared_set:
                 return legacy.get()
-        return shared.get()
+        return shared.get() if shared_set else shared.default
 
 
 envs = Envs()

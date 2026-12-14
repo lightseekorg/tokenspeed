@@ -281,6 +281,36 @@ def test_overlapping_affinities_do_not_multiply_scarce_core_capacity():
     assert time.process_time() - start < 5
 
 
+def test_partial_node_masks_with_forced_remote_spill():
+    cores = _cores([10, 48, 48, 48], smt=1)
+    local = tuple(range(6))
+    start = time.process_time()
+    plan = plan_cpu_affinity(
+        cores, (local,) * 16, 20, distances=({0: 10, 1: 20, 2: 30, 3: 40},) * 16
+    )
+    # Six workers can stay local and four more can share their NUMA node.
+    assert sum(set(mask).issubset(local) for mask in plan.worker_cpus) == 6
+    assert sorted(plan.worker_nodes) == [0] * 10 + [1] * 6
+    assert len(set().union(*plan.worker_cpus)) == 16
+    assert time.process_time() - start < 5
+
+
+def test_partial_node_masks_preserve_distinct_local_groups():
+    cores = _cores([48] * 4, smt=1)
+    masks = (tuple(range(6)),) * 14 + (tuple(range(6, 48)),) * 2
+    start = time.process_time()
+    plan = plan_cpu_affinity(cores, masks, 20)
+    assert (
+        sum(
+            set(cpus).issubset(local)
+            for cpus, local in zip(plan.worker_cpus, masks, strict=True)
+        )
+        == 8
+    )
+    assert len(set().union(*plan.worker_cpus)) == 16
+    assert time.process_time() - start < 5
+
+
 def test_local_partial_cores_win_over_remote_full_cores():
     cores = _cores([8]) + (CpuCore(1, (16,)), CpuCore(1, (17,)))
     plan = _check_plan(cores, ((16, 17),) * 2, 20, 1)
@@ -324,6 +354,12 @@ def test_mixed_smt_supplements_full_cores_with_equal_partial_cores():
     assert sum(len(c.cpus) == 2 for c in plan_8.reserved_cores) == 16
 
 
+def test_partial_cores_can_cover_the_global_reserve():
+    cores = _cores([8]) + (CpuCore(0, (16,)), CpuCore(0, (17,)))
+    plan = _check_plan(cores, _uniform(cores, 8), 20, 1)
+    assert set(plan.reserved_cores) == set(cores[-2:])
+
+
 def test_mixed_smt_can_use_only_partial_cores_when_full_cores_are_insufficient():
     cores = (CpuCore(0, (0, 1)), CpuCore(0, (2, 3))) + tuple(
         CpuCore(0, (10 + i,)) for i in range(16)
@@ -347,10 +383,10 @@ def test_asymmetric_200_130_container_with_mixed_smt(uniform):
         )
         for rank in range(8)
     )
-    plan = _check_plan(cores, masks, 20, 18 if uniform else 17)
+    plan = _check_plan(cores, masks, 20, 19 if uniform else 17)
     assert plan.worker_nodes.count(0) == (5 if uniform else 4)
-    assert {len(mask) for mask in plan.worker_cpus} == {32 if uniform else 29}
-    assert sum(len(core.cpus) == 2 for core in plan.reserved_cores) >= 28
+    assert {len(mask) for mask in plan.worker_cpus} == {34 if uniform else 29}
+    assert len(plan.reserved_cores) == (38 if uniform else 54)
 
 
 def _sysfs(tmp_path):
@@ -388,7 +424,8 @@ def launcher_cpus(tmp_path, monkeypatch):
     return current
 
 
-def test_spawn_mask_is_selected_by_visible_device_id(launcher_cpus, monkeypatch):
+@pytest.mark.parametrize("path", [None, "", "  "])
+def test_spawn_mask_is_selected_by_visible_device_id(launcher_cpus, monkeypatch, path):
     def probe(args, **kwargs):
         # Model the device-local CPU lists in the requested order (4, 2).
         Path(args[-1]).write_text(json.dumps([[602, 603], [16, 17]]))
@@ -398,7 +435,9 @@ def test_spawn_mask_is_selected_by_visible_device_id(launcher_cpus, monkeypatch)
     current = launcher_cpus
     allowed = current.copy()
 
-    bind = _npu_affinity.prepare_worker_cpu_affinity((4, 2), reserve_percent=0)
+    bind = _npu_affinity.prepare_worker_cpu_affinity(
+        (4, 2), reserve_percent=0, topology_path=path
+    )
     for device_id, expected in [(2, {16, 17}), (4, {602, 603}), (2, {16, 17})]:
         with bind(device_id):
             assert current == expected
@@ -471,7 +510,9 @@ def test_unavailable_affinity_skips_whole_launch(
         return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setattr(subprocess, "run", probe)
-    bind = _npu_affinity.prepare_worker_cpu_affinity((4, 2), reserve)
+    bind = _npu_affinity.prepare_worker_cpu_affinity(
+        (4, 2), reserve, topology_path=None
+    )
     for device in (4, 2):
         with bind(device):
             assert launcher_cpus == {16, 17, 602, 603}
@@ -484,7 +525,7 @@ def test_remote_worker_warns_and_still_binds(launcher_cpus, monkeypatch, caplog)
         return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setattr(subprocess, "run", probe)
-    bind = _npu_affinity.prepare_worker_cpu_affinity((4, 2), 0)
+    bind = _npu_affinity.prepare_worker_cpu_affinity((4, 2), 0, topology_path=None)
     with bind(4):
         assert launcher_cpus == {602, 603}
     with bind(2):
@@ -495,10 +536,32 @@ def test_remote_worker_warns_and_still_binds(launcher_cpus, monkeypatch, caplog)
 
 def test_missing_host_topology_skips_binding(launcher_cpus, tmp_path, caplog):
     (tmp_path / "node/node1/cpulist").unlink()
-    bind = _npu_affinity.prepare_worker_cpu_affinity((4, 2), 0)
+    bind = _npu_affinity.prepare_worker_cpu_affinity((4, 2), 0, topology_path=None)
     with bind(4):
         assert launcher_cpus == {16, 17, 602, 603}
     assert "Missing NUMA placement" in caplog.text
+
+
+def test_explicit_map_skipped_with_diagnostic_if_smt_is_missing(
+    launcher_cpus, tmp_path, caplog
+):
+    path = tmp_path / "workers.json"
+    path.write_text('{"2":"16-17","4":"602-603"}')
+    (tmp_path / "cpu/cpu16/topology/thread_siblings_list").unlink()
+    bind = _npu_affinity.prepare_worker_cpu_affinity((2, 4), 0, topology_path=str(path))
+    for device in (2, 4):
+        with bind(device):
+            assert launcher_cpus == {16, 17, 602, 603}
+    assert str(path) in caplog.text
+    assert "thread_siblings_list" in caplog.text
+
+
+def test_pta_conflict_names_the_shared_opt_out(monkeypatch):
+    monkeypatch.setenv("CPU_AFFINITY_CONF", "2")
+    with pytest.raises(
+        RuntimeError, match="TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=false"
+    ):
+        _npu_affinity.prepare_worker_cpu_affinity((0,), 20, topology_path=None)
 
 
 def test_failed_probe_aborts_launch(launcher_cpus, monkeypatch):
@@ -507,7 +570,7 @@ def test_failed_probe_aborts_launch(launcher_cpus, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", probe)
     with pytest.raises(RuntimeError, match="driver error"):
-        _npu_affinity.prepare_worker_cpu_affinity((4, 2), 0)
+        _npu_affinity.prepare_worker_cpu_affinity((4, 2), 0, topology_path=None)
 
 
 def test_malformed_probe_is_not_unknown_locality(launcher_cpus, monkeypatch):
@@ -517,7 +580,7 @@ def test_malformed_probe_is_not_unknown_locality(launcher_cpus, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", probe)
     with pytest.raises(RuntimeError, match="invalid CPU lists"):
-        _npu_affinity.prepare_worker_cpu_affinity((4, 2), 0)
+        _npu_affinity.prepare_worker_cpu_affinity((4, 2), 0, topology_path=None)
 
 
 def test_noncontiguous_allowed_ids_override_virtualized_online_count(tmp_path):

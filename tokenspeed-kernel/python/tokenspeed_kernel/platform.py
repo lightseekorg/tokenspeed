@@ -993,11 +993,12 @@ def prepare_npu_worker_cpu_affinity(
     device_ids: tuple[int, ...],
     reserve_percent: int,
     *,
-    topology_path: str | None = None,
+    topology_path: str | None,
 ) -> Callable[[int], contextlib.AbstractContextManager[None]]:
     """Plan CPU masks for the given visible NPU IDs and reserve percentage.
 
-    An optional topology_path provides exact CPU lists keyed by visible NPU ID.
+    Pass None for automatic placement or a path to exact CPU lists keyed by
+    visible NPU ID. A blank path also selects automatic placement.
     The returned callable takes a device ID and binds CPUs for one spawn.
 
     Import the NPU backend only for the NPU launcher; CUDA/ROCm keep their

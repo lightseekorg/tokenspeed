@@ -317,6 +317,8 @@ def _place_workers(
     # A local mask may cover only part of a node. A remote placement can
     # use any free core on its chosen node, after satisfying local workers.
     choices = []
+    mask_classes = {}
+    mask_ids = {}
     reachable = {node: {w: set() for w in demand} for node in pools}
     for rank, eligible in enumerate(local):
         options = []
@@ -329,6 +331,10 @@ def _place_workers(
                     reachable[node][width].update(eligible[node][width])
                 if all(eligible[node][w] == pools[node][w] for w in demand):
                     continue
+                signature = tuple(tuple(eligible[node][w]) for w in demand)
+                mask_ids[rank, node] = mask_classes.setdefault(
+                    signature, len(mask_classes)
+                )
             options.append((1, distances[rank].get(node, 0), node))
         choices.append(options)
 
@@ -376,8 +382,12 @@ def _place_workers(
             best = ((remote, distance), assigned)
             return
 
-        # Workers with unrestricted masks are interchangeable within a node.
-        state = tuple((len(residents[n]), tuple(restricted[n])) for n in pools)
+        # Only the number of slots and the multiset of local masks affect
+        # future matches. Keep rank IDs solely for the actual assignments.
+        state = tuple(
+            (len(residents[n]), tuple(sorted(mask_ids[r, n] for r in restricted[n])))
+            for n in pools
+        )
         if state in seen and seen[state] <= (remote, distance):
             return
         seen[state] = (remote, distance)
@@ -393,9 +403,7 @@ def _place_workers(
             if len(ranks) >= capacity[node]:
                 continue
             limits = restricted[node]
-            if not penalty and any(
-                local[rank][node][w] != pools[node][w] for w in demand
-            ):
+            if not penalty and (rank, node) in mask_ids:
                 limits[rank] = local[rank][node]
                 if _match_node(pools[node], ranks + [rank], limits, demand) is None:
                     del limits[rank]
@@ -418,7 +426,7 @@ def plan_cpu_affinity(
     *,
     distances: tuple[dict[int, int], ...] | None = None,
 ) -> AffinityPlan:
-    """Optimize locality first, then the number of cores at each visible SMT width.
+    """Optimize locality, then grow equal masks within the global core budget.
 
     Each device supplies its local logical CPU IDs. A confirmed uniform device
     can use all cores. Optional distances give each device's cost per host node.
@@ -453,12 +461,9 @@ def plan_cpu_affinity(
             }
         )
 
-    # Keep the full-width reserve as well as the global physical-core reserve.
     widths = Counter(len(core.cpus) for core in cores)
     budget = len(cores) * (100 - reserve_percent) // 100 // workers
     limits = {w: size // workers for w, size in widths.items()}
-    widest = max(widths)
-    limits[widest] = widths[widest] * (100 - reserve_percent) // 100 // workers
 
     # Any feasible plan can be reduced to one core of one of its widths
     # without worsening locality. Find that optimum before growing the masks.
@@ -475,9 +480,20 @@ def plan_cpu_affinity(
             "Check the container cpuset and local worker count."
         )
     target, assignments = best
+    # Prefer leaving the same reserve on full-width cores. If narrower
+    # cores cannot fill the budget, use the remaining full-width cores.
+    stages = sorted(limits.items(), reverse=True)
+    if len(stages) > 1:
+        widest, limit = stages[0]
+        preferred = widths[widest] * (100 - reserve_percent) // 100 // workers
+        if preferred < limit:
+            stages[0] = (widest, preferred)
+            stages.append((widest, limit))
+
     demand = {}
-    for width in sorted(widths, reverse=True):
-        low, high = 0, min(limits[width], budget - sum(demand.values()))
+    for width, limit in stages:
+        low = demand.get(width, 0)
+        high = min(limit, low + budget - sum(demand.values()))
         while low < high:
             count = (low + high + 1) // 2
             result = _place_workers(
@@ -665,11 +681,12 @@ def prepare_worker_cpu_affinity(
     device_ids: tuple[int, ...],
     reserve_percent: int,
     *,
-    topology_path: str | None = None,
+    topology_path: str | None,
 ) -> Callable[[int], AbstractContextManager[None]]:
     """Return a spawn binder for each visible NPU ID, reserving physical cores.
 
-    If supplied, topology_path maps visible IDs to exact Linux CPU lists.
+    A nonblank topology_path maps visible IDs to exact Linux CPU lists.
+    None or a blank path requests automatic placement.
     Independent launchers must receive disjoint CPU sets from the deployment.
     """
     if not device_ids or min(device_ids) < 0 or len(set(device_ids)) != len(device_ids):
@@ -680,12 +697,12 @@ def prepare_worker_cpu_affinity(
         raise ValueError("NPU CPU reserve percent must be in [0, 100)")
     if os.environ.get("CPU_AFFINITY_CONF"):
         raise RuntimeError(
-            "Unset CPU_AFFINITY_CONF when TokenSpeed NPU affinity is enabled: "
-            "PTA thread binding could override the worker's planned CPU set."
+            "PTA and TokenSpeed cannot both bind NPU worker threads. "
+            "Unset CPU_AFFINITY_CONF or set TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=false."
         )
     allowed = os.sched_getaffinity(0)
     masks = None
-    if topology_path is not None:
+    if topology_path and topology_path.strip():
         masks = _read_worker_masks(Path(topology_path), device_ids, allowed)
     try:
         cores = read_cpu_topology(tuple(sorted(allowed)), Path("/sys/devices/system"))
@@ -695,7 +712,13 @@ def prepare_worker_cpu_affinity(
             plan = _configured_plan(cores, device_ids, masks, reserve_percent)
             logger.info("Using explicit NPU CPU masks from %s", topology_path)
     except _AffinityUnavailable as exc:
-        logger.warning("Skipping CPU binding for all local NPU workers. %s", exc)
+        if masks is not None:
+            logger.warning(
+                f"Cannot verify NPU CPU map {topology_path}. No masks were applied. "
+                f"All local workers inherit the launcher CPU mask. {exc}"
+            )
+        else:
+            logger.warning(f"Skipping CPU binding for all local NPU workers. {exc}")
         return lambda _: nullcontext()
 
     for device, node, cpus in zip(

@@ -43,8 +43,8 @@ Configure the launcher environment before starting the server:
    unset CPU_AFFINITY_CONF
    ```
 
-   TokenSpeed rejects startup when this variable is set while automatic NPU
-   affinity is enabled.
+   TokenSpeed rejects startup when this variable is nonempty and NPU
+   affinity is enabled, including file-based placement.
 
 2. Enable NPU affinity and set the CPU reserve percentage:
 
@@ -103,11 +103,15 @@ its allowed CPUs and host NUMA and SMT topology. For example, if CPUs 0 and 32
 are siblings, use `"0-3,32-35"` to include both threads of four such cores.
 Include every visible sibling of each selected core, even in a restricted
 cpuset. Each worker needs equal physical and logical CPU counts, exclusive
-cores, and a single NUMA node. The configured reserve is a minimum checked
-against the CPUs left free. Valid masks are applied exactly as written.
+cores, and a single NUMA node. The reserve counts **physical cores** left
+free, including their allowed siblings. The launcher applies verified masks
+exactly as written.
 
 An unreadable file, invalid map, or insufficient reserve fails startup before
-any worker starts. Unset the path to return to automatic placement.
+any worker starts. If host NUMA or SMT information is missing, the launcher
+cannot verify the map. It logs the file path and the missing information,
+skips binding for all local workers, and keeps their inherited CPU masks.
+Unset the path or leave it blank to return to automatic placement.
 
 ## Optional: Disable automatic worker affinity
 
@@ -122,11 +126,12 @@ export TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=false
 Ascend and NVIDIA share this switch, which defaults to `true`. Each platform
 uses its own placement policy. The switch has no effect on ROCm.
 
-When upgrading, replace `TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY` in Ascend
-launch scripts. The launcher warns if this deprecated variable is set and
-uses its value only when the shared switch is unset. If you previously set
-different values for Ascend and NVIDIA, set the shared switch separately for
-each launch.
+When upgrading, replace `TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY` with
+`TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY` in Ascend launch scripts. Ascend
+honors the deprecated variable only when the shared switch is unset or blank.
+The warning states which setting takes effect. If the two values differed,
+set the shared switch separately for each launch. Set it to `false` when
+using PTA binding.
 
 <a id="placement-and-container-requirements"></a>
 ## CPU placement behavior
@@ -159,14 +164,20 @@ container exposes only NUMA node 0 but includes NPUs attached to node 1,
 workers can still use disjoint cores on node 0. The launcher warns for each
 worker placed outside its reported CPU affinity.
 
-For that placement cost, the planner maximizes the number of full-width
-cores per worker, then adds equal numbers of cores with fewer visible SMT
-threads. It applies the reserve percentage both to the total number of
-visible physical cores and to the group with the most visible siblings.
-For example, with 90 full SMT2 cores and 20 single-thread groups on one node,
-50 full SMT2 cores and 30 single-thread groups on another, and four local
-workers on each, a 20% reserve gives each worker 12 full cores and five
-single-thread groups (17 physical cores, 29 logical CPUs).
+At that placement cost, the planner first assigns full-width cores while
+trying to keep the same reserve percentage on those cores. It then adds
+equal numbers of cores with fewer visible SMT threads. If those cores cannot
+fill the worker budget, it can use more full-width cores while preserving
+the global physical-core reserve.
+
+For example, consider 90 full SMT2 cores and 20 single-thread groups on
+one node, with 50 full SMT2 cores and 30 single-thread groups on another.
+With four local workers on each node and a 20% reserve, each worker gets
+12 full cores and five single-thread groups (17 physical cores, 29 logical
+CPUs). If all eight NPUs can use either node equally, the planner places
+five workers on the first node and three on the second. Each worker gets
+15 full cores and four single-thread groups (19 physical cores, 34 logical
+CPUs). This leaves 38 of 190 physical cores free.
 
 If host NUMA or SMT information is missing, the launcher warns and all local
 workers inherit its CPU mask. Automatic placement also skips binding when

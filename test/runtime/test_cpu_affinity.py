@@ -184,7 +184,7 @@ def test_shared_affinity_switch_at_spawn(
     monkeypatch.setattr(kernel_platform, "prepare_npu_worker_cpu_affinity", prepare)
     mapping = Mapping(world_size=2, base_gpu_id=2, gpu_id_step=2)
     warning = (
-        pytest.warns(FutureWarning, match="TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY")
+        pytest.warns(FutureWarning, match="Ignoring it" if flag else "Using it")
         if legacy is not None
         else nullcontext()
     )
@@ -208,8 +208,12 @@ def test_shared_affinity_switch_at_spawn(
     assert observed == expected
 
 
-def test_legacy_opt_out_preserves_pta_binding(monkeypatch):
-    monkeypatch.delenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", raising=False)
+@pytest.mark.parametrize("shared", [None, "", "  "])
+def test_legacy_opt_out_preserves_pta_binding(monkeypatch, shared):
+    if shared is None:
+        monkeypatch.delenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", raising=False)
+    else:
+        monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", shared)
     monkeypatch.setenv("TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY", "false")
     monkeypatch.setenv("CPU_AFFINITY_CONF", "2")
     mapping = Mapping(world_size=1)
