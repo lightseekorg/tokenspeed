@@ -368,6 +368,10 @@ class MHAAttnBackend(PagedAttentionBackend):
             raise ValueError(
                 "MHA mixed metadata requires both prefill and decode requests"
             )
+        if self.draft_block_decode:
+            # A block draft runs decode forwards only; nothing reads extend metadata.
+            self.forward_extend_metadata = None
+            return
 
         seq_lens = seq_lens[:bs]
         prefill_prefix_lens = extend_prefix_lens[:num_extends]
@@ -839,6 +843,8 @@ class MHAAttnBackend(PagedAttentionBackend):
         bs: int,
         **kwargs,
     ) -> torch.Tensor:
+        if self.draft_block_decode:
+            raise RuntimeError("a block draft runs no extend attention")
         assert layer.qk_head_dim == layer.v_head_dim
         assert k is not None and v is not None
 

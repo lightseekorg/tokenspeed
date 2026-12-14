@@ -911,20 +911,36 @@ class TestDummyGroupTablesTest:
         assert (unsharded["ctx"].query_shard) is None
         assert (unsharded["query_shard"]) is None
 
-    def test_the_drafter_dummy_batch_prepares_the_draft_from_the_same_tables(self):
+    @pytest.mark.parametrize(
+        ("module", "name", "steps"),
+        [
+            ("eagle", "Eagle", ["init", "refresh"]),
+            ("mtp", "Mtp", ["init", "refresh"]),
+            # Block drafters refresh before their own forward instead.
+            ("dflash", "DFlash", ["init"]),
+            ("dspark", "DSpark", ["init"]),
+        ],
+    )
+    def test_the_drafter_dummy_batch_prepares_the_draft_from_the_same_tables(
+        self, module, name, steps
+    ):
         """The unsharded drafter's capture runs over a dummy extend whose draft
         metadata comes from the same tables and lengths as the target's,
-        through the live extend's two-step prep."""
+        through the live extend's prep: both steps for a step drafter, the
+        init alone for a drafter that refreshes before each draft forward."""
+        import importlib
+
         import torch
 
-        from tokenspeed.runtime.execution.drafter.base import BaseDrafter
         from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
-        class Drafter(BaseDrafter):
-            def __init__(self) -> None:
-                super().__init__(spec_num_tokens=4, spec_num_steps=3)
-                self.draft_seq_lens_buf = torch.zeros(16, dtype=torch.int32)
-
+        cls = getattr(
+            importlib.import_module(f"tokenspeed.runtime.execution.drafter.{module}"),
+            name,
+        )
+        drafter = cls.__new__(cls)
+        drafter.draft_seq_lens_buf = torch.zeros(16, dtype=torch.int32)
+        drafter.round_block_tables = None
         calls = []
         draft_backend = _backend(
             query_sharded=False,
@@ -933,7 +949,6 @@ class TestDummyGroupTablesTest:
                 ("refresh", args, kwargs)
             ),
         )
-        drafter = Drafter()
         spec = _spec("full_attention", block_granularity=64)
         seen = self._dummy_batch_probe(
             num_tokens=1737,
@@ -944,17 +959,18 @@ class TestDummyGroupTablesTest:
             drafter=drafter,
             draft_backend=draft_backend,
         )
-        assert [call[0] for call in calls] == ["init", "refresh"]
-        (_, init), (_, refresh_args, refresh) = calls
+        assert [call[0] for call in calls] == steps
+        _, init = calls[0]
         assert init["bs"] == 2 and init["num_extends"] == 2
         assert init["forward_mode"] == ForwardMode.EXTEND
         assert init["block_tables"] is seen["block_tables"]
         assert init["extend_seq_lens_cpu"].tolist() == [869, 868]
-        # Step two: the decode metadata of the round's later steps.
-        assert refresh_args[:2] == (2, 2)
-        assert refresh_args[3].tolist() == [869, 868]
-        assert refresh["forward_mode"] == ForwardMode.DECODE
-        assert refresh["block_tables"] is seen["block_tables"]
+        for _, refresh_args, refresh in calls[1:]:
+            # Step two: the decode metadata of the round's later steps.
+            assert refresh_args[:2] == (2, 2)
+            assert refresh_args[3].tolist() == [869, 868]
+            assert refresh["forward_mode"] == ForwardMode.DECODE
+            assert refresh["block_tables"] is seen["block_tables"]
         assert drafter.draft_seq_lens_buf[:2].tolist() == [869, 868]
         assert drafter.round_block_tables is seen["block_tables"]
 

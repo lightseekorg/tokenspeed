@@ -1045,6 +1045,39 @@ def test_a_mixed_dspark_round_writes_the_extend_span_then_whole_verify_rows() ->
     assert written == [[20, 21, 22, 39, 8, 9, 10]]
 
 
+def test_a_dspark_extend_prep_leaves_the_decode_refresh_to_the_block_draft() -> None:
+    """The block draft refreshes its decode metadata before its own forward,
+    so the extend prep publishes the round's tables and extend span only."""
+    drafter, _ = _dspark_context_drafter(torch.arange(6), [3, 3])
+    router = drafter.attn_backend
+    refreshes = []
+    router.refresh_decode_metadata = lambda *args, **kwargs: refreshes.append(args)
+    extend, prefix = (torch.tensor([n, n], dtype=torch.int32) for n in (3, 4))
+    prepare_draft_extend_metadata(
+        router,
+        drafter,
+        padded_bs=2,
+        num_extends=2,
+        req_pool_indices=torch.arange(2, dtype=torch.int32),
+        seq_lens=prefix + extend,
+        forward_mode=ForwardMode.EXTEND,
+        block_tables=_CONTEXT_TABLES,
+        extend_seq_lens=extend,
+        extend_seq_lens_cpu=extend.clone(),
+        extend_prefix_lens=prefix,
+        extend_prefix_lens_cpu=prefix.clone(),
+        extend_replay_lens_cpu=torch.zeros_like(prefix),
+        extend_prompt_lens_cpu=prefix + extend,
+        extend_with_prefix=True,
+        block_tables_cpu={},
+    )
+    assert refreshes == []
+    assert drafter.round_block_tables is _CONTEXT_TABLES
+    assert drafter.draft_seq_lens_buf.tolist() == [7, 7]
+    # Positions 4..6 of each request: raw blocks 5 and 2.
+    assert router.extend_span_locations().tolist() == [20, 21, 22, 8, 9, 10]
+
+
 def test_the_draft_residual_buffer_is_reused_and_recleared() -> None:
     """A resident residual costs one allocation, not one per draft forward."""
     model = DFlashDraftModel.__new__(DFlashDraftModel)

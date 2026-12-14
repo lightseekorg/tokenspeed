@@ -219,6 +219,8 @@ class DFlash(BaseDrafter):
     sample_from_anchor = False
     spec_algorithm = "DFLASH"
     supports_speculative_sampling = True
+    # Both block paths (_stage_block, _draft_native) refresh before the forward.
+    refreshes_own_decode_metadata = True
 
     def __init__(
         self,

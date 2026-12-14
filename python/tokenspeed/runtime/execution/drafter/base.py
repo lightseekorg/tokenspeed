@@ -138,6 +138,9 @@ class BaseDrafter:
     # shard (``keep_draft_logits_vocab_sharded``).
     drafts_from_vocab_shard = False
 
+    # Whether each extend-round draft forward refreshes its own decode metadata.
+    refreshes_own_decode_metadata: bool
+
     def __init__(
         self,
         spec_num_tokens: int,
@@ -626,6 +629,8 @@ class HiddenStateDrafter(BaseDrafter):
     supports_pd_layerwise_finalization = True
     supports_speculative_sampling = True
     drafts_from_vocab_shard = True
+    # Later draft steps advance the extend prep's decode metadata.
+    refreshes_own_decode_metadata = False
 
     @override
     def on_target_weights_updated(self) -> None:
