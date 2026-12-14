@@ -257,7 +257,7 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
         ),
     )
 
-    def on(is_amd: bool, is_nvidia: bool = False, sharding: str | None = None) -> None:
+    def on(*, is_amd: bool, is_nvidia: bool = False, sharding: str | None = None) -> None:
         """``sharding`` is the core the row_shard query selects, if any."""
         monkeypatch.setattr(
             dsa_configs,
@@ -279,11 +279,11 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
 
         monkeypatch.setattr(dsa_configs, "select_kernel", select)
 
-    on(False)
+    on(is_amd=False)
     verify = recipe.workspace_bytes()
     assert verify > 0
     long_context = replace(recipe.attn_config, context_len=4 * DSA_KVP_HISTORY_TOKENS)
-    on(False, is_nvidia=True, sharding="core")
+    on(is_amd=False, is_nvidia=True, sharding="core")
     assert dsa_configs.dsa_kvp_history_rows_sharded(recipe.attn_config)
     capped = dsa_history_gather_workspace_bytes(
         long_context, max_model_len=4 * DSA_KVP_HISTORY_TOKENS
@@ -292,7 +292,7 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
         recipe.attn_config, max_model_len=DSA_KVP_HISTORY_TOKENS
     )
     assert recipe.workspace_bytes() > verify
-    on(True)
+    on(is_amd=True)
     assert not dsa_configs.dsa_kvp_history_rows_sharded(recipe.attn_config)
     assert (
         dsa_history_gather_workspace_bytes(
@@ -313,7 +313,7 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
     assert recipe.workspace_bytes() == history
     # NVIDIA without a row_shard core keeps the sharded arm, which gathers no history.
     for sharding in ("lower-priority core", None):
-        on(False, is_nvidia=True, sharding=sharding)
+        on(is_amd=False, is_nvidia=True, sharding=sharding)
         assert not dsa_configs.dsa_kvp_history_prefill(recipe.attn_config)
         assert recipe.workspace_bytes() == 0
 
