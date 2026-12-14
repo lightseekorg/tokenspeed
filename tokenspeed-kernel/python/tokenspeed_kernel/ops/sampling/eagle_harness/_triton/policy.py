@@ -818,8 +818,11 @@ def _policy_select_verify_kernel(
     The scores are those of ``t = top_scores[:bs, :verify_count]`` (fp32,
     unit column stride, at most ``RANK_MAX_ROWS`` rows and
     ``RANK_MAX_COLS`` columns): the prefix sums of its column means, or of
-    ``t`` flattened row-major for a flat round (``rows * cols <= 2048``, the
-    scan tile; a flat round is a single request's). Fixed summation order:
+    ``t`` flattened row-major for a flat round, of which the scan tile holds
+    the first ``min(rows * cols, 2048)`` (the ranked count; a flat round
+    keeps the ``tiny`` flag of the round that last compared, so its batch
+    can be larger than one; only the first 64 size a verify). Fixed
+    summation order:
 
     * column means: torch's (ROCm) mean(dim=0) order, spelled out on
       ``triton_eagle_harness_policy_select_verify``: four accumulators per
@@ -879,7 +882,10 @@ def _policy_select_verify_kernel(
         flat = tl.load(state_ptr + _FLAT) != 0
         rows = bs
         cols = verify_count
-        own_count = tl.where(flat, rows * cols, cols)
+        # The scores the scan tile holds: a flat round's past it go unranked.
+        own_count = tl.minimum(
+            tl.where(flat, rows * cols, cols), _SCAN_THREADS * _SCAN_ITEMS
+        )
 
         r = tl.arange(0, 32)
         recent = tl.load(recent_ptr + r, mask=r < recent_len, other=0)

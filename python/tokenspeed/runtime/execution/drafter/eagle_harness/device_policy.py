@@ -838,7 +838,9 @@ class DevicePolicy:
         ``[rows >= live rows, cols >= verify_count]``, each row's best pool
         scores in rank order), bit for bit as
         ``torch.cumsum(top_scores.mean(dim=0), dim=0)`` (of the flattened
-        scores when ``flat``) with torch's default (non-deterministic-mode)
+        scores when ``flat``, the first ``min(rows * cols, 2048)`` of them:
+        a flat round keeps the last compared round's ``tiny`` flag, so its
+        batch can exceed one) with torch's default (non-deterministic-mode)
         cumsum computes them, published for the next round; then its
         ``verify_num`` from the previous round's (its own in the first round,
         none in a sampled first round), booked into the verify history.

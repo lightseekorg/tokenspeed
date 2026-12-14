@@ -735,10 +735,13 @@ def triton_eagle_harness_policy_select_verify(
     The scores of ``t = top_scores[:live rows, :verify count]`` (fp32, unit
     column stride, at most 256 rows (32 on 32-wide wavefronts) and 64
     columns) are the inclusive prefix sums of its column means, or of ``t``
-    flattened row-major for a flat round (``rows * cols <= 2048``, the scan
-    tile; a flat round is a single request's), in fp32 with one rounding
-    per operation in this order (the column means are ROCm torch's
-    ``t.mean(dim=0)``, bit for bit):
+    flattened row-major for a flat round, in fp32 with one rounding per
+    operation in this order (the column means are ROCm torch's
+    ``t.mean(dim=0)``, bit for bit). A flat round ranks the first
+    ``min(rows * cols, 2048)`` scores (the scan tile) and records that
+    ranked count; its batch is not always one request (it keeps the
+    ``tiny`` flag of the round that last compared), and only the first 64
+    scores size a verify:
 
     * column means, ``cols > 1``: torch's reduction block for ``cols``
       outputs (vectorized by ``v = 4`` when ``cols % 4 == 0``, else ``v =
