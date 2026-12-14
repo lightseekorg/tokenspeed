@@ -149,10 +149,10 @@ run on the draft-tree path and share its requirements, with these limits:
   `low_intensity`, at most 256 requests per rank on AMD CDNA GPUs (32 on
   others). The
   cost data should cover the served batch sizes (`measure_run --max-bs`):
-  a larger batch uses the largest measured one's costs. Unless
-  `--max-cudagraph-capture-size` is set, trees run every batch up to
-  `--max-num-seqs` in CUDA graphs (other speculative decoding: up to 80),
-  and `measure_run` measures them the same way.
+  a larger batch uses the largest measured one's costs. Speculative serving
+  runs batches above 80 eagerly unless `--max-cudagraph-capture-size` is
+  raised; measure with the same value (`measure_run
+  --max-cudagraph-capture-size`).
 - Chains: `--speculative-eagle-topk 1` with `chain_intensity`, at most 15
   steps and 16 draft tokens, and at most 512 requests per rank (256 when
   measuring). The
