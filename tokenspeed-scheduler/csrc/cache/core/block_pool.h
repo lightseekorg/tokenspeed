@@ -746,11 +746,12 @@ private:
         node.value() = new_key;
         if (hint_begin) {
             set.insert(set.begin(), std::move(node));
+            FatalCheck(node.empty(),  // NOLINT(bugprone-use-after-move)
+                       "partial LCM parent already present in its bucket index");
         } else {
-            set.insert(std::move(node));
+            const auto result = set.insert(std::move(node));
+            FatalCheck(result.inserted, "partial LCM parent already present in its bucket index");
         }
-        FatalCheck(node.empty(),  // NOLINT(bugprone-use-after-move)
-                   "partial LCM parent already present in its bucket index");
     }
 
     const GroupAvailability& placement(std::uint32_t group_id) const noexcept {

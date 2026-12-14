@@ -225,14 +225,27 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
     // published with the frontier; a demoted entry under its pages is not
     // stored. Append the tail in place briefly instead of copying O(context)
     // prefix hash strings.
-    const bool has_tail = completed.completed_pages && completed.completed_pages->tail;
-    if (has_tail) {
-        progress.prefix_hashes.push_back(completed.completed_pages->tail->hash.ToString());
-    }
-    coordinator_.Host().QueueCachedBlocksForStore(
-        std::span<const std::string>{progress.prefix_hashes}.subspan(first_store_page));
-    if (has_tail) {
-        progress.prefix_hashes.pop_back();
+    struct TailHashPopGuard {
+        TailHashPopGuard() = default;
+        TailHashPopGuard(const TailHashPopGuard&) = delete;
+        TailHashPopGuard& operator=(const TailHashPopGuard&) = delete;
+        TailHashPopGuard(TailHashPopGuard&&) = delete;
+        TailHashPopGuard& operator=(TailHashPopGuard&&) = delete;
+        ~TailHashPopGuard() noexcept {
+            if (hashes != nullptr) {
+                hashes->pop_back();
+            }
+        }
+        std::vector<std::string>* hashes{nullptr};
+    };
+    {
+        TailHashPopGuard pop_tail;
+        if (completed.completed_pages && completed.completed_pages->tail) {
+            progress.prefix_hashes.push_back(completed.completed_pages->tail->hash.ToString());
+            pop_tail.hashes = &progress.prefix_hashes;
+        }
+        coordinator_.Host().QueueCachedBlocksForStore(
+            std::span<const std::string>{progress.prefix_hashes}.subspan(first_store_page));
     }
     // A page-aligned natural State checkpoint published at finish may sit on a
     // page whose KV was already covered earlier (e.g. a prefill-only rank's

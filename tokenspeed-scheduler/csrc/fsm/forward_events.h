@@ -318,8 +318,15 @@ struct ExtendResultEvent : InvalidTransitionHandler<ExtendResultEvent> {
 
     // `await_destination`: a P prompt whose Decode destination is not
     // allocated yet parks in PrefillAwaitingDestination once its last token
-    // is real, instead of becoming PrefillDone. Borrows `result_tokens` for the
-    // duration of Request::Apply to avoid per-step vector copies.
+    // is real, instead of becoming PrefillDone.
+    //
+    // Borrows `result_tokens` without copying to avoid per-step vector
+    // allocations; the backing storage must outlive this event. In particular,
+    // the `std::initializer_list` overload borrows the temporary backing array
+    // of the braced-init-list and MUST ONLY be constructed as a temporary
+    // applied within the same full-expression (e.g.
+    // `request.Apply(ExtendResultEvent{{42}, false})`) -- never stored in a
+    // named variable.
     ExtendResultEvent(std::span<const std::int32_t> result_tokens, bool await_destination) noexcept
         : result_tokens_{result_tokens}, await_destination_{await_destination} {}
     ExtendResultEvent(std::initializer_list<std::int32_t> result_tokens, bool await_destination) noexcept
