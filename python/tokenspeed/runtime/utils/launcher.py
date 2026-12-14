@@ -471,7 +471,7 @@ def prepare_worker_start_context(
 
         return cuda_start_context
 
-    if device != "npu" or not envs.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY.get():
+    if device != "npu" or not envs.npu_worker_affinity_enabled():
         return lambda _: configure_subprocess()
 
     # CPU affinity is a launch policy, so it uses the platform API directly.
@@ -481,7 +481,9 @@ def prepare_worker_start_context(
         mapping.base_gpu_id + i * mapping.gpu_id_step for i in range(worker_count)
     )
     bind_cpu = prepare_npu_worker_cpu_affinity(
-        device_ids, envs.TOKENSPEED_NPU_CPU_RESERVE_PERCENT.get()
+        device_ids,
+        envs.TOKENSPEED_NPU_CPU_RESERVE_PERCENT.get(),
+        topology_path=envs.TOKENSPEED_NPU_CPU_TOPOLOGY_PATH.get(),
     )
 
     @contextlib.contextmanager
