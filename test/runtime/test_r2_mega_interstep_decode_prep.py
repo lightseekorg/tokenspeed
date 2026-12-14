@@ -643,7 +643,7 @@ class R2ContractAndUnitTests(unittest.TestCase):
         executor.mm_runtime = SimpleNamespace(
             build_positions_override=lambda **kwargs: None
         )
-        executor.request_ends = torch.zeros((4,), dtype=torch.bool)
+        executor.request_ends = torch.zeros((4,), dtype=torch.int32)
         executor.forward_step = _ForwardStepStub()
         executor._reset_valid_cache_length = lambda forward_op: None
         executor._stage_mega_interstep_h2d = lambda *args, **kwargs: _fake_stage(**kwargs)
@@ -692,6 +692,86 @@ class R2ContractAndUnitTests(unittest.TestCase):
             step_calls,
             [("none", 1, True), (None, 1, True), ("xgrammar", 1, False)],
         )
+
+    def test_plan_packed_block_tables_host_and_stage_mega_interstep_h2d(self):
+        if torch is None:
+            self.skipTest("torch not available on CPU host")
+        import numpy as np
+        from tokenspeed.runtime.execution.input_buffer import InputBuffers
+        from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+        executor = object.__new__(ModelExecutor)
+        executor.device = "cpu"
+        executor._cache_runtime_contract = SimpleNamespace(
+            group_specs=(
+                SimpleNamespace(group_id="full_attention", attn_kind="paged"),
+                SimpleNamespace(group_id="kda_state", attn_kind="state"),
+            )
+        )
+        ib = SimpleNamespace(
+            device="cpu",
+            _mega_h2d_dev=None,
+            _bulk_layout=InputBuffers._bulk_layout,
+        )
+        ib.alloc_bulk_pinned = lambda *specs: InputBuffers.alloc_bulk_pinned(ib, *specs)
+        ib.mega_h2d_stage_device = lambda n: InputBuffers.mega_h2d_stage_device(ib, n)
+        executor.input_buffers = ib
+
+        full_win = np.array([[10, 11, 12], [20, 21, 22]], dtype=np.int32)
+        state_win = np.array([[3, 4], [5, 6]], dtype=np.int32)
+        forward_op = SimpleNamespace(
+            request_pool_indices=[2, 5],
+            execution_slots=[1, 4],
+            execution_slot_fresh=[True, False],
+            block_table_windows=lambda: {
+                "full_attention": (full_win, 5),
+                "kda_state": (state_win, 2),
+            },
+            block_table_spans=lambda: {
+                "full_attention": np.array([[1, 4], [0, 3]], dtype=np.int32),
+                "kda_state": np.array([[0, 2], [0, 2]], dtype=np.int32),
+            },
+        )
+        group_ids, packable, empty_groups, total = (
+            ModelExecutor._plan_packed_block_tables_host(
+                executor, forward_op, num_requests=2
+            )
+        )
+        self.assertEqual(group_ids, ("full_attention", "kda_state"))
+        self.assertEqual(empty_groups, [])
+        self.assertEqual(total, 2 * 5 + 2 * 2)
+        self.assertEqual([k for k, *_ in packable], ["full_attention", "kda_state"])
+        self.assertEqual(packable[0][4].tolist(), [1, 0])
+
+        rows_obj = SimpleNamespace()
+        (
+            cache_metadata,
+            dev_req,
+            dev_exec,
+            dev_fresh,
+            num_fresh,
+            dev_did,
+            dev_moes,
+        ) = ModelExecutor._stage_mega_interstep_h2d(
+            executor,
+            forward_op,
+            bs=2,
+            decode_input_ids=[101, 202],
+            moe_specs=[(rows_obj, (7, 9))],
+        )
+        self.assertEqual(dev_req.tolist(), [2, 5])
+        self.assertEqual(dev_exec.tolist(), [1, 4])
+        self.assertEqual(num_fresh, 1)
+        self.assertEqual(dev_fresh.tolist(), [1])
+        self.assertEqual(dev_did.tolist(), [101, 202])
+        self.assertEqual(len(dev_moes), 1)
+        self.assertEqual(dev_moes[0].tolist(), [7, 9])
+        tables = cache_metadata.tables(active_forward_op=forward_op)
+        self.assertEqual(
+            tables["full_attention"].tolist(),
+            [[0, 10, 11, 12, -1], [20, 21, 22, -1, -1]],
+        )
+        self.assertEqual(tables["kda_state"].tolist(), [[3, 4], [5, 6]])
 
 
 if __name__ == "__main__":

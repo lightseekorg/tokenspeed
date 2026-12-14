@@ -296,6 +296,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             and not self.config.enable_output_logprobs
             and not self.config.enable_output_cumulative_probs
             and expected_rows > 0
+            and raw_logits is not None
             and raw_logits.device.type == "npu"
             and raw_logits.dtype in (torch.bfloat16, torch.float32)
             and raw_logits.ndim in (2, 3)
@@ -721,6 +722,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             and vocab_mask is None
             and logits_output.input_token_logprobs is None
             and expected_rows > 0
+            and raw_logits is not None
             and raw_logits.device.type == "npu"
             and raw_logits.dtype in (torch.bfloat16, torch.float32)
             and raw_logits.ndim in (2, 3)

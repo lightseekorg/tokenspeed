@@ -265,7 +265,11 @@ def test_router_mega_draft_step_descriptor_and_can_run_mega_without_capture_gate
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
     }
     assert "is_current_stream_capturing" not in called_names
-    assert drafter.device.type != "npu" or drafter.can_run_mega_post_verify(ctx) is True
+    expected = drafter.device.type == "npu"
+    assert drafter.can_run_mega_post_verify(ctx) is expected
+    if not expected:
+        drafter.device = SimpleNamespace(type="npu")
+        assert drafter.can_run_mega_post_verify(ctx) is True
 
 
 def test_ascend_full_verify_and_post_vocab_mask_guard(monkeypatch):
@@ -1290,3 +1294,461 @@ def test_model_executor_skips_clamp_frontier_and_fences_prev_d2h_event(monkeypat
     wait_idx = timeline.index(("exec", "wait_event", res1.copy_event.tag))
     step_idx = timeline.index(("exec", "forward_step", 2))
     assert prep_idx < wait_idx < step_idx
+
+
+def test_run_sampling_advance_frontier_and_force_single_token_mask(monkeypatch):
+    import tokenspeed.runtime.execution.model_executor as me_mod
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+
+    monkeypatch.setattr(me_mod, "is_current_stream_capturing", lambda dev: False)
+
+    class _Drafter(BaseDrafter):
+        supports_mega_post_verify_prep = True
+
+        def __init__(self):
+            self.draft_sampler = None
+            self._context_written = False
+
+        def prepare_mega_post_verify_args(self, ctx):
+            return {"embeds_out": torch.zeros((ctx.bs * 4, 8)), "residual_out": None}
+
+        def complete_mega_post_verify_prep(self, ctx, post_args):
+            pass
+
+    seen_post_args = []
+    sampling_backend = object.__new__(AscendFullSamplingBackend)
+    sampling_backend.config = SimpleNamespace(
+        enable_output_cumulative_probs=False,
+        enable_output_logprobs=False,
+    )
+    sampling_backend.has_mega_verify_and_post_for = lambda *a, **kw: True
+    sampling_backend.verify_and_post = (
+        lambda logits_output, sampling_info, candidates, post_args: (
+            seen_post_args.append(post_args),
+            torch.ones((candidates.shape[0], candidates.shape[1]), dtype=torch.int32),
+            torch.ones((candidates.shape[0],), dtype=torch.int32),
+        )[1:]
+    )
+
+    class _FakeRS(RuntimeStates):
+        pass
+
+    rs = object.__new__(_FakeRS)
+    rs.valid_cache_lengths = torch.zeros((8,), dtype=torch.int32)
+    rs.stop_token_ids = torch.zeros((8,), dtype=torch.int32)
+    rs.token_limits = torch.zeros((8,), dtype=torch.int32)
+    rs.stopped = torch.zeros((8,), dtype=torch.bool)
+    rs.vocab_size = 32
+    rs.ngram_accepted_tokens = None
+
+    drafter = _Drafter()
+    executor = object.__new__(ModelExecutor)
+    executor.device = "cpu"
+    executor.drafter = drafter
+    executor.sampling_backend = sampling_backend
+    executor.tree_spec = None
+    executor.full_vocab_topk = None
+    executor._simulated_accept_length = None
+    executor._mega_post_verify_applied = False
+    executor.request_ends = torch.zeros((4,), dtype=torch.int32)
+    executor.nan_guard = SimpleNamespace(is_enabled=False, flags=None)
+    force_buf = torch.tensor([True, False, True, False], dtype=torch.bool)
+    executor.input_buffers = SimpleNamespace(
+        force_single_token_verify_buf=force_buf,
+        state_write_req_pool_indices_buf=torch.arange(4, dtype=torch.int32),
+        state_write_padding_pool_index=3,
+    )
+    executor.runtime_states = rs
+
+    ctx = SimpleNamespace(
+        num_extends=0,
+        bs=2,
+        decode_query_indptr=None,
+        decode_input_ids=None,
+        output_layout=SimpleNamespace(decode_width=4, num_prefill_outputs=0),
+    )
+    logits_output = SimpleNamespace(input_token_logprobs=None)
+    candidates = torch.zeros((2, 4), dtype=torch.int32)
+    sampling_info = SimpleNamespace(vocab_mask=None)
+
+    # 1. draft_sampler is None and _context_written is False -> advance_frontier=False, force_single_token_mask ALWAYS passed even when decode_input_ids is None.
+    executor._run_sampling(logits_output, sampling_info, ctx, candidates)
+    assert seen_post_args[-1]["advance_frontier"] is False
+    assert seen_post_args[-1]["force_single_token_mask"].data_ptr() == force_buf[:2].data_ptr()
+
+    # 2. draft_sampler is present and _context_written is True -> advance_frontier=False (avoids double-advance in DraftProposalSampler.prepare_round).
+    drafter.draft_sampler = object()
+    drafter._context_written = True
+    executor._run_sampling(logits_output, sampling_info, ctx, candidates)
+    assert seen_post_args[-1]["advance_frontier"] is False
+
+    # 3. draft_sampler is None and _context_written is True -> advance_frontier=True.
+    drafter.draft_sampler = None
+    drafter._context_written = True
+    executor._run_sampling(logits_output, sampling_info, ctx, candidates)
+    assert seen_post_args[-1]["advance_frontier"] is True
+
+    # 4. InputBuffers.fill_dummy_decode_buffers zeroes force_single_token_verify_buf[:batch_size].
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+
+    fake_ib = SimpleNamespace(
+        ngram_previous_tokens_buf=None,
+        input_ids_buf=torch.zeros((16,), dtype=torch.int32),
+        positions_buf=torch.zeros((16,), dtype=torch.int64),
+        mrope_positions_buf=torch.zeros((3, 16), dtype=torch.int64),
+        input_lengths_buf=torch.ones((4,), dtype=torch.int32),
+        force_single_token_verify_buf=torch.ones((4,), dtype=torch.bool),
+        state_write_req_pool_indices_buf=torch.zeros((4,), dtype=torch.int64),
+        state_write_padding_pool_index=3,
+        seq_lens_buf=torch.ones((4,), dtype=torch.int32),
+        reset_row_slots=lambda: None,
+    )
+    InputBuffers.fill_dummy_decode_buffers(fake_ib, batch_size=2, total_tokens=8)
+    assert fake_ib.force_single_token_verify_buf[:2].tolist() == [False, False]
+    assert fake_ib.force_single_token_verify_buf[2:].tolist() == [True, True]
+
+
+def test_execute_idle_forward_waits_prev_d2h_event():
+    from contextlib import nullcontext
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+    timeline = []
+
+    class _FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_stream(self, other):
+            timeline.append((self.name, "wait_stream", other.name))
+
+        def wait_event(self, ev):
+            timeline.append((self.name, "wait_event", ev.tag))
+
+    prev_ev = SimpleNamespace(tag="prev_d2h_ev", synchronize=lambda: None)
+    exec_stream = _FakeStream("exec")
+
+    ex = object.__new__(ModelExecutor)
+    ex.device = "cpu"
+    ex.device_module = SimpleNamespace(stream=lambda s: nullcontext())
+    ex.execution_stream = exec_stream
+    ex.default_stream = _FakeStream("default")
+    ex._prev_d2h_event = prev_ev
+    ex.attn_backend = SimpleNamespace()
+    ex.token_to_kv_pool = SimpleNamespace()
+    ex.config = SimpleNamespace(output_length=4)
+    ex.grammar_runtime = None
+    ex.runtime_states = SimpleNamespace(valid_cache_lengths=torch.zeros((4,), dtype=torch.int32))
+    ex.input_buffers = SimpleNamespace(
+        req_pool_indices_buf=torch.zeros((4,), dtype=torch.int64),
+        extend_prefix_lens_buf=torch.zeros((0,), dtype=torch.int32),
+        extend_prefix_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_seq_lens_buf=torch.zeros((0,), dtype=torch.int32),
+        extend_seq_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_replay_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_prompt_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        fill_dummy_decode_buffers=lambda **kw: timeline.append(("exec", "fill_dummy")),
+    )
+
+    class _IdleForwardStep:
+        def can_run(self, bs, ctx):
+            return True
+
+        def padded_bs(self, bs, ctx):
+            return 4
+
+        def __call__(self, *args, **kwargs):
+            timeline.append(("exec", "forward_step_idle"))
+
+    ex.forward_step = _IdleForwardStep()
+    dp_meta = SimpleNamespace(
+        global_num_tokens=[0],
+        global_batch_size=[0],
+        global_num_decodes=[0],
+        all_decode_or_idle=True,
+    )
+    ModelExecutor.execute_idle_forward(ex, dp_meta)
+    assert ex._prev_d2h_event is None
+    wait_idx = timeline.index(("exec", "wait_event", "prev_d2h_ev"))
+    step_idx = timeline.index(("exec", "forward_step_idle"))
+    assert wait_idx < step_idx
+
+
+def test_execute_forward_op_resets_stale_mega_flags_and_dirty_force_single(monkeypatch):
+    from contextlib import nullcontext
+    import tokenspeed.runtime.execution.model_executor as me_mod
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+
+    cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        enable_speculative_sampling=False,
+        sampling_stream="batch",
+        logprob_order="torch",
+        enable_packed_verify=False,
+        vocab_size=16,
+        max_bs=4,
+        max_req_pool_size=8,
+        max_draft_tokens_per_req=4,
+        device="cpu",
+    )
+    backend = AscendFullSamplingBackend(cfg)
+    backend._predict_buf[:8].copy_(torch.tensor([1, 2, 3, 4, 5, 6, 7, 99], dtype=torch.int32))
+    backend._accept_length_buf[:2].copy_(torch.tensor([2, 3], dtype=torch.int32))
+    backend._request_ends_pack_buf[:2].copy_(torch.tensor([0, 1], dtype=torch.int32))
+
+    update_frontier_states = []
+
+    class _FakeEvent:
+        def record(self, stream=None):
+            pass
+
+        def synchronize(self):
+            pass
+
+    class _ForwardStepFallback:
+        draft_overlap = None
+        draft_attn_backend = None
+        last_graph_bs = 2
+        _last_mega_verify_flags = (False, False, False, False)
+
+        def plan_mega_interstep(self, bs, ctx):
+            return {
+                "use_graph": True,
+                "padded_bs": bs,
+                "actual_bs": bs,
+                "uniform_input_length": 4,
+                "padding_slot": 0,
+                "decode_query_tokens": None,
+                "packed": False,
+                "moe_specs": [],
+                "mega_moe_live_requests": None,
+            }
+
+        def collect_mega_decode_ops(self, *args, **kwargs):
+            return {
+                "table_entries": [],
+                "unpacked_tables": {},
+                "kda_op": None,
+                "kda_qsl_op": None,
+                "tls_op": None,
+                "tls_group_idx": -1,
+                "finalize": lambda: None,
+            }
+
+        def can_run(self, bs, ctx):
+            return True
+
+        def padded_bs(self, bs, ctx):
+            return bs
+
+        def __call__(self, *, bs, **kwargs):
+            return (
+                backend._predict_buf[: bs * 4].view(bs, 4),
+                backend._accept_length_buf[:bs],
+                None,
+                None,
+                None,
+            )
+
+    ex = object.__new__(ModelExecutor)
+    ex.device = "npu"
+    ex.device_module = SimpleNamespace(
+        stream=lambda s: nullcontext(),
+        Event=_FakeEvent,
+        Stream=lambda: SimpleNamespace(wait_stream=lambda o: None),
+    )
+    ex.execution_stream = SimpleNamespace(
+        wait_stream=lambda o: None, wait_event=lambda e: None
+    )
+    ex.default_stream = SimpleNamespace()
+    ex._d2h_stream = SimpleNamespace(wait_stream=lambda o: None)
+    ex._prev_d2h_event = None
+    ex._last_step_mega_post_verified = True
+    ex._last_step_mega_frontier_advanced = True
+    ex._last_step_mega_packed_d2h = True
+    ex._last_step_mega_packed_nan = True
+    ex._force_single_token_dirty = False
+    ex.log_step = 0
+    ex.config = SimpleNamespace(
+        grammar_backend="none",
+        output_length=4,
+        query_shard_size=1,
+        overlap_schedule_depth=0,
+        spec_algo=None,
+        spec_num_tokens=4,
+    )
+    ex.tree_spec = None
+    ex._validate_page_ids = False
+    ex.drafter = None
+    ex.dspark_context_producer = None
+    ex.sampling_backend = backend
+    ex.runtime_states = SimpleNamespace(
+        future_parent_map=None,
+        future_draft_q=None,
+        valid_cache_lengths=torch.zeros((4,), dtype=torch.int32),
+        future_input_map=torch.zeros((4, 4), dtype=torch.int32),
+        has_request_token_history=False,
+        input_vocab_size=16,
+        vocab_size=16,
+        stopped=torch.zeros((4,), dtype=torch.bool),
+        spec_candidates_ready=torch.zeros((4,), dtype=torch.bool),
+        bind_stop_criteria=lambda *a, **kw: None,
+    )
+    force_buf = torch.tensor([True, True, False, False], dtype=torch.bool)
+    ex.input_buffers = SimpleNamespace(
+        ngram_previous_tokens_buf=None,
+        mm_pad_substitute_ids={},
+        positions_buf=torch.zeros((8,), dtype=torch.int64),
+        seq_lens_buf=torch.zeros((4,), dtype=torch.int32),
+        req_pool_indices_buf=torch.zeros((4,), dtype=torch.int64),
+        input_ids_buf=torch.zeros((8,), dtype=torch.int32),
+        mrope_positions_buf=None,
+        execution_slots_buf=torch.zeros((4,), dtype=torch.int64),
+        state_write_req_pool_indices_buf=torch.zeros((4,), dtype=torch.int64),
+        input_lengths_buf=torch.ones((4,), dtype=torch.int32),
+        state_write_padding_pool_index=3,
+        max_bs=4,
+        max_num_tokens=32,
+        execution_slot_padding=3,
+        _row_slots=[torch.zeros((4,), dtype=torch.int64)],
+        input_start_offsets_buf=None,
+        active_request_mask_buf=None,
+        force_single_token_verify_buf=force_buf,
+        set_fresh_execution_slots_count=lambda n: None,
+        fill_input_buffers=lambda *a, **kw: None,
+        load_round_inputs=lambda *a, **kw: None,
+        fresh_execution_slots=lambda: torch.zeros((0,), dtype=torch.int64),
+        stage_input_buffers=lambda *a, **kw: (None, None),
+        extend_prefix_lens_buf=torch.zeros((0,), dtype=torch.int32),
+        extend_prefix_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_seq_lens_buf=torch.zeros((0,), dtype=torch.int32),
+        extend_seq_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_replay_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_prompt_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_state_checkpoint_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+    )
+    ex.nan_guard = SimpleNamespace(
+        is_enabled=False,
+        reset=lambda bs: None,
+        flags=torch.zeros((4,), dtype=torch.int32),
+        flags_cpu=None,
+    )
+    ex.attn_backend = SimpleNamespace(
+        reset_request_workspace=lambda *a, **kw: None,
+        reset_execution_workspace=lambda *a, **kw: None,
+    )
+    ex.token_to_kv_pool = SimpleNamespace()
+    ex.model_runner = SimpleNamespace(
+        mapping=SimpleNamespace(requires_forward_coordination=False)
+    )
+    ex.memory_saver_adapter = SimpleNamespace()
+    ex._cache_runtime_contract = SimpleNamespace()
+    ex.grammar_runtime = None
+    ex.mm_runtime = SimpleNamespace(build_positions_override=lambda **kw: None)
+    ex.request_ends = torch.tensor([7, 8, 0, 0], dtype=torch.int32)
+    ex.forward_step = _ForwardStepFallback()
+    ex._reset_valid_cache_length = lambda op: None
+    ex._stage_mega_interstep_h2d = lambda *a, **kw: (
+        SimpleNamespace(tables=lambda **kw2: {}),
+        torch.zeros((2,), dtype=torch.int64),
+        torch.zeros((2,), dtype=torch.int64),
+        None,
+        0,
+        torch.zeros((2,), dtype=torch.int32) if kw.get("decode_input_ids") is not None else None,
+        [],
+    )
+    ex._state_group_ids = lambda: ()
+    ex.complete_pending_drafting = lambda: None
+    ex._build_sampling_info = lambda bs, ne: SimpleNamespace()
+    ex._log_dp_sampling_route = lambda bs, ctx: None
+    ex._update_runtime_state = lambda **kw: update_frontier_states.append(
+        ex._last_step_mega_frontier_advanced
+    )
+
+    import tokenspeed_kernel_npu.ops.metadata as npu_meta_mod
+
+    monkeypatch.setattr(npu_meta_mod, "mega_interstep_decode_prep", lambda **kw: None)
+    monkeypatch.setattr(backend, "prepare_step", lambda *a, **kw: None)
+
+    op_with_did = SimpleNamespace(
+        num_extends=lambda: 0,
+        input_lengths=[4, 4],
+        request_ids=[1, 2],
+        request_pool_indices=[0, 1],
+        decode_input_ids=[10, 11],
+        extend_prefix_lens=[],
+        prefill_lengths=[],
+    )
+    res = ModelExecutor.execute_forward_op(
+        ex,
+        op_with_did,
+        [],
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=(),
+        admission_ids=[1, 2],
+    )
+    # Fallback replay (False, False, False, False) cleared stale True flags:
+    # clamp_ ran (99 -> 15), frontier_advanced was False, and non-packed request_ends [7, 8] was used.
+    assert update_frontier_states == [False]
+    assert int(res.output_tokens[1, 3].item()) == 15
+    assert res.output_request_ends.tolist() == [7, 8]
+    assert ex._force_single_token_dirty is True
+
+    # Next step has decode_input_ids=None -> clears dirty force_single_token_verify_buf!
+    op_no_did = SimpleNamespace(
+        num_extends=lambda: 0,
+        input_lengths=[4, 4],
+        request_ids=[1, 2],
+        request_pool_indices=[0, 1],
+        decode_input_ids=None,
+        extend_prefix_lens=[],
+        prefill_lengths=[],
+    )
+    ModelExecutor.execute_forward_op(
+        ex,
+        op_no_did,
+        [],
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=(),
+        admission_ids=[1, 2],
+    )
+    assert ex._force_single_token_dirty is False
+    assert force_buf.tolist() == [False, False, False, False]
+
+
+def test_has_mega_verify_and_post_for_none_logits(monkeypatch):
+    import tokenspeed.runtime.sampling.backends.ascend_full as ascend_full_mod
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+
+    monkeypatch.setattr(ascend_full_mod, "has_mega_verify_and_post", lambda: True)
+    backend = object.__new__(AscendFullSamplingBackend)
+    backend._tp_pg = None
+    backend.config = SimpleNamespace(
+        enable_output_logprobs=False,
+        enable_output_cumulative_probs=False,
+    )
+    backend._sampling_workspace = SimpleNamespace(
+        mega_scratch=torch.zeros((128,), dtype=torch.int32)
+    )
+    logits_output = SimpleNamespace(
+        next_token_logits=None,
+        logits_layout_plan=None,
+        input_token_logprobs=None,
+    )
+    assert backend.has_mega_verify_and_post_for(logits_output, 1, 8) is False

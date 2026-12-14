@@ -996,6 +996,7 @@ class ModelExecutor:
         self._last_step_mega_frontier_advanced = False
         self._last_step_mega_packed_d2h = False
         self._last_step_mega_packed_nan = False
+        self._force_single_token_dirty = False
         self._mega_post_verify_flags: tuple[bool, bool, bool, bool] = (
             False,
             False,
@@ -2140,12 +2141,15 @@ class ModelExecutor:
                             self.runtime_states, "ngram_accepted_tokens", None
                         )
                         is None
+                        and getattr(drafter, "draft_sampler", None) is None
+                        and bool(getattr(drafter, "_context_written", False))
                     )
                     post_args = {
                         **post_args,
                         "force_single_token_mask": (
                             ib.force_single_token_verify_buf[: ctx.bs]
-                            if ctx.decode_input_ids is not None
+                            if getattr(ib, "force_single_token_verify_buf", None)
+                            is not None
                             else None
                         ),
                         "stop_pool_indices": ib.state_write_req_pool_indices_buf[
@@ -2941,6 +2945,7 @@ class ModelExecutor:
                 # so the captured drafter steps' KV writes land on the dummy
                 # page (#955's aliasing hazard is handled at the table source).
                 ib = self.input_buffers
+                self._wait_prev_d2h_event()
                 with nvtx_range("forward_step idle", color="blue"):
                     self.forward_step(
                         bs=0,
@@ -3742,6 +3747,18 @@ class ModelExecutor:
                         tls_group_idx=tls_group_idx,
                     )
 
+                    if dev_did is not None:
+                        self._force_single_token_dirty = True
+                    elif getattr(self, "_force_single_token_dirty", False):
+                        if (
+                            getattr(
+                                self.input_buffers, "force_single_token_verify_buf", None
+                            )
+                            is not None
+                        ):
+                            self.input_buffers.force_single_token_verify_buf.zero_()
+                        self._force_single_token_dirty = False
+
                     self.input_buffers.set_fresh_execution_slots_count(num_fresh)
                     if num_fresh > 0:
                         self.attn_backend.reset_execution_workspace(
@@ -3883,6 +3900,17 @@ class ModelExecutor:
                         ngram_inputs=ngram_inputs,
                         raw_ids=raw_ids,
                     )
+                    if decode_input_ids is not None:
+                        self._force_single_token_dirty = True
+                    elif getattr(self, "_force_single_token_dirty", False):
+                        if (
+                            getattr(
+                                self.input_buffers, "force_single_token_verify_buf", None
+                            )
+                            is not None
+                        ):
+                            self.input_buffers.force_single_token_verify_buf.zero_()
+                        self._force_single_token_dirty = False
                     if (
                         self.sampling_backend.config.synthetic_acceptance_length
                         is not None
@@ -4110,6 +4138,10 @@ class ModelExecutor:
                             else bs
                         )
                         forward_step_start = time.perf_counter()
+                    self._last_step_mega_post_verified = False
+                    self._last_step_mega_frontier_advanced = False
+                    self._last_step_mega_packed_d2h = False
+                    self._last_step_mega_packed_nan = False
                     self._wait_prev_d2h_event()
                     (
                         output_tokens,
@@ -4151,7 +4183,7 @@ class ModelExecutor:
                     step_flags = getattr(
                         self.forward_step, "_last_mega_verify_flags", None
                     )
-                    if step_flags is not None and step_flags[0]:
+                    if step_flags is not None:
                         (
                             self._last_step_mega_post_verified,
                             self._last_step_mega_frontier_advanced,

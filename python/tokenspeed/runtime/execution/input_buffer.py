@@ -1082,6 +1082,7 @@ class InputBuffers:
         self.reset_row_slots()
         if batch_size > 0:
             self.input_lengths_buf[:batch_size].zero_()
+            self.force_single_token_verify_buf[:batch_size].zero_()
             self.state_write_req_pool_indices_buf[:batch_size].fill_(
                 self.state_write_padding_pool_index
             )

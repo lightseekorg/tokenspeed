@@ -1063,6 +1063,8 @@ class ForwardStepRunner:
 
         # Fill sampler buffers OUTSIDE the capture so RNG ops aren't recorded.
         self._prepare_sampling_capture(bs=bs, variant=variant)
+        if getattr(self.input_buffers, "force_single_token_verify_buf", None) is not None:
+            self.input_buffers.force_single_token_verify_buf[:bs].zero_()
         # Warmup forwards can mutate aliased metadata buffers, so refresh
         # them again immediately before graph capture records the final views.
         self._init_capture_metadata(bs, query_tokens=query_tokens)
@@ -1234,6 +1236,8 @@ class ForwardStepRunner:
                     bs=bs,
                     variant=CUDA_GRAPH_VARIANT_DEFAULT,
                 )
+                if getattr(self.input_buffers, "force_single_token_verify_buf", None) is not None:
+                    self.input_buffers.force_single_token_verify_buf[:bs].zero_()
                 self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
                 self._init_capture_metadata(bs)
                 self._capture_forward(bs, ctx, sampling_info)
