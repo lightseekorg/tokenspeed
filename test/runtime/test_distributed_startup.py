@@ -20,6 +20,7 @@
 
 """Communication capacity is resolved before a first prefill can use it."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -170,14 +171,15 @@ def _check_the_pin_precedes_the_cuda_context() -> None:
     policy the pin leaves on the thread."""
     import ctypes
     import ctypes.util
-    import os
 
     import tokenspeed_kernel.ops.communication.fabric as fabric
     import tokenspeed_kernel.ops.communication.iris as kernel_iris
     from tokenspeed_kernel.host_memory import host_numa_node
+    from tokenspeed_kernel.platform import current_platform
 
     import tokenspeed.runtime.distributed.comm_backend as comm_backend
     import tokenspeed.runtime.execution.distributed_initializer as initializer
+    from tokenspeed.runtime.cache.host_allocation import numa_binding_available
 
     driver = ctypes.CDLL("libcuda.so.1")
     assert driver.cuInit(0) == 0
@@ -193,7 +195,7 @@ def _check_the_pin_precedes_the_cuda_context() -> None:
         )
         return bool(active.value)
 
-    args = ServerArgs(model="x", device="cuda", world_size=2, nprocs_per_node=2)
+    args = ServerArgs(model="x", device="cuda", world_size=1, nprocs_per_node=1)
     args.mapping.rank = 0
     ports = PortArgs(
         tokenizer_ipc_name="tcp://127.0.0.1:8295",
@@ -213,6 +215,7 @@ def _check_the_pin_precedes_the_cuda_context() -> None:
     def recording_pin(gpu_id: int) -> None:
         pinned_with_context.append(context_active())
         pin(gpu_id)
+        pinned_with_context.append(context_active())
 
     initializer.maybe_set_numa_aware_cpu_affinity = recording_pin
     query = initializer.get_available_gpu_memory
@@ -228,16 +231,23 @@ def _check_the_pin_precedes_the_cuda_context() -> None:
     unconstrained = os.sched_getaffinity(0) == set(range(os.cpu_count()))
     assert not context_active()
     DistributedInitializer.initialize(config)
-    assert pinned_with_context == [False]
+    assert pinned_with_context == [False, False]
     assert context_active()
     print("pinned before the CUDA context", flush=True)
+    node = host_numa_node(0)
+    cpu_sets = current_platform().numa_cpu_affinity
+    if not (
+        unconstrained
+        and node is not None
+        and numa_binding_available()
+        and cpu_sets
+        and cpu_sets[0]
+    ):
+        print("pin skipped: no unconstrained NUMA pin and libnuma here", flush=True)
+        return
     numa = ctypes.CDLL(ctypes.util.find_library("numa"), use_errno=True)
     mode, mask = ctypes.c_int(), (ctypes.c_ulong * 16)()
     assert numa.get_mempolicy(ctypes.byref(mode), mask, 16 * 64 + 1, None, 0) == 0
-    node = host_numa_node(0)
-    if not unconstrained or node is None:
-        print("pin skipped: constrained affinity or no host node", flush=True)
-        return
     nodes = [n for n in range(16 * 64) if mask[n // 64] >> (n % 64) & 1]
     assert (mode.value, nodes) == (2, [node]), (mode.value, nodes)
     print(f"memory bound to host node {node}", flush=True)
@@ -262,6 +272,7 @@ def test_the_worker_pins_its_numa_node_before_creating_its_cuda_context() -> Non
             "_check_the_pin_precedes_the_cuda_context as check; check()",
         ],
         cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY": "true"},
         capture_output=True,
         text=True,
         timeout=300,
@@ -269,5 +280,5 @@ def test_the_worker_pins_its_numa_node_before_creating_its_cuda_context() -> Non
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-4000:]
     assert "pinned before the CUDA context" in result.stdout
     if "pin skipped" in result.stdout:
-        pytest.skip("the worker pin is a no-op under a constrained CPU affinity")
+        pytest.skip("the worker pin or its memory bind is a no-op on this host")
     assert "memory bound to host node" in result.stdout

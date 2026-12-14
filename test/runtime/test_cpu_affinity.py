@@ -59,6 +59,7 @@ def worker(monkeypatch):
     # Device d sits on host node d; record the binds instead of changing this process's policy.
     monkeypatch.setattr(common, "host_numa_node", lambda device_id: device_id)
     monkeypatch.setattr(common, "bind_pages_to_node", process.memory_nodes.append)
+    monkeypatch.setattr(common, "numa_binding_available", lambda: True)
     platform = PlatformInfo(
         vendor="nvidia",
         arch_version=ArchVersion(9, 1),
@@ -98,6 +99,19 @@ def test_disabled_or_externally_constrained_affinity_is_preserved(
     monkeypatch.setattr(common, "current_platform", lambda: platform)
     common.maybe_set_numa_aware_cpu_affinity(0)
     assert process.cpus == original
+    assert process.memory_nodes == []
+
+
+@pytest.mark.parametrize("missing", ["libnuma", "host node"])
+def test_the_pin_holds_without_a_memory_bind(monkeypatch, worker, missing):
+    process, platform = worker
+    if missing == "libnuma":
+        monkeypatch.setattr(common, "numa_binding_available", lambda: False)
+    else:
+        monkeypatch.setattr(common, "host_numa_node", lambda device_id: None)
+    monkeypatch.setattr(common, "current_platform", lambda: platform)
+    common.maybe_set_numa_aware_cpu_affinity(1)
+    assert process.cpus == [2, 3, 6, 7]
     assert process.memory_nodes == []
 
 

@@ -104,7 +104,7 @@ def pages_on_node(numa_node: int | None) -> Iterator[None]:
     if numa_node is None:
         yield
         return
-    numa = _numa_library(numa_node)
+    numa = _numa_library()
     word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
     # The kernel reads and writes maxnode - 1 bits of a mask.
     maxnode = _NODE_MASK_BITS + 1
@@ -130,13 +130,23 @@ def bind_pages_to_node(numa_node: int) -> None:
     kernel does not reclaim per node (``vm.zone_reclaim_mode`` 0). Bound,
     the node reclaims its page cache instead.
     """
-    _bind_to_node(_numa_library(numa_node), numa_node)
+    _bind_to_node(_numa_library(), numa_node)
 
 
-def _numa_library(numa_node: int) -> ctypes.CDLL:
+def numa_binding_available() -> bool:
+    """Whether this process may bind Host memory to a node: libnuma is present and
+    the memory-policy calls are permitted, which a container's default seccomp
+    profile denies without ``CAP_SYS_NICE``."""
+    if ctypes.util.find_library("numa") is None:
+        return False
+    mode = ctypes.c_int()
+    return _numa_library().get_mempolicy(ctypes.byref(mode), None, 0, None, 0) == 0
+
+
+def _numa_library() -> ctypes.CDLL:
     library = ctypes.util.find_library("numa")
     if library is None:
-        raise OSError(f"binding Host memory to NUMA node {numa_node} needs libnuma")
+        raise OSError("binding Host memory to a NUMA node needs libnuma")
     numa = ctypes.CDLL(library, use_errno=True)
     numa.get_mempolicy.argtypes = [
         ctypes.POINTER(ctypes.c_int),
