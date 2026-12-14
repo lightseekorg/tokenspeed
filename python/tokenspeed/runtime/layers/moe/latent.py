@@ -785,7 +785,7 @@ class LatentMoELayer(nn.Module):
         # When overlap is enabled, StreamFork runs the shared-expert MLP on
         # its auxiliary stream while routed-expert work remains on the primary
         # stream. Leaving the scope joins both streams before Iris collectives.
-        with self.stream_fork.scope(enable=overlap_shared) as fork:
+        with self.stream_fork.scope(enable=overlap_shared, hip_graph=False) as fork:
             with fork.branch():
                 run_shared_branch()
 

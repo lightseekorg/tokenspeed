@@ -64,7 +64,7 @@ def test_staged_branch_event_generations(monkeypatch, enable, overlap):
     monkeypatch.setattr(cuda_stream.torch.cuda, "stream", stream_context)
     fork = cuda_stream.StreamFork("aux")
     for _ in range(2):
-        with fork.scope(enable=enable, overlap=overlap):
+        with fork.scope(enable=enable, overlap=overlap, hip_graph=False):
             with fork.branch():
                 fork.record_checkpoint()
             fork.join_checkpoint()
@@ -119,7 +119,7 @@ def test_captured_join_leaves_main_one_dependency(explicit_join):
     fork = cuda_stream.StreamFork(aux)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=main):
-        with fork.scope(enable=True):
+        with fork.scope(enable=True, hip_graph=False):
             fork.join()  # nothing to join yet
             with fork.branch():
                 x.add_(1)
@@ -164,7 +164,7 @@ def test_captured_branch_stream_follows_platform(hip_graph):
     assert torch.equal(x, torch.ones_like(x))
     assert torch.equal(y, torch.full_like(y, 3))
     # Outside a capture the branch keeps the auxiliary stream on every platform.
-    with fork.scope(enable=True):
+    with fork.scope(enable=True, hip_graph=False):
         with fork.branch():
             assert torch.cuda.current_stream() == aux
             x.add_(1)

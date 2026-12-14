@@ -746,7 +746,9 @@ class DeepseekV4MoE(nn.Module):
                     routing_staged=routing_staged,
                 )
         shared = None
-        with self.stream_fork.scope(enable=get_is_capture_mode()) as fork:
+        with self.stream_fork.scope(
+            enable=get_is_capture_mode(), hip_graph=False
+        ) as fork:
             with nvtx_range("moe_mega_experts"):
                 routed = self._forward_routed_experts(
                     hidden_states,

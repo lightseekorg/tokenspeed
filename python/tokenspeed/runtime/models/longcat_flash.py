@@ -450,7 +450,7 @@ class _RuntimeLongcatMoE(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
     ) -> torch.Tensor:
-        with self.stream_fork.scope(enable=_get_is_capture_mode()):
+        with self.stream_fork.scope(enable=_get_is_capture_mode(), hip_graph=False):
             router_logits = self.router(hidden_states)
             if hidden_states.shape[0] > 0:
                 topk_output = self.topk(

@@ -61,7 +61,7 @@ class StreamFork:
         self._joined = True
 
     @contextmanager
-    def scope(self, *, enable: bool, overlap: bool = True, hip_graph: bool = False):
+    def scope(self, *, enable: bool, overlap: bool = True, hip_graph: bool):
         """Configure auxiliary-stream execution for work in this scope.
 
         Under a HIP graph capture, branches stay on the current stream (see
