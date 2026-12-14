@@ -317,6 +317,8 @@ def _place_workers(
     # A local mask may cover only part of a node. A remote placement can
     # use any free core on its chosen node, after satisfying local workers.
     choices = []
+    group_sizes = Counter()
+    group_slots = {}
     mask_classes = {}
     mask_ids = {}
     reachable = {node: {w: set() for w in demand} for node in pools}
@@ -337,6 +339,19 @@ def _place_workers(
                 )
             options.append((1, distances[rank].get(node, 0), node))
         choices.append(options)
+        # Workers with the same local options contend for the same slots.
+        # A missing mask ID denotes the full pool on this node.
+        group = tuple(
+            (node, mask_ids.get((rank, node)))
+            for remote, _, node in options
+            if not remote
+        )
+        group_sizes[group] += 1
+        if group not in group_slots:
+            group_slots[group] = sum(
+                min(len(eligible[node][w]) // count for w, count in demand.items())
+                for node, _ in group
+            )
 
     # Count overlapping local masks only once. Otherwise a scarce subset of
     # a socket can trigger a search over every permutation of identical NPUs.
@@ -344,7 +359,9 @@ def _place_workers(
         min(len(groups[w]) // n for w, n in demand.items())
         for groups in reachable.values()
     )
-    min_remote = max(0, len(local) - local_slots)
+    shortage = sum(max(0, size - group_slots[g]) for g, size in group_sizes.items())
+    # These bounds can count the same remote workers.
+    min_remote = max(shortage, len(local) - local_slots)
     if target is not None and min_remote > target[0]:
         return None
     order = sorted(

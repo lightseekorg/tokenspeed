@@ -311,6 +311,31 @@ def test_partial_node_masks_preserve_distinct_local_groups():
     assert time.process_time() - start < 5
 
 
+@pytest.mark.parametrize(
+    "sizes,narrow,wide,local_workers",
+    [
+        ([48] * 8, (0, 1, 2, 48, 49, 50), tuple(range(3, 48)), 8),
+        ([3] + [48] * 7, (0, 1, 2), tuple(range(3, 51)), 5),
+    ],
+)
+def test_local_capacity_bound_for_skewed_worker_groups(
+    sizes, narrow, wide, local_workers
+):
+    cores = _cores(sizes, smt=1)
+    masks = (narrow,) * 14 + (wide,) * 2
+    start = time.process_time()
+    plan = plan_cpu_affinity(cores, masks, 20)
+    elapsed = time.process_time() - start
+    local = sum(
+        set(cpus).issubset(mask)
+        for cpus, mask in zip(plan.worker_cpus, masks, strict=True)
+    )
+    assert local == local_workers
+    assert plan.cores_per_worker == 1
+    assert len(set().union(*plan.worker_cpus)) == 16
+    assert elapsed < 5
+
+
 def test_local_partial_cores_win_over_remote_full_cores():
     cores = _cores([8]) + (CpuCore(1, (16,)), CpuCore(1, (17,)))
     plan = _check_plan(cores, ((16, 17),) * 2, 20, 1)
