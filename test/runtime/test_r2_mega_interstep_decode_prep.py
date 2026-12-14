@@ -595,7 +595,7 @@ class R2ContractAndUnitTests(unittest.TestCase):
         )
         executor.input_buffers = SimpleNamespace(
             ngram_previous_tokens_buf=None,
-            mm_pad_substitute_ids=False,
+            mm_pad_substitute_ids={1: 221, 2: 214},
             positions_buf=torch.zeros((8,), dtype=torch.int64),
             seq_lens_buf=torch.zeros((4,), dtype=torch.int32),
             req_pool_indices_buf=torch.zeros((4,), dtype=torch.int64),

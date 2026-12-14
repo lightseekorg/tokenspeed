@@ -3461,7 +3461,6 @@ class ModelExecutor:
                 and input_logprob_plan is None
                 and self.tree_spec is None
                 and multimodal_context is None
-                and not self.input_buffers.mm_pad_substitute_ids
                 and grammar_inputs is None
                 and self.config.grammar_backend in (None, "none")
                 and not self._validate_page_ids
