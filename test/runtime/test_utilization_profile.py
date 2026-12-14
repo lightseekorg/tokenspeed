@@ -36,8 +36,8 @@ from pathlib import Path
 import pytest
 import torch
 from tokenspeed_kernel.op_profile import profiled
-from tokenspeed_kernel.profile_graph import GraphReplayCollector, ProfileStep
 from tokenspeed_kernel.profile_nsys import finalize_graph_nsight, finalize_nsight
+from tokenspeed_kernel.profile_nvtx import GraphReplayCollector, ProfileStep
 
 from tokenspeed.runtime.execution.types import ModelExecutionResult
 from tokenspeed.runtime.execution.utilization_profile import (
@@ -299,7 +299,7 @@ def _workload(root: Path, mode: str) -> None:
             graph_key=graph_key, batch_size=1, query_width=1
         ), torch.cuda.graph(graph, stream=stream):
             graph_output = model(decode)
-    profiler.arm()
+    profiler.start_window()
     forward(1, decode)
     assert not profiler.output.exists()
     prefill_output = forward(2, prefill)
@@ -310,12 +310,12 @@ def _workload(root: Path, mode: str) -> None:
     outputs = _outputs(root, mode)
     if fallback:
         forward(4, decode)
-        window = profiler.stop()
+        window = profiler.stop_window()
         assert window["persisted_eager"] == (1 if mixed else 2)
         assert window["persisted_payloads"] == int(mixed)
         assert window["dropped_metadata"] == 0
         saved = [path.read_bytes() for path in outputs]
-        from tokenspeed_kernel.profile_eager import (
+        from tokenspeed_kernel.profile_nsys import (
             merge_forward_binding,
             read_eager_sidecar,
         )
@@ -343,7 +343,7 @@ def _workload(root: Path, mode: str) -> None:
         saved = [path.read_bytes() for path in outputs]
         forward(4, decode)
         assert [path.read_bytes() for path in outputs] == saved
-        profiler.stop()
+        profiler.stop_window()
     assert not (root / "rank-0.step-4.eager.json").exists()
     stream.synchronize()
     torch.testing.assert_close(prefill_output, reference(prefill), rtol=0.01, atol=2e-5)
@@ -607,14 +607,14 @@ def test_runtime_window_stop_manifest_and_config_snapshot(
     assert (
         profile.begin_step(step=1, request_ids=("warmup",), pool_indices=(1,)) is None
     )
-    profile.arm()
+    profile.start_window()
     step = profile.begin_step(step=20, request_ids=("measured",), pool_indices=(2,))
     event = object()
     step.unavailable("prefill_graph_capture_not_observed")
     step.bind_forward_id(200)
     step.bind_result_event(event)
     step.device_results_ready(event)
-    state = profile.stop()
+    state = profile.stop_window()
     assert (
         state["observed_serving_steps"] == 1
         and state["selected_steps"] == 1

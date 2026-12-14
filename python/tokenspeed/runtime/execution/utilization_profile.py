@@ -36,14 +36,15 @@ from tokenspeed_kernel.op_profile import (
     ProfileSession,
 )
 from tokenspeed_kernel.profile_costs import default_cost_registry
-from tokenspeed_kernel.profile_graph import (
+from tokenspeed_kernel.profile_nvtx import (
     GraphCapture,
     GraphNodes,
     GraphReplayCollector,
+    NvtxTimeline,
+    NvtxUnavailableError,
     ProfileStep,
     ProfileWindow,
 )
-from tokenspeed_kernel.profile_nvtx import NvtxTimeline, NvtxUnavailableError
 from tokenspeed_kernel.profile_utilization import HardwareProfile
 
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
@@ -285,10 +286,10 @@ class RuntimeUtilizationProfile:
         torch.cuda.profiler.start()
         self._capture_collection_started = True
 
-    def arm(self) -> bool:
-        """Arm the logical window and report whether CUDA collection is running."""
+    def start_window(self) -> bool:
+        """Start the logical window and report whether CUDA collection is running."""
         collector = self._collector()
-        self._window.arm()
+        self._window.start()
         try:
             collector.emit(
                 dict(
@@ -304,7 +305,7 @@ class RuntimeUtilizationProfile:
             raise
         return self._capture_collection_started
 
-    def stop(self):
+    def stop_window(self):
         self._window.stop()
         self._finish_eager(None)
         state = self._collector().flush_ready()

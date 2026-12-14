@@ -32,7 +32,7 @@ from pathlib import Path
 
 import torch
 from tokenspeed_kernel.op_profile import ProfileSession
-from tokenspeed_kernel.profile_nsys import annotate_torch_trace
+from tokenspeed_kernel.profile_torch import annotate_torch_trace
 from tokenspeed_kernel.profile_utilization import HardwareProfile
 
 hardware = HardwareProfile.from_file(
@@ -172,7 +172,7 @@ Omit the two library paths for eager-only runs. For CUDA Graph, use
 `nsys profile --trace=cuda,nvtx --cuda-graph-trace=node`.
 The CUDA and CUPTI paths must resolve to the libraries in use. Keep full
 process node tracing with `--capture-range=none` so capture and clone
-relationships survive. Arm the requested window with `Engine.start_profile`
+relationships survive. Start the requested window with `Engine.start_profile`
 after warmup. Use a new run ID and output directory for each window.
 
 Graph capture records scope parents and node IDs once. Replay uses no

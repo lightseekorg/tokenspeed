@@ -29,7 +29,7 @@ from pathlib import Path
 import pytest
 from tokenspeed_kernel import profile_communication as communication
 from tokenspeed_kernel.op_profile import OpCost, OpRecord, TensorDescription
-from tokenspeed_kernel.profile_communication_inventory import (
+from tokenspeed_kernel.profile_communication import (
     capture_inventory,
     communication_inventory,
 )

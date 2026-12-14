@@ -39,7 +39,7 @@ from tokenspeed_kernel.op_profile import (
     record_selected_kernel,
     wrap_op_for_profiling,
 )
-from tokenspeed_kernel.profile_attention_moe import (
+from tokenspeed_kernel.profile_costs_core_fusion_op import (
     grouped_expert_cost,
     grouped_experts_cost_v2,
     mla_decode_cost,
@@ -506,6 +506,21 @@ def test_torch_value_projection_retains_flops_and_io_without_engine_proof():
         + op.outputs["return"].logical_bytes
     )
     assert cost.compute_type is None
+
+
+def test_mla_fused_gate_counts_projection_once_without_latent_io():
+    op = mla_record("query_axis")
+    weight = description((8, 512, 128))
+    output = description((8, 1024))
+    fused = replace(
+        op,
+        inputs={**op.inputs, "value_weight": weight, "gate": output},
+        outputs={"return": output},
+    )
+    # The fused boundary reads the gate and writes projected values, not latents.
+    flops = 18452480 + 2 * 8 * 8 * 512 * 128
+    reads = 230416 + weight.logical_bytes + output.logical_bytes
+    _check_cost(mla_decode_cost_v2(fused), flops, reads, output.logical_bytes)
 
 
 def test_grouped_expert_group_major_routes_with_ep8():

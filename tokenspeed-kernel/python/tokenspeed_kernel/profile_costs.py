@@ -1400,7 +1400,7 @@ def _check_hbm_policy(hbm_policy):
 
 def register_compute_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
     """Register CPU cost rules. Only explicit engine evidence selects a compute peak."""
-    from tokenspeed_kernel.profile_attention_moe import register_graph_costs
+    from tokenspeed_kernel.profile_costs_core_fusion_op import register_graph_costs
 
     _check_hbm_policy(hbm_policy)
     register_graph_costs(registry, hbm_policy=hbm_policy)

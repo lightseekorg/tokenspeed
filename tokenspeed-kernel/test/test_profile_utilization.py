@@ -780,7 +780,7 @@ def test_nested_layer_counts_each_descendant_op_once(fixture):
 
 
 def test_torch_trace_projects_only_correlated_device_work(analysis_inputs):
-    from tokenspeed_kernel.profile_nsys import annotate_torch_trace
+    from tokenspeed_kernel.profile_torch import annotate_torch_trace
 
     report, _, hardware = analysis_inputs
     report["layers"][1]["layer_id"] = None
@@ -1369,11 +1369,11 @@ def test_native_collection_records_identity_without_events_or_timing_sync(
     from itertools import count
 
     import tokenspeed_kernel.profile_nvtx as native
-    from tokenspeed_kernel.profile_eager import (
+    from tokenspeed_kernel.profile_nsys import (
         merge_forward_binding,
         read_eager_sidecar,
     )
-    from tokenspeed_kernel.profile_graph import GraphReplayCollector, ProfileStep
+    from tokenspeed_kernel.profile_nvtx import GraphReplayCollector, ProfileStep
 
     _, costs, _, hardware, layer = fixture
     emitted = []

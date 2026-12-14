@@ -36,34 +36,86 @@ from math import prod
 from pathlib import Path
 
 from tokenspeed_kernel.op_profile import CostRegistry
-from tokenspeed_kernel.profile_communication import bind_capture_communication
+from tokenspeed_kernel.profile_communication import (
+    bind_capture_communication,
+    capture_inventory,
+)
 from tokenspeed_kernel.profile_costs import (
     default_cost_registry as default_cost_registry,
 )
-from tokenspeed_kernel.profile_eager import analyze_eager_step, merge_forward_binding
-from tokenspeed_kernel.profile_native_activity import (
-    activity_projection,
+from tokenspeed_kernel.profile_native_report import (
     ancestors,
-    engine_evidence,
-    integer,
-    iter_gpu_activities,
+    file_source,
     open_trace,
-    read_graph_capture,
-    read_replay_index,
-    scope_coverage,
-    scope_records,
-    step_identity,
     trace_tables,
-    union_duration,
-    validate_capture_identity,
 )
-from tokenspeed_kernel.profile_native_report import file_source
+from tokenspeed_kernel.profile_nsys import (
+    activity_projection,
+    analyze_eager_step,
+    engine_evidence,
+    iter_gpu_activities,
+    merge_forward_binding,
+    scope_coverage,
+    step_identity,
+    union_duration,
+)
 from tokenspeed_kernel.profile_utilization import (
     costs_by_label,
     hardware_for_analysis,
+    integer,
     invalidate_metrics,
+    scope_records,
     scope_row,
 )
+
+
+def read_replay_index(path: Path, manifest: dict):
+    """Index ready records and late bindings for one collector window."""
+    identity = manifest["run_id"], manifest["rank"]
+    ready, bindings = {}, {}
+    with path.open() as stream:
+        records = (json.loads(line) for line in stream if line.strip())
+        for index, row in enumerate(records):
+            if (row.get("run_id"), row.get("rank")) != identity:
+                raise ValueError("Cross-run/rank replay index")
+            event = row.get("event")
+            if event == "window_started":
+                if index or any(
+                    not integer(row.get(key), minimum=1)
+                    or row[key] != manifest.get(key)
+                    for key in ("start_step", "num_steps")
+                ):
+                    raise ValueError("Invalid or misplaced collector window header")
+                continue
+            if event not in {"forward_identity_bound", "device_results_ready"}:
+                raise ValueError(f"Unsupported replay index event: {event!r}")
+            step = row["step_id"]
+            if not isinstance(step, str) or not step:
+                raise ValueError("Invalid replay step identity")
+            if event == "forward_identity_bound":
+                if bindings.setdefault(step, row) != row:
+                    raise ValueError("Ambiguous late ForwardId binding")
+            elif step in ready:
+                raise ValueError("Duplicate device-ready step identity")
+            else:
+                ready[step] = row
+    return ready, bindings
+
+
+def read_graph_capture(path: Path) -> dict:
+    capture = json.loads(path.read_text())
+    if (
+        capture.get("schema_version") != 1
+        or capture.get("execution_mode") != "cuda_graph_capture"
+    ):
+        raise ValueError("Unsupported graph capture schema")
+    return capture
+
+
+def validate_capture_identity(capture: dict, row: dict) -> None:
+    for name in ("run_id", "rank", "capture_id", "process_id"):
+        if capture.get(name) != row.get(name):
+            raise ValueError(f"Capture/replay {name} mismatch")
 
 
 def decode_replay(capture: dict, row: dict, *, payload_path: Path) -> dict:
@@ -538,8 +590,6 @@ def analyze_graph_replays(
     ):
         raise ValueError("Unsupported collector window schema")
     if sealed_communication_artifacts is None:
-        from tokenspeed_kernel.profile_communication_inventory import capture_inventory
-
         sealed_communication_artifacts = capture_inventory(
             window.resolve().parent, run_id=manifest["run_id"]
         )

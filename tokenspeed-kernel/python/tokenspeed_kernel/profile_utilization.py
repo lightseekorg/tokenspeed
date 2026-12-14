@@ -34,13 +34,22 @@ from pathlib import Path
 from typing import Any
 
 from tokenspeed_kernel.profile_costs import CollectiveTraffic
-from tokenspeed_kernel.profile_native_activity import integer, scope_records
 from tokenspeed_kernel.profile_native_report import (
     communication_diagnostics,
     communication_rates,
     communication_utilization_label,
     roofline_label,
 )
+
+
+def integer(value, *, minimum=0):
+    return type(value) is int and value >= minimum
+
+
+def scope_records(report):
+    for kind, records in (("op", report["ops"]), ("layer", report["layers"])):
+        for record in records:
+            yield kind, record
 
 
 def _positive(value: Any) -> bool:

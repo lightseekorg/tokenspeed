@@ -426,17 +426,17 @@ class Profiler:
 
         early_collection = False
         if os.environ.get("TOKENSPEED_TIMELINE_CONFIG") and self._device is not None:
-            # Arm before starting any backend. A failed control request must
+            # Start the window before any backend. A failed control request must
             # neither escape into the data plane nor stop startup collection.
             self._timeline_window_started = True
             try:
-                early_collection = self._device.arm_utilization_profile()
+                early_collection = self._device.start_utilization_window()
             except Exception as exc:
-                logger.exception("Failed to arm utilization timeline")
+                logger.exception("Failed to start utilization window")
                 self.init_profiler()
                 return ProfileReqOutput(
                     success=False,
-                    message=f"Failed to arm utilization timeline: {exc}. "
+                    message=f"Failed to start utilization window: {exc}. "
                     "Start a fresh engine/run to retry.",
                 )
 
@@ -586,7 +586,7 @@ class Profiler:
             torch.cuda.memory._record_memory_history(enabled=None)
 
         if os.environ.get("TOKENSPEED_TIMELINE_CONFIG") and self._device is not None:
-            self._device.stop_utilization_profile()
+            self._device.stop_utilization_window()
 
         if self._cuda_collection_active:
             torch.cuda.cudart().cudaProfilerStop()

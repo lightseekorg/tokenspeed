@@ -37,7 +37,7 @@ from tokenspeed_kernel.op_profile import (
     wrap_op_for_profiling,
 )
 from tokenspeed_kernel.profile_costs import DenseMatmulCost
-from tokenspeed_kernel.profile_graph import (
+from tokenspeed_kernel.profile_nvtx import (
     GraphCapture,
     GraphReplayCollector,
     IntegerSnapshot,
@@ -710,19 +710,19 @@ def test_index_flush_failure_retains_slots_and_does_not_hang(
     collector.close()
 
 
-def test_window_is_relative_to_profile_arm_not_warmup():
-    from tokenspeed_kernel.profile_graph import ProfileWindow
+def test_window_is_relative_to_profile_start_not_warmup():
+    from tokenspeed_kernel.profile_nvtx import ProfileWindow
 
     window = ProfileWindow(start_step=2, num_steps=2)
     for _ in range(20):
         assert not window.select()
     assert window.observed == window.selected == 0
-    window.arm()
+    window.start()
     assert [window.select() for _ in range(5)] == [False, True, True, False, False]
     window.stop()
     assert not window.select() and window.observed == 5
     with pytest.raises(ValueError, match="one window"):
-        window.arm()
+        window.start()
 
 
 def test_declared_paths_skip_properties_and_snapshot_namedtuple_matrix():

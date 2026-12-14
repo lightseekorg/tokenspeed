@@ -33,16 +33,36 @@ import csv
 import hashlib
 import json
 import re
+import sqlite3
 import subprocess
 import tempfile
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 
-from tokenspeed_kernel.profile_native_activity import (
-    ancestors,
-    open_trace,
-    trace_tables,
-)
+
+def open_trace(path: Path):
+    db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    return closing(db)
+
+
+def trace_tables(db):
+    return {
+        r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+
+
+def ancestors(scope, scopes):
+    seen = {scope.get("scope_id")}
+    parent = scope.get("parent_scope_id")
+    while parent is not None:
+        if parent in seen or parent not in scopes:
+            raise ValueError("Cycle or missing parent in recorded scope ancestry")
+        seen.add(parent)
+        scope = scopes[parent]
+        yield scope
+        parent = scope.get("parent_scope_id")
 
 
 def roofline_label(metrics: dict) -> str:
