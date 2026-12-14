@@ -978,10 +978,18 @@ def _bounded_reference(full, causal, columns):
 
 
 def _check_bounded_compact(table, requests, causal, columns):
-    full = index_candidates.compact_index_pages(table, requests, causal, PAGE_SIZE)
+    full = index_candidates.compact_index_pages(
+        table, requests, causal, PAGE_SIZE, query_group_size=1
+    )
     overflow = torch.full((requests.numel(),), -7, dtype=torch.int32, device="cuda")
     bounded = index_candidates.compact_index_pages(
-        table, requests, causal, PAGE_SIZE, columns=columns, overflow=overflow
+        table,
+        requests,
+        causal,
+        PAGE_SIZE,
+        query_group_size=1,
+        columns=columns,
+        overflow=overflow,
     )
     expected = _bounded_reference(full, causal, columns)
     for actual, want in zip((*bounded, overflow), expected, strict=True):
@@ -997,7 +1005,9 @@ def test_bounded_compact_matches_full_width_compact(cols):
     the rest as overflow; an output at least the widest row's is the
     full-width compaction, zero-padded."""
     table, requests, causal = _compact_inputs(cols, rows=12, seed=cols)
-    full = index_candidates.compact_index_pages(table, requests, causal, PAGE_SIZE)
+    full = index_candidates.compact_index_pages(
+        table, requests, causal, PAGE_SIZE, query_group_size=1
+    )
     widest = int((full[0] > 0).sum(1).max())
     last = int((full[0][-1] > 0).sum())
     assert last > 0
@@ -1021,7 +1031,7 @@ def test_bounded_compact_matches_full_width_compact(cols):
     positions = storage[1, : rows * columns].view(rows, columns)
     lengths = torch.empty((rows, 1), dtype=torch.int32, device="cuda")
     index_candidates._launch_compact_bounded(
-        table, requests, causal, PAGE_SIZE, pages, positions, lengths, None
+        table, requests, causal, PAGE_SIZE, pages, positions, lengths, None, 1
     )
     assert (storage[:, rows * columns :] == -7).all()
     # No overflow output on this launch, so compare the first three planes only.
@@ -1148,6 +1158,7 @@ def test_owned_width_candidates_match_full_width():
             solution="deep_gemm",
             columns=columns,
             logits_dtype=torch.float32,
+            query_group_size=None,
         )
 
     def candidates(start, end, pages):

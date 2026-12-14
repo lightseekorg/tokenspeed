@@ -25,6 +25,8 @@ from typing import ClassVar
 
 import torch
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -138,6 +140,19 @@ def dsa_kv_cache_row_elements(config: AttnConfig) -> int:
     return spec.cache_row_elements(config)
 
 
+# History tokens a KVP prefill over gathered histories gathers; longer ones keep the sharded arm.
+DSA_KVP_HISTORY_TOKENS = 128 * 1024
+
+
+def dsa_kvp_history_gather_tokens(config: AttnConfig, max_model_len: int) -> int:
+    """History tokens the gathered-history workspace holds: the model length,
+    or, for a KVP prefill over gathered histories that splits its rows
+    (:func:`dsa_kvp_history_rows_sharded`), at most ``DSA_KVP_HISTORY_TOKENS``."""
+    if dsa_kvp_history_rows_sharded(config):
+        return min(int(max_model_len), DSA_KVP_HISTORY_TOKENS)
+    return int(max_model_len)
+
+
 def dsa_history_gather_workspace_bytes(
     config: AttnConfig, *, max_model_len: int
 ) -> int:
@@ -158,7 +173,8 @@ def dsa_history_gather_workspace_bytes(
     if spec is None:
         raise ValueError("the history gather workspace is a DSA quantity")
     rows = dsa_history_gather_workspace_rows(
-        max_model_len, page_size=dsa_history_gather_page_size(config)
+        dsa_kvp_history_gather_tokens(config, max_model_len),
+        page_size=dsa_history_gather_page_size(config),
     )
     kv_bytes = (
         dsa_kv_cache_row_elements(config)
@@ -178,17 +194,79 @@ def dsa_kvp_history_prefill(config: AttnConfig) -> bool:
     the sharded arm's query gather and partials exchange.
 
     The target over KVP pages without query context parallelism (which has
-    its own sharded arm) on AMD GPUs, where it is validated; NVIDIA and the
-    Ascend leaf keep their KVP prefill. A bitwise envelope keeps the sharded
-    arm too: this one attends each row in one pass where the sharded arm
-    merges per-owner partials, so it rounds differently."""
+    its own sharded arm) on AMD GPUs, and on NVIDIA GPUs whose sparse prefill
+    core declares ``row_shard`` (:func:`_dsa_prefill_core_shards_rows`), where
+    the arm splits the rows over the group
+    (:func:`dsa_kvp_history_rows_sharded`); other NVIDIA cores and the Ascend
+    leaf keep their KVP prefill. A bitwise envelope keeps the sharded arm too:
+    this one attends each row in one pass where the sharded arm merges
+    per-owner partials, so it rounds differently."""
     if config.qcp_size > 1 or config.kvp_size == 1:
         return False
     if config.component(DSAConfig) is None or config.is_draft:
         return False
-    if not current_platform().is_amd:
+    if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
         return False
-    return global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+    platform = current_platform()
+    if platform.is_amd:
+        return True
+    return platform.is_nvidia and _dsa_prefill_core_shards_rows(config)
+
+
+def dsa_kvp_history_rows_sharded(config: AttnConfig) -> bool:
+    """Whether the KVP prefill over gathered histories splits its rows over
+    the group: each rank attends its share of every group's rows with every
+    head and hands each rank its heads back, instead of attending every row
+    with its own heads. Where the sparse prefill core declares ``row_shard``
+    (:func:`_dsa_prefill_core_shards_rows`). Such an arm gathers at most
+    ``DSA_KVP_HISTORY_TOKENS`` of history, and an extend whose gather
+    overflows it keeps the sharded arm."""
+    return dsa_kvp_history_prefill(config) and _dsa_prefill_core_shards_rows(config)
+
+
+def _dsa_prefill_core_shards_rows(config: AttnConfig) -> bool:
+    """Whether the sparse prefill core the gathered-history arm's LSE-free
+    call selects (as ``DSABackend._sparse_leaf_probes`` mirrors it) declares
+    the ``row_shard`` feature: its one read of a row's selected KV serves
+    every head. The registry is static, so every rank and the cache recipe
+    agree; the recipe asks before the backend's import registers the cores,
+    so the query registers them itself."""
+    import tokenspeed_kernel.ops.attention.dsa  # noqa: F401  (registers the cores)
+
+    spec = config.component(DSAConfig)
+    q_dtype = (
+        torch.float8_e4m3fn
+        if config.kv_cache_dtype == torch.float8_e4m3fn
+        else config.dtype
+    )
+    signature = format_signature(q=dense_tensor_format(q_dtype))
+    traits = {
+        "qk_nope_head_dim": spec.qk_nope_head_dim,
+        "kv_lora_rank": spec.kv_lora_rank,
+        "qk_rope_head_dim": spec.qk_rope_head_dim,
+        "page_size": dsa_kernel_page_size(config),
+        "topk": spec.index_topk
+        + (0 if spec.index_kpool is None else spec.index_kpool - 1),
+        "has_kv_cache": True,
+        "has_sparse_kv_cache": False,
+        "logit_cap": False,
+        "topk_layout": "global_slots",
+        "slot_order": global_server_args_dict["dsa_slot_order"],
+        "q_len": 1,
+        "return_lse": False,
+    }
+    try:
+        chosen = select_kernel("attention", "dsa_prefill", signature, traits=traits)
+        sharding = select_kernel(
+            "attention",
+            "dsa_prefill",
+            signature,
+            traits=traits,
+            features=frozenset({"row_shard"}),
+        )
+    except NoKernelFoundError:
+        return False
+    return sharding.name == chosen.name
 
 
 def dsa_padded_prefill_replay(
