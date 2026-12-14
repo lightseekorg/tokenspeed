@@ -1697,6 +1697,7 @@ class ServerArgs:
         # EAGLE-Harness trees serve every batch they admit (up to the tree cap)
         # in CUDA graphs: above the speculative default of 80, eager rounds
         # cost more than the larger graph pool (cost data is measured alike).
+        # Never below that default: model workspaces size from it.
         if (
             capture_size_unset
             and not small_gpu
@@ -1707,8 +1708,12 @@ class ServerArgs:
                 max_batch_size,
             )
 
-            self.max_cudagraph_capture_size = min(
-                self.max_num_seqs, max_batch_size(self.speculative_compute_intensity)
+            self.max_cudagraph_capture_size = max(
+                self.max_cudagraph_capture_size,
+                min(
+                    self.max_num_seqs,
+                    max_batch_size(self.speculative_compute_intensity),
+                ),
             )
 
         if self.disaggregation_decode_extra_slots is None:
