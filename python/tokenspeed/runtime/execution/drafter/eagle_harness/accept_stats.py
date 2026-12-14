@@ -56,7 +56,8 @@ class AcceptStats:
 
     Args:
         window: The verify window (widest verify, slots per request).
-        cost_batch_size: Live batch size -> cost data batch size.
+        cost_batch_size: Live batch size -> cost data batch size (a list
+            indexed by live batch size, entry 0 unused).
         max_bs: The largest batch.
         device: The accepted paths' device.
     """
@@ -68,8 +69,16 @@ class AcceptStats:
         self.path = torch.full((max_bs, window), -1, dtype=torch.int32, device=device)
         self.cost_batch_size = cost_batch_size
         self.device = device
-        # (cost batch size, verify width) -> float64 [3, window]:
-        # actual sums, predicted sums, [requests, flat rounds, ...] in row 2.
+        # Per cost batch size and verify width, float64 [3, window]: actual
+        # sums, predicted sums, [requests, flat rounds, ...] in row 2.
+        # Allocated here, with the drafter (in the memory saver's runtime
+        # states region): serving books into views of it.
+        buckets = sorted(set(cost_batch_size[1:]))
+        self._bucket = {b: i for i, b in enumerate(buckets)}
+        self._all_sums = torch.zeros(
+            (len(buckets), window, 3, window), dtype=torch.float64, device=device
+        )
+        # (cost batch size, verify width) -> its booked view.
         self._sums: dict[tuple[int, int], torch.Tensor] = {}
         # (cost batch size, verify width) -> [rounds, host seconds].
         self._times: dict[tuple[int, int], list[float]] = {}
@@ -113,9 +122,8 @@ class AcceptStats:
         key = (self.cost_batch_size[bs], width)
         sums = self._sums.get(key)
         if sums is None:
-            sums = self._sums[key] = torch.zeros(
-                (3, n), dtype=torch.float64, device=self.device
-            )
+            sums = self._all_sums[self._bucket[key[0]], width - 1]
+            self._sums[key] = sums
         path = self.path[:bs]
         valid = path >= 0
         slots = torch.where(valid, path % n, n)
