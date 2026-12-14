@@ -1083,8 +1083,10 @@ no persistent activation tensors are cached per layer by this adapter.
 
 With attention DP and TP, decode graphs start the shared-expert reduce-scatter
 after EP combine and overlap it with routed normalization and up projection.
-Decode warmup prepares both the standalone projection and the fused projection
-with residual addition used by eager forwards.
+Startup warmup prepares both the standalone projection and the fused projection
+with residual addition used by eager forwards. Graphs whose stream-fork
+branches stay on the capturing stream (HIP) cannot overlap the reduction, so
+they keep the fused projection.
 
 ## Kimi-K3 MXFP4 MegaMoE (`flashinfer_cutedsl.py`)
 

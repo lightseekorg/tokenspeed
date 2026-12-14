@@ -957,7 +957,10 @@ def _check_native_tp_shared_tail_on_cuda():
     capture_and_check()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA VMM")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA VMM",
+)
 def test_native_tp_shared_tail_survives_repeated_memory_release():
     _run_with_cuda_memory_saver(_check_native_tp_shared_tail_on_cuda, timeout=180)
 
