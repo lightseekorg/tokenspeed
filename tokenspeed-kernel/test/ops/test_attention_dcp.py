@@ -527,8 +527,11 @@ def _threshold_merge_reference(
 @pytest.mark.parametrize("degree", [1, 3, 8])
 @pytest.mark.parametrize("width,topk", [(16, 8), (2053, 2049)])
 @pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("score_dtype", [torch.float32, torch.bfloat16])
 @requires_cuda
-def test_rank_major_merge_preserves_order_and_bits(rows, degree, width, topk, tied):
+def test_rank_major_merge_preserves_order_and_bits(
+    rows, degree, width, topk, tied, score_dtype
+):
     generator = torch.Generator(device="cuda").manual_seed(rows + degree + width)
     ids = torch.arange(degree * rows * width, device="cuda", dtype=torch.int32)
     ids = ids.reshape(degree, rows, width) + 2**24 + 1
@@ -546,7 +549,10 @@ def test_rank_major_merge_preserves_order_and_bits(rows, degree, width, topk, ti
             [torch.inf, -torch.inf, torch.nan, -0.0], device="cuda"
         )
         scores[:, -1, 4:] = -torch.inf
-    records = torch.stack((ids, scores.view(torch.int32)), dim=-1)
+    scores = scores.to(score_dtype)
+    records = torch.stack(
+        [exchange.pack_index_candidates(ids[r], scores[r]) for r in range(degree)]
+    )
     actual, counts = exchange.merge_packed_index_candidates(records, topk=topk)
     row_ids = ids.permute(1, 0, 2).reshape(rows, degree * width)
     row_scores = scores.permute(1, 0, 2).reshape(rows, degree * width)
