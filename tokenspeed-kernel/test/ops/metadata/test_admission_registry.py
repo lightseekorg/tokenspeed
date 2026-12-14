@@ -109,3 +109,15 @@ def test_ascend_950_offers_the_one_launch_admission_on_npu_tensors(
     monkeypatch.setattr(metadata, "current_platform", lambda: platform)
     for mode, signature in SIGNATURES.items():
         assert metadata._offers("npu", mode, signature) is offered
+
+
+@pytest.mark.parametrize("device", ["cpu", "xpu:0"])
+def test_a_host_without_an_accelerator_keeps_the_per_field_admission(
+    monkeypatch, uncached_offers, device
+):
+    def no_accelerator():
+        raise RuntimeError("no accelerator")
+
+    monkeypatch.setattr(metadata, "current_platform", no_accelerator)
+    assert not metadata.fuses_admission_rows(device)
+    assert not metadata.stages_packed_prefill_inputs(device)
