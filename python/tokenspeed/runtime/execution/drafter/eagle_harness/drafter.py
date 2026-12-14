@@ -294,18 +294,26 @@ class EagleHarness(Eagle4):
         # The device policy's verify caps (None: no device policy).
         self._verify_caps: VerifyCaps | None = None
         self.policy = self._make_policy(config.num_nodes, topk, depth)
-        if (
-            envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get()
-            and self._round_stats is not None
-            and isinstance(self.policy, DevicePolicy)
-            and not self._verify_full_only()
-        ):
-            self._accept_stats = AcceptStats(
-                self.spec_num_tokens,
-                self.policy.cost_batch_size,
-                max_bs,
-                self.device,
-            )
+        if envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
+            if (
+                self._round_stats is not None
+                and isinstance(self.policy, DevicePolicy)
+                and not self._verify_full_only()
+            ):
+                self._accept_stats = AcceptStats(
+                    self.spec_num_tokens,
+                    self.policy.cost_batch_size,
+                    max_bs,
+                    self.device,
+                )
+            elif self.draft_model_runner.mapping.rank == 0:
+                logger.warning(
+                    "EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS records "
+                    "no acceptance curves here (they need "
+                    "TOKENSPEED_EAGLE_HARNESS_ROUND_STATS, a cost-data policy and "
+                    "narrower verify graphs), but still turns the verify width "
+                    "table off."
+                )
         # Without device-side graph launch (ROCm), the host launches each depth
         # once its decision lands, as in an eager round.
         if (
