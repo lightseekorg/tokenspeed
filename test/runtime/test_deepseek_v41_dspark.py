@@ -573,6 +573,28 @@ def test_window_attention_kernel_matches_reference():
     torch.testing.assert_close(
         backend.forward_v41(q, swa, **kwargs), actual, rtol=0, atol=0
     )
+    if not backend.pads_decode_query_heads:
+        # AMD skips rope_pad_query: the real heads arrive unpadded with the
+        # same -inf padded sink. The two launches may take different kernels
+        # (on gfx950 the compact sparse one for the padded heads, the dense
+        # one for the real heads), so they agree to BF16 rounding, with and
+        # without the output RoPE.
+        unpadded = q[:, :real_heads].contiguous()
+        narrow = backend.forward_v41(unpadded, swa, **kwargs)
+        assert narrow.shape == (batch * block, real_heads, dim)
+        torch.testing.assert_close(
+            narrow, actual[:, :real_heads], rtol=0.02, atol=0.004
+        )
+        torch.testing.assert_close(
+            narrow, expected[:, :real_heads], rtol=0.02, atol=0.004
+        )
+        out_rope = dict(kwargs, out_rope_cache=rotary.cos_sin_cache)
+        torch.testing.assert_close(
+            backend.forward_v41(unpadded, swa, **out_rope),
+            backend.forward_v41(q, swa, **out_rope)[:, :real_heads],
+            rtol=0.02,
+            atol=0.004,
+        )
     selected = select_kernel(
         "attention",
         "dsv41_selected_attention",

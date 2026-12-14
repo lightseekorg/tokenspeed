@@ -106,7 +106,12 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         backend = AutoBackend()
         set_global_backend(backend)
         comm.prepare_decode_exchange(
-            group, 120, value_heads=_HEADS, decode_rows=_ROWS, float_words=False
+            group,
+            120,
+            value_heads=_HEADS,
+            decode_rows=_ROWS,
+            float_words=False,
+            pull_bytes=0,
         )
         tail = comm._VALUE_TAILS[group]
 
@@ -225,7 +230,12 @@ def _memory_worker(rank: int, rendezvous: str) -> None:
         set_global_backend(backend)
         global_server_args_dict.update(enable_memory_saver=True, device="cuda")
         comm.prepare_decode_exchange(
-            group, 120, value_heads=_HEADS, decode_rows=_ROWS, float_words=False
+            group,
+            120,
+            value_heads=_HEADS,
+            decode_rows=_ROWS,
+            float_words=False,
+            pull_bytes=0,
         )
 
         def ordinary_bytes() -> int:

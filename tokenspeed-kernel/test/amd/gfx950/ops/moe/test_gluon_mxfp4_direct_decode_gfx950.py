@@ -1345,6 +1345,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                     32,
                     runtime_rows=True,
                     deterministic_order=False,
+                    single_chunk=False,
                     use_minimum_route_chunks=False,
                     expert_start=expert_start,
                 )

@@ -22,6 +22,7 @@
 
 import math
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 
 import torch
@@ -1318,6 +1319,7 @@ class IrisAllReduceShardedState:
             + allocation_bytes((2, max_rows // world_size, PREFILL_TOPK), torch.int16)
             + allocation_bytes((2, max_rows // world_size), torch.int32)
             + allocation_bytes((PREFILL_TOPK_GATHER_PROGRAMS, world_size), torch.int32)
+            + allocation_bytes((MOE_INPUT_GATHER_PROGRAMS, world_size), torch.int32)
         )
 
     def __init__(self, pull: ProducerPull, *, max_rows: int) -> None:
@@ -1356,6 +1358,11 @@ class IrisAllReduceShardedState:
         self.topk_lens_publish = peers.ctx.empty((2, max_rows // 8), dtype=torch.int32)
         self.topk_gather_flags = peers.ctx.zeros(
             (PREFILL_TOPK_GATHER_PROGRAMS, 8), dtype=torch.int32
+        )
+        # The MoE input gather's own flags let it run while the attention
+        # activation still gathers on the side stream.
+        self.moe_input_gather_flags = peers.ctx.zeros(
+            (MOE_INPUT_GATHER_PROGRAMS, 8), dtype=torch.int32
         )
         self.gather_stream: torch.cuda.Stream | None = None
         # Peers add their published column tiles of each owned row tile here.
@@ -1616,10 +1623,10 @@ class IrisAllReduceShardedState:
         local[3].copy_(weights)
         local[2].copy_(ids)
         _quantize_mxfp4_activation(latent, out=(local[0], local[1]))
-        if attention_gather is not None:
-            # Both gathers use the same flags; the shared rows need every row.
-            self.join_gather(attention_gather)
         self.gather_moe_inputs(rows)
+        if attention_gather is not None:
+            # The shared rows need every row.
+            self.join_gather(attention_gather)
         shared = launch_gluon_latent_input_largem_shared_gfx950(
             hidden_states,
             packed_weight,
@@ -1628,6 +1635,139 @@ class IrisAllReduceShardedState:
             warm_variants=is_warming_up(),
         )
         return (full[0], full[1]), full[3], full[2], shared
+
+    def moe_row_sharded_inputs_and_shared(
+        self,
+        hidden_states: torch.Tensor,
+        packed_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        routed_out: torch.Tensor,
+        shared_out: torch.Tensor,
+        *,
+        beta: float,
+        linear_beta: float | None,
+        route: Callable[
+            [torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+        ],
+        attention_gather: _PendingGather,
+    ) -> (
+        tuple[
+            tuple[torch.Tensor, torch.Tensor],
+            torch.Tensor,
+            torch.Tensor,
+            _ReducingMoeShared,
+            AbstractContextManager[None],
+        ]
+        | None
+    ):
+        """``moe_row_sharded_inputs`` and ``project_moe_shared``, with the shared expert between the routed GEMMs.
+
+        The calling stream projects, routes and gathers the owned routed rows
+        without waiting for ``attention_gather``. Run the routed experts inside
+        the returned context: between their gate/up and down GEMMs, the
+        calling stream joins that gather, projects the shared gate/up of every
+        row and the published down projection into ``shared_out``, whose owned
+        rows the scatter stream reduces during the down GEMM. Returns
+        ``((packed, scales), topk_weights, topk_ids, record, context)`` for
+        all rows; after the context, pass the record to ``moe_tail``,
+        ``moe_tail_mix`` or ``join_moe_shared``. ``None``, launching nothing,
+        where either half declines the shapes.
+        """
+        rows = hidden_states.shape[0]
+        producer = self.pull.producer.data
+        if (
+            torch.cuda.is_current_stream_capturing()
+            or attention_gather.output.data_ptr() != hidden_states.data_ptr()
+            or attention_gather.output.shape != hidden_states.shape
+            or not self.can_gather_moe_inputs(rows)
+            or hidden_states.shape[1] != 7168
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+            or packed_weight.shape != (896 + MOE_INPUT_LATENT + 2 * 768, 7168)
+            or packed_weight.dtype != torch.bfloat16
+            or not packed_weight.is_contiguous()
+            or routed_out.shape != (rows, 3584)
+            or routed_out.data_ptr() != producer.data_ptr()
+            or shared_out.shape != (rows, 7168)
+            or shared_out.data_ptr()
+            != producer.data_ptr() + rows * 3584 * producer.element_size()
+            or self.pull.scratch.numel() < rows // 8 * (3584 + 7168)
+            or not self._can_publish(shared_out, down_weight, 768)
+        ):
+            return None
+        from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.latent_input_largem import (
+            launch_gluon_latent_input_largem_routed_gfx950,
+            launch_gluon_latent_input_largem_shared_gfx950,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
+            between_package_prefill_stages,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
+            _quantize_mxfp4_activation,
+        )
+
+        local, full = self.moe_input_views(rows)
+        owned = attention_gather.own_rows
+        logits, latent = launch_gluon_latent_input_largem_routed_gfx950(
+            owned, packed_weight, warm_variants=is_warming_up()
+        )
+        weights, ids = route(owned, logits)
+        local[3].copy_(weights)
+        local[2].copy_(ids)
+        _quantize_mxfp4_activation(latent, out=(local[0], local[1]))
+        self.gather_moe_inputs(rows)
+        local_rows = rows // 8
+        reduced = self.pull.scratch[local_rows * 3584 : local_rows * (3584 + 7168)]
+        done = torch.cuda.Event()
+
+        def project_shared() -> None:
+            # Side-stream GEMMs starve beside the routed ones; run these in order.
+            self.join_gather(attention_gather)
+            shared = launch_gluon_latent_input_largem_shared_gfx950(
+                hidden_states,
+                packed_weight,
+                beta=beta,
+                linear_beta=linear_beta,
+                warm_variants=is_warming_up(),
+            )
+            published = self._publish_projection(shared, down_weight, shared_out)
+            if published is None:
+                raise RuntimeError("the large-M GEMM declined a validated projection")
+            self._launch_published_scatter(
+                published, shared_out, None, reduced.view(local_rows, 7168), False
+            )
+            done.record(self.scatter_stream)
+
+        return (
+            (full[0], full[1]),
+            full[3],
+            full[2],
+            _ReducingMoeShared(shared_out, done),
+            between_package_prefill_stages(project_shared),
+        )
+
+    def _can_publish(self, out: torch.Tensor, weight: torch.Tensor, width: int) -> bool:
+        """Whether ``_publish_projection`` takes a ``width``-wide activation into ``out``."""
+        rows = out.shape[0] if out.ndim == 2 else 0
+        if (
+            not current_platform().is_cdna4
+            or torch.cuda.is_current_stream_capturing()
+            or rows < PUBLISHED_MIN_ROWS
+            or rows % 8
+            or rows > self.output.shape[0]
+            or out.shape[1] != 7168
+            or out.dtype != torch.bfloat16
+            or not out.is_contiguous()
+            or weight.shape != (7168, width)
+            or weight.dtype != out.dtype
+            or weight.device != out.device
+        ):
+            return False
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
+            supports_gluon_mm_a16w16_prefill_gfx950,
+        )
+
+        return bool(supports_gluon_mm_a16w16_prefill_gfx950(rows, 7168, width))
 
     def gather_moe_inputs(self, rows: int) -> None:
         """Push every rank's filled ``moe_input_views`` shard to all peers.
@@ -1644,7 +1784,7 @@ class IrisAllReduceShardedState:
             self.moe_input_scale,
             self.moe_input_ids,
             self.moe_input_weights.view(torch.int32),
-            self.gather_flags,
+            self.moe_input_gather_flags,
             *self.heap_bases,
             RANK=self.rank,
             DATA_WORDS=local_rows * MOE_INPUT_DATA_BYTES // 4,

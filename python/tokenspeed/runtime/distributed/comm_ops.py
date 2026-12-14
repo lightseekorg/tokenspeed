@@ -588,6 +588,47 @@ def prepare_small_exchange(
     return backend.prepare_small_exchange(group, cap_bytes, float_cap_bytes, timeout_ns)
 
 
+def reserve_pull_exchange(
+    group: Group, max_bytes: int, backend: CommBackend | None = None
+) -> None:
+    """Reserve what :func:`prepare_pull_exchange` takes for ``group``; call
+    before the backend's shared buffers exist (the communication
+    preparation's first collective creates them)."""
+    if backend is None:
+        backend = get_global_backend()
+    backend.reserve_pull_exchange(group, max_bytes)
+
+
+def prepare_pull_exchange(
+    group: Group, max_bytes: int, backend: CommBackend | None = None
+) -> bool:
+    """Prepare ``group``'s exchange of lent inputs before graph capture.
+
+    Inputs of up to ``max_bytes`` per rank that :func:`acquire_exchange_input`
+    lends are then pulled in place, in one hop, by :func:`all_gather_single`
+    and even :func:`all_to_all_single` (see :func:`lends_exchange_input`).
+    Collective: every rank of ``group`` calls in the same order with the same
+    arguments, after :func:`reserve_pull_exchange`.
+
+    Returns:
+        Whether the group lends inputs of ``max_bytes``.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_pull_exchange(group, max_bytes)
+
+
+def lends_exchange_input(
+    nbytes: int, group: Group, backend: CommBackend | None = None
+) -> bool:
+    """Whether :func:`acquire_exchange_input` of ``nbytes`` lends storage the
+    group's exchanges pull in place: a producer that writes elsewhere copies
+    into it only then. Host values only, alike on every rank of ``group``."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.lends_exchange_input(nbytes, group)
+
+
 def prepare_broadcast(
     group: Group,
     cap_bytes: int,

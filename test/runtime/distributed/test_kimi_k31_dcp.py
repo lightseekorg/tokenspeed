@@ -161,7 +161,12 @@ def _prepare_value_tail(attention, heads: int):
         "gloo", group, dist.new_group(backend="gloo")
     )
     comm.prepare_decode_exchange(
-        group, _GROUP_TIMEOUT_S, value_heads=heads, decode_rows=64, float_words=True
+        group,
+        _GROUP_TIMEOUT_S,
+        value_heads=heads,
+        decode_rows=64,
+        float_words=True,
+        pull_bytes=0,
     )
     assert comm.takes_group_value_weight(group)
     attention.group_value_weight = comm.gather_group_value_weight(

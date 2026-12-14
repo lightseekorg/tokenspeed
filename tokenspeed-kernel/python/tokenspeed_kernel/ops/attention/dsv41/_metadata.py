@@ -93,7 +93,13 @@ class IndexGeometry:
 
 class IndexMetadata:
     def __init__(
-        self, table, lengths, request_indices, history_rows, immutable_index_k
+        self,
+        table,
+        lengths,
+        request_indices,
+        history_rows,
+        immutable_index_k,
+        visible_total=None,
     ):
         if request_indices is not None and (
             request_indices.shape != lengths.shape
@@ -121,6 +127,8 @@ class IndexMetadata:
         # Query rows per run that shares one request history, in table order.
         # None means every row may address its own history (decode/verify).
         self.history_rows = history_rows
+        # A host bound on the rows' summed visible counts (see new_index_metadata).
+        self.visible_total = visible_total
         self.paged = {}
         self.sparse = {}
         self.dense = {}

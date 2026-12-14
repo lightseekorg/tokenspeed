@@ -374,3 +374,29 @@ def test_iris_lamport_codegen_gfx1250(world_size, tmp_path):
     # Peer publications plus this rank's output.
     assert len(stores) - len(resets) == peer_reads + 2
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
+
+
+@pytest.mark.parametrize("arch_name", _ARCHS)
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_allgather_columns_issues_every_peer_load_before_a_store(arch_name, world_size):
+    """The column all-gather has every peer read in flight before it stores.
+
+    Storing each peer's words right after reading them would serialize the
+    remote reads: the compiler must assume a store may alias a later peer's
+    buffer, so a load-store pair per peer waits for every read in turn.
+    """
+    kernel = _compile_allgather_columns(arch_name, world_size, input_published=True)
+    # With the input published, every payload load is a peer read of the copy
+    # loop. LLVM may rotate the loop so its stores come first in the text, so
+    # require one run of all of them that no payload store interrupts.
+    longest = run = total = 0
+    for line in kernel.asm["amdgcn"].splitlines():
+        line = line.strip()
+        if re.match(r"(?:global|buffer)_store_", line):
+            if not line.split()[0].endswith(_FLAG_WIDTHS):
+                run = 0
+        elif (match := _LOAD.search(line)) and match[1] not in _FLAG_WIDTHS:
+            run += 1
+            total += 1
+            longest = max(longest, run)
+    assert total >= world_size and longest == total, (longest, total)
