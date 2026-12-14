@@ -107,7 +107,7 @@ four warps up to 2,048 columns, so one launch reproduces both reductions there;
 wider rows and other platforms run the two kernels. Every program repeats its
 token's finalize, so programs take more branches as the rows grow (one up to
 255 rows, two up to 2,047, four beyond; three compiled variants, warmed at
-startup). On MI350X at H2048, HC4 and top-8 (cold-cache graph replay) the
+startup). On MI350X at H2048, HC4, and top-8 (cold-cache graph replay) the
 launch is 1.5 us to 1.9 us faster than the two at 8 rows to 64 rows. It is
 0.9 us faster at 128 rows and breaks even at 256 rows. It is 8% to 25% faster
 at 1,024 rows to 4,096 rows. Each call does the work of one finalize launch and
