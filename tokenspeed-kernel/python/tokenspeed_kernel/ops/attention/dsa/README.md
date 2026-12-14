@@ -90,7 +90,7 @@ plan without FlashInfer's own validation. A row's output does not depend on
 the other rows of the call, but it is not bitwise equal to trtllm-gen's.
 
 The plan API takes no caller-owned buffers. One plan per device, head count,
-query dtype and rope width allocates each row count's list, length and LSE
+query dtype, and rope width allocates each row count's list, length, and LSE
 scratch on that count's first call and keeps them. The leaf builds the plan
 and makes each first call inside `persistent_workspace_region()`, so these
 buffers are released and restored with the runtime's persistent state; it

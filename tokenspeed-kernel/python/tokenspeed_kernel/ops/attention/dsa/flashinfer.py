@@ -480,6 +480,7 @@ def _flashinfer_batch_invariant_dsa_impl(
     kv_seq_lens: torch.Tensor | None = None,
     logit_cap: float = 0.0,
     k_scale: float = 1.0,
+    *,
     return_lse: bool = False,
     out: torch.Tensor | None = None,
     enable_pdl: bool | None = None,

@@ -30,6 +30,8 @@ capture.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention.dsa import dsa_decode
@@ -48,7 +50,21 @@ SCALE = (NOPE + ROPE) ** -0.5
 COUNTS = [0, 3, 63, 64, 65, 127, 512, 1024, 2048, 2048]
 
 
-def _inputs(heads, dtype, rows, seed):
+class _Inputs(NamedTuple):
+    q: torch.Tensor
+    kv: torch.Tensor
+    slots: torch.Tensor
+    counts: torch.Tensor
+
+    def rows(self, start: int, stop: int) -> _Inputs:
+        return self._replace(
+            q=self.q[start:stop],
+            slots=self.slots[start:stop],
+            counts=self.counts[start:stop],
+        )
+
+
+def _inputs(heads, dtype, rows, seed) -> _Inputs:
     generator = torch.Generator(device="cuda").manual_seed(seed)
     q = (
         torch.randn((rows, heads, RANK + ROPE), device="cuda", generator=generator)
@@ -65,21 +81,22 @@ def _inputs(heads, dtype, rows, seed):
         slots[row, :count] = torch.randperm(SLOTS, device="cuda", generator=generator)[
             :count
         ].to(torch.int32)
-    return q, kv, slots, counts
+    return _Inputs(q, kv, slots, counts)
 
 
-def _decode(solution, q, kv, slots, counts, *, width, return_lse, out=None):
+def _decode(solution, inputs: _Inputs, *, width, return_lse, out=None):
+    q = inputs.q
     return dsa_decode(
         q=q.view(-1, width, q.shape[-2], q.shape[-1]),
-        kv_cache=kv,
+        kv_cache=inputs.kv,
         sparse_kv_cache=None,
-        topk_slots=slots,
-        topk_lens=counts,
+        topk_slots=inputs.slots,
+        topk_lens=inputs.counts,
         max_seqlen_k=SLOTS,
         qk_nope_head_dim=NOPE,
         kv_lora_rank=RANK,
         qk_rope_head_dim=ROPE,
-        kv_seq_lens=torch.full_like(counts, SLOTS),
+        kv_seq_lens=torch.full_like(inputs.counts, SLOTS),
         softmax_scale=SCALE,
         page_size=64,
         q_len_per_req=width,
@@ -94,15 +111,13 @@ def _decode(solution, q, kv, slots, counts, *, width, return_lse, out=None):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("width", [1, 8])
 def test_matches_triton_and_masks_rows_without_slots(heads, dtype, width):
-    q, kv, slots, counts = _inputs(heads, dtype, rows=10 * width, seed=1210)
-    out, lse = _decode(BI, q, kv, slots, counts, width=width, return_lse=True)
-    ref_out, ref_lse = _decode(
-        "triton", q, kv, slots, counts, width=width, return_lse=True
-    )
+    inputs = _inputs(heads, dtype, rows=10 * width, seed=1210)
+    out, lse = _decode(BI, inputs, width=width, return_lse=True)
+    ref_out, ref_lse = _decode("triton", inputs, width=width, return_lse=True)
     out = out.reshape(-1, heads, RANK).float()
     ref_out = ref_out.reshape(-1, heads, RANK).float()
     lse, ref_lse = lse.reshape(-1, heads), ref_lse.reshape(-1, heads)
-    empty = counts == 0
+    empty = inputs.counts == 0
     if dtype == torch.bfloat16:
         torch.testing.assert_close(out[~empty], ref_out[~empty], rtol=2e-2, atol=2e-3)
     else:
@@ -113,11 +128,11 @@ def test_matches_triton_and_masks_rows_without_slots(heads, dtype, width):
     assert torch.all(torch.isneginf(lse[empty]))
     # Requesting the LSE leaves the output unchanged (selected for KVP decodes only).
     plain = _flashinfer_batch_invariant_dsa_impl(
-        q=q,
-        kv_cache=kv,
+        q=inputs.q,
+        kv_cache=inputs.kv,
         sparse_kv_cache=None,
-        topk_slots=slots,
-        topk_lens=counts,
+        topk_slots=inputs.slots,
+        topk_lens=inputs.counts,
         max_seqlen_k=SLOTS,
         qk_nope_head_dim=NOPE,
         kv_lora_rank=RANK,
@@ -131,53 +146,47 @@ def test_matches_triton_and_masks_rows_without_slots(heads, dtype, width):
 
 def test_rows_keep_their_bits_in_any_call():
     """Each row's output and LSE depend on its query, list and the cache only."""
-    q, kv, slots, counts = _inputs(96, torch.float8_e4m3fn, rows=48, seed=1211)
-    out, lse = _decode(BI, q, kv, slots, counts, width=8, return_lse=True)
-    part, part_lse = _decode(
-        BI, q[16:24], kv, slots[16:24], counts[16:24], width=8, return_lse=True
-    )
+    inputs = _inputs(96, torch.float8_e4m3fn, rows=48, seed=1211)
+    out, lse = _decode(BI, inputs, width=8, return_lse=True)
+    part, part_lse = _decode(BI, inputs.rows(16, 24), width=8, return_lse=True)
     assert torch.equal(part.reshape(8, 96, RANK), out.reshape(48, 96, RANK)[16:24])
     assert torch.equal(part_lse.reshape(8, 96), lse.reshape(48, 96)[16:24])
 
 
 def test_writes_the_given_output():
-    q, kv, slots, counts = _inputs(96, torch.float8_e4m3fn, rows=16, seed=1212)
+    inputs = _inputs(96, torch.float8_e4m3fn, rows=16, seed=1212)
     out = torch.empty((16, 96, RANK), device="cuda", dtype=torch.bfloat16)
-    result, _ = _decode(BI, q, kv, slots, counts, width=8, return_lse=True, out=out)
-    expected, _ = _decode(BI, q, kv, slots, counts, width=8, return_lse=True)
+    result, _ = _decode(BI, inputs, width=8, return_lse=True, out=out)
+    expected, _ = _decode(BI, inputs, width=8, return_lse=True)
     assert result.data_ptr() == out.data_ptr()
     assert torch.equal(out, expected.reshape(16, 96, RANK))
     # FlashInfer runs unvalidated: an output of another dtype is refused first.
     with pytest.raises(ValueError, match="bfloat16 on the query device"):
-        _decode(BI, q, kv, slots, counts, width=8, return_lse=True, out=out.float())
+        _decode(BI, inputs, width=8, return_lse=True, out=out.float())
 
 
 def test_a_row_count_first_met_under_capture_is_refused():
-    q, kv, slots, counts = _inputs(96, torch.float8_e4m3fn, rows=56, seed=1213)
+    inputs = _inputs(96, torch.float8_e4m3fn, rows=56, seed=1213)
     # 7 requests of 8 rows meet the leaf first inside the capture.
     stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream), pytest.raises(RuntimeError, match="warm up"):
         with torch.cuda.graph(graph, stream=stream):
-            _decode(BI, q, kv, slots, counts, width=8, return_lse=True)
+            _decode(BI, inputs, width=8, return_lse=True)
 
 
 def test_replays_a_captured_row_count():
-    q, kv, slots, counts = _inputs(96, torch.float8_e4m3fn, rows=24, seed=1214)
+    inputs = _inputs(96, torch.float8_e4m3fn, rows=24, seed=1214)
     out = torch.empty((24, 96, RANK), device="cuda", dtype=torch.bfloat16)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        _, eager_lse = _decode(
-            BI, q, kv, slots, counts, width=8, return_lse=True, out=out
-        )
+        _, eager_lse = _decode(BI, inputs, width=8, return_lse=True, out=out)
         expected, expected_lse = out.clone(), eager_lse.clone()
         out.zero_()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            _, lse = _decode(
-                BI, q, kv, slots, counts, width=8, return_lse=True, out=out
-            )
+            _, lse = _decode(BI, inputs, width=8, return_lse=True, out=out)
         graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, expected)
