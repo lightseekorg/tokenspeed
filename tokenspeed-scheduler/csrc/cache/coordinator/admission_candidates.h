@@ -64,21 +64,30 @@ inline AdmissionCandidateConstraints BuildAdmissionCandidateConstraints(
             constraints.protected_locations.insert(location);
         }
     };
-    for (std::size_t i = 0; i < groups.size(); ++i) {
-        protect(groups[i].Index().MatchedLocations(pool, (*prefix.group_keys)[i], /*begin_block=*/0,
-                                                   prefix.device.per_group[i]));
-        if (const auto& tail = prefix.device.tail; tail && !tail->group_keys[i].empty()) {
-            protect(
-                groups[i].Index().MatchedLocations(pool, tail->group_keys[i], /*begin_block=*/0, tail->per_group[i]));
+    if (prefix.group_keys && !prefix.device.per_group.empty()) {
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            protect(groups[i].Index().MatchedLocations(pool, (*prefix.group_keys)[i], /*begin_block=*/0,
+                                                       prefix.device.per_group[i]));
+            if (const auto& tail = prefix.device.tail; tail && !tail->group_keys[i].empty()) {
+                protect(groups[i].Index().MatchedLocations(pool, tail->group_keys[i], /*begin_block=*/0,
+                                                           tail->per_group[i]));
+            }
+            if (const auto& state = prefix.state_at_prompt_end; state && !state->group_keys[i].empty()) {
+                protect(groups[i].Index().MatchedLocations(pool, state->group_keys[i], /*begin_block=*/0,
+                                                           state->per_group[i]));
+            }
         }
-        if (const auto& state = prefix.state_at_prompt_end; state && !state->group_keys[i].empty()) {
-            protect(
-                groups[i].Index().MatchedLocations(pool, state->group_keys[i], /*begin_block=*/0, state->per_group[i]));
+    } else if (const auto& state = prefix.state_at_prompt_end) {
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            if (!state->group_keys[i].empty()) {
+                protect(groups[i].Index().MatchedLocations(pool, state->group_keys[i], /*begin_block=*/0,
+                                                           state->per_group[i]));
+            }
         }
     }
     // commitAdmission acquires the probe before committing evictions. These
     // Host sources are future pins, just like the Device prefix above.
-    if (store.UsesGds() && store.HostPool() && !prefix.host.per_group.empty()) {
+    if (store.UsesGds() && store.HostPool() && prefix.group_keys && !prefix.host.per_group.empty()) {
         const auto protect_host = [&](std::span<const CacheBlockLocation> locations) {
             for (auto location : locations) constraints.host_protected_locations.insert(location);
         };

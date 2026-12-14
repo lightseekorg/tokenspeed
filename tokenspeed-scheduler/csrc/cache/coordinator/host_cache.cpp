@@ -69,25 +69,36 @@ void HostCache::QueueCachedStateBlocksForStore(std::span<const std::string> cont
 }
 
 void HostCache::queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only) {
-    if (store_.HostPool() == nullptr) {
+    if (store_.HostPool() == nullptr || content_hashes.empty()) {
         return;
+    }
+    std::vector<ContentHash> parsed_hashes;
+    parsed_hashes.reserve(content_hashes.size());
+    for (const std::string& content_hash : content_hashes) {
+        parsed_hashes.emplace_back(content_hash);
     }
     for (const CacheGroup& group : store_.Groups()) {
         if (state_only && !store_.GroupIsState(group.Id())) {
             continue;
         }
         const PrefixCacheIndex& index = group.Index();
+        const std::int32_t blocks_per_boundary = store_.BlocksPerBoundary(static_cast<std::int32_t>(group.Id()));
+        CacheKey key{.group_id = group.Id()};
         // A tail hash holds fewer blocks than a page; Contains filters.
-        for (CacheKey& key : store_.KeysForGroup(content_hashes, group.Id())) {
-            if (!index.Contains(store_.DevicePool(), key)) {
-                continue;
+        for (const ContentHash& content_hash : parsed_hashes) {
+            key.content_hash = content_hash;
+            for (std::int32_t page_offset = 0; page_offset < blocks_per_boundary; ++page_offset) {
+                key.page_offset = page_offset;
+                if (!index.Contains(store_.DevicePool(), key)) {
+                    continue;
+                }
+                // Read only with demotion on: off, this stays one lookup.
+                if (evictor_.DemotesCheckpoints() &&
+                    evictor_.IsDemotedEntry(index.Inspect(store_.DevicePool(), key)->metadata)) {
+                    continue;
+                }
+                pending_stores_.push_back(StoreCandidate{.key = key});
             }
-            // Read only with demotion on: off, this stays one lookup.
-            if (evictor_.DemotesCheckpoints() &&
-                evictor_.IsDemotedEntry(index.Inspect(store_.DevicePool(), key)->metadata)) {
-                continue;
-            }
-            pending_stores_.push_back(StoreCandidate{.key = std::move(key)});
         }
     }
 }
@@ -512,6 +523,9 @@ void HostCache::CacheHostTail(const ContentHash& prior, const TailPublication& t
 std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::EvictedSegment&& segment,
                                                              bool placed_on_host) {
     std::vector<HostPublication> published;
+    if (placed_on_host) {
+        published.reserve(segment.members.size());
+    }
     // In eviction order, each hold dropped as soon as its member is decided: a
     // checkpoint boundary is decided before the pages above it, which judge it
     // as the Host then holds it. Within a boundary the order does not matter:
@@ -532,7 +546,7 @@ std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::Evict
             _assert(static_cast<bool>(member.host_block), "a placed segment carries a Host block for every member");
             CacheHostBlock(member.host_block, member.key, member.metadata);
             node.written_back_group_bits |= std::uint64_t{1} << member.key.group_id;
-            published.push_back(HostPublication{.key = member.key, .block = member.host_block});
+            published.push_back(HostPublication{.key = std::move(member.key), .block = std::move(member.host_block)});
         } else if (placed_on_host && member.host_block &&
                    store_.Groups()[member.key.group_id].Index().Contains(*store_.HostPool(),
                                                                          member.host_block->Location())) {

@@ -65,8 +65,8 @@ using CacheMutationSink = std::function<void(const CacheKey&, CacheMutation)>;
 // keeps every row; for a sliding group the block holding the first row of the
 // window [T - W + 1, T) when that lies inside the tail's page, below which
 // the tail's blocks are holes.
-inline std::int32_t FirstTailBlockNeeded(const CacheGroupSpec& spec, std::int32_t block_granularity,
-                                         std::int32_t tail_tokens) {
+inline constexpr std::int32_t FirstTailBlockNeeded(const CacheGroupSpec& spec, std::int32_t block_granularity,
+                                                   std::int32_t tail_tokens) noexcept {
     if (spec.attn_kind != AttnKind::kSlidingWindow) {
         return 0;
     }
@@ -149,10 +149,10 @@ public:
         }
         return result;
     }
-    const PrefixCacheEvictionConfig& EvictionConfig() const { return eviction_config_; }
-    bool WritesBackEvictions() const { return write_back_evictions_; }
-    bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
-    const RecoveryIndex& RecoveryDependencies() const { return recovery_index_; }
+    const PrefixCacheEvictionConfig& EvictionConfig() const noexcept { return eviction_config_; }
+    bool WritesBackEvictions() const noexcept { return write_back_evictions_; }
+    bool UsesGds() const noexcept { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
+    const RecoveryIndex& RecoveryDependencies() const noexcept { return recovery_index_; }
     GdsRankWorker* GdsRanker() const noexcept { return gds_ranker_.get(); }
 
     class GdsPlanningRoundGuard {
@@ -172,42 +172,44 @@ public:
 
     GdsPlanningRoundGuard BeginGdsPlanningRound() const noexcept { return GdsPlanningRoundGuard{gds_ranker_.get()}; }
 
-    std::vector<CacheGroup>& Groups() { return groups_; }
-    const std::vector<CacheGroup>& Groups() const { return groups_; }
+    std::vector<CacheGroup>& Groups() noexcept { return groups_; }
+    const std::vector<CacheGroup>& Groups() const noexcept { return groups_; }
     // Per-group token -> page arithmetic, aligned with Groups().
-    const std::vector<GroupGeometry>& Geometry() const { return metadata_.geometry; }
+    const std::vector<GroupGeometry>& Geometry() const noexcept { return metadata_.geometry; }
     // Closed groups first, so non-closed groups match against a settled
     // bound. Replayable groups are absent: they neither constrain nor claim
     // a hit.
-    const std::vector<std::size_t>& MatchOrder() const { return metadata_.match_order; }
-    BlockPool& DevicePool() { return pool_; }
-    const BlockPool& DevicePool() const { return pool_; }
+    const std::vector<std::size_t>& MatchOrder() const noexcept { return metadata_.match_order; }
+    // Non-State entries of MatchOrder(), preserving closed-before-sliding order.
+    const std::vector<std::size_t>& HistoryMatchOrder() const noexcept { return metadata_.history_match_order; }
+    BlockPool& DevicePool() noexcept { return pool_; }
+    const BlockPool& DevicePool() const noexcept { return pool_; }
     // Null without a Host tier.
-    BlockPool* HostPool() { return host_pool_; }
-    const BlockPool* HostPool() const { return host_pool_; }
+    BlockPool* HostPool() noexcept { return host_pool_; }
+    const BlockPool* HostPool() const noexcept { return host_pool_; }
     // The local SSD tier below Host (docs/rfcs/0006-disk-tier.md), packed
     // like the Host. Null without one.
-    BlockPool* DiskPool() { return disk_pool_; }
-    const BlockPool* DiskPool() const { return disk_pool_; }
+    BlockPool* DiskPool() noexcept { return disk_pool_; }
+    const BlockPool* DiskPool() const noexcept { return disk_pool_; }
     // Request-private retraction images: never prefix-indexed, never
     // evicted. Null without one.
-    BlockPool* SnapshotPool() { return snapshot_pool_; }
-    const BlockPool* SnapshotPool() const { return snapshot_pool_; }
+    BlockPool* SnapshotPool() noexcept { return snapshot_pool_; }
+    const BlockPool* SnapshotPool() const noexcept { return snapshot_pool_; }
     // The Device parents request tables hold. Admit and Restore bind every
     // table they fill to it; the store never moves, so the pointer holds as
     // long as every bound table is destroyed before the store.
-    ActiveParents& ActiveParentGauge() { return active_parents_; }
-    const ActiveParents& ActiveParentGauge() const { return active_parents_; }
+    ActiveParents& ActiveParentGauge() noexcept { return active_parents_; }
+    const ActiveParents& ActiveParentGauge() const noexcept { return active_parents_; }
     // State checkpoint ancestry for retention ranking; the boundary tree
     // hands it every change of a checkpoint's residency.
-    CheckpointTree& Checkpoints() { return checkpoints_; }
-    const CheckpointTree& Checkpoints() const { return checkpoints_; }
+    CheckpointTree& Checkpoints() noexcept { return checkpoints_; }
+    const CheckpointTree& Checkpoints() const noexcept { return checkpoints_; }
     // The tree of the boundaries either tier indexes, with the published
     // tail hints and the dead-node candidates. The indexes' entries and the
     // recorded write-backs hold its nodes. No match reads it; evicting by
     // segments selects along it.
-    BoundaryTree& Boundaries() { return boundary_tree_; }
-    const BoundaryTree& Boundaries() const { return boundary_tree_; }
+    BoundaryTree& Boundaries() noexcept { return boundary_tree_; }
+    const BoundaryTree& Boundaries() const noexcept { return boundary_tree_; }
 
     std::int32_t PrefixGranularity() const noexcept { return prefix_granularity_; }
     std::int32_t CheckpointGranularity() const noexcept { return metadata_.checkpoint_granularity; }
@@ -223,7 +225,7 @@ public:
     // only with a checkpoint boundary at or under it.
     std::int32_t NumStateGroups() const noexcept { return metadata_.num_state_groups; }
     // The prefix-closed groups, in group order.
-    const std::vector<std::size_t>& RoutingHistoryGroups() const { return metadata_.routing_history_groups; }
+    const std::vector<std::size_t>& RoutingHistoryGroups() const noexcept { return metadata_.routing_history_groups; }
     // Some group is prefix-closed, and needs every page below a boundary: a
     // State or sliding group resumes past a page that holds nothing.
     bool HasPrefixClosedGroups() const noexcept { return !metadata_.routing_history_groups.empty(); }
@@ -359,12 +361,12 @@ public:
 
     // The observer of Device index stores and removals, and of the boundary
     // tree's Host entry changes; empty for none.
-    const CacheMutationSink& MutationSink() const { return mutation_sink_; }
+    const CacheMutationSink& MutationSink() const noexcept { return mutation_sink_; }
     void SetMutationSink(CacheMutationSink sink);
 
     // Recorded write-back identities, maintained by PendingHostStore. They
     // protect a pending recovery route but are never readable Host hits.
-    const std::unordered_set<CacheKey, CacheKeyHash>& PendingHostKeys() const { return pending_host_keys_; }
+    const std::unordered_set<CacheKey, CacheKeyHash>& PendingHostKeys() const noexcept { return pending_host_keys_; }
     std::uint64_t PendingHostKeySettlements() const noexcept { return pending_host_key_settlements_; }
 
     bool HasReservedHostKey(const CacheKey& key) const { return reserved_host_keys_.contains(key); }
@@ -416,6 +418,7 @@ private:
     struct GroupMetadata {
         std::vector<GroupGeometry> geometry;
         std::vector<std::size_t> match_order;
+        std::vector<std::size_t> history_match_order;
         std::vector<std::size_t> routing_history_groups;
         std::int32_t checkpoint_granularity{1};
         std::int32_t replay_window_tokens{0};

@@ -156,12 +156,14 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
     // become published hits or acquire any Host references. They cover every
     // page: the Device decides where a candidate's Host suffix starts, and the
     // matcher consults them only from there on.
+    const PreparedPrefixKeys group_keys =
+        local.group_keys ? local.group_keys : prober_.ResolvePreparedPrefixKeys(prompt);
     std::unordered_set<CacheKey, CacheKeyHash> possible;
     for (const std::size_t i : store_.MatchOrder()) {
         const auto per_prefix = store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
         const auto end = static_cast<std::size_t>(prompt.max_tokens / store_.PrefixGranularity()) *
                          static_cast<std::size_t>(per_prefix);
-        for (std::size_t j = 0; j < end; ++j) possible.insert((*local.group_keys)[i][j]);
+        for (std::size_t j = 0; j < end; ++j) possible.insert((*group_keys)[i][j]);
         for (const auto& candidate : candidates) {
             if (candidate.tail_tokens > 0) {
                 for (const auto& key : store_.TailKeysForGroup(i, candidate.hash, candidate.tail_tokens))
@@ -181,8 +183,8 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
             boundary.tail_tokens > 0
                 ? std::optional{TailPublication{.tail_tokens = boundary.tail_tokens, .hash = boundary.hash}}
                 : std::nullopt;
-        const auto suffix = prober_.ProbeHostSuffix(candidate, *local.group_keys, store_.MatchOrder(), local_tokens,
-                                                    &possible, local.device);
+        const auto suffix =
+            prober_.ProbeHostSuffix(candidate, *group_keys, store_.MatchOrder(), local_tokens, &possible, local.device);
         const PrefixProbe::Tier& probe = suffix.host;
         _assert(probe.num_common_tokens == candidate.max_tokens, "an optimistic candidate must match completely");
         std::vector<CacheKey> additional;
@@ -190,8 +192,7 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
         std::unordered_set<CacheKey, CacheKeyHash> distinct;
         bool fits = true;
         forEachStorageDependency(
-            probe, *local.group_keys, suffix.device.full_page_tokens,
-            [&](const CacheKey& key, std::int32_t logical_block) {
+            probe, *group_keys, suffix.device.full_page_tokens, [&](const CacheKey& key, std::int32_t logical_block) {
                 if (!fits || host_.ContainsHostCachedBlock(key) || selected.contains(key) ||
                     !distinct.insert(key).second)
                     return;

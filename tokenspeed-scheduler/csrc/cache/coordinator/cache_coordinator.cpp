@@ -786,11 +786,13 @@ CacheCoordinator::AcquiredPrefix CacheCoordinator::acquirePrefix(PrefixProbe&& p
             store_.Boundaries().TouchTail(tier->tail->hash);
         }
     }
-    out.device = acquireTierWithKeys<CacheTier::kDevice>(*probe.group_keys, /*floor_tokens=*/0, std::move(probe.device),
-                                                         access_epoch);
+    if (probe.group_keys && !probe.device.per_group.empty()) {
+        out.device = acquireTierWithKeys<CacheTier::kDevice>(*probe.group_keys, /*floor_tokens=*/0,
+                                                             std::move(probe.device), access_epoch);
+    }
     // The storage tier is never acquired: an admission loads Host entries
     // only; asynchronous storage publishes Host entries before admission.
-    if (store_.HostPool() != nullptr && !probe.host.per_group.empty()) {
+    if (probe.group_keys && store_.HostPool() != nullptr && !probe.host.per_group.empty()) {
         out.host = acquireTierWithKeys<CacheTier::kHost>(*probe.group_keys, device_full_tokens, std::move(probe.host),
                                                          access_epoch);
     }
@@ -828,6 +830,9 @@ CoordinatorMatch CacheCoordinator::PinHostPrefix(PrefixProbe&& probe) {
     _assert(probe.device.num_common_tokens == 0, "a Host-only coordinator's probe hits no Device entry");
     const std::uint64_t access_epoch = history_.IssueAccessEpoch();
     AcquiredPrefix acquired = acquirePrefix(std::move(probe), access_epoch);
+    if (acquired.host.per_group.empty()) {
+        acquired.host.per_group.resize(store_.Groups().size());
+    }
     history_.RecordAdmission(access_epoch);
     return std::move(acquired.host);
 }
@@ -1214,16 +1219,22 @@ void CacheCoordinator::cacheBlocksForGroup(std::size_t group_index, std::span<Ca
                                            std::span<const CacheKey> keys, std::int32_t first_logical_block,
                                            std::uint64_t access_epoch, CacheBoundaryKind boundary_kind,
                                            bool stream_completed_to_host) {
-    std::vector<std::pair<CacheKey, CacheBlockRef>> newly_cached;
     const SessionCacheOwner session = SessionForAccess(access_epoch);
     const bool automatically_streams_to_host =
         stream_device_cache_to_host_ &&
         (store_.Groups()[group_index].Spec().attn_kind == AttnKind::kSlidingWindow || stream_completed_to_host);
+    const bool track_newly_cached =
+        Tier == CacheTier::kDevice &&
+        (static_cast<bool>(store_.MutationSink()) || (automatically_streams_to_host && !(session && session->ended)));
+    std::vector<std::pair<CacheKey, CacheBlockRef>> newly_cached;
+    if (track_newly_cached) {
+        newly_cached.reserve(keys.size());
+    }
     // Each entry it registers holds the tree node of its hash, which a
     // publication linked before registering.
-    store_.Groups()[group_index].Index().RegisterFullBlocks(
-        store_.TierPool<Tier>(), blocks, keys, access_epoch, first_logical_block, boundary_kind,
-        Tier == CacheTier::kDevice ? &newly_cached : nullptr, session);
+    store_.Groups()[group_index].Index().RegisterFullBlocks(store_.TierPool<Tier>(), blocks, keys, access_epoch,
+                                                            first_logical_block, boundary_kind,
+                                                            track_newly_cached ? &newly_cached : nullptr, session);
     if constexpr (Tier == CacheTier::kHost) {
         return;
     }
@@ -1398,14 +1409,12 @@ void CacheCoordinator::MarkSupersededStateInput(const ContentHash& resumed_tail_
     // decides, not the eviction epoch: an older request's publication of the
     // same tail since then dated them back, but the later hit stands.
     bool touched_since = false;
-    store_.ForEachBoundaryKey(
-        CacheKey{.content_hash = resumed_tail_hash}, *tail_tokens, [&](std::size_t i, const CacheKey& key) {
-            if (CacheBlockRef block = store_.Groups()[i].Index().Find(store_.DevicePool(), key)) {
-                touched_since |=
-                    store_.Groups()[i].Index().MetadataFor(store_.DevicePool(), block->Location())->max_access_epoch >
-                    access_epoch;
-            }
-        });
+    store_.ForEachBoundaryKey(CacheKey{.content_hash = resumed_tail_hash}, *tail_tokens,
+                              [&](std::size_t i, const CacheKey& key) {
+                                  if (const auto entry = store_.Groups()[i].Index().Inspect(store_.DevicePool(), key)) {
+                                      touched_since |= entry->metadata.max_access_epoch > access_epoch;
+                                  }
+                              });
     if (touched_since) {
         return;
     }
@@ -1861,14 +1870,14 @@ std::vector<std::vector<ImageSlot>> CacheCoordinator::PublishedDataSlotsAfter(st
     }
     const CompletedPages& completed = *progress.completed_pages;
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
-        const std::vector<CacheStore::PublishedRange> ranges = store_.CompletedBlockRanges(i, completed);
+        std::vector<CacheStore::PublishedRange> ranges = store_.CompletedBlockRanges(i, completed);
         if (ranges.empty()) {
             continue;
         }
         const DataSpan span = dataSpan(tables[i], store_.Geometry()[i], num_tokens);
         const std::span<const CacheBlockRef> blocks = tables[i].Blocks();
         std::vector<ImageSlot>& slots = published[i];
-        for (const CacheStore::PublishedRange& range : ranges) {
+        for (CacheStore::PublishedRange& range : ranges) {
             for (std::size_t j = 0; j < range.keys.size(); ++j) {
                 const std::int32_t slot = range.first_cache_block + static_cast<std::int32_t>(j);
                 const auto index = static_cast<std::size_t>(slot);
@@ -1884,7 +1893,7 @@ std::vector<std::vector<ImageSlot>> CacheCoordinator::PublishedDataSlotsAfter(st
                 CacheBlockRef canonical = store_.Groups()[i].Index().Find(store_.DevicePool(), range.keys[j]);
                 slots.push_back(ImageSlot{.slot_index = slot,
                                           .block = canonical ? std::move(canonical) : blocks[index],
-                                          .key = range.keys[j],
+                                          .key = std::move(range.keys[j]),
                                           .logical_block_index = slot,
                                           .boundary_kind = range.boundary_kind});
             }
@@ -1910,6 +1919,11 @@ std::optional<CacheCoordinator::ImageTaken> CacheCoordinator::TakeImage(
 
     ImageTaken image;
     image.image.tables.reserve(store_.Groups().size());
+    std::size_t total_private = 0;
+    for (const auto& buckets : plan->private_buckets) {
+        total_private += buckets.size();
+    }
+    image.store_pairs.reserve(total_private);
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         ImageTable shape{
             .num_blocks = plan->spans[i].num_blocks,
@@ -1921,6 +1935,7 @@ std::optional<CacheCoordinator::ImageTaken> CacheCoordinator::TakeImage(
             store_.SnapshotPool()->AcquireBlocksInBuckets(store_.Groups()[i].Id(), plan->private_buckets[i]);
         FatalCheck(snapshot_blocks.size() == plan->private_buckets[i].size(),
                    "snapshot pool no longer fits a probed image");
+        shape.slots.reserve(shape.slots.size() + snapshot_blocks.size());
         for (std::size_t j = 0; j < snapshot_blocks.size(); ++j) {
             const CacheBlockRef& source = tables[i].Blocks()[static_cast<std::size_t>(plan->private_slots[i][j])];
             image.store_pairs.push_back(BlockTransfer{
@@ -1941,14 +1956,15 @@ void CacheCoordinator::CacheDeviceBlock(CacheBlockRef& block_ref, const CacheKey
                                         CacheBoundaryKind boundary_kind, std::uint64_t access_epoch) {
     _assert(static_cast<bool>(block_ref), "CacheDeviceBlock requires a destination block");
     _assert(key.group_id < store_.Groups().size(), "CacheDeviceBlock group id out of range");
+    const bool track_newly_cached = static_cast<bool>(store_.MutationSink());
     std::vector<std::pair<CacheKey, CacheBlockRef>> newly_cached;
     // The entry holds the node of its hash. The node the restored entry was
     // published under is gone when no tier held the hash meanwhile; then the
     // entry starts one without a parent, until a publication through its hash
     // gives it its boundary (and, past page 0, links it).
-    store_.Groups()[key.group_id].Index().Register(store_.DevicePool(), block_ref, key, access_epoch,
-                                                   logical_block_index, boundary_kind, &newly_cached,
-                                                   SessionForAccess(access_epoch));
+    store_.Groups()[key.group_id].Index().Register(
+        store_.DevicePool(), block_ref, key, access_epoch, logical_block_index, boundary_kind,
+        track_newly_cached ? &newly_cached : nullptr, SessionForAccess(access_epoch));
     if (GroupIsState(key.group_id)) {
         BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
         _assert(node != nullptr, "an indexed checkpoint has a tree node");

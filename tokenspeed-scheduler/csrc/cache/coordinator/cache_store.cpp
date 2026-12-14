@@ -96,10 +96,16 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
         if (group.Matcher().IsPrefixClosed()) {
             metadata.routing_history_groups.push_back(i);
             metadata.match_order.push_back(i);
+            metadata.history_match_order.push_back(i);
         }
     }
     for (std::size_t i = 0; i < groups.size(); ++i) {
-        if (!groups[i].Matcher().IsPrefixClosed() && !groups[i].Spec().replayable) metadata.match_order.push_back(i);
+        if (!groups[i].Matcher().IsPrefixClosed() && !groups[i].Spec().replayable) {
+            metadata.match_order.push_back(i);
+            if (groups[i].Spec().attn_kind != AttnKind::kState) {
+                metadata.history_match_order.push_back(i);
+            }
+        }
     }
     return metadata;
 }
@@ -274,8 +280,29 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
             : 0;
     const auto history_range = [&](std::int32_t first_block, std::int32_t past_end_block) {
         PublishedRange range{.first_cache_block = first_block, .boundary_kind = completed.boundary_kind};
+        if (past_end_block <= first_block) {
+            return range;
+        }
+        range.keys.reserve(static_cast<std::size_t>(past_end_block - first_block));
+        const std::uint32_t group_id = groups_[group_index].Id();
+        const std::int32_t full_blocks = hashed_prefix_pages * blocks_per_boundary;
+        std::int32_t cached_page = -1;
+        ContentHash cached_hash;
         for (std::int32_t block = first_block; block < past_end_block; ++block) {
-            range.keys.push_back(historyBlockKey(group_index, completed, block));
+            if (block < full_blocks) {
+                const std::int32_t page = block / blocks_per_boundary;
+                if (page != cached_page) {
+                    cached_hash = ContentHash{completed.prefix_hashes[static_cast<std::size_t>(page)]};
+                    cached_page = page;
+                }
+                range.keys.emplace_back(CacheKey{
+                    .group_id = group_id,
+                    .content_hash = cached_hash,
+                    .page_offset = block % blocks_per_boundary,
+                });
+            } else {
+                range.keys.emplace_back(historyBlockKey(group_index, completed, block));
+            }
         }
         return range;
     };
@@ -312,21 +339,23 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
     // its own window before the request reclaims the blocks behind its frontier.
     // That window is an endpoint's, like the checkpoint, even when a chunk end
     // publishes it.
-    std::vector<std::int32_t> boundaries;
+    std::array<std::int32_t, 3> boundaries{};
+    std::size_t num_boundaries = 0;
     if (completed.state_checkpoint_pages > 0) {
-        boundaries.push_back(completed.state_checkpoint_pages * prefix_granularity_);
+        boundaries[num_boundaries++] = completed.state_checkpoint_pages * prefix_granularity_;
     }
     if (completed.first_new_prefix_page < hashed_prefix_pages) {
         const std::int32_t boundary_tokens = hashed_prefix_pages * prefix_granularity_;
-        if (boundaries.empty() || boundaries.back() != boundary_tokens) {
-            boundaries.push_back(boundary_tokens);
+        if (num_boundaries == 0 || boundaries[num_boundaries - 1] != boundary_tokens) {
+            boundaries[num_boundaries++] = boundary_tokens;
         }
     }
     if (tail_blocks > 0) {
-        boundaries.push_back(hashed_prefix_pages * prefix_granularity_ + completed.tail->tail_tokens);
+        boundaries[num_boundaries++] = hashed_prefix_pages * prefix_granularity_ + completed.tail->tail_tokens;
     }
     const std::int32_t state_checkpoint_tokens = completed.state_checkpoint_pages * prefix_granularity_;
-    for (const std::int32_t boundary_tokens : boundaries) {
+    for (std::size_t b = 0; b < num_boundaries; ++b) {
+        const std::int32_t boundary_tokens = boundaries[b];
         const BlockRange window = SlidingWindowBlocks(static_cast<std::int32_t>(group_index), boundary_tokens);
         const BlockRange sink_blocks = SinkBlocksBelow(static_cast<std::int32_t>(group_index), window);
         if (window.first >= window.past_end && sink_blocks.first >= sink_blocks.past_end) {
@@ -446,7 +475,7 @@ std::vector<CacheKey> CacheStore::KeysForGroup(std::span<const std::string> cont
     for (const std::string& content_hash : content_hashes) {
         const ContentHash parsed_hash{content_hash};
         for (std::int32_t offset = 0; offset < blocks_per_boundary; ++offset) {
-            keys.push_back(CacheKey{
+            keys.emplace_back(CacheKey{
                 .group_id = group_id,
                 .content_hash = parsed_hash,
                 .page_offset = offset,
@@ -493,16 +522,34 @@ std::vector<CacheKey> CacheStore::TailKeysForGroup(std::size_t i, const ContentH
     const std::int32_t blocks = TailBlocksFor(static_cast<std::int32_t>(i), tail_tokens);
     keys.reserve(static_cast<std::size_t>(blocks));
     for (std::int32_t offset = 0; offset < blocks; ++offset) {
-        keys.push_back(CacheKey{.group_id = groups_[i].Id(), .content_hash = hash, .page_offset = offset});
+        keys.emplace_back(CacheKey{.group_id = groups_[i].Id(), .content_hash = hash, .page_offset = offset});
     }
     return keys;
 }
 
 std::vector<CacheKey> CacheStore::ExpandPrefixKeys(std::span<const std::string> content_hashes) const {
     std::vector<CacheKey> keys;
+    std::size_t total = 0;
     for (std::size_t i = 0; i < groups_.size(); ++i) {
-        std::vector<CacheKey> group_keys = KeysForGroup(content_hashes, groups_[i].Id());
-        keys.insert(keys.end(), std::make_move_iterator(group_keys.begin()), std::make_move_iterator(group_keys.end()));
+        const auto blocks_per_boundary = static_cast<std::size_t>(BlocksPerBoundary(static_cast<std::int32_t>(i)));
+        _assert(content_hashes.size() <= std::numeric_limits<std::size_t>::max() / blocks_per_boundary,
+                "expanded cache key count exceeds size_t range");
+        total += content_hashes.size() * blocks_per_boundary;
+    }
+    keys.reserve(total);
+    for (std::size_t i = 0; i < groups_.size(); ++i) {
+        const std::uint32_t group_id = groups_[i].Id();
+        const std::int32_t blocks_per_boundary = BlocksPerBoundary(static_cast<std::int32_t>(i));
+        for (const std::string& content_hash : content_hashes) {
+            const ContentHash parsed_hash{content_hash};
+            for (std::int32_t offset = 0; offset < blocks_per_boundary; ++offset) {
+                keys.emplace_back(CacheKey{
+                    .group_id = group_id,
+                    .content_hash = parsed_hash,
+                    .page_offset = offset,
+                });
+            }
+        }
     }
     return keys;
 }

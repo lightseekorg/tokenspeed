@@ -92,8 +92,10 @@ bool PrefixProber::EvictionStoresExtendPrefix(const PromptPrefix& prompt, const 
     if (store_.HostPool() == nullptr || evictor_.PendingKeys().empty() || prompt.max_tokens <= hit) {
         return false;
     }
+    const PreparedPrefixKeys prepared_keys =
+        visible.group_keys ? visible.group_keys : ResolvePreparedPrefixKeys(prompt);
     const HostSuffixProbe suffix =
-        ProbeHostSuffix(prompt, *visible.group_keys, store_.MatchOrder(), hit, &evictor_.PendingKeys(), visible.device);
+        ProbeHostSuffix(prompt, *prepared_keys, store_.MatchOrder(), hit, &evictor_.PendingKeys(), visible.device);
     return suffix.host.num_common_tokens > hit;
 }
 
@@ -195,46 +197,40 @@ PrefixProbe PrefixProber::ProbeDecodePrefix(const PromptPrefix& prompt, std::int
     ProfileSpan profile_span{"PrefixProber::ProbeDecodePrefix"};
     _assert(prompt.tokens.empty() || prompt_end_tokens <= static_cast<std::int32_t>(prompt.tokens.size()),
             "the prompt end lies inside the supplied tokens");
-    std::vector<std::size_t> history_match_order;
-    history_match_order.reserve(store_.MatchOrder().size());
-    for (std::size_t group_index : store_.MatchOrder()) {
-        if (!store_.GroupIsState(group_index)) {
-            history_match_order.push_back(group_index);
-        }
+    PrefixProbe probe = probeDecodeHistoryPrefix(prompt, store_.HistoryMatchOrder());
+    if (store_.NumStateGroups() == 0 || prompt.tokens.empty()) {
+        return probe;
     }
-    PrefixProbe probe = probeDecodeHistoryPrefix(prompt, history_match_order);
     // The peer's final state supersedes any shorter checkpoint, so a State
     // group's checkpoint counts only at exactly the prompt end: then the
     // transfer omits the group and the D claims the checkpoint as slot 0.
-    PrefixProbe::TailHit state_hit{.tail_tokens = prompt_end_tokens % store_.PrefixGranularity(),
-                                   .group_keys = std::vector<std::vector<CacheKey>>(store_.Groups().size()),
-                                   .per_group = std::vector<GroupPrefixProbe>(store_.Groups().size())};
-    const std::int32_t page_tokens = prompt_end_tokens - state_hit.tail_tokens;
+    const std::int32_t tail_tokens = prompt_end_tokens % store_.PrefixGranularity();
+    const std::int32_t page_tokens = prompt_end_tokens - tail_tokens;
     const auto pages = static_cast<std::size_t>(page_tokens / store_.PrefixGranularity());
-    if (prompt.tokens.empty() || pages > prompt.prefix_hashes.size()) {
+    if (pages > prompt.prefix_hashes.size() || (tail_tokens == 0 && pages == 0)) {
         return probe;  // nothing to match: the prefix cache is off, or the last page is not hashed
     }
     const ContentHash prior = pages == 0 ? ContentHash{} : ContentHash{prompt.prefix_hashes[pages - 1]};
-    if (state_hit.tail_tokens > 0) {
-        state_hit.hash = HashPrefixPage(prompt.tokens.subspan(static_cast<std::size_t>(page_tokens),
-                                                              static_cast<std::size_t>(state_hit.tail_tokens)),
-                                        prior);
-    } else if (pages == 0) {
-        return probe;
-    } else {
-        state_hit.hash = prior;
-    }
+    const ContentHash state_hash = tail_tokens > 0
+                                       ? HashPrefixPage(prompt.tokens.subspan(static_cast<std::size_t>(page_tokens),
+                                                                              static_cast<std::size_t>(tail_tokens)),
+                                                        prior)
+                                       : prior;
+    PrefixProbe::TailHit state_hit{.tail_tokens = tail_tokens,
+                                   .hash = state_hash,
+                                   .group_keys = std::vector<std::vector<CacheKey>>(store_.Groups().size()),
+                                   .per_group = std::vector<GroupPrefixProbe>(store_.Groups().size())};
     bool every_state_group_holds = false;
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         if (!store_.GroupIsState(i)) {
             continue;
         }
-        state_hit.group_keys[i] = {
-            CacheKey{.group_id = store_.Groups()[i].Id(), .content_hash = state_hit.hash, .page_offset = 0}};
+        state_hit.group_keys[i].emplace_back(
+            CacheKey{.group_id = store_.Groups()[i].Id(), .content_hash = state_hit.hash, .page_offset = 0});
         if (!store_.Groups()[i].Index().Contains(store_.DevicePool(), state_hit.group_keys[i].front())) {
             return probe;
         }
-        state_hit.per_group[i].hits = {1};
+        state_hit.per_group[i].hits.push_back(1);
         every_state_group_holds = true;
     }
     if (every_state_group_holds) {
@@ -334,11 +330,22 @@ PrefixProbe::Tier PrefixProber::probeTierWithKeys(std::span<const std::vector<Ca
     out.full_page_tokens = floor_tokens;
     out.kv_tokens = floor_tokens;
     out.per_group.resize(store_.Groups().size());
-    std::vector<std::size_t> spanned_order;
-    for (const std::size_t i : match_order) {
-        if (!store_.GroupIsState(i)) {
-            spanned_order.push_back(i);
+    std::vector<std::size_t> spanned_storage;
+    std::span<const std::size_t> spanned_order;
+    if (store_.NumStateGroups() == 0 ||
+        (match_order.data() == store_.RoutingHistoryGroups().data() &&
+         match_order.size() == store_.RoutingHistoryGroups().size()) ||
+        (match_order.data() == store_.HistoryMatchOrder().data() &&
+         match_order.size() == store_.HistoryMatchOrder().size())) {
+        spanned_order = match_order;
+    } else {
+        spanned_storage.reserve(match_order.size());
+        for (const std::size_t i : match_order) {
+            if (!store_.GroupIsState(i)) {
+                spanned_storage.push_back(i);
+            }
         }
+        spanned_order = spanned_storage;
     }
     if (spanned_order.empty()) {
         return out;
@@ -522,11 +529,20 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
                                           std::span<const std::size_t> match_order, bool claim_partial) const {
     const std::int32_t num_prefix_pages = std::min(static_cast<std::int32_t>(prompt.prefix_hashes.size()),
                                                    prompt.max_tokens / store_.PrefixGranularity());
-    std::vector<std::size_t> closed_order;
-    for (const std::size_t i : match_order) {
-        if (store_.Groups()[i].Matcher().IsPrefixClosed()) {
-            closed_order.push_back(i);
+    std::vector<std::size_t> closed_order_storage;
+    std::span<const std::size_t> closed_order;
+    if ((match_order.data() == store_.MatchOrder().data() && match_order.size() == store_.MatchOrder().size()) ||
+        (match_order.data() == store_.HistoryMatchOrder().data() &&
+         match_order.size() == store_.HistoryMatchOrder().size())) {
+        closed_order = store_.RoutingHistoryGroups();
+    } else {
+        closed_order_storage.reserve(match_order.size());
+        for (const std::size_t i : match_order) {
+            if (store_.Groups()[i].Matcher().IsPrefixClosed()) {
+                closed_order_storage.push_back(i);
+            }
         }
+        closed_order = closed_order_storage;
     }
     PrefixProbe::Tier aligned = probeTierWithKeys<CacheTier::kDevice>(group_keys, closed_order, num_prefix_pages,
                                                                       /*floor_tokens=*/0, /*extra_hits=*/nullptr);
@@ -538,9 +554,8 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
     // Without a KV group there is no KV boundary to record: a junction
     // exists only where cached KV outruns the state.
     bool kv_settled = std::ranges::none_of(match_order, [&](std::size_t i) { return !store_.GroupIsState(i); });
-    PrefixProbe::TailHit tail{.group_keys = std::vector<std::vector<CacheKey>>(store_.Groups().size()),
-                              .per_group = std::vector<GroupPrefixProbe>(store_.Groups().size())};
-    std::vector<GroupPrefixProbe> page_hits(store_.Groups().size());
+    PrefixProbe::TailHit tail;
+    std::vector<GroupPrefixProbe> page_hits;
     const auto visit = [&](std::int32_t page_tokens, std::int32_t tail_tokens, const ContentHash& published_hash) {
         const std::int32_t boundary = page_tokens + tail_tokens;
         // Record the longest KV reach first: the junction still needs it
@@ -549,6 +564,12 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
         if (kv_settled && !stateGroupsAcceptBoundary(match_order, prompt.prefix_hashes, page_tokens, tail_tokens,
                                                      published_hash, /*allow_host=*/false, /*extra_hits=*/nullptr)) {
             return true;
+        }
+        if (tail.group_keys.empty()) {
+            const std::size_t num_groups = store_.Groups().size();
+            tail.group_keys.resize(num_groups);
+            tail.per_group.resize(num_groups);
+            page_hits.resize(num_groups);
         }
         tail.tail_tokens = tail_tokens;
         tail.hash = published_hash;
@@ -655,11 +676,20 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
     PrefixProbe::Tier host;
     const std::int32_t num_prefix_pages = std::min(static_cast<std::int32_t>(prompt.prefix_hashes.size()),
                                                    prompt.max_tokens / store_.PrefixGranularity());
-    std::vector<std::size_t> closed_order;
-    for (const std::size_t i : match_order) {
-        if (store_.Groups()[i].Matcher().IsPrefixClosed()) {
-            closed_order.push_back(i);
+    std::vector<std::size_t> closed_order_storage;
+    std::span<const std::size_t> closed_order;
+    if ((match_order.data() == store_.MatchOrder().data() && match_order.size() == store_.MatchOrder().size()) ||
+        (match_order.data() == store_.HistoryMatchOrder().data() &&
+         match_order.size() == store_.HistoryMatchOrder().size())) {
+        closed_order = store_.RoutingHistoryGroups();
+    } else {
+        closed_order_storage.reserve(match_order.size());
+        for (const std::size_t i : match_order) {
+            if (store_.Groups()[i].Matcher().IsPrefixClosed()) {
+                closed_order_storage.push_back(i);
+            }
         }
+        closed_order = closed_order_storage;
     }
     const bool has_kv = std::ranges::any_of(match_order, [&](std::size_t i) { return !store_.GroupIsState(i); });
     // A Host window may complete Device Full KV even when no window on the
@@ -699,9 +729,9 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
     constexpr std::int32_t kUnknown = -2;
     constexpr std::int32_t kMissing = -1;
     std::vector<std::array<std::vector<std::int32_t>, 2>> full_block_jump(store_.Groups().size());
-    std::vector<bool> is_closed_in_order(store_.Groups().size(), false);
+    std::vector<std::uint8_t> is_closed_in_order(store_.Groups().size(), 0);
     for (const std::size_t i : closed_order) {
-        is_closed_in_order[i] = true;
+        is_closed_in_order[i] = 1;
     }
     const auto contains_key = [&](std::size_t group, const CacheKey& key, CacheTier tier) {
         const auto& index = store_.Groups()[group].Index();
@@ -923,6 +953,10 @@ PrefixProbe PrefixProber::probePrefixWithOrder(const PromptPrefix& prompt, std::
     _assert(!prompt.tail || (!prompt.tokens.empty() && prompt.tail->tail_tokens > 0 &&
                              prompt.tail->tail_tokens == prompt.max_tokens % store_.PrefixGranularity()),
             "an explicit tail describes the probe bound inside its last page");
+    if (prompt.max_tokens <= 0 || (prompt.prefix_hashes.empty() && prompt.tokens.empty() && !prompt.tail &&
+                                   prompt.shared_prefix_tokens.empty())) {
+        return {};
+    }
     PrefixProbe out;
     out.group_keys = ResolvePreparedPrefixKeys(prompt);
     out.device = ProbeTier(prompt, *out.group_keys, match_order, claim_partial);

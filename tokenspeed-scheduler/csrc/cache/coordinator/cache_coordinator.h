@@ -105,8 +105,8 @@ public:
     // tree and at the evictor, so the coordinator stays where it was built,
     // and its destructor drops them before those members go.
     ~CacheCoordinator();
-    bool UsesGds() const { return store_.UsesGds(); }
-    std::size_t NumStateGroups() const { return store_.NumStateGroups(); }
+    bool UsesGds() const noexcept { return store_.UsesGds(); }
+    std::size_t NumStateGroups() const noexcept { return store_.NumStateGroups(); }
     void ConfigureEviction(PrefixCacheEvictionConfig config) { store_.ConfigureEviction(std::move(config)); }
     struct RecoveryMetadata {
         BoundaryTree::Hold boundary;
@@ -126,7 +126,7 @@ public:
 
     // The cache owner registered under an access epoch (SessionRegistry).
     SessionCacheOwner SessionForAccess(std::uint64_t epoch) const { return sessions_.OwnerForAccess(epoch); }
-    std::int32_t NumGroups() const { return static_cast<std::int32_t>(store_.Groups().size()); }
+    std::int32_t NumGroups() const noexcept { return static_cast<std::int32_t>(store_.Groups().size()); }
 
     std::int32_t PrefixGranularity() const noexcept { return store_.PrefixGranularity(); }
     bool GroupIsState(std::size_t i) const;
@@ -238,7 +238,7 @@ public:
     // On, the keys of the Device entries prefix hits acquire are collected,
     // for the caller to take once per plan: a shared L2 pool refreshes
     // its copies of them, as a rank's own Host tier refreshes its entries.
-    void SetDeviceHitCollection(bool enabled) { collects_device_hits_ = enabled; }
+    void SetDeviceHitCollection(bool enabled) noexcept { collects_device_hits_ = enabled; }
     std::vector<CacheKey> TakeDeviceHits() { return std::exchange(device_hits_, {}); }
 
     // Admit consumes the probe (PrefixProber) whether or not it admits; a
@@ -367,22 +367,22 @@ public:
     // The coordinator's components, for what works on the cache beside it
     // through their own interfaces (the scheduler, the tier managers,
     // LoneRequestAdmission).
-    CacheStore& Store() { return store_; }
-    const CacheStore& Store() const { return store_; }
-    CacheEvictor& Evictor() { return evictor_; }
-    const CacheEvictor& Evictor() const { return evictor_; }
-    const PrefixProber& Prober() const { return prober_; }
-    StorageQueries& Storage() { return storage_; }
-    const StorageQueries& Storage() const { return storage_; }
-    const AdmissionHistory& History() const { return history_; }
-    HostCache& Host() { return host_; }
-    const HostCache& Host() const { return host_; }
-    DiskCache& Disk() { return disk_; }
-    const DiskCache& Disk() const { return disk_; }
+    CacheStore& Store() noexcept { return store_; }
+    const CacheStore& Store() const noexcept { return store_; }
+    CacheEvictor& Evictor() noexcept { return evictor_; }
+    const CacheEvictor& Evictor() const noexcept { return evictor_; }
+    const PrefixProber& Prober() const noexcept { return prober_; }
+    StorageQueries& Storage() noexcept { return storage_; }
+    const StorageQueries& Storage() const noexcept { return storage_; }
+    const AdmissionHistory& History() const noexcept { return history_; }
+    HostCache& Host() noexcept { return host_; }
+    const HostCache& Host() const noexcept { return host_; }
+    DiskCache& Disk() noexcept { return disk_; }
+    const DiskCache& Disk() const noexcept { return disk_; }
     // Whether Device eviction writes back by segments (the Host write-back
     // policy).
-    bool WritesBackEvictions() const { return write_back_evictions_; }
-    bool HasSnapshotPool() const { return store_.SnapshotPool() != nullptr; }
+    bool WritesBackEvictions() const noexcept { return write_back_evictions_; }
+    bool HasSnapshotPool() const noexcept { return store_.SnapshotPool() != nullptr; }
     std::int32_t NumFreeSnapshotLcmBlocks() const {
         return store_.SnapshotPool() == nullptr ? 0 : store_.SnapshotPool()->NumEmptyLcmBlocks();
     }
@@ -521,7 +521,7 @@ public:
     // the Host copies of KV a request holds on the Device and before those of
     // unheld Device KV. Off, no entry counts as demoted. Either way a
     // session's demoted entries and superseded inputs keep their own rules.
-    void SetCheckpointDemotion(bool enabled) { evictor_.SetCheckpointDemotion(enabled); }
+    void SetCheckpointDemotion(bool enabled) noexcept { evictor_.SetCheckpointDemotion(enabled); }
     // Each State group's checkpoint at the page boundary that ends
     // prefix_hashes and the sliding-window blocks behind it, less the blocks
     // behind any of kept_boundaries: deeper boundaries on the same chain, in
@@ -554,22 +554,22 @@ public:
     std::optional<CacheKey> DeviceCacheKeyOf(const CacheBlockRef& block) const;
     bool IsDeviceBlock(const CacheBlockRef& block) const;
     // Collection/pinning follows host-tier presence, so the slide credit flips count_uncached on this.
-    bool StreamsDeviceCacheToHost() const { return stream_device_cache_to_host_; }
+    bool StreamsDeviceCacheToHost() const noexcept { return stream_device_cache_to_host_; }
 
     // The Device entries an admission, a restore or a compaction evicted
     // under the write-back policy without recording them: no probe could resume from
     // them on the Host (a tail whose hint is gone, a boundary with no
     // checkpoint boundary at or under it).
-    std::uint64_t DeadEntriesNotWrittenBack() const { return evictor_.DeadEntriesNotWrittenBack(); }
+    std::uint64_t DeadEntriesNotWrittenBack() const noexcept { return evictor_.DeadEntriesNotWrittenBack(); }
     // The demoted Device entries (SetCheckpointDemotion) an admission, a
     // restore or a compaction evicted under the write-back policy -- as a victim, a request's
     // own released slot or in a stranded suffix -- and dropped instead of
     // recording them. Like the dead ones, they count under the eviction's
     // cause.
-    std::uint64_t DemotedEntriesNotWrittenBack() const { return evictor_.DemotedEntriesNotWrittenBack(); }
+    std::uint64_t DemotedEntriesNotWrittenBack() const noexcept { return evictor_.DemotedEntriesNotWrittenBack(); }
 
     // Cumulative, never reset (accounting only).
-    const CacheEvictor::DeviceEvictionStats& DeviceEvictions() const { return evictor_.DeviceEvictions(); }
+    const CacheEvictor::DeviceEvictionStats& DeviceEvictions() const noexcept { return evictor_.DeviceEvictions(); }
 
     // Publishes a Device block a restore filled from Host L2
     // (CompleteSnapshotRestore): the entry comes back with the logical block
@@ -605,7 +605,7 @@ public:
     // each from whichever tier holds it (false for a model without State
     // groups).
     bool HoldsStateCheckpoint(const ContentHash& content_hash) const;
-    const CheckpointTree& Checkpoints() const { return store_.Checkpoints(); }
+    const CheckpointTree& Checkpoints() const noexcept { return store_.Checkpoints(); }
 
     // Published tail boundaries the probe can enumerate, and how many the
     // per-prior cap has dropped.

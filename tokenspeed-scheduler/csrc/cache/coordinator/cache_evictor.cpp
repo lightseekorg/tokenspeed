@@ -358,6 +358,16 @@ void CacheEvictor::EvictTailEntries(const ContentHash& hash, std::int32_t tail_t
 }
 
 std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
+    if (evicted_segments_.empty()) {
+        return {};
+    }
+    if (evicted_segments_.size() == 1) {
+        std::vector<EvictedSegment> single;
+        single.reserve(1);
+        single.push_back(std::move(evicted_segments_.front()));
+        evicted_segments_.clear();
+        return single;
+    }
     std::deque<EvictedSegment> recorded = std::exchange(evicted_segments_, {});
     // Union-find over the recording order: merged_into[s] leads to the
     // segment s was merged with.
