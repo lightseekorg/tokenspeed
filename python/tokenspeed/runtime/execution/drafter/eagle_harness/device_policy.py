@@ -108,7 +108,7 @@ from tokenspeed.runtime.utils.triton import tl, triton
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["DevicePolicy", "write_round_slots"]
+__all__ = ["DevicePolicy", "publishes_verify_num", "write_round_slots"]
 
 
 # Scalars of the int32 state tensor (``State`` in eagle_harness_policy.cu, up
@@ -663,6 +663,14 @@ def _build_tables(
     return _Tables(**{name: t.to(policy.device) for name, t in tables.items()})
 
 
+def publishes_verify_num(compute_intensity: str, device_chain: bool) -> bool:
+    """Whether a policy's rounds publish their ``verify_num``: only tree
+    rounds whose host launches each depth. Chains, and tree rounds chained on
+    the device (``device_chain``: ``eagle_harness_device_chain_available``),
+    never read it and verify the full window."""
+    return compute_intensity != "chain_intensity" and not device_chain
+
+
 def write_round_slots(
     slots: torch.Tensor,
     node_top_k: int,
@@ -758,8 +766,8 @@ class DevicePolicy:
         # A tree round's verify_num, tagged as go_host (select_verify stores
         # it). Only where the host launches each depth: device-chained rounds
         # (CUDA) never read it, so their select_verify stores nothing.
-        self.publishes_verify_num = (
-            not self.chain and not eagle_harness_device_chain_available()
+        self.publishes_verify_num = publishes_verify_num(
+            compute_intensity, eagle_harness_device_chain_available()
         )
         # Each live batch size's cost data batch size (the tables' nearest).
         self.cost_batch_size = [0] + [
