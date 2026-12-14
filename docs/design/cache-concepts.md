@@ -1122,8 +1122,11 @@ even when the physical order differs. Snapshots use their original layout.
 
 Choose `OnlineCalibration` or supply compatible `HuffmanTables` at construction.
 Online calibration samples exactly the first requested number of codec pages
-and copies the aggregate histogram to the CPU once. Earlier chunks use the
-raw format. The chunk that reaches the threshold uses the final codebook.
+and copies the aggregate histogram once into pinned CPU memory. A worker
+waits for the copy and builds the tables. Until a subsequent write sees
+them ready, all pages use the raw format. On that write the writer stream
+uploads the tables before encoding. Its completion fence also protects
+readers of compressed pages. Raw pages never consult the tables.
 An offline table skips sampling. Use the same field order and model for
 offline calibration as for serving.
 
@@ -1151,6 +1154,11 @@ and either ready flags or a submission that records per-consumer events.
 An image restore uses neither, waiting for one ACK across both tiers.
 A write can attach feedback to its fence. The executor runs it once before
 acknowledging any operation in that batch.
+
+At startup, `HostCachePlan` computes the merged Host field offsets, parent
+size and raw packing once. The prefix and snapshot allocations share this
+geometry. The storage objects retain only the layout metadata. Check the
+compressed slot and tail budget before allocating either buffer.
 
 A single-rank `HostCacheExecutor` can take a `HuffmanConfig` for one
 kernel-backed L2 group. It advertises only prefix parents and translates

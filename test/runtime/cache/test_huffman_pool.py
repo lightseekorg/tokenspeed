@@ -104,12 +104,19 @@ def _check_pool():
     restore(online, 1)
     online.write_back(pairs[1:], ids[2:])
     restore(online, 5)
-    assert online.calibrator.pages_seen == 5
+    # Both batches were submitted before the table could be installed.
     sizes = slots.view(6, 2, -1)[:, :, 0]
+    assert torch.all(sizes[:5] == 0)
+    untouched = tails[4:8].clone()
+    online.finish_calibration()
+    assert online.calibrator.pages_seen == 5
+    online.write_back(pairs[1:], ids[2:])
+    restore(online, 5)
     assert torch.all(sizes[[2, 1]] == 0)  # early raw and incompressible
     assert torch.all(sizes[[0, 4, 3]] > 0)
     assert torch.all(slots[1, 2] == -1)
-    assert torch.all(tails[4:8] == 17)
+    assert torch.equal(tails[4:8], untouched)
+
     offline = pool(online.calibrator.tables)
     # Use the same codebook from the first write, including for prior raw slots.
     restore(offline, 5)

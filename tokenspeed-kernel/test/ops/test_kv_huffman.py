@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops.kvcache.huffman import (
     huffman_encode,
     huffman_lookups,
     kv_byte_histogram,
+    validate_huffman_slot,
 )
 from utils import assert_no_triton_compile
 
@@ -40,6 +41,17 @@ def _tables():
     return huffman_lookups(
         np.stack((codes, codes[::-1])), np.stack((lengths, lengths[::-1]))
     )
+
+
+def test_host_slot_must_fit_directory_and_shortest_possible_streams():
+    # 513 bytes split into 257 and 256 bytes, needing 9 and 8 words
+    # even at one bit per symbol. Two fields plus a five-word directory.
+    for words, reason in [(4, "directory"), (38, "one-bit")]:
+        with pytest.raises(ValueError, match=reason):
+            validate_huffman_slot(
+                layers=1, tokens=1, channels=513, slot_bytes=4 * words
+            )
+    validate_huffman_slot(layers=1, tokens=1, channels=513, slot_bytes=4 * 39)
 
 
 def test_invalid_codebook():

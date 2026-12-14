@@ -2466,6 +2466,7 @@ def build_device_side(
     host_cache_executor = None
     host_cache = None
     host_tails = None
+    host_plan = None
     huffman_config = None
     host_tail_packing = {}
     contract = views.token_to_kv_pool.arena.runtime_contract
@@ -2484,39 +2485,25 @@ def build_device_side(
             group_ids=tuple(spec.group_id for spec in contract.group_specs),
         )
     if server_args.enable_kvstore:
-        from tokenspeed.runtime.cache.host_storage import (
-            compute_host_group_packing,
-            compute_host_lcm_block_bytes,
-        )
+        from tokenspeed.runtime.cache.host_storage import HostCachePlan
 
+        host_plan = HostCachePlan.build(
+            layout,
+            group_specs=contract.group_specs,
+            block_alignment=host_block_alignment(server_args),
+        )
+        host_tail_packing = {
+            group.group_id: packing
+            for group, packing in zip(
+                layout.groups, host_plan.virtual_packing, strict=True
+            )
+        }
         if server_args.kvstore_huffman_config is not None:
             from tokenspeed.runtime.cache.l2.huffman_config import HuffmanSettings
 
             huffman_config = HuffmanSettings.from_json(
                 server_args.kvstore_huffman_config
-            ).resolve(
-                layout,
-                contract.group_specs,
-                parent_bytes=compute_host_lcm_block_bytes(
-                    layout,
-                    group_specs=contract.group_specs,
-                    block_alignment=host_block_alignment(server_args),
-                ),
-            )
-
-        shards = {spec.group_id: spec.shard_count for spec in contract.group_specs}
-        host_tail_packing = {
-            group.group_id: packing * shards[group.group_id]
-            for group, packing in zip(
-                layout.groups,
-                compute_host_group_packing(
-                    layout,
-                    group_specs=contract.group_specs,
-                    block_alignment=host_block_alignment(server_args),
-                ),
-                strict=True,
-            )
-        }
+            ).resolve(layout, contract.group_specs, parent_bytes=host_plan.parent_bytes)
     snapshot_pool = _retraction_pool_request(
         server_args,
         contract,
@@ -2615,6 +2602,7 @@ def build_device_side(
             nprocs_per_node=server_args.mapping.nprocs_per_node,
             cache_observation_capacity=cache_observation_capacity,
             world_cpu_group=cpu_group,
+            host_plan=host_plan,
             huffman_config=huffman_config,
         )
         host_tails = host_cache_executor.host_tails

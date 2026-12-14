@@ -19,7 +19,7 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.cache.host_storage import (  # noqa: E402
-    compute_host_group_packing,
+    HostCachePlan,
     validate_host_group_packing,
 )
 
@@ -250,8 +250,7 @@ def _load_executor_module_without_triton(*, force_isolated=False):
     layerwise_load.LayerwiseLoadTracker = Mock
     storage = ModuleType("tokenspeed.runtime.cache.host_storage")
     storage.HostCacheStorage = Mock
-    storage.compute_host_lcm_block_bytes = Mock(return_value=1)
-    storage.compute_host_group_packing = compute_host_group_packing
+    storage.HostCachePlan = HostCachePlan
     storage.validate_host_group_packing = validate_host_group_packing
     layout = ModuleType("tokenspeed.runtime.cache.transfer.layout")
     layout.combine_cache_transfer_layouts = lambda target, draft, group_ids=None: (
@@ -1105,11 +1104,6 @@ class TestGroupAwareWireTest:
                 "combine_cache_transfer_layouts",
                 return_value=combined_layout,
             ),
-            patch.object(
-                executor_module,
-                "compute_host_lcm_block_bytes",
-                return_value=storage.host_lcm_block_bytes,
-            ),
             patch.object(executor_module, "HostCacheStorage", return_value=storage),
             patch.object(
                 lanes_module.psutil,
@@ -1215,11 +1209,6 @@ class TestGroupAwareWireTest:
             return unbound
 
         with (
-            patch.object(
-                executor_module,
-                "compute_host_lcm_block_bytes",
-                return_value=storage.host_lcm_block_bytes,
-            ),
             patch.object(executor_module, "HostCacheStorage", return_value=storage),
             patch.object(
                 lanes_module.psutil,
@@ -1561,8 +1550,8 @@ class TestHostMemoryShareTest:
             field_id="field",
             device_buffer_index=0,
             device_block_zero_offset_bytes=0,
-            block_stride_bytes=16,
-            payload_bytes=16,
+            block_stride_bytes=host_lcm_block_bytes,
+            payload_bytes=host_lcm_block_bytes,
         )
         pool = Mock()
         pool.arena.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1606,11 +1595,6 @@ class TestHostMemoryShareTest:
                 executor_module,
                 "current_platform",
                 return_value=SimpleNamespace(is_nvidia=is_nvidia),
-            ),
-            patch.object(
-                executor_module,
-                "compute_host_lcm_block_bytes",
-                return_value=host_lcm_block_bytes,
             ),
             patch.object(executor_module, "HostCacheStorage", return_value=storage),
             patch.object(lanes_module.psutil, "virtual_memory", return_value=available),

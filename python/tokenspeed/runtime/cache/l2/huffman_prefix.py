@@ -40,6 +40,7 @@ from tokenspeed.runtime.cache.transfer.lanes import (
 )
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 from tokenspeed.runtime.utils import get_device_module
+from tokenspeed.runtime.utils.host_sync import host_to_device
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -77,6 +78,7 @@ class HuffmanPrefix:
         storage: HostCacheStorage,
         *,
         config: HuffmanConfig,
+        capacity: HuffmanLayout,
         geometry: HostTransferGeometry,
         memory_saver: TorchMemorySaverAdapter,
     ):
@@ -84,15 +86,7 @@ class HuffmanPrefix:
         if tuple(g.group_id for g in layout.groups) != storage.group_ids:
             raise ValueError("prefix group layout mismatch")
         self.group_index = group_index
-        self.capacity = HuffmanLayout.plan(
-            total_parents=storage.num_host_lcm_blocks,
-            parent_bytes=storage.host_lcm_block_bytes,
-            block_bytes=sum(f.payload_bytes for f in layout.groups[group_index].fields),
-            parts=config.parts,
-            slot_bytes=config.slot_bytes,
-            tail_count=config.tail_count,
-            alignment=config.alignment,
-        )
+        self.capacity = capacity
         slots, tails = self.capacity.views(storage.host_buffer)
         self.group_packing = tuple(
             self.capacity.packing if i == group_index else p
@@ -129,6 +123,9 @@ class HuffmanPrefix:
             self._pool.warmup()
         device_module.current_stream().synchronize()
 
+    def shutdown(self) -> None:
+        self._pool.finish_calibration()
+
     def _split(self, batch: BlockTransferBatch):
         # Check all local coordinates against the reduced prefix capacity
         # before touching the shared allocation, including ordinary groups.
@@ -161,8 +158,10 @@ class HuffmanPrefix:
         device = self._pool.arena.device
         with self._saver.named_region("cache_transfer"):
             return (
-                torch.from_numpy(pairs).to(device, non_blocking=True),
-                torch.from_numpy(ids).to(device, non_blocking=True),
+                host_to_device(
+                    torch.from_numpy(pairs), dtype=torch.int64, device=device
+                ),
+                host_to_device(torch.from_numpy(ids), dtype=torch.int32, device=device),
             )
 
     def _transfer(self, ordinary: BlockTransferBatch, stream, submit) -> None:

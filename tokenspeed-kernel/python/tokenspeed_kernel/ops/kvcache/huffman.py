@@ -25,6 +25,29 @@ import torch
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
+STREAM_BYTES = 512
+
+
+def validate_huffman_slot(
+    *, layers: int, tokens: int, channels: int, slot_bytes: int
+) -> None:
+    """Validate a Host slot against the stream directory and minimum payload.
+
+    Each K and V field holds up to 512 bytes per stream. Even a one-bit
+    codebook needs a whole number of 32-bit words per nonempty stream.
+    """
+    if min(layers, tokens, channels, slot_bytes) <= 0 or slot_bytes % 4:
+        raise ValueError("expected positive dimensions and a word-aligned slot")
+    field_bytes = tokens * channels
+    width = (field_bytes + STREAM_BYTES - 1) // STREAM_BYTES
+    streams = 2 * layers * width
+    if streams > 65535 or slot_bytes < 4 * (1 + streams):
+        raise ValueError("stream directory must fit in one scan and in each slot")
+    short, extra = divmod(field_bytes, width)
+    words = (width - extra) * ((short + 31) // 32) + extra * ((short + 32) // 32)
+    if slot_bytes < 4 * (1 + streams + 2 * layers * words):
+        raise ValueError("packing leaves too little room even for one-bit codes")
+
 
 def huffman_lookups(
     codes: np.ndarray, lengths: np.ndarray

@@ -72,6 +72,7 @@ class PrefixTransfer(Protocol):
     requires_kernel: bool
 
     def warmup(self) -> None: ...
+    def shutdown(self) -> None: ...
     def write_back(
         self,
         rows: TransferRows,
@@ -110,6 +111,9 @@ class RawPrefix:
 
     def warmup(self) -> None:
         """Ordinary copies are already warmed with the snapshot lanes."""
+
+    def shutdown(self) -> None:
+        """No background work remains after the transfer streams drain."""
 
     def write_back(self, rows, lane, stream, *, prerequisite_stream) -> PrefixWrite:
         finish = lane.start_d2h(

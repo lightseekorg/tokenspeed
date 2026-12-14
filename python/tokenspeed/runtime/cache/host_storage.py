@@ -148,6 +148,51 @@ def _compute_host_layout(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class HostCachePlan:
+    """Startup-only geometry shared by the prefix and raw snapshot pools.
+
+    The plan carries the merged transfer layout. Host storage copies only
+    scalar geometry from it so a retained Host allocation never pins Device KV.
+    """
+
+    layout: CacheTransferLayout
+    group_specs: tuple[CacheGroupSpec, ...]
+    block_alignment: int
+    block_bytes: tuple[int, ...]
+    field_offsets: tuple[tuple[int, ...], ...]
+    parent_bytes: int
+    packing: tuple[int, ...]
+    virtual_packing: tuple[int, ...]
+
+    @classmethod
+    def build(
+        cls,
+        layout: CacheTransferLayout,
+        *,
+        group_specs: Sequence[CacheGroupSpec],
+        block_alignment: int,
+    ) -> HostCachePlan:
+        blocks, offsets, parent, packing = _compute_host_layout(
+            layout, group_specs=group_specs, block_alignment=block_alignment
+        )
+        shards = {spec.group_id: spec.shard_count for spec in group_specs}
+        virtual = tuple(
+            count * shards[group.group_id]
+            for group, count in zip(layout.groups, packing, strict=True)
+        )
+        return cls(
+            layout,
+            tuple(group_specs),
+            block_alignment,
+            blocks,
+            offsets,
+            parent,
+            packing,
+            virtual,
+        )
+
+
 def compute_host_lcm_block_bytes(
     layout: CacheTransferLayout,
     *,
@@ -252,9 +297,11 @@ class HostCacheStorage:
         register_chunk_bytes: int,
         register_serialize: bool,
         numa_node: int | None,
+        plan: HostCachePlan | None = None,
     ):
         """
         Args:
+            plan: Reuse geometry resolved for this layout at startup.
             layout: The transfer layout whose payloads the Host packs.
             group_specs: The scheduler's group specs, which size the shared
                 parent (``compute_host_lcm_block_bytes``).
@@ -271,14 +318,22 @@ class HostCacheStorage:
         if num_host_lcm_blocks <= 0:
             raise ValueError("num_host_lcm_blocks must be > 0")
         self.group_ids = tuple(group.group_id for group in layout.groups)
-        (
-            self.host_cache_block_bytes,
-            self.host_field_offsets,
-            self.host_lcm_block_bytes,
-            self.group_packing,
-        ) = _compute_host_layout(
-            layout, group_specs=group_specs, block_alignment=block_alignment
-        )
+        if plan is None:
+            plan = HostCachePlan.build(
+                layout, group_specs=group_specs, block_alignment=block_alignment
+            )
+        elif (
+            plan.layout is not layout
+            or plan.block_alignment != block_alignment
+            or plan.group_specs != tuple(group_specs)
+        ):
+            raise ValueError(
+                "Host storage and plan disagree on layout, groups or alignment"
+            )
+        self.host_cache_block_bytes = plan.block_bytes
+        self.host_field_offsets = plan.field_offsets
+        self.host_lcm_block_bytes = plan.parent_bytes
+        self.group_packing = plan.packing
         self.num_host_lcm_blocks = int(num_host_lcm_blocks)
         self.host_buffer_bytes = self.num_host_lcm_blocks * self.host_lcm_block_bytes
         from tokenspeed.runtime.cache.host_allocation import (

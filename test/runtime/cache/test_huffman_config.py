@@ -25,7 +25,7 @@ import json
 import numpy as np
 import pytest
 
-from tokenspeed.runtime.cache.host_storage import compute_host_lcm_block_bytes
+from tokenspeed.runtime.cache.host_storage import HostCachePlan
 from tokenspeed.runtime.cache.l2.calibrate_kv import calibrate
 from tokenspeed.runtime.cache.l2.huffman_config import HuffmanSettings
 from tokenspeed.runtime.cache.l2.huffman_storage import HuffmanLayout
@@ -69,7 +69,9 @@ def _layout():
 
 def test_online_uses_compact_parent_and_charges_overflow_against_host_budget():
     layout, specs = _layout()
-    size = compute_host_lcm_block_bytes(layout, group_specs=specs, block_alignment=1)
+    raw = HostCachePlan.build(layout, group_specs=specs, block_alignment=1)
+    size = raw.parent_bytes
+    assert raw.packing == raw.virtual_packing == (1, 2)
     settings = HuffmanSettings.from_json(
         '{"packing":3,"tail_count":8,"online":{"groups_per_kind":4,"target_pages":7}}'
     )

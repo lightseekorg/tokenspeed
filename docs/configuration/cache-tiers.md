@@ -220,7 +220,10 @@ configuration is
   pages per block. State and retraction snapshots retain their raw layout.
 - Choose exactly one codebook source. `online` learns from the first
   `target_pages` codec pages on each start. Allow enough tails for the
-  full calibration sample rounded up to whole blocks. For reuse, replace
+  full calibration sample rounded up to whole blocks and for writes
+  during background table construction. These first writes use raw pages.
+  A later write installs the finished table for subsequent encoding.
+  For reuse, replace
   `"online":{...}` with `"table_path":"/path/to/table.npz"` on the worker.
   Use the [calibration tool](../design/cache-concepts.md#calibrating-byte-codes-for-host-kv)
   with the same model, field order and byte channels.

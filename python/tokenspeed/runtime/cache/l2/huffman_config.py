@@ -31,8 +31,10 @@ from typing import TYPE_CHECKING
 import msgspec
 
 from tokenspeed.runtime.cache.l2.huffman import HuffmanTables
+from tokenspeed.runtime.cache.l2.huffman_storage import HuffmanLayout
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.host_storage import HostCachePlan
     from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 
@@ -64,6 +66,27 @@ class HuffmanConfig:
     calibration: OnlineCalibration | HuffmanTables
     chunk_blocks: int
     layers_per_chunk: int
+
+    def capacity(self, plan: HostCachePlan, *, total_parents: int) -> HuffmanLayout:
+        """Reserve overflow space inside the agreed Host budget before allocation."""
+        from tokenspeed_kernel.ops.kvcache.huffman import validate_huffman_slot
+
+        group = next(g for g in plan.layout.groups if g.group_id == self.group_id)
+        validate_huffman_slot(
+            layers=len(group.fields) // 2,
+            tokens=self.tokens_per_page,
+            channels=self.channels,
+            slot_bytes=self.slot_bytes,
+        )
+        return HuffmanLayout.plan(
+            total_parents=total_parents,
+            parent_bytes=plan.parent_bytes,
+            block_bytes=sum(f.payload_bytes for f in group.fields),
+            parts=self.parts,
+            slot_bytes=self.slot_bytes,
+            tail_count=self.tail_count,
+            alignment=self.alignment,
+        )
 
 
 class HuffmanSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

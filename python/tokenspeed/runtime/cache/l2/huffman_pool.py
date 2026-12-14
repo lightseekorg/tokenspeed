@@ -20,7 +20,9 @@
 
 """Bounded transfers for one Host prefix cache group."""
 
+import logging
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
 import torch
@@ -37,6 +39,8 @@ from tokenspeed.runtime.cache.l2.huffman import HuffmanTables, KVCalibrator
 from tokenspeed.runtime.cache.l2.huffman_config import OnlineCalibration
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +91,40 @@ def _kv_fields(layout: CacheTransferLayout, group_index: int, field_bytes: int):
     ):
         raise ValueError("K/V fields must fit in a contiguous byte arena")
     return arena, tuple(consumers), rows
+
+
+@dataclass(frozen=True, slots=True)
+class _Codebook:
+    groups: torch.Tensor
+    enc: torch.Tensor
+    lut: torch.Tensor
+
+    @classmethod
+    def build(cls, tables: HuffmanTables) -> "_Codebook":
+        enc, lut = huffman_lookups(tables.codes(), tables.lengths)
+        return cls(
+            torch.from_numpy(tables.groups.copy()).pin_memory(),
+            enc.pin_memory(),
+            lut.pin_memory(),
+        )
+
+
+def _build_codebook(
+    ready: torch.Event,
+    histogram: torch.Tensor,
+    calibrator: KVCalibrator,
+    tokens_per_page: int,
+) -> _Codebook:
+    # Only this short-lived worker waits for the histogram. It never touches
+    # Device storage, which can be released as soon as transfers have drained.
+    ready.synchronize()
+    tables = calibrator.observe(
+        histogram.numpy(),
+        pages=calibrator.target_pages,
+        tokens_per_page=tokens_per_page,
+    )
+    assert tables is not None
+    return _Codebook.build(tables)
 
 
 class HuffmanPool:
@@ -154,6 +192,8 @@ class HuffmanPool:
                 raise ValueError("codebook and pool geometry disagree")
             groups_per_kind = len(calibration.lengths) // 2
         self.sampled_pages = 0
+        self._pending: Future[_Codebook] | None = None
+        self._histogram: torch.Tensor | None = None
         device = self.arena.device
         n = chunk_blocks * parts
 
@@ -171,6 +211,9 @@ class HuffmanPool:
                 self.counts = torch.zeros(
                     (2, layers, channels, 256), dtype=torch.int64, device=device
                 )
+                self._histogram = torch.empty_like(
+                    self.counts, device="cpu", pin_memory=True
+                )
             self.groups = torch.zeros(
                 (2, layers, channels), dtype=torch.uint8, device=device
             )
@@ -185,7 +228,7 @@ class HuffmanPool:
             self.writer = scratch()
             self.reader = scratch()
         if isinstance(calibration, HuffmanTables):
-            self._install(calibration)
+            self._install(_Codebook.build(calibration))
 
     def _chunks(
         self, pairs: torch.Tensor, tail_ids: torch.Tensor, scratch: _Scratch
@@ -214,20 +257,34 @@ class HuffmanPool:
         kv_byte_histogram(sample, self.counts)
         self.sampled_pages += len(sample)
         if self.sampled_pages == self.calibrator.target_pages:
-            # Copy the aggregate histogram to the CPU only at the threshold.
-            tables = self.calibrator.observe(
-                self.counts.cpu().numpy(),
-                pages=self.sampled_pages,
-                tokens_per_page=pages.shape[3],
+            assert self._histogram is not None
+            self._histogram.copy_(self.counts, non_blocking=True)
+            ready = torch.Event()
+            ready.record()
+            worker = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="kv-calibration"
             )
-            assert tables is not None
-            self._install(tables)
+            try:
+                self._pending = worker.submit(
+                    _build_codebook,
+                    ready,
+                    self._histogram,
+                    self.calibrator,
+                    pages.shape[3],
+                )
+            finally:
+                worker.shutdown(wait=False)
+            self._histogram = None
 
-    def _install(self, tables: HuffmanTables) -> None:
-        enc, lut = huffman_lookups(tables.codes(), tables.lengths)
-        self.groups.copy_(torch.from_numpy(tables.groups.copy()))
-        self.enc.copy_(enc)
-        self.lut.copy_(lut)
+    def _install(self, table: _Codebook) -> None:
+        self.groups.copy_(table.groups, non_blocking=True)
+        self.enc.copy_(table.enc, non_blocking=True)
+        self.lut.copy_(table.lut, non_blocking=True)
+
+    def finish_calibration(self) -> None:
+        """At teardown, join a pending build and surface any worker failure."""
+        if self._pending is not None:
+            self._pending.result()
 
     def _gather(self, blocks: torch.Tensor, buf: _Scratch) -> None:
         huffman_fields(
@@ -270,6 +327,14 @@ class HuffmanPool:
 
     def write_back(self, pairs: torch.Tensor, tail_ids: torch.Tensor) -> None:
         """Enqueue the whole batch on the current write stream before ACK."""
+        # Publish on the writer stream before the first encoded batch. The
+        # scheduler's ACK orders its readers. Older raw pages never read tables.
+        if self._pending is not None and self._pending.done():
+            self._install(self._pending.result())
+            self._pending = None
+            logger.info(
+                f"Host Huffman codebook installed after sampling {self.sampled_pages} pages"
+            )
         for blocks, ids, buf in self._chunks(pairs, tail_ids, self.writer):
             self._gather(blocks, buf)
             self._observe(buf.pages)

@@ -22,14 +22,13 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.kvcache.huffman import STREAM_BYTES as _STREAM_BYTES
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 _CAPABILITY = CapabilityRequirement(vendors=frozenset({"nvidia", "amd"}))
 _SIGNATURES = format_signatures(("pages",), "dense", {torch.uint8})
-# Bound serial work per decoder lane while amortizing one directory word.
-_STREAM_BYTES = 512
 _LANES = 128
 
 

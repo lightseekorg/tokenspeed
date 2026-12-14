@@ -93,8 +93,12 @@ def _advance(scheduler, event):
 
 
 def _exercise(*, compressed_prefix: bool):
+    from dataclasses import replace
+
+    import numpy as np
     from tokenspeed_engine import scheduler as ts
 
+    from tokenspeed.runtime.cache.l2.calibrate_kv import calibrate
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.l2.huffman_config import HuffmanSettings
     from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
@@ -192,6 +196,21 @@ def _exercise(*, compressed_prefix: bool):
             self.tracker = tracker
 
     pool, draft_pool = Pool(target), Pool(draft)
+    config = None
+    if compressed_prefix:
+        # The first write must contain a compressed and a raw block to test
+        # partial tail returns. Online calibration starts with raw writes.
+        config = HuffmanSettings.from_json(
+            '{"packing":3,"tail_count":4,"online":{"groups_per_kind":1,"target_pages":2}}'
+        ).resolve(
+            combine_cache_transfer_layouts(target, draft, group_ids=("kv", "aux")),
+            specs,
+            parent_bytes=16384,
+        )
+        pages = np.empty((2, 2, 2, 64, 16), dtype=np.uint8)
+        pages[:, :, 0].fill(8)
+        pages[:, :, 1].fill(17)
+        config = replace(config, calibration=calibrate(pages, groups_per_kind=1))
     executor = HostCacheExecutor(
         pool,
         draft_pool=draft_pool,
@@ -217,17 +236,7 @@ def _exercise(*, compressed_prefix: bool):
         nprocs_per_node=1,
         world_cpu_group=None,
         cache_observation_capacity=32,
-        huffman_config=(
-            HuffmanSettings.from_json(
-                '{"packing":3,"tail_count":4,"online":{"groups_per_kind":1,"target_pages":2}}'
-            ).resolve(
-                combine_cache_transfer_layouts(target, draft, group_ids=("kv", "aux")),
-                specs,
-                parent_bytes=16384,
-            )
-            if compressed_prefix
-            else None
-        ),
+        huffman_config=config,
     )
     assert executor.num_host_pages == (5 if compressed_prefix else 3)
     assert executor.host_group_packing == ((3, 1) if compressed_prefix else (2, 1))

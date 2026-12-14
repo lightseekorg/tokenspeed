@@ -108,7 +108,9 @@ def _layout(num_lcm_blocks, groups):
             SimpleNamespace(
                 group_id=group_id,
                 cache_blocks_per_lcm_block=packing,
-                fields=(SimpleNamespace(field_id=f"{group_id}.k", payload_bytes=4),),
+                fields=(
+                    SimpleNamespace(field_id=f"{group_id}.k", payload_bytes=1_000_000),
+                ),
             )
             for group_id, packing in groups
         ),
@@ -298,9 +300,6 @@ def _build(
     tracker = Mock()
     tracker.event_sets = [object()]
     with (
-        patch.object(
-            executor_module, "compute_host_lcm_block_bytes", return_value=1_000_000
-        ),
         patch.object(
             executor_module,
             "HostCacheStorage",
@@ -510,42 +509,41 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
     layout = _layout(2, [("full", 2)])
     with pytest.raises(ValueError, match="L2 tier, a snapshot pool or both"):
         _build(layout=layout, shard_counts=[1], l2_tier=False, snapshot_host_gb=0)
-    with patch.object(executor_module, "compute_host_lcm_block_bytes", return_value=1):
-        # A pool with no slot-state rows, or no exporters to fill them, is refused.
-        with pytest.raises(ValueError, match="slot-state exporters"):
-            HostCacheExecutor(
-                _Pool(layout, [1]),
-                host_register_chunk_bytes=0,
-                host_register_serialize=False,
-                l2_tier=True,
-                host_ratio=1.0,
-                host_size_gb=0,
-                snapshot_pool=_pool(1e-9, 3),
-                slot_state_exporters=None,
-                io_backend="direct",
-                attn_tp_rank=0,
-                kvp_rank=0,
-                nprocs_per_node=1,
-                world_cpu_group=None,
-                block_alignment=1,
-            )
-        with pytest.raises(ValueError, match="slot-state rows"):
-            HostCacheExecutor(
-                _Pool(layout, [1]),
-                host_register_chunk_bytes=0,
-                host_register_serialize=False,
-                l2_tier=True,
-                host_ratio=1.0,
-                host_size_gb=0,
-                snapshot_pool=_pool(1e-9, 0),
-                slot_state_exporters=(_SlotState(),),
-                io_backend="direct",
-                attn_tp_rank=0,
-                kvp_rank=0,
-                nprocs_per_node=1,
-                world_cpu_group=None,
-                block_alignment=1,
-            )
+    # A pool with no slot-state rows, or no exporters to fill them, is refused.
+    with pytest.raises(ValueError, match="slot-state exporters"):
+        HostCacheExecutor(
+            _Pool(layout, [1]),
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            l2_tier=True,
+            host_ratio=1.0,
+            host_size_gb=0,
+            snapshot_pool=_pool(1e-3, 3),
+            slot_state_exporters=None,
+            io_backend="direct",
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            world_cpu_group=None,
+            block_alignment=1,
+        )
+    with pytest.raises(ValueError, match="slot-state rows"):
+        HostCacheExecutor(
+            _Pool(layout, [1]),
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            l2_tier=True,
+            host_ratio=1.0,
+            host_size_gb=0,
+            snapshot_pool=_pool(1e-3, 0),
+            slot_state_exporters=(_SlotState(),),
+            io_backend="direct",
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            world_cpu_group=None,
+            block_alignment=1,
+        )
     # Too small a size holds no whole block and is refused, not rounded to none.
     with pytest.raises(ValueError, match="no whole LCM block"):
         _build(layout=layout, shard_counts=[1], snapshot_host_gb=0.0005)

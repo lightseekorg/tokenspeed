@@ -79,9 +79,8 @@ from tokenspeed.runtime.cache.host_allocation import (
     registered_host_bytes,
 )
 from tokenspeed.runtime.cache.host_storage import (
+    HostCachePlan,
     HostCacheStorage,
-    compute_host_group_packing,
-    compute_host_lcm_block_bytes,
     validate_host_group_packing,
 )
 from tokenspeed.runtime.cache.l2.layerwise_load import LayerwiseLoadTracker
@@ -326,6 +325,7 @@ class HostCacheExecutor:
         nprocs_per_node: int,
         world_cpu_group,
         cache_observation_capacity: int = 0,
+        host_plan: HostCachePlan | None = None,
         huffman_config: HuffmanConfig | None = None,
     ):
         """
@@ -367,6 +367,7 @@ class HostCacheExecutor:
                 of the Host memory the node has available.
             world_cpu_group: The gloo group of every rank, over which the Host
                 tier sizes are agreed and compared; None with a single rank.
+            host_plan: Merged layout already sized for the retraction budget, if available.
             huffman_config: Optional compressed L2 group. Configure and bind the
                 scheduler through host_tails before submission.
             cache_observation_capacity: Maximum completed CPU observations
@@ -404,32 +405,20 @@ class HostCacheExecutor:
                 or any(spec.shard_count != 1 for spec in contract.group_specs)
             ):
                 raise ValueError("Huffman spill feedback requires a single rank")
-        scheduler_group_ids = tuple(spec.group_id for spec in contract.group_specs)
-        self.layout = combine_cache_transfer_layouts(
-            target_layout,
-            draft_layout,
-            group_ids=scheduler_group_ids or None,
-        )
-        host_lcm_block_bytes = compute_host_lcm_block_bytes(
-            self.layout,
-            group_specs=contract.group_specs,
-            block_alignment=block_alignment,
-        )
-        shard_by_id = {
-            spec.group_id: int(spec.shard_count) for spec in contract.group_specs
-        }
-        self.host_group_packing = tuple(
-            packing * shard_by_id[group.group_id]
-            for group, packing in zip(
-                self.layout.groups,
-                compute_host_group_packing(
-                    self.layout,
-                    group_specs=contract.group_specs,
-                    block_alignment=block_alignment,
-                ),
-                strict=True,
+        if host_plan is None:
+            layout = combine_cache_transfer_layouts(
+                target_layout,
+                draft_layout,
+                group_ids=tuple(spec.group_id for spec in contract.group_specs) or None,
             )
-        )
+            host_plan = HostCachePlan.build(
+                layout,
+                group_specs=contract.group_specs,
+                block_alignment=block_alignment,
+            )
+        self.layout = host_plan.layout
+        host_lcm_block_bytes = host_plan.parent_bytes
+        self.host_group_packing = host_plan.virtual_packing
 
         # --- L2 prefix tier -------------------------------------------------
         host_lcm_blocks = 0
@@ -624,11 +613,15 @@ class HostCacheExecutor:
         self.host_storage: HostCacheStorage | None = None
         self.block_owners: BlockOwnerTranslation | None = None
         self._transfer_geometry = None
+        if huffman_config is not None:
+            # Reject an impossible split before allocating either pinned pool.
+            capacity = huffman_config.capacity(host_plan, total_parents=host_lcm_blocks)
         if l2_tier:
             with trace_pinned_host_allocation("prefix_l2", l2_bytes):
                 self.host_storage = HostCacheStorage(
                     self.layout,
                     group_specs=contract.group_specs,
+                    plan=host_plan,
                     num_host_lcm_blocks=host_lcm_blocks,
                     block_alignment=block_alignment,
                     align_host_buffer=align_host_buffer,
@@ -648,6 +641,7 @@ class HostCacheExecutor:
                     self.layout,
                     self.host_storage,
                     config=huffman_config,
+                    capacity=capacity,
                     geometry=self._transfer_geometry,
                     memory_saver=self._memory_saver_adapter,
                 )
@@ -687,6 +681,7 @@ class HostCacheExecutor:
                 self.snapshot_storage = HostCacheStorage(
                     self.layout,
                     group_specs=contract.group_specs,
+                    plan=host_plan,
                     num_host_lcm_blocks=snapshot_lcm_blocks,
                     block_alignment=block_alignment,
                     align_host_buffer=False,
@@ -730,7 +725,9 @@ class HostCacheExecutor:
         self._load_trackers = []
         if l2_tier:
             pool_layouts = [(device_pool, target_layout)]
-            if draft_pool is not None and self.layout is not target_layout:
+            if draft_pool is not None and len(self.layout.consumers) > len(
+                target_layout.consumers
+            ):
                 pool_layouts.append((draft_pool, draft_layout))
             for pool, layout in pool_layouts:
                 tracker = LayerwiseLoadTracker(len(layout.consumers))
@@ -2051,3 +2048,5 @@ class HostCacheExecutor:
         with self._ack_lock:
             self._ready_load_acks.clear()
             self._cache_observations.clear()
+        if self._prefix is not None:
+            self._prefix.shutdown()
