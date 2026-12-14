@@ -731,7 +731,7 @@ void GdsRankWorker::workerLoop() try {
         {
             std::lock_guard lock(mutex_);
             completed_epoch_ = batch.epoch;
-            // Release the displaced snapshot outside the critical section.
+            // Release the displaced snapshot after unlocking and waking waiters.
             snapshot_ring_[batch.epoch % kRingSize].swap(snap);
         }
         ready_cv_.notify_all();

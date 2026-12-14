@@ -296,7 +296,7 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
         for (std::size_t i = 0; i < ticket.success.size(); ++i) {
             if (!ticket.detached && event.object_failures[i]) {
                 rememberNegative(ticket.keys[i]);
-                if (published_.erase(ticket.keys[i])) std::erase(published_order_, ticket.keys[i]);
+                if (published_.erase(ticket.keys[i]) > 0) std::erase(published_order_, ticket.keys[i]);
             }
             if (event.retired && !ticket.detached && ticket.success[i]) {
                 coordinator_.Host().CacheHostBlock(ticket.blocks[i], ticket.keys[i],
