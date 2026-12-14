@@ -1110,8 +1110,8 @@ The output contains a format version, the channel assignments and canonical
 code lengths. Load it with `HuffmanTables.load` using the expected layer and
 channel counts. Each group covers all 256 symbols, including unseen bytes.
 Sort by length and then byte value to reconstruct the canonical codes.
-The offline tool and the incremental API use the same builder. These APIs do
-not change the serving path or enable compressed transfers.
+The offline tool and the incremental API use the same builder. Enable serving explicitly with
+[`--kvstore-huffman-config`](../configuration/cache-tiers.md#lossless-host-kv-compression).
 
 ### Bounded Host KV transfers
 
@@ -1155,10 +1155,11 @@ acknowledging any operation in that batch.
 A single-rank `HostCacheExecutor` can take a `HuffmanConfig` for one
 kernel-backed L2 group. It advertises only prefix parents and translates
 their block IDs with the new packing. The snapshot pool and its translation
-keep the original packing. Before constructing the scheduler, apply
-`executor.huffman.configure_scheduler(config)`, then bind the resulting
-`scheduler.host_tails` with `executor.huffman.bind`. Both ends check the
-group geometry. The scheduler
+keep the original packing. The device builder exports a CPU-only `HostTailBinding` through
+`HostCacheResources`. Before constructing the scheduler the host checks the
+advertised capacity, sets the snapshot packing and reserves the tail pool.
+It binds the resulting `scheduler.host_tails` before the control thread takes
+ownership. Both ends check the group geometry. The scheduler
 reserves the worst case before granting destinations and owns all tail
 IDs through the last Host reference (see [scheduler](scheduler.md)).
 A completed write fence protects Device source reuse. Poll it once to

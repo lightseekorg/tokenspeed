@@ -191,6 +191,40 @@ they usually do on pipeline stages, which store different layers, so with
 `--pipeline-parallel-size > 1` size Host L2 with `--kvstore-ratio` rather
 than `--kvstore-size`.
 
+### Lossless Host KV compression
+
+Use `--kvstore-huffman-config` to pack more full-history KV blocks into each
+Host L2 parent. It is off by default. This requires a single rank, local L2
+with kernel IO, prefix caching, LRU and `write_back`. Shared L2, L3, Disk and
+peer prefix sharing cannot participate in local overflow reservations.
+
+For a layout that normally fits two KV blocks per parent, one possible
+configuration is
+
+```sh
+--kvstore-write-policy write_back \
+--kvstore-huffman-config '{"packing":3,"tail_count":512,"online":{"target_pages":96,"groups_per_kind":16}}'
+```
+
+- `packing` is the requested number of KV blocks per parent. Choose a value
+  above the raw packing. The worker derives the aligned slot size from its
+  merged target and draft layout. If multiple full-history groups exist,
+  specify `group_id`. Each participating layer needs equal-size K and V fields
+  in a common byte arena.
+- `tail_count` is the number of overflow slots in the existing Host budget.
+  Each KV block is split into equal pages of up to 64 tokens. The scheduler
+  must be able to reserve one tail per page of a write before compression.
+  Unused slots are returned on completion. Too few slots can prevent a
+  write, and overly dense packing can leave many tails occupied by raw pages.
+  Check the worker's `Host Huffman L2` log for usable parents, packing and
+  pages per block. State and retraction snapshots retain their raw layout.
+- Choose exactly one codebook source. `online` learns from the first
+  `target_pages` codec pages on each start. Allow enough tails for the
+  full calibration sample rounded up to whole blocks. For reuse, replace
+  `"online":{...}` with `"table_path":"/path/to/table.npz"` on the worker.
+  Use the [calibration tool](../design/cache-concepts.md#calibrating-byte-codes-for-host-kv)
+  with the same model, field order and byte channels.
+
 ### Requirements and deployment
 
 L3 requires Host L2 (omit `--disable-kvstore`) and currently supports PP=1.

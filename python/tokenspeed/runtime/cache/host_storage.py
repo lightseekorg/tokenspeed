@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.l2.huffman_storage import HostTailBinding
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
     from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -375,3 +376,4 @@ class HostCacheResources:
     attention_backend_name: str
     draft_attention_backend_name: str
     checkpoint_granularities: tuple[tuple[str, int], ...] = ()
+    host_tails: HostTailBinding | None = None

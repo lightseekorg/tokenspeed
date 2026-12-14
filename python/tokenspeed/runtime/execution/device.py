@@ -2465,6 +2465,8 @@ def build_device_side(
     # for (BreakableCapture.wait_before_segment).
     host_cache_executor = None
     host_cache = None
+    host_tails = None
+    huffman_config = None
     host_tail_packing = {}
     contract = views.token_to_kv_pool.arena.runtime_contract
     if server_args.enable_kvstore or peer_outbox is not None:
@@ -2482,7 +2484,25 @@ def build_device_side(
             group_ids=tuple(spec.group_id for spec in contract.group_specs),
         )
     if server_args.enable_kvstore:
-        from tokenspeed.runtime.cache.host_storage import compute_host_group_packing
+        from tokenspeed.runtime.cache.host_storage import (
+            compute_host_group_packing,
+            compute_host_lcm_block_bytes,
+        )
+
+        if server_args.kvstore_huffman_config is not None:
+            from tokenspeed.runtime.cache.l2.huffman_config import HuffmanSettings
+
+            huffman_config = HuffmanSettings.from_json(
+                server_args.kvstore_huffman_config
+            ).resolve(
+                layout,
+                contract.group_specs,
+                parent_bytes=compute_host_lcm_block_bytes(
+                    layout,
+                    group_specs=contract.group_specs,
+                    block_alignment=host_block_alignment(server_args),
+                ),
+            )
 
         shards = {spec.group_id: spec.shard_count for spec in contract.group_specs}
         host_tail_packing = {
@@ -2595,7 +2615,9 @@ def build_device_side(
             nprocs_per_node=server_args.mapping.nprocs_per_node,
             cache_observation_capacity=cache_observation_capacity,
             world_cpu_group=cpu_group,
+            huffman_config=huffman_config,
         )
+        host_tails = host_cache_executor.host_tails
     elif attn_tp_rank == 0:
         # With an executor the line comes from its resolved sizing.
         logger.info(
@@ -2637,6 +2659,7 @@ def build_device_side(
         host_cache = HostCacheResources(
             storage=host_cache_executor.host_storage,
             ownership=host_cache_executor.block_owners,
+            host_tails=host_tails,
             groups=host_cache_executor.layout.groups,
             memory_plan=views.token_to_kv_pool.arena.plan,
             attention_backend_name=attention.attention_backend_name,

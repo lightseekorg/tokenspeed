@@ -28,25 +28,28 @@ from pathlib import Path
 import pytest
 import torch
 
+# Two 64-token codec pages per block exercise partial tail returns.
+_BLOCK_TOKENS = 128
+
 
 def _mixed_store(executor):
     from tokenspeed_engine import scheduler as ts
 
     cfg = ts.SchedulerConfig()
-    cfg.prefix_granularity = 32
+    cfg.prefix_granularity = _BLOCK_TOKENS
     cfg.num_device_pages = 5
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
     cfg.disable_l2_cache = False
     cfg.disable_prefix_cache = False
     cfg.num_snapshot_pages = executor.num_snapshot_pages
     cfg.max_retracted_requests = 1
-    cfg.max_scheduled_tokens = 160
+    cfg.max_scheduled_tokens = 5 * _BLOCK_TOKENS
     cfg.max_batch_size = 1
     cfg.max_resident_requests = 1
     cfg.cache_groups = [
         ts.CacheGroupConfig(
             group_id="kv",
-            block_granularity=32,
+            block_granularity=_BLOCK_TOKENS,
             total_pages=9,
             cache_blocks_per_lcm_block=2,
             attn_kind=ts.AttnKind.Full,
@@ -60,16 +63,16 @@ def _mixed_store(executor):
     ]
     cfg.num_host_pages = executor.num_host_pages
     cfg.host_group_packing = list(executor.host_group_packing)
-    if executor.huffman is not None:
-        executor.huffman.configure_scheduler(cfg)
+    if executor.host_tails is not None:
+        executor.host_tails.configure_scheduler(cfg)
     cfg.debug_force_retraction_interval = 1
     cfg.debug_force_retraction_max_per_request = 1
     scheduler = ts.Scheduler(cfg)
-    if executor.huffman is not None:
-        executor.huffman.bind(scheduler.host_tails)
+    if executor.host_tails is not None:
+        executor.host_tails.bind(scheduler.host_tails)
     request = ts.RequestSpec()
     request.request_id = "a"
-    request.tokens = list(range(95))
+    request.tokens = list(range(3 * _BLOCK_TOKENS - 1))
     scheduler.submit_requests([request])
     for token in (123, 124):
         scheduler.next_execution_plan()
@@ -93,13 +96,13 @@ def _exercise(*, compressed_prefix: bool):
     from tokenspeed_engine import scheduler as ts
 
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
-    from tokenspeed.runtime.cache.l2.huffman_pool import OnlineCalibration
-    from tokenspeed.runtime.cache.l2.huffman_prefix import HuffmanConfig
+    from tokenspeed.runtime.cache.l2.huffman_config import HuffmanSettings
     from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
     from tokenspeed.runtime.cache.transfer.layout import (
         CacheField,
         CacheGroupLayout,
         CacheTransferLayout,
+        combine_cache_transfer_layouts,
     )
     from tokenspeed.runtime.cache.transfer.ops import (
         CacheTransfer,
@@ -159,14 +162,19 @@ def _exercise(*, compressed_prefix: bool):
         CacheGroupSpec(
             "kv",
             "full_history",
-            rows_per_page=32,
+            rows_per_page=_BLOCK_TOKENS,
             entry_stride_tokens=1,
             replayable=False,
         ),
         CacheGroupSpec("aux", "state", replayable=False),
     ]
     contract = CacheRuntimeContract(
-        32, 4, 128, tuple(specs), {"kv": 9, "aux": 5}, {"kv": 2, "aux": 1}
+        _BLOCK_TOKENS,
+        4,
+        4 * _BLOCK_TOKENS,
+        tuple(specs),
+        {"kv": 9, "aux": 5},
+        {"kv": 2, "aux": 1},
     )
 
     class Pool:
@@ -210,17 +218,12 @@ def _exercise(*, compressed_prefix: bool):
         world_cpu_group=None,
         cache_observation_capacity=32,
         huffman_config=(
-            HuffmanConfig(
-                group_id="kv",
-                parts=2,
-                slot_bytes=2560,
-                alignment=128,
-                tail_count=4,
-                channels=64,
-                tokens_per_page=16,
-                calibration=OnlineCalibration(groups_per_kind=1, target_pages=2),
-                chunk_blocks=1,
-                layers_per_chunk=1,
+            HuffmanSettings.from_json(
+                '{"packing":3,"tail_count":4,"online":{"groups_per_kind":1,"target_pages":2}}'
+            ).resolve(
+                combine_cache_transfer_layouts(target, draft, group_ids=("kv", "aux")),
+                specs,
+                parent_bytes=16384,
             )
             if compressed_prefix
             else None
@@ -256,7 +259,7 @@ def _exercise(*, compressed_prefix: bool):
     # An admission can reuse the source bytes before either ACK arrives.
     other = ts.RequestSpec()
     other.request_id = "b"
-    other.tokens = list(range(2000, 2096))
+    other.tokens = list(range(2000, 2000 + 3 * _BLOCK_TOKENS))
     scheduler.submit_requests([other])
     assert not scheduler.next_execution_plan().cache
     kv.fill_(93)

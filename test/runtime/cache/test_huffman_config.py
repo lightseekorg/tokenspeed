@@ -1,0 +1,151 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Host compression settings use the same merged cache geometry as raw L2."""
+
+import json
+
+import numpy as np
+import pytest
+
+from tokenspeed.runtime.cache.host_storage import compute_host_lcm_block_bytes
+from tokenspeed.runtime.cache.l2.calibrate_kv import calibrate
+from tokenspeed.runtime.cache.l2.huffman_config import HuffmanSettings
+from tokenspeed.runtime.cache.l2.huffman_storage import HuffmanLayout
+from tokenspeed.runtime.cache.transfer.layout import (
+    CacheField,
+    CacheGroupLayout,
+    CacheTransferLayout,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+
+def _layout():
+    fields = tuple(
+        CacheField(f"layer.{i}.{kind}", 0, i * 8192 + j * 4096, 16384, 4096)
+        for i in range(2)
+        for j, kind in enumerate(("k", "v"))
+    )
+    layout = CacheTransferLayout(
+        8,
+        (
+            CacheGroupLayout(
+                "state", 1, (CacheField("state", 0, 200000, 32768, 32768),)
+            ),
+            CacheGroupLayout("kv", 1, fields),
+        ),
+        (np.empty(500000, dtype=np.uint8),),
+        (("state",), ("layer.0.k", "layer.0.v"), (), ("layer.1.k", "layer.1.v")),
+    )
+    specs = (
+        CacheGroupSpec("state", "state", replayable=False),
+        CacheGroupSpec(
+            "kv",
+            "full_history",
+            rows_per_page=128,
+            entry_stride_tokens=1,
+            replayable=False,
+        ),
+    )
+    return layout, specs
+
+
+def test_online_uses_compact_parent_and_charges_overflow_against_host_budget():
+    layout, specs = _layout()
+    size = compute_host_lcm_block_bytes(layout, group_specs=specs, block_alignment=1)
+    settings = HuffmanSettings.from_json(
+        '{"packing":3,"tail_count":8,"online":{"groups_per_kind":4,"target_pages":7}}'
+    )
+    config = settings.resolve(layout, specs, parent_bytes=size)
+    assert (config.group_id, config.channels, config.tokens_per_page, config.parts) == (
+        "kv",
+        32,
+        64,
+        2,
+    )
+    assert config.slot_bytes == 5376
+    plan = HuffmanLayout.plan(
+        total_parents=12,
+        parent_bytes=size,
+        block_bytes=16384,
+        parts=config.parts,
+        slot_bytes=config.slot_bytes,
+        tail_count=config.tail_count,
+        alignment=config.alignment,
+    )
+    assert (plan.parents, plan.packing, plan.blocks) == (11, 3, 33)
+    assert plan.parents * size + plan.tail_stride * plan.tail_count <= 12 * size
+
+
+def test_offline_table_uses_participating_layers_and_byte_channels(tmp_path):
+    layout, specs = _layout()
+    path = tmp_path / "codebook.npz"
+    settings = HuffmanSettings.from_json(
+        json.dumps(dict(packing=3, tail_count=8, table_path=str(path)))
+    )
+    with pytest.raises(FileNotFoundError):
+        settings.resolve(layout, specs, parent_bytes=32768)
+    table = calibrate(np.zeros((1, 2, 2, 64, 32), dtype=np.uint8), groups_per_kind=2)
+    table.save(path)
+    config = settings.resolve(layout, specs, parent_bytes=32768)
+    np.testing.assert_array_equal(config.calibration.codes(), table.codes())
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"packing": True},
+        {"packing": 0},
+        {"tail_count": 2**31},
+        {"unexpected": 1},
+        {"table_path": "table.npz"},
+        {"online": None},
+        {"online": {"groups_per_kind": 0, "target_pages": 1}},
+    ],
+)
+def test_invalid_options_rejected_at_parse(override):
+    value = {
+        "packing": 3,
+        "tail_count": 8,
+        "online": {"groups_per_kind": 4, "target_pages": 7},
+    }
+    with pytest.raises(ValueError, match="--kvstore-huffman-config"):
+        HuffmanSettings.from_json(json.dumps(value | override))
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"packing": 2},
+        {"packing": 9999},
+        {"group_id": "state"},
+        {"tail_count": 7},
+        {"online": {"groups_per_kind": 65, "target_pages": 1}},
+    ],
+)
+def test_incompatible_geometry_fails_before_allocation(override):
+    value = {
+        "packing": 3,
+        "tail_count": 8,
+        "online": {"groups_per_kind": 4, "target_pages": 7},
+    }
+    settings = HuffmanSettings.from_json(json.dumps(value | override))
+    with pytest.raises(ValueError):
+        settings.resolve(*_layout(), parent_bytes=32768)

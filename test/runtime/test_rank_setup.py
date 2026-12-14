@@ -1219,6 +1219,23 @@ def test_host_tail_checkpoint_eviction_starts_hybrid_scheduler(enabled):
     ts.Scheduler(cfg)
 
 
+def test_huffman_option_is_opt_in_and_requires_local_kernel_write_back():
+    base = ["--model", "x", "--kvstore-write-policy", "write_back"]
+    value = '{"packing":3,"tail_count":8,"table_path":"table.npz"}'
+    option = ["--kvstore-huffman-config", value]
+    assert prepare_server_args(base).kvstore_huffman_config is None
+    assert prepare_server_args([*base, *option]).kvstore_huffman_config == value
+    for invalid in (
+        ["--model", "x"],
+        [*base, "--kvstore-io-backend", "direct"],
+        [*base, "--attn-tp-size", "2"],
+    ):
+        with pytest.raises(ValueError, match="--kvstore-huffman-config"):
+            prepare_server_args([*invalid, *option])
+    with pytest.raises(ValueError, match="--kvstore-huffman-config"):
+        prepare_server_args([*base, "--kvstore-huffman-config", "{}"])
+
+
 def test_an_unknown_host_write_policy_is_refused():
     # The command line offers the two policies; the dataclass checks the same.
     with pytest.raises(ValueError, match="--kvstore-write-policy must be one of"):

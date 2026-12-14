@@ -22,9 +22,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from tokenspeed_engine._host import scheduler as native
+    from tokenspeed_engine.scheduler import SchedulerConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,3 +117,50 @@ class HuffmanLayout:
             heads.view(torch.int32).view(self.parents, self.packing, self.parts, -1),
             tails[:, : self.tail_bytes],
         )
+
+
+@dataclass(slots=True)
+class HostTailBinding:
+    """CPU-only startup exchange between the Host pool and the native scheduler."""
+
+    group_index: int
+    capacity: HuffmanLayout
+    group_ids: tuple[str, ...]
+    group_packing: tuple[int, ...]
+    snapshot_packing: tuple[int, ...]
+    _tails: native.HostTailPool | None = field(init=False, default=None)
+
+    def configure_scheduler(self, config: SchedulerConfig) -> None:
+        """Advertise only usable L2 parents and preserve the raw snapshot layout."""
+        if tuple(group.group_id for group in config.cache_groups) != self.group_ids:
+            raise ValueError("scheduler and Host prefix group order disagree")
+        if (
+            config.num_host_pages != self.capacity.parents + 1
+            or tuple(config.host_group_packing) != self.group_packing
+        ):
+            raise ValueError("scheduler and Host prefix capacity disagree")
+        if config.num_snapshot_pages > 1:
+            config.snapshot_group_packing = list(self.snapshot_packing)
+        config.set_host_tails(
+            self.group_index, self.capacity.parts, self.capacity.tail_count
+        )
+
+    def bind(self, host_tails: native.HostTailPool) -> None:
+        """Bind once, before the control thread takes ownership of the scheduler."""
+        if self._tails is not None:
+            raise RuntimeError("Host tail pool already bound")
+        if host_tails is None or (
+            host_tails.group != self.group_index
+            or host_tails.parts != self.capacity.parts
+            or host_tails.capacity != self.capacity.tail_count
+            or host_tails.parents != self.capacity.parents
+            or tuple(host_tails.packing) != self.group_packing
+        ):
+            raise ValueError("scheduler and Host prefix geometry disagree")
+        self._tails = host_tails
+
+    @property
+    def tails(self) -> native.HostTailPool:
+        if self._tails is None:
+            raise RuntimeError("Host tail pool must be bound before transfers")
+        return self._tails

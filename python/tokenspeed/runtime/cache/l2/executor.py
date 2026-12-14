@@ -127,10 +127,8 @@ from tokenspeed.runtime.utils.pinned_host_observation import (
 )
 
 if TYPE_CHECKING:
-    from tokenspeed.runtime.cache.l2.huffman_prefix import (
-        HuffmanConfig,
-        HuffmanPrefix,
-    )
+    from tokenspeed.runtime.cache.l2.huffman_config import HuffmanConfig
+    from tokenspeed.runtime.cache.l2.huffman_storage import HostTailBinding
 
 logger = get_colorful_logger(__name__)
 device_module = get_device_module()
@@ -370,7 +368,7 @@ class HostCacheExecutor:
             world_cpu_group: The gloo group of every rank, over which the Host
                 tier sizes are agreed and compared; None with a single rank.
             huffman_config: Optional compressed L2 group. Configure and bind the
-                scheduler through the resulting huffman pool before submission.
+                scheduler through host_tails before submission.
             cache_observation_capacity: Maximum completed CPU observations
                 retained between polls. Zero disables optional diagnostics;
                 overflow reports a loss without changing scheduler ACKs.
@@ -393,7 +391,8 @@ class HostCacheExecutor:
             draft_pool.cache_transfer_layout() if draft_pool is not None else None
         )
         contract = device_pool.arena.runtime_contract
-        self.huffman: HuffmanPrefix | None = None
+        self.host_tails: HostTailBinding | None = None
+        huffman = None
         if huffman_config is not None:
             if not l2_tier or io_backend != "kernel":
                 raise ValueError("Huffman requires a kernel-backed L2 tier")
@@ -645,7 +644,7 @@ class HostCacheExecutor:
             if huffman_config is not None:
                 from tokenspeed.runtime.cache.l2.huffman_prefix import HuffmanPrefix
 
-                self.huffman = HuffmanPrefix(
+                huffman = HuffmanPrefix(
                     self.layout,
                     self.host_storage,
                     config=huffman_config,
@@ -654,8 +653,17 @@ class HostCacheExecutor:
                 )
                 # The original allocation includes the tail region. The scheduler
                 # and owner translation address only the remaining parents.
-                host_lcm_blocks = self.huffman.capacity.parents
-                prefix_packing = self.host_group_packing = self.huffman.group_packing
+                self.host_tails = huffman.binding
+                host_lcm_blocks = huffman.capacity.parents
+                prefix_packing = self.host_group_packing = huffman.group_packing
+                logger.info(
+                    f"Host Huffman L2 group={huffman_config.group_id} "
+                    f"parents={host_lcm_blocks}/{self.host_storage.num_host_lcm_blocks} "
+                    f"packing={prefix_packing[huffman.group_index]} "
+                    f"parts={huffman_config.parts} slot_bytes={huffman_config.slot_bytes} "
+                    f"tails={huffman_config.tail_count} "
+                    f"calibration={type(huffman_config.calibration).__name__}"
+                )
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.
             self.block_owners = BlockOwnerTranslation.for_host_pool(
@@ -821,7 +829,7 @@ class HostCacheExecutor:
 
         self._prefix: PrefixTransfer | None = None
         if l2_tier:
-            self._prefix = self.huffman or RawPrefix(
+            self._prefix = huffman or RawPrefix(
                 self.layout,
                 self.host_storage,
                 geometry=self._transfer_geometry,

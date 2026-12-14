@@ -34,16 +34,9 @@ from tokenspeed_kernel.ops.kvcache.huffman import (
 )
 
 from tokenspeed.runtime.cache.l2.huffman import HuffmanTables, KVCalibrator
+from tokenspeed.runtime.cache.l2.huffman_config import OnlineCalibration
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
-
-
-@dataclass(frozen=True, slots=True)
-class OnlineCalibration:
-    """Learn a table from the first target_pages transferred codec pages."""
-
-    groups_per_kind: int
-    target_pages: int
 
 
 @dataclass(frozen=True, slots=True)
