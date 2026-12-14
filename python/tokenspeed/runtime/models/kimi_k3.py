@@ -239,7 +239,7 @@ from tokenspeed.runtime.multimodal.inputs import (
     Modality,
 )
 from tokenspeed.runtime.utils import add_prefix, ceil_div, make_layers
-from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 
 if TYPE_CHECKING:
@@ -3927,6 +3927,14 @@ class KimiLinearMoE(nn.Module):
             )
 
         graph_phase = get_is_cuda_graph_phase()
+        # Decode graphs split the routed up projection from add3 only where it
+        # can overlap the shared reduce-scatter. Serial captures keep the
+        # fused projection, which saves the add3 launch.
+        splits_up_proj_in_graphs = (
+            self.mapping.attn.tp_size > 1
+            and self.stream_fork.aux_stream is not None
+            and graph_branches_overlap()
+        )
         with self.stream_fork.scope(
             enable=graph_phase,
             overlap=get_is_capture_mode(),
@@ -4107,7 +4115,7 @@ class KimiLinearMoE(nn.Module):
 
             projected = None
             if num_tokens > 0 and (
-                (self.mapping.attn.tp_size > 1 and graph_phase)
+                (splits_up_proj_in_graphs and graph_phase)
                 or (
                     shared_communication is not None
                     and self.execution_plan.owns_ep_communication
@@ -4121,14 +4129,14 @@ class KimiLinearMoE(nn.Module):
         elif projected is not None:
             output = add3(local_prefix, projected, shared_output)
         else:
-            # Decode autotuning runs outside graph capture. Tune the graph's
-            # plain projection while still warming the fused eager path below.
-            if (
-                self.mapping.attn.tp_size > 1
-                and is_warming_up()
-                and ctx.forward_mode.is_decode()
-            ):
-                self.routed_expert_up_proj(routed_output)
+            # Autotuning runs outside graph capture. Tune the graph's plain
+            # projection while still warming the fused eager path below. An
+            # extend is the only startup warmup of a colocated server without
+            # a drafter; tuning sizes its own rows, so one row suffices there.
+            if splits_up_proj_in_graphs and is_warming_up():
+                self.routed_expert_up_proj(
+                    routed_output if ctx.forward_mode.is_decode() else routed_output[:1]
+                )
             output = self.routed_expert_up_proj.forward_add3(
                 routed_output,
                 local_prefix,
