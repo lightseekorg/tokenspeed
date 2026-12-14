@@ -37,7 +37,7 @@ namespace tokenspeed {
 // on the scheduler thread. Runtime workers receive only immutable descriptors.
 // A query or GET is started for a request and returned as its StorageLease;
 // backups (PUT) belong to no request and retire on their own.
-class StorageTransferManager : public StorageLeaseIssuer {
+class StorageTransferManager final : public StorageLeaseIssuer {
 public:
     StorageTransferManager(CacheCoordinator& coordinator, StorageConfig config);
     const StorageConfig& Config() const { return config_; }

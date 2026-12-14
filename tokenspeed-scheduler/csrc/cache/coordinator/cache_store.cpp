@@ -281,7 +281,7 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
         // A natural checkpoint: the state the forward that ended at this
         // point wrote (slot 1, or slot 0 behind a padded first decode), keyed
         // like the point itself.
-        if (!completed.publish_state || completed.prefix_hashes.empty() && !completed.tail) {
+        if (!completed.publish_state || (completed.prefix_hashes.empty() && !completed.tail)) {
             return ranges;
         }
         const std::int32_t boundary_tokens =
