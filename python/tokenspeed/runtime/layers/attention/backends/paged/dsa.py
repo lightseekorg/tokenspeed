@@ -141,6 +141,9 @@ def _projected(
     (``project_values``: its FP8 group outputs filled too)."""
     if projection is None:
         return latent
+    # The projection kernels take at least one row.
+    if latent.shape[0] == 0:
+        return projection.out
     return project_values(latent.view(latent.shape[0], heads, -1), projection)
 
 
@@ -2165,7 +2168,9 @@ class DSABackend(PagedAttentionBackend):
                 out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
             )
         if q.shape[0] == 0:
-            return q.new_empty((0, heads * layer.v_head_dim))
+            return _projected(
+                q.new_empty((0, heads * layer.v_head_dim)), heads, value_projection
+            )
         # KPool selection can append up to pool_size - 1 visible tail tokens,
         # so its workspace may be wider than the configured pooled top-k.
         if topk_slots.dim() != 2 or topk_slots.shape[1] <= 0:

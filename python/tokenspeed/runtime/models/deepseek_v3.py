@@ -209,6 +209,9 @@ def absorb_mla_kv_b_proj(self_attn) -> None:
             w, kv_b_proj.weight_scale_inv, method.quant_config.weight_block_size
         ).to(kv_b_proj.orig_dtype)
     self_attn.w_kc, self_attn.w_vc = _prepare_mla_kv_b_proj_weights(w, self_attn)
+    # A GLM DSA attention's KVP W_UV replica follows a re-derived w_vc.
+    if getattr(self_attn, "group_value_weight", None) is not None:
+        self_attn.refresh_group_value_weight()
 
 
 def _reject_query_shard(ctx: ForwardContext, where: str) -> None:

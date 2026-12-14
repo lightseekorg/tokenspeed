@@ -79,7 +79,10 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.paged.dsa import HistoryPrefillPlan
-from tokenspeed.runtime.layers.attention.dcp.comm import ValueProjection
+from tokenspeed.runtime.layers.attention.dcp.comm import (
+    ValueProjection,
+    gather_group_value_weight,
+)
 from tokenspeed.runtime.layers.attention.dcp.indexer import (
     DCPIndexMetadata,
     build_dcp_index_metadata,
@@ -568,7 +571,8 @@ class GlmDsaSparseAttentionMixin:
     it merges. ``group_value_streams`` (default off) is set with it where that
     tail serves any row count (``streams_group_value_projection``): decode
     then hands it the value projection with or without an owned top-k, and
-    the sparse prefill projects through it.
+    the sparse prefill projects through it. A re-derived ``w_vc`` refreshes it
+    in place (``refresh_group_value_weight``).
     """
 
     index_query_fp8: bool = False
@@ -2570,6 +2574,16 @@ class GlmDsaSparseAttentionMixin:
         values project after it.
         """
         return None
+
+    def refresh_group_value_weight(self) -> None:
+        """Re-gather ``group_value_weight`` in place, where captured graphs
+        read it, from a re-derived ``owned_decode_value_weight()``. Collective
+        over the KVP group."""
+        gather_group_value_weight(
+            self.owned_decode_value_weight(),
+            tuple(self.mapping.attn.kvp_group),
+            self.group_value_weight,
+        )
 
     def dcp_gather_projects_query(
         self, q_norm: torch.Tensor, ctx: ForwardContext
