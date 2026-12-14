@@ -802,3 +802,467 @@ def test_dflash_sample_block_with_minimal_greedy_proposal_stub():
     logits = torch.nn.functional.one_hot(winners, num_classes=4).float()
     draft._sample_block(hidden, ids, tokens, block_logits=logits)
     assert torch.equal(tokens, torch.cat((ids[:, :1], winners.T), dim=1))
+
+
+def test_ascend_full_prepare_step_skips_greedy_coins_h2d():
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    cfg = SamplingBackendConfig(
+        vocab_size=16,
+        max_bs=4,
+        max_req_pool_size=8,
+        max_draft_tokens_per_req=4,
+        device="cpu",
+        random_seed=7,
+    )
+    backend = AscendFullSamplingBackend(cfg)
+    backend._coins_packed.fill_(0.25)
+
+    # All-greedy batch skips coins H2D copy completely.
+    greedy = [SamplingParams(temperature=0.0), SamplingParams(temperature=0.0)]
+    backend.prepare_step([1, 2], [1, 2], greedy, num_tokens_per_req=4)
+    assert backend._all_greedy_step is True
+    assert torch.all(backend._coins_packed == 0.25)
+
+    # Non-greedy batch resets _all_greedy_step and refills coins[:bs].
+    stochastic = [SamplingParams(temperature=0.0), SamplingParams(temperature=0.7)]
+    backend.prepare_step([3, 4], [1, 2], stochastic, num_tokens_per_req=4)
+    assert backend._all_greedy_step is False
+    assert not torch.all(backend._coins_packed[:2] == 0.25)
+
+    # prepare_capture clears _all_greedy_step and refills capture coins.
+    backend._all_greedy_step = True
+    backend._coins_packed.fill_(0.25)
+    backend.prepare_capture(2, num_tokens_per_req=4)
+    assert backend._all_greedy_step is False
+    assert not torch.all(backend._coins_packed[:2] == 0.25)
+
+
+def test_ascend_full_get_packed_mega_output_d2h_and_post_flags(monkeypatch):
+    import tokenspeed_kernel_npu.ops.sampling as npu_sampling_mod
+    from tokenspeed.runtime.execution.nan_guard import NanGuard
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+
+    cfg = SamplingBackendConfig(
+        vocab_size=16,
+        max_bs=4,
+        max_req_pool_size=8,
+        max_draft_tokens_per_req=4,
+        device="cpu",
+    )
+    backend = AscendFullSamplingBackend(cfg)
+    assert backend._output_pack_buf.numel() == backend._predict_max + 3 * 4
+
+    backend._predict_buf[:8].copy_(torch.arange(10, 18, dtype=torch.int32))
+    backend._accept_length_buf[:2].copy_(torch.tensor([3, 2], dtype=torch.int32))
+    backend._request_ends_pack_buf[:2].copy_(torch.tensor([0, 1], dtype=torch.int32))
+    backend._nan_flags_pack_buf[:2].copy_(torch.tensor([0, 2], dtype=torch.int32))
+
+    packed = backend.get_packed_mega_output_d2h(
+        backend._predict_buf[:8].view(2, 4),
+        backend._accept_length_buf[:2],
+        2,
+    )
+    assert packed is not None
+    toks, lens, ends, nans = packed
+    assert torch.equal(toks, torch.arange(10, 18, dtype=torch.int32).view(2, 4))
+    assert torch.equal(lens, torch.tensor([3, 2], dtype=torch.int32))
+    assert torch.equal(ends, torch.tensor([0, 1], dtype=torch.int32))
+    assert torch.equal(nans, torch.tensor([0, 2], dtype=torch.int32))
+
+    # mega_verify_and_post packs (clamp_predicts, advance_frontier, write_nan_zero) into trailing post_flags.
+    op_calls = []
+
+    def _fake_custom_op(*args):
+        op_calls.append(args)
+        return args[0], args[1], args[2]
+
+    monkeypatch.setattr(
+        npu_sampling_mod.torch.ops.custom,
+        "npu_mega_verify_and_post",
+        _fake_custom_op,
+        raising=False,
+    )
+    ws = SimpleNamespace(mega_scratch=torch.zeros((16,), dtype=torch.int32))
+    dummy_t = torch.zeros((2, 4), dtype=torch.int32)
+    dummy_1d = torch.zeros((2,), dtype=torch.int32)
+    npu_sampling_mod.mega_verify_and_post(
+        dummy_t, dummy_t, dummy_1d, torch.zeros((8, 16)), dummy_1d,
+        dummy_t, dummy_t, dummy_1d, dummy_1d, dummy_1d, dummy_1d,
+        dummy_1d, dummy_1d, dummy_1d, dummy_t, dummy_t, dummy_1d, ws,
+    )
+    assert len(op_calls[-1]) == 60
+
+    npu_sampling_mod.mega_verify_and_post(
+        dummy_t, dummy_t, dummy_1d, torch.zeros((8, 16)), dummy_1d,
+        dummy_t, dummy_t, dummy_1d, dummy_1d, dummy_1d, dummy_1d,
+        dummy_1d, dummy_1d, dummy_1d, dummy_t, dummy_t, dummy_1d, ws,
+        clamp_predicts=True,
+        advance_frontier=True,
+        write_nan_zero=True,
+    )
+    assert len(op_calls[-1]) == 61
+    assert op_calls[-1][-1] == 7
+
+    # verify_and_post with pack_d2h_meta=True preserves eager nan_flags when pending_audit is None
+    # and writes into _nan_flags_pack_buf with write_nan_zero=True when deferred audit is pending.
+    import tokenspeed.runtime.sampling.backends.ascend_full as ascend_full_mod
+
+    post_calls = []
+    monkeypatch.setattr(
+        ascend_full_mod,
+        "mega_verify_and_post",
+        lambda *a, **kw: post_calls.append(kw) or (a[0], a[1], a[2]),
+    )
+    backend._sampling_workspace = ws
+    logits_out = SimpleNamespace(
+        next_token_logits=torch.zeros((8, 16), dtype=torch.float32),
+        untransposed_vocab_size=16,
+    )
+    sampling_info = SimpleNamespace(
+        vocab_mask=None,
+        req_pool_indices=torch.tensor([1, 2], dtype=torch.int32),
+        batch_row_offset=0,
+    )
+    eager_flags = torch.tensor([5, 0], dtype=torch.int32)
+    backend.verify_and_post(
+        logits_out,
+        sampling_info,
+        torch.zeros((2, 4), dtype=torch.int32),
+        post_args={
+            "pack_d2h_meta": True,
+            "advance_frontier": True,
+            "nan_flags": eager_flags,
+        },
+    )
+    assert post_calls[-1]["nan_flags"] is eager_flags
+    assert post_calls[-1]["write_nan_zero"] is False
+    assert post_calls[-1]["clamp_predicts"] is True
+    assert post_calls[-1]["advance_frontier"] is True
+    assert backend.last_verify_flags == (True, True, True, False)
+
+    monkeypatch.setattr(
+        NanGuard,
+        "consume_deferred_logits_audit",
+        staticmethod(lambda lo: (SimpleNamespace(flags=eager_flags), None)),
+    )
+    backend.verify_and_post(
+        logits_out,
+        sampling_info,
+        torch.zeros((2, 4), dtype=torch.int32),
+        post_args={
+            "pack_d2h_meta": True,
+            "advance_frontier": True,
+            "nan_flags": eager_flags,
+        },
+    )
+    assert post_calls[-1]["nan_flags"].data_ptr() == backend._nan_flags_pack_buf.data_ptr()
+    assert post_calls[-1]["write_nan_zero"] is True
+    assert backend.last_verify_flags == (True, True, True, True)
+
+
+def test_model_executor_skips_clamp_frontier_and_fences_prev_d2h_event(monkeypatch):
+    from contextlib import nullcontext
+    import tokenspeed.runtime.execution.model_executor as me_mod
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+
+    frontier_calls = []
+    monkeypatch.setattr(
+        me_mod, "advance_accepted_frontier", lambda *a, **kw: frontier_calls.append(a)
+    )
+
+    executor = object.__new__(ModelExecutor)
+    executor.drafter = SimpleNamespace()
+    executor.runtime_states = SimpleNamespace(
+        ngram_accepted_tokens=None,
+        valid_cache_lengths=torch.zeros((4,), dtype=torch.int32),
+    )
+    executor.input_buffers = SimpleNamespace(state_write_padding_pool_index=3)
+    layout = SimpleNamespace(num_prefill_outputs=0, num_decodes=0)
+    executor._last_step_mega_frontier_advanced = True
+    ModelExecutor._update_runtime_state(
+        executor,
+        torch.zeros((2,), dtype=torch.int64),
+        torch.zeros((2, 4), dtype=torch.int32),
+        torch.ones((2,), dtype=torch.int32),
+        torch.ones((2,), dtype=torch.int32),
+        0,
+        output_layout=layout,
+    )
+    assert frontier_calls == []
+    executor._last_step_mega_frontier_advanced = False
+    ModelExecutor._update_runtime_state(
+        executor,
+        torch.zeros((2,), dtype=torch.int64),
+        torch.zeros((2, 4), dtype=torch.int32),
+        torch.ones((2,), dtype=torch.int32),
+        torch.ones((2,), dtype=torch.int32),
+        0,
+        output_layout=layout,
+    )
+    assert len(frontier_calls) == 1
+
+    # Verify execute_forward_op skips clamp_, uses _d2h_stream, and fences _prev_d2h_event before forward_step.
+    cfg = SamplingBackendConfig(
+        vocab_size=16,
+        max_bs=4,
+        max_req_pool_size=8,
+        max_draft_tokens_per_req=4,
+        device="cpu",
+    )
+    backend = AscendFullSamplingBackend(cfg)
+    backend._predict_buf[:8].copy_(torch.tensor([1, 2, 3, 4, 5, 6, 7, 99], dtype=torch.int32))
+    backend._accept_length_buf[:2].copy_(torch.tensor([2, 3], dtype=torch.int32))
+    backend._request_ends_pack_buf[:2].copy_(torch.tensor([0, 1], dtype=torch.int32))
+    backend._nan_flags_pack_buf[:2].copy_(torch.tensor([0, 4], dtype=torch.int32))
+
+    timeline = []
+
+    class _FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_stream(self, other):
+            timeline.append((self.name, "wait_stream", other.name))
+
+        def wait_event(self, ev):
+            timeline.append((self.name, "wait_event", ev.tag))
+
+    class _FakeEvent:
+        _next = 0
+
+        def __init__(self):
+            _FakeEvent._next += 1
+            self.tag = f"ev{_FakeEvent._next}"
+
+        def record(self, stream=None):
+            timeline.append((getattr(stream, "name", "exec"), "record", self.tag))
+
+        def synchronize(self):
+            pass
+
+    exec_stream = _FakeStream("exec")
+    d2h_stream = _FakeStream("d2h")
+
+    class _ForwardStepStub:
+        draft_overlap = None
+        draft_attn_backend = None
+        last_graph_bs = 2
+        _last_mega_verify_flags = (True, True, True, True)
+
+        def plan_mega_interstep(self, bs, ctx):
+            return {
+                "use_graph": True,
+                "padded_bs": bs,
+                "actual_bs": bs,
+                "uniform_input_length": 4,
+                "padding_slot": 0,
+                "decode_query_tokens": None,
+                "packed": False,
+                "moe_specs": [],
+                "mega_moe_live_requests": None,
+            }
+
+        def collect_mega_decode_ops(self, *args, **kwargs):
+            return {
+                "table_entries": [],
+                "unpacked_tables": {},
+                "kda_op": None,
+                "kda_qsl_op": None,
+                "tls_op": None,
+                "tls_group_idx": -1,
+                "finalize": lambda: None,
+            }
+
+        def can_run(self, bs, ctx):
+            return True
+
+        def padded_bs(self, bs, ctx):
+            return bs
+
+        def __call__(self, *, bs, **kwargs):
+            timeline.append(("exec", "forward_step", bs))
+            return (
+                backend._predict_buf[: bs * 4].view(bs, 4),
+                backend._accept_length_buf[:bs],
+                None,
+                None,
+                None,
+            )
+
+    ex = object.__new__(ModelExecutor)
+    ex.device = "npu"
+    ex.device_module = SimpleNamespace(
+        stream=lambda s: nullcontext(),
+        Event=_FakeEvent,
+        Stream=lambda: d2h_stream,
+    )
+    ex.execution_stream = exec_stream
+    ex.default_stream = _FakeStream("default")
+    ex._d2h_stream = d2h_stream
+    ex._prev_d2h_event = None
+    ex.log_step = 0
+    ex.config = SimpleNamespace(
+        grammar_backend="none",
+        output_length=4,
+        query_shard_size=1,
+        overlap_schedule_depth=0,
+        spec_algo=None,
+        spec_num_tokens=4,
+    )
+    ex.tree_spec = None
+    ex._validate_page_ids = False
+    ex.drafter = None
+    ex.dspark_context_producer = None
+    ex.sampling_backend = backend
+    ex.runtime_states = SimpleNamespace(
+        future_parent_map=None,
+        future_draft_q=None,
+        valid_cache_lengths=torch.zeros((4,), dtype=torch.int32),
+        future_input_map=torch.zeros((4, 4), dtype=torch.int32),
+        has_request_token_history=False,
+        input_vocab_size=16,
+        vocab_size=16,
+        stopped=torch.zeros((4,), dtype=torch.bool),
+        spec_candidates_ready=torch.zeros((4,), dtype=torch.bool),
+        bind_stop_criteria=lambda *a, **kw: None,
+    )
+    ex.input_buffers = SimpleNamespace(
+        ngram_previous_tokens_buf=None,
+        mm_pad_substitute_ids={},
+        positions_buf=torch.zeros((8,), dtype=torch.int64),
+        seq_lens_buf=torch.zeros((4,), dtype=torch.int32),
+        req_pool_indices_buf=torch.zeros((4,), dtype=torch.int64),
+        input_ids_buf=torch.zeros((8,), dtype=torch.int32),
+        mrope_positions_buf=None,
+        execution_slots_buf=torch.zeros((4,), dtype=torch.int64),
+        state_write_req_pool_indices_buf=torch.zeros((4,), dtype=torch.int64),
+        input_lengths_buf=torch.ones((4,), dtype=torch.int32),
+        state_write_padding_pool_index=3,
+        max_bs=4,
+        max_num_tokens=32,
+        execution_slot_padding=3,
+        _row_slots=[torch.zeros((4,), dtype=torch.int64)],
+        input_start_offsets_buf=None,
+        active_request_mask_buf=None,
+        force_single_token_verify_buf=torch.zeros((4,), dtype=torch.bool),
+        set_fresh_execution_slots_count=lambda n: None,
+        fill_input_buffers=lambda *a, **kw: None,
+        load_round_inputs=lambda *a, **kw: None,
+        fresh_execution_slots=lambda: torch.zeros((0,), dtype=torch.int64),
+        stage_input_buffers=lambda *a, **kw: (None, None),
+        extend_prefix_lens_buf=torch.zeros((0,), dtype=torch.int32),
+        extend_prefix_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_seq_lens_buf=torch.zeros((0,), dtype=torch.int32),
+        extend_seq_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_replay_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_prompt_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        extend_state_checkpoint_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+    )
+    ex.nan_guard = SimpleNamespace(
+        is_enabled=True,
+        reset=lambda bs: None,
+        flags=torch.zeros((4,), dtype=torch.int32),
+        flags_cpu=torch.zeros((2,), dtype=torch.int32),
+    )
+    ex.attn_backend = SimpleNamespace(
+        reset_request_workspace=lambda *a, **kw: None,
+        reset_execution_workspace=lambda *a, **kw: None,
+    )
+    ex.token_to_kv_pool = SimpleNamespace()
+    ex.model_runner = SimpleNamespace(
+        mapping=SimpleNamespace(requires_forward_coordination=False)
+    )
+    ex.memory_saver_adapter = SimpleNamespace()
+    ex._cache_runtime_contract = SimpleNamespace()
+    ex.grammar_runtime = None
+    ex.mm_runtime = SimpleNamespace(build_positions_override=lambda **kw: None)
+    ex.request_ends = torch.zeros((4,), dtype=torch.int32)
+    ex.forward_step = _ForwardStepStub()
+    ex._reset_valid_cache_length = lambda op: None
+    ex._stage_mega_interstep_h2d = lambda *a, **kw: (
+        SimpleNamespace(tables=lambda **kw2: {}),
+        torch.zeros((2,), dtype=torch.int64),
+        torch.zeros((2,), dtype=torch.int64),
+        None,
+        0,
+        None,
+        [],
+    )
+    ex._state_group_ids = lambda: ()
+    ex.complete_pending_drafting = lambda: None
+    ex._build_sampling_info = lambda bs, ne: SimpleNamespace()
+    ex._log_dp_sampling_route = lambda bs, ctx: None
+    ex._update_runtime_state = lambda **kw: None
+
+    import tokenspeed_kernel_npu.ops.metadata as npu_meta_mod
+
+    monkeypatch.setattr(
+        npu_meta_mod,
+        "mega_interstep_decode_prep",
+        lambda **kw: timeline.append(("exec", "mega_interstep_decode_prep")),
+    )
+    monkeypatch.setattr(backend, "prepare_step", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        me_mod,
+        "build_managed_cache_metadata",
+        lambda *a, **kw: SimpleNamespace(tables=lambda **kw: {}),
+    )
+    monkeypatch.setattr(me_mod, "setup_grammar_step", lambda **kw: None)
+
+    forward_op = SimpleNamespace(
+        num_extends=lambda: 0,
+        input_lengths=[4, 4],
+        request_ids=[1, 2],
+        request_pool_indices=[0, 1],
+        decode_input_ids=None,
+        extend_prefix_lens=[],
+        prefill_lengths=[],
+    )
+    res1 = ModelExecutor.execute_forward_op(
+        ex,
+        forward_op,
+        [],
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=(),
+        admission_ids=[1, 2],
+    )
+    # clamp_ was skipped so sentinel 99 in device _predict_buf stayed 99 in output_tokens!
+    assert int(res1.output_tokens[1, 3].item()) == 99
+    assert res1.output_request_ends.tolist() == [0, 1]
+    assert res1.output_nan_flags.tolist() == [0, 4]
+    assert ex._prev_d2h_event is res1.copy_event
+    assert ("d2h", "wait_stream", "exec") in timeline
+    assert ("d2h", "record", res1.copy_event.tag) in timeline
+
+    # Step 2 fences _prev_d2h_event on execution_stream after mega_interstep_decode_prep and before forward_step.
+    timeline.clear()
+    ModelExecutor.execute_forward_op(
+        ex,
+        forward_op,
+        [],
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=(),
+        admission_ids=[1, 2],
+    )
+    prep_idx = timeline.index(("exec", "mega_interstep_decode_prep"))
+    wait_idx = timeline.index(("exec", "wait_event", res1.copy_event.tag))
+    step_idx = timeline.index(("exec", "forward_step", 2))
+    assert prep_idx < wait_idx < step_idx

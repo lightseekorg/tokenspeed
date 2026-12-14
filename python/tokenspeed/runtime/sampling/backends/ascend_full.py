@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -104,11 +105,27 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         super()._init_shared_buffers(config)
         max_pad_bs = self._dp_max_pad_bs
         max_n = config.max_draft_tokens_per_req
-        self._coins_packed = torch.zeros(
-            (max_pad_bs, max_n + 1), dtype=torch.float32, device=config.device
+        self._max_pad_bs = max_pad_bs
+        self._coins_packed = torch.full(
+            (max_pad_bs, max_n + 1), 0.5, dtype=torch.float32, device=config.device
         )
         self._coins_buf = self._coins_packed[:, :max_n]
         self._final_coins_buf = self._coins_packed[:, max_n]
+        self._output_pack_buf = torch.zeros(
+            (self._predict_max + 3 * max_pad_bs,),
+            dtype=torch.int32,
+            device=config.device,
+        )
+        self._predict_buf = self._output_pack_buf[: self._predict_max]
+        self._accept_length_buf = self._output_pack_buf[
+            self._predict_max : self._predict_max + max_pad_bs
+        ]
+        self._request_ends_pack_buf = self._output_pack_buf[
+            self._predict_max + max_pad_bs : self._predict_max + 2 * max_pad_bs
+        ]
+        self._nan_flags_pack_buf = self._output_pack_buf[
+            self._predict_max + 2 * max_pad_bs : self._predict_max + 3 * max_pad_bs
+        ]
 
     def _fill_capture_coins(self, bs: int, n: int, lo: float) -> None:
         max_n = self.config.max_draft_tokens_per_req
@@ -127,6 +144,31 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         self._coins_buf[:bs, :n].copy_(cpu_coins, non_blocking=True)
         self._final_coins_buf[:bs].copy_(cpu_final, non_blocking=True)
 
+    def prepare_step(
+        self,
+        admission_ids: Sequence[int],
+        request_pool_indices: list[int],
+        sampling_params_list: list[SamplingParams],
+        num_tokens_per_req: int = 1,
+    ) -> None:
+        self._all_greedy_step = bool(sampling_params_list) and all(
+            float(sp.temperature) == 0.0 for sp in sampling_params_list
+        )
+        try:
+            super().prepare_step(
+                admission_ids,
+                request_pool_indices,
+                sampling_params_list,
+                num_tokens_per_req=num_tokens_per_req,
+            )
+        except Exception:
+            self._all_greedy_step = False
+            raise
+
+    def prepare_capture(self, bs: int, num_tokens_per_req: int = 1) -> None:
+        self._all_greedy_step = False
+        super().prepare_capture(bs, num_tokens_per_req=num_tokens_per_req)
+
     def _prepare_step_hook(
         self,
         num_tokens_per_req: int,
@@ -139,7 +181,10 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         n = min(num_tokens_per_req, max_n)
         lo = coin_eps(self._coins_buf.dtype)
         if request_pool_indices is None:
+            self._all_greedy_step = False
             self._fill_capture_coins(bs, n, lo)
+            return
+        if getattr(self, "_all_greedy_step", False):
             return
         if n != max_n:
             super()._prepare_step_hook(num_tokens_per_req, bs, request_pool_indices)
@@ -167,6 +212,50 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         )
         self._defer_verify_counts = False
         self._deferred_verify_counts: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._all_greedy_step = False
+        self._last_verify_flags: tuple[bool, bool, bool, bool] = (
+            False,
+            False,
+            False,
+            False,
+        )
+
+    @property
+    def last_verify_flags(self) -> tuple[bool, bool, bool, bool]:
+        return getattr(self, "_last_verify_flags", (False, False, False, False))
+
+    def reset_last_verify_flags(self) -> None:
+        self._last_verify_flags = (False, False, False, False)
+
+    def get_packed_mega_output_d2h(
+        self,
+        output_tokens: torch.Tensor,
+        output_lengths: torch.Tensor,
+        bs: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """One D2H of packed predict, accept_length, request_ends, and nan_flags."""
+        max_pad_bs = getattr(self, "_max_pad_bs", 0)
+        if (
+            max_pad_bs <= 0
+            or output_tokens.data_ptr() != self._output_pack_buf.data_ptr()
+            or output_lengths.data_ptr() != self._accept_length_buf.data_ptr()
+        ):
+            return None
+        n_t = output_tokens.numel()
+        n_l = output_lengths.numel()
+        if bs <= 0 or n_l < bs:
+            return None
+        end_off = self._predict_max + max_pad_bs
+        nan_off = self._predict_max + 2 * max_pad_bs
+        size = nan_off + bs
+        cpu_pack = torch.empty(size, dtype=torch.int32, pin_memory=True)
+        cpu_pack.copy_(self._output_pack_buf[:size], non_blocking=True)
+        return (
+            cpu_pack[:n_t].view(output_tokens.shape),
+            cpu_pack[self._predict_max : self._predict_max + n_l],
+            cpu_pack[end_off : end_off + bs],
+            cpu_pack[nan_off : nan_off + bs],
+        )
 
     @property
     def supports_mega_verify_and_post(self) -> bool:
@@ -249,11 +338,29 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             if candidates.dtype == torch.int32
             else candidates.to(torch.int32)
         )
+        pack_d2h_meta = bool(post_args.get("pack_d2h_meta", False)) and (
+            getattr(self, "_request_ends_pack_buf", None) is not None
+            and getattr(self, "_nan_flags_pack_buf", None) is not None
+        )
+        request_ends_arg = (
+            self._request_ends_pack_buf[:effective_bs]
+            if pack_d2h_meta
+            else post_args.get("request_ends")
+        )
         pending_audit = NanGuard.consume_deferred_logits_audit(logits_output)
         do_deferred = pending_audit is not None
-        audit_flags = post_args.get("nan_flags")
-        if audit_flags is None and do_deferred:
-            audit_flags = pending_audit[0].flags
+        post_nan_flags = post_args.get("nan_flags")
+        if pack_d2h_meta and (do_deferred or post_nan_flags is None):
+            audit_flags = self._nan_flags_pack_buf[:effective_bs]
+            write_nan_zero = True
+            packed_nan = do_deferred
+        else:
+            audit_flags = post_nan_flags
+            if audit_flags is None and do_deferred:
+                audit_flags = pending_audit[0].flags
+            write_nan_zero = False
+            packed_nan = False
+        advance_frontier = bool(post_args.get("advance_frontier", False))
         eff_vocab = logits_output.untransposed_vocab_size
         if eff_vocab is None:
             eff_vocab = (
@@ -288,7 +395,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             stop_token_ids=post_args.get("stop_token_ids"),
             token_limits=post_args.get("token_limits"),
             stopped=post_args.get("stopped"),
-            request_ends=post_args.get("request_ends"),
+            request_ends=request_ends_arg,
             dflash_req_pool_indices=post_args.get("dflash_req_pool_indices"),
             draft_seq_lens=post_args.get("draft_seq_lens"),
             block_end_lens=post_args.get("block_end_lens"),
@@ -323,6 +430,15 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             vocab_start=int(post_args.get("vocab_start", 0)),
             vocab_end=int(post_args.get("vocab_end", -1)),
             run_oov_audit=bool(post_args.get("run_oov_audit", False)),
+            clamp_predicts=True,
+            advance_frontier=advance_frontier,
+            write_nan_zero=write_nan_zero,
+        )
+        self._last_verify_flags = (
+            True,
+            advance_frontier,
+            pack_d2h_meta,
+            packed_nan,
         )
         return predict_local, accept_length_local
 
@@ -471,6 +587,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         logits_output: LogitsProcessorOutput,
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.reset_last_verify_flags()
         # The executor's NanGuard audits and sanitizes these logits before
         # sampling; flush any deferred audit eagerly on the fallback sample path.
         pending_audit = NanGuard.consume_deferred_logits_audit(logits_output)
@@ -513,6 +630,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         *,
         tree: TreeVerifyBatch | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.reset_last_verify_flags()
         if tree is not None:
             raise NotImplementedError("Ascend sampling supports chain verify only")
         effective_bs = candidates.shape[0]

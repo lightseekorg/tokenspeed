@@ -605,6 +605,21 @@ class ForwardStepRunner:
         # decode_graph=False while leaving the prefill graph on — decode
         # capture never runs then, but the attribute must still exist.
         self.stream = self.device_module.Stream()
+        self._graph_mega_verify_flags: dict[
+            tuple[str, int], tuple[bool, bool, bool, bool]
+        ] = {}
+        self._last_capture_mega_flags: tuple[bool, bool, bool, bool] = (
+            False,
+            False,
+            False,
+            False,
+        )
+        self._last_mega_verify_flags: tuple[bool, bool, bool, bool] = (
+            False,
+            False,
+            False,
+            False,
+        )
         self.draft_overlap: DecodeGraphOverlap | None = None
         if resolve_draft_overlap(
             os.environ.get(DRAFT_GRAPH_OVERLAP_ENV),
@@ -689,6 +704,9 @@ class ForwardStepRunner:
             )
             self.graphs[(variant, bs)] = graph
             self.output_buffers[(variant, bs)] = output_buffers
+            self._graph_mega_verify_flags[(variant, bs)] = (
+                self._last_capture_mega_flags
+            )
 
     @property
     def capture_plan(self) -> dict[str, list[int]]:
@@ -741,6 +759,7 @@ class ForwardStepRunner:
             self.draft_overlap.release()
         self.graphs.clear()
         self.output_buffers.clear()
+        self._graph_mega_verify_flags.clear()
         self._metadata_snapshots.clear()
         self._reported_query_graphs.clear()
         # The tables name no arena; only the graphs and their pool go.
@@ -1087,6 +1106,10 @@ class ForwardStepRunner:
             )
         with observer:
             # The kernel state captured launches need lives as long as the graph.
+            if self.sampling_backend is not None and hasattr(
+                self.sampling_backend, "reset_last_verify_flags"
+            ):
+                self.sampling_backend.reset_last_verify_flags()
             overlap_capture = (
                 self.draft_overlap.capture(graph)
                 if self.draft_overlap is not None
@@ -1094,6 +1117,15 @@ class ForwardStepRunner:
             )
             with overlap_capture, capture_session(graph), graph_capture:
                 out = run_once()
+            self._last_capture_mega_flags = (
+                getattr(
+                    self.sampling_backend,
+                    "last_verify_flags",
+                    (False, False, False, False),
+                )
+                if self.sampling_backend is not None
+                else (False, False, False, False)
+            )
             # The drafter's own graphs at this batch share the pool and the measure.
             if self.drafter is not None and variant == CUDA_GRAPH_VARIANT_DEFAULT:
                 self.drafter.capture_round_graphs(
@@ -2089,8 +2121,18 @@ class ForwardStepRunner:
             result = live_graph_outputs(
                 self.output_buffers[graph_key], bs, self.max_tokens_per_req
             )
+            self._last_mega_verify_flags = self._graph_mega_verify_flags.get(
+                graph_key, (False, False, False, False)
+            )
         else:
+            self._last_mega_verify_flags = (False, False, False, False)
             result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
+            if self.sampling_backend is not None:
+                self._last_mega_verify_flags = getattr(
+                    self.sampling_backend,
+                    "last_verify_flags",
+                    (False, False, False, False),
+                )
 
         if use_graph and padded_bs != bs:
             ctx.bs = bs

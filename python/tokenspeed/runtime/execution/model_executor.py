@@ -990,6 +990,18 @@ class ModelExecutor:
         # themselves.
         self.default_stream = self.device_module.default_stream(self.device)
         self.execution_stream = self.device_module.Stream()
+        self._d2h_stream = None
+        self._prev_d2h_event = None
+        self._last_step_mega_post_verified = False
+        self._last_step_mega_frontier_advanced = False
+        self._last_step_mega_packed_d2h = False
+        self._last_step_mega_packed_nan = False
+        self._mega_post_verify_flags: tuple[bool, bool, bool, bool] = (
+            False,
+            False,
+            False,
+            False,
+        )
         # Throttles the mm_timing line inside execute_forward_op; the
         # per-round batch lines have their own counter on the control plane.
         self.log_step = 0
@@ -1117,6 +1129,22 @@ class ModelExecutor:
         )
         self.input_buffers.reset_row_slots()
 
+    def _get_d2h_stream(self):
+        stream = getattr(self, "_d2h_stream", None)
+        if stream is None and self.device == "npu":
+            stream = self.device_module.Stream()
+            self._d2h_stream = stream
+        return stream
+
+    def _wait_prev_d2h_event(self, *, synchronize: bool = False) -> None:
+        ev = getattr(self, "_prev_d2h_event", None)
+        if ev is not None:
+            if synchronize:
+                ev.synchronize()
+            else:
+                self.execution_stream.wait_event(ev)
+            self._prev_d2h_event = None
+
     def release_graphs(self) -> None:
         """Drop the captured graphs and unfreeze the workspace they pinned.
 
@@ -1127,6 +1155,7 @@ class ModelExecutor:
         collection is what actually drops them; without it empty_cache returns
         0.34 GB less on Qwen3-8B.
         """
+        self._wait_prev_d2h_event(synchronize=True)
         self.forward_step.release_graphs()
         self.prefill_graph.release_graphs()
         if self.drafter is not None:
@@ -1248,6 +1277,7 @@ class ModelExecutor:
         ``entries`` samples each ladder at the probe's positions; ``None``
         captures every graph.
         """
+        self._wait_prev_d2h_event(synchronize=True)
         workspace_pool(self.device).freeze()
         # Eager and prefill-only boots still validate their managed weights and KV.
         with (
@@ -2100,6 +2130,17 @@ class ModelExecutor:
             ):
                 post_args = drafter.prepare_mega_post_verify_args(ctx)
                 if post_args is not None:
+                    self._mega_post_verify_applied = False
+                    self._mega_post_verify_flags = (False, False, False, False)
+                    if hasattr(self.sampling_backend, "reset_last_verify_flags"):
+                        self.sampling_backend.reset_last_verify_flags()
+                    advance_frontier = (
+                        ctx.num_extends == 0
+                        and getattr(
+                            self.runtime_states, "ngram_accepted_tokens", None
+                        )
+                        is None
+                    )
                     post_args = {
                         **post_args,
                         "force_single_token_mask": (
@@ -2129,11 +2170,18 @@ class ModelExecutor:
                         "nan_flags": (
                             self.nan_guard.flags if self.nan_guard.is_enabled else None
                         ),
+                        "advance_frontier": advance_frontier,
+                        "pack_d2h_meta": True,
                     }
                     output_tokens, accept_lengths = self.sampling_backend.verify_and_post(
                         logits_output, sampling_info, candidates, post_args=post_args
                     )
                     drafter.complete_mega_post_verify_prep(ctx, post_args)
+                    flags = getattr(self.sampling_backend, "last_verify_flags", None)
+                    if flags is not None and flags[0]:
+                        self._mega_post_verify_flags = flags
+                    else:
+                        self._mega_post_verify_flags = (True, False, False, False)
                     self._mega_post_verify_applied = True
                     return output_tokens, accept_lengths
 
@@ -2516,6 +2564,10 @@ class ModelExecutor:
             # Mid-pipeline stage: the model returned the boundary bundle, not
             # logits. Ship it downstream and return placeholder outputs — the
             # commit path recognizes a PP placeholder and emits no tokens.
+            self._last_step_mega_post_verified = False
+            self._last_step_mega_frontier_advanced = False
+            self._last_step_mega_packed_d2h = False
+            self._last_step_mega_packed_nan = False
             self._pp_send_stage_state(logits_output)
             output_tokens = torch.zeros(bs, dtype=torch.int32, device=self.device)
             accept_lengths = torch.ones(bs, dtype=torch.int32, device=self.device)
@@ -2554,6 +2606,18 @@ class ModelExecutor:
             getattr(self, "_mega_post_verify_applied", False)
         )
         self._mega_post_verify_applied = False
+        mega_flags = getattr(
+            self,
+            "_mega_post_verify_flags",
+            (mega_post_verified, False, False, False),
+        )
+        self._mega_post_verify_flags = (False, False, False, False)
+        (
+            self._last_step_mega_post_verified,
+            self._last_step_mega_frontier_advanced,
+            self._last_step_mega_packed_d2h,
+            self._last_step_mega_packed_nan,
+        ) = mega_flags
 
         # Offloading must persist accepted target-input KV before completion
         # can publish prefixes or allow a scheduler request slot to be reused.
@@ -2710,6 +2774,8 @@ class ModelExecutor:
                 ib.state_write_padding_pool_index,
                 next_inputs=next_inputs,
             )
+            return
+        if getattr(self, "_last_step_mega_frontier_advanced", False):
             return
         advance_accepted_frontier(
             req_pool_indices,
@@ -3881,7 +3947,12 @@ class ModelExecutor:
                 grammar_completion = None
 
                 forward_logprobs = None
+                self._last_step_mega_post_verified = False
+                self._last_step_mega_frontier_advanced = False
+                self._last_step_mega_packed_d2h = False
+                self._last_step_mega_packed_nan = False
                 if total_tokens == 0:
+                    self._wait_prev_d2h_event()
                     settle()
                     # Fully prefix-cached prefill: no tokens to process.
                     output_tokens = torch.zeros(
@@ -4039,6 +4110,7 @@ class ModelExecutor:
                             else bs
                         )
                         forward_step_start = time.perf_counter()
+                    self._wait_prev_d2h_event()
                     (
                         output_tokens,
                         output_lengths,
@@ -4076,6 +4148,16 @@ class ModelExecutor:
                         settle=settle,
                         mega_prepared=mega_prepared,
                     )
+                    step_flags = getattr(
+                        self.forward_step, "_last_mega_verify_flags", None
+                    )
+                    if step_flags is not None and step_flags[0]:
+                        (
+                            self._last_step_mega_post_verified,
+                            self._last_step_mega_frontier_advanced,
+                            self._last_step_mega_packed_d2h,
+                            self._last_step_mega_packed_nan,
+                        ) = step_flags
                     if timing_enabled:
                         forward_step_ms = (
                             time.perf_counter() - forward_step_start
@@ -4122,17 +4204,61 @@ class ModelExecutor:
                 # forward and reduces to no_grad when inference mode is disabled,
                 # where output_tokens isn't an inference tensor anyway).
                 vocab_size = self.runtime_states.vocab_size
-                with maybe_inference_mode():
-                    output_tokens.clamp_(0, vocab_size - 1)
+                if not getattr(self, "_last_step_mega_post_verified", False):
+                    with maybe_inference_mode():
+                        output_tokens.clamp_(0, vocab_size - 1)
 
-                packed = self.sampling_backend.get_packed_output_d2h(
-                    output_tokens, output_lengths
-                )
-                if packed is not None:
-                    output_tokens, output_lengths = packed
+                d2h_stream = self._get_d2h_stream()
+                mega_packed = None
+                used_d2h_stream = False
+                if getattr(self, "_last_step_mega_packed_d2h", False):
+                    get_mega_d2h = getattr(
+                        self.sampling_backend, "get_packed_mega_output_d2h", None
+                    )
+                    if callable(get_mega_d2h):
+                        if d2h_stream is not None:
+                            d2h_stream.wait_stream(self.execution_stream)
+                            with self.device_module.stream(d2h_stream):
+                                mega_packed = get_mega_d2h(
+                                    output_tokens, output_lengths, bs
+                                )
+                            if mega_packed is not None:
+                                used_d2h_stream = True
+                        else:
+                            mega_packed = get_mega_d2h(
+                                output_tokens, output_lengths, bs
+                            )
+
+                if mega_packed is not None:
+                    (
+                        output_tokens,
+                        output_lengths,
+                        output_request_ends,
+                        mega_nan_flags,
+                    ) = mega_packed
+                    if self.nan_guard.is_enabled:
+                        output_nan_flags = (
+                            mega_nan_flags
+                            if getattr(self, "_last_step_mega_packed_nan", False)
+                            else self.nan_guard.flags_cpu
+                        )
+                    else:
+                        output_nan_flags = None
                 else:
-                    output_tokens = output_tokens.to("cpu", non_blocking=True)
-                    output_lengths = output_lengths.to("cpu", non_blocking=True)
+                    packed = self.sampling_backend.get_packed_output_d2h(
+                        output_tokens, output_lengths
+                    )
+                    if packed is not None:
+                        output_tokens, output_lengths = packed
+                    else:
+                        output_tokens = output_tokens.to("cpu", non_blocking=True)
+                        output_lengths = output_lengths.to("cpu", non_blocking=True)
+
+                    output_nan_flags = self.nan_guard.flags_cpu
+                    # Every row as the stop conditions and the commit left it.
+                    output_request_ends = self.request_ends[:bs].to(
+                        "cpu", non_blocking=True
+                    )
 
                 if output_logprobs is not None:
                     output_logprobs = output_logprobs.to("cpu", non_blocking=True)
@@ -4145,14 +4271,41 @@ class ModelExecutor:
                 else:
                     forward_logprobs = ForwardLogprobs()
 
-                output_nan_flags = self.nan_guard.flags_cpu
-                # Every row as the stop conditions and the commit left it.
-                output_request_ends = self.request_ends[:bs].to(
-                    "cpu", non_blocking=True
+                has_exec_d2h = (
+                    (not used_d2h_stream)
+                    or (
+                        self.nan_guard.is_enabled
+                        and not getattr(self, "_last_step_mega_packed_nan", False)
+                    )
+                    or spec_candidate_tokens is not None
+                    or output_logprobs is not None
+                    or output_cumulative_probs is not None
+                    or any(
+                        v is not None
+                        for v in (
+                            forward_logprobs.input_token_logprobs,
+                            forward_logprobs.input_top_logprobs_val,
+                            forward_logprobs.input_top_logprobs_idx,
+                            forward_logprobs.output_top_logprobs_val,
+                            forward_logprobs.output_top_logprobs_idx,
+                            forward_logprobs.full_vocab_topk,
+                            forward_logprobs.full_vocab_logprobs,
+                        )
+                    )
                 )
-
-                copy_event = self.device_module.Event()
-                copy_event.record()
+                if used_d2h_stream:
+                    d2h_event = self.device_module.Event()
+                    d2h_event.record(d2h_stream)
+                    self._prev_d2h_event = d2h_event
+                    if has_exec_d2h:
+                        self.execution_stream.wait_event(d2h_event)
+                        copy_event = self.device_module.Event()
+                        copy_event.record()
+                    else:
+                        copy_event = d2h_event
+                else:
+                    copy_event = self.device_module.Event()
+                    copy_event.record()
                 if timing_enabled:
                     output_d2h_ms = (time.perf_counter() - output_d2h_start) * 1000.0
 

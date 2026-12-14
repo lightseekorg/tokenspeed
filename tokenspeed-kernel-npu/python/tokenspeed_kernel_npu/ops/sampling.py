@@ -382,6 +382,10 @@ def mega_verify_and_post(
     vocab_start: int = 0,
     vocab_end: int = -1,
     run_oov_audit: bool = False,
+    clamp_predicts: bool = False,
+    advance_frontier: bool = False,
+    write_nan_zero: bool = False,
+    post_flags: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-launch AscendC verify sampling + stop/OOV/DFlash-prep/counts mega kernel."""
     op = getattr(torch.ops.custom, "npu_mega_verify_and_post", None)
@@ -393,7 +397,15 @@ def mega_verify_and_post(
         raise RuntimeError("SamplingWorkspace.mega_scratch is not initialized")
     if (audit_nan or run_oov_audit) and nan_flags is None:
         raise ValueError("audit_nan/run_oov_audit requires nan_flags")
-    return op(
+    if post_flags is None:
+        packed_flags = (
+            (1 if clamp_predicts else 0)
+            | (2 if advance_frontier else 0)
+            | (4 if write_nan_zero else 0)
+        )
+    else:
+        packed_flags = int(post_flags)
+    args = (
         predicts,
         accept_index,
         accept_length,
@@ -456,6 +468,9 @@ def mega_verify_and_post(
         int(vocab_end),
         bool(run_oov_audit),
     )
+    if packed_flags:
+        return op(*args, int(packed_flags))
+    return op(*args)
 
 
 def mega_verify_sampling(
