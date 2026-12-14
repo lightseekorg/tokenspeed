@@ -39,6 +39,7 @@ forwarded-node order is the lanes' slot order: depth ``s`` row
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -790,6 +791,13 @@ class EagleHarness(Eagle4):
 
     # --- Verify width ---
 
+    @functools.cached_property
+    def _device_chain_available(self) -> bool:
+        """``eagle_harness_device_chain_available``, probed once: every
+        replay asks for the capacities, and on platforms without the chain
+        ops (ROCm) each probe raises and catches ``NoKernelFoundError``."""
+        return eagle_harness_device_chain_available()
+
     @override
     def decode_graph_query_capacities(self, bs: int) -> tuple[int, ...]:
         """One request's tree rounds verify at the narrowest of the widths
@@ -809,7 +817,7 @@ class EagleHarness(Eagle4):
         if (
             bs != 1
             or self.harness.compute_intensity == "chain_intensity"
-            or eagle_harness_device_chain_available()
+            or self._device_chain_available
             or self.draft_model_runner.mapping.attn.dp_size > 1
             or (
                 processor is not None

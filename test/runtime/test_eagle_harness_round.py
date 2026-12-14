@@ -988,6 +988,27 @@ def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) 
     assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
 
 
+@torch.inference_mode()
+def test_device_chain_probe_runs_once(tmp_path, monkeypatch) -> None:
+    """Every replay asks for the verify capacities; the device-chain probe
+    behind them (a raised and caught ``NoKernelFoundError`` without the chain
+    ops) runs once per drafter, not once per replay."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    drafter = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE).drafter
+    probes = []
+
+    def probe() -> bool:
+        probes.append(None)
+        return False
+
+    monkeypatch.setattr(drafter_module, "eagle_harness_device_chain_available", probe)
+    for _ in range(3):
+        assert drafter.decode_graph_query_capacities(1) == (8, 16, NODES)
+    assert len(probes) == 1
+
+
 class _PublishLaunches:
     """``_publish_verify_num_kernel``, logging whether each launch's stream
     is capturing a graph."""
