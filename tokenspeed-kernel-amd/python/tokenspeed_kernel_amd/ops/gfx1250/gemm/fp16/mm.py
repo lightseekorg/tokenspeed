@@ -1259,8 +1259,14 @@ def _launch_wmma_tdm_dense_tiles(
     rolled_k: bool = False,
     index_key: IndexKeyWrite | None = None,
     index_query: IndexQueryPack | None = None,
+    tile_launch=None,
 ) -> None:
     """Launch one dense WMMA grid over every ``block_m``-row tile of ``A``.
+
+    ``tile_launch(grid, args, kwargs)``, when given, receives the tile
+    kernel's grid and arguments in place of the launch, for a launch that
+    runs the tiles among other programs (``_wmma_tdm_dense_tile``); it takes
+    one K split without a reduction.
 
     ``warp_bases`` places the warps on 16x16 WMMA tiles. ``addends`` fuses
     ``bf16(A @ B.T) + addends[0] + addends[1]`` and needs one K split.
@@ -1387,9 +1393,9 @@ def _launch_wmma_tdm_dense_tiles(
         addend_args = (None, None, None, None)
     else:
         addend_args = (*addends, addends[0].stride(0), addends[1].stride(0))
-    _wmma_tdm_dense_kernel[
-        (groups * triton.cdiv(n, block_n), split_k, triton.cdiv(m, block_m))
-    ](
+    tile_grid = (groups * triton.cdiv(n, block_n), split_k, triton.cdiv(m, block_m))
+    tile_args = (
+
         A,
         B,
         tile_out,
@@ -1416,6 +1422,8 @@ def _launch_wmma_tdm_dense_tiles(
                 sigmoid_columns[1] + sigmoid_columns[0].shape[1],
             )
         ),
+    )
+    tile_kwargs = dict(
         ACTUAL_M=m,
         N=n,
         BLOCK_M=block_m,
@@ -1444,6 +1452,12 @@ def _launch_wmma_tdm_dense_tiles(
         num_stages=1,
         waves_per_eu=1,
     )
+    if tile_launch is not None:
+        if split_k != 1:
+            raise ValueError("a carried dense grid takes one K split")
+        tile_launch(tile_grid, tile_args, tile_kwargs)
+        return
+    _wmma_tdm_dense_kernel[tile_grid](*tile_args, **tile_kwargs)
     if fp8_out is not None:
         codes, scales = fp8_out
         gluon_wmma_dense_reduce_fp8_gfx1250[
@@ -1761,6 +1775,7 @@ def _launch_dense_mid_m(
     B: torch.Tensor,
     out: torch.Tensor,
     split_k: int | None = None,
+    tile_launch=None,
 ) -> None:
     m, k = A.shape
     n = B.shape[0]
@@ -1795,6 +1810,7 @@ def _launch_dense_mid_m(
         num_xcds=_LARGEM_NUM_XCDS,
         partitioned=partitioned,
         rolled_k=_dense_rolled_k(m, k, n),
+        tile_launch=tile_launch,
     )
 
 
@@ -1856,6 +1872,7 @@ def gluon_wmma_tdm_dense_gfx1250(
     split_k: int | None,
     index_key: IndexKeyWrite | None = None,
     index_query: IndexQueryPack | None = None,
+    tile_launch=None,
 ) -> torch.Tensor:
     """Compute a decode-sized (1-511 row) dense BF16 projection on CDNA5.
 
@@ -1868,6 +1885,9 @@ def gluon_wmma_tdm_dense_gfx1250(
             by its split-K reduction (1-64 rows, split products only).
         index_query: Optional index-query pack of the product's columns,
             made by its epilogue (1-64 rows, unsplit products only).
+        tile_launch: Optional ``tile_launch(grid, args, kwargs)`` that takes
+            the tile kernel's grid and arguments in place of the launch (see
+            ``_launch_wmma_tdm_dense_tiles``).
 
     Returns:
         The BF16 ``[M, N]`` projection, using ``out`` when supplied.
@@ -1931,10 +1951,11 @@ def gluon_wmma_tdm_dense_gfx1250(
             num_xcds=_LARGEM_NUM_XCDS,
             partitioned=partitioned,
             rolled_k=_dense_rolled_k(m, k, n),
+            tile_launch=tile_launch,
         )
         return out
     if _use_dense_mid_m_tiles(m):
-        _launch_dense_mid_m(A, B, out, split_k)
+        _launch_dense_mid_m(A, B, out, split_k, tile_launch)
         return out
     if _use_dense_m64_tile(m):
         block_m, block_n, block_k, warp_bases, m64_split, num_xcds = _dense_m64_launch(
@@ -1951,6 +1972,7 @@ def gluon_wmma_tdm_dense_gfx1250(
             split_k=m64_split if split_k is None else split_k,
             num_buffers=_DENSE_BUFFERS,
             num_xcds=num_xcds,
+            tile_launch=tile_launch,
             **folds,
         )
         return out
@@ -1966,6 +1988,7 @@ def gluon_wmma_tdm_dense_gfx1250(
         split_k=m16_split if split_k is None else split_k,
         num_buffers=num_buffers,
         num_xcds=_LARGEM_NUM_XCDS if (n, k) in _DENSE_M16_XCD_WEIGHTS else 1,
+        tile_launch=tile_launch,
         **folds,
     )
     return out
