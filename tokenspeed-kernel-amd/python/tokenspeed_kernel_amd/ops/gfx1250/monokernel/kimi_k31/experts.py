@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import decode as _d
+from tokenspeed_kernel_amd.ops.gfx1250.monokernel import trace as _mk_trace
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import decode_warp_pipelined as _wp
 
 # The two kernels' device helpers, by their own names; the down's two helpers
@@ -53,12 +54,13 @@ INTER_PAIRS = TOPK * 16 * 384 // 8  # a row's 16 routes' 16 x 384-byte tiles
 REGIONS = (("inter", INTER_PAIRS), ("upf", TOPK * UP_TILES))
 
 
-def stages(bases, rows, down_tiles_per_task):
+def stages(bases, rows, down_chunks, down_block_n=128):
     """Stages ``up`` and ``down`` for ``rows`` token rows (``bases`` maps each
     to its first CTA)."""
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage
 
-    down_tasks = -(-(3584 // 128) // down_tiles_per_task)
+    # The down's N tiles of a route in down_chunks tasks of nearly equal size.
+    down_tasks = down_chunks
     # Whole groups of 8 routes (see up_task): the grid holds both stages'
     # tasks of a route on one XCD.
     routes = -(-rows * TOPK // 8) * 8
@@ -74,7 +76,9 @@ def stages(bases, rows, down_tiles_per_task):
 
 
 @gluon.jit
-def _issue_x_tile(x_desc, x_buffer, load_idx, pred, ksteps, BLOCK_K: gl.constexpr):
+def _issue_x_tile(
+    x_desc, x_buffer, load_idx, pred, ksteps, BLOCK_K: gl.constexpr, CACHE: gl.constexpr = ".cv"
+):
     """``_issue_x_loads`` of a contiguous tile, past the caches: another CTA
     of this launch wrote it, and an earlier step's line may sit in L2."""
     NB: gl.constexpr = x_buffer.shape[0]
@@ -87,7 +91,7 @@ def _issue_x_tile(x_desc, x_buffer, load_idx, pred, ksteps, BLOCK_K: gl.constexp
         [0, k_idx * BLOCK_K],
         x_buffer.index(load_idx % NB),
         pred=pred,
-        cache_modifier=".cv",
+        cache_modifier=CACHE,
     )
 
 
@@ -111,7 +115,8 @@ def down_chunk(
     TopkIds,
     T,
     expt_id,
-    pid_n,
+    n_tile0,
+    n_tiles,
     N: gl.constexpr,
     K: gl.constexpr,
     TOPK: gl.constexpr,
@@ -124,8 +129,11 @@ def down_chunk(
     INDEX_TYPE: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     W_CACHE_MODIFIER: gl.constexpr,
+    X_CACHE: gl.constexpr = ".cv",
+    MASK_ROWS: gl.constexpr = False,
 ):
-    """The route-free down GEMM's N tiles ``[pid_n * N_TILES, +N_TILES)``
+    """The route-free down GEMM's N tiles ``[n_tile0, n_tile0 + n_tiles)``
+    (``n_tiles <= N_TILES``)
     of one expert (``_matmul_decode_routes``'s body, the same math), whose
     first route is ``route``: its weight loads go out first, then it waits for
     the expert's ``up`` flags and reads the expert's ``inter`` tile past the
@@ -153,13 +161,13 @@ def down_chunk(
         NUM_WARPS=NUM_WARPS,
         W_KPLANE_ROWS=W_KPLANE_ROWS,
     )
+    box.stamp("down", _mk_trace.START)
     rows_total = T * TOPK
     expt_id = expt_id.to(gl.int64)
 
-    n_tile0 = pid_n * N_TILES
     if N_TILES > 1:
         ksteps = gl.cdiv(K, BLOCK_K)
-        num_loads = gl.minimum(gl.cdiv(N, BLOCK_N) - n_tile0, N_TILES) * ksteps
+        num_loads = n_tiles * ksteps
     else:
         ksteps = None
     w_desc, w_scale_desc = _create_w_descriptor(
@@ -201,6 +209,7 @@ def down_chunk(
                 cache_modifier=W_CACHE_MODIFIER,
             )
 
+    _mk_trace.stamp(box.trace, 9)
     # The expert's gate/up tiles: every up task of its first route.
     UP_TILES: gl.constexpr = (2 * K + 127) // 128
     row_box = box.row(route // TOPK)
@@ -210,6 +219,7 @@ def down_chunk(
         "upf",
         slot_k * UP_TILES + gl.minimum(gl.arange(0, 8, FLAG_LAYOUT), UP_TILES - 1),
     )
+    box.stamp("down", _mk_trace.READY)
     X = (row_box.scratch + row_box._base("inter")).to(
         gl.pointer_type(gl.float8e4nv), bitcast=True
     ) + slot_k * (BLOCK_M * K)
@@ -228,6 +238,13 @@ def down_chunk(
     match = token_ids == expt_id.to(gl.int32)
     first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
     repeats = gl.max(gl.sum(match.to(gl.int32), axis=1), axis=0)
+    if MASK_ROWS:
+        picked = (
+            gl.convert_layout(
+                (first_slot < TOPK).to(gl.int32), gl.SliceLayout(1, cfg.dot_layout_x)
+            )
+            != 0
+        )
     first_route = gl.where(first_slot < TOPK, tokens * TOPK + first_slot, rows_total)
     IDX_LAYOUT: gl.constexpr = _tdm_index_layout(BLOCK_M, cfg.NUM_WARPS)
     gathered_m = gl.convert_layout(first_route, IDX_LAYOUT).to(cfg.index_type)
@@ -248,9 +265,10 @@ def down_chunk(
                 (i < num_loads).to(gl.int32),
                 ksteps,
                 BLOCK_K,
+                X_CACHE,
             )
         else:
-            _issue_x_tile(x_desc, x_buffer, i, 1, None, BLOCK_K)
+            _issue_x_tile(x_desc, x_buffer, i, 1, None, BLOCK_K, X_CACHE)
 
     pgm = MoEPipelinedProgram(
         cfg,
@@ -284,6 +302,7 @@ def down_chunk(
                     pred,
                     ksteps,
                     BLOCK_K,
+                    X_CACHE,
                 )
                 _issue_w_loads(
                     cfg,
@@ -298,6 +317,8 @@ def down_chunk(
                 )
                 gl.amd.cdna5.tdm.async_wait((NB - 2 - i) * 1 + (i + 1) * LOADS)
                 x, w, scale_x, scale_w = pgm.issue_local_loads(i)
+                if MASK_ROWS:
+                    x = gl.where(picked[:, None], x, gl.zeros_like(x))
                 acc = pgm.wmma(x, scale_x, w, scale_w, acc)
                 if i % ksteps == ksteps - 1:
                     acc = _store_route_tile(
@@ -328,6 +349,7 @@ def down_chunk(
                 pred,
                 ksteps,
                 BLOCK_K,
+                X_CACHE,
             )
             _issue_w_loads(
                 cfg,
@@ -342,6 +364,8 @@ def down_chunk(
             )
             gl.amd.cdna5.tdm.async_wait((NB - 1) * LOADS)
             x, w, scale_x, scale_w = pgm.issue_local_loads(i)
+            if MASK_ROWS:
+                x = gl.where(picked[:, None], x, gl.zeros_like(x))
             acc = pgm.wmma(x, scale_x, w, scale_w, acc)
             if i % ksteps == ksteps - 1:
                 acc = _store_route_tile(
@@ -362,6 +386,7 @@ def down_chunk(
                     slots,
                     TOPK,
                 )
+        box.stamp("down", _mk_trace.END)
         return
 
 
@@ -461,6 +486,7 @@ def up_task(
     if (earlier != 0) | (expt_id < 0) | (expt_id >= N_EXPTS_TOT):
         return
 
+    box.stamp("up", _mk_trace.START)
     w_tile = W + expt_id.to(gl.int64) * stride_w_e + pid_n * BLOCK_N * stride_w_n
     W_PLANES: gl.constexpr = BLOCK_K // 128 if W_KPLANE_ROWS else 0
     if W_KPLANE_ROWS:
@@ -580,6 +606,7 @@ def up_task(
             gl.float8e4nv, [BLOCK_M, BLOCK_K], cfg.shared_layout_x
         )
 
+    box.stamp("up", _mk_trace.READY)
     x_scale = load_scale(XGlobalScale)
     if XGlobalScale is None:
         inv_x_scale = gl.to_tensor(1.0)
@@ -655,6 +682,7 @@ def up_task(
     col_mask = (cols < N // 2)[None, :]
     first = gl.convert_layout(first_slot, gl.SliceLayout(1, BLOCKED_LAYOUT_Y))
     # Every token row: a token that did not pick the expert reads zeros.
+    box.stamp("up", _mk_trace.COMPUTED)
     if PUBLISH == 3:
         # timing probe: a plain cached store (another XCD may not see it)
         gl.store(
@@ -670,14 +698,36 @@ def up_task(
             mask=(first < TOPK)[:, None] & col_mask,
             cache_modifier=".wt",
         )
-    elif PUBLISH >= 1:
+    elif PUBLISH >= 1 and PUBLISH != 7 and PUBLISH != 8:
         gl.store(
             Y + rows[:, None] * (N // 2) + cols[None, :],
             gl.where((first < TOPK)[:, None], out, gl.zeros_like(out)),
             mask=(rows < BLOCK_M)[:, None] & col_mask,
             cache_modifier=".wt",
         )
-    if PUBLISH == 2:
+    if PUBLISH == 7:
+        # Device-scope stores (as the latent input's shared partials): another
+        # XCD reads them past its L2 once the flag is up.
+        gl.amd.cdna5.buffer_store(
+            gl.where((first < TOPK)[:, None], out, gl.zeros_like(out)),
+            Y,
+            (rows[:, None] * (N // 2) + cols[None, :]).to(gl.int32),
+            mask=(rows < BLOCK_M)[:, None] & col_mask,
+            cache=".cg",
+        )
+    if PUBLISH == 8:
+        # Only the rows of the tokens that picked the expert: the down stage
+        # zeroes the others after its load (MASK_ROWS), as the regular down's
+        # gather reads them.
+        gl.amd.cdna5.buffer_store(
+            out,
+            Y,
+            (rows[:, None] * (N // 2) + cols[None, :]).to(gl.int32),
+            mask=(first < TOPK)[:, None] & col_mask,
+            cache=".cg",
+        )
+    _mk_trace.stamp(box.trace, 8)
+    if PUBLISH == 2 or PUBLISH == 7 or PUBLISH == 8:
         row_box.raise_flag("upf", slot_k * grid_n + pid_n)
     if PUBLISH == 6:
         # plain cached stores: the down tasks of this route run on this XCD
@@ -695,5 +745,4 @@ def up_task(
             mask=(rows < BLOCK_M)[:, None] & col_mask,
         )
         row_box.release_flag("upf", slot_k * grid_n + pid_n)
-
-
+    box.stamp("up", _mk_trace.END)
