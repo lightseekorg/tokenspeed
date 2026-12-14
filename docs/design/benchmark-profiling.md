@@ -190,9 +190,9 @@ for the exact joins, per-replay cost reconstruction and coverage checks.
 
 ## Hardware profile selection and provenance
 
-Select an exact [profile](../hardware-profiles/) by SKU, memory capacity,
-form factor and partition. MIG requires separately sourced peaks. Legacy
-four-field files remain unverified. Install the profiling extra for YAML.
+Choose a YAML file in `docs/hardware-profiles/` that matches the GPU SKU,
+memory capacity, form factor and partition. MIG requires separately sourced
+peaks. Legacy four-field files remain unverified. Install the profiling extra for YAML.
 `HardwareProfile.from_selection` accepts a path or `TOKENSPEED_PROFILE_HARDWARE`.
 Runtime requires the hardware field. Offline overrides must match the captured
 contents and SHA256. Use documented dense engine peaks and decimal bandwidth.
