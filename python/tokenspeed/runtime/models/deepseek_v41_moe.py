@@ -828,8 +828,6 @@ class DeepseekV4MoE(nn.Module):
         """Return (routed, shared) with ``split_shared``, else (sum, None)."""
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return (hidden_states if out is None else out.copy_(hidden_states)), None
-        with nvtx_range("moe_select_experts"):
-            topk_output = self._compute_topk_output(hidden_states, input_ids)
         # The deferred finalize adds the shared expert, which split_shared keeps apart.
         deferred_finalize = (
             not split_shared
@@ -837,7 +835,20 @@ class DeepseekV4MoE(nn.Module):
             and self.experts.supports_deferred_cuda_finalize
         )
         shared = None
-        with self.stream_fork.scope(enable=get_is_capture_mode()) as fork:
+        # Under a HIP graph the shared expert forks before the router, so it runs
+        # beside the router, top-k and sorting, whose small grids leave CUs idle.
+        # Captured after the routed experts, it takes the graph's side queue and
+        # the routed chain and the join keep the capturing queue.
+        hip_fork = torch.version.hip is not None
+        if not hip_fork:
+            with nvtx_range("moe_select_experts"):
+                topk_output = self._compute_topk_output(hidden_states, input_ids)
+        with self.stream_fork.scope(
+            enable=get_is_capture_mode(), hip_graph=hip_fork
+        ) as fork:
+            if hip_fork:
+                with nvtx_range("moe_select_experts"):
+                    topk_output = self._compute_topk_output(hidden_states, input_ids)
             with nvtx_range("moe_experts"):
                 routed = self._forward_routed_experts(
                     hidden_states,

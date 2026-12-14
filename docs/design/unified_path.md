@@ -665,7 +665,10 @@ its dependency depth is small, and a fork in every MoE layer is far deeper. The
 cross-queue synchronization then costs more host and device time per launch
 than the branch overlap saves, so under a HIP graph capture `StreamFork` keeps
 its branches on the capturing stream; eager forwards and CUDA graphs keep the
-overlap.
+overlap. A scope opts out with `hip_graph=True` where the overlap is worth the
+synchronization: the DeepSeek-V4.1 MoE forks its shared expert before the
+router, beside the router, top-k and sorting kernels, whose small grids leave
+CUs idle.
 
 `fused_gate_sigmoid_mul_add`, `sigmoid_mul`, `silu_and_mul`, `swiglu_oai`,
 `situ_and_mul`, `add3`, and split AttnRes launchers read `pdl_enabled()`
