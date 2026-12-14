@@ -523,6 +523,23 @@ class EagleHarness(Eagle4):
             )
         key = (harness.target, verify_num, gpu_arch(self.device), harness.data_path)
         caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
+        # Full-window verifies gain nothing from a table: its caps would only
+        # shrink each round's tree. Only an explicit table still applies.
+        full_only = self._verify_full_only()
+        if full_only and caps.w_table is not None:
+            if caps.source == "env":
+                logger.warning(
+                    "EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_W_TABLE caps the "
+                    "trees, but these rounds verify the full window "
+                    "(_verify_full_only)."
+                )
+            else:
+                logger.info(
+                    "EAGLE-Harness: rounds verify the full window "
+                    "(_verify_full_only): no verify width table (%s)",
+                    caps.source,
+                )
+                caps = dataclasses.replace(caps, w_table=None)
         self._verify_caps = caps
         if caps.w_table is not None:
             logger.info(
@@ -537,11 +554,7 @@ class EagleHarness(Eagle4):
                 "the acceptance curves at the full width: no verify width table "
                 "(set TOKENSPEED_EAGLE_HARNESS_W_TABLE to run one anyway)."
             )
-        elif (
-            caps.source == "none"
-            and harness.compute_intensity != "chain_intensity"
-            and not eagle_harness_device_chain_available()
-        ):
+        elif caps.source == "none" and not full_only:
             logger.warning(
                 "EAGLE-Harness: no verify width table for this target (%s/%s "
                 "missing): tree rounds verify their full width. Build one with "
