@@ -311,11 +311,21 @@ def _prefill_input_rows(
 @register_kernel(
     "metadata",
     "prefill_input_rows",
+    name="triton_prefill_input_rows",
+    solution="triton",
+    signatures=format_signatures(("positions",), "dense", {torch.int64}),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    priority=Priority.PORTABLE,
+)
+@register_kernel(
+    "metadata",
+    "prefill_input_rows",
     name="ascend_triton_prefill_input_rows",
     solution="triton",
     signatures=format_signatures(("positions",), "dense", {torch.int64}),
     capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
     priority=Priority.PORTABLE,
+    availability=_on_ascend_950,
 )
 def ascend_triton_prefill_input_rows(
     counts,

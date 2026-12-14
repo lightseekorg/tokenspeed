@@ -23,11 +23,17 @@
 import pytest
 import torch
 from tokenspeed_kernel.ops.metadata import (
+    PrefillAdmission,
+    PrefillTokenIds,
     bind_stop_rows,
     fuses_admission_rows,
+    prefill_input_rows,
     reset_request_rows,
+    stages_packed_prefill_inputs,
 )
+from tokenspeed_kernel.ops.metadata.admission import _prefill_input_rows
 from tokenspeed_kernel.platform import current_platform
+from utils import assert_no_triton_compile
 
 # Ascend 950 runs the same kernels in test/npu/ops/test_v41_prefill_metadata.py.
 pytestmark = pytest.mark.skipif(
@@ -39,7 +45,9 @@ _DEVICE = "cuda"
 
 def test_the_device_fuses_admission_rows_and_the_host_does_not():
     assert fuses_admission_rows(_DEVICE)
+    assert stages_packed_prefill_inputs(_DEVICE)
     assert not fuses_admission_rows("cpu")
+    assert not stages_packed_prefill_inputs("cpu")
 
 
 @pytest.mark.parametrize("with_history", [False, True])
@@ -76,3 +84,160 @@ def test_bind_stop_rows_int32_limits():
             bind_stop_rows([0], [(limit, (33,))], ids, limits)
     assert limits.tolist() == [low, high]
     assert ids.tolist() == [[11, -1, -1, -1], [22, -1, -1, -1]]
+
+
+@pytest.mark.parametrize("extends", [1, 3])
+@pytest.mark.parametrize("bind", [True, False])
+def test_prefill_input_and_padding(extends, bind):
+    device = _DEVICE
+    n, capacity, total = 3, 73, 36
+    lens = torch.tensor([3, 31, 2] + [99] * 77, dtype=torch.int32, device=device)
+    req = torch.tensor([2, 1, 0, 9, 8], dtype=torch.int64, device=device)
+    values = torch.tensor([7, 5, 9], device=device)
+    prefix = torch.tensor([62, 210, 78], device=device)
+    pos = torch.full((capacity,), -19, device=device)
+    ids = torch.full((capacity,), 8, dtype=torch.int32, device=device)
+    mrope = torch.full((3, capacity), -2, device=device)
+    writable = req.clone()
+    seqs = torch.full((5,), -55, device=device)
+    row_slots = torch.full((3, 5), -99, dtype=torch.int64, device=device)
+    e = torch.full((5,), -1, dtype=torch.int32, device=device)
+    prompt = e.clone()
+    prefix.fill_(-1)
+    last = torch.empty(n, dtype=torch.int32, device=device)
+    ready = torch.ones(3, device=device, dtype=torch.bool)
+    stopped = ready.clone()
+    seed = ~ready
+    tail = torch.zeros((3, 3), dtype=torch.int64, device=device)
+    stops = torch.full((3, 9), 77, dtype=torch.int32, device=device)
+    limits = stops[:, 0].clone()
+    admission = (
+        PrefillAdmission(
+            [(1, 24, [7, 11]), (0, 12, [])], ready, stopped, tail, seed, stops, limits
+        )
+        if bind
+        else None
+    )
+    raw = torch.full_like(ids, -4)
+    shifted = torch.full_like(ids, -2)
+    pc = sum([3, 31, 2][:extends])
+    pair = (
+        PrefillTokenIds(list(range(pc)), list(range(-pc, 0)), raw, shifted)
+        if bind
+        else None
+    )
+    rebound = prefill_input_rows(
+        [3, 31, 2],
+        [2, 1, 0],
+        [1, 2, 3],
+        [2],
+        [62, 210, 78][:extends],
+        [65, 300, 80][:extends],
+        row_slots,
+        lens,
+        values,
+        prefix,
+        e,
+        prompt,
+        last,
+        pos,
+        seqs,
+        ids,
+        mrope,
+        writable,
+        total,
+        7,
+        6,
+        admission=admission,
+        token_ids=pair,
+    )
+    assert last.cpu().tolist() == [2, 33, 35]
+    req = row_slots[2]
+    assert row_slots[0, 0].item() == 2
+    assert row_slots[1].cpu().tolist() == [1, 2, 3, 6, 6]
+    assert e[:extends].cpu().tolist() == [3, 31, 2][:extends]
+    assert prefix[:extends].cpu().tolist() == [62, 210, 78][:extends]
+    assert prompt[:extends].cpu().tolist() == [65, 300, 80][:extends]
+    starts = [62, 210, 78] if extends == 3 else [62, 5, 7]
+    assert pos.cpu().tolist() == [
+        a + i for a, c in zip(starts, [3, 31, 2], strict=True) for i in range(c)
+    ] + [0] * (capacity - total)
+    if bind:
+        assert raw[:pc].tolist() == list(range(pc))
+        assert shifted[:pc].tolist() == list(range(-pc, 0))
+        assert raw[pc:].tolist() == [-4] * (capacity - pc)
+        assert rebound.tolist() == [1, 0]
+        assert stops[1].tolist() == [7, 11] + [-1] * 7
+        assert stops[0].tolist() == [-1] * 9 and stops[2].tolist() == [77] * 9
+        assert limits.tolist() == [12, 24, 77]
+        assert (
+            ready.tolist()
+            == stopped.tolist()
+            == ([True, True, False] if extends == 1 else [False] * 3)
+        )
+        assert seed.tolist() == [not x for x in ready.tolist()]
+        assert tail.tolist() == [([0] * 3 if x else [-1] * 3) for x in ready.tolist()]
+        assert seqs.tolist() == (
+            [65, 36, 9, 1, 1] if extends == 1 else [65, 241, 80, 1, 1]
+        )
+    else:
+        assert rebound is None
+        assert seqs.cpu().tolist() == [12, 36, 9, 1, 1]
+    assert writable.cpu().tolist() == [2, 1, 0, 7, 7]
+    assert req.cpu().tolist() == [2, 1, 0, 0, 0]
+    assert ids.cpu().tolist() == [8] * total + [1] * (capacity - total)
+    assert lens.cpu().tolist() == [3, 31, 2] + [0] * 77
+    assert mrope.cpu().tolist() == [[-2] * total + [0] * (capacity - total)] * 3
+
+
+def test_staging_compiles_once_for_every_batch_shape():
+    """Request, token, prompt and rebind counts vary per batch; none recompiles."""
+    device = _DEVICE
+    capacity, slots = 64, 8
+
+    def stage(counts, changed):
+        n, total = len(counts), sum(counts)
+        ready = torch.ones(slots, dtype=torch.bool, device=device)
+        prefill_input_rows(
+            counts,
+            list(range(n)),
+            list(range(n)),
+            [],
+            [0] * n,
+            counts,
+            torch.zeros((3, slots), dtype=torch.int64, device=device),
+            torch.zeros(capacity, dtype=torch.int32, device=device),
+            torch.zeros(slots, dtype=torch.int32, device=device),
+            torch.zeros(slots, dtype=torch.int32, device=device),
+            torch.zeros(slots, dtype=torch.int32, device=device),
+            torch.zeros(slots, dtype=torch.int32, device=device),
+            torch.empty(n, dtype=torch.int32, device=device),
+            torch.zeros(capacity, dtype=torch.int64, device=device),
+            torch.zeros(slots, dtype=torch.int32, device=device),
+            torch.zeros(capacity, dtype=torch.int32, device=device),
+            torch.zeros((3, capacity), dtype=torch.int64, device=device),
+            torch.zeros(slots, dtype=torch.int64, device=device),
+            total,
+            slots - 1,
+            slots - 1,
+            admission=PrefillAdmission(
+                [(i, 9, [5]) for i in range(changed)],
+                ready,
+                ready.clone(),
+                None,
+                None,
+                torch.zeros((slots, 16), dtype=torch.int32, device=device),
+                torch.zeros(slots, dtype=torch.int32, device=device),
+            ),
+            token_ids=PrefillTokenIds(
+                [1] * total,
+                [2] * total,
+                torch.zeros(capacity, dtype=torch.int32, device=device),
+                torch.zeros(capacity, dtype=torch.int32, device=device),
+            ),
+        )
+
+    stage([3], 1)
+    with assert_no_triton_compile(_prefill_input_rows):
+        for counts, changed in (([1], 0), ([5, 2], 2), ([16, 1, 7], 1), ([2] * 4, 3)):
+            stage(counts, changed)

@@ -38,6 +38,7 @@ from tokenspeed_engine.scheduler import (
     Scheduler,
     SchedulerConfig,
 )
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution import input_buffer
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
@@ -148,6 +149,69 @@ def _fill(ib, runtime, op):
     return total
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_nvidia,
+    reason="requires an NVIDIA GPU",
+)
+@pytest.mark.parametrize("mixed", [False, True])
+def test_packed_staging_lands_what_the_per_field_staging_does(monkeypatch, mixed):
+    """One packed upload and one launch stage every buffer the per-field
+    staging does, padding tails included, across chunks and mixed rounds."""
+    pairs = []
+    for packed in (False, True):
+        ib = InputBuffers(
+            max_bs=MAX_BS,
+            max_num_tokens=MAX_TOKENS,
+            state_write_padding_pool_index=PAD_POOL,
+            device="cuda",
+            reads_state_checkpoints=False,
+        )
+        runtime = RuntimeStates(
+            req_pool_size=8,
+            input_vocab_size=VOCAB_SIZE,
+            vocab_size=VOCAB_SIZE,
+            output_length=1,
+            device="cuda",
+        )
+        pairs.append((ib, runtime, packed))
+    scheduler = _scheduler(token_budget=8, mixed=mixed)
+    _submit(scheduler, "a", list(range(40, 52)))
+    ops = [scheduler.next_execution_plan().forward[0] for _ in range(2)]
+    _submit(scheduler, "b", list(range(60, 76)))
+    ops += [scheduler.next_execution_plan().forward[0] for _ in range(3)]
+    assert any(0 < op.num_extends() < len(op.request_ids) for op in ops) == mixed
+    for op in ops:
+        staged = []
+        for ib, runtime, packed in pairs:
+            monkeypatch.setattr(
+                input_buffer, "stages_packed_prefill_inputs", lambda _, p=packed: p
+            )
+            _fill(ib, runtime, op)
+            n = op.num_extends()
+            staged.append(
+                [
+                    tensor.cpu()
+                    for tensor in (
+                        ib.input_ids_buf,
+                        ib.shifted_prefill_ids_buf[: sum(op.input_lengths[:n])],
+                        ib.positions_buf,
+                        ib.mrope_positions_buf,
+                        ib.seq_lens_buf,
+                        ib.input_lengths_buf,
+                        ib.req_pool_indices_buf,
+                        ib.state_write_req_pool_indices_buf,
+                        ib.execution_slots_buf,
+                        ib.fresh_execution_slots(),
+                        ib.extend_prefix_lens_buf[:n],
+                        ib.extend_seq_lens_buf[:n],
+                        ib.extend_prompt_lens_buf[:n],
+                    )
+                ]
+            )
+        for reference, packed in zip(*staged, strict=True):
+            torch.testing.assert_close(packed, reference, rtol=0, atol=0)
+
+
 def test_mid_chunk_predicate_tracks_prefill_completion(buffers):
     ib, runtime = buffers
     scheduler = _scheduler(token_budget=4, mixed=False)
@@ -226,6 +290,21 @@ def test_draft_ids_take_media_substitutes_and_target_ids_keep_hashes(buffers):
     assert ib.input_ids_buf[:total].tolist() == tokens
     assert ib.shifted_prefill_ids_buf[:total].tolist() == [9, 9, 10, 31, -1]
     assert op.shifted_input_ids.tolist() == tokens[1:] + [-1]
+
+
+def test_a_text_prompt_skips_the_media_substitution(buffers, monkeypatch):
+    """Only a prompt with media positions pays for the draft substitution."""
+    ib, runtime = buffers
+    ib.set_mm_pad_substitute_ids({Modality.IMAGE: 9}, vocab_size=VOCAB_SIZE)
+
+    def substitute(*args):
+        raise AssertionError("a text prompt has no media positions")
+
+    monkeypatch.setattr(input_buffer, "substitute_mm_pad_", substitute)
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    _submit(scheduler, "a", [30, 31, 32])
+    total = _fill(ib, runtime, scheduler.next_execution_plan().forward[0])
+    assert ib.shifted_prefill_ids_buf[:total].tolist() == [31, 32, -1]
 
 
 def test_shorter_chunk_clears_previous_token_tail(buffers):

@@ -40,7 +40,7 @@ from tokenspeed_kernel.ops.metadata import (
     advance_accepted_frontier,
     expand_block_table_rows,
     fuses_admission_rows,
-    uses_packed_prefill_metadata,
+    stages_packed_prefill_inputs,
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramNextInputs, commit_ngram_inputs
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
@@ -3118,7 +3118,7 @@ class ModelExecutor:
                 ),
             )
         num_extends = forward_op.num_extends()
-        packed_extend = num_extends > 0 and uses_packed_prefill_metadata(self.device)
+        packed_extend = num_extends > 0 and stages_packed_prefill_inputs(self.device)
         if not packed_extend:
             self._reset_valid_cache_length(forward_op)
         self.log_step += 1

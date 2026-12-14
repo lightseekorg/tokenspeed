@@ -30,7 +30,7 @@ from tokenspeed_kernel.ops.metadata import (
     PrepTape,
     Reg,
     prefill_input_rows,
-    uses_packed_prefill_metadata,
+    stages_packed_prefill_inputs,
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
 
@@ -504,7 +504,7 @@ class InputBuffers:
         fresh_execution_slots = list(
             compress(execution_slots, forward_op.execution_slot_fresh)
         )
-        packed_extend = num_extends > 0 and uses_packed_prefill_metadata(self.device)
+        packed_extend = num_extends > 0 and stages_packed_prefill_inputs(self.device)
         if not packed_extend:
             row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
                 (3 * self.max_bs, torch.int64),
@@ -703,7 +703,10 @@ class InputBuffers:
                     shifted_ids_cpu,
                     non_blocking=True,
                 )
-            elif self.mm_pad_substitute_ids:
+            elif (
+                self.mm_pad_substitute_ids
+                and is_mm_pad_value(forward_op.shifted_input_ids).any()
+            ):
                 # Media positions carry content-hash ids (prefix-cache keying);
                 # the draft embedding needs the modality's in-vocab token.
                 substitute_mm_pad_(

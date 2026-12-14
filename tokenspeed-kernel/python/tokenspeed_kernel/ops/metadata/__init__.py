@@ -58,6 +58,7 @@ __all__ = [
     "bind_stop_rows",
     "fuses_admission_rows",
     "prefill_input_rows",
+    "stages_packed_prefill_inputs",
     "uses_packed_prefill_metadata",
     "PrefillAdmission",
     "PrefillTokenIds",
@@ -82,6 +83,7 @@ def uses_packed_prefill_metadata(device):
 
 _RESET_SIGNATURE = format_signature(rows=dense_tensor_format(torch.int64))
 _BIND_SIGNATURE = format_signature(token_ids=dense_tensor_format(torch.int32))
+_STAGE_SIGNATURE = format_signature(positions=dense_tensor_format(torch.int64))
 
 
 @functools.cache
@@ -103,6 +105,14 @@ def fuses_admission_rows(device: torch.device | str) -> bool:
     device_type = torch.device(device).type
     return _offers(device_type, "reset_request_rows", _RESET_SIGNATURE) and _offers(
         device_type, "bind_stop_rows", _BIND_SIGNATURE
+    )
+
+
+def stages_packed_prefill_inputs(device: torch.device | str) -> bool:
+    """Whether the device stages an extend or mixed batch's inputs, slot resets
+    and stop rows from one packed descriptor in one launch (``prefill_input_rows``)."""
+    return fuses_admission_rows(device) and _offers(
+        torch.device(device).type, "prefill_input_rows", _STAGE_SIGNATURE
     )
 
 
