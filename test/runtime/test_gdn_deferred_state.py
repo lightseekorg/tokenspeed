@@ -658,6 +658,7 @@ def test_retracted_replay_metadata_round_trips_to_a_new_slot():
     "single_round, configured_capacity, width, enable_replay",
     [
         (True, None, 4, True),
+        (False, None, 4, True),
         (False, 9, 4, True),
         (True, 9, 4, True),
         (False, None, 1, True),
