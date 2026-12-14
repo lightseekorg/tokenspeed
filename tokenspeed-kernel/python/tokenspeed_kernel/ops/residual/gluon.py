@@ -910,7 +910,8 @@ def _finalize_combine_norm_variants(
     args: Mapping[str, Any],
 ) -> tuple[dict[str, tuple[int, ...]], ...]:
     hc_count = args["HC_COUNT"]
-    return ({"GROUPS": tuple(sorted({g for g in (1, 2, 4) if hc_count % g == 0}))},)
+    supported_groups = {groups for groups in (1, 2, 4) if hc_count % groups == 0}
+    return ({"GROUPS": tuple(sorted(supported_groups))},)
 
 
 register_triton_warmup(
