@@ -101,7 +101,13 @@ SharedL2Pool::Hit SharedL2Pool::Lookup(ClientId client, const PromptPrefix& prom
     if (hit.num_tokens == 0) {
         return hit;
     }
+    std::size_t total_blocks = 0;
+    for (const auto& group_match : match.per_group) {
+        total_blocks += group_match.blocks.size();
+    }
+    hit.pages.reserve(total_blocks);
     std::vector<CacheBlockRef> pins;
+    pins.reserve(total_blocks);
     for (std::int32_t i = 0; i < cache_.NumGroups(); ++i) {
         const GroupAllocator& allocator = cache_.Allocator(i);
         for (CacheBlockRef& block : match.per_group[static_cast<std::size_t>(i)].blocks) {
@@ -163,6 +169,10 @@ SharedL2Pool::Reservation SharedL2Pool::Reserve(ClientId client, std::span<const
     std::vector<std::uint32_t> wanted_groups;
     std::vector<std::int32_t> wanted_buckets;
     std::unordered_set<CacheKey, CacheKeyHash> requested;
+    wanted.reserve(keys.size());
+    wanted_groups.reserve(keys.size());
+    wanted_buckets.reserve(keys.size());
+    requested.reserve(keys.size());
     for (std::size_t i = 0; i < keys.size(); ++i) {
         if (cache_.Host().ContainsHostCachedBlock(keys[i])) {
             reservation.pages[i] = kHostCached;

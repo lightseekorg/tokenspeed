@@ -40,9 +40,13 @@ namespace tokenspeed {
 class PeerPinRelease {
 public:
     explicit PeerPinRelease(std::span<CacheBlockRef> pins) : pins_(pins) {}
+    PeerPinRelease(const PeerPinRelease&) = delete;
+    PeerPinRelease& operator=(const PeerPinRelease&) = delete;
+    PeerPinRelease(PeerPinRelease&&) = delete;
+    PeerPinRelease& operator=(PeerPinRelease&&) = delete;
     bool Release() noexcept;
     void Close() noexcept;
-    bool Released() const noexcept { return released_.load(); }
+    bool Released() const noexcept { return released_.load(std::memory_order_acquire); }
 
 private:
     std::mutex mutex_;
@@ -67,6 +71,10 @@ private:
 class PeerExports {
 public:
     explicit PeerExports(const PeerConfig& config);
+    PeerExports(const PeerExports&) = delete;
+    PeerExports& operator=(const PeerExports&) = delete;
+    PeerExports(PeerExports&&) = delete;
+    PeerExports& operator=(PeerExports&&) = delete;
 
     // The answers.
     static PeerAnswer AnswerLookup(const CacheCoordinator& coordinator, const cache::PeerLookup& lookup,
@@ -118,7 +126,10 @@ private:
         std::vector<CacheBlockRef> blocks;
         std::shared_ptr<PeerPinRelease> handle;
         Pins() = default;
+        Pins(const Pins&) = delete;
+        Pins& operator=(const Pins&) = delete;
         Pins(Pins&&) noexcept = default;
+        Pins& operator=(Pins&&) = delete;
         ~Pins() { Close(); }
         void Close() {
             if (handle) handle->Close();

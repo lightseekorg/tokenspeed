@@ -262,6 +262,10 @@ bool DiskTransferManager::Completed(std::uint64_t id) const {
 
 DiskOperation DiskTransferManager::command(std::uint64_t id, const Ticket& ticket) const {
     DiskOperation op{.kind = ticket.kind, .op_id = id};
+    const std::size_t n = ticket.keys.size();
+    op.group_ids.reserve(n);
+    op.host_blocks.reserve(n);
+    op.disk_blocks.reserve(n);
     for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
         const auto group = static_cast<std::int32_t>(ticket.keys[i].group_id);
         const GroupAllocator& allocator = coordinator_.Allocator(group);
@@ -594,7 +598,7 @@ void DiskTransferManager::StartCleaning() {
             ticket.keys.push_back(key);
             ticket.cleaning_sources.push_back(std::move(sources[r]));
             ticket.disk_blocks.push_back(std::move(allocation.blocks[r]));
-            ticket.metadata.push_back(metadata[r]);
+            ticket.metadata.push_back(std::move(metadata[r]));
             max_kept_boundary = std::max(max_kept_boundary, boundary_tokens);
             if (store.GroupIsState(key.group_id)) has_kept_state = true;
         }

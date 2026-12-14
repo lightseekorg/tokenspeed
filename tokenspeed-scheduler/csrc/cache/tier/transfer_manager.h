@@ -62,6 +62,10 @@ class TierTransferManager {
 
 public:
     explicit TierTransferManager(CacheCoordinator& coordinator);
+    TierTransferManager(const TierTransferManager&) = delete;
+    TierTransferManager& operator=(const TierTransferManager&) = delete;
+    TierTransferManager(TierTransferManager&&) = delete;
+    TierTransferManager& operator=(TierTransferManager&&) = delete;
 
     // Drains the coordinator's pending store candidates into one write-back
     // op. `guard` says how the Device sources are protected while the copy is

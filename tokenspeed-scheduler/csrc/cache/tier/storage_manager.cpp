@@ -227,6 +227,7 @@ bool StorageTransferManager::IsQuery(std::uint64_t id) const {
 std::vector<CacheKey> StorageTransferManager::RecordQueryHits(std::uint64_t id) {
     Ticket& ticket = operations_.at(id);
     std::vector<CacheKey> keys;
+    keys.reserve(ticket.success.size());
     for (std::size_t i = 0; i < ticket.success.size(); ++i) {
         if (!ticket.success[i] || IsNegative(ticket.keys[i])) continue;
         keys.push_back(ticket.keys[i]);
@@ -240,6 +241,7 @@ StorageLease StorageTransferManager::StartRead(const PromptPrefix& prompt, std::
     auto reservation = coordinator_.Storage().ReserveStoragePrefix(prompt, hits, availableHostCredits());
     if (reservation.keys.empty()) return {};
     StorageGetOperation op{nextId(), reservation.keys, {}};
+    op.host_blocks.reserve(reservation.blocks.size());
     for (std::size_t i = 0; i < reservation.blocks.size(); ++i) {
         op.host_blocks.push_back(coordinator_.Allocator(static_cast<std::int32_t>(op.keys[i].group_id))
                                      .ResolveCacheBlockId(*reservation.blocks[i]));
@@ -385,6 +387,10 @@ void StorageTransferManager::StartBackups() {
     if (limit == 0) return;
     StoragePutOperation op{0, {}, {}};
     std::vector<CacheBlockRef> refs;
+    const std::size_t reserve_count = std::min(limit, backup_candidates_.size());
+    op.keys.reserve(reserve_count);
+    op.host_blocks.reserve(reserve_count);
+    refs.reserve(reserve_count);
     while (!backup_candidates_.empty() && refs.size() < limit) {
         CacheKey key = std::move(backup_candidates_.front());
         backup_candidates_.pop_front();

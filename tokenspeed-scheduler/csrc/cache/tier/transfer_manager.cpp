@@ -60,6 +60,13 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
     // container that would have to be kept in step with it. Candidates join
     // the same set so a key queued twice in one round is stored once.
     std::unordered_set<CacheKey, CacheKeyHash> storing_keys;
+    std::size_t in_flight_tickets = 0;
+    for (const auto& [op_id, write_back] : write_backs_) {
+        if (write_back.publishes_at_ack) {
+            in_flight_tickets += write_back.tickets.size();
+        }
+    }
+    storing_keys.reserve(in_flight_tickets);
     for (const auto& [op_id, write_back] : write_backs_) {
         if (!write_back.publishes_at_ack) {
             continue;
@@ -164,6 +171,11 @@ std::vector<SharedL2WriteOperation> TierTransferManager::StartSharedL2Writes(con
     }
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kPublication)];
     std::unordered_set<CacheKey, CacheKeyHash> storing_keys;
+    std::size_t total_writing_keys = 0;
+    for (const auto& [op_id, write] : shared_l2_writes_) {
+        total_writing_keys += write.keys.size();
+    }
+    storing_keys.reserve(total_writing_keys);
     for (const auto& [op_id, write] : shared_l2_writes_) {
         storing_keys.insert(write.keys.begin(), write.keys.end());
     }
@@ -267,7 +279,7 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
     published.reserve(stores.size());
     for (StoreTicket& ticket : stores) {
         coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key, /*inherited_metadata=*/std::nullopt);
-        published.push_back(HostPublication{.key = ticket.key, .block = ticket.host_block_ref});
+        published.push_back(HostPublication{.key = std::move(ticket.key), .block = std::move(ticket.host_block_ref)});
     }
     // A segment publishes at the last ACK it waits for, in drain order,
     // less the members that became dead meanwhile.
@@ -302,14 +314,23 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
     std::vector<std::vector<StoreWait>> stores(segments.size());
     // Per row to place, its member's index in its segment, with the group and
     // bucket of each: the Host copy lives in its Device source's bucket.
+    std::size_t total_members = 0;
+    for (const auto& segment : segments) {
+        total_members += segment.members.size();
+    }
     std::vector<std::size_t> member_of_row;
     std::vector<std::uint32_t> group_ids;
     std::vector<std::int32_t> buckets;
     std::vector<HostCache::HostSegmentRows> segment_rows;
+    member_of_row.reserve(total_members);
+    group_ids.reserve(total_members);
+    buckets.reserve(total_members);
+    segment_rows.reserve(segments.size());
     // The row copying each key. A key recorded twice is copied once: the
     // segments recording it were merged (TakeEvictedSegments), and its later
     // members share that row's block.
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> row_of_key;
+    row_of_key.reserve(total_members);
     for (std::size_t s = 0; s < segments.size(); ++s) {
         const std::size_t first_row = member_of_row.size();
         for (std::size_t m = 0; m < segments[s].members.size(); ++m) {
@@ -491,6 +512,11 @@ std::vector<std::unordered_set<std::int32_t>> TierTransferManager::LoadBackDesti
 
 TierTransferManager::InFlightHostBlocks TierTransferManager::inFlightHostBlocks() const {
     InFlightHostBlocks by_key;
+    std::size_t total_tickets = 0;
+    for (const auto& [op_id, write_back] : write_backs_) {
+        total_tickets += write_back.tickets.size();
+    }
+    by_key.reserve(total_tickets);
     for (const auto& [op_id, write_back] : write_backs_) {
         for (const StoreTicket& ticket : write_back.tickets) {
             // Every drain dedupes against in-flight keys (StartPendingStores
@@ -632,6 +658,8 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
             split.num_host_boundaries == 0 ? 0 : split.boundaries[split.num_host_boundaries - 1].past_end_row;
         _assert(host_blocks.stats.allocated == num_host_rows,
                 "the Host places the rows of the boundaries the split counted");
+        tickets.reserve(num_host_rows);
+        host_store_pairs.reserve(num_host_rows);
         for (std::size_t i = 0; i < split.slots.size(); ++i) {
             CacheBlockRef& host_block = host_blocks.blocks[i];
             if (!host_block) {
@@ -667,10 +695,8 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
     if (!tickets.empty()) {
         const std::uint32_t op_id = nextOpId();
         std::vector<CacheTransfer> transfers = resolveTransfers(host_store_pairs);
-        for (std::size_t i = 0; i < transfers.size(); ++i) {
-            transfers[i].content_hash = host_store_pairs[i].key.content_hash.ToString();
-            transfers[i].page_offset = host_store_pairs[i].key.page_offset;
-            ++stats.blocks[transfers[i].group_id];
+        for (const CacheTransfer& transfer : transfers) {
+            ++stats.blocks[transfer.group_id];
         }
         const auto [record, inserted] =
             write_backs_.emplace(op_id, InFlightWriteBack{.guard = StoreSourceGuard::kStreamOrdered,
@@ -740,10 +766,13 @@ SnapshotRestoreOperation TierTransferManager::StartSnapshotRestore(
         }
     }
     std::vector<CacheTransfer> pool_rows = resolveTransfers(snapshot_pairs);
+    op.transfers.reserve(op.transfers.size() + pool_rows.size());
     op.transfers.insert(op.transfers.end(), std::make_move_iterator(pool_rows.begin()),
                         std::make_move_iterator(pool_rows.end()));
+    op.source_tier.reserve(op.source_tier.size() + snapshot_pairs.size());
     op.source_tier.insert(op.source_tier.end(), snapshot_pairs.size(), HostTier::kSnapshotPool);
     std::vector<BlockTransfer> transfers = std::move(load_pairs);
+    transfers.reserve(transfers.size() + snapshot_pairs.size());
     transfers.insert(transfers.end(), std::make_move_iterator(snapshot_pairs.begin()),
                      std::make_move_iterator(snapshot_pairs.end()));
     const bool inserted =

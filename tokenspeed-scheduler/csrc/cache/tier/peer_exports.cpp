@@ -157,10 +157,10 @@ bool PeerExports::CanPin(const PeerLeaseId& lease) const {
 
 bool PeerPinRelease::Release() noexcept {
     std::lock_guard lock(mutex_);
-    if (released_) return true;
+    if (released_.load(std::memory_order_relaxed)) return true;
     if (pins_.empty()) return false;
     for (auto& block : pins_) block.releaseFromPeer();
-    released_ = true;
+    released_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -169,7 +169,7 @@ void PeerPinRelease::Close() noexcept {
     {
         std::lock_guard lock(mutex_);
         pins = std::exchange(pins_, {});
-        if (!released_) return;
+        if (!released_.load(std::memory_order_relaxed)) return;
     }
     for (auto& block : pins) block.finishPeerRelease();
 }
@@ -268,6 +268,8 @@ void PeerExports::Pin(CacheCoordinator& coordinator, const cache::PeerPin& pin, 
     lease.pinned_us = now_us;
     lease.deadline_us = PeerDeadline(now_us, hard_pin_us_);
     lease.access_epoch = exported.access_epoch;
+    lease.pins.blocks.reserve(exported.blocks.size());
+    lease.keys.reserve(exported.blocks.size());
     for (CacheCoordinator::ExportedBlock& block : exported.blocks) {
         lease.pins.blocks.push_back(std::move(block.block));
         lease.keys.push_back(std::move(block.key));
@@ -327,7 +329,9 @@ std::size_t PeerExports::NumLeases() const {
 std::size_t PeerExports::NumPinnedBlocks() const {
     std::size_t pinned = 0;
     for (const auto& [id, lease] : leases_) {
-        if (Held(id)) pinned += lease.pins.blocks.size();
+        if (lease.phase == Phase::kHard && !(lease.pins.handle && lease.pins.handle->Released())) {
+            pinned += lease.pins.blocks.size();
+        }
     }
     return pinned;
 }

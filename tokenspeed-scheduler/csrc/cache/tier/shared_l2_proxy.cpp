@@ -77,6 +77,7 @@ std::vector<SharedL2ProxyBlock> SharedL2Proxy::MirrorAnswer(const SharedL2Answer
     // pool.
     FatalCheck(batch.stats.unallocated == 0, "the shared L2 proxy Host tier is full");
     TicketEntries entries{.ticket = answer.ticket};
+    entries.keys.reserve(fresh.size());
     created.reserve(fresh.size());
     for (std::size_t j = 0; j < fresh.size(); ++j) {
         const CacheKey& key = answer.keys[fresh[j]];
@@ -94,6 +95,7 @@ std::vector<SharedL2ProxyBlock> SharedL2Proxy::MirrorAnswer(const SharedL2Answer
         coordinator_.Host().CacheHostTail(tail_prior, *answer.tail);
     }
     hit_blocks = std::move(batch.blocks);
+    hit_blocks.reserve(hit_blocks.size() + shared.size());
     hit_blocks.insert(hit_blocks.end(), std::make_move_iterator(shared.begin()), std::make_move_iterator(shared.end()));
     // A ticket without an entry (every page was pinned under earlier
     // tickets already) is released by the next plan's operations.
