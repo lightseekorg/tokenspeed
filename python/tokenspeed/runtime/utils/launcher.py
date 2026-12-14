@@ -461,7 +461,7 @@ def prepare_worker_start_context(
     """Return the subprocess context for a worker's rank mapping."""
     from tokenspeed.runtime.utils.env import envs
 
-    if device != "npu" or not envs.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY.get():
+    if device != "npu" or not envs.npu_worker_affinity_enabled():
         return lambda _: configure_subprocess()
 
     # CPU affinity is a launch policy, so it uses the platform API directly.

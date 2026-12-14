@@ -49,7 +49,7 @@ Configure the launcher environment before starting the server:
 2. Enable NPU affinity and set the CPU reserve percentage:
 
    ```bash
-   export TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY=true
+   export TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=true
    export TOKENSPEED_NPU_CPU_RESERVE_PERCENT=20
    ```
 
@@ -111,16 +111,22 @@ any worker starts. Unset the path to return to automatic placement.
 
 ## Optional: Disable automatic worker affinity
 
-To keep the inherited CPU mask or use PTA's `CPU_AFFINITY_CONF`, disable the
-NPU switch before launch. This also disables file-based placement.
+To keep the inherited CPU mask or use PTA's `CPU_AFFINITY_CONF`, disable
+worker affinity before launch. This disables both automatic and file-based
+placement on Ascend.
 
 ```bash
-export TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY=false
+export TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=false
 ```
 
-The separate `TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY` switch controls NVIDIA
-binding. CUDA and ROCm retain their existing affinity behavior and do not load
-the NPU backend.
+Ascend and NVIDIA share this switch, which defaults to `true`. Each platform
+uses its own placement policy. The switch has no effect on ROCm.
+
+When upgrading, replace `TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY` in Ascend
+launch scripts. The launcher warns if this deprecated variable is set and
+uses its value only when the shared switch is unset. If you previously set
+different values for Ascend and NVIDIA, set the shared switch separately for
+each launch.
 
 <a id="placement-and-container-requirements"></a>
 ## CPU placement behavior
@@ -229,7 +235,7 @@ CPU affinity alone does not guarantee a performance improvement. To measure
 its effect, follow these steps:
 
 1. Compare cold starts with
-   `TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY` set to `false` and `true`. Keep
+   `TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY` set to `false` and `true`. Keep
    model weights, concurrency, request inputs, prefix-cache state, and runtime
    settings identical.
 2. Warm every actual batch shape before measuring.
