@@ -57,6 +57,7 @@ PairedBlocks acquireCopyIns(BlockPool& pool, std::uint32_t group_id, const Group
                             std::int32_t first_slot, std::vector<CacheBlockRef>& reserved) {
     PairedBlocks paired{.first_slot = table.NumBlocks()};
     std::vector<std::int32_t> buckets;
+    buckets.reserve(copy_ins.size() * 2);
     for (const CopyInReservation& copy_in : copy_ins) {
         _assert(copy_in.bucket >= 0, "the plan buckets every copy-in block");
         if (copy_in.slot < table.NumBlocks()) {
@@ -77,6 +78,7 @@ PairedBlocks acquireCopyIns(BlockPool& pool, std::uint32_t group_id, const Group
     std::vector<CacheBlockRef> acquired = pool.AcquireBlocksInBuckets(group_id, buckets);
     FatalCheck(acquired.size() == buckets.size(), "admission plan no longer fits the block pool");
     auto next = std::make_move_iterator(acquired.begin());
+    paired.blocks.reserve(num_paired);
     paired.blocks.assign(next, next + static_cast<std::ptrdiff_t>(num_paired));
     next += static_cast<std::ptrdiff_t>(num_paired);
     for (const CopyInReservation& copy_in : copy_ins) {
@@ -173,7 +175,9 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         std::max(plan.prefix.device.num_common_tokens, plan.prefix.host.num_common_tokens);
     const std::int32_t kv_tokens = std::max(plan.prefix.device.kv_tokens, plan.prefix.host.kv_tokens);
     const bool state_prefix_cached = plan.prefix.state_at_prompt_end.has_value();
-    AcquiredPrefix acquired_prefix = acquirePrefix(std::move(plan.prefix), access_epoch);
+    AcquiredPrefix acquired_prefix = (admitted_tokens > 0 || state_prefix_cached)
+                                         ? acquirePrefix(std::move(plan.prefix), access_epoch)
+                                         : AcquiredPrefix{};
     if (!request_access_epoch.has_value()) {
         history_.RecordAdmission(access_epoch);
     }
@@ -204,32 +208,51 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     // (the forward starts from the zero state); slot 1 is acquired with the
     // step below. The shaping is the first rotation: a shaped-now table
     // rotates nothing further.
-    std::vector<bool> shaped_now(store_.Groups().size(), false);
-    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
-        if (!GroupIsState(i) || demands[i].table->NumBlocks() != 0) {
-            continue;
-        }
-        const StateStep::Kind kind = std::get<StateStep>(demands[i].extent).kind;
-        if (kind != StateStep::Kind::kRotate && kind != StateStep::Kind::kLand) {
-            continue;
-        }
-        shaped_now[i] = true;
-        CacheBlockRef input;
-        for (CacheBlockRef& block : acquired_prefix.device.per_group[i].blocks) {
-            if (block) {
-                _assert(!input, "a State group matches one checkpoint");
-                input = std::move(block);
+    std::uint64_t shaped_now_mask = 0;
+    std::vector<std::uint8_t> shaped_now_overflow;
+    const auto is_shaped_now = [&](std::size_t i) noexcept -> bool {
+        return i < 64 ? ((shaped_now_mask >> i) & 1U) != 0
+                      : (i < shaped_now_overflow.size() && shaped_now_overflow[i] != 0);
+    };
+    const auto mark_shaped_now = [&](std::size_t i) {
+        if (i < 64) {
+            shaped_now_mask |= std::uint64_t{1} << i;
+        } else {
+            if (shaped_now_overflow.size() <= i) {
+                shaped_now_overflow.resize(store_.Groups().size(), 0);
             }
+            shaped_now_overflow[i] = 1;
         }
-        if (!acquired_prefix.state_at_prompt_end.empty() && acquired_prefix.state_at_prompt_end[i]) {
-            _assert(!input, "a State group matches one checkpoint");
-            input = std::move(acquired_prefix.state_at_prompt_end[i]);
+    };
+    if (store_.NumStateGroups() > 0) {
+        for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+            if (!GroupIsState(i) || demands[i].table->NumBlocks() != 0) {
+                continue;
+            }
+            const StateStep::Kind kind = std::get<StateStep>(demands[i].extent).kind;
+            if (kind != StateStep::Kind::kRotate && kind != StateStep::Kind::kLand) {
+                continue;
+            }
+            mark_shaped_now(i);
+            CacheBlockRef input;
+            if (!acquired_prefix.device.per_group.empty()) {
+                for (CacheBlockRef& block : acquired_prefix.device.per_group[i].blocks) {
+                    if (block) {
+                        _assert(!input, "a State group matches one checkpoint");
+                        input = std::move(block);
+                    }
+                }
+            }
+            if (!acquired_prefix.state_at_prompt_end.empty() && acquired_prefix.state_at_prompt_end[i]) {
+                _assert(!input, "a State group matches one checkpoint");
+                input = std::move(acquired_prefix.state_at_prompt_end[i]);
+            }
+            if (const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(store_.DevicePool(), input);
+                key && store_.Boundaries().Tails().Contains(key->content_hash)) {
+                result.resumed_tail_hash = key->content_hash;
+            }
+            store_.Groups()[i].Allocator().ShapeStateTable(*demands[i].table, std::move(input));
         }
-        if (const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(store_.DevicePool(), input);
-            key && store_.Boundaries().Tails().Contains(key->content_hash)) {
-            result.resumed_tail_hash = key->content_hash;
-        }
-        store_.Groups()[i].Allocator().ShapeStateTable(*demands[i].table, std::move(input));
     }
     // A remote landing fills whole every block that ends at or below the
     // prompt end (slot b holds tokens [b*g, (b+1)*g)): a copy destination,
@@ -293,7 +316,7 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
             }
             switch (std::get<StateStep>(demands[i].extent).kind) {
                 case StateStep::Kind::kRotate:
-                    if (!shaped_now[i]) {
+                    if (!is_shaped_now(i)) {
                         store_.Groups()[i].Allocator().RotateState(table);
                     }
                     break;
@@ -331,7 +354,9 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     }
     // A set whose every block was dropped records nothing: this admission's
     // empty records go, and an earlier call left none.
-    evictor_.DropEmptySegments();
+    if (evictor_.HasSegments()) {
+        evictor_.DropEmptySegments();
+    }
 
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         // A group's bucket-exact blocks (a hitter's tail copies, the Host
@@ -455,6 +480,10 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         _assert(demand.landed_tokens == 0 || std::holds_alternative<DenseGrowth>(demand.extent),
                 "a remote landing's extent is a dense growth");
         const std::span<const CacheBlockRef> blocks = demand.table->Blocks();
+        if (demand.table->NumBlocks() > first_new_block) {
+            result.new_page_ids[i].reserve(result.new_page_ids[i].size() +
+                                           static_cast<std::size_t>(demand.table->NumBlocks() - first_new_block));
+        }
         for (std::int32_t block = first_new_block; block < demand.table->NumBlocks(); ++block) {
             if (!blocks[static_cast<std::size_t>(block)] || landed_whole(i, block)) {
                 continue;
@@ -582,7 +611,7 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
         for (std::size_t j = 0; j < shape.slots.size(); ++j) {
             const ImageSlot& slot = shape.slots[j];
             if (!claim_cached_slots || !claimable(i, shape, slot) ||
-                !store_.Groups()[i].Index().Find(store_.DevicePool(), slot.key)) {
+                !store_.Groups()[i].Index().Contains(store_.DevicePool(), slot.key)) {
                 continue;
             }
             // The planner protected this entry; claim it like a prefix hit.
@@ -671,6 +700,10 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
                                      paired.first_slot, std::move(paired.blocks)),
                    "restore plan no longer fits the block pool");
         const std::span<const CacheBlockRef> blocks = table.Blocks();
+        if (table.NumBlocks() > first_new_block) {
+            result.new_page_ids[i].reserve(result.new_page_ids[i].size() +
+                                           static_cast<std::size_t>(table.NumBlocks() - first_new_block));
+        }
         for (std::int32_t block = first_new_block; block < table.NumBlocks(); ++block) {
             result.new_page_ids[i].push_back(allocator.ResolveCacheBlockId(*blocks[static_cast<std::size_t>(block)]));
         }

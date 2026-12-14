@@ -188,8 +188,71 @@ public:
     // The returned victim members use result_resource, which outlives the result.
     std::optional<AdmissionDecisions> Plan(std::pmr::memory_resource* result_resource,
                                            CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
+        return planImpl([result_resource]() noexcept { return result_resource; }, admission_shortfall);
+    }
+
+    // Lazily allocates `owned_resource` only when eviction is needed, keeping
+    // the zero-eviction fast path free of arena heap allocations.
+    std::optional<AdmissionDecisions> Plan(std::unique_ptr<std::pmr::monotonic_buffer_resource>& owned_resource,
+                                           CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
+        return planImpl(
+            [&owned_resource]() -> std::pmr::memory_resource* {
+                if (!owned_resource) {
+                    owned_resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
+                }
+                return owned_resource.get();
+            },
+            admission_shortfall);
+    }
+
+    AdmissionPlanner(const AdmissionPlanner&) = delete;
+    AdmissionPlanner& operator=(const AdmissionPlanner&) = delete;
+    AdmissionPlanner(AdmissionPlanner&&) = delete;
+    AdmissionPlanner& operator=(AdmissionPlanner&&) = delete;
+    virtual ~AdmissionPlanner() = default;
+
+protected:
+    template <typename AcquireResource>
+    std::optional<AdmissionDecisions> planImpl(AcquireResource&& acquire_resource,
+                                               CacheCoordinator::AdmissionShortfall* admission_shortfall) const {
+        _assert(demands_.size() == groups_.size(), "demands/groups size mismatch");
+        _assert(shapes_.empty() || shapes_.size() == groups_.size(), "shapes/groups size mismatch");
+        const bool fast_eligible =
+            shapes_.empty() && !copy_in_point_ && !prefix_.device.tail && prefix_.host.per_group.empty();
+        if (fast_eligible && fitsWithoutEvictionFast()) {
+            return AdmissionDecisions{};
+        }
         AdmissionCapacity capacity = buildCapacity();
-        AdmissionSelectionState selection{store_, result_resource};
+        if (!fast_eligible && ShadowOccupancy::FitsPool(pool_, groups_, capacity.block_demands)) {
+            if (copy_in_point_) {
+                std::array<std::int64_t, 16> zero_inline{};
+                std::vector<std::int64_t> zero_heap;
+                for (std::size_t i = 0; i < groups_.size(); ++i) {
+                    if (capacity.block_demands[i].same_bucket_pairs == 0) continue;
+                    std::span<const std::int64_t> holes = pool_.FreeSlotsByBucket(static_cast<std::uint32_t>(i));
+                    if (holes.empty()) {
+                        const auto shards = static_cast<std::size_t>(groups_[i].Allocator().ShardCount());
+                        if (shards <= zero_inline.size()) {
+                            holes = std::span<const std::int64_t>(zero_inline).first(shards);
+                        } else {
+                            zero_heap.assign(shards, 0);
+                            holes = zero_heap;
+                        }
+                    }
+                    const auto pair_buckets = AssignPairBuckets(capacity.block_demands[i], holes);
+                    auto next_pair = pair_buckets.begin();
+                    for (CopyInReservation& copy_in : capacity.copy_ins[i]) {
+                        if (copy_in.bucket < 0) copy_in.bucket = *next_pair++;
+                    }
+                    _assert(next_pair == pair_buckets.end(), "every pair of the fit has a copy-in slot");
+                }
+            }
+            return AdmissionDecisions{.eviction = {}, .copy_ins = std::move(capacity.copy_ins)};
+        }
+        if (!couldFitAfterEviction(capacity.block_demands, admission_shortfall)) {
+            return std::nullopt;
+        }
+        AdmissionSelectionState selection{store_, acquire_resource()};
         if (!fitWithEviction(capacity.block_demands, selection, admission_shortfall)) {
             return std::nullopt;
         }
@@ -207,27 +270,45 @@ public:
         return AdmissionDecisions{.eviction = std::move(selection.eviction), .copy_ins = std::move(capacity.copy_ins)};
     }
 
-    virtual ~AdmissionPlanner() = default;
-
-protected:
+    // Zero-allocation check for the common decode / Device-only prefill fast
+    // path where no group has fixed-bucket blocks or same-bucket pairs.
+    bool fitsWithoutEvictionFast() const {
+        const std::int64_t empty_parents = pool_.NumEmptyLcmBlocks();
+        const bool has_l1_mapped_host = pool_.HasL1MappedHostGroups();
+        std::int64_t parents_needed = 0;
+        for (std::size_t i = 0; i < groups_.size(); ++i) {
+            const GroupDemand& demand = demands_[i];
+            _assert(demand.table != nullptr, "group demand requires a block table");
+            std::int32_t growth_blocks = geometry_[i].BlocksNeededFor(*demand.table, demand);
+            if (const auto* sparse = std::get_if<SparseSuffix>(&demand.extent); sparse && sparse->head_blocks > 0) {
+                const auto prefix_tokens = std::max(prefix_.device.num_common_tokens, prefix_.host.num_common_tokens);
+                const auto grain = geometry_[i].BlockGranularity();
+                const auto prefix_blocks = prefix_tokens / grain + (prefix_tokens % grain != 0);
+                growth_blocks = geometry_[i].BlocksNeededFor(std::max(demand.table->NumBlocks(), prefix_blocks),
+                                                             *sparse, demand.reserve_tokens);
+            }
+            const auto group_id = static_cast<std::uint32_t>(i);
+            const std::int64_t excess =
+                static_cast<std::int64_t>(growth_blocks) - static_cast<std::int64_t>(pool_.NumFreeSlots(group_id));
+            if (excess > 0) {
+                if (has_l1_mapped_host && pool_.IsL1MappedHostGroup(group_id)) [[unlikely]] {
+                    return false;
+                }
+                const std::int64_t packing = pool_.Packing(group_id);
+                parents_needed += packing == 1 ? excess : (excess / packing + (excess % packing != 0 ? 1 : 0));
+                if (parents_needed > empty_parents) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
     using VictimCandidate = CacheEvictionCandidates::Candidate;
     using NodeEntry = CacheStore::NodeEntry;
 
     bool fitWithEviction(std::span<const BlockPlacementDemand> block_demands, AdmissionSelectionState& selection,
                          CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
         ProfileSpan profile_span{"AdmissionPlanner::fitWithEviction"};
-        // Existing local holes plus empty parents are the zero-eviction
-        // capacity. Do not discard cache merely to make placement denser: a
-        // request's own scattered blocks are gathered by its compaction
-        // (LoneRequestAdmission::Compact) once it is alone and nothing
-        // else funds it, never here.
-        if (selection.eviction_plan.Fits(block_demands)) {
-            return true;
-        }
-        if (!couldFitAfterEviction(block_demands, admission_shortfall)) {
-            return false;
-        }
-
         AdmissionCandidateConstraints constraints =
             BuildAdmissionCandidateConstraints(store_, demands_, num_computed_tokens_, prefix_,
                                                planned_claim_locations_, &selection.scratch, publication_);
@@ -1279,6 +1360,8 @@ protected:
                                 const AdmissionCandidateConstraints& constraints,
                                 AdmissionSelectionState& selection) const {
         selection.set_member_by_location.reserve(candidates.size());
+        selection.eviction.victims.reserve(candidates.size());
+        selection.taken_by.reserve(candidates.size());
         std::size_t next = 0;
         const bool fits = selection.eviction_plan.SelectUntilFits(block_demands, [&] {
             if (next == candidates.size()) {
@@ -1334,11 +1417,11 @@ std::optional<AdmissionPlan> planAdmissionWith(
     ProfileSpan profile_span{"planAdmission"};
     _assert(demands.size() == store.Groups().size(), "demands/groups size mismatch");
 
-    auto member_resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
+    std::unique_ptr<std::pmr::monotonic_buffer_resource> member_resource;
     const Planner planner{store,           device_aging, demands, num_computed_tokens,
                           copy_in_point,   prefix,       shapes,  planned_claim_locations,
                           evicts_segments, publication};
-    std::optional<AdmissionDecisions> decisions = planner.Plan(member_resource.get(), shortfall);
+    std::optional<AdmissionDecisions> decisions = planner.Plan(member_resource, shortfall);
     if (!decisions) return std::nullopt;
     return AdmissionPlan{.prefix = std::move(prefix),
                          .member_resource = std::move(member_resource),

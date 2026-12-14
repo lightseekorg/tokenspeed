@@ -48,18 +48,75 @@ public:
     ShadowOccupancy(const BlockPool& pool, std::span<const CacheGroup> groups)
         : pool_{pool},
           groups_{groups},
-          holes_by_bucket_(groups.size()),
           empty_parent_count_{pool.NumEmptyLcmBlocks()},
           has_l1_mapped_host_{pool.HasL1MappedHostGroups()} {
+        bucket_offsets_.reserve(groups_.size() + 1);
+        std::size_t total_buckets = 0;
+        for (std::size_t i = 0; i < groups_.size(); ++i) {
+            bucket_offsets_.push_back(total_buckets);
+            const std::span<const std::int64_t> holes = pool_.FreeSlotsByBucket(static_cast<std::uint32_t>(i));
+            total_buckets +=
+                holes.empty() ? static_cast<std::size_t>(groups_[i].Allocator().ShardCount()) : holes.size();
+        }
+        bucket_offsets_.push_back(total_buckets);
+        holes_.reserve(total_buckets);
         for (std::size_t i = 0; i < groups_.size(); ++i) {
             const std::span<const std::int64_t> holes = pool_.FreeSlotsByBucket(static_cast<std::uint32_t>(i));
-            holes_by_bucket_[i].assign(holes.begin(), holes.end());
-            if (holes_by_bucket_[i].empty()) {
+            if (holes.empty()) {
                 // Never allocated: no bound parent.
-                holes_by_bucket_[i].assign(static_cast<std::size_t>(groups_[i].Allocator().ShardCount()), 0);
+                holes_.insert(holes_.end(), static_cast<std::size_t>(groups_[i].Allocator().ShardCount()), 0);
+            } else {
+                holes_.insert(holes_.end(), holes.begin(), holes.end());
             }
-            pair_scratch_.resize(std::max(pair_scratch_.size(), holes_by_bucket_[i].size()));
         }
+    }
+
+    // Zero-eviction fit directly against the pool's current bucket holes and
+    // empty parents, without copying hole tables or constructing a shadow.
+    static bool FitsPool(const BlockPool& pool, std::span<const CacheGroup> groups,
+                         std::span<const BlockPlacementDemand> block_demands) {
+        _assert(block_demands.size() == groups.size(), "a pool fit takes one demand per group");
+        std::array<std::int64_t, 16> zero_inline{};
+        std::array<std::int64_t, 16> scratch_inline{};
+        std::vector<std::int64_t> zero_heap;
+        std::vector<std::int64_t> scratch_heap;
+        const std::int64_t empty_parents = pool.NumEmptyLcmBlocks();
+        const bool has_l1_mapped_host = pool.HasL1MappedHostGroups();
+        std::int64_t parents_needed = 0;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto group_id = static_cast<std::uint32_t>(i);
+            std::span<const std::int64_t> holes = pool.FreeSlotsByBucket(group_id);
+            if (has_l1_mapped_host && pool.IsL1MappedHostGroup(group_id)) [[unlikely]] {
+                _assert(holes.size() == 1, "L1 mapped host group has a single bucket");
+                if (block_demands[i].TotalBlocks() > holes.front()) {
+                    return false;
+                }
+                continue;
+            }
+            const auto shards = static_cast<std::size_t>(groups[i].Allocator().ShardCount());
+            if (holes.empty()) {
+                if (shards <= zero_inline.size()) {
+                    holes = std::span<const std::int64_t>(zero_inline).first(shards);
+                } else {
+                    zero_heap.assign(shards, 0);
+                    holes = zero_heap;
+                }
+            }
+            std::span<std::int64_t> scratch;
+            if (block_demands[i].same_bucket_pairs > 0) {
+                if (shards <= scratch_inline.size()) {
+                    scratch = std::span<std::int64_t>(scratch_inline).first(shards);
+                } else {
+                    scratch_heap.resize(shards);
+                    scratch = scratch_heap;
+                }
+            }
+            parents_needed += ParentsNeededForBucketsAndPairs(block_demands[i], holes, pool.Packing(group_id), scratch);
+            if (parents_needed > empty_parents) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Shadow holes follow the pool's own bookkeeping: a parent whose last
@@ -71,7 +128,7 @@ public:
             remaining_occupied_.GetOrInsert(location.lcm_block_id, pool_.OccupiedCount(location.lcm_block_id));
         _assert(occupied > 0, "the shadow released the same location twice");
         const GroupAllocator& allocator = groups_[group_id].Allocator();
-        std::vector<std::int64_t>& holes = holes_by_bucket_[group_id];
+        const std::span<std::int64_t> holes = holesSpan(group_id);
         const auto bucket = static_cast<std::size_t>(allocator.BucketOf(location));
         if (has_l1_mapped_host_ && pool_.IsL1MappedHostParent(location.lcm_block_id)) [[unlikely]] {
             --occupied;
@@ -95,7 +152,7 @@ public:
         _assert(count != nullptr, "a restored location has no shadow occupancy");
         std::int32_t& occupied = *count;
         const GroupAllocator& allocator = groups_[group_id].Allocator();
-        std::vector<std::int64_t>& holes = holes_by_bucket_[group_id];
+        const std::span<std::int64_t> holes = holesSpan(group_id);
         const auto bucket = static_cast<std::size_t>(allocator.BucketOf(location));
         if (has_l1_mapped_host_ && pool_.IsL1MappedHostParent(location.lcm_block_id)) [[unlikely]] {
             _assert(occupied < pool_.L1MappedHostBlockCount(group_id),
@@ -135,12 +192,16 @@ public:
             if (has_l1_mapped_host_ && pool_.IsL1MappedHostGroup(group_id)) [[unlikely]] {
                 continue;
             }
-            const std::span<std::int64_t> scratch =
-                block_demands[i].same_bucket_pairs == 0
-                    ? std::span<std::int64_t>{}
-                    : std::span<std::int64_t>(pair_scratch_).first(holes_by_bucket_[i].size());
-            parents_needed += ParentsNeededForBucketsAndPairs(block_demands[i], holes_by_bucket_[i],
-                                                              pool_.Packing(group_id), scratch);
+            const std::span<const std::int64_t> holes = HolesByBucket(i);
+            std::span<std::int64_t> scratch;
+            if (block_demands[i].same_bucket_pairs > 0) {
+                if (pair_scratch_.size() < holes.size()) {
+                    pair_scratch_.resize(holes.size());
+                }
+                scratch = std::span<std::int64_t>(pair_scratch_).first(holes.size());
+            }
+            parents_needed +=
+                ParentsNeededForBucketsAndPairs(block_demands[i], holes, pool_.Packing(group_id), scratch);
         }
         return std::max<std::int64_t>(parents_needed - empty_parent_count_, 0);
     }
@@ -149,8 +210,9 @@ public:
     std::int64_t L1MappedHostGroupShortfall(std::uint32_t group_id, const BlockPlacementDemand& demand) const {
         _assert(group_id < groups_.size() && pool_.IsL1MappedHostGroup(group_id),
                 "L1 mapped host shortfall requires an L1 mapped host group");
-        _assert(holes_by_bucket_[group_id].size() == 1, "L1 mapped host group has a single bucket");
-        return std::max<std::int64_t>(demand.TotalBlocks() - holes_by_bucket_[group_id].front(), 0);
+        const std::span<const std::int64_t> holes = HolesByBucket(group_id);
+        _assert(holes.size() == 1, "L1 mapped host group has a single bucket");
+        return std::max<std::int64_t>(demand.TotalBlocks() - holes.front(), 0);
     }
 
     // The missing shared parents plus the missing L1 mapped host blocks: zero
@@ -170,39 +232,53 @@ public:
                 l1_mapped_host_shortfall += L1MappedHostGroupShortfall(group_id, block_demands[i]);
                 continue;
             }
-            const std::span<std::int64_t> scratch =
-                block_demands[i].same_bucket_pairs == 0
-                    ? std::span<std::int64_t>{}
-                    : std::span<std::int64_t>(pair_scratch_).first(holes_by_bucket_[i].size());
-            parents_needed += ParentsNeededForBucketsAndPairs(block_demands[i], holes_by_bucket_[i],
-                                                              pool_.Packing(group_id), scratch);
+            const std::span<const std::int64_t> holes = HolesByBucket(i);
+            std::span<std::int64_t> scratch;
+            if (block_demands[i].same_bucket_pairs > 0) {
+                if (pair_scratch_.size() < holes.size()) {
+                    pair_scratch_.resize(holes.size());
+                }
+                scratch = std::span<std::int64_t>(pair_scratch_).first(holes.size());
+            }
+            parents_needed +=
+                ParentsNeededForBucketsAndPairs(block_demands[i], holes, pool_.Packing(group_id), scratch);
         }
         return std::max<std::int64_t>(parents_needed - empty_parent_count_, 0) + l1_mapped_host_shortfall;
     }
 
     // Group i's holes per bucket as the tentative victims would leave them.
-    std::span<const std::int64_t> HolesByBucket(std::size_t i) const { return holes_by_bucket_[i]; }
+    std::span<const std::int64_t> HolesByBucket(std::size_t i) const noexcept {
+        const std::size_t begin = bucket_offsets_[i];
+        return std::span<const std::int64_t>(holes_.data() + begin, bucket_offsets_[i + 1] - begin);
+    }
 
-    std::size_t TouchedParents() const { return remaining_occupied_.size(); }
+    std::size_t TouchedParents() const noexcept { return remaining_occupied_.size(); }
 
 private:
+    std::span<std::int64_t> holesSpan(std::size_t i) noexcept {
+        const std::size_t begin = bucket_offsets_[i];
+        return std::span<std::int64_t>(holes_.data() + begin, bucket_offsets_[i + 1] - begin);
+    }
+
     const BlockPool& pool_;
     std::span<const CacheGroup> groups_;
-    // Holds remaining_occupied_'s slots until the shadow dies, first in the
-    // shadow's own raw buffer (left uninitialized: only the arena writes it),
-    // so a plan touching few parents calls no allocator.
+    // Holds remaining_occupied_, the flattened per-bucket hole counts, and
+    // pair scratch until the shadow dies, first in the shadow's own raw buffer
+    // (left uninitialized: only the arena writes it), so a plan touching few
+    // parents calls no allocator.
     static constexpr std::size_t kInlineScratchBytes = 4 * 1024;
     alignas(std::max_align_t) std::array<std::byte, kInlineScratchBytes> scratch_buffer_;
     std::pmr::monotonic_buffer_resource scratch_{scratch_buffer_.data(), scratch_buffer_.size()};
     // Occupants left per parent a Remove touched; untouched parents keep the
     // pool's own count.
     ParentOccupancy remaining_occupied_{&scratch_};
-    std::vector<std::vector<std::int64_t>> holes_by_bucket_;
+    std::pmr::vector<std::size_t> bucket_offsets_{&scratch_};
+    std::pmr::vector<std::int64_t> holes_{&scratch_};
     std::int64_t empty_parent_count_{0};
     bool has_l1_mapped_host_{false};
-    // The demand with a fit's pairs in place, as wide as the widest group's
-    // buckets (ParentsNeededForBucketsAndPairs).
-    mutable std::vector<std::int64_t> pair_scratch_;
+    // The demand with a fit's pairs in place, sized lazily to the widest
+    // group's buckets that actually carries same-bucket pairs.
+    mutable std::pmr::vector<std::int64_t> pair_scratch_{&scratch_};
 };
 
 }  // namespace tokenspeed

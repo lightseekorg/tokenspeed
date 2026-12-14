@@ -313,17 +313,17 @@ public:
     public:
         // cached marks the groups holding tracked index entries. One pass over
         // the pool's bound parents avoids scanning every parent once per group.
-        EmptiableParents(const std::vector<CacheGroup>& groups, const std::vector<bool>& cached, const BlockPool& pool,
-                         const LocationSet& protected_locations)
+        EmptiableParents(const std::vector<CacheGroup>& groups, std::span<const std::uint8_t> cached,
+                         const BlockPool& pool, const LocationSet& protected_locations)
             : groups_{groups},
               pool_{pool},
               protected_locations_{protected_locations},
-              scanned_groups_(groups.size(), false) {
+              scanned_groups_(groups.size(), 0) {
             _assert(cached.size() == groups.size(), "every group has a cached flag");
             std::vector<std::span<const PrefixCacheIndex::ParentEntries>> entries_by_group(groups.size());
             bool any_cached = false;
             for (std::size_t i = 0; i < groups.size(); ++i) {
-                if (!cached[i]) {
+                if (cached[i] == 0) {
                     continue;
                 }
                 entries_by_group[i] = groups[i].Index().EntriesByParent(pool);
@@ -345,7 +345,7 @@ public:
                     const std::optional<std::uint32_t> bound_group = pool.BoundGroup(lcm_block_id);
                     _assert(bound_group.has_value(), "occupied LCM parent has a bound group");
                     const std::uint32_t group_id = *bound_group;
-                    if (!cached[group_id]) {
+                    if (cached[group_id] == 0) {
                         continue;
                     }
                     const auto& parent_entry = entries_by_group[group_id][static_cast<std::size_t>(lcm_block_id)];
@@ -385,9 +385,11 @@ public:
                 const Parent parent = unread_.back();
                 unread_.pop_back();
                 const CacheGroup& group = groups_[parent.group_id];
+                const std::int32_t packing = pool_.Packing(parent.group_id);
                 std::vector<Candidate> children;
+                children.reserve(static_cast<std::size_t>(packing));
                 bool offered = true;
-                for (std::int32_t slot = 0; offered && slot < pool_.Packing(parent.group_id); ++slot) {
+                for (std::int32_t slot = 0; offered && slot < packing; ++slot) {
                     const CacheBlockLocation location{.lcm_block_id = parent.lcm_block_id, .slot_index = slot};
                     if (!pool_.IsOccupied(location)) {
                         continue;
@@ -405,9 +407,9 @@ public:
                 if (!offered) {
                     continue;
                 }
-                scanned_groups_[parent.group_id] = true;
+                scanned_groups_[parent.group_id] = 1;
                 scanned_candidates_ += children.size();
-                Sort(children);
+                Sort(children, sort_scratch_);
                 _assert(children.back().rank_epoch == parent.newest_access_epoch,
                         "a parent's newest child ranks at the parent's newest epoch");
                 read_.push_back(ReadParent{.parent = parent, .children = children_.size()});
@@ -428,8 +430,8 @@ public:
             read_.pop_back();
         }
 
-        std::size_t ScannedCandidates() const { return scanned_candidates_; }
-        bool ScannedGroup(std::size_t group_id) const { return scanned_groups_[group_id]; }
+        std::size_t ScannedCandidates() const noexcept { return scanned_candidates_; }
+        bool ScannedGroup(std::size_t group_id) const noexcept { return scanned_groups_[group_id] != 0; }
 
         // Suspends pinned entries discovered while scanning parents. Must be
         // called after any live EvictionCursor over `pool_` is gone.
@@ -479,7 +481,8 @@ public:
         std::vector<Parent> unread_;
         std::vector<ReadParent> read_;
         std::vector<std::vector<Candidate>> children_;
-        std::vector<bool> scanned_groups_;
+        std::vector<Candidate> sort_scratch_;
+        std::vector<std::uint8_t> scanned_groups_;
         std::size_t scanned_candidates_{0};
         std::vector<std::pair<std::uint32_t, CacheBlockLocation>> discovered_pins_;
     };

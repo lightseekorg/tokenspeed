@@ -44,7 +44,7 @@ public:
         _assert(block_granularity >= 0, "block_granularity must be non-negative");
     }
 
-    bool HasTokenSpan() const noexcept { return block_granularity_ > 0; }
+    constexpr bool HasTokenSpan() const noexcept { return block_granularity_ > 0; }
     std::int32_t BlockGranularity() const noexcept {
         _assert(block_granularity_ > 0, "a State group has no token span");
         return block_granularity_;

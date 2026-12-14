@@ -125,13 +125,18 @@ HostCache::HostAllocationBatch HostCache::AcquireHostBlocks(std::span<const std:
             }
             TierEvictionPlanner whole_planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
             if (whole_planner.FitWhole(block_demands)) {
-                accepted = unresolved;
+                accepted = std::move(unresolved);
                 whole_planner.Minimize(block_demands);
                 victims = whole_planner.TakeVictims();
                 const TierEvictionPlanner::Stats stats = whole_planner.GetStats();
                 batch.stats.group_scans = stats.group_scans;
                 batch.stats.block_candidates = stats.block_candidates;
                 batch.stats.parent_candidates = stats.parent_candidates;
+            } else if (const TierEvictionPlanner::Stats whole_stats = whole_planner.GetStats();
+                       unresolved.size() == 1 && whole_stats.group_scans > 0) {
+                batch.stats.group_scans = whole_stats.group_scans;
+                batch.stats.block_candidates = whole_stats.block_candidates;
+                batch.stats.parent_candidates = whole_stats.parent_candidates;
             } else {
                 // Partial placement: fall back to a fresh incremental planner
                 // so accepted rows and victims stay identical to row-by-row Fit.
@@ -150,8 +155,8 @@ HostCache::HostAllocationBatch HostCache::AcquireHostBlocks(std::span<const std:
                 row_planner.Minimize(block_demands);
                 victims = row_planner.TakeVictims();
                 const TierEvictionPlanner::Stats stats = row_planner.GetStats();
-                batch.stats.group_scans = stats.group_scans;
-                batch.stats.block_candidates = stats.block_candidates;
+                batch.stats.group_scans = std::max(whole_stats.group_scans, stats.group_scans);
+                batch.stats.block_candidates = std::max(whole_stats.block_candidates, stats.block_candidates);
                 batch.stats.parent_candidates = stats.parent_candidates;
             }
         }
