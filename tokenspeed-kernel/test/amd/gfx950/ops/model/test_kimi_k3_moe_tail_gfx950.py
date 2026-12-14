@@ -21,7 +21,8 @@
 """Verify Kimi-K3's fused MoE layer tail against the regular decode ops."""
 
 import dataclasses
-import socket
+import os
+import tempfile
 from contextlib import nullcontext
 from datetime import timedelta
 
@@ -684,14 +685,14 @@ def _check_split(
     dist.barrier()
 
 
-def _worker(rank: int, port: int, check, args: tuple) -> None:
+def _worker(rank: int, store_path: str, check, args: tuple) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     # Gloo exchanges the tail's buffer addresses; RCCL runs the reference's
     # all-reduces.
     dist.init_process_group(
         backend="gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{store_path}",
         rank=rank,
         world_size=SHAPE.tp_size,
         timeout=timedelta(seconds=180),
@@ -705,10 +706,13 @@ def _worker(rank: int, port: int, check, args: tuple) -> None:
 
 
 def _spawn(check, args: tuple) -> None:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, check, args), nprocs=SHAPE.tp_size, join=True)
+    # A file store, not a TCP port picked here and bound later by rank 0: in
+    # that gap another socket can take the port (EADDRINUSE late in the suite).
+    with tempfile.TemporaryDirectory() as d:
+        store_path = os.path.join(d, "store")
+        mp.spawn(
+            _worker, args=(store_path, check, args), nprocs=SHAPE.tp_size, join=True
+        )
 
 
 @pytest.mark.parametrize(
