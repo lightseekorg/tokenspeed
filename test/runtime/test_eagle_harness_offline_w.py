@@ -219,7 +219,7 @@ def test_build_scores_w0_and_makes_each_bucket_w0_from_its_first_win() -> None:
             e[1] = {"rounds": 100, "ms": w0_ms, "requests": 0, "al": {}}
         return e
 
-    # Buckets 0, 1 read interval 0, buckets 2, 3 interval 1. Width 8 wins
+    # Buckets 0, 1 read interval 0, buckets 2-4 interval 1. Width 8 wins
     # the drafting widths: 3.0 / 30 ms (31 ms in interval 1), so W=0 wins
     # below 10 ms (below 31 / 3 ms with its root verify 1 ms dearer).
     accept = {
@@ -232,9 +232,9 @@ def test_build_scores_w0_and_makes_each_bucket_w0_from_its_first_win() -> None:
     table, report = build_w_table(data, accept, **kw)
     # Every row wins interval 0: buckets 0 and 1 are W=0 from 8. bs8 loses
     # interval 1 (10.5 ms), bs64 wins it, but bs96 does not (10.4 ms):
-    # buckets 2 and 3 are W=0 from 128.
-    short = (0, 0, 8, 8)
-    assert table.rows == ((8, short), (64, short), (96, short), (128, (0,) * 4))
+    # buckets 2-4 are W=0 from 128.
+    short = (0, 0, 8, 8, 8)
+    assert table.rows == ((8, short), (64, short), (96, short), (128, (0,) * 5))
     assert table.w0_from == 8 and table.w0(96, 2047) and not table.w0(96, 2048)
     assert report[128][2][0] == (1.0, 9.0, round(1000 * 128 / 9.0, 1))
     accept[96] = logs(96, 8.9)
