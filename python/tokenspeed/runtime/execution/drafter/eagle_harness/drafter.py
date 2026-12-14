@@ -665,6 +665,7 @@ class EagleHarness(Eagle4):
         return 0 < self._w0_from <= graph_bs and query_width == 1
 
     @property
+    @override
     def root_verify_decodes(self) -> bool:
         """Whether W=0 rounds' one-row verifies decode the linear-attention
         state in place: the root is always accepted, so the plain decode step

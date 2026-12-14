@@ -1053,7 +1053,7 @@ class ModelExecutor:
             self.attn_backend.root_verify_decode_supported()
         )
         self.drafter.bind_tree(self.tree_spec)
-        if getattr(self.drafter, "root_verify_decodes", False):
+        if self.drafter.root_verify_decodes:
             self.attn_backend.set_root_verify_decode(True)
 
     def _compact_accepted_tree(
