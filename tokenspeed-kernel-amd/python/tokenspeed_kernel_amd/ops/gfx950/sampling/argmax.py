@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from typing import Any, NamedTuple
+
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
@@ -377,12 +379,21 @@ _SELECT_TIER_ROWS = (
 )
 
 
+class _ArgmaxLaunch(NamedTuple):
+    """One argmax launch: ``kernel[grid](*args, **kwargs)``."""
+
+    kernel: Any
+    grid: tuple[int, ...]
+    args: tuple[torch.Tensor, ...]
+    kwargs: dict[str, int]
+
+
 def _argmax_launch(
     logits: torch.Tensor,
     out: torch.Tensor,
     rows: int,
     scratch: tuple[torch.Tensor, ...],
-) -> tuple:
+) -> _ArgmaxLaunch:
     """Return the kernel, grid and launch arguments of ``rows`` rows.
 
     Args:
@@ -401,9 +412,8 @@ def _argmax_launch(
             programs of a row in it and restore the zeros.
 
     Returns:
-        ``(kernel, grid, args, kwargs)``: the Gluon kernel, its launch grid,
-        its tensor arguments and its keyword arguments. Launch it with
-        ``kernel[grid](*args, **kwargs)``.
+        The Gluon kernel, its launch grid, its tensor arguments and its
+        keyword arguments.
     """
     N = logits.shape[1]
     block, num_warps, use_split, fixed_split_count = _select_config(rows, N)
@@ -416,11 +426,11 @@ def _argmax_launch(
         num_warps=num_warps,
     )
     if fixed_split_count is not None:
-        return (
-            gluon_argmax_split_fixed_count_gfx950,
-            (rows, fixed_split_count),
-            (logits, *scratch, out),
-            dict(
+        return _ArgmaxLaunch(
+            kernel=gluon_argmax_split_fixed_count_gfx950,
+            grid=(rows, fixed_split_count),
+            args=(logits, *scratch, out),
+            kwargs=dict(
                 **common,
                 CHUNK_SIZE=triton.cdiv(N, fixed_split_count),
                 BLOCK=block,
@@ -430,22 +440,22 @@ def _argmax_launch(
         )
     if use_split:
         num_splits = triton.cdiv(N, block)
-        return (
-            gluon_argmax_split_fixed_block_gfx950,
-            (rows, num_splits),
-            (logits, *scratch, out),
-            dict(
+        return _ArgmaxLaunch(
+            kernel=gluon_argmax_split_fixed_block_gfx950,
+            grid=(rows, num_splits),
+            args=(logits, *scratch, out),
+            kwargs=dict(
                 **common,
                 NUM_SPLITS=num_splits,
                 BLOCK=block,
                 REDUCE_BLOCK=triton.next_power_of_2(num_splits),
             ),
         )
-    return (
-        gluon_argmax_gfx950,
-        (rows,),
-        (logits, out),
-        dict(**common, BLOCK=block),
+    return _ArgmaxLaunch(
+        kernel=gluon_argmax_gfx950,
+        grid=(rows,),
+        args=(logits, out),
+        kwargs=dict(**common, BLOCK=block),
     )
 
 
@@ -481,8 +491,10 @@ def _warm_argmax_variants(logits: torch.Tensor, out_stride: int) -> None:
                 out = torch.empty_strided(
                     (rows,), (stride,), dtype=dtype, device=logits.device
                 )
-                kernel, _, args, kwargs = _argmax_launch(logits, out, rows, scratch)
-                kernel.warmup(*args, **kwargs, grid=(1,))._init_handles()
+                launch = _argmax_launch(logits, out, rows, scratch)
+                launch.kernel.warmup(
+                    *launch.args, **launch.kwargs, grid=(1,)
+                )._init_handles()
 
 
 def launch_gluon_argmax_gfx950(
@@ -524,6 +536,6 @@ def launch_gluon_argmax_gfx950(
         _warm_argmax_variants(logits, out.stride(0))
     splits = _split_count(M, N)
     scratch = () if splits is None else _get_atomic_scratch(M, splits, logits.device)
-    kernel, grid, args, kwargs = _argmax_launch(logits, out, M, scratch)
-    kernel[grid](*args, **kwargs)
+    launch = _argmax_launch(logits, out, M, scratch)
+    launch.kernel[launch.grid](*launch.args, **launch.kwargs)
     return out

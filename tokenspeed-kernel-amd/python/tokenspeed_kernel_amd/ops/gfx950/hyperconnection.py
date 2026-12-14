@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
@@ -666,17 +667,28 @@ _DOWN_BLOCK_K = 1024
 _MAX_WIDE_SHALLOW_SPLITS = 8192
 
 
-def _down_config(rows: int, wide: int) -> tuple[int, int, int, int, int, int]:
+class _DownConfig(NamedTuple):
+    """A row bucket's largest row count and its down projection tiling."""
+
+    bucket_rows: int
+    block_m: int
+    block_n: int
+    block_k: int
+    warps_m: int
+    warps_n: int
+
+
+def _down_config(rows: int, wide: int) -> _DownConfig:
     """Return the bucket's largest row count and its down projection tiling."""
     if wide <= _MAX_WIDE_SHALLOW_SPLITS:
         if rows <= 128:
-            return 128, 16, 16, 512, 1, 1
+            return _DownConfig(128, 16, 16, 512, 1, 1)
         if rows <= 192:
-            return 192, 64, 16, _DOWN_BLOCK_K, 4, 1
-        return MAX_ROWS, 32, 16, _DOWN_BLOCK_K, 2, 1
+            return _DownConfig(192, 64, 16, _DOWN_BLOCK_K, 4, 1)
+        return _DownConfig(MAX_ROWS, 32, 16, _DOWN_BLOCK_K, 2, 1)
     if rows <= 32:
-        return 32, 16, 16, _DOWN_BLOCK_K, 1, 1
-    return MAX_ROWS, 64, 16, _DOWN_BLOCK_K, 4, 1
+        return _DownConfig(32, 16, 16, _DOWN_BLOCK_K, 1, 1)
+    return _DownConfig(MAX_ROWS, 64, 16, _DOWN_BLOCK_K, 4, 1)
 
 
 def _up_config(rows: int, lowrank: int) -> tuple[int, int, int]:
@@ -876,13 +888,19 @@ def launch_gluon_hyperconnection_mix_gfx950(
     )
     mixed = torch.empty((rows, hidden_size), dtype=dtype, device=device)
 
-    bucket_rows, block_m, block_n, block_k, warps_m, warps_n = _down_config(rows, wide)
-    split_k = wide // block_k
-    n_tiles = -(-projection_rows // block_n)
+    down = _down_config(rows, wide)
+    split_k = wide // down.block_k
+    n_tiles = -(-projection_rows // down.block_n)
     partial, counters = _workspace(
-        device, split_k, block_m, block_n, n_tiles, bucket_rows, workspace_region
+        device,
+        split_k,
+        down.block_m,
+        down.block_n,
+        n_tiles,
+        down.bucket_rows,
+        workspace_region,
     )
-    gluon_hyperconnection_mix_gfx950[(-(-rows // block_m) * n_tiles * split_k,)](
+    gluon_hyperconnection_mix_gfx950[(-(-rows // down.block_m) * n_tiles * split_k,)](
         normalized,
         projection_weight,
         activated,
@@ -898,14 +916,14 @@ def launch_gluon_hyperconnection_mix_gfx950(
         NP=projection_rows,
         LOWRANK=lowrank,
         N_TILES=n_tiles,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_K=block_k,
+        BLOCK_M=down.block_m,
+        BLOCK_N=down.block_n,
+        BLOCK_K=down.block_k,
         SPLIT_K=split_k,
-        WARPS_M=warps_m,
-        WARPS_N=warps_n,
+        WARPS_M=down.warps_m,
+        WARPS_N=down.warps_n,
         COUNTER_STRIDE=_COUNTER_STRIDE,
-        num_warps=warps_m * warps_n,
+        num_warps=down.warps_m * down.warps_n,
         **extern_compile_options(),
     )
 
