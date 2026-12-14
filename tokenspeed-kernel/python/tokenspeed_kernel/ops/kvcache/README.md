@@ -280,3 +280,18 @@ beginning of the page, up to the page size. For slots shaped `[pages, words]`,
 reserve contiguous uint8 tails of shape
 `[pages, max(0, page_bytes - 4 * (words - 1))]`. Only raw pages use them.
 This representation has no embedded pointers or device-specific addresses.
+
+### Moving Huffman pages
+
+`huffman_fields` gathers one cache group's byte fields by Device block ID.
+Its input descriptor lists each field's block-zero offset and stride in bytes
+in K then V order. The inverse operation scatters only the requested layers.
+A Device block holds the same number of codec pages as a Host block.
+
+`huffman_host` copies the used words of each slot and accesses a separate
+tail only for a raw page. Reads use the stream directory to fetch just
+the selected layers. Keep slot-relative offsets intact through decoding. Parent rows and tails can have trailing padding.
+The Host block ID is one-based and the tail index is zero-based. The pool
+owner validates and pins the mappings for the lifetime of the transfer.
+Do not read the marker as a completion flag. Wait for stream completion
+before consuming a slot or recycling its tail.

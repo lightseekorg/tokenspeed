@@ -1109,6 +1109,32 @@ Sort by length and then byte value to reconstruct the canonical codes.
 The offline tool and the incremental API use the same builder. These APIs do
 not change the serving path or enable compressed transfers.
 
+### Bounded Host KV transfers
+
+`HuffmanPool` in `runtime/cache/l2/huffman_pool.py` moves one prefix group
+between a shared Device arena and pinned Host slots. The group supplies one
+K/V pair per participating layer. The pool follows layout consumer order
+even when the physical order differs. Snapshots use their original layout.
+
+Choose `OnlineCalibration` or supply compatible `HuffmanTables` at construction.
+Online calibration samples exactly the first requested number of codec pages
+and copies the aggregate histogram to the CPU once. Earlier chunks use the
+raw format. The chunk that reaches the threshold uses the final codebook.
+An offline table skips sampling. Use the same field order and model for
+offline calibration as for serving.
+
+The transfer owner supplies validated block pairs and reserves a tail for
+each page that might overflow. Use one ordered stream per direction and
+fence source reuse, acknowledgements and tail recycling on completion.
+Each direction has independent scratch sized by the chunk limit. The
+transfer pool, codebooks and scratch use the memory saver's backed
+`cache_transfer` region. Reads transfer the first layer alone, then group adjacent layers to reduce
+launch overhead. A group signals its consumers after its last chunk. Any other fields for
+that consumer must also be ready before compute starts.
+
+This component does not provision Host capacity, manage tail leases or
+enable compression in the serving executor.
+
 ### Retraction image: two Host tiers, one executor, one ownership translation
 
 Retraction suspends a resident request instead of recomputing it: the

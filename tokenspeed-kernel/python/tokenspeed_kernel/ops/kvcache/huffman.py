@@ -113,3 +113,69 @@ def huffman_decode(
         first_layer=first_layer,
         layer_count=layer_count,
     )
+
+
+def huffman_fields(
+    pages: torch.Tensor,
+    arena: torch.Tensor,
+    fields: torch.Tensor,
+    pairs: torch.Tensor,
+    *,
+    first_layer: int,
+    layer_count: int,
+    gather: bool,
+) -> None:
+    """Gather from an arena or scatter packed pages to selected K/V layers.
+
+    Supply trusted int64 [2, layers, 2] byte offsets and strides and one
+    [device ID, Host ID] pair per block. Each block contains the same number
+    of consecutive pages. The arena and scratch must be disjoint.
+    """
+    from tokenspeed_kernel.ops.kvcache._triton import huffman_transfer  # noqa: F401
+
+    _select("huffman_fields", pages)(
+        pages,
+        arena,
+        fields,
+        pairs,
+        first_layer=first_layer,
+        layer_count=layer_count,
+        gather=gather,
+    )
+
+
+def huffman_host(
+    pages: torch.Tensor,
+    pairs: torch.Tensor,
+    tail_ids: torch.Tensor,
+    slots: torch.Tensor,
+    tails: torch.Tensor,
+    host_slots: torch.Tensor,
+    host_tails: torch.Tensor,
+    *,
+    write: bool,
+    first_layer: int,
+    layer_count: int,
+) -> None:
+    """Move used words and raw spills between GPU scratch and pinned Host rows.
+
+    Use pages for geometry. Write all layers or read only the selected range.
+    Host slots are [parent, block, page, word] and tails are [tail, byte].
+    Use trusted one-based Host block IDs in pairs[:, 1] and a zero-based
+    tail ID per raw page. Writes require distinct destinations. Keep both
+    pools and the ID tables alive until the stream completes.
+    """
+    from tokenspeed_kernel.ops.kvcache._triton import huffman_transfer  # noqa: F401
+
+    _select("huffman_host", pages)(
+        pages,
+        pairs,
+        tail_ids,
+        slots,
+        tails,
+        host_slots,
+        host_tails,
+        write=write,
+        first_layer=first_layer,
+        layer_count=layer_count,
+    )

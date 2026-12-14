@@ -212,3 +212,67 @@ def test_graph_replay_changes_spill_decision():
         assert torch.equal(dst, src)
         assert bool(slots[0, 0] == 0) == (value == 127)
         assert torch.all(counts[0, :, :, value] == (5 if value else 10))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_host_transfer_large_offsets():
+    from tokenspeed_kernel.ops.kvcache._triton.huffman_transfer import (
+        _fields,
+        _load,
+        _store,
+    )
+    from tokenspeed_kernel.ops.kvcache.huffman import huffman_fields, huffman_host
+
+    stride = 2**31 + 32
+    if torch.cuda.mem_get_info()[0] < stride + 2**30:
+        pytest.skip("requires a distant arena row")
+    arena = torch.empty(stride + 96, dtype=torch.uint8, device="cuda")
+    arena[stride:] = torch.arange(96, dtype=torch.uint8, device="cuda")
+    fields = torch.tensor([[[32, stride]], [[0, stride]]], device="cuda")
+    pairs = torch.tensor([[1, 2], [1, 1]], device="cuda")
+    pages = torch.empty((2, 2, 1, 1, 32), dtype=torch.uint8, device="cuda")
+    # Parent padding and shuffled tail reservations must remain independent.
+    heads = torch.full((2, 1, 1, 13), -7, dtype=torch.int32, pin_memory=True)
+    spills = torch.full((2, 38), 9, dtype=torch.uint8, pin_memory=True)
+    ids = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
+    slots = torch.full((2, 9), 37, device="cuda", dtype=torch.int32)
+    slots[0, 0] = 0
+    slots[1, :3] = torch.tensor([5, 3, 4], device="cuda")
+    tails = torch.full((2, 32), 11, dtype=torch.uint8, device="cuda")
+
+    def copy(n):
+        huffman_fields(
+            pages[:n],
+            arena,
+            fields,
+            pairs[:n],
+            first_layer=0,
+            layer_count=1,
+            gather=True,
+        )
+        for write in (True, False):
+            if not write:
+                slots[:n].zero_()
+                tails[:n].zero_()
+            huffman_host(
+                pages[:n],
+                pairs[:n],
+                ids[:n],
+                slots[:n],
+                tails[:n],
+                heads[..., :9],
+                spills[:, :32],
+                write=write,
+                first_layer=0,
+                layer_count=1,
+            )
+
+    copy(1)
+    with assert_no_triton_compile(_store, _load, _fields):
+        copy(2)
+    assert torch.equal(pages[1, 0].flatten(), arena[stride + 32 : stride + 64])
+    assert torch.equal(pages[0, 1].flatten(), arena[stride : stride + 32])
+    assert slots.tolist() == [[0] + [37] * 8, [5, 3, 4, 37, 37] + [0] * 4]
+    assert torch.all(tails[0] == 11) and torch.all(tails[1] == 0)
+    assert torch.all(heads[0, ..., 5:] == -7) and torch.all(heads[1, ..., 9:] == -7)
+    assert torch.all(spills[0] == 9) and torch.all(spills[1, 32:] == 9)
