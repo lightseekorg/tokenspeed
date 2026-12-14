@@ -77,6 +77,13 @@ const Node& NodeOf(const BoundaryTree& tree, const std::string& hash) {
     return *node;
 }
 
+// For literals: binding the result of NodeOf(tree, "x") to a reference would
+// otherwise pass a temporary std::string, which GCC 13's -Wdangling-reference
+// takes for the referent.
+const Node& NodeOf(const BoundaryTree& tree, const char* hash) {
+    return NodeOf(tree, std::string{hash});
+}
+
 std::vector<std::string> Children(const Node& node) {
     std::vector<std::string> hashes;
     for (const Node* child = node.first_child; child != nullptr; child = child->next_sibling) {

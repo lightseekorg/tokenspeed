@@ -28,6 +28,8 @@ from tokenspeed_kernel.ops.sampling.packed_verify import (
 )
 from tokenspeed_kernel.ops.sampling.triton import (
     dspark_block_candidate_tiles,
+    dspark_block_greedy_ascend,
+    dspark_block_greedy_ascend_supported,
     dspark_block_greedy_resolve,
     dspark_block_greedy_step,
 )
@@ -105,6 +107,8 @@ def sample_dspark_block_greedy(
     candidates: torch.Tensor,
     partials: torch.Tensor | None,
     output: torch.Tensor,
+    *,
+    mutate_logits: bool = False,
 ) -> torch.Tensor:
     """Apply the trained Markov correction and greedily sample a fixed block.
 
@@ -146,6 +150,24 @@ def sample_dspark_block_greedy(
         raise ValueError("DSpark greedy workspace does not cover the batch")
     if partials is not None and partials.shape != (capacity, tiles):
         raise ValueError("DSpark greedy workspace does not cover the batch")
+    if dspark_block_greedy_ascend_supported(
+        local_base_logits,
+        markov_head.embedding.weight,
+        projection.weight,
+        shard.num_org_elements,
+        tp_size,
+    ):
+        dspark_block_greedy_ascend(
+            local_base_logits,
+            bonus_token_ids,
+            markov_head.embedding.weight,
+            projection.weight,
+            shard.org_vocab_start_index,
+            shard.num_org_elements,
+            output,
+            mutate_logits=mutate_logits,
+        )
+        return output
     gathered_rows = rows
     sent = None
     if partials is not None and current_platform().is_cdna4:

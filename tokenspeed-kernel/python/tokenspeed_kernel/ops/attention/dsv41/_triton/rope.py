@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _CACHE_CAPABILITY,
@@ -38,7 +39,11 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _ue8m0_exponent,
     _ue8m0_word,
 )
-from tokenspeed_kernel.platform import CapabilityRequirement, pdl_enabled
+from tokenspeed_kernel.platform import (
+    CapabilityRequirement,
+    current_platform,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
@@ -440,6 +445,30 @@ def triton_dsv41_index_key_norm_rope_scatter(
     _integers(slots, (values.shape[0],), "slots")
     _same_device(values, (cache, slots))
     if values.shape[0]:
+        if (
+            values.device.type == "npu"
+            and current_platform().is_ascend_950
+            and has_optional_package("tilelang")
+            and has_optional_package("tile_kernels")
+            and values.stride(1) == 1
+            and cos_sin_cache.shape[1] == 64
+            and cache.stride(1) == 68
+            and cache.stride(2) == 1
+        ):
+            from tokenspeed_kernel_npu.ops.fp8_projection import (
+                ascend_dsv41_index_key_norm_rope_scatter_kernel,
+            )
+
+            flat_cache = cache.as_strided(
+                (cache.shape[0], 64 * 68), (cache.stride(0), 1)
+            )
+            kernel = ascend_dsv41_index_key_norm_rope_scatter_kernel(
+                float(eps),
+                "int64" if positions.dtype == torch.int64 else "int32",
+                "int64" if slots.dtype == torch.int64 else "int32",
+            )
+            kernel(values, weight, positions, cos_sin_cache, slots, flat_cache)
+            return
         enable_pdl = pdl_enabled()
         _index_key_norm_rope_scatter[(triton.cdiv(values.shape[0], 4),)](
             values,
@@ -771,6 +800,28 @@ def triton_dsv41_global_rope_scatter(
     ):
         raise ValueError("Global cache must not have broadcast writes")
     if values.shape[0]:
+        if (
+            values.device.type == "npu"
+            and current_platform().is_ascend_950
+            and has_optional_package("tilelang")
+            and has_optional_package("tile_kernels")
+            and values.stride(1) == 1
+            and cache.stride(1) == 288
+            and cache.stride(2) == 1
+        ):
+            from tokenspeed_kernel_npu.ops.fp8_projection import (
+                ascend_dsv41_global_rope_scatter_kernel,
+            )
+
+            flat_cache = cache.as_strided(
+                (cache.shape[0], 64 * 288), (cache.stride(0), 1)
+            )
+            kernel = ascend_dsv41_global_rope_scatter_kernel(
+                "int64" if positions.dtype == torch.int64 else "int32",
+                "int64" if slots.dtype == torch.int64 else "int32",
+            )
+            kernel(values, positions, cos_sin_cache, slots, flat_cache)
+            return
         enable_pdl = pdl_enabled()
         kernel_launcher(_global_rope_scatter, (values.shape[0],))(
             values,
