@@ -87,6 +87,18 @@ PrefixCacheEvictionConfig SchedulerConfig::ResolveEvictionConfig() const {
 
 void SchedulerConfig::Validate() const {
     const auto eviction = ResolveEvictionConfig();
+    if (host_tails) {
+        const auto& tails = *host_tails;
+        if (tails.group >= cache_groups.size() || tails.parts <= 0 || tails.capacity < tails.parts)
+            throw std::invalid_argument("Scheduler: invalid Host tail group or capacity");
+        // Remote writers and joint GDS placements do not carry tail reservations.
+        if (host_write_policy != HostWritePolicy::kWriteBack || HasDiskCache() || peer_config || shared_l2_config ||
+            eviction.policy == PrefixCacheEvictionConfig::Policy::kGds || cache_groups[tails.group].shard_count != 1 ||
+            cache_groups[tails.group].attn_kind != AttnKind::kFull)
+            throw std::invalid_argument("Scheduler: Host tails require local unsharded full KV with LRU write-back");
+        if (HasSnapshotPool() && snapshot_group_packing.empty())
+            throw std::invalid_argument("Scheduler: Host tails require explicit raw snapshot packing");
+    }
     if (evict_host_tail_checkpoints_first && host_write_policy != HostWritePolicy::kWriteBack) {
         throw std::invalid_argument("--kvstore-evict-tail-checkpoints-first requires write_back");
     }

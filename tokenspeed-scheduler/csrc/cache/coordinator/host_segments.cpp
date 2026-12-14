@@ -626,6 +626,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         next_row = segment.past_end_row;
     }
     _assert(next_row == group_ids.size(), "Host segments cover every row");
+    limitByTailCapacity(group_ids, buckets, segments);
     // The placed segments' rows by group and bucket, the demand the shadow
     // fits: every segment's to begin with.
     std::vector<BlockPlacementDemand> block_demands(store_.Groups().size());

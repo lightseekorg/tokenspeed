@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "cache/core/host_tail_pool.h"
 #include "cache/core/block_placement_demand.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/fixed_slot_resource.h"
@@ -144,8 +145,11 @@ public:
     };
     ReleaseCounts Released(std::uint32_t group_id) const noexcept { return placement(group_id).released; }
 
-    explicit BlockPool(std::int32_t num_lcm_blocks, std::vector<std::int32_t> slots_per_group)
-        : lcm_blocks_(checkedLcmBlockCount(num_lcm_blocks)), group_availability_(slots_per_group.size()) {
+    explicit BlockPool(std::int32_t num_lcm_blocks, std::vector<std::int32_t> slots_per_group,
+                       std::optional<HostTailConfig> tails = std::nullopt)
+        : tails_(tails ? std::make_shared<HostTailPool>(*tails, num_lcm_blocks, slots_per_group) : nullptr),
+          lcm_blocks_(checkedLcmBlockCount(num_lcm_blocks)),
+          group_availability_(slots_per_group.size()) {
         for (std::size_t group_id = 0; group_id < slots_per_group.size(); ++group_id) {
             const auto packing = slots_per_group[group_id];
             _assert(packing > 0, "slots_per_parent must be > 0");
@@ -168,6 +172,7 @@ public:
     BlockPool& operator=(const BlockPool&) = delete;
     ~BlockPool() noexcept { FatalCheck(NumOccupiedSlots() == 0, "BlockPool destroyed with live block references"); }
 
+    const std::shared_ptr<HostTailPool>& Tails() const { return tails_; }
     // Number of physical LCM blocks. Kernel page 0 is reserved separately.
     std::int32_t NumLcmBlocks() const noexcept { return static_cast<std::int32_t>(lcm_blocks_.size()); }
     std::int32_t NumEmptyLcmBlocks() const noexcept { return static_cast<std::int32_t>(free_parent_ids_.size()); }
@@ -372,6 +377,8 @@ public:
         const std::size_t slot = static_cast<std::size_t>(location.slot_index);
         FatalCheck(parent.SlotOccupied(slot) && parent.occupied_count > 0, "CacheBlock location is not occupied");
         FatalCheck(parent.bound_group.has_value(), "occupied LCM parent has no bound group");
+        if (tails_ && *parent.bound_group == tails_->Config().group)
+            tails_->Release(ResolveCacheBlockId(*parent.bound_group, location));
         GroupAvailability& group = placement(*parent.bound_group);
         removeAvailability(group, parent, location.lcm_block_id);
         parent.SetSlotOccupied(slot, false);
@@ -401,6 +408,7 @@ public:
     }
 
 private:
+    std::shared_ptr<HostTailPool> tails_;
     using ParentOrder = std::pair<std::int32_t, std::int32_t>;  // -occupancy, parent ID
     struct GroupAvailability {
         std::int32_t packing{0};
@@ -671,7 +679,9 @@ private:
             batch->PrepareForOccupy(location.lcm_block_id);
         }
         occupy(group_id, slots_per_parent, location, /*update_index=*/batch == nullptr);
-        return CacheBlockRef{*control};
+        CacheBlockRef block{*control};
+        if (tails_ && tails_->Config().group == group_id) tails_->Reserve(ResolveCacheBlockId(group_id, location));
+        return block;
     }
 
     // Out of line so the allocation stays out of the inlined acquire loops.

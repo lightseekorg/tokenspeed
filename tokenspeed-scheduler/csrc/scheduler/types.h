@@ -32,6 +32,7 @@
 #include "cache/tier/storage.h"
 #include <vector>
 
+#include "cache/core/host_tail_pool.h"
 #include "cache/core/cache_config.h"
 #include "utils.h"
 
@@ -99,6 +100,7 @@ struct SchedulerConfig {
     std::optional<std::int32_t> debug_force_retraction_max_per_request;
 
     std::vector<CacheGroupConfig> cache_groups{};
+    std::optional<HostTailConfig> host_tails;
     // Virtual children per compact Host parent for L2 and Disk.
     // Required when either Host pool exists; no capacity is reserved by group.
     std::vector<std::int32_t> host_group_packing{};

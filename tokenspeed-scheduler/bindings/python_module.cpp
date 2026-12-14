@@ -22,6 +22,7 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/pair.h>
@@ -186,6 +187,19 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_prop_ro("medium",
                      [medium_name](const tokenspeed::KvBlockRemovedEvent& event) { return medium_name(event.medium); });
 
+    using tokenspeed::HostTailPool;
+    nb::class_<HostTailPool::Write>(m, "HostTailWrite").def_ro("ids", &HostTailPool::Write::ids);
+    nb::class_<HostTailPool>(m, "HostTailPool")
+        .def_prop_ro("group", [](const HostTailPool& p) { return p.Config().group; })
+        .def_prop_ro("parts", [](const HostTailPool& p) { return p.Config().parts; })
+        .def_prop_ro("capacity", [](const HostTailPool& p) { return p.Config().capacity; })
+        .def_prop_ro("parents", &HostTailPool::Parents)
+        .def_prop_ro("packing", &HostTailPool::Packing)
+        .def_prop_ro("available", &HostTailPool::Available)
+        .def("begin_write", &HostTailPool::BeginWrite)
+        .def("report", &HostTailPool::Report)
+        .def("read_ids", &HostTailPool::ReadIds);
+
     auto scheduler_config = nb::class_<tokenspeed::SchedulerConfig>(m, "SchedulerConfig");
 
     nb::enum_<tokenspeed::Role>(scheduler_config, "Role")
@@ -299,6 +313,12 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("debug_force_retraction_max_per_request",
                 &tokenspeed::SchedulerConfig::debug_force_retraction_max_per_request)
         .def_rw("cache_groups", &tokenspeed::SchedulerConfig::cache_groups)
+        .def(
+            "set_host_tails",
+            [](tokenspeed::SchedulerConfig& config, std::uint32_t group, std::int32_t parts, std::int32_t capacity) {
+                config.host_tails = tokenspeed::HostTailConfig{group, parts, capacity};
+            },
+            nb::arg("group"), nb::arg("parts"), nb::arg("capacity"))
         .def_rw("host_group_packing", &tokenspeed::SchedulerConfig::host_group_packing)
         .def_rw("snapshot_group_packing", &tokenspeed::SchedulerConfig::snapshot_group_packing)
         .def_rw("disable_l2_cache", &tokenspeed::SchedulerConfig::disable_l2_cache)
@@ -1164,6 +1184,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def("host_pool_cached_blocks", &tokenspeed::Scheduler::HostPoolCachedBlocks)
         .def("host_pool_free_blocks", &tokenspeed::Scheduler::HostPoolFreeBlocks,
              "Empty Host L2 pool parents; a parent with any occupied slot counts as used.")
+        .def_prop_ro("host_tails", &tokenspeed::Scheduler::HostTails)
         .def("host_pool_total_blocks", &tokenspeed::Scheduler::HostPoolTotalBlocks,
              "Host L2 pool parents (0 without a Host pool).")
         .def("host_cache_stats", &tokenspeed::Scheduler::GetHostCacheStats,

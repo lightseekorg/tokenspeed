@@ -275,6 +275,29 @@ std::size_t HostCache::NumHostBoundariesThatFit(std::span<const std::uint32_t> g
     return planHostBoundaries(group_ids, buckets, boundaries, write_back_evictions_).num_placed;
 }
 
+// A Device source may be reused by the same plan. Guarantee fallback space
+// before selecting victims, without assuming that any current tail will land
+// compressed or that a particular victim will free its tail.
+void HostCache::limitByTailCapacity(std::span<const std::uint32_t>& group_ids, std::span<const std::int32_t>& buckets,
+                                    std::span<const HostSegmentRows>& segments) const {
+    const auto& tails = store_.HostPool()->Tails();
+    if (!tails) return;
+    std::size_t remaining = tails->Available() / tails->Config().parts;
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const auto& segment = segments[i];
+        for (std::size_t j = segment.first_row; j < segment.past_end_row; ++j) {
+            if (group_ids[j] != tails->Config().group) continue;
+            if (!remaining) {
+                group_ids = group_ids.first(segment.first_row);
+                buckets = buckets.first(segment.first_row);
+                segments = segments.first(i);
+                return;
+            }
+            --remaining;
+        }
+    }
+}
+
 HostCache::HostPlacementPlan HostCache::planHostBoundaries(std::span<const std::uint32_t> group_ids,
                                                            std::span<const std::int32_t> buckets,
                                                            std::span<const HostSegmentRows> boundaries,
@@ -288,6 +311,7 @@ HostCache::HostPlacementPlan HostCache::planHostBoundaries(std::span<const std::
         next_row = boundary.past_end_row;
     }
     _assert(next_row == group_ids.size(), "Host boundaries cover every row");
+    limitByTailCapacity(group_ids, buckets, boundaries);
     std::vector<BlockPlacementDemand> block_demands(store_.Groups().size());
     for (std::size_t i = 0; i < store_.Groups().size(); ++i)
         block_demands[i].blocks_by_bucket.resize(store_.Groups()[i].Allocator().ShardCount());
