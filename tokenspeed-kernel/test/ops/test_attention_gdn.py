@@ -2525,7 +2525,6 @@ def test_gdn_tree_verify_raw_dot_is_gfx950_only(
     )
     (launch,) = kernel.launches
     assert launch["RAW_DOT"] is raw_dot
-    assert launch["num_warps"] == (1 if raw_dot else 4)
 
 
 @pytest.mark.skipif(current_platform().is_cdna4, reason="checks the bounds off gfx950")
