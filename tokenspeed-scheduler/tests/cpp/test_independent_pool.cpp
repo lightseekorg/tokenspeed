@@ -496,7 +496,7 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
             coordinator.GroupPrefixIndex(kHostGroup)
                 .Register(pool, host_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{"host_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(i + 1), /*logical_block_index=*/i,
+                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, /*logical_block_index=*/i,
                           CacheBoundaryKind::kChunk, nullptr, nullptr);
         }
     }
@@ -509,7 +509,7 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
             coordinator.GroupPrefixIndex(kIndexGroup)
                 .Register(pool, gpu_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kIndexGroup, .content_hash = ContentHash{"gpu_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(50000 + i), /*logical_block_index=*/i,
+                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 50000, /*logical_block_index=*/i,
                           CacheBoundaryKind::kChunk, nullptr, nullptr);
         }
     }
@@ -614,7 +614,7 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
             coordinator.GroupPrefixIndex(kHostGroup)
                 .Register(pool, host_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{"h_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(100 + i), i, CacheBoundaryKind::kChunk, nullptr,
+                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 100, i, CacheBoundaryKind::kChunk, nullptr,
                           nullptr);
         }
     }
@@ -744,7 +744,7 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
             coordinator.GroupPrefixIndex(kHostGroup)
                 .Register(pool, host_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{"jh_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(i + 1), i, CacheBoundaryKind::kChunk, nullptr,
+                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, i, CacheBoundaryKind::kChunk, nullptr,
                           nullptr);
         }
     }
@@ -756,7 +756,7 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
             coordinator.GroupPrefixIndex(kIndexGroup)
                 .Register(pool, gpu_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kIndexGroup, .content_hash = ContentHash{"jg_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(50000 + i), i, CacheBoundaryKind::kChunk, nullptr,
+                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 50000, i, CacheBoundaryKind::kChunk, nullptr,
                           nullptr);
         }
     }
@@ -956,7 +956,7 @@ TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingA
                 return planAdmissionWith<Planner>(
                     coordinator.Store(), coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
                     coordinator.Prober().ProbePrefix(probed), demands, computed, copy_in_point, /*shapes=*/{},
-                    /*claimed=*/{}, /*evicts_segments=*/false, nullptr);
+                    /*planned_claim_locations=*/{}, /*evicts_segments=*/false, nullptr);
             };
             const auto expect_same_plan = [&](std::optional<std::int32_t> copy_in_point) {
                 const auto shortcut = plan.template operator()<CountingIndependentPlanner>(copy_in_point);
@@ -1225,7 +1225,7 @@ TEST(IndependentPoolTest, PrefillWatermarkEnforcesL1MappedHostActiveRatioAndDedu
     const Scheduler::PlanOptions no_watermark{.allow_prefill = true, .apply_prefill_watermark = false};
 
     // First, publish a 6-block prefix so two live requests can share it.
-    const std::vector<std::int32_t> shared_prefix = MakeAlignedTokens(6, /*page_size=*/2, /*start=*/1);
+    const std::vector<std::int32_t> shared_prefix = MakeAlignedTokens(6, /*granularity=*/2, /*start=*/1);
     scheduler.SubmitRequests({RequestSpec{.request_id = "seed", .tokens = shared_prefix, .max_new_tokens = 1}});
     ASSERT_FALSE(FindForwardBatch(scheduler.NextExecutionPlan(no_watermark))->request_ids.empty());
     scheduler.Advance(ExecutionEvent{}
@@ -1249,7 +1249,7 @@ TEST(IndependentPoolTest, PrefillWatermarkEnforcesL1MappedHostActiveRatioAndDedu
 
     // Waiting request sees prefill gate OPEN at 0.80 active ratio.
     scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "waiter", .tokens = MakeAlignedTokens(1, /*page_size=*/2, /*start=*/9000)}});
+        {RequestSpec{.request_id = "waiter", .tokens = MakeAlignedTokens(1, /*granularity=*/2, /*start=*/9000)}});
     EXPECT_TRUE(scheduler.ProbePrefillGate().wants_prefill);
 
     // Advance a and b with decode steps that allocate 2 more distinct Host blocks -> 10/10 = 1.0 > 0.9 watermark,
@@ -1393,7 +1393,7 @@ TEST(IndependentPoolTest, NoProgressAbortDetailIncludesL1MappedHostPoolSummary) 
     ASSERT_EQ(pinned.size(), 4u);
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*page_size=*/2, /*start=*/1)}});
+        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*granularity=*/2, /*start=*/1)}});
     std::optional<SchedulerAbort> abort;
     for (std::int64_t round = 0; round < Scheduler::kNoProgressAbortPlans + 2; ++round) {
         const auto plan = scheduler.NextExecutionPlan(options);
@@ -1425,7 +1425,7 @@ TEST(IndependentPoolTest, EffectiveOccupancyReflectsL1MappedHostBottleneck) {
     // Admit one 14-token prompt (7 blocks of 2 tokens => 7/10 = 70% of L1 mapped host pool).
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*page_size=*/2, /*start=*/1)}});
+        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*granularity=*/2, /*start=*/1)}});
     const auto plan = scheduler.NextExecutionPlan(options);
     const auto* batch = FindForwardBatch(plan);
     ASSERT_NE(batch, nullptr);
@@ -1517,7 +1517,7 @@ TEST(IndependentPoolTest, EffectiveAvailableAndAdmissionCurveReflectL1MappedHost
     // Admit one 14-token prompt (7 prompt + 1 decode reserve = 8/10 pinned L1 blocks -> 20% available).
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*page_size=*/2, /*start=*/1)}});
+        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*granularity=*/2, /*start=*/1)}});
     ASSERT_NE(FindForwardBatch(scheduler.NextExecutionPlan(options)), nullptr);
     EXPECT_GT(scheduler.AvailableLcmBlocks(), 80);
     EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 20);
@@ -1539,7 +1539,7 @@ TEST(IndependentPoolTest, LoneRequestRecoverySkipsGpuCompactionOnL1MappedHostOnl
     ASSERT_EQ(pinned.size(), 4u);
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*page_size=*/2, /*start=*/1)}});
+        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*granularity=*/2, /*start=*/1)}});
     (void)scheduler.NextExecutionPlan(options);
     EXPECT_EQ(scheduler.GetHostCacheStats().lone_compactions, 0u);
 }
@@ -1837,7 +1837,7 @@ TEST(IndependentPoolTest, AbortingRetractedRequestFreesPinnedInPlaceHostPages) {
 
     scheduler.SubmitRequests({RequestSpec{
         .request_id = "victim",
-        .tokens = MakeAlignedTokens(3, /*page_size=*/2, /*start=*/1),
+        .tokens = MakeAlignedTokens(3, /*granularity=*/2, /*start=*/1),
         .max_new_tokens = 4,
     }});
 
@@ -1911,17 +1911,17 @@ TEST(IndependentPoolTest, HostShortfallAbortsRetractedInPlaceRequestBeforeLiveDe
     scheduler.SubmitRequests({
         RequestSpec{
             .request_id = "r1",
-            .tokens = MakeAlignedTokens(2, /*page_size=*/2, /*start=*/1),
+            .tokens = MakeAlignedTokens(2, /*granularity=*/2, /*start=*/1),
             .max_new_tokens = 0,
         },
         RequestSpec{
             .request_id = "r2",
-            .tokens = MakeAlignedTokens(3, /*page_size=*/2, /*start=*/101),
+            .tokens = MakeAlignedTokens(3, /*granularity=*/2, /*start=*/101),
             .max_new_tokens = 0,
         },
         RequestSpec{
             .request_id = "r3",
-            .tokens = MakeAlignedTokens(4, /*page_size=*/2, /*start=*/201),
+            .tokens = MakeAlignedTokens(4, /*granularity=*/2, /*start=*/201),
             .max_new_tokens = 0,
         },
     });
