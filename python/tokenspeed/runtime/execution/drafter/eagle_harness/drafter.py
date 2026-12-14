@@ -542,17 +542,14 @@ class EagleHarness(Eagle4):
             else:
                 (logger.warning if caps.source == "env" else logger.info)(
                     "EAGLE-Harness: rounds verify the full window "
-                    "(_verify_full_only): no verify width table (%s)",
-                    caps.source,
+                    f"(_verify_full_only): no verify width table ({caps.source})"
                 )
                 caps = dataclasses.replace(caps, w_table=None)
         self._verify_caps = caps
         if caps.w_table is not None:
             logger.info(
-                "EAGLE-Harness verify width table (%s): step %d: %s",
-                caps.source,
-                caps.w_table.step,
-                caps.w_table.summary(),
+                f"EAGLE-Harness verify width table ({caps.source}): step "
+                f"{caps.w_table.step}: {caps.w_table.summary()}"
             )
         elif caps.source == "accept_stats":
             logger.info(
@@ -562,12 +559,11 @@ class EagleHarness(Eagle4):
             )
         elif caps.source == "none" and not full_only:
             logger.warning(
-                "EAGLE-Harness: no verify width table for this target (%s/%s "
-                "missing): tree rounds verify their full width. Build one with "
+                "EAGLE-Harness: no verify width table for this target "
+                f"({harness.data_path}/{run_dir_w_table(verify_num)} missing): "
+                "tree rounds verify their full width. Build one with "
                 "python -m tokenspeed.runtime.execution.drafter.eagle_harness."
-                "offline_w build (docs/configuration/speculative-decoding.md).",
-                harness.data_path,
-                run_dir_w_table(verify_num),
+                "offline_w build (docs/configuration/speculative-decoding.md)."
             )
         return DevicePolicy(
             cost_data,

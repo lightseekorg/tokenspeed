@@ -1659,11 +1659,10 @@ class ServerArgs:
                 # explicit --speculative-num-draft-tokens always wins).
                 window, limit = default_tree_verify_window(self)
                 self.speculative_num_draft_tokens = window
+                limited = f", limited: {limit}" if limit else ""
                 logger.info(
-                    "EAGLE-Harness tree: verify window %d "
-                    "(--speculative-num-draft-tokens default%s)",
-                    window,
-                    f", limited: {limit}" if limit else "",
+                    f"EAGLE-Harness tree: verify window {window} "
+                    f"(--speculative-num-draft-tokens default{limited})"
                 )
             if self.speculative_num_draft_tokens is None:
                 raise ValueError(
