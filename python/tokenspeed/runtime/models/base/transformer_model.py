@@ -192,9 +192,9 @@ class BaseTransformerModel(nn.Module):
                 hidden_states, residual, ctx, self.norm
             )
 
-            # Capture index num_layers + 1 (EAGLE3's id num_layers, DFLASH's
-            # last layer id) selects the final norm's output residual as an
-            # aux state, gathered across attn-TP as the in-loop captures are.
+            # Capture index num_layers + 1 (the last layer's output) selects the
+            # final norm's output residual as an aux state, gathered across
+            # attn-TP as the in-loop captures are.
             if (
                 aux_hidden_states is not None
                 and final_residual is not None

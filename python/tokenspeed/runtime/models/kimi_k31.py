@@ -60,6 +60,7 @@ from tokenspeed_kernel.ops.gemm import (
     mm,
     mv_rmsnorm,
     mv_rmsnorm_supported,
+    plan_dense_gemm,
 )
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
@@ -417,6 +418,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             alt_stream=alt_stream,
             qkv_parallel=qkv_parallel,
             output_parallel=output_parallel,
+            indexer_output_size=config.index_head_dim + config.index_n_heads,
         )
         self.index_topk = config.index_topk
         self.indexer_logits_dtype = {
@@ -454,7 +456,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         )
         # A decode round quantizes its index query in the index-K write's launch.
         self.index_k_write_quantizes_query = self.decode_topk_solution is not None
-        # A decode chain round's norms, q_b / wq_b projection and index-K write in one launch.
+        # Decode norms, q_b / wq_b projection and index-K write in one launch.
         self.decode_front = (
             _decode_front_kernel(
                 self.indexer,
@@ -477,8 +479,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         self.topk_iris_state: K3IrisState | None = None
         # [q_b_proj; indexer wq_b] stacked after load: one GEMM over q_norm.
         self.q_b_wq_b_weight: torch.Tensor | None = None
-        # [q_a | kv_a | gate | wk | weights_proj], once the decode chain packs it.
-        self.decode_projection: torch.Tensor | None = None
+        # [q_a | kv_a | gate | wk | weights_proj], sharded for projection TP.
+        self.qkv_gate_indexer_weight: torch.Tensor | None = None
+        self.qkv_gate_indexer_plan = None
         # The KVP group's query gather and every rank's K-major W_UK [ranks *
         # heads, kv_lora_rank, qk_nope_head_dim], once communication is prepared.
         self.query_gather: DcpQueryGather | None = None
@@ -608,11 +611,8 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
                 attnres_partial_args=attnres_partial_args,
                 projection_out=projection_out,
             )
-        if precomputed_qkv_a is None:
-            q_a, latent_cache, gate = self._project_qkv_gate_a(
-                hidden_states, ctx, comm_manager, block_scale, attnres_partial_args
-            )
-        else:
+        index_key_weights = None
+        if precomputed_qkv_a is not None:
             if block_scale is not None or attnres_partial_args is not None:
                 raise ValueError("precomputed QKV-a rows take the plain BF16 path")
             qkv = comm_manager.pre_attn_comm(precomputed_qkv_a, ctx)
@@ -625,6 +625,18 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
                 self.fused_qkv_a_proj_with_mqa.weight,
                 self._qkv_a_width,
             )
+        elif (
+            self.qkv_gate_indexer_weight is not None
+            and block_scale is None
+            and attnres_partial_args is None
+        ):
+            q_a, latent_cache, gate, index_key_weights = self._project_qkv_gate_indexer(
+                hidden_states, ctx, comm_manager
+            )
+        else:
+            q_a, latent_cache, gate = self._project_qkv_gate_a(
+                hidden_states, ctx, comm_manager, block_scale, attnres_partial_args
+            )
         attn_output, gate = self._attend(
             positions,
             hidden_states,
@@ -633,7 +645,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             gate,
             ctx,
             comm_manager,
-            index_key_weights=None,
+            index_key_weights=index_key_weights,
         )
         return self._gate_project_output(
             attn_output, gate, ctx, projection_out=projection_out
@@ -662,18 +674,11 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             ctx: The forward context.
             comm_manager: The layer's communication manager.
             projection: Computes the packed [q_a | kv_a | gate | wk |
-                weights_proj] projection (``pack_decode_projection``).
+                weights_proj] projection (``pack_input_projection``).
         """
         packed = comm_manager.pre_attn_comm(projection(hidden_states), ctx)
-        indexer = self.indexer
-        q_a, latent_cache, gate, index_key_weights = packed.split(
-            [
-                self.q_lora_rank,
-                self.kv_lora_rank + self.qk_rope_head_dim,
-                self._gate_width,
-                indexer.index_head_dim + indexer.index_n_heads,
-            ],
-            dim=-1,
+        q_a, latent_cache, gate, index_key_weights = self._split_qkv_gate_indexer(
+            packed
         )
         attn_output, gate = self._attend(
             positions,
@@ -687,11 +692,70 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         )
         return attn_output if gate is None else sigmoid_mul(attn_output, gate)
 
-    def decode_projection_parts(self) -> tuple[torch.Tensor, ...]:
-        """The weights stacked row-wise into the decode chain's input projection.
+    def _project_qkv_gate_indexer(
+        self,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        comm_manager: CommManager,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.qkv_parallel is None:
+            # Gather input rows first so each TP rank applies its own gate shard.
+            hidden_states = comm_manager.pre_attn_comm(hidden_states, ctx)
+            packed = mm(
+                hidden_states,
+                self.qkv_gate_indexer_weight,
+                plan=self.qkv_gate_indexer_plan,
+            )
+        else:
+            packed = self.fused_qkv_a_proj_with_mqa.forward_intermediate(
+                hidden_states, ctx=ctx
+            )
+        return self._split_qkv_gate_indexer(packed)
 
-        In output order: K3's [q_a | kv_a | gate], then the indexer's ``wk`` and
-        ``weights_proj``, which read the same attention input.
+    def _split_qkv_gate_indexer(
+        self, packed: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return packed.split(
+            [
+                self.q_lora_rank,
+                self.kv_lora_rank + self.qk_rope_head_dim,
+                self._gate_width,
+                self._indexer_output_size,
+            ],
+            dim=-1,
+        )
+
+    def prepare_indexer_projections(self) -> None:
+        """Pack the projections before capture and refresh sharded rows on reload."""
+        self.indexer.fuse_key_weight_projections()
+        self.fuse_query_projections()
+        parts = self.input_projection_parts()
+        if any(w.dtype != torch.bfloat16 for w in parts):
+            return
+        if self.qkv_parallel is None:
+            packed = self.pack_input_projection()
+            if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
+                self.qkv_gate_indexer_plan = plan_dense_gemm(
+                    mode="mm",
+                    input_size=packed.shape[1],
+                    output_size=packed.shape[0],
+                    dtype=packed.dtype,
+                    batch_size=None,
+                    batch_invariant=True,
+                )
+        else:
+            projection = self.fused_qkv_a_proj_with_mqa
+            offset = projection.qkv_gate_rows
+            for weight in parts[1:]:
+                projection.weight_loader(projection.weight, weight, begin_size=offset)
+                offset += weight.shape[0]
+            self.qkv_gate_indexer_weight = projection.weight.data
+
+    def input_projection_parts(self) -> tuple[torch.Tensor, ...]:
+        """The weights stacked row-wise into the attention input projection.
+
+        The indexer's ``wk`` and ``weights_proj`` follow K3's [q_a | kv_a | gate]
+        and read the same attention input.
         """
         indexer = self.indexer
         return (
@@ -700,22 +764,22 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             indexer.weights_proj.weight,
         )
 
-    def pack_decode_projection(self) -> torch.Tensor:
-        """The decode chain's input projection weight, packed on the first call.
+    def pack_input_projection(self) -> torch.Tensor:
+        """The unsharded attention input projection weight, packed on the first call.
 
-        It stacks ``decode_projection_parts`` into one ``[rows, hidden]`` tensor.
+        It stacks ``input_projection_parts`` into one ``[rows, hidden]`` tensor.
         The parameters (and the indexer's stacked ``[wk; weights_proj]``)
         become views of its rows, so the values, the steady-state memory and
         every other path's GEMM operands stay as loaded, and in-place weight
         loads keep it current. Call it before graph capture and before
         anything records the weights' addresses.
         """
-        if self.decode_projection is not None:
-            return self.decode_projection
-        parts = self.decode_projection_parts()
+        if self.qkv_gate_indexer_weight is not None:
+            return self.qkv_gate_indexer_weight
+        parts = self.input_projection_parts()
         if len({part.dtype for part in parts}) != 1:
             raise ValueError(
-                "the decode projection packs one dtype, got "
+                "the QKV, gate and indexer projection packs one dtype, got "
                 f"{[part.dtype for part in parts]}"
             )
         packed = torch.cat([part.data for part in parts])
@@ -727,7 +791,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         indexer = self.indexer
         if indexer.wk_weights_proj_weight is not None:
             indexer.wk_weights_proj_weight = packed[parts[0].shape[0] :]
-        self.decode_projection = packed
+        self.qkv_gate_indexer_weight = packed
         return packed
 
     def decode_weights(self) -> tuple[torch.Tensor, ...]:
@@ -735,7 +799,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
 
         The packed [q_a | kv_a | gate] projection, q_b with the index query
         projection, the index key and head-weight projections (inside the first
-        once the decode chain has packed them), the absorbed key and value
+        once packed), the absorbed key and value
         projections (once derived) and the o-projection.
         """
         indexer = self.indexer
@@ -747,8 +811,8 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             keys = (indexer.wk.weight, indexer.weights_proj.weight)
         absorbed = tuple(w for w in (self.w_kc, self.w_vc) if w is not None)
         projection = self.fused_qkv_a_proj_with_mqa.weight
-        if self.decode_projection is not None:
-            projection, keys = self.decode_projection, ()
+        if self.qkv_gate_indexer_weight is not None:
+            projection, keys = self.qkv_gate_indexer_weight, ()
         return (projection, *queries, *keys, *absorbed, self.o_proj.weight)
 
     def _attend(
@@ -869,9 +933,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
     ) -> bool:
         """Whether this round runs the fused decode front (``_decode_front``).
 
-        A decode round of the decode chain (keys and head weights projected
-        with the a-projection) qualifies where the front was selected, the
-        layer computes its own top-k, the stacked [q_b; wq_b] weight exists,
+        A decode round with packed keys and head weights qualifies when
+        the front was selected, the layer computes its own top-k,
+        the stacked [q_b; wq_b] weight exists,
         the round's index-K write quantizes its query, the front addresses
         the rows, there are at most ``_DECODE_FRONT_MAX_ROWS`` of them, and no
         breakable capture records the round (its eager break would replay the
@@ -1202,8 +1266,8 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
         """Fuse the indexer projections and, after a weight update, refresh
         the KVP group's W_UK, packed q_b and W_UV replicas in place, which
         captured graphs read. Collective over the KVP group once bound."""
-        self._fuse_indexer_projections()
         for attention in self._dsa_attentions():
+            attention.prepare_indexer_projections()
             if attention.query_gather is not None:
                 attention.prepare_query_gather(
                     attention.query_gather, self._query_gather_group
@@ -1262,14 +1326,6 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
         ]
         self._query_gather_group = group
         return any(bound)
-
-    def _fuse_indexer_projections(self) -> None:
-        if self.language_model is None:
-            return
-        for layer in self.language_model.model.layers:
-            if isinstance(layer.self_attn, KimiK31SparseMLAAttention):
-                layer.self_attn.indexer.fuse_key_weight_projections()
-                layer.self_attn.fuse_query_projections()
 
 
 EntryClass = [KimiK31ForConditionalGeneration]

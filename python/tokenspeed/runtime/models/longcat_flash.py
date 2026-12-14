@@ -76,6 +76,9 @@ from tokenspeed.runtime.models.base import BaseCausalLM as _BaseCausalLM
 from tokenspeed.runtime.models.base.decoder_layer import (
     capture_layer_input as _capture_layer_input,
 )
+from tokenspeed.runtime.models.base.transformer_model import (
+    notify_target_capture as _notify_target_capture,
+)
 from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3AttentionMLA as _DeepseekV3AttentionMLA,
 )
@@ -910,7 +913,9 @@ class _RuntimeLongcatModel(nn.Module):
             ]
         )
         self.norm = _RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.layers_to_capture: set[int] = set()
+        self.layers_to_capture: list[int] = []
+        # DFLASH: each capture's positional tap index; set_dflash_layers_to_capture().
+        self._dflash_capture_idx_map: dict[int, int] = {}
 
     def forward(
         self,
@@ -939,6 +944,13 @@ class _RuntimeLongcatModel(nn.Module):
                 residual,
                 aux_hidden_states=aux_hidden_states if capture else None,
             )
+            if capture and ctx.target_capture_sink is not None:
+                _notify_target_capture(
+                    ctx.target_capture_sink,
+                    self._dflash_capture_idx_map,
+                    layer_id,
+                    aux_hidden_states,
+                )
 
         if not ctx.forward_mode.is_idle() and layer is not None:
             hidden_states, _ = layer.final_norm_comm.final_norm(
@@ -996,14 +1008,17 @@ class LongcatFlashForCausalLM(_BaseCausalLM):
                 return layer.mlp.expert_placement
         return None
 
-    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None):
-        self.require_aux_capture()
-        self.capture_aux_hidden_states = True
-        if layer_ids is None:
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = {2, num_layers // 2, num_layers - 3}
-        else:
-            self.model.layers_to_capture = {val + 1 for val in layer_ids}
+    def _capture_indices(self, draft: str, layer_ids: list[int]) -> list[int]:
+        # The loop taps layer inputs only; the final norm's residual is never captured.
+        num_layers = len(self.model.layers)
+        invalid = [val for val in layer_ids if val + 1 >= num_layers]
+        if invalid:
+            raise ValueError(
+                f"LongCat taps layer i + 1's input for {draft} target layer i "
+                f"and not the final norm; got ids {invalid} for {num_layers} "
+                "target layers."
+            )
+        return super()._capture_indices(draft, layer_ids)
 
     def get_param(self, params_dict, name):
         if name in params_dict:
