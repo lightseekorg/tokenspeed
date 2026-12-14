@@ -3273,9 +3273,10 @@ before serving. Pipeline-parallel execution commits immediately.
 KDA and GDN speculative verify default to 16 records on supported
 configurations. GDN ordinary decode (a one-token window) retains history only
 when `--linear-attn-history-capacity` is set. The option sets the capacity
-and selects retained history when both GDN options are given. Each execution slot owns its accepted count, FP32 records, and
-pre-convolution ring. These survive reordering and rounds where the request
-is absent. A fresh owner starts with an empty slot.
+and selects retained history when both GDN options are given. Each execution
+slot owns its accepted count, FP32 records, and pre-convolution ring. These
+survive reordering and rounds where the request is absent. A fresh owner
+starts with an empty slot.
 
 One cross-layer launch prepares the live rows before eager or graph decode.
 It folds accepted records when the next full window would exceed capacity. A
