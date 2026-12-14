@@ -68,6 +68,41 @@ repo root:
 python -m pytest tokenspeed-kernel/test/nvidia/ops/test_dsa_flashinfer_prims.py
 ```
 
+## FlashInfer batch-invariant sparse MLA decode
+
+`flashinfer_batch_invariant_dsa_decode` (solution `flashinfer_batch_invariant`)
+runs a KVP decode's sparse core through FlashInfer's public batch-invariant
+sparse MLA plan API, `flashinfer.batch_invariant.mla.plan(...).run`, from the
+pinned FlashInfer 0.7.7. It registers on SM107 only, at `SPECIALIZED + 2`, for
+`dsa_decode` calls that return an LSE with at least 96 query heads
+(`num_heads_min`; the DSA backend's probes pass the KVP group's gathered
+heads), 2048-slot lists, page size 64, latent dimension 512 with a 64-channel
+rope tail, and 1–8 query tokens. Query and cache are BF16 or FP8 of one dtype.
+A core-only microbench found it slower than trtllm-gen at fewer heads, without
+an LSE, and on shorter lists, so those decodes keep their selection.
+
+One launch per call writes the BF16 output and the natural-log LSE. It takes
+the query's heads as they are, so a 96-head KVP decode query is not padded to
+128 heads; the padded-query probe (see FlashInfer sparse query head counts)
+names only the trtllm-gen cores. Rows without selected slots get an LSE of
+−inf. A supplied `out` must be BF16 on the query device: the leaf runs the
+plan without FlashInfer's own validation. A row's output does not depend on
+the other rows of the call, but it is not bitwise equal to trtllm-gen's.
+
+The plan API takes no caller-owned buffers. One plan per device, head count,
+query dtype, and rope width allocates each row count's list, length, and LSE
+scratch on that count's first call and keeps them. The leaf builds the plan
+and makes each first call inside `persistent_workspace_region()`, so these
+buffers are released and restored with the runtime's persistent state; it
+then repeats the call and raises if FlashInfer allocated again. A plan or row
+count first met under CUDA graph capture raises: warm every captured row count
+before capture, as the runtime's warmup does.
+
+```bash
+python -m pytest tokenspeed-kernel/test/nvidia/ops/test_dsa_batch_invariant_decode.py \
+    tokenspeed-kernel/test/nvidia/thirdparty/test_flashinfer_batch_invariant_mla.py
+```
+
 ## Speculative verify width
 
 On NVIDIA the FP8 index-K decode path supports one through eight query rows
