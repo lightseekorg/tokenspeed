@@ -1951,8 +1951,9 @@ def probe_arena_floor(
 
 def _all_independent_host_groups(contract) -> bool:
     """True when every cache group in the arena lives in an independent Host pool."""
+    independent = getattr(contract, "independent_group_ids", ())
     return bool(contract.group_specs) and all(
-        spec.group_id in contract.independent_group_ids for spec in contract.group_specs
+        spec.group_id in independent for spec in contract.group_specs
     )
 
 

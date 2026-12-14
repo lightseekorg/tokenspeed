@@ -2349,8 +2349,7 @@ TEST(IndependentPoolTest, ReadmissionHostShortfallAbortsMidPrefillBeforeNewerStr
         scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "d1", .tokens = {10}}));
     }
     // Plan 2: admit p1 chunk 1 (3 of 5 tokens -> 2 GPU + 2 Host with partial tail; total 4/4 GPU, 4/6 Host).
-    scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "p1", .tokens = {21, 22, 23, 24, 25}, .max_new_tokens = 0}});
+    scheduler.SubmitRequests({RequestSpec{.request_id = "p1", .tokens = {21, 22, 23, 24, 25}, .max_new_tokens = 0}});
     {
         const auto plan = scheduler.NextExecutionPlan(prefill_options);
         const auto* batch = FindForwardBatch(plan);
@@ -2680,7 +2679,8 @@ TEST(IndependentPoolTest, RetractedHostShortfallPrefersVictimThatReleasesHostPag
         pending_stores.insert(pending_stores.end(), store->op_ids.begin(), store->op_ids.end());
     }
 
-    // 2. Run r_shared ({101,102,103} + decode 300 -> 4 computed tokens = 2 exact full pages), then force-retract (epoch 1).
+    // 2. Run r_shared ({101,102,103} + decode 300 -> 4 computed tokens = 2 exact full pages), then force-retract
+    // (epoch 1).
     scheduler.SubmitRequests({RequestSpec{.request_id = "r_shared", .tokens = {101, 102, 103}, .max_new_tokens = 0}});
     {
         const auto plan = scheduler.NextExecutionPlan(prefill_options);
@@ -2836,7 +2836,8 @@ TEST(IndependentPoolTest, RetractedHostShortfallBreaksMutualSharingTieWithoutDea
     }
 
     // 2. Run r2 with identical tokens ({1,2,3} + decode 200); on retraction its published full pages canonicalize
-    // onto r1's exact 2 Host blocks so both r1 and r2 mutually share 100% of their retained Host blocks (0 releasable each).
+    // onto r1's exact 2 Host blocks so both r1 and r2 mutually share 100% of their retained Host blocks (0 releasable
+    // each).
     scheduler.SubmitRequests({RequestSpec{.request_id = "r2", .tokens = {1, 2, 3}, .max_new_tokens = 0}});
     {
         const auto plan = scheduler.NextExecutionPlan(prefill_options);
@@ -2978,7 +2979,8 @@ TEST(IndependentPoolTest, MixedModeDecodeProgressesWhenNewPromptsSealedByRetract
         scheduler.Advance(ExecutionEvent{}.With(cache::SnapshotDone{.op_id = op_id}));
     }
     ASSERT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
-    scheduler.SubmitRequests({RequestSpec{.request_id = "r_wait", .tokens = {21, 22, 23, 24, 25}, .max_new_tokens = 0}});
+    scheduler.SubmitRequests(
+        {RequestSpec{.request_id = "r_wait", .tokens = {21, 22, 23, 24, 25}, .max_new_tokens = 0}});
 
     // 3. r1's restore fails (host_avail == 0) and seals new_prompts_sealed, while r_wait is Submitted.
     // Mixed mode must NOT reserve MinPrefillChunkTokens for sealed r_wait: r2 must decode immediately.

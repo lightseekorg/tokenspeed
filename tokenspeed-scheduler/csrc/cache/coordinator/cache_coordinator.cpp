@@ -1111,8 +1111,7 @@ std::int32_t CacheCoordinator::EstimateReleasableL1MappedHostBlocks(const Retrac
     if (!pool.HasL1MappedHostGroups()) {
         return 0;
     }
-    _assert(image.tables.size() == store_.Groups().size(),
-            "release estimate requires one image table per cache group");
+    _assert(image.tables.size() == store_.Groups().size(), "release estimate requires one image table per cache group");
 
     std::int32_t releasable = 0;
     for (std::uint32_t group_id = 0; group_id < image.tables.size(); ++group_id) {
