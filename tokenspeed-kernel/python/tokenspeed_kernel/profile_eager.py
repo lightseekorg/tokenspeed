@@ -25,15 +25,21 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sqlite3
 from collections import defaultdict
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from tokenspeed_kernel.profile_costs import _eager_host_control_input
+from tokenspeed_kernel.profile_costs import _eager_host_control_input, launch_signature
 from tokenspeed_kernel.profile_native_activity import (
-    activity_resource_columns,
-    decode_activity_resources,
+    GPU_TABLES,
+    activity_projection,
+    engine_evidence,
+    integer,
+    iter_gpu_activities,
+    open_trace,
+    scope_coverage,
+    scope_records,
+    step_identity,
 )
 from tokenspeed_kernel.profile_nvtx import PROFILE_METADATA_COPY_LABEL
 
@@ -46,13 +52,6 @@ STEP_FIELDS = (
     "request_pool_indices",
 )
 
-GPU_TABLES = {
-    "CUPTI_ACTIVITY_KIND_KERNEL": "kernel",
-    "CUPTI_ACTIVITY_KIND_MEMCPY": "memcpy",
-    "CUPTI_ACTIVITY_KIND_MEMSET": "memset",
-    "CUPTI_ACTIVITY_KIND_MEM_DECOMPRESS": "mem_decompress",
-}
-
 STEP_SUPPORT_OPS = {"sampling.broadcast_verify", "sampling.apply_stop_conditions"}
 CUPTI_MEMCPY_DTOH = 2
 
@@ -61,8 +60,7 @@ def merge_forward_binding(row: dict, binding: dict) -> None:
     """Resolve a late ForwardId while preserving the ready step's identity."""
     forward_id = binding.get("forward_id")
     if (
-        type(forward_id) is not int
-        or forward_id < 0
+        not integer(forward_id)
         or row.get("forward_id") not in (None, forward_id)
         or any(
             row.get(key) != binding.get(key)
@@ -92,8 +90,7 @@ def read_eager_sidecar(row: dict, *, config_sha256: str) -> dict:
                 "unavailable_reason",
             )
         )
-        or type(row.get("serving_step")) is not int
-        or row["serving_step"] < 0
+        or not integer(row.get("serving_step"))
         or type(row.get("rank")) is not int
         or row["step_id"] != f"{row['run_id']}:r{row['rank']}:s{row['serving_step']}"
         or not isinstance(row.get("request_ids"), list)
@@ -101,13 +98,8 @@ def read_eager_sidecar(row: dict, *, config_sha256: str) -> dict:
         or any(not isinstance(rid, str) or not rid for rid in row["request_ids"])
         or not isinstance(row.get("request_pool_indices"), list)
         or len(row["request_ids"]) != len(row["request_pool_indices"])
-        or any(
-            type(index) is not int or index < 0 for index in row["request_pool_indices"]
-        )
-        or (
-            row.get("forward_id") is not None
-            and (type(row["forward_id"]) is not int or row["forward_id"] < 0)
-        )
+        or not all(map(integer, row["request_pool_indices"]))
+        or (row.get("forward_id") is not None and not integer(row["forward_id"]))
         or not isinstance(config_sha256, str)
         or re.fullmatch(r"[0-9a-f]{64}", config_sha256) is None
     ):
@@ -135,11 +127,9 @@ def read_eager_sidecar(row: dict, *, config_sha256: str) -> dict:
         or identity.get("forward_id") not in (None, row.get("forward_id"))
         or analysis.get("timing_kind") != "pending_nsight"
         or analysis.get("nvtx_payload_type") != "int64"
-        or type(analysis.get("process_id")) is not int
-        or analysis["process_id"] <= 0
+        or not integer(analysis.get("process_id"), minimum=1)
         or analysis["process_id"] != row.get("process_id")
-        or type(analysis.get("thread_id")) is not int
-        or analysis["thread_id"] <= 0
+        or not integer(analysis.get("thread_id"), minimum=1)
         or not scopes
         or len(scopes) != len(records)
         or {scope["trace_label"] for scope in scopes}
@@ -159,8 +149,7 @@ def read_eager_sidecar(row: dict, *, config_sha256: str) -> dict:
         or type(scope.get("nvtx_id")) is not int
         or not 0 <= scope["nvtx_id"] < 1 << 63
         or scope.get("trace_label") != f"profiler.metadata_copy/{scope['nvtx_id']}"
-        or type(scope.get("bytes")) is not int
-        or scope["bytes"] < 1
+        or not integer(scope.get("bytes"), minimum=1)
         for scope in observer_scopes
     ):
         raise ValueError("Invalid eager integer metadata copy scopes")
@@ -181,7 +170,6 @@ def _activity_rows(db, ranges, global_tid):
     start = min(item["cpu_start_ns"] for item in ranges)
     end = max(item["cpu_end_ns"] for item in ranges)
     launches = {}
-    db.execute("CREATE TEMP TABLE eager_correlations(id INTEGER PRIMARY KEY)")
     for row in db.execute(
         """
         SELECT r.correlationId, r.start, r.end, s.value AS name, r.rowid AS runtime_rowid
@@ -192,96 +180,48 @@ def _activity_rows(db, ranges, global_tid):
         (global_tid, start, end),
     ):
         launches.setdefault(row["correlationId"], []).append(tuple(row)[1:])
-    db.executemany(
-        "INSERT INTO eager_correlations VALUES (?)", ((k,) for k in launches)
-    )
     process_key = global_tid >> 24
     activities = []
-    strings = dict(db.execute("SELECT id,value FROM StringIds"))
-    for table, kind in GPU_TABLES.items():
-        columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
-        if not columns:
-            continue
-        required = {"start", "end", "globalPid", "correlationId"}
-        if not required <= columns:
-            raise ValueError(f"Eager GPU projection table lacks fields: {table}")
-        resources = activity_resource_columns(table)
-        extra = ",".join(
-            f"a.{name}" if name in columns else f"NULL AS {name}"
-            for name in ("graphNodeId", *resources)
-        )
-        for item in db.execute(
-            f"""
-            SELECT a.rowid AS source_rowid, a.start, a.end, a.correlationId, {extra}
-            FROM {table} a JOIN eager_correlations c ON a.correlationId=c.id
-            WHERE a.globalPid=?
-            """,
-            (process_key << 24,),
+    for _, correlation, node, item in iter_gpu_activities(
+        db, launches, process_key=process_key
+    ):
+        entries = launches[correlation]
+        if len(entries) != 1:
+            raise ValueError("Ambiguous eager runtime correlation")
+        cpu_start, cpu_end, name, runtime_rowid = entries[0]
+        if (
+            type(item["start"]) is not int
+            or type(item["end"]) is not int
+            or item["end"] <= item["start"]
+            or node not in (None, 0)
+            or not isinstance(name, str)
+            or name.startswith("cudaGraphLaunch")
         ):
-            correlation = item["correlationId"]
-            entries = launches[correlation]
-            if len(entries) != 1:
-                raise ValueError("Ambiguous eager runtime correlation")
-            cpu_start, cpu_end, name, runtime_rowid = entries[0]
-            if (
-                type(item["start"]) is not int
-                or type(item["end"]) is not int
-                or item["end"] <= item["start"]
-                or item["graphNodeId"] not in (None, 0)
-                or not isinstance(name, str)
-                or name.startswith("cudaGraphLaunch")
-            ):
-                raise ValueError("Invalid or graph-owned eager GPU activity")
-            kernel, memory = decode_activity_resources(
-                table, resources, (item[key] for key in resources), strings
-            )
-            resource = kernel if kernel is not None else memory
-            activities.append(
-                dict(
-                    start=item["start"],
-                    end=item["end"],
-                    correlationId=correlation,
-                    source_rowid=item["source_rowid"],
-                    table=table,
-                    kind=kind,
-                    process_key=process_key,
-                    process_id=(global_tid >> 24) & 0xFFFFFF,
-                    thread_id=global_tid & 0xFFFFFF,
-                    runtime_rowid=runtime_rowid,
-                    runtime_api=name,
-                    cpu_start=cpu_start,
-                    cpu_end=cpu_end,
-                    deviceId=resource["device_id"],
-                    contextId=resource["context_id"],
-                    streamId=resource["stream_id"],
-                    kernel=kernel,
-                    memory=memory,
-                )
-            )
+            raise ValueError("Invalid or graph-owned eager GPU activity")
+        resource = item["kernel"] or item["memory"]
+        item.update(
+            correlationId=correlation,
+            kind=GPU_TABLES[item["table"]],
+            process_key=process_key,
+            process_id=(global_tid >> 24) & 0xFFFFFF,
+            thread_id=global_tid & 0xFFFFFF,
+            runtime_rowid=runtime_rowid,
+            runtime_api=name,
+            cpu_start=cpu_start,
+            cpu_end=cpu_end,
+            deviceId=resource["device_id"],
+            contextId=resource["context_id"],
+            streamId=resource["stream_id"],
+        )
+        activities.append(item)
     return activities
 
 
-def _engine_context(
-    row,
-    scope,
-    op,
-    selected,
-    owners,
-    *,
-    expected_uuid,
-    device_uuids,
-    selected_hardware,
-    loaded_library_manifest,
-    config_sha256,
-    source_report_sha256,
-):
+def _engine_context(common, scope, op, selected, owners, expected_uuid):
     scope_id = scope["scope_id"]
-    owned = [
-        item
-        for item in selected
-        if owners[(item["table"], item["source_rowid"])] == scope_id
-    ]
-    capture = row["eager_step_identity"]
+    owned = [item for item in selected if owners[_activity_key(item)] == scope_id]
+    capture = common["eager_step_identity"]
+    config_sha256 = common["profile_config_sha256"]
     devices = {item["deviceId"] for item in owned}
     contexts = {item["contextId"] for item in owned}
     tensor_devices = {
@@ -292,12 +232,7 @@ def _engine_context(
             op["implementation"],
             op["scalar_args"].get("profile_source_sha256"),
             name,
-            device=tensor["device"],
-            dtype=tensor["dtype"],
-            shape=tensor["shape"],
-            stride=tensor["stride"],
-            storage_offset=tensor.get("storage_offset"),
-            logical_bytes=tensor["logical_bytes"],
+            tensor,
         )
     } | {tensor["device"] for tensor in op["outputs"].values()}
     reason = None
@@ -311,26 +246,13 @@ def _engine_context(
         or len(contexts) != 1
         or None in contexts
         or not expected_uuid
-        or device_uuids.get(next(iter(devices)), {}).get("uuid") != expected_uuid
+        or common["native_device_uuids"].get(next(iter(devices)), {}).get("uuid")
+        != expected_uuid
         or tensor_devices != {capture["device"]}
     ):
         reason = "eager Op device, CUDA context or captured tensor device unproven"
     elif any(
-        item["kernel"] is not None
-        and any(
-            item["kernel"][field] is None
-            or isinstance(item["kernel"][field], list)
-            and None in item["kernel"][field]
-            for field in (
-                "name",
-                "grid",
-                "block",
-                "cluster",
-                "registers_per_thread",
-                "static_shared_memory",
-                "dynamic_shared_memory",
-            )
-        )
+        item["kernel"] is not None and launch_signature(item["kernel"]) is None
         for item in owned
     ):
         reason = "eager kernel symbol or native launch resource metadata unavailable"
@@ -346,14 +268,9 @@ def _engine_context(
     elif op["scalar_args"].get("profile_config_sha256", config_sha256) != config_sha256:
         reason = "eager Op configuration provenance mismatch"
     return dict(
-        attribution_mode="eager_nvtx_gpu_projection",
+        **common,
         complete_join=reason is None,
         incomplete_join_reason=reason,
-        run_id=row["run_id"],
-        rank=row["rank"],
-        eager_step_identity=capture,
-        eager_sidecar=row["eager_sidecar"],
-        source_report_sha256=source_report_sha256,
         scope_identity={
             "scope_id": scope_id,
             "trace_label": scope["trace_label"],
@@ -364,14 +281,6 @@ def _engine_context(
             "cpu_end_ns": scope["cpu_end_ns"],
         },
         activity_bindings=owned,
-        hardware={
-            "device": selected_hardware.device,
-            "selection": selected_hardware.selection,
-        },
-        native_device_uuids=device_uuids,
-        profile_config_sha256=config_sha256,
-        startup_observation_sha256=op["scalar_args"].get("startup_observation_sha256"),
-        loaded_library_manifest=loaded_library_manifest,
     )
 
 
@@ -379,16 +288,50 @@ def _activity_key(item):
     return item["table"], item["source_rowid"]
 
 
-def _gpu_projection(activities):
-    return (
-        min((item["start"] for item in activities), default=None),
-        max((item["end"] for item in activities), default=None),
-        len({item["correlationId"] for item in activities}),
+def _matches_projection(scope, activities):
+    expected = activity_projection(activities, by_correlation=True)
+    return all(scope[k] == value for k, value in expected.items())
+
+
+def _resolve_costs(report, registry, engine_context):
+    """Prefer a verified offline rule and retain unbound runtime quantities only."""
+    runtime_costs = report["analysis"]["ops"]
+    report["analysis"] = registry.analyze_recorded(
+        report, engine_context=engine_context
     )
-
-
-def _projected_bounds(scope):
-    return scope["gpu_start_ns"], scope["gpu_end_ns"], scope["gpu_activity_count"]
+    costs = {}
+    for op, runtime, offline in zip(
+        report["ops"], runtime_costs, report["analysis"]["ops"], strict=True
+    ):
+        if any(
+            op.get(key) != runtime.get(key)
+            for key in ("iter_id", "layer_id", "inner_id")
+        ):
+            raise ValueError("Eager runtime cost and OpRecord identities differ")
+        offline["cost_provenance"] = "trusted_offline_registry"
+        if (
+            offline["missing_reason"] == "cost rule unavailable"
+            and runtime.get("cost") is not None
+        ):
+            cost = runtime["cost"]
+            # A runtime-only rule can retain accounting. Its engine claim has
+            # no reviewed offline binding.
+            if cost["useful_flops"] > 0:
+                cost.update(
+                    compute_type=None,
+                    compute_components=[
+                        {
+                            "useful_flops": cost["useful_flops"],
+                            "compute_type": None,
+                            "missing_reason": "eager runtime cost has no trusted offline engine rule",
+                        }
+                    ],
+                )
+            offline.update(
+                cost=cost, missing_reason=None, cost_provenance="recorded_runtime_rule"
+            )
+        costs[op["trace_label"]] = offline
+    return costs
 
 
 def analyze_eager_step(
@@ -400,7 +343,6 @@ def analyze_eager_step(
     hardware,
     device_uuids,
     registry,
-    loaded_library_manifest,
     source_report_sha256,
     sealed_communication_artifacts=None,
 ):
@@ -420,15 +362,7 @@ def analyze_eager_step(
     report["hardware"] = asdict(selected_hardware)
     observer_scopes = capture.get("metadata_copy_scopes", [])
     timings, evidence = _join_nsight_projection(
-        {
-            **report,
-            "device_analysis": {
-                **capture,
-                "scopes": capture["scopes"] + observer_scopes,
-            },
-        },
-        database=database,
-        projection=projection,
+        report, database=database, projection=projection, observers=observer_scopes
     )
     observers = [
         {**scope, **evidence.pop(scope["trace_label"])} for scope in observer_scopes
@@ -445,20 +379,10 @@ def analyze_eager_step(
             **{key: record[key] for key in ("trace_label", "layer_id", "iter_id")},
             **evidence[record["trace_label"]],
         }
-        for kind, records in (("op", report["ops"]), ("layer", report["layers"]))
-        for record in records
+        for kind, record in scope_records(report)
     ]
-    with sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True) as db:
-        db.row_factory = sqlite3.Row
-        # The shared projection join has already required closed signed
-        # TokenSpeed push/pop ranges. Retain their full packed thread key.
-        tids = {
-            db.execute(
-                "SELECT globalTid FROM NVTX_EVENTS WHERE rowid=?",
-                (scope["nsight_range_id"],),
-            ).fetchone()[0]
-            for scope in rows + observers
-        }
+    with open_trace(database) as db:
+        tids = {scope.pop("global_tid") for scope in rows + observers}
         if len(tids) != 1:
             raise ValueError("Eager scopes span multiple native threads")
         global_tid = tids.pop()
@@ -497,22 +421,22 @@ def analyze_eager_step(
             by_label[item["trace_label"]],
         ),
     )
-    stack, models, attributed, layers, kinds, unknowns = [], [], [], set(), set(), []
+    stack, models, attributed, unknowns = [], [], set(), []
     assignments = {}
     op_activities = {}
     sources = {}
     support = {}
     metadata_copy_activities = {}
-    for observer in observers:
-        selected = [
-            item
-            for item in activities
-            if observer["cpu_start_ns"] <= item["cpu_start"]
-            and item["cpu_end"] <= observer["cpu_end_ns"]
+
+    def enclosed(scope):
+        start, end = scope["cpu_start_ns"], scope["cpu_end_ns"]
+        return [
+            a for a in activities if start <= a["cpu_start"] and a["cpu_end"] <= end
         ]
-        if len(selected) != 1 or _gpu_projection(selected) != _projected_bounds(
-            observer
-        ):
+
+    for observer in observers:
+        selected = enclosed(observer)
+        if len(selected) != 1 or not _matches_projection(observer, selected):
             raise ValueError(
                 "Eager observer scope does not own exactly one projected copy"
             )
@@ -543,29 +467,25 @@ def analyze_eager_step(
         parent = stack[-1]["scope_id"] if stack else None
         kind = scope["kind"]
         is_model = kind == "layer" and parent is None and scope["layer_id"] is None
-        selected = [
-            item
-            for item in activities
-            if start <= item["cpu_start"] and item["cpu_end"] <= end
-        ]
-        if _gpu_projection(selected) != _projected_bounds(scope):
+        selected = enclosed(scope)
+        if not _matches_projection(scope, selected):
             raise ValueError(
                 "Eager native activity rows disagree with the official projection"
             )
-        selected = [
-            item
-            for item in selected
-            if _activity_key(item) not in metadata_copy_activities
-        ]
-        gpu_start, gpu_end, gpu_count = _gpu_projection(selected)
-        scope.update(
-            gpu_start_ns=gpu_start, gpu_end_ns=gpu_end, gpu_activity_count=gpu_count
-        )
+        if metadata_copy_activities:
+            selected = [
+                item
+                for item in selected
+                if _activity_key(item) not in metadata_copy_activities
+            ]
+            scope.update(activity_projection(selected, by_correlation=True))
         label = scope["trace_label"]
         timing = timings[label]
         timings[label] = replace(
             timing,
-            gpu_duration_ns=0 if gpu_start is None else gpu_end - gpu_start,
+            gpu_duration_ns=(
+                scope["gpu_end_ns"] - scope["gpu_start_ns"] if selected else 0
+            ),
             unavailable_reason=(
                 timing.unavailable_reason
                 if selected or timing.unavailable_reason
@@ -573,14 +493,8 @@ def analyze_eager_step(
             ),
         )
         identity = [_activity_key(item) for item in selected]
-        scope_reasons = []
-        if not selected:
-            scope_reasons.append("eager_scope_native_activity_unavailable")
-        else:
-            attributed.append(scope_id)
-            kinds.add("model" if is_model else kind)
-            if kind == "layer" and type(scope["layer_id"]) is int:
-                layers.add(scope["layer_id"])
+        if selected:
+            attributed.add(scope_id)
         if kind == "op":
             op_activities[label] = selected
             ancestors = {item["scope_id"] for item in stack}
@@ -605,19 +519,18 @@ def analyze_eager_step(
         scope.update(
             scope_id=scope_id,
             parent_scope_id=parent,
-            step_id=row["step_id"],
-            forward_id=row.get("forward_id"),
+            **step_identity(row),
             rank=row["rank"],
             serving_step=row["serving_step"],
-            capture_id=None,
             quantity_scope="per_rank",
             attribution_mode="eager_nvtx_gpu_projection",
             native_activity_rows=[
                 {"table": table, "rowid": rid} for table, rid in identity
             ],
-            critical_unknowns=scope_reasons,
+            critical_unknowns=(
+                [] if selected else ["eager_scope_native_activity_unavailable"]
+            ),
         )
-        unknowns.extend(f"scope={scope_id}:{reason}" for reason in scope_reasons)
         stack.append(scope)
     if capture.get("unavailable_integer_metadata"):
         unknowns.append("eager_integer_metadata_unavailable")
@@ -646,101 +559,58 @@ def analyze_eager_step(
     )
     for label, binding in comm.items():
         op_records[label]["scalar_args"].update(binding)
-    step_identity = {
-        **{key: row[key] for key in STEP_FIELDS},
-        "forward_id": row.get("forward_id"),
-        **{
-            key: capture[key]
-            for key in ("process_id", "thread_id", "device", "stream")
-            if key in capture
-        },
-    }
-    engine_context = {
-        scope["trace_label"]: _engine_context(
-            {**row, "eager_step_identity": step_identity},
-            scope,
-            op_records[scope["trace_label"]],
-            op_activities[scope["trace_label"]],
-            assignments,
-            expected_uuid=expected_uuid,
-            device_uuids=device_uuids,
-            selected_hardware=selected_hardware,
-            loaded_library_manifest=loaded_library_manifest,
-            config_sha256=config_sha256,
-            source_report_sha256=source_report_sha256,
-        )
-        for scope in ordered
-        if scope["kind"] == "op"
-    }
-    runtime_costs = report["analysis"]["ops"]
-    report["analysis"] = registry.analyze_recorded(
-        report, engine_context=engine_context
+    eager_identity = {key: row[key] for key in STEP_FIELDS}
+    eager_identity["forward_id"] = row.get("forward_id")
+    for key in ("process_id", "thread_id", "device", "stream"):
+        if key in capture:
+            eager_identity[key] = capture[key]
+    common = engine_evidence(row, selected_hardware, device_uuids, config_sha256)
+    common.update(
+        attribution_mode="eager_nvtx_gpu_projection",
+        eager_step_identity=eager_identity,
+        eager_sidecar=row["eager_sidecar"],
+        source_report_sha256=source_report_sha256,
     )
-    costs = {}
-    for op, runtime, offline in zip(
-        report["ops"], runtime_costs, report["analysis"]["ops"], strict=True
-    ):
-        if any(
-            op.get(key) != runtime.get(key)
-            for key in ("iter_id", "layer_id", "inner_id")
-        ):
-            raise ValueError("Eager runtime cost and OpRecord identities differ")
-        offline["cost_provenance"] = "trusted_offline_registry"
-        if (
-            offline["missing_reason"] == "cost rule unavailable"
-            and runtime.get("cost") is not None
-        ):
-            cost = runtime["cost"]
-            # A runtime-only rule can retain accounting. Its engine claim has
-            # no reviewed offline binding.
-            if cost["useful_flops"] > 0:
-                cost.update(
-                    compute_type=None,
-                    compute_components=[
-                        {
-                            "useful_flops": cost["useful_flops"],
-                            "compute_type": None,
-                            "missing_reason": "eager runtime cost has no trusted offline engine rule",
-                        }
-                    ],
-                )
-            offline.update(
-                cost=cost, missing_reason=None, cost_provenance="recorded_runtime_rule"
-            )
-        costs[op["trace_label"]] = offline
-
-    metrics = {
-        item["trace_label"]: item
-        for item in analyze_utilization(
-            report, list(timings.values()), selected_hardware
+    scopes = {scope["trace_label"]: scope for scope in ordered}
+    engine_context = {
+        label: _engine_context(
+            common,
+            scopes[label],
+            op_records[label],
+            selected,
+            assignments,
+            expected_uuid,
         )
+        for label, selected in op_activities.items()
     }
+    costs = _resolve_costs(report, registry, engine_context)
     categories = {}
-    for scope in ordered:
-        label = scope["trace_label"]
-        scope.update(metrics[label])
+    for metrics in analyze_utilization(
+        report, list(timings.values()), selected_hardware
+    ):
+        label = metrics["trace_label"]
+        scope = scopes[label]
+        scope.update(metrics)
         reasons = scope["critical_unknowns"]
-        if scope["mfu"] is None and scope["mfu_missing_reason"]:
-            reasons.append(scope["mfu_missing_reason"])
-        if scope["estimated_mbu"] is None and scope["mbu_missing_reason"]:
-            reasons.append(scope["mbu_missing_reason"])
-        unknowns.extend(f"scope={scope['scope_id']}:{reason}" for reason in reasons)
+        for metric, reason in (
+            ("mfu", "mfu_missing_reason"),
+            ("estimated_mbu", "mbu_missing_reason"),
+        ):
+            if scope[metric] is None and scope[reason]:
+                reasons.append(scope[reason])
         if scope["kind"] == "op":
             scope.update(
                 engine_proof=costs[label]["engine_proof"],
                 cost_provenance=costs[label]["cost_provenance"],
                 native_op_activity_bindings=engine_context[label]["activity_bindings"],
             )
-            traffic, flops = scope.get("collective_count", 0), scope.get("useful_flops")
-            categories[scope["scope_id"]] = (
-                "fused_compute_communication"
-                if traffic and flops
-                else (
-                    "pure_communication"
-                    if traffic
-                    else "compute" if flops else "unclassified"
+            compute = scope.get("useful_flops")
+            category = "compute" if compute else "unclassified"
+            if scope.get("collective_count"):
+                category = (
+                    "fused_compute_communication" if compute else "pure_communication"
                 )
-            )
+            categories[scope["scope_id"]] = category
     groups = defaultdict(list)
     step_activities = {**sources, **support}
     for key, item in step_activities.items():
@@ -752,11 +622,7 @@ def analyze_eager_step(
             **row,
             "attribution_mode": "eager_nvtx_gpu_projection",
             "graph_node_ids": [],
-            "scope_kinds": sorted(kinds),
-            "expected_scope_ids": sorted(by_label.values()),
-            "attributed_scope_ids": sorted(attributed),
-            "attributed_layer_ids": sorted(layers),
-            "critical_unknowns": sorted(set(unknowns)),
+            **scope_coverage(ordered, attributed, unknowns),
             "hardware": report["hardware"],
         },
         ordered,

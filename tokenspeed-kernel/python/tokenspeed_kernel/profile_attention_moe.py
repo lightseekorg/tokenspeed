@@ -21,9 +21,14 @@
 """Versioned MLA/grouped expert algebra, independent of model/runtime code."""
 
 from dataclasses import replace
+from functools import partial
 from math import prod
 
 from tokenspeed_kernel.op_profile import OpCost
+
+
+def _positive_ints(*values):
+    return all(type(value) is int and value > 0 for value in values)
 
 
 def _require_contract(op, *, metadata, inputs):
@@ -33,11 +38,10 @@ def _require_contract(op, *, metadata, inputs):
         raise ValueError(
             "Required versioned cost metadata unavailable: " + ", ".join(missing)
         )
+    return tuple(op.inputs[name] for name in inputs)
 
 
 def _element_bytes(description):
-    from math import prod
-
     count = prod(description.shape)
     if (
         count <= 0
@@ -50,56 +54,62 @@ def _element_bytes(description):
 
 def _portable_mla_compute_type(op):
     metadata = op.scalar_args
-    keys = (
-        "selected_kernel_names",
-        "selected_solutions",
-        "selected_compute_types",
-        "selected_engine_contract_ids",
-    )
-    if any(not isinstance(metadata.get(key, ()), (tuple, list)) for key in keys):
-        return None
     if op.inputs["q"].shape[1] != 1:
         return None
-    if (
-        tuple(metadata.get("selected_kernel_names", ()))
-        == ("triton_mla_decode_with_kvcache",)
-        and tuple(metadata.get("selected_solutions", ())) == ("triton",)
-        and tuple(metadata.get("selected_compute_types", ())) == ("fp32_simt",)
-        and tuple(metadata.get("selected_engine_contract_ids", ()))
-        == ("mla.triton_decode.fp32_simt.v1",)
-        and metadata.get("selected_compute_type") == "fp32_simt"
-        and metadata.get("selected_engine_contract_id")
-        == "mla.triton_decode.fp32_simt.v1"
+    engine = "fp32_simt"
+    contract = "mla.triton_decode.fp32_simt.v1"
+    for key, expected in (
+        ("selected_kernel_names", "triton_mla_decode_with_kvcache"),
+        ("selected_solutions", "triton"),
+        ("selected_compute_types", engine),
+        ("selected_engine_contract_ids", contract),
     ):
-        return "fp32_simt"
+        values = metadata.get(key)
+        if not isinstance(values, (tuple, list)) or tuple(values) != (expected,):
+            return None
+    if (
+        metadata.get("selected_compute_type") == engine
+        and metadata.get("selected_engine_contract_id") == contract
+    ):
+        return engine
     return None
 
 
 def mla_decode_cost_v2(op):
     """Full causal DCP1 MLA with explicit logical-request/actual-row mapping."""
-    _require_contract(
-        op,
-        metadata=(
-            "mla_logical_batch",
-            "mla_query_width",
-            "kv_lora_rank",
-            "qk_rope_head_dim",
-            "mla_dcp_size",
-            "mla_attention_tp_size",
-            "window_left",
-            "noncausal_block_size",
+    return _mla_decode_cost(op, explicit_mapping=True)
+
+
+def _mla_decode_cost(op, *, explicit_mapping):
+    # Diagnostics carry explicit mappings. The registered path has a rectangular
+    # batch and needs no temporary per-row ID or position arrays.
+    a = op.scalar_args
+    geometry = ("logical_batch", "query_width", "attention_tp_size", "dcp_size")
+    mapping = ()
+    if explicit_mapping:
+        geometry = tuple("mla_" + key for key in geometry)
+        mapping = (
             "mla_cache_policy",
             "mla_layout",
             "mla_row_request_ids",
             "mla_row_query_positions",
+        )
+    q, cache, table, sequence = _require_contract(
+        op,
+        metadata=(
+            *geometry,
+            *mapping,
+            "kv_lora_rank",
+            "qk_rope_head_dim",
+            "window_left",
+            "noncausal_block_size",
             "return_lse",
         ),
         inputs=("q", "kv_cache", "page_table", "cache_seqlens"),
     )
-    q, cache, table, sequence = (
-        op.inputs[name] for name in ("q", "kv_cache", "page_table", "cache_seqlens")
-    )
-    a = op.scalar_args
+    batch, width, tp, dcp = (a[key] for key in geometry)
+    if not explicit_mapping and not _positive_ints(batch, width, tp, dcp):
+        raise ValueError("Positive actual logical and parallel geometry required")
     lengths = op.tensor_values.get("cache_seqlens")
     if lengths is None:
         raise ValueError(
@@ -108,24 +118,12 @@ def mla_decode_cost_v2(op):
     if len(q.shape) != 4 or len(cache.shape) != 4 or len(table.shape) != 2:
         raise ValueError("MLA actual tensor geometry unavailable")
     rows, query_axis_width, heads, dim = q.shape
-    batch, width, latent = (
-        a["mla_logical_batch"],
-        a["mla_query_width"],
-        a["kv_lora_rank"],
-    )
-    if any(
-        type(value) is not int or value <= 0
-        for value in (batch, width, latent, rows, query_axis_width, heads)
-    ):
+    latent = a["kv_lora_rank"]
+    if not _positive_ints(batch, width, latent, rows, query_axis_width, heads):
         raise ValueError("MLA positive static geometry required")
-    if (
-        a["mla_dcp_size"] != 1
-        or a["mla_attention_tp_size"] < 1
-        or a["window_left"] != -1
-        or a["noncausal_block_size"] != 1
-    ):
+    if dcp != 1 or tp < 1 or a["window_left"] != -1 or a["noncausal_block_size"] != 1:
         raise ValueError("Only rank-local full causal DCP1 MLA is modeled")
-    if a["mla_cache_policy"] != "logical_request_once.v2":
+    if explicit_mapping and a["mla_cache_policy"] != "logical_request_once.v2":
         raise ValueError("Explicit logical_request_once.v2 cache policy required")
     if cache.shape[2:] != (1, dim) or dim != latent + a["qk_rope_head_dim"]:
         raise ValueError("MLA latent/tail/cache dimensions disagree")
@@ -138,25 +136,16 @@ def mla_decode_cost_v2(op):
         for length in lengths
     ):
         raise ValueError("MLA visible lengths exceed the actual row/page geometry")
-    row_ids = tuple(a["mla_row_request_ids"])
-    positions = tuple(a["mla_row_query_positions"])
-    if a["mla_layout"] == "query_axis":
-        if (
-            (rows, query_axis_width) != (batch, width)
-            or row_ids != tuple(range(batch))
-            or positions != (0,) * batch
-        ):
-            raise ValueError("MLA query-axis logical mapping mismatch")
+    shape = (rows, query_axis_width)
+    if explicit_mapping:
+        layout = a["mla_layout"]
+    else:
+        layout = "query_axis" if shape == (batch, width) else "flattened"
+    if layout == "query_axis" and shape == (batch, width):
         final_lengths = tuple(lengths)
         attended = sum(width * length - width * (width - 1) // 2 for length in lengths)
-    elif a["mla_layout"] == "flattened":
-        if (
-            (rows, query_axis_width) != (batch * width, 1)
-            or row_ids != tuple(b for b in range(batch) for _ in range(width))
-            or positions != tuple(j for _ in range(batch) for j in range(width))
-        ):
-            raise ValueError("MLA flattened logical request/query mapping mismatch")
-        final_lengths = tuple(lengths[(b + 1) * width - 1] for b in range(batch))
+    elif layout == "flattened" and shape == (batch * width, 1):
+        final_lengths = tuple(lengths[width - 1 :: width])
         expected = tuple(
             length - width + j + 1 for length in final_lengths for j in range(width)
         )
@@ -167,8 +156,16 @@ def mla_decode_cost_v2(op):
         attended = sum(lengths)
     else:
         raise ValueError(
-            "Unsupported MLA layout; actual logical request mapping required"
+            "Actual query geometry does not match captured logical request mapping"
         )
+    if explicit_mapping:
+        per_request = width if layout == "flattened" else 1
+        if tuple(a["mla_row_request_ids"]) != tuple(
+            i // per_request for i in range(rows)
+        ) or tuple(a["mla_row_query_positions"]) != tuple(
+            i % per_request for i in range(rows)
+        ):
+            raise ValueError("MLA logical request/query mapping mismatch")
     if any(length < width for length in final_lengths):
         raise ValueError("MLA lengths must include the complete current query block")
     tokens = batch * width
@@ -226,8 +223,9 @@ def mla_decode_cost_v2(op):
 
 
 def mla_project_value_cost_v2(op):
-    _require_contract(op, metadata=(), inputs=("attention", "weight"))
-    attention, weight = op.inputs["attention"], op.inputs["weight"]
+    attention, weight = _require_contract(
+        op, metadata=(), inputs=("attention", "weight")
+    )
     if len(attention.shape) != 3 or len(weight.shape) != 3:
         raise ValueError("MLA value projection requires actual headwise geometry")
     tokens, heads, latent = attention.shape
@@ -260,7 +258,7 @@ def mla_project_value_cost_v2(op):
 
 def grouped_experts_cost_v2(op):
     """Z0 global-ID, contiguous-owner, TP1 finalized grouped expert boundary."""
-    _require_contract(
+    x, ids, weights, w13, w2 = _require_contract(
         op,
         metadata=(
             "route_policy",
@@ -325,9 +323,6 @@ def grouped_experts_cost_v2(op):
     local_experts, total = a["local_experts"], a["num_experts"]
     if local_experts * a["ep_size"] != total or not 0 <= a["ep_rank"] < a["ep_size"]:
         raise ValueError("Invalid contiguous EP ownership")
-    x, ids, weights, w13, w2 = (
-        op.inputs[n] for n in ("hidden_states", "routes", "weights", "w13", "w2")
-    )
     if len(x.shape) != 2 or x.shape[1] != hidden or len(weights.shape) != 2:
         raise ValueError(
             "Expected live grouped input rows and rectangular top-k weights"
@@ -335,7 +330,8 @@ def grouped_experts_cost_v2(op):
     rows, topk = weights.shape
     groups = a["group_count"]
     if (
-        groups is None
+        type(groups) is not int
+        or groups <= 0
         or rows != groups * a["logical_tokens"]
         or x.shape[0] != rows
         or ids.shape != (rows * topk,)
@@ -423,63 +419,25 @@ def grouped_experts_cost_v2(op):
     )
 
 
+def _with_hbm_policy(cost, rule, hbm_policy):
+    estimate = cost.estimated_hbm_bytes if hbm_policy == "logical_io_once" else None
+    return replace(cost, rule=rule, estimated_hbm_bytes=estimate)
+
+
 def mla_decode_cost(op, *, hbm_policy):
-    a = dict(op.scalar_args)
-    _require_contract(
-        op,
-        metadata=("logical_batch", "query_width", "attention_tp_size", "dcp_size"),
-        inputs=("q",),
-    )
-    batch, width = a["logical_batch"], a["query_width"]
-    if any(
-        type(a[name]) is not int or a[name] < 1
-        for name in ("logical_batch", "query_width", "attention_tp_size", "dcp_size")
-    ):
-        raise ValueError("Positive actual logical and parallel geometry required")
-    shape = op.inputs["q"].shape[:2]
-    if shape == (batch, width):
-        layout, ids, positions = "query_axis", tuple(range(batch)), (0,) * batch
-    elif shape == (batch * width, 1):
-        layout, ids, positions = (
-            "flattened",
-            tuple(b for b in range(batch) for _ in range(width)),
-            tuple(j for _ in range(batch) for j in range(width)),
-        )
-    else:
-        raise ValueError(
-            "Actual query geometry does not match captured logical request mapping"
-        )
-    a.update(
-        mla_logical_batch=batch,
-        mla_query_width=width,
-        mla_attention_tp_size=a["attention_tp_size"],
-        mla_dcp_size=a["dcp_size"],
-        mla_cache_policy="logical_request_once.v2",
-        mla_layout=layout,
-        mla_row_request_ids=ids,
-        mla_row_query_positions=positions,
-    )
-    if a["mla_attention_tp_size"] is None or a["mla_dcp_size"] is None:
-        raise ValueError("Actual parallel mapping unavailable")
-    cost = mla_decode_cost_v2(replace(op, scalar_args=a))
-    return replace(
-        cost,
-        rule="mla_decode.v2",
-        estimated_hbm_bytes=(
-            cost.estimated_hbm_bytes if hbm_policy == "logical_io_once" else None
-        ),
-    )
+    cost = _mla_decode_cost(op, explicit_mapping=False)
+    return _with_hbm_policy(cost, "mla_decode.v2", hbm_policy)
 
 
 def mla_projection_cost(op, *, hbm_policy):
     cost = mla_project_value_cost_v2(op)
-    return replace(
-        cost,
-        rule="mla_project_value.v2",
-        estimated_hbm_bytes=(
-            cost.estimated_hbm_bytes if hbm_policy == "logical_io_once" else None
-        ),
-    )
+    return _with_hbm_policy(cost, "mla_project_value.v2", hbm_policy)
+
+
+def _aliased(values, aliases):
+    return values | {
+        name: values[key] for name, key in aliases.items() if key in values
+    }
 
 
 def grouped_expert_cost(op, *, hbm_policy):
@@ -501,29 +459,6 @@ def grouped_expert_cost(op, *, hbm_policy):
         "expert_placement": "moe_expert_placement",
         "enable_eplb": "moe_enable_eplb",
     }
-    _require_contract(
-        op,
-        metadata=tuple(names.values()) + ("logical_batch", "dcp_size", "do_finalize"),
-        inputs=(
-            "self.w13_weight",
-            "self.w2_weight",
-            "topk_output.topk_ids",
-            "topk_output.topk_weights",
-            "hidden_states",
-        ),
-    )
-    a = {
-        **op.scalar_args,
-        **{name: op.scalar_args[source] for name, source in names.items()},
-    }
-    batch, width = a["logical_batch"], a.get("query_width")
-    logical_tokens = a.get("logical_tokens")
-    if logical_tokens is None or width is not None:
-        if type(batch) is not int or type(width) is not int or batch < 1 or width < 1:
-            raise ValueError("Actual logical batch/query width unavailable")
-        if logical_tokens is not None and logical_tokens != batch * width:
-            raise ValueError("Live token count differs from logical batch/query width")
-        logical_tokens = batch * width
     aliases = {
         "w13": "self.w13_weight",
         "w2": "self.w2_weight",
@@ -532,30 +467,33 @@ def grouped_expert_cost(op, *, hbm_policy):
         "scale13": "self.w13_weight_scale_inv",
         "scale2": "self.w2_weight_scale_inv",
     }
-    inputs = {
-        **op.inputs,
-        **{
-            name: op.inputs[source]
-            for name, source in aliases.items()
-            if source in op.inputs
-        },
-    }
-    if (
-        any(
-            type(a[name]) is not int or a[name] < 1
-            for name in (
-                "logical_batch",
-                "hidden_dim",
-                "num_experts",
-                "local_experts",
-                "tp_size",
-                "ep_size",
-                "dcp_size",
-            )
-        )
-        or type(a["ep_rank"]) is not int
-        or type(logical_tokens) is not int
-        or logical_tokens < 1
+    _require_contract(
+        op,
+        metadata=tuple(names.values()) + ("logical_batch", "dcp_size", "do_finalize"),
+        inputs=(
+            "hidden_states",
+            *(aliases[k] for k in ("w13", "w2", "routes", "weights")),
+        ),
+    )
+    a = _aliased(op.scalar_args, names)
+    batch, width = a["logical_batch"], a.get("query_width")
+    logical_tokens = a.get("logical_tokens")
+    if logical_tokens is None or width is not None:
+        if not _positive_ints(batch, width):
+            raise ValueError("Actual logical batch/query width unavailable")
+        if logical_tokens is not None and logical_tokens != batch * width:
+            raise ValueError("Live token count differs from logical batch/query width")
+        logical_tokens = batch * width
+    inputs = _aliased(op.inputs, aliases)
+    if type(a["ep_rank"]) is not int or not _positive_ints(
+        batch,
+        a["hidden_dim"],
+        a["num_experts"],
+        a["local_experts"],
+        a["tp_size"],
+        a["ep_size"],
+        a["dcp_size"],
+        logical_tokens,
     ):
         raise ValueError("Actual logical/expert parallel geometry unavailable")
     if len(inputs["w2"].shape) != 3:
@@ -573,23 +511,13 @@ def grouped_expert_cost(op, *, hbm_policy):
     cost = grouped_experts_cost_v2(
         replace(op, inputs=inputs, scalar_args=a, tensor_values=values)
     )
-    return replace(
-        cost,
-        rule="grouped_experts.v2",
-        estimated_hbm_bytes=(
-            cost.estimated_hbm_bytes if hbm_policy == "logical_io_once" else None
-        ),
-    )
+    return _with_hbm_policy(cost, "grouped_experts.v2", hbm_policy)
 
 
 def register_graph_costs(registry, *, hbm_policy):
-    registry.register(
-        "mla_decode.v2", lambda op: mla_decode_cost(op, hbm_policy=hbm_policy)
-    )
-    registry.register(
-        "mla_project_value.v2",
-        lambda op: mla_projection_cost(op, hbm_policy=hbm_policy),
-    )
-    registry.register(
-        "grouped_experts.v2", lambda op: grouped_expert_cost(op, hbm_policy=hbm_policy)
-    )
+    for name, rule in (
+        ("mla_decode.v2", mla_decode_cost),
+        ("mla_project_value.v2", mla_projection_cost),
+        ("grouped_experts.v2", grouped_expert_cost),
+    ):
+        registry.register(name, partial(rule, hbm_policy=hbm_policy))

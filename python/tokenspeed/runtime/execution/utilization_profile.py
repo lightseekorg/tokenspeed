@@ -32,16 +32,10 @@ from typing import Protocol, runtime_checkable
 
 import torch
 from tokenspeed_kernel.op_profile import (
-    _PROFILE_CONFIG_DEFAULTS,
     CostRegistry,
     ProfileSession,
-    _profile_config_for_observation,
-    _profile_expand_timeline_config,
 )
-from tokenspeed_kernel.profile_costs import (
-    register_collective_costs,
-    register_compute_costs,
-)
+from tokenspeed_kernel.profile_costs import default_cost_registry
 from tokenspeed_kernel.profile_graph import (
     GraphCapture,
     GraphNodes,
@@ -72,12 +66,11 @@ class UtilizationProfileConfig:
     num_steps: int
     max_scopes: int
     hbm_policy: str
-    cuda_runtime_library: str | None = _PROFILE_CONFIG_DEFAULTS["cuda_runtime_library"]
-    cupti_library: str | None = _PROFILE_CONFIG_DEFAULTS["cupti_library"]
-    max_metadata_bytes: int = _PROFILE_CONFIG_DEFAULTS["max_metadata_bytes"]
-    metadata_slots: int = _PROFILE_CONFIG_DEFAULTS["metadata_slots"]
-    ranks: list[int] | None = _PROFILE_CONFIG_DEFAULTS["ranks"]
-    startup_observation: dict | None = _PROFILE_CONFIG_DEFAULTS["startup_observation"]
+    cuda_runtime_library: str | None = None
+    cupti_library: str | None = None
+    max_metadata_bytes: int = 1 << 20
+    metadata_slots: int = 8
+    ranks: list[int] | None = None
 
     def __post_init__(self):
         for name in (
@@ -126,9 +119,7 @@ class RuntimeUtilizationProfile:
         self.graph_enabled = graph_enabled
         self.hardware = HardwareProfile.from_file(config.hardware)
         self.output = Path(config.output_dir) / f"rank-{rank}.metrics.json"
-        self.costs = CostRegistry()
-        register_compute_costs(self.costs, hbm_policy=config.hbm_policy)
-        register_collective_costs(self.costs, hbm_policy=config.hbm_policy)
+        self.costs = default_cost_registry(hbm_policy=config.hbm_policy)
         layers = model.get_submodule(config.layers)
         if not isinstance(layers, torch.nn.ModuleList) or not len(layers):
             raise ValueError("layers must name a nonempty ModuleList of decoder layers")
@@ -141,22 +132,13 @@ class RuntimeUtilizationProfile:
                 if piece.isdigit():
                     layer_id = int(piece)
             self.modules.append((module, layer_id, path or type(model).__name__))
-        self.source_context = dict(
-            run_id=config.run_id,
-            rank=rank,
-            profile_config_sha256=hashlib.sha256(
-                json.dumps(
-                    asdict(config),
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    allow_nan=False,
-                ).encode()
-            ).hexdigest(),
-            startup_observation=config.startup_observation,
+        payload = asdict(config)
+        contents = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
+        self.profile_config_sha256 = hashlib.sha256(contents.encode()).hexdigest()
         self.static_metadata = dict(
-            profile_config_sha256=self.source_context["profile_config_sha256"],
-            startup_observation_sha256=(config.startup_observation or {}).get("sha256"),
+            profile_config_sha256=self.profile_config_sha256,
             attention_tp_size=None,
             dcp_size=None,
             expert_tp_size=None,
@@ -184,22 +166,18 @@ class RuntimeUtilizationProfile:
             start_step=config.start_step, num_steps=config.num_steps
         )
         self.session = self._session("eager")
-        self._timeline: NvtxTimeline | None = None
-        self._eager_hooks: ExitStack | None = None
+        self._eager_stack: ExitStack | None = None
         self._finished = False
         self._capture_collection_started = False
         directory = Path(config.output_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        contents = json.dumps(
-            asdict(config), sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
         snapshot = dict(
             schema="tokenspeed.profile_config/v1",
             run_id=config.run_id,
             rank=rank,
-            config=asdict(config),
+            config=payload,
             contents=contents,
-            sha256=hashlib.sha256(contents.encode()).hexdigest(),
+            sha256=self.profile_config_sha256,
             hardware=asdict(self.hardware),
             graph_enabled=graph_enabled,
             static_metadata=self.static_metadata,
@@ -226,7 +204,7 @@ class RuntimeUtilizationProfile:
                 metadata_slots=self.config.metadata_slots,
                 max_metadata_bytes=self.config.max_metadata_bytes,
                 max_steps=self.config.num_steps,
-                source_context=self.source_context,
+                profile_config_sha256=self.profile_config_sha256,
             )
         return self._replays
 
@@ -248,21 +226,13 @@ class RuntimeUtilizationProfile:
             return None
         if torch.device(device).type != "cuda" or torch.version.hip is not None:
             raise ValueError("Native utilization timelines require NVIDIA CUDA")
-        actual_config = _profile_expand_timeline_config(
-            json.loads(Path(path).read_text())
-        )
-        observation = actual_config["startup_observation"]
-        if (
-            observation is not None
-            and actual_config
-            != _profile_config_for_observation(
-                observation, run_id=actual_config["run_id"]
-            )
-        ):
-            raise ValueError(
-                "Actual timeline config differs from the before-Engine observation"
-            )
-        config = UtilizationProfileConfig(**actual_config)
+        data = json.loads(Path(path).read_text())
+        if isinstance(data, dict) and {"library", "nvtx_library"} & data.keys():
+            raise ValueError("Remove the legacy library or nvtx_library field")
+        try:
+            config = UtilizationProfileConfig(**data)
+        except TypeError as exc:
+            raise ValueError("Missing or unknown timeline config field") from exc
         # Standalone eager profiling needs no process group. Distributed ranks
         # still gather before the filter, including uncollected peers.
         if torch.distributed.is_initialized():
@@ -288,9 +258,6 @@ class RuntimeUtilizationProfile:
             )
         if config.ranks is not None and rank not in config.ranks:
             return None
-        expected = os.environ.get("TOKENSPEED_PROFILE_RUN_ID")
-        if expected is not None and expected != config.run_id:
-            raise ValueError("Profile run_id differs from service trace run_id")
         if not enforce_eager and (
             not config.cuda_runtime_library or not config.cupti_library
         ):
@@ -307,7 +274,7 @@ class RuntimeUtilizationProfile:
             mapping=mapping,
         )
 
-    def start_capture_collection(self, *, graph_key, batch_size):
+    def start_capture_collection(self, *, batch_size):
         """Start once before the capture rendezvous; keep tracing through rebind."""
         if (
             not self.graph_enabled
@@ -317,19 +284,6 @@ class RuntimeUtilizationProfile:
             return
         torch.cuda.profiler.start()
         self._capture_collection_started = True
-        # This is actual startup evidence, not a claim of native node coverage.
-        receipt = dict(
-            schema="tokenspeed.profile_collection/v1",
-            run_id=self.config.run_id,
-            rank=self.rank,
-            process_id=os.getpid(),
-            event="cuda_profiler_started_before_capture_rendezvous",
-            graph_key=graph_key,
-            next_capture_sequence=self._capture_sequence + 1,
-        )
-        target = Path(self.config.output_dir) / f"rank-{self.rank}.collection.json"
-        with target.open("x") as stream:
-            json.dump(receipt, stream, allow_nan=False)
 
     def arm(self) -> bool:
         """Arm the logical window and report whether CUDA collection is running."""
@@ -352,6 +306,7 @@ class RuntimeUtilizationProfile:
 
     def stop(self):
         self._window.stop()
+        self._finish_eager(None)
         state = self._collector().flush_ready()
         report = dict(
             schema="tokenspeed.profile_window/v1",
@@ -471,9 +426,7 @@ class RuntimeUtilizationProfile:
                     max_metadata_bytes=self.config.max_metadata_bytes,
                     eager_step={
                         **step.identity(),
-                        "profile_config_sha256": self.source_context[
-                            "profile_config_sha256"
-                        ],
+                        "profile_config_sha256": self.profile_config_sha256,
                     },
                 )
                 try:
@@ -490,36 +443,14 @@ class RuntimeUtilizationProfile:
                     yield
             step.bind_eager_timeline(timeline)
 
-    @contextmanager
-    def iteration(self, *, step: int, identity: ProfileStep | None = None):
-        previous = self.current_step
-        self.current_step = identity
-        if identity is None:
-            try:
-                yield
-            finally:
-                self.current_step = previous
-            return
-        if self.graph_enabled:
-            try:
-                yield
-            finally:
-                self.current_step = previous
-            return
-        # Preserve the established eager timeline entry while adding standard
-        # module scopes. Graph mode never enters this synchronizing finalizer.
-        if self._finished:
-            yield
-            self.current_step = previous
-            return
-        if self._timeline is None:
-            hooks = ExitStack()
-            try:
-                for module, layer_id, name in self.modules:
-                    hooks.enter_context(
-                        self.session.watch_module(module, layer_id=layer_id, name=name)
-                    )
-                timeline = NvtxTimeline(
+    def _start_eager(self):
+        with ExitStack() as stack:
+            for module, layer_id, name in self.modules:
+                stack.enter_context(
+                    self.session.watch_module(module, layer_id=layer_id, name=name)
+                )
+            stack.enter_context(
+                NvtxTimeline(
                     self.session,
                     costs=self.costs,
                     hardware=self.hardware,
@@ -528,30 +459,37 @@ class RuntimeUtilizationProfile:
                     output=self.output,
                     max_metadata_bytes=self.config.max_metadata_bytes,
                 )
-                timeline.__enter__()
-            except BaseException:
-                hooks.close()
-                self.current_step = previous
-                raise
-            self._eager_hooks = hooks
-            self._timeline = timeline
-        error = None
+            )
+            self._eager_stack = stack.pop_all()
+
+    def _finish_eager(self, error: BaseException | None):
+        stack, self._eager_stack = self._eager_stack, None
+        if stack is None:
+            return
+        self._finished = True
+        with allow_host_sync(
+            "finalize eager utilization metadata after its last batch"
+        ):
+            if error is None:
+                stack.close()
+            else:
+                stack.__exit__(type(error), error, error.__traceback__)
+
+    @contextmanager
+    def iteration(self, *, step: int, identity: ProfileStep | None = None):
+        previous, self.current_step = self.current_step, identity
         try:
+            if identity is None or self.graph_enabled or self._finished:
+                yield
+                return
+            if self._eager_stack is None:
+                self._start_eager()
             with self.session.iteration(iter_id=step, metadata=self.static_metadata):
                 yield
-        except BaseException as exc:
-            error = exc
+            if self._window.selected >= self.config.num_steps:
+                self._finish_eager(None)
+        except BaseException as error:
+            self._finish_eager(error)
             raise
         finally:
             self.current_step = previous
-            if error is not None or self._window.selected >= self.config.num_steps:
-                self._finished = True
-                with allow_host_sync(
-                    "finalize eager utilization metadata after its last batch"
-                ):
-                    self._timeline.__exit__(
-                        type(error) if error is not None else None,
-                        error,
-                        error.__traceback__ if error is not None else None,
-                    )
-                self._eager_hooks.close()

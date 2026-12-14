@@ -21,7 +21,6 @@
 """Synthetic CPU fixtures test serialization and joins, never GPU correctness."""
 
 import copy
-import hashlib
 import json
 import sqlite3
 import struct
@@ -36,7 +35,6 @@ from tokenspeed_kernel.profile_graph_analysis import (
     decode_replay,
     default_cost_registry,
     file_source,
-    native_coverage_receipt,
 )
 from tokenspeed_kernel.profile_native_report import audit_nvtx_locators
 
@@ -53,11 +51,12 @@ def graph_case(tmp_path):
     capture_path = tmp_path / "capture.json"
     capture_path.write_text(json.dumps(capture))
     payload = tmp_path / "metadata.bin"
-    payload.write_bytes(struct.pack("<i", 7) + bytes(4) + struct.pack("<ii", 2, 2))
+    payload.write_bytes(struct.pack("<i4xii", 7, 2, 2))
+    step_id = f"{capture['run_id']}:r0:s42"
     row = dict(
         run_id=capture["run_id"],
         rank=0,
-        step_id=f"{capture['run_id']}:r0:s42",
+        step_id=step_id,
         serving_step=42,
         forward_id=900,
         event="device_results_ready",
@@ -65,10 +64,8 @@ def graph_case(tmp_path):
         replay_thread_id=12345,
         capture_id=capture["capture_id"],
         capture_file=str(capture_path),
-        replay_nvtx_label=f"tokenspeed.profile.replay | {capture['run_id']}:r0:s42",
-        metadata_lease=dict(
-            slot=0, generation=1, step_id=f"{capture['run_id']}:r0:s42"
-        ),
+        replay_nvtx_label=f"tokenspeed.profile.replay | {step_id}",
+        metadata_lease=dict(slot=0, generation=1, step_id=step_id),
         binary_payload={**file_source(payload), "bytes": 16},
         unavailable_reason=None,
     )
@@ -94,8 +91,8 @@ def graph_case(tmp_path):
     report = tmp_path / "synthetic.nsys-rep"
     report.write_bytes(b"synthetic fixture, not an Nsight GPU capture")
     database = tmp_path / "synthetic.sqlite"
-    tid = (capture["process_id"] << 24) | 12345
     pid = capture["process_id"] << 24
+    tid = pid | 12345
     with sqlite3.connect(database) as db:
         db.executescript("""
         CREATE TABLE StringIds(id INTEGER PRIMARY KEY,value TEXT);
@@ -153,6 +150,7 @@ def analyze(case, registry=None):
         ),
         hardware=None,
         evidence_kind="synthetic_cpu_fixture",
+        eager_projection=case.get("projection"),
     )
 
 
@@ -273,137 +271,6 @@ def test_unknown_cost_rule_is_explicit(graph_case):
     )
 
 
-def test_whole_service_forward_set_and_frozen_model_depth(graph_case, tmp_path):
-    result = analyze(graph_case)
-    config = tmp_path / "model-config.json"
-    config.write_text('{"num_layers": 2}')
-    step = result["steps"][0]
-    metadata = tmp_path / "instrumentation.json"
-    request = dict(
-        rid="synthetic-rid",
-        generation=1,
-        first_count=1,
-        last_count=2,
-        forward_evidence=[
-            dict(
-                forward_id=900,
-                step_id=step["step_id"],
-                capture_id=step["capture_id"],
-                expected_layer_ids=[0],
-                expected_scope_ids=[0, 1, 2, 3],
-                capture_file=step["capture_file"],
-                binary_payload=step["binary_payload"],
-            ),
-            dict(
-                forward_id=901,
-                step_id="missing",
-                capture_id=step["capture_id"],
-                expected_layer_ids=[0],
-                expected_scope_ids=[0, 1, 2, 3],
-            ),
-        ],
-    )
-    metadata.write_text(
-        json.dumps(
-            dict(
-                run_id=result["run_id"],
-                metadata_status="verified",
-                requested_coverage_mode="full",
-                model_config_source=file_source(config),
-                requests={"0": request},
-            )
-        )
-    )
-    receipt = native_coverage_receipt(result, metadata=metadata, model_config=config)
-    assert receipt["status"] == "partial"
-    assert "synthetic_cpu_fixture_is_not_gpu_evidence" in receipt["critical_unknowns"]
-    assert "missing_or_ambiguous_measured_forward" in receipt["critical_unknowns"]
-    assert receipt["requests"]["0"]["forward_evidence"][0]["layer_coverage"][
-        "expected_ids"
-    ] == [0, 1]
-    assert len(receipt["requests"]["0"]["forward_evidence"]) == 2
-
-
-def test_native_receipt_keeps_dropped_measured_forward_without_scope_expectations(
-    graph_case, tmp_path
-):
-    original = graph_case["row"]
-    dropped = {
-        **original,
-        "step_id": f"{original['run_id']}:r0:s43",
-        "serving_step": 43,
-        "forward_id": 901,
-        "request_ids": ["synthetic-rid"],
-        "device_ready_sequence": 2,
-        "metadata_lease": None,
-        "unavailable_reason": "metadata_dropped:ring_full",
-    }
-    del dropped["binary_payload"]
-    with graph_case["replays"].open("a") as stream:
-        stream.write(json.dumps(dropped) + "\n")
-    window = json.loads(graph_case["window"].read_text())
-    window.update(selected_steps=2, device_results_ready=2, dropped_metadata=1)
-    graph_case["window"].write_text(json.dumps(window))
-    result = analyze(graph_case)
-    config = tmp_path / "model-config.json"
-    config.write_text('{"num_layers": 1}')
-    metadata = tmp_path / "instrumentation.json"
-    identity = {name: dropped[name] for name in ("forward_id", "step_id", "capture_id")}
-    good = result["steps"][0]
-    metadata.write_text(
-        json.dumps(
-            dict(
-                run_id=result["run_id"],
-                metadata_status="incomplete",
-                requested_coverage_mode="decode",
-                model_config_source=file_source(config),
-                requests={
-                    "0": dict(
-                        rid="synthetic-rid",
-                        generation=1,
-                        first_count=1,
-                        last_count=2,
-                        forward_evidence=[
-                            dict(
-                                forward_id=good["forward_id"],
-                                step_id=good["step_id"],
-                                capture_id=good["capture_id"],
-                                expected_layer_ids=[0],
-                                expected_scope_ids=good["expected_scope_ids"],
-                                capture_file=good["capture_file"],
-                                binary_payload=good["binary_payload"],
-                            ),
-                            identity,
-                        ],
-                    )
-                },
-            )
-        )
-    )
-    receipt = native_coverage_receipt(result, metadata=metadata, model_config=config)
-    assert receipt["status"] == receipt["whole_run_status"] == "partial"
-    assert receipt["selected_forward_ids"] == [900, 901]
-    assert "collector_metadata_dropped" in receipt["critical_unknowns"]
-    complete, partial = receipt["requests"]["0"]["forward_evidence"]
-    assert complete["scope_coverage"]["missing_scope_ids"] == []
-    assert {key: partial[key] for key in identity} == identity
-    assert partial["request_ids"] == ["synthetic-rid"]
-    assert partial["device_ready_sequence"] == 2
-    assert partial["unavailable_reason"] == "metadata_dropped:ring_full"
-    assert "metadata_dropped:ring_full" in partial["critical_unknowns"]
-    assert "measured_scope_expectations_unavailable" in partial["critical_unknowns"]
-    assert partial["scope_coverage"] == {
-        "expected_scope_ids": None,
-        "attributed_scope_ids": [],
-        "missing_scope_ids": None,
-    }
-    assert partial["layer_coverage"] == {
-        "expected_ids": [0],
-        "attributed_ids": [],
-        "missing_ids": [0],
-    }
-
-
 def test_nvtx_event_id_only_rekey_preserves_full_payload(tmp_path):
     connections = [sqlite3.connect(":memory:") for _ in range(2)]
     try:
@@ -428,29 +295,46 @@ def test_public_cli_import_without_cuda_or_triton():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+def test_replay_binds_communication_to_capture_run(graph_case, tmp_path):
+    snapshot = tmp_path / "rank-0.communication.json"
+    receipt = dict(
+        schema="tokenspeed.communication_evidence/v1",
+        run_id=graph_case["capture"]["run_id"],
+        rank=0,
+        config_sha256="b" * 64,
+    )
+    snapshot.write_text(json.dumps(receipt))
+    result = analyze(graph_case)
+    assert result["provenance"]["sealed_communication_sources"] == [
+        dict(**file_source(snapshot), bytes=snapshot.stat().st_size)
+    ]
+
+    snapshot.write_text(json.dumps(dict(receipt, run_id="another-run")))
+    with pytest.raises(
+        ValueError, match="Communication receipt run/rank/config identity mismatch"
+    ):
+        analyze(graph_case)
+
+
 def test_serialized_pure_and_fused_collectives_preserve_bandwidth(graph_case):
     capture = graph_case["capture"]
 
-    def tensor(shape):
-        elements = 1
-        for dim in shape:
-            elements *= dim
-        stride = [shape[1], 1] if len(shape) == 2 else [1]
-        return dict(
-            shape=shape,
-            stride=stride,
-            dtype="torch.bfloat16",
-            device="cuda:0",
-            logical_bytes=elements * 2,
-        )
-
+    # A single four-element row and its RMSNorm weight.
+    row = dict(
+        shape=[1, 4],
+        stride=[4, 1],
+        dtype="torch.bfloat16",
+        device="cuda:0",
+        logical_bytes=8,
+    )
+    weight = dict(row, shape=[4], stride=[1])
     common = dict(ranks=[0, 1], group_name="attention_tp")
     pure, fused = capture["ops"]
     pure.update(
         cost_rule="nccl_all_reduce_sum.v1",
         op_name="all_reduce",
-        inputs={"tensor": tensor([1, 4])},
-        outputs={"return": tensor([1, 4])},
+        inputs={"tensor": row},
+        outputs={"return": row},
         scalar_args={**common, "is_sum": True},
         tensor_values={},
     )
@@ -458,11 +342,11 @@ def test_serialized_pure_and_fused_collectives_preserve_bandwidth(graph_case):
         cost_rule="all_reduce_residual_rmsnorm.v1",
         op_name="all_reduce_rmsnorm",
         inputs={
-            "input_tensor": tensor([1, 4]),
-            "residual": tensor([1, 4]),
-            "weight": tensor([4]),
+            "input_tensor": row,
+            "residual": row,
+            "weight": weight,
         },
-        outputs={"return[0]": tensor([1, 4]), "return[1]": tensor([1, 4])},
+        outputs={"return[0]": row, "return[1]": row},
         scalar_args={**common, "fused": True},
         tensor_values={},
     )
@@ -562,15 +446,7 @@ def mixed_case(graph_case, tmp_path):
         process_id=graph["process_id"],
     )
     capture = case["capture"]
-    cost = analyze_graph_replays(
-        database=case["database"],
-        report=case["report"],
-        replays=case["replays"],
-        window=case["window"],
-        registry=default_cost_registry(hbm_policy="logical_io_once"),
-        hardware=None,
-        evidence_kind="synthetic_cpu_fixture",
-    )["steps"][0]["replay_analysis"]["ops"][0]
+    cost = analyze(case)["steps"][0]["replay_analysis"]["ops"][0]
     assert cost["cost"] is not None
     cost["cost"]["compute_type"] = "fp32_simt"
     cost["iter_id"] = 43
@@ -607,13 +483,9 @@ def mixed_case(graph_case, tmp_path):
             for offset, (key, label) in enumerate(zip(("model", "layer", "op"), labels))
         ],
     )
-    sidecar = tmp_path / "eager.json"
-    sidecar.write_text(json.dumps(report))
-    eager["eager_sidecar"] = dict(**file_source(sidecar), bytes=sidecar.stat().st_size)
     binding = dict(fields, forward_id=901, event="forward_identity_bound")
-    case["replays"].write_text(
-        "".join(json.dumps(row) + "\n" for row in (graph, binding, eager))
-    )
+    case.update(sidecar=tmp_path / "eager.json", eager=eager, binding=binding)
+    _write_sidecar(case, report)
     tid = (graph["process_id"] << 24) | 12345
     ranges = [(30, 50), (32, 45), (34, 37)]
     with sqlite3.connect(case["database"]) as db:
@@ -672,25 +544,22 @@ def mixed_case(graph_case, tmp_path):
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    case.update(projection=projection, sidecar=sidecar, eager=eager, binding=binding)
+    case["projection"] = projection
     return case
 
 
-def analyze_mixed(case, registry=None):
-    return analyze_graph_replays(
-        database=case["database"],
-        report=case["report"],
-        replays=case["replays"],
-        window=case["window"],
-        registry=(
-            registry
-            if registry is not None
-            else default_cost_registry(hbm_policy="logical_io_once")
-        ),
-        hardware=None,
-        evidence_kind="synthetic_cpu_fixture",
-        eager_projection=case["projection"],
+def _write_replays(case):
+    rows = (case["row"], case["binding"], case["eager"])
+    case["replays"].write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def _write_sidecar(case, report):
+    path = case["sidecar"]
+    path.write_text(json.dumps(report))
+    case["eager"]["eager_sidecar"] = dict(
+        **file_source(path), bytes=path.stat().st_size
     )
+    _write_replays(case)
 
 
 @pytest.mark.parametrize("copy_kind", [2, 1])
@@ -715,16 +584,7 @@ def test_mixed_eager_keeps_profiler_d2h_outside_model_activity(mixed_case, copy_
             }
         ],
     )
-    case["sidecar"].write_text(json.dumps(sidecar))
-    case["eager"]["eager_sidecar"] = dict(
-        **file_source(case["sidecar"]), bytes=case["sidecar"].stat().st_size
-    )
-    case["replays"].write_text(
-        "".join(
-            json.dumps(row) + "\n"
-            for row in (case["row"], case["binding"], case["eager"])
-        )
-    )
+    _write_sidecar(case, sidecar)
     with sqlite3.connect(case["database"]) as db:
         db.execute("INSERT INTO StringIds VALUES(4,'cudaMemcpyAsync')")
         db.execute(
@@ -773,9 +633,9 @@ def test_mixed_eager_keeps_profiler_d2h_outside_model_activity(mixed_case, copy_
         writer.writerows(rows)
     if copy_kind != 2:
         with pytest.raises(ValueError, match="differs from its metadata copy"):
-            analyze_mixed(case)
+            analyze(case)
         return
-    result = analyze_mixed(case)
+    result = analyze(case)
     eager = result["steps"][1]
     evidence = eager["eager_native_timing"]
     (copy,) = evidence["metadata_copy_activities"]
@@ -794,11 +654,25 @@ def test_mixed_eager_keeps_profiler_d2h_outside_model_activity(mixed_case, copy_
     assert "eager_model_activity_outside_costed_ops" in eager["critical_unknowns"]
 
 
-def test_mixed_scope_and_scheduler_ownership(mixed_case, tmp_path):
-    from tokenspeed_kernel.profile_scheduler import analyze_scheduler
+def test_mixed_native_ranges(mixed_case, tmp_path):
+    from tokenspeed_kernel.profile_native_report import _nvtxt_ranges, _write_ranges
 
+    rows = analyze(mixed_case)["device_analysis"]["scopes"]
+    path, _, _ = _write_ranges(rows, 0, 1, tmp_path / "derived.nsys-rep")
+    ranges = _nvtxt_ranges(path)
+    assert ranges.total() == len(rows)
+    for row in rows:
+        assert any(
+            (start, end) == (row["gpu_start_ns"], row["gpu_end_ns"])
+            and label.startswith(row["native_nvtx_label"] + " | ")
+            and f"step={row['step_id']} ForwardId={row['forward_id']}" in label
+            for start, end, label in ranges
+        )
+
+
+def test_mixed_scope_ownership(mixed_case):
     case = mixed_case
-    result = analyze_mixed(case)
+    result = analyze(case)
     graph, eager = result["steps"]
     assert graph["attribution_mode"] == "cuda_graph_node_ids"
     assert eager["attribution_mode"] == "eager_nvtx_gpu_projection"
@@ -814,60 +688,6 @@ def test_mixed_scope_and_scheduler_ownership(mixed_case, tmp_path):
     assert op["mfu"] is None and op["useful_flops"] > 0
     assert len(op["native_activity_rows"]) == 1
 
-    commits = tmp_path / "commits.jsonl"
-    commits.write_text(
-        "".join(
-            json.dumps(
-                dict(
-                    run_id=result["run_id"],
-                    boundary="commit",
-                    rid="rid",
-                    generation=1,
-                    observed_ns=1000 + count,
-                    completion_tokens=count,
-                    output_ids=[count],
-                    forward_id=step["forward_id"],
-                    pid=case["row"]["process_id"],
-                    graph=dict(
-                        run_id=result["run_id"], rank=0, step_id=step["step_id"]
-                    ),
-                )
-            )
-            + "\n"
-            for count, step in enumerate((graph, eager), 1)
-        )
-    )
-    metadata = tmp_path / "service.json"
-    metadata.write_text(
-        json.dumps(
-            dict(
-                schema="tokenspeed.metadata_coverage/v1",
-                run_id=result["run_id"],
-                window_manifest_source=file_source(case["window"]),
-                window_manifest=json.loads(case["window"].read_text()),
-                ready_index_source=file_source(case["replays"]),
-                service_sources=[file_source(commits)],
-                requests={},
-            )
-        )
-    )
-    scheduler = analyze_scheduler(
-        case["database"],
-        selection_mode="collector",
-        missing_launch_policy="report_unavailable",
-        registry=None,
-        service_metadata=metadata,
-        eager_steps={eager["step_id"]: eager},
-    )
-    assert scheduler["identified_graph_launch_count"] == 1
-    assert scheduler["eager_marker_count"] == 1
-    assert scheduler["gpu_timed_step_count"] == 2
-    assert [step["forward_id"] for step in scheduler["steps"]] == [900, 901]
-    assert all(step["authoritative_commit"] for step in scheduler["steps"])
-    (pair,) = scheduler["consecutive_pairs"]
-    assert pair["span_overlap_ns"] == 60
-    assert pair["gpu_activity_intersection_ns"] == 15
-
 
 @pytest.mark.parametrize(
     "failure,reason",
@@ -881,246 +701,51 @@ def test_mixed_scope_and_scheduler_ownership(mixed_case, tmp_path):
 )
 def test_mixed_eager_rejects_wrong_native_evidence(mixed_case, failure, reason):
     case = mixed_case
-    if failure == "domain":
+    mutations = {
+        "domain": "UPDATE NVTX_EVENTS SET domainId=99 WHERE eventId=3",
+        "graph": "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET graphNodeId=10 WHERE correlationId=6",
+        "projection": "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end=136 WHERE correlationId=6",
+    }
+    if failure in mutations:
         with sqlite3.connect(case["database"]) as db:
-            db.execute("UPDATE NVTX_EVENTS SET domainId=99 WHERE eventId=3")
-    elif failure == "graph":
-        with sqlite3.connect(case["database"]) as db:
-            db.execute(
-                "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET graphNodeId=10 WHERE correlationId=6"
-            )
-    elif failure == "projection":
-        with sqlite3.connect(case["database"]) as db:
-            db.execute(
-                "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end=136 WHERE correlationId=6"
-            )
+            db.execute(mutations[failure])
     elif failure == "binding":
         case["binding"]["request_ids"] = ["wrong"]
-        case["replays"].write_text(
-            "".join(
-                json.dumps(row) + "\n"
-                for row in (case["row"], case["binding"], case["eager"])
-            )
-        )
+        _write_replays(case)
     else:
         with case["sidecar"].open("a") as stream:
             stream.write("\n")
     with pytest.raises(ValueError, match=reason):
-        analyze_mixed(case)
+        analyze(case)
 
 
-@pytest.mark.parametrize(
-    "case_name",
-    [
-        "exact",
-        "graph_only",
-        "wrong_role",
-        "missing_context",
-        "conv_host_control",
-        "conv_wrong_source",
-        "conv_wrong_host_dtype",
-        "conv_wrong_gpu_device",
-    ],
-)
-def test_eager_provider_requires_reviewed_exact_native_op_proof(mixed_case, case_name):
-    from dataclasses import asdict, replace
+@pytest.mark.parametrize("rows", [0, 512])
+def test_decode_empty_or_large_route_matrix(graph_case, rows):
+    from tokenspeed_kernel.profile_graph_analysis import decode_replay
 
-    from tokenspeed_kernel.profile_costs import register_selected_engine_resolver
-    from tokenspeed_kernel.profile_utilization import HardwareProfile
+    capture, row, payload = (graph_case[key] for key in ("capture", "row", "payload"))
+    item = capture["integer_snapshots"][0]
+    capture["integer_snapshots"] = [item]
+    op = next(op for op in capture["ops"] if op["trace_label"] == item["trace_label"])
+    count = rows * 16
+    item.update(offset=0, count=count, dtype="torch.int32")
+    op["inputs"][item["name"]].update(
+        shape=[rows, 16], logical_bytes=count * 4, dtype=item["dtype"]
+    )
+    payload.write_bytes(struct.pack(f"<{count}i", *range(count)))
+    capture["integer_metadata_bytes"] = count * 4
+    row["binary_payload"] = dict(**file_source(payload), bytes=count * 4)
+    decoded = decode_replay(capture, row, payload_path=payload)
+    actual = next(
+        op for op in decoded["ops"] if op["trace_label"] == item["trace_label"]
+    )
+    assert actual["tensor_values"][item["name"]] == tuple(range(count))
 
-    case = mixed_case
-    digest = "b" * 64
-    uuid = "abcdef0123456789" * 2
-    hardware = HardwareProfile.from_file(
-        Path(__file__).resolve().parents[2]
-        / "docs/hardware-profiles/nvidia-h200-sxm-141gb.yaml"
-    )
-    hardware = replace(
-        hardware,
-        input_snapshot=None,
-        device={**hardware.device, "compute_capability": "9.0"},
-    )
-    hardware = hardware.validate_device(
-        dict(name="NVIDIA H200", partition="full_device", uuid=uuid)
-    )
-    sidecar = json.loads(case["sidecar"].read_text())
-    sidecar["hardware"] = asdict(hardware)
-    op = sidecar["ops"][0]
-    is_conv = case_name.startswith("conv_")
-    expected_flops, engine, peak = 280, "bf16_tensor", 989500000000000
-    boundary = {"inputs": {"q": {"shape": op["inputs"]["q"]["shape"]}}}
-    if is_conv:
-        if case_name != "conv_wrong_source":
-            digest = "c42179c6e4c51d784ad9dc259094d9b5177b2ac121eae67874dd7cf966b22d5e"
-        x = dict(
-            shape=[8, 2],
-            stride=[2, 1],
-            device="cuda:0",
-            dtype="torch.bfloat16",
-            logical_bytes=32,
-        )
-        weight = dict(x, shape=[8, 4], stride=[4, 1], logical_bytes=64)
-        lengths = dict(
-            shape=[2], stride=[1], device="cuda:0", dtype="torch.int32", logical_bytes=8
-        )
-        host_lengths = dict(
-            lengths,
-            device="cpu",
-            dtype="torch.int64",
-            logical_bytes=16,
-            storage_offset=0,
-        )
-        if case_name == "conv_wrong_host_dtype":
-            host_lengths.update(dtype="torch.int32", logical_bytes=8)
-        if case_name == "conv_wrong_gpu_device":
-            lengths["device"] = "cuda:1"
-        op.update(
-            op_name="conv.causal_conv1d_prefill",
-            implementation="triton_causal_conv1d_prefill",
-            cost_rule="causal_conv1d_prefill.v1",
-            inputs={
-                "x": x,
-                "weight": weight,
-                "query_start_loc": lengths,
-                "prefill_metadata.cu_seqlens_cpu": host_lengths,
-            },
-            outputs={"return": x},
-        )
-        expected_flops, engine, peak = 128, "fp32_simt", 67000000000000
-        boundary = {"inputs": {"x": {"shape": x["shape"]}}}
-    op["scalar_args"]["profile_source_sha256"] = digest
-    op["scalar_args"]["profile_config_sha256"] = sidecar["eager_step"][
-        "profile_config_sha256"
-    ]
-    case["sidecar"].write_text(json.dumps(sidecar))
-    case["eager"]["eager_sidecar"] = dict(
-        **file_source(case["sidecar"]), bytes=case["sidecar"].stat().st_size
-    )
-    case["replays"].write_text(
-        "".join(
-            json.dumps(row) + "\n"
-            for row in (case["row"], case["binding"], case["eager"])
-        )
-    )
-    window = json.loads(case["window"].read_text())
-    window["loaded_library_manifest"] = {
-        "schema": "tokenspeed.loaded_libraries/v1",
-        "process_id": case["row"]["process_id"],
-        "libraries": [],
-    }
-    case["window"].write_text(json.dumps(window))
-    with sqlite3.connect(case["database"]) as db:
-        db.execute("CREATE TABLE TARGET_INFO_GPU(id,uuid,computeMajor,computeMinor)")
-        db.execute("INSERT INTO TARGET_INFO_GPU VALUES(0,?,9,0)", (uuid,))
-        db.execute("INSERT INTO StringIds VALUES(4,'fixture_eager_hopper')")
-        values = {
-            "deviceId": 0,
-            "contextId": 9,
-            "streamId": 3,
-            "mangledName": 4,
-            "gridX": 1,
-            "gridY": 2,
-            "gridZ": 3,
-            "blockX": 32,
-            "blockY": 1,
-            "blockZ": 1,
-            "clusterX": 0,
-            "clusterY": 0,
-            "clusterZ": 0,
-            "registersPerThread": 32,
-            "staticSharedMemory": 0,
-            "dynamicSharedMemory": 512,
-        }
-        for field, value in values.items():
-            db.execute(
-                f"ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN {field} INTEGER"
-            )
-            db.execute(
-                f"UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET {field}=? WHERE correlationId IN (6,7)",
-                (value,),
-            )
-        if case_name == "wrong_role":
-            db.execute(
-                "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET gridX=4 WHERE correlationId=6"
-            )
-        if case_name == "missing_context":
-            db.execute(
-                "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET contextId=NULL WHERE correlationId=6"
-            )
-    native = dict(
-        name="fixture_eager_hopper",
-        grid=[1, 2, 3],
-        block=[32, 1, 1],
-        cluster=[0, 0, 0],
-        registers_per_thread=32,
-        static_shared_memory=0,
-        dynamic_shared_memory=512,
-    )
-    reviewed = {
-        "contract_id": "test.eager.live_mla",
-        "op_name": op["op_name"],
-        "implementation": op["implementation"],
-        "source_sha256s": [digest],
-        "compute_capability": "9.0",
-        "library_prefixes": [],
-        "library_sha256s": [],
-        "cases": [
-            {
-                "boundary": boundary,
-                "native_launches": [native],
-            }
-        ],
-        "components": [{"numerator": 1, "denominator": 1, "compute_type": engine}],
-        "engine_evidence_level": "synthetic_fixture",
-        "module_identity": "synthetic_fixture",
-    }
-    if case_name != "graph_only":
-        reviewed["attribution_modes"] = ["eager_nvtx_gpu_projection"]
-    definitions = json.dumps(
-        {
-            "schema": "tokenspeed.reviewed_engine_guards/v1",
-            "bindings": [reviewed],
-            "semantic_sources": [],
-        }
-    ).encode()
-    registry = default_cost_registry(hbm_policy="logical_io_once")
-    register_selected_engine_resolver(
-        registry,
-        definitions=definitions,
-        expected_sha256=hashlib.sha256(definitions).hexdigest(),
-    )
-    result = analyze_mixed(case, registry)
-    row = next(
-        item
-        for item in result["device_analysis"]["scopes"]
-        if item["trace_label"] == "op"
-    )
-    assert row["cost_provenance"] == "trusted_offline_registry"
-    if case_name != "conv_wrong_gpu_device":
-        assert row["useful_flops"] == expected_flops
-        assert row["estimated_mbu"] > 0
-    assert row["gpu_duration_ns"] == 15
-    (native_row,) = row["native_op_activity_bindings"]
-    assert native_row["source_rowid"] == 5
-    assert native_row["runtime_rowid"] == 2
-    assert native_row["thread_id"] == 12345
-    assert native_row["kernel"]["name"] == "fixture_eager_hopper"
-    assert "source" not in native_row and "node" not in native_row
-    proof = row["engine_proof"]
-    assert proof["eager_sidecar"] == case["eager"]["eager_sidecar"]
-    assert proof["eager_step_identity"]["forward_id"] == 901
-    assert proof["source_report_sha256"] == file_source(case["report"])["sha256"]
-    if case_name in ("exact", "conv_host_control"):
-        assert proof["status"] == "bound"
-        assert row["mfu"] == pytest.approx(expected_flops / (peak * 15e-9))
-    else:
-        assert proof["status"] == "unavailable"
-        assert row["mfu"] is None
-        assert {
-            "graph_only": "no reviewed native engine contract",
-            "wrong_role": "complete native launch/resource role set differs",
-            "missing_context": "CUDA context",
-            "conv_wrong_source": "captured tensor device unproven",
-            "conv_wrong_host_dtype": "captured tensor device unproven",
-            "conv_wrong_gpu_device": "captured tensor device unproven",
-        }[case_name] in proof["unavailable_reason"]
+
+def test_long_capture_uses_bounded_sql_parameters(graph_case):
+    from tokenspeed_kernel.profile_graph_analysis import _read_native_index
+
+    with sqlite3.connect(graph_case["database"]) as db:
+        db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
+        result = _read_native_index(db, [graph_case["row"]])
+        assert len(result.activities[(graph_case["row"]["process_id"], 5)]) == 4

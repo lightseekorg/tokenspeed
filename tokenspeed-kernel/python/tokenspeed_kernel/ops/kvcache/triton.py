@@ -34,7 +34,7 @@ from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.op_profile import OpProfile, wrap_op_for_profiling
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     index_k_scale_dtype,
@@ -51,7 +51,7 @@ from tokenspeed_kernel.platform import (
     current_platform,
     pdl_enabled,
 )
-from tokenspeed_kernel.registry import KernelSpec, Priority, register_kernel
+from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 _PER_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_GRID_CAP", "64"))
@@ -1862,6 +1862,7 @@ def _set_mla_kv_buffer_per_loc_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@profile_function("kvcache", "mla_scatter", profile=OpProfile("mla_cache_scatter.v1"))
 def set_mla_kv_buffer_triton(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,
@@ -1973,15 +1974,6 @@ def set_mla_kv_buffer_triton(
             MAX_FINITE=max_finite,
             **extra_kwargs,
         )
-
-
-set_mla_kv_buffer_triton = wrap_op_for_profiling(
-    set_mla_kv_buffer_triton,
-    spec=KernelSpec(
-        name="set_mla_kv_buffer_triton", family="kvcache", mode="mla_scatter"
-    ),
-    profile=OpProfile(cost_rule="mla_cache_scatter.v1"),
-)
 
 
 @dataclass(frozen=True, eq=False)
@@ -2472,6 +2464,7 @@ def _get_mla_kv_buffer_per_loc_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@profile_function("kvcache", "mla_gather", profile=OpProfile("mla_cache_gather.v1"))
 def get_mla_kv_buffer_triton(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,
@@ -2549,15 +2542,6 @@ def get_mla_kv_buffer_triton(
             ENABLE_PDL=use_pdl,
             **extra_kwargs,
         )
-
-
-get_mla_kv_buffer_triton = wrap_op_for_profiling(
-    get_mla_kv_buffer_triton,
-    spec=KernelSpec(
-        name="get_mla_kv_buffer_triton", family="kvcache", mode="mla_gather"
-    ),
-    profile=OpProfile(cost_rule="mla_cache_gather.v1"),
-)
 
 
 # -----------------------------------------------------------------------------

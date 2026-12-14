@@ -23,14 +23,301 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
 from tokenspeed_kernel import profile_communication as communication
-from tokenspeed_kernel.op_profile import OpCost
-from tokenspeed_kernel.profile_costs import CollectiveTraffic
-from tokenspeed_kernel.profile_utilization import HardwareProfile, scope_metrics
+from tokenspeed_kernel.op_profile import OpCost, OpRecord, TensorDescription
+from tokenspeed_kernel.profile_communication_inventory import (
+    capture_inventory,
+    communication_inventory,
+)
+from tokenspeed_kernel.profile_costs import CollectiveTraffic, DenseMatmulCost
+from tokenspeed_kernel.profile_native_report import _mfu_display, _scope_message
+from tokenspeed_kernel.profile_utilization import (
+    HardwareProfile,
+    _partition_from_inventory,
+    hardware_for_analysis,
+    scope_metrics,
+)
+
+PROFILES = Path(__file__).resolve().parents[2] / "docs" / "hardware-profiles"
+
+
+@pytest.mark.parametrize("path", sorted(PROFILES.glob("*.yaml")), ids=lambda p: p.stem)
+def test_published_profiles_roundtrip_with_input_provenance(path):
+    profile = HardwareProfile.from_file(path)
+    assert profile.schema_version == 2
+    assert (
+        profile.input_snapshot["sha256"]
+        == hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    assert profile.input_snapshot["content"] == path.read_text()
+    report = json.loads(json.dumps(asdict(profile)))
+    assert hardware_for_analysis(report, path) == profile
+    assert hardware_for_analysis(report, None).input_snapshot == profile.input_snapshot
+
+
+@pytest.fixture
+def hardware():
+    return HardwareProfile.from_file(PROFILES / "nvidia-h800-pcie-80gb.yaml")
+
+
+@pytest.mark.parametrize(
+    "change", ["units", "engine", "conversion", "sparse", "source", "scope", "names"]
+)
+def test_invalid_structured_profiles_rejected(hardware, change):
+    data = asdict(replace(hardware, input_snapshot=None))
+    metadata = data["compute_metadata"]["bf16_tensor"]
+    if change == "names":
+        data["device"]["match_names"] *= 2
+    else:
+        section, key, value = {
+            "units": (data["units"], "compute", "TFLOP/s"),
+            "scope": (data["device"], "partition", "mig"),
+            "engine": (metadata, "engine", "simt"),
+            "conversion": (metadata, "dense_conversion_factor", 1),
+            "sparse": (metadata, "sparsity", "sparse"),
+            "source": (metadata, "source_id", "missing"),
+        }[change]
+        section[key] = value
+    with pytest.raises(ValueError):
+        HardwareProfile(**data)
+
+
+def _mig_profile(hardware, label, **overrides):
+    # Synthetic capacities test identity only. No MIG peaks are derived.
+    device = dict(hardware.device, partition="mig", mig_profile=label, **overrides)
+    return replace(hardware, device=device, input_snapshot=None)
+
+
+def test_explicit_selection_identity_and_mig_checks(hardware):
+    observed = {"name": hardware.device["match_names"][0], "partition": "full_device"}
+    selected = hardware.validate_device(observed)
+    assert selected.selection["status"] == "explicit_selection_checked"
+    assert "form_factor" in selected.selection["unverified_fields"]
+    assert selected.input_snapshot == hardware.input_snapshot
+    for mismatch in (
+        {"name": "NVIDIA H20"},
+        {"partition": "mig"},
+        {"memory_gb": 94},
+        {"form_factor": "SXM"},
+    ):
+        with pytest.raises(ValueError, match="match"):
+            hardware.validate_device({**observed, **mismatch})
+    mig = _mig_profile(hardware, "1g.10gb", memory_gb=10)
+    with pytest.raises(ValueError, match="MIG profile"):
+        mig.validate_device({**observed, "partition": "mig", "mig_profile": "2g.20gb"})
+
+
+def test_snapshot_tampering_and_offline_override_rejected(hardware, tmp_path):
+    changed = asdict(hardware)
+    changed["input_snapshot"]["content"] += "\n"
+    with pytest.raises(ValueError, match="SHA256"):
+        HardwareProfile(**changed)
+    changed = asdict(hardware)
+    changed["hbm_bytes_per_second"] *= 2
+    with pytest.raises(ValueError, match="saved input"):
+        HardwareProfile(**changed)
+    alternate = tmp_path / "hardware.yaml"
+    alternate.write_text(hardware.input_snapshot["content"] + "\n")
+    with pytest.raises(ValueError, match="SHA256"):
+        hardware_for_analysis(asdict(hardware), alternate)
+    changed = asdict(replace(hardware, input_snapshot=None))
+    changed["hbm_bytes_per_second"] *= 2
+    alternate.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="differs"):
+        hardware_for_analysis(asdict(hardware), alternate)
+
+
+def test_explicit_environment_selection_has_no_default(hardware, monkeypatch):
+    monkeypatch.delenv("TOKENSPEED_PROFILE_HARDWARE", raising=False)
+    monkeypatch.delenv("TOKENSPEED_PROFILE_HARDWARE_SHA256", raising=False)
+    with pytest.raises(ValueError, match="Supply --hardware"):
+        HardwareProfile.from_selection(None)
+    path = hardware.input_snapshot["path"]
+    monkeypatch.setenv("TOKENSPEED_PROFILE_HARDWARE", path)
+    assert HardwareProfile.from_selection(None) == hardware
+    monkeypatch.setenv("TOKENSPEED_PROFILE_HARDWARE_SHA256", "0" * 64)
+    # An explicit downstream path must also honor the launcher's frozen hash.
+    for selection in (None, path):
+        with pytest.raises(ValueError, match="launcher"):
+            HardwareProfile.from_selection(selection)
+
+
+def test_legacy_four_fields_remain_readable_and_identity_unverified(tmp_path):
+    path = tmp_path / "legacy.json"
+    data = dict(
+        name="fixture",
+        compute_flops_per_second={"bf16_tensor": 1000},
+        hbm_bytes_per_second=None,
+        source="analytical fixture",
+    )
+    path.write_text(json.dumps(data))
+    profile = HardwareProfile.from_json(path)
+    assert profile.schema_version == 1
+    assert profile.compute_flops_per_second == data["compute_flops_per_second"]
+    assert (
+        profile.validate_device({"name": "arbitrary"}).selection["status"]
+        == "legacy_unverified"
+    )
+    assert hardware_for_analysis(data, path).input_snapshot == profile.input_snapshot
+
+
+def test_matmul_engine_requires_explicit_contract_not_storage_dtype():
+    a = TensorDescription((2, 3), "torch.bfloat16", (3, 1), "cuda:0", 12)
+    b = replace(a, shape=(3, 4), stride=(4, 1), logical_bytes=24)
+    out = replace(a, shape=(2, 4), stride=(4, 1), logical_bytes=16)
+    op = OpRecord(
+        iter_id=0,
+        layer_id=0,
+        occurrence=0,
+        inner_id=0,
+        op_name="gemm",
+        implementation="fixture",
+        cost_rule="dense",
+        inputs={"a": a, "b": b},
+        outputs={"out": out},
+        cpu_start_ns=0,
+        cpu_duration_ns=0,
+        error=None,
+        trace_label="fixture",
+    )
+    rule = DenseMatmulCost("a", "b", "out")
+    cost = rule(op)
+    assert cost.compute_type is None
+    assert cost.useful_flops == 48
+    declared = replace(op, static_traits={"compute_type": "bf16_tensor"})
+    explicit = rule(declared)
+    assert explicit.compute_type == "bf16_tensor"
+    assert explicit.useful_flops == cost.useful_flops
+    dynamic = rule(replace(declared, scalar_args={"compute_type": "bf16_simt"}))
+    assert dynamic.compute_type == "bf16_simt"
+
+
+def test_partition_matching_requires_exact_uuid_evidence():
+    inventory = (
+        "GPU 0: NVIDIA H800 (UUID: GPU-aaa)\n  MIG 1g.10gb Device 0: (UUID: MIG-bbb)\n"
+    )
+    assert _partition_from_inventory("aaa", inventory)["partition"] == "full_device"
+    assert _partition_from_inventory("bbb", inventory)["partition"] == "mig"
+    assert _partition_from_inventory("MIG-bbb", inventory)["mig_profile"] == "1g.10gb"
+    with pytest.raises(ValueError, match="uniquely"):
+        _partition_from_inventory("ccc", inventory)
+    with pytest.raises(ValueError, match="uniquely"):
+        _partition_from_inventory("aaa", inventory + inventory)
+
+
+def test_cuda_uuid_mig_partition_cannot_masquerade_as_full_gpu(hardware, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    import torch
+
+    # A full-size MIG instance can have the full board's nominal memory.
+    properties = SimpleNamespace(
+        name=hardware.device["match_names"][0], total_memory=80_000_000_000, uuid="bbb"
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: properties)
+    inventory = (
+        "GPU 0: NVIDIA H800 (UUID: GPU-aaa)\n  MIG 7g.80gb Device 0: (UUID: MIG-bbb)\n"
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 0, stdout=inventory
+        ),
+    )
+    with pytest.raises(ValueError, match="full-device/MIG"):
+        hardware.validate_cuda_device(0)
+    properties.uuid = "aaa"
+    selected = hardware.validate_cuda_device(0)
+    assert selected.selection["observed"]["partition"] == "full_device"
+    assert (
+        selected.selection["observed"]["partition_evidence"]["inventory"] == inventory
+    )
+
+
+def test_future_explicit_precision_can_be_described_without_schema_code_changes(
+    hardware,
+):
+    data = asdict(replace(hardware, input_snapshot=None))
+    value = data["compute_flops_per_second"].pop("fp8_e4m3_tensor")
+    metadata = data["compute_metadata"].pop("fp8_e4m3_tensor")
+    metadata["precision"] = "fp4_e2m1"
+    data["compute_flops_per_second"]["fp4_e2m1_tensor"] = value
+    data["compute_metadata"]["fp4_e2m1_tensor"] = metadata
+    # Synthetic schema exercise; this does not publish an FP4 peak for H800.
+    assert (
+        HardwareProfile(**data).compute_metadata["fp4_e2m1_tensor"]["precision"]
+        == "fp4_e2m1"
+    )
+
+
+@pytest.mark.parametrize("label", ["1c.3g.40gb", "2c.3g.40gb", "1g.10gb"])
+def test_mig_compute_instance_label_matches_exact_selected_profile(hardware, label):
+    inventory = f"GPU 0: NVIDIA H800 (UUID: GPU-parent)\n  MIG {label}  Device  0: (UUID: MIG-child)\n"
+    observed = _partition_from_inventory("MIG-child", inventory)
+    assert observed["mig_profile"] == label
+    mig = _mig_profile(hardware, label)
+    observed["name"] = hardware.device["match_names"][0]
+    assert mig.validate_device(observed).selection["observed"]["mig_profile"] == label
+    if "c." in label:
+        full_gi = _mig_profile(hardware, label.split("c.", 1)[1])
+        with pytest.raises(ValueError, match="MIG profile"):
+            full_gi.validate_device(observed)
+
+
+@pytest.mark.parametrize("label", ["unknown", "prefix.3g.40gb", "1c.3g.40gb.unknown"])
+def test_unknown_mig_label_does_not_supply_partial_profile_identity(hardware, label):
+    inventory = f"GPU 0: NVIDIA H800 (UUID: GPU-parent)\n  MIG {label} Device 0: (UUID: MIG-child)\n"
+    observed = _partition_from_inventory("MIG-child", inventory)
+    assert observed["mig_profile"] is None
+    mig = _mig_profile(hardware, "3g.40gb")
+    with pytest.raises(ValueError, match="MIG profile"):
+        mig.validate_device({**observed, "name": hardware.device["match_names"][0]})
+
+
+@pytest.mark.parametrize("memory_gb", [96, 141])
+def test_h20_capacity_selects_bandwidth_and_rejects_other_board(memory_gb):
+    profile = HardwareProfile.from_file(PROFILES / f"nvidia-h20-{memory_gb}gb.yaml")
+    observed = dict(name="NVIDIA H20", partition="full_device", memory_gb=memory_gb)
+    assert profile.validate_device(observed).device["sku"] == "H20"
+    assert profile.compute_flops_per_second["bf16_tensor"] == 148e12
+    assert profile.hbm_bytes_per_second == (
+        4e12 if memory_gb == 96 else 6144 / 8 * 3201e6 * 2
+    )
+    with pytest.raises(ValueError, match="memory_gb"):
+        profile.validate_device(
+            {**observed, "memory_gb": 141 if memory_gb == 96 else 96}
+        )
+
+
+# Communication topology and bandwidth.
+def _rank_row(rank, links, **device):
+    return dict(
+        rank=rank,
+        pid=100 + rank,
+        host="fixture-host",
+        uuid=f"GPU-fixture-{rank}",
+        physical_index=rank,
+        switch_device_type=1,
+        links=links,
+        **device,
+    )
+
+
+def _switch_link(address, version, bandwidth, **fields):
+    return dict(
+        active=True,
+        remote_device_type=1,
+        remote_pci=address,
+        version=version,
+        raw_status_bytes_per_second=bandwidth,
+        **fields,
+    )
 
 
 def communication_receipts(directory, *, rows=None, pattern=0):
@@ -51,24 +338,7 @@ def communication_receipts(directory, *, rows=None, pattern=0):
     }
     if rows is None:
         rows = [
-            dict(
-                rank=rank,
-                pid=100 + rank,
-                host="fixture-host",
-                uuid=f"GPU-fixture-{rank}",
-                physical_index=rank,
-                switch_device_type=1,
-                links=[
-                    dict(
-                        active=True,
-                        remote_device_type=1,
-                        remote_pci="switch:0",
-                        version=4,
-                        raw_status_bytes_per_second=25e9,
-                    )
-                ],
-            )
-            for rank in range(2)
+            _rank_row(rank, [_switch_link("switch:0", 4, 25e9)]) for rank in range(2)
         ]
         rows[0]["topology"] = {
             "returncode": 0,
@@ -82,6 +352,7 @@ def communication_receipts(directory, *, rows=None, pattern=0):
     allocation_paths = []
     snapshot_sha = None
     for rank in ranks:
+        identity = dict(run_id="fixture", rank=rank, config_sha256=config_sha)
         write(
             f"rank-{rank}.config.json",
             dict(run_id="fixture", rank=rank, config=config, sha256=config_sha),
@@ -90,9 +361,7 @@ def communication_receipts(directory, *, rows=None, pattern=0):
             f"rank-{rank}.communication.json",
             dict(
                 schema="tokenspeed.communication_evidence/v1",
-                run_id="fixture",
-                rank=rank,
-                config_sha256=config_sha,
+                **identity,
                 rank_evidence=rows,
                 route_sources=sources,
             ),
@@ -116,40 +385,30 @@ def communication_receipts(directory, *, rows=None, pattern=0):
             f"rank-{rank}.mnnvl-allocation-{{sha}}.json",
             dict(
                 schema="tokenspeed.mnnvl_allocation_evidence/v1",
-                run_id="fixture",
-                rank=rank,
-                config_sha256=config_sha,
+                **identity,
                 communication_snapshot_sha256=peer_sha,
                 allocation=allocation,
             ),
         )
         allocation_paths.append(path)
-    capture = dict(
-        run_id="fixture",
-        rank=0,
-        process_id=100,
-        ops=[
-            dict(
-                trace_label="fixture-op",
-                scalar_args=dict(
-                    ranks=ranks,
-                    group_name=None,
-                    comm_backend="trtllm",
-                    comm_workspace="mnnvl",
-                    comm_protocol="mnnvl",
-                    comm_algorithm="oneshot",
-                    comm_pattern=pattern,
-                    comm_use_oneshot=True,
-                    comm_payload_element_size=2,
-                    comm_placement_source=f"{directory / 'rank-0.communication.json'}#sha256={snapshot_sha}#rank_evidence",
-                    logical_batch=1,
-                    query_width=1,
-                    profile_argument_num_global_tokens=1,
-                    comm_payload_bytes=8192,
-                ),
-            )
-        ],
+    scalars = dict(
+        ranks=ranks,
+        group_name=None,
+        comm_backend="trtllm",
+        comm_workspace="mnnvl",
+        comm_protocol="mnnvl",
+        comm_algorithm="oneshot",
+        comm_pattern=pattern,
+        comm_use_oneshot=True,
+        comm_payload_element_size=2,
+        comm_placement_source=f"{directory / 'rank-0.communication.json'}#sha256={snapshot_sha}#rank_evidence",
+        logical_batch=1,
+        query_width=1,
+        profile_argument_num_global_tokens=1,
+        comm_payload_bytes=8192,
     )
+    op = dict(trace_label="fixture-op", scalar_args=scalars)
+    capture = dict(run_id="fixture", rank=0, process_id=100, ops=[op])
     return capture, rows, allocation_paths
 
 
@@ -193,54 +452,70 @@ def test_cached_communication_binding_preserves_each_replays_live_scalars(tmp_pa
     assert capture == original
 
 
-@pytest.fixture
-def h200_rows():
-    ranks = range(8)
-    switches = ["00000000:05:00.0"] * 4 + ["00000000:06:00.0"] * 5
-    switches += ["00000000:07:00.0"] * 5 + ["00000000:08:00.0"] * 4
-    rows = [
-        dict(
-            rank=rank,
-            pid=100 + rank,
-            host="fixture-host",
-            uuid=f"GPU-fixture-{rank}",
-            nvml_uuid=f"GPU-fixture-{rank}",
-            physical_index=rank,
-            pci_device_id=0x233510DE,
-            pci_subsystem_id=0x18BE10DE,
-            mig_mode=0,
-            full_device=True,
-            switch_device_type=1,
-            links=[
-                dict(
-                    link=index,
-                    active=True,
-                    remote_device_type=1,
-                    remote_pci=address,
-                    version=7,
-                    raw_status_bytes_per_second=26.562e9,
-                )
-                for index, address in enumerate(switches)
-            ],
+def board_profile():
+    """Synthetic board evidence exercises the PCI path independently of published SKUs."""
+    profile = HardwareProfile.from_file(PROFILES / "nvidia-h800-sxm-80gb.yaml")
+    capacities = deepcopy(profile.communication_capacities)
+    for capacity in capacities:
+        del capacity["link_version"], capacity["link_version_source_id"]
+        capacity.update(
+            bidirectional_bytes_per_second=400e9,
+            nvlink_board=dict(
+                pci_device_id=0x123410DE,
+                pci_subsystem_id=0x123510DE,
+                switch_count=4,
+                pci_source_id="fixture",
+                generation_source_id="fixture",
+                switch_source_id="fixture",
+            ),
         )
-        for rank in ranks
-    ]
+    return replace(
+        profile,
+        input_snapshot=None,
+        sources=[
+            *profile.sources,
+            dict(
+                id="fixture",
+                title="Synthetic topology",
+                url="https://example.org/fixture",
+                accessed="2026-12-13",
+            ),
+        ],
+        communication_capacities=capacities,
+    )
+
+
+@pytest.fixture
+def board_rows():
+    ranks = range(8)
+    switches = [f"00000000:{bus:02x}:00.0" for bus in range(5, 9) for _ in range(2)]
+    rows = []
+    for rank in ranks:
+        links = [
+            _switch_link(address, 7, 26.562e9, link=i)
+            for i, address in enumerate(switches)
+        ]
+        rows.append(
+            _rank_row(
+                rank,
+                links,
+                nvml_uuid=f"GPU-fixture-{rank}",
+                pci_device_id=0x123410DE,
+                pci_subsystem_id=0x123510DE,
+                mig_mode=0,
+                full_device=True,
+            )
+        )
     header = " ".join(f"GPU{rank}" for rank in ranks)
     topology = [f"\x1b[4m{header} CPU Affinity\x1b[0m"]
     for rank in ranks:
-        widths = " ".join("X" if peer == rank else "NV18" for peer in ranks)
+        widths = " ".join("X" if peer == rank else "NV8" for peer in ranks)
         topology.append(f"GPU{rank} {widths} 0-7")
     rows[0]["topology"] = {"returncode": 0, "stdout": "\n".join(topology)}
     return rows
 
 
-def h200_metrics(directory, rows, *, pattern=0, remove_allocation=False):
-    hardware = HardwareProfile.from_file(
-        Path(__file__).resolve().parents[2]
-        / "docs/hardware-profiles/nvidia-h200-sxm-141gb.yaml"
-    ).validate_device(
-        {"name": "NVIDIA H200", "partition": "full_device", "uuid": rows[0]["uuid"]}
-    )
+def board_metrics(directory, rows, *, pattern=0, remove_allocation=False):
     capture, _, allocations = communication_receipts(
         directory, rows=rows, pattern=pattern
     )
@@ -249,17 +524,24 @@ def h200_metrics(directory, rows, *, pattern=0, remove_allocation=False):
     observation = capture["ops"][0]["scalar_args"] | (
         communication.bind_capture_communication(capture, directory)["fixture-op"]
     )
+    return _board_row(rows, pattern, observation, 8192)
+
+
+def _board_row(rows, pattern, observation, payload):
+    hardware = board_profile().validate_device(
+        {"name": "NVIDIA H800", "partition": "full_device", "uuid": rows[0]["uuid"]}
+    )
     group = f"nccl:None:{tuple(range(len(rows)))}"
     cost = OpCost(
         useful_flops=4096 if pattern == 1 else 0,
         executed_flops=None,
-        logical_read_bytes=8192,
-        logical_write_bytes=8192,
-        estimated_hbm_bytes=16384,
+        logical_read_bytes=payload,
+        logical_write_bytes=payload,
+        estimated_hbm_bytes=2 * payload,
         rule="fixture",
         assumptions=(),
         compute_type="fp32_simt" if pattern == 1 else None,
-        communication=CollectiveTraffic("all_reduce_sum", 8192, len(rows), group),
+        communication=CollectiveTraffic("all_reduce_sum", payload, len(rows), group),
     )
     return scope_metrics(
         [{"cost": asdict(cost)}],
@@ -270,43 +552,42 @@ def h200_metrics(directory, rows, *, pattern=0, remove_allocation=False):
     )
 
 
+def _check_missing_bandwidth(row, reason):
+    assert row["estimated_comm_utilization"] is None
+    assert reason in row["estimated_comm_utilization_missing_reason"]
+
+
 @pytest.mark.parametrize("pattern", [0, 1])
-def test_h200_board_selects_directional_capacity(tmp_path, h200_rows, pattern):
-    row = h200_metrics(tmp_path, h200_rows, pattern=pattern)
+def test_board_selects_directional_capacity(tmp_path, board_rows, pattern):
+    row = board_metrics(tmp_path, board_rows, pattern=pattern)
     assert row["communication_observation"]["comm_rank_link_versions"] == (7,) * 8
     assert row["communication_capacity"]["link_generation"] == "4.0"
-    assert row["communication_capacity"]["bidirectional_bytes_per_second"] == 900e9
-    assert row["estimated_comm_tx_capacity_bytes_per_second"] == 450e9
-    assert row["estimated_comm_rx_capacity_bytes_per_second"] == 450e9
+    assert row["communication_capacity"]["bidirectional_bytes_per_second"] == 400e9
+    assert row["estimated_comm_tx_capacity_bytes_per_second"] == 200e9
+    assert row["estimated_comm_rx_capacity_bytes_per_second"] == 200e9
     assert row["estimated_comm_tx_payload_bytes"] == 8192
     assert row["estimated_comm_rx_payload_bytes"] == 7 * 8192
     assert row["algbw_bytes_per_second"] == pytest.approx(8192 / 8e-6)
     assert row["busbw_bytes_per_second"] == pytest.approx(14336 / 8e-6)
-    assert row["estimated_comm_utilization"] == pytest.approx(7 * 8192 / 8e-6 / 450e9)
+    assert row["estimated_comm_utilization"] == pytest.approx(7 * 8192 / 8e-6 / 200e9)
 
 
 @pytest.mark.parametrize(
     "pattern, failure",
     [(0, None), (1, None), (1, "native"), (0, "unsealed")],
 )
-def test_h200_twoshot_uses_owned_token_payload(tmp_path, h200_rows, pattern, failure):
-    from tokenspeed_kernel.profile_communication_inventory import (
-        communication_inventory,
-    )
-
-    capture, _, allocations = communication_receipts(
-        tmp_path, rows=h200_rows, pattern=pattern
-    )
+def test_board_twoshot_uses_owned_token_payload(tmp_path, board_rows, pattern, failure):
+    capture, _, _ = communication_receipts(tmp_path, rows=board_rows, pattern=pattern)
     op = capture["ops"][0]
-    name, implementation, arg = (
-        (
-            "communication.all_reduce_residual_rmsnorm",
-            "trtllm_allreduce_residual_rmsnorm",
-            "input_tensor",
+    if pattern:
+        name = "communication.all_reduce_residual_rmsnorm"
+        implementation, arg = "trtllm_allreduce_residual_rmsnorm", "input_tensor"
+    else:
+        name, implementation, arg = (
+            "communication.all_reduce",
+            "trtllm_all_reduce",
+            "tensor",
         )
-        if pattern
-        else ("communication.all_reduce", "trtllm_all_reduce", "tensor")
-    )
     payload = 59 * 8192
     op.update(
         op_name=name,
@@ -324,87 +605,44 @@ def test_h200_twoshot_uses_owned_token_payload(tmp_path, h200_rows, pattern, fai
         comm_algorithm="twoshot", comm_use_oneshot=False, comm_payload_bytes=payload
     )
     native_name = "mnnvl_allreduce_fusion_kernel_twoshot"
-    native = {
-        "fixture-op": [
-            dict(
-                kind="kernel",
-                table="CUPTI_ACTIVITY_KIND_KERNEL",
-                source_rowid=5,
-                kernel=dict(
-                    short_name=native_name,
-                    name=f"fixture_{native_name}",
-                    demangled_name=(
-                        f"void flashinfer::trtllm_mnnvl_allreduce_fusion::{native_name}"
-                        "<(flashinfer::trtllm_allreduce_fusion::AllReduceFusionPattern)"
-                        f"{pattern}, __nv_bfloat16, (int)8, (bool)0, (bool)0>"
-                    ),
-                    grid=[58 if failure == "native" else 59, 2, 1],
-                    block=[256, 1, 1],
-                    cluster=[1, 2, 1],
-                ),
-            )
-        ]
-    }
-    sealed = communication_inventory(
-        [*tmp_path.glob("rank-*.communication.json"), *allocations], run_id="fixture"
+    kernel = dict(
+        short_name=native_name,
+        name=f"fixture_{native_name}",
+        demangled_name=(
+            f"void flashinfer::trtllm_mnnvl_allreduce_fusion::{native_name}"
+            "<(flashinfer::trtllm_allreduce_fusion::AllReduceFusionPattern)"
+            f"{pattern}, __nv_bfloat16, (int)8, (bool)0, (bool)0>"
+        ),
+        grid=[58 if failure == "native" else 59, 2, 1],
+        block=[256, 1, 1],
+        cluster=[1, 2, 1],
     )
-    config = tmp_path / "rank-0.config.json"
-    raw = config.read_bytes()
-    sealed[str(config)] = dict(
-        path=str(config), bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()
+    activity = dict(
+        kind="kernel", table="CUPTI_ACTIVITY_KIND_KERNEL", source_rowid=5, kernel=kernel
     )
+    sealed = capture_inventory(tmp_path, run_id="fixture")
     observation = (
         op["scalar_args"]
         | communication.bind_capture_communication(
             capture,
             tmp_path,
             sealed_artifacts=None if failure == "unsealed" else sealed,
-            native_op_activities=native,
+            native_op_activities={"fixture-op": [activity]},
         )["fixture-op"]
     )
-    hardware = HardwareProfile.from_file(
-        Path(__file__).resolve().parents[2]
-        / "docs/hardware-profiles/nvidia-h200-sxm-141gb.yaml"
-    ).validate_device(
-        {
-            "name": "NVIDIA H200",
-            "partition": "full_device",
-            "uuid": h200_rows[0]["uuid"],
-        }
-    )
-    cost = OpCost(
-        useful_flops=4096 if pattern else 0,
-        executed_flops=None,
-        logical_read_bytes=payload,
-        logical_write_bytes=payload,
-        estimated_hbm_bytes=payload * 2,
-        rule="fixture",
-        assumptions=(),
-        compute_type="fp32_simt" if pattern else None,
-        communication=CollectiveTraffic(
-            "all_reduce_sum", payload, 8, f"nccl:None:{tuple(range(8))}"
-        ),
-    )
-    row = scope_metrics(
-        [{"cost": asdict(cost)}],
-        8000,
-        hardware,
-        scope_kind="op",
-        communication_observation=observation,
-    )
+    row = _board_row(board_rows, pattern, observation, payload)
     assert row["algbw_bytes_per_second"] == pytest.approx(payload / 8e-6)
     assert row["busbw_bytes_per_second"] == pytest.approx(payload * 1.75 / 8e-6)
     if failure:
-        assert row["estimated_comm_utilization"] is None
         reason = "native kernel/launch" if failure == "native" else "sealed routes"
-        assert reason in row["estimated_comm_utilization_missing_reason"]
+        _check_missing_bandwidth(row, reason)
         return
     assert row["communication_capacity"]["algorithm"] == "twoshot"
     assert row["estimated_comm_tx_payload_bytes"] == payload
     assert row["estimated_comm_rx_payload_bytes"] == (7 * 8 + 51) * 8192
     assert row["communication_payload_model"]["owned_tokens"] == 8
     assert row["estimated_comm_utilization"] == pytest.approx(
-        (7 * 8 + 51) * 8192 / 8e-6 / 450e9
+        (7 * 8 + 51) * 8192 / 8e-6 / 200e9
     )
 
 
@@ -423,33 +661,34 @@ def test_h200_twoshot_uses_owned_token_payload(tmp_path, h200_rows, pattern, fai
         ("allocation", "communication evidence unavailable: comm_group"),
     ],
 )
-def test_h200_board_requires_all_rank_evidence(tmp_path, h200_rows, mismatch, reason):
-    peer = h200_rows[-1]
-    if mismatch == "missing_pci":
+def test_board_requires_all_rank_evidence(tmp_path, board_rows, mismatch, reason):
+    peer = board_rows[-1]
+    overrides = {
+        "device": dict(pci_device_id=0x233010DE),
+        "subsystem": dict(pci_subsystem_id=0x18BF10DE),
+        "mig": dict(mig_mode=1, full_device=False),
+        "uuid": dict(nvml_uuid="GPU-another-device"),
+    }
+    if mismatch in overrides:
+        peer.update(overrides[mismatch])
+    elif mismatch == "missing_pci":
         del peer["pci_device_id"]
-    elif mismatch == "device":
-        peer["pci_device_id"] = 0x233010DE
-    elif mismatch == "subsystem":
-        peer["pci_subsystem_id"] = 0x18BF10DE
-    elif mismatch == "mig":
-        peer.update(mig_mode=1, full_device=False)
-    elif mismatch == "uuid":
-        peer["nvml_uuid"] = "GPU-another-device"
     elif mismatch == "link_count":
         peer["links"][0]["active"] = False
     elif mismatch == "link_rate":
         peer["links"][0]["raw_status_bytes_per_second"] = 53.124e9
     elif mismatch == "peer_width":
-        topology = h200_rows[0]["topology"]
-        topology["stdout"] = topology["stdout"].replace("NV18", "NV16", 1)
+        topology = board_rows[0]["topology"]
+        topology["stdout"] = topology["stdout"].replace("NV8", "NV16", 1)
     elif mismatch == "switch_count":
-        for rank in h200_rows:
+        for rank in board_rows:
             for link in rank["links"]:
                 if link["remote_pci"] == "00000000:08:00.0":
                     link["remote_pci"] = "00000000:07:00.0"
-    row = h200_metrics(tmp_path, h200_rows, remove_allocation=mismatch == "allocation")
-    assert row["estimated_comm_utilization"] is None
-    assert reason in row["estimated_comm_utilization_missing_reason"]
+    row = board_metrics(
+        tmp_path, board_rows, remove_allocation=mismatch == "allocation"
+    )
+    _check_missing_bandwidth(row, reason)
     if mismatch == "allocation":
         assert (
             "allocation missing or ambiguous"
@@ -459,19 +698,9 @@ def test_h200_board_requires_all_rank_evidence(tmp_path, h200_rows, mismatch, re
 
 
 def test_manifest_inventory_binds_exact_communication_inputs(tmp_path):
-    import pytest
-    from tokenspeed_kernel.profile_communication_inventory import (
-        communication_inventory,
-    )
-
     capture, _, allocations = communication_receipts(tmp_path)
     snapshots = sorted(tmp_path.glob("rank-*.communication.json"))
-    sealed = communication_inventory([*snapshots, *allocations], run_id="fixture")
-    for path in tmp_path.glob("rank-*.config.json"):
-        raw = path.read_bytes()
-        sealed[str(path)] = dict(
-            path=str(path), bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()
-        )
+    sealed = capture_inventory(tmp_path, run_id="fixture")
 
     # A different allocation outside the inventory cannot participate.
     body = json.loads(allocations[0].read_text())
@@ -479,18 +708,142 @@ def test_manifest_inventory_binds_exact_communication_inputs(tmp_path):
     raw = json.dumps(body).encode()
     extra = tmp_path / f"rank-0.mnnvl-allocation-{hashlib.sha256(raw).hexdigest()}.json"
     extra.write_bytes(raw)
-    result = communication.bind_capture_communication(
-        capture, tmp_path, sealed_artifacts=sealed
-    )
-    assert result["fixture-op"]["comm_offline_binding_verified"]
-    capture["ops"][0]["scalar_args"].update(result["fixture-op"])
-    assert not communication.bind_capture_communication(
-        capture, tmp_path, sealed_artifacts=sealed
-    )
-    snapshots[0].write_bytes(snapshots[0].read_bytes() + b"\n")
-    with pytest.raises(ValueError, match="differs from sealed run inventory"):
-        communication.bind_capture_communication(
+
+    def bind():
+        return communication.bind_capture_communication(
             capture, tmp_path, sealed_artifacts=sealed
         )
+
+    result = bind()
+    assert result["fixture-op"]["comm_offline_binding_verified"]
+    capture["ops"][0]["scalar_args"].update(result["fixture-op"])
+    assert not bind()
+    snapshots[0].write_bytes(snapshots[0].read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="differs from sealed run inventory"):
+        bind()
     with pytest.raises(ValueError, match="lacks its sealed communication snapshot"):
         communication_inventory([*snapshots, *allocations], run_id="fixture")
+
+
+def test_nonzero_host_uses_its_own_topology(board_rows):
+    for row in board_rows:
+        row["rank"] += 8
+    binding = dict(
+        rank=8,
+        path="fixture",
+        sha256="abc",
+        rank_evidence=[dict(rank=0, host="other-host"), *board_rows],
+    )
+    observation = communication._group_observation_from_snapshot(
+        binding, tuple(range(8, 16)), None
+    )
+    assert observation["comm_topology"] == "single_node_nvswitch"
+    board_rows[0]["host"] = "other-host"
+    assert "comm_topology" not in communication._group_observation_from_snapshot(
+        binding, tuple(range(8, 16)), None
+    )
+
+
+# Native timeline labels.
+def test_native_display_prefers_explicit_total_and_labels_partial():
+    old = dict(mfu=None, mfu_known=0.2, mfu_missing_reason="unknown peak")
+    assert _mfu_display(old) == ("20% (partial)", "unknown peak")
+    complete = {
+        **old,
+        "mfu_total": 0.36,
+        "mfu_total_known": 0.36,
+        "mfu_total_missing_reason": None,
+    }
+    assert _mfu_display(complete) == ("36%", None)
+    partial = {
+        **complete,
+        "mfu_total": None,
+        "mfu_total_missing_reason": "peak unavailable",
+    }
+    assert _mfu_display(partial) == ("36% (partial)", "peak unavailable")
+
+
+@pytest.mark.parametrize("flops", [0, 48])
+def test_native_communication_label_prioritizes_bandwidth(flops):
+    row = dict(
+        kind="op",
+        native_nvtx_label=(
+            "communication.all_reduce_residual_rmsnorm"
+            if flops
+            else "communication.all_reduce"
+        ),
+        iter_id=100,
+        layer_id=2,
+        step_id="fixture:r0:s100",
+        forward_id=100,
+        gpu_duration_ns=3488,
+        collective_count=1,
+        useful_flops=flops,
+        estimated_mbu=0.0014021634944543337,
+        mbu_missing_reason=None,
+        mfu=0.1 if flops else 0,
+        mfu_total=0.1 if flops else 0,
+        mfu_total_missing_reason=None,
+        mfu_by_compute_type={},
+        estimated_comm_utilization=0.08220183486238532,
+        algbw_bytes_per_second=2348623853.211009,
+        busbw_bytes_per_second=4110091743.1192656,
+        estimated_comm_tx_payload_bytes_per_second=2348623853.211009,
+        estimated_comm_rx_payload_bytes_per_second=16440366972.477064,
+        estimated_comm_reference_efficiency=0.011,
+        communication_bottleneck_direction="rx",
+        communication_payload_model={"id": "fixture_directional_payload"},
+    )
+    original = deepcopy(row)
+    message = _scope_message(row)
+    assert message.startswith(
+        f"{row['native_nvtx_label']} | Est.CommBWUtil=8.22% | "
+        "commAlgBW=2.35GB/s | commBusBW=4.11GB/s | "
+        "Est.TXPayloadBW=2.35GB/s | Est.RemoteRXPayloadBW=16.4GB/s | GPU=3.488us | "
+    )
+    assert message.index("GPU=3.488us") < message.index("Est.MBU(HBM)=0.14%")
+    assert message.count(" | commAlgBW=") == message.count(" | commBusBW=") == 1
+    assert "CommRefEff=1.1%" in message and "bottleneck=rx" in message
+    assert "whole Op GPU span" in message
+    assert "commAlgBW/commBusBW=NCCL-tests reference" in message
+    if flops:
+        assert message.index("GPU=3.488us") < message.index("MFU_total=")
+    else:
+        assert "MFU_total=" not in message
+    assert row == original
+    row["estimated_comm_utilization"] = None
+    row["busbw_bytes_per_second"] = None
+    row["estimated_comm_rx_payload_bytes_per_second"] = None
+    row["estimated_comm_utilization_missing_reason"] = "fixture missing mapping"
+    unavailable = _scope_message(row)
+    assert unavailable.startswith(
+        f"{row['native_nvtx_label']} | Est.CommBWUtil=N/A | "
+        "commAlgBW=2.35GB/s | commBusBW=N/A | "
+        "Est.TXPayloadBW=2.35GB/s | Est.RemoteRXPayloadBW=N/A | GPU=3.488us | "
+    )
+    assert "fixture missing mapping" in unavailable
+    assert "Est.MBU(HBM)=0.14%" in unavailable
+
+    row.pop("communication_payload_model")
+    row.pop("estimated_comm_tx_payload_bytes_per_second")
+    row.pop("estimated_comm_rx_payload_bytes_per_second")
+    historical = _scope_message(row)
+    assert "Est.TXPayloadBW=" not in historical
+    assert "Est.RemoteRXPayloadBW=" not in historical
+    assert historical.index("commAlgBW=") < historical.index("GPU=")
+
+
+def test_native_label_reader_remains_independent_of_torch():
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import tokenspeed_kernel.profile_native_report; assert 'torch' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

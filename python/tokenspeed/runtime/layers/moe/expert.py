@@ -23,10 +23,9 @@ import logging
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
-from functools import partial
 
 import torch
-from tokenspeed_kernel.op_profile import OpProfile, wrap_op_for_profiling
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
 from tokenspeed_kernel.ops.moe import (
     MegaMoEStagingBuffers,
@@ -47,7 +46,6 @@ from tokenspeed_kernel.ops.moe.flashinfer import (
 )
 from tokenspeed_kernel.ops.moe.gluon import GLUON_PETIT_WORLD_SIZES
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.registry import KernelSpec
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.process_group_manager import (
@@ -923,11 +921,12 @@ class MoELayer(torch.nn.Module):
             self.plan, self, gate_up_weight, gate_up_scale, down_weight, down_scale
         )
 
-    @partial(
-        wrap_op_for_profiling,
-        spec=KernelSpec(name="moe_experts_api", family="moe", mode="experts"),
+    @profile_function(
+        "moe",
+        "experts",
+        implementation="moe_experts_api",
         profile=OpProfile(
-            cost_rule="grouped_experts.v2",
+            "grouped_experts.v2",
             scalar_args=(
                 "self.hidden_size",
                 "self.profile_useful_intermediate_size",

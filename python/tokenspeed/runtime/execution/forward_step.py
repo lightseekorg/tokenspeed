@@ -1073,9 +1073,7 @@ class ForwardStepRunner:
         if self.utilization_profile is not None:
             # Start before the existing rendezvous, so every peer's actual
             # capture follows collection startup on the selected ranks.
-            self.utilization_profile.start_capture_collection(
-                graph_key=(variant, bs), batch_size=bs
-            )
+            self.utilization_profile.start_capture_collection(batch_size=bs)
 
         self.device_module.synchronize()
         self._capture_barrier()

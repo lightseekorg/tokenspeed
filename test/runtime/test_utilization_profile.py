@@ -46,64 +46,68 @@ from tokenspeed.runtime.execution.utilization_profile import (
 )
 
 
+def _from_env(model, model_id, device, *, eager):
+    return RuntimeUtilizationProfile.from_env(
+        model=model,
+        model_id=model_id,
+        rank=0,
+        device=device,
+        enforce_eager=eager,
+        disable_prefill_graph=True,
+        speculative=False,
+    )
+
+
+def _hardware(root, *, compute, hbm):
+    path = root / "hardware.json"
+    peaks = dict(
+        name="fixture",
+        compute_flops_per_second=compute,
+        hbm_bytes_per_second=hbm,
+        source="synthetic test peaks, not device specifications",
+    )
+    path.write_text(json.dumps(peaks))
+    return path
+
+
+def _profile_config(output, hardware, *, run_id, window, policy):
+    start, steps, scopes = window
+    return dict(
+        run_id=run_id,
+        output_dir=str(output),
+        hardware=str(hardware),
+        layers="layers",
+        start_step=start,
+        num_steps=steps,
+        max_scopes=scopes,
+        hbm_policy=policy,
+    )
+
+
 @pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA native timeline")
 def test_reject_non_cuda_execution(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", "unused.json")
     with pytest.raises(ValueError, match="NVIDIA CUDA"):
-        RuntimeUtilizationProfile.from_env(
-            model=torch.nn.Module(),
-            model_id="qwen",
-            rank=0,
-            device="cpu",
-            enforce_eager=True,
-            disable_prefill_graph=True,
-            speculative=False,
-        )
+        _from_env(torch.nn.Module(), "qwen", "cpu", eager=True)
 
 
 @pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA native timeline")
 def test_standalone_from_env_without_process_group(tmp_path, monkeypatch):
     if torch.distributed.is_initialized():
         pytest.skip("Requires a standalone process without an initialized group")
-    hardware = tmp_path / "hardware.json"
-    hardware.write_text(
-        json.dumps(
-            {
-                "name": "CPU construction fixture",
-                "compute_flops_per_second": {},
-                "hbm_bytes_per_second": None,
-                "source": "synthetic setup-only fixture",
-            }
-        )
-    )
-    config = dict(
-        run_id="standalone",
-        output_dir=str(tmp_path),
-        hardware=str(hardware),
-        layers="layers",
-        start_step=1,
-        num_steps=1,
-        max_scopes=16,
-        hbm_policy="unavailable",
+    hardware = _hardware(tmp_path, compute={}, hbm=None)
+    config = _profile_config(
+        tmp_path, hardware, run_id="standalone", window=(1, 1, 16), policy="unavailable"
     )
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
     monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(path))
-    monkeypatch.delenv("TOKENSPEED_PROFILE_RUN_ID", raising=False)
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
     # CUDA is the configured execution device; constructing its CPU-side
     # observer must not allocate CUDA resources or initialize a process group.
     initialized = torch.cuda.is_initialized()
-    profile = RuntimeUtilizationProfile.from_env(
-        model=model,
-        model_id="fixture",
-        rank=0,
-        device="cuda",
-        enforce_eager=True,
-        disable_prefill_graph=True,
-        speculative=False,
-    )
+    profile = _from_env(model, "fixture", "cuda", eager=True)
     assert isinstance(profile, RuntimeUtilizationProfile)
     assert profile.model is model and profile.rank == 0
     assert profile.graph_enabled is False
@@ -165,15 +169,14 @@ def test_eager_config_rejects_legacy_library(tmp_path, monkeypatch, key):
     path.write_text(json.dumps({key: "obsolete.so"}))
     monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(path))
     with pytest.raises(ValueError, match="Remove the legacy library or nvtx_library"):
-        RuntimeUtilizationProfile.from_env(
-            model=torch.nn.Module(),
-            model_id="fixture",
-            rank=0,
-            device="cuda",
-            enforce_eager=True,
-            disable_prefill_graph=True,
-            speculative=False,
-        )
+        _from_env(torch.nn.Module(), "fixture", "cuda", eager=True)
+
+
+def _outputs(root, mode):
+    if mode == "eager":
+        return [root / "rank-0.metrics.json"]
+    steps = (2,) if mode == "mixed" else (2, 3)
+    return [root / f"rank-0.step-{step}.eager.json" for step in steps]
 
 
 def _workload(root: Path, mode: str) -> None:
@@ -222,14 +225,11 @@ def _workload(root: Path, mode: str) -> None:
         decode = prefill[:1].clone()
     stream = torch.cuda.Stream()
     torch.cuda.synchronize()
-    profiler = RuntimeUtilizationProfile.from_env(
-        model=model,
-        model_id="Qwen3.5-397B-A17B/shared-expert/random-weights",
-        rank=0,
-        device="cuda",
-        enforce_eager=mode == "eager",
-        disable_prefill_graph=True,
-        speculative=False,
+    profiler = _from_env(
+        model,
+        "Qwen3.5-397B-A17B/shared-expert/random-weights",
+        "cuda",
+        eager=mode == "eager",
     )
     assert profiler is not None
     fallback = mode != "eager"
@@ -306,14 +306,8 @@ def _workload(root: Path, mode: str) -> None:
     assert not profiler.output.exists()
     decode_output = forward(3, decode)
     # Output is ready immediately after the final batch, before shutdown.
-    outputs = (
-        [
-            root / f"rank-0.step-{step}.eager.json"
-            for step in ((2,) if mixed else (2, 3))
-        ]
-        if fallback
-        else [profiler.output]
-    )
+    expected_steps = (2,) if mixed else (2, 3)
+    outputs = _outputs(root, mode)
     if fallback:
         forward(4, decode)
         window = profiler.stop()
@@ -360,7 +354,6 @@ def _workload(root: Path, mode: str) -> None:
         assert report["device_analysis"]["nvtx_payload_type"] == "int64"
         assert {layer["layer_id"] for layer in report["layers"]} >= {0, 1}
     ops = [op for report in reports for op in report["ops"]]
-    expected_steps = (2,) if mixed else (2, 3)
     assert {op["iter_id"] for op in ops} == set(expected_steps)
     for step in expected_steps:
         assert Counter(op["implementation"] for op in ops if op["iter_id"] == step) == {
@@ -375,26 +368,14 @@ def test_qwen_shared_expert_native_timeline(tmp_path, mode):
     if not nsys or not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("Requires NVIDIA CUDA and TOKENSPEED_TEST_NSYS (2026.5+)")
     root = tmp_path
-    (root / "hardware.json").write_text(
-        json.dumps(
-            {
-                "name": "test normalization",
-                "compute_flops_per_second": {"bf16_tensor": 1e12},
-                "hbm_bytes_per_second": 1e12,
-                "source": "synthetic test peaks, not device specifications",
-            }
-        )
+    hardware = _hardware(root, compute={"bf16_tensor": 1e12}, hbm=1e12)
+    config = _profile_config(
+        root,
+        hardware,
+        run_id="qwen-shared-expert",
+        window=(2, 2, 256),
+        policy="logical_io_once",
     )
-    config = {
-        "run_id": "qwen-shared-expert",
-        "output_dir": str(root),
-        "hardware": str(root / "hardware.json"),
-        "layers": "layers",
-        "start_step": 2,
-        "num_steps": 2,
-        "max_scopes": 256,
-        "hbm_policy": "logical_io_once",
-    }
     if mode == "mixed":
         cuda_runtime = os.environ.get("TOKENSPEED_TEST_CUDA_RUNTIME")
         cupti = os.environ.get("TOKENSPEED_TEST_CUPTI")
@@ -445,14 +426,12 @@ def test_qwen_shared_expert_native_timeline(tmp_path, mode):
             output=root / "mixed.metrics.json",
             hbm_policy="logical_io_once",
             hardware=None,
-            service_metadata=None,
-            model_config=None,
-            coverage_output=None,
-            scheduler_mode="disabled",
             registry=None,
         )
         assert report["collector_window"]["dropped_steps"] == []
-        eager, graph = report["steps"]
+        # The asynchronous writer can persist Graph metadata before an earlier eager step.
+        eager, graph = sorted(report["steps"], key=lambda step: step["serving_step"])
+        assert (eager["serving_step"], graph["serving_step"]) == (2, 3)
         assert eager["attribution_mode"] == "eager_nvtx_gpu_projection"
         assert graph["attribution_mode"] == "cuda_graph_node_ids"
         assert eager["forward_id"] == 20 and graph["forward_id"] == 30
@@ -460,11 +439,7 @@ def test_qwen_shared_expert_native_timeline(tmp_path, mode):
             assert step["scope_kinds"] == ["layer", "model", "op"]
             assert step["attributed_layer_ids"] == [0, 1]
         return
-    metadata_files = (
-        [root / f"rank-0.step-{step}.eager.json" for step in (2, 3)]
-        if mode == "graph-fallback"
-        else [root / "rank-0.metrics.json"]
-    )
+    metadata_files = _outputs(root, mode)
     reports = [
         finalize_nsight(
             nsys=nsys,
@@ -531,10 +506,12 @@ def test_qwen_shared_expert_native_timeline(tmp_path, mode):
             assert row["gpu_duration_ns"] == int(native["Projected Duration (ns)"])
             assert int(native["TID"]) == sidecar["thread_id"]
             assert int(native["NumGPUOps"]) >= 1
-            if row["kind"] == "op":
-                assert "Est.MBU=" in row["nvtx_label"] and "MFU=" in row["nvtx_label"]
-            else:
-                assert row["nvtx_label"] == f"L{row['layer_id']}"
+            text = row["nvtx_label"]
+            if row["kind"] != "op":
+                prefix = "Model" if row["layer_id"] is None else f"L{row['layer_id']}"
+                assert text.startswith(f"{prefix} | ")
+            for metric in ("MFU=", "Est.MBU(HBM)=", "AI=", "roofline="):
+                assert metric in text
 
 
 if __name__ == "__main__":
@@ -544,19 +521,16 @@ if __name__ == "__main__":
 @pytest.fixture
 def cpu_gpu_allocations(monkeypatch):
     # Only GPU/pinned allocation unavailable on this CPU host is replaced.
-    original_empty, original_zeros = torch.empty, torch.zeros
+    def on_cpu(factory):
+        def allocate(*args, **kwargs):
+            kwargs.pop("device", None)
+            kwargs.pop("pin_memory", None)
+            return factory(*args, **kwargs)
 
-    def empty(*args, **kwargs):
-        kwargs.pop("pin_memory", None)
-        kwargs.pop("device", None)
-        return original_empty(*args, **kwargs)
+        return allocate
 
-    def zeros(*args, **kwargs):
-        kwargs.pop("device", None)
-        return original_zeros(*args, **kwargs)
-
-    monkeypatch.setattr(torch, "empty", empty)
-    monkeypatch.setattr(torch, "zeros", zeros)
+    monkeypatch.setattr(torch, "empty", on_cpu(torch.empty))
+    monkeypatch.setattr(torch, "zeros", on_cpu(torch.zeros))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
 
@@ -615,34 +589,20 @@ def test_result_exact_sync_gate_and_late_identity_drop_reconciliation(
 def test_runtime_window_stop_manifest_and_config_snapshot(
     tmp_path, cpu_gpu_allocations
 ):
-    class Model(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.layers = torch.nn.ModuleList([torch.nn.Identity()])
-
-    hardware = tmp_path / "hardware.json"
-    hardware.write_text(
-        json.dumps(
-            dict(
-                name="fixture",
-                compute_flops_per_second={"fp32_simt": 1e12},
-                hbm_bytes_per_second=1e12,
-                source="synthetic CPU test",
-            )
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+    hardware = _hardware(tmp_path, compute={"fp32_simt": 1e12}, hbm=1e12)
+    config = UtilizationProfileConfig(
+        **_profile_config(
+            tmp_path / "profile",
+            hardware,
+            run_id="window",
+            window=(1, 1, 16),
+            policy="unavailable",
         )
     )
-    config = UtilizationProfileConfig(
-        run_id="window",
-        output_dir=str(tmp_path / "profile"),
-        hardware=str(hardware),
-        layers="layers",
-        start_step=1,
-        num_steps=1,
-        max_scopes=16,
-        hbm_policy="unavailable",
-    )
     profile = RuntimeUtilizationProfile(
-        config, model=Model(), model_id="fixture", rank=0, graph_enabled=True
+        config, model=model, model_id="fixture", rank=0, graph_enabled=True
     )
     assert (
         profile.begin_step(step=1, request_ids=("warmup",), pool_indices=(1,)) is None

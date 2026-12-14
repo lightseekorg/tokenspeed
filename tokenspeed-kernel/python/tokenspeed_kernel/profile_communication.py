@@ -34,11 +34,25 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from tokenspeed_kernel.op_profile import _profile_process_identity, current_op_metadata
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    current_op_metadata,
+    profile_function,
+)
 
 _binding: dict | None = None
 _group_observations: dict[tuple, dict] = {}
 _workspace_allocations: list[dict] = []
+
+
+def profile_all_reduce(implementation: str):
+    """Account for an all-reduce once, including any nested backend fallback."""
+    return profile_function(
+        "communication",
+        "all_reduce",
+        implementation=implementation,
+        profile=OpProfile("nccl_all_reduce_sum.v1"),
+    )
 
 
 def _sha(value: bytes) -> str:
@@ -63,13 +77,12 @@ def _cuda_uuid(device) -> str:
     return cuda_uuid if cuda_uuid.startswith("GPU-") else f"GPU-{cuda_uuid}"
 
 
-def _probe(device, *, include_topology: bool) -> dict:
+def _probe(device) -> dict:
     """Capture raw state on this rank, before any profiling capture/replay."""
     result = {
         "host": socket.gethostname(),
         "pid": os.getpid(),
         "time_ns": time.time_ns(),
-        "process_identity": _profile_process_identity(),
     }
     result["uuid"] = _cuda_uuid(device)
     import pynvml
@@ -126,10 +139,9 @@ def _probe(device, *, include_topology: bool) -> dict:
         # Driver status is retained verbatim. Its displayed rate is only a
         # matching predicate; the published profile supplies the denominator.
         commands = [
-            ("link_status", ["nvidia-smi", "nvlink", "-s", "-i", result["uuid"]])
+            ("link_status", ["nvidia-smi", "nvlink", "-s", "-i", result["uuid"]]),
+            ("topology", ["nvidia-smi", "topo", "-m"]),
         ]
-        if include_topology:
-            commands.append(("topology", ["nvidia-smi", "topo", "-m"]))
         for key, arguments in commands:
             completed = subprocess.run(
                 arguments, capture_output=True, text=True, timeout=20, check=False
@@ -176,7 +188,7 @@ def bind_communication_profile(
         return
     local = dict(run_id=run_id, config_sha256=config_sha, rank=rank)
     try:
-        local.update(_probe(device, include_topology=dist.get_rank(cpu_group) == 0))
+        local.update(_probe(device))
     except Exception as error:
         local["unavailable"] = f"{type(error).__name__}: {error}"
     gathered = [None] * dist.get_world_size(cpu_group)
@@ -192,21 +204,10 @@ def bind_communication_profile(
     if not valid:
         raise ValueError("Communication evidence run/config/rank mismatch")
     kernel = Path(__file__).parent
-    source_paths = (
-        Path(__file__),
-        kernel / "ops/communication/trtllm.py",
-        kernel / "thirdparty/cuda/trtllm.py",
-        kernel / "thirdparty/cuda/csrc/trtllm_mnnvl_allreduce_fusion.cu",
-        kernel
-        / "thirdparty/cuda/csrc/include/flashinfer/comm/trtllm_mnnvl_allreduce_fusion.cuh",
-        kernel / "thirdparty/cuda/csrc/include/flashinfer/vec_dtypes.cuh",
-    )
-    sources = {
-        str(path.relative_to(kernel)): (
-            _sha(path.read_bytes()) if path.is_file() else None
-        )
-        for path in source_paths
-    }
+    sources = {}
+    for name in (Path(__file__).name, *_ROUTE_SOURCES):
+        path = kernel / name
+        sources[name] = _sha(path.read_bytes()) if path.is_file() else None
     snapshot = dict(
         link_version_definition={
             "api": "nvmlDeviceGetNvLinkVersion",
@@ -326,6 +327,10 @@ def _freeze_workspace_allocation(allocation: dict) -> None:
     allocation["communication_snapshot_sha256"] = _binding["sha256"]
 
 
+def _active_links(row):
+    return [link for link in row.get("links", ()) if link.get("active")]
+
+
 def _nvlink_group(
     rows: list[dict], topology_evidence: dict
 ) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
@@ -358,7 +363,7 @@ def _nvlink_group(
     switches = []
     peer_link_counts = set()
     for row in rows:
-        active = [link for link in row.get("links", ()) if link.get("active")]
+        active = _active_links(row)
         switch_type = row.get("switch_device_type")
         if (
             not active
@@ -379,13 +384,12 @@ def _nvlink_group(
             if index == row["physical_index"]:
                 continue
             label = f"GPU{index}"
-            if (
-                header.count(label) != 1
-                or header.index(label) >= len(own)
-                or not re.fullmatch(r"NV[1-9]\d*", own[header.index(label)])
-            ):
+            if header.count(label) != 1:
                 return None
-            peer_link_counts.add(int(own[header.index(label)][2:]))
+            column = header.index(label)
+            if column >= len(own) or not re.fullmatch(r"NV[1-9]\d*", own[column]):
+                return None
+            peer_link_counts.add(int(own[column][2:]))
     if not switches or any(ports != switches[0] for ports in switches):
         return None
     return tuple(sorted(switches[0])), tuple(sorted(peer_link_counts))
@@ -406,7 +410,7 @@ def _group_observation_from_snapshot(
     binding: dict, ranks: tuple[int, ...], group_name
 ) -> dict:
     evidence = {row["rank"]: row for row in binding["rank_evidence"]}
-    if any(rank not in evidence for rank in ranks):
+    if not ranks or any(rank not in evidence for rank in ranks):
         return {}
     rows = [evidence[rank] for rank in ranks]
     source = f"{binding['path']}#sha256={binding['sha256']}"
@@ -432,23 +436,14 @@ def _group_observation_from_snapshot(
                 else "multi_node"
             ),
         )
-    active = [
-        [link for link in row.get("links", ()) if link.get("active")] for row in rows
+    active = [_active_links(row) for row in rows]
+    rates = [
+        [link.get("raw_status_bytes_per_second") for link in links] for links in active
     ]
-    if all(
-        links
-        and all(
-            type(link.get("raw_status_bytes_per_second")) in (int, float)
-            for link in links
-        )
-        for links in active
-    ):
+    if all(rates) and all(type(rate) in (int, float) for row in rates for rate in row):
         result.update(
             comm_rank_active_link_counts=tuple(len(links) for links in active),
-            comm_rank_min_link_rate_bytes_per_second=tuple(
-                min(link["raw_status_bytes_per_second"] for link in links)
-                for links in active
-            ),
+            comm_rank_min_link_rate_bytes_per_second=tuple(map(min, rates)),
             comm_link_source=source + "#rank_evidence.links+link_status",
         )
         if all(
@@ -459,7 +454,16 @@ def _group_observation_from_snapshot(
             result["comm_rank_link_versions"] = tuple(
                 links[0]["version"] for links in active
             )
-    topology = _nvlink_group(rows, binding["rank_evidence"][0])
+    # Old captures only contain a topology matrix for the first host.
+    local = next(
+        (
+            row
+            for row in evidence.values()
+            if row.get("host") == rows[0].get("host") and "topology" in row
+        ),
+        {},
+    )
+    topology = _nvlink_group(rows, local)
     if topology is not None:
         result.update(
             comm_topology="single_node_nvswitch",
@@ -486,10 +490,7 @@ def _group_observation_from_snapshot(
                 comm_rank_full_devices=tuple(row["full_device"] for row in rows),
                 comm_switch_pci_addresses=switch_pci,
                 comm_peer_nvlink_counts=peer_link_counts,
-                comm_rank_max_link_rate_bytes_per_second=tuple(
-                    max(link["raw_status_bytes_per_second"] for link in links)
-                    for links in active
-                ),
+                comm_rank_max_link_rate_bytes_per_second=tuple(map(max, rates)),
                 comm_nvlink_board_source=source
                 + "#rank_evidence.pci+mig+links+topology",
             )
@@ -564,6 +565,8 @@ _MNNVL_ROUTE_SOURCES = (
     _MNNVL_FUSION_HEADER,
     "thirdparty/cuda/csrc/include/flashinfer/vec_dtypes.cuh",
 )
+
+_ROUTE_SOURCES = ("ops/communication/trtllm.py", *_MNNVL_ROUTE_SOURCES)
 
 
 def _mnnvl_twoshot_geometry(op, activities, binding, ranks) -> dict:
@@ -728,6 +731,13 @@ def bind_capture_communication(
         and not op["scalar_args"].get("comm_transport")
     ]
 
+    def receipt_identity(reference, error):
+        original, separator, suffix = reference.partition("#sha256=")
+        digest = suffix[:64]
+        if not separator or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ValueError(error)
+        return original, digest
+
     def read(path, expected=None):
         if path.stat().st_size > 16 * 1024 * 1024:
             raise ValueError("communication receipt byte budget exceeded")
@@ -754,16 +764,116 @@ def bind_capture_communication(
             if observation.get("comm_addressing") != "nvls_multicast":
                 continue
             for field in ("comm_placement_source", "comm_allocation_source"):
-                original, separator, suffix = observation[field].partition("#sha256=")
-                digest = suffix[:64]
-                if not separator or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-                    raise ValueError(
-                        "Recorded multicast route lacks sealed receipt identity"
-                    )
+                original, digest = receipt_identity(
+                    observation[field],
+                    "Recorded multicast route lacks sealed receipt identity",
+                )
                 path = directory / Path(original).name
                 if (path, digest) not in verified_references:
                     read(path, digest)
                     verified_references.add((path, digest))
+
+    def group_binding(original, digest, ranks, group):
+        snapshot, _ = read(directory / Path(original).name, digest)
+        config, _ = read(directory / f"rank-{capture['rank']}.config.json")
+        if (
+            snapshot.get("schema") != "tokenspeed.communication_evidence/v1"
+            or any(
+                item.get(key) != capture[key]
+                for item in (snapshot, config)
+                for key in ("run_id", "rank")
+            )
+            or snapshot.get("config_sha256") != config.get("sha256")
+            or _sha(_json(config["config"])) != config["sha256"]
+        ):
+            raise ValueError("communication run/rank/config identity mismatch")
+        peers = {row["rank"]: row for row in snapshot["rank_evidence"]}
+        if len(peers) != len(snapshot["rank_evidence"]) or any(
+            rank not in peers for rank in ranks
+        ):
+            raise ValueError("ordered communication peer identity unavailable")
+        if peers[capture["rank"]].get("pid") != capture["process_id"]:
+            raise ValueError("communication worker process differs from capture")
+        trusted_sources = {
+            path: _sha((Path(__file__).parent / path).read_bytes())
+            for path in _ROUTE_SOURCES
+        }
+        allocations = {}
+        for rank in ranks:
+            peer, peer_sha = read(directory / f"rank-{rank}.communication.json")
+            if (
+                peer.get("schema") != snapshot["schema"]
+                or peer.get("run_id") != capture["run_id"]
+                or peer.get("rank") != rank
+                or peer.get("config_sha256") != snapshot["config_sha256"]
+                or peer.get("rank_evidence") != snapshot["rank_evidence"]
+                or any(
+                    peer.get("route_sources", {}).get(path) != sha
+                    for path, sha in trusted_sources.items()
+                )
+            ):
+                raise ValueError("communication peer/source contract differs")
+            matches = []
+            for path in directory.glob(f"rank-{rank}.mnnvl-allocation-*.json"):
+                if (
+                    sealed_artifacts is not None
+                    and str(path.resolve()) not in sealed_artifacts
+                ):
+                    continue
+                item, item_sha = read(path)
+                allocation = item.get("allocation", {})
+                if (
+                    item.get("run_id") != capture["run_id"]
+                    or item.get("rank") != rank
+                    or allocation.get("group_name") != group
+                    or tuple(allocation.get("ranks", ())) != ranks
+                ):
+                    continue
+                if (
+                    path.stem.rsplit("-", 1)[-1] != item_sha
+                    or item.get("schema") != "tokenspeed.mnnvl_allocation_evidence/v1"
+                    or item.get("config_sha256") != snapshot["config_sha256"]
+                    or item.get("communication_snapshot_sha256") != peer_sha
+                    or allocation.get("mapping_verified") is not True
+                    or allocation.get("allocator_backend") != "CUDA"
+                    or not (
+                        allocation.get("world_size")
+                        == allocation.get("peer_count")
+                        == len(ranks)
+                    )
+                    or allocation.get("rank") != ranks.index(rank)
+                    or allocation.get("uuid", "").lower()
+                    != peers[rank].get("uuid", "").lower()
+                    or any(
+                        type(allocation.get(field)) is not int or allocation[field] <= 0
+                        for field in (
+                            "local_ptr",
+                            "multicast_ptr",
+                            "buffer_size",
+                        )
+                    )
+                ):
+                    raise ValueError(
+                        "CUDA multicast allocation identity/mapping unavailable"
+                    )
+                locator = f"{Path(original).parent/path.name}#sha256={item_sha}"
+                matches.append(
+                    dict(
+                        allocation,
+                        source=locator,
+                        communication_snapshot_sha256=peer_sha,
+                    )
+                )
+            if len(matches) != 1:
+                raise ValueError(
+                    "CUDA multicast allocation missing or ambiguous for peer group"
+                )
+            allocations[rank] = matches[0]
+
+        binding = dict(snapshot, path=original, sha256=digest)
+        base = _group_observation_from_snapshot(binding, ranks, group)
+        sources = tuple(allocations[r]["source"] for r in ranks)
+        return binding, base, allocations[capture["rank"]], sources
 
     result = {}
     cache = {}
@@ -772,120 +882,13 @@ def bind_capture_communication(
         try:
             ranks = tuple(observation["ranks"])
             group = observation["group_name"]
-            reference = observation["comm_placement_source"]
-            original, separator, suffix = reference.partition("#sha256=")
-            digest = suffix[:64]
-            if not separator or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-                raise ValueError("hashed communication snapshot reference unavailable")
+            original, digest = receipt_identity(
+                observation["comm_placement_source"],
+                "hashed communication snapshot reference unavailable",
+            )
             key = (original, digest, ranks, group)
             if key not in cache:
-                snapshot, _ = read(directory / Path(original).name, digest)
-                config, _ = read(directory / f"rank-{capture['rank']}.config.json")
-                if (
-                    snapshot.get("schema") != "tokenspeed.communication_evidence/v1"
-                    or (snapshot.get("run_id"), snapshot.get("rank"))
-                    != (capture["run_id"], capture["rank"])
-                    or config.get("run_id") != capture["run_id"]
-                    or config.get("rank") != capture["rank"]
-                    or snapshot.get("config_sha256") != config.get("sha256")
-                    or _sha(_json(config["config"])) != config["sha256"]
-                ):
-                    raise ValueError("communication run/rank/config identity mismatch")
-                peers = {row["rank"]: row for row in snapshot["rank_evidence"]}
-                if len(peers) != len(snapshot["rank_evidence"]) or any(
-                    rank not in peers for rank in ranks
-                ):
-                    raise ValueError("ordered communication peer identity unavailable")
-                if peers[capture["rank"]].get("pid") != capture["process_id"]:
-                    raise ValueError(
-                        "communication worker process differs from capture"
-                    )
-                source_paths = ("ops/communication/trtllm.py", *_MNNVL_ROUTE_SOURCES)
-                trusted_sources = {
-                    path: _sha((Path(__file__).parent / path).read_bytes())
-                    for path in source_paths
-                }
-                allocations, allocation_sources = {}, []
-                for rank in ranks:
-                    peer, peer_sha = read(directory / f"rank-{rank}.communication.json")
-                    if (
-                        peer.get("schema") != snapshot["schema"]
-                        or peer.get("run_id") != capture["run_id"]
-                        or peer.get("rank") != rank
-                        or peer.get("config_sha256") != snapshot["config_sha256"]
-                        or peer.get("rank_evidence") != snapshot["rank_evidence"]
-                        or any(
-                            peer.get("route_sources", {}).get(path) != sha
-                            for path, sha in trusted_sources.items()
-                        )
-                    ):
-                        raise ValueError("communication peer/source contract differs")
-                    matches = []
-                    for path in directory.glob(f"rank-{rank}.mnnvl-allocation-*.json"):
-                        if (
-                            sealed_artifacts is not None
-                            and str(path.resolve()) not in sealed_artifacts
-                        ):
-                            continue
-                        item, item_sha = read(path)
-                        allocation = item.get("allocation", {})
-                        if (
-                            item.get("run_id") != capture["run_id"]
-                            or item.get("rank") != rank
-                            or allocation.get("group_name") != group
-                            or tuple(allocation.get("ranks", ())) != ranks
-                        ):
-                            continue
-                        if (
-                            path.stem.rsplit("-", 1)[-1] != item_sha
-                            or item.get("schema")
-                            != "tokenspeed.mnnvl_allocation_evidence/v1"
-                            or item.get("config_sha256") != snapshot["config_sha256"]
-                            or item.get("communication_snapshot_sha256") != peer_sha
-                            or allocation.get("mapping_verified") is not True
-                            or allocation.get("allocator_backend") != "CUDA"
-                            or allocation.get("world_size") != len(ranks)
-                            or allocation.get("peer_count") != len(ranks)
-                            or allocation.get("rank") != ranks.index(rank)
-                            or allocation.get("uuid", "").lower()
-                            != peers[rank].get("uuid", "").lower()
-                            or any(
-                                type(allocation.get(field)) is not int
-                                or allocation[field] <= 0
-                                for field in (
-                                    "local_ptr",
-                                    "multicast_ptr",
-                                    "buffer_size",
-                                )
-                            )
-                        ):
-                            raise ValueError(
-                                "CUDA multicast allocation identity/mapping unavailable"
-                            )
-                        locator = (
-                            f"{Path(original).parent / path.name}#sha256={item_sha}"
-                        )
-                        matches.append(
-                            dict(
-                                allocation,
-                                source=locator,
-                                communication_snapshot_sha256=peer_sha,
-                            )
-                        )
-                    if len(matches) != 1:
-                        raise ValueError(
-                            "CUDA multicast allocation missing or ambiguous for peer group"
-                        )
-                    allocations[rank] = matches[0]
-                    allocation_sources.append(matches[0]["source"])
-                binding = dict(snapshot, path=original, sha256=digest)
-                base = _group_observation_from_snapshot(binding, ranks, group)
-                cache[key] = (
-                    binding,
-                    base,
-                    allocations[capture["rank"]],
-                    tuple(allocation_sources),
-                )
+                cache[key] = group_binding(original, digest, ranks, group)
             binding, base, allocation, sources = cache[key]
             if any(
                 _json(observation[field]) != _json(value)

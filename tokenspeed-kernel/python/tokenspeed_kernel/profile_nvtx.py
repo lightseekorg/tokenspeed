@@ -203,17 +203,9 @@ class NvtxTimeline:
         return self
 
     def snapshot_integer_selection(self, producer, target, inputs, name):
-        from tokenspeed_kernel.op_profile import _describe
+        from tokenspeed_kernel.op_profile import _snapshot_selection
 
-        source = producer()
-        if (
-            source.dtype not in (torch.int32, torch.int64)
-            or not source.is_contiguous()
-            or not 0 < source.numel() <= 4096
-        ):
-            raise ValueError("Integer selection must be bounded and contiguous")
-        _describe(source, name, inputs)
-        self.snapshot_integer_values(source.view(-1), target, name)
+        _snapshot_selection(self, producer, target, inputs, name)
 
     def snapshot_integer_values(
         self, source: torch.Tensor, target: dict[str, tuple[int, ...] | None], name: str

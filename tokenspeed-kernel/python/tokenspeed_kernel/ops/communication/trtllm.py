@@ -28,7 +28,7 @@ import torch.distributed as dist
 from tokenspeed_kernel.op_profile import (
     OpProfile,
     current_op_metadata,
-    wrap_op_for_profiling,
+    profile_function,
 )
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
@@ -36,7 +36,7 @@ from tokenspeed_kernel.profile_communication import (
     bind_mnnvl_workspace,
     record_communication_route,
 )
-from tokenspeed_kernel.registry import ErrorClass, KernelSpec, error_fn, register_kernel
+from tokenspeed_kernel.registry import ErrorClass, error_fn, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 logger = logging.getLogger(__name__)
@@ -1268,6 +1268,20 @@ if current_platform().is_nvidia:
         mnnvl = _manager_for_group(group).mnnvl_workspace
         return mnnvl is not None and mnnvl_allgather_serves(input_tensor, mnnvl)
 
+    @profile_function(
+        "communication",
+        "all_reduce_residual_rmsnorm",
+        implementation="trtllm_allreduce_residual_rmsnorm",
+        profile=OpProfile(
+            "all_reduce_residual_rmsnorm.v1",
+            scalar_args=(
+                "rank",
+                "block_quant_fp8",
+                "residual_reduce_scattered",
+                "has_partial_norm_out",
+            ),
+        ),
+    )
     def allreduce_residual_rmsnorm(
         input_tensor: torch.Tensor,
         residual: torch.Tensor,
@@ -1441,24 +1455,6 @@ if current_platform().is_nvidia:
             return quant_out, residual_out, scale_out, partial_norm_out
         else:
             return norm_out, residual_out, None, partial_norm_out
-
-    allreduce_residual_rmsnorm = wrap_op_for_profiling(
-        allreduce_residual_rmsnorm,
-        spec=KernelSpec(
-            name="trtllm_allreduce_residual_rmsnorm",
-            family="communication",
-            mode="all_reduce_residual_rmsnorm",
-        ),
-        profile=OpProfile(
-            cost_rule="all_reduce_residual_rmsnorm.v1",
-            scalar_args=(
-                "rank",
-                "block_quant_fp8",
-                "residual_reduce_scattered",
-                "has_partial_norm_out",
-            ),
-        ),
-    )
 
     def _sandwich_scale_pair(
         x_scale: float | None, residual_scale: float | None

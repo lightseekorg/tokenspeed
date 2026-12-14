@@ -41,7 +41,6 @@ import torch
 from tokenspeed_kernel.op_profile import (
     CostRegistry,
     ProfileSession,
-    loaded_library_manifest,
 )
 from tokenspeed_kernel.profile_utilization import HardwareProfile
 
@@ -140,6 +139,14 @@ class MetadataSlotPool:
             if slot.state != "queued" or slot.event is not event:
                 raise ValueError("Metadata needs its exact synchronized result event")
             slot.state = "ready"
+
+    def cancel(self, lease: MetadataLease) -> None:
+        """Return a failed reservation after any attempted copy has drained."""
+        with self._lock:
+            slot = self._owned(lease)
+            if slot.state != "reserved":
+                raise ValueError("Cannot cancel submitted metadata")
+            slot.state, slot.step_id = "free", None
 
     def release(self, lease: MetadataLease) -> None:
         with self._lock:
@@ -287,14 +294,16 @@ class GraphCapture:
         self._contexts = ExitStack()
 
     def __enter__(self):
-        for module, layer_id, name in self.modules:
-            self._contexts.enter_context(
-                self.session.watch_module(module, layer_id=layer_id, name=name)
+        with ExitStack() as contexts:
+            for module, layer_id, name in self.modules:
+                contexts.enter_context(
+                    self.session.watch_module(module, layer_id=layer_id, name=name)
+                )
+            contexts.enter_context(self.session.observe(self))
+            contexts.enter_context(
+                self.session.iteration(iter_id=0, metadata=self.metadata)
             )
-        self._contexts.enter_context(self.session.observe(self))
-        self._contexts.enter_context(
-            self.session.iteration(iter_id=0, metadata=self.metadata)
-        )
+            self._contexts = contexts.pop_all()
         return self
 
     def __exit__(self, kind, error, traceback):
@@ -345,18 +354,10 @@ class GraphCapture:
                 stream.write("\n")
 
     def snapshot_integer_selection(self, producer, target, inputs, name):
-        from tokenspeed_kernel.op_profile import _describe
+        from tokenspeed_kernel.op_profile import _snapshot_selection
 
         before = self.nodes.snapshot()
-        source = producer()
-        if (
-            source.dtype not in (torch.int32, torch.int64)
-            or not source.is_contiguous()
-            or not 0 < source.numel() <= 4096
-        ):
-            raise ValueError("Integer selection must be bounded and contiguous")
-        _describe(source, name, inputs)
-        self.snapshot_integer_values(source.view(-1), target, name)
+        _snapshot_selection(self, producer, target, inputs, name)
         graph, after = self.nodes.snapshot()
         if graph != before[0] or not before[1] <= after:
             raise RuntimeError("Metadata selection changed capture graph identity")
@@ -366,33 +367,19 @@ class GraphCapture:
         self, source: torch.Tensor, target: dict, name: str
     ) -> None:
         target[name] = None
-        if source.device.type != "cuda":
-            self.unavailable.append(
-                dict(
-                    trace_label=str(id(target)),
-                    name=name,
-                    reason="cpu_integer_argument_not_dynamic_capture_bound",
-                )
-            )
-            return
-        if source.device.index != torch.cuda.current_device():
-            self.unavailable.append(
-                dict(
-                    trace_label=str(id(target)),
-                    name=name,
-                    reason="integer_argument_on_other_device",
-                )
-            )
-            return
         start = (self.used + 7) // 8 * 8
         end = start + source.numel() * source.element_size()
-        if end > self.max_metadata_bytes:
+        if source.device.type != "cuda":
+            reason = "cpu_integer_argument_not_dynamic_capture_bound"
+        elif source.device.index != torch.cuda.current_device():
+            reason = "integer_argument_on_other_device"
+        elif end > self.max_metadata_bytes:
+            reason = "capture_metadata_byte_capacity"
+        else:
+            reason = None
+        if reason:
             self.unavailable.append(
-                dict(
-                    trace_label=str(id(target)),
-                    name=name,
-                    reason="capture_metadata_byte_capacity",
-                )
+                dict(trace_label=str(id(target)), name=name, reason=reason)
             )
             return
         before = self.nodes.snapshot()
@@ -422,19 +409,22 @@ class GraphCapture:
             trace_label=label,
             display_name=display_name,
         )
+        before = self.nodes.snapshot()
         self.scopes.append(scope)
         self._stack.append(scope["scope_id"])
-        before = self.nodes.snapshot()
         try:
             yield
-        finally:
-            self._stack.pop()
             graph, after = self.nodes.snapshot()
             if graph != before[0] or not before[1] <= after:
                 raise RuntimeError(
                     "Capture graph identity changed or nodes were removed"
                 )
             scope.update(graph_id=graph, graph_node_ids=sorted(after - before[1]))
+        except BaseException:
+            del self.scopes[scope["scope_id"] :]
+            raise
+        finally:
+            self._stack.pop()
 
 
 class ProfileStep:
@@ -562,13 +552,10 @@ class GraphReplayCollector:
         metadata_slots: int,
         max_metadata_bytes: int,
         max_steps: int,
-        source_context: dict | None = None,
+        profile_config_sha256: str | None = None,
     ):
         self.output = output
-        self._source_context = json.loads(json.dumps(source_context))
-        self._source_baseline = loaded_library_manifest(
-            source_context=self._source_context, collection_phase="collector_start"
-        ).get("semantic_provenance")
+        self._profile_config_sha256 = profile_config_sha256
         self.slots = MetadataSlotPool(metadata_slots, identity_capacity=max_steps)
         self.host_buffers = [
             torch.empty(max_metadata_bytes, dtype=torch.uint8, pin_memory=True)
@@ -737,21 +724,15 @@ class GraphReplayCollector:
         """Drain only CPU-ready work; never query or wait for a CUDA event."""
         self._ready_queue.join()
         self._flush_eager_ready()
-        library_manifest = loaded_library_manifest(source_context=self._source_context)
-        if "semantic_provenance" in library_manifest:
-            library_manifest["semantic_provenance"]["baseline"] = self._source_baseline
         return dict(
             selected_steps=self.selected_steps,
             device_results_ready=self.device_ready_steps,
             persisted_payloads=self.persisted_payloads,
             persisted_eager=self.persisted_eager,
-            profile_config_sha256=(self._source_context or {}).get(
-                "profile_config_sha256"
-            ),
+            profile_config_sha256=self._profile_config_sha256,
             dropped_metadata=self.dropped_metadata,
             unresolved_result_metadata=self.selected_steps - self.device_ready_steps,
             writer_flushed=True,
-            loaded_library_manifest=library_manifest,
             writer_error=self._writer_error,
             slot_states=self.slots.status(),
         )
@@ -795,23 +776,35 @@ class GraphReplayCollector:
                 step.unavailable("padding_or_batch_geometry_unsupported")
             elif geometry.get("query_shard"):
                 step.unavailable("query_shard_unsupported")
-            else:
-                step.lease, reason = self.slots.reserve(step.step_id)
+        step.replay_thread_id = threading.get_native_id()
+        stream = torch.cuda.current_stream()
+        step.replay_stream = stream.cuda_stream
+        lease = None
+        try:
+            with torch.cuda.nvtx.range(step.nvtx_label):
+                yield
+                if step.unavailable_reason is not None:
+                    return
+                # The graph owns its device buffer. Host storage is only needed
+                # when the launch succeeded and the D2H copy is about to start.
+                lease, reason = self.slots.reserve(step.step_id)
                 if reason:
                     step.unavailable(f"metadata_dropped:{reason}")
-        step.replay_thread_id = threading.get_native_id()
-        step.replay_stream = torch.cuda.current_stream().cuda_stream
-        torch.cuda.nvtx.range_push(step.nvtx_label)
-        try:
-            yield
-            if step.lease is not None and step.unavailable_reason is None:
-                host = self.host_buffers[step.lease.slot]
-                host[: capture.used].copy_(
+                    return
+                step.lease = lease
+                capture.storage.record_stream(stream)
+                self.host_buffers[lease.slot][: capture.used].copy_(
                     capture.storage[: capture.used], non_blocking=True
                 )
-                capture.storage.record_stream(torch.cuda.current_stream())
-        except BaseException:
+        except BaseException as error:
             step.unavailable("replay_failed")
+            if lease is not None:
+                # Never return a pinned buffer while a failed copy may be in flight.
+                try:
+                    stream.synchronize()
+                except RuntimeError as sync_error:
+                    error.add_note(f"Failed to drain metadata copy: {sync_error}")
+                else:
+                    self.slots.cancel(lease)
+                    step.lease = None
             raise
-        finally:
-            torch.cuda.nvtx.range_pop()

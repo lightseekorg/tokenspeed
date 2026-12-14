@@ -68,7 +68,11 @@ def test_allreduce_rmsnorm_interception_without_gpu(monkeypatch, route, partial)
     group = Group()
     mnnvl = SimpleNamespace(resolve_use_oneshot=lambda *args: False)
     workspace = None if route == "unfused" else mnnvl if route == "mnnvl" else object()
-    manager = SimpleNamespace(mnnvl_workspace=mnnvl if route == "mnnvl" else None)
+    manager = SimpleNamespace(
+        world_size=group.size(),
+        mnnvl_workspace=mnnvl if route == "mnnvl" else None,
+        mnnvl_profile_allocation=None,
+    )
     monkeypatch.setattr(comm, "ensure_workspace_initialized", lambda **kwargs: True)
     monkeypatch.setattr(comm, "_manager_for_group", lambda group: manager)
     monkeypatch.setattr(comm, "_ar_fusion_workspace", lambda *args, **kwargs: workspace)
@@ -160,7 +164,7 @@ def test_allreduce_rmsnorm_interception_without_gpu(monkeypatch, route, partial)
         assert session.report(costs=costs)["analysis"]["ops"][-1]["cost"] is None
 
 
-def test_compute_type_uses_gpu_operands_not_output_dtype():
+def test_compute_type_requires_gpu_engine_contract():
     if not torch.cuda.is_available():
         pytest.skip("Requires CUDA")
     from tokenspeed_kernel.numerics.torch.gemm import torch_bmm, torch_mm
@@ -190,10 +194,10 @@ def test_compute_type_uses_gpu_operands_not_output_dtype():
     cases = (
         (torch.bfloat16, False, "bf16_tensor"),
         (torch.float16, False, "fp16_tensor"),
-        (torch.float32, False, None),
-        (torch.bfloat16, True, None),
+        (torch.float32, False, "fp32_simt"),
+        (torch.bfloat16, True, "bf16_tensor"),
     )
-    for dtype, autocast_enabled, expected in cases:
+    for dtype, autocast_enabled, declared in cases:
         a = torch.randn(16, 32, device="cuda", dtype=dtype)
         b = torch.randn(24, 32, device="cuda", dtype=dtype)
         q = torch.randn(1, 4, 2, 8, device="cuda", dtype=dtype)
@@ -212,41 +216,110 @@ def test_compute_type_uses_gpu_operands_not_output_dtype():
         assert len(session.ops) == 4
         assert all(op.outputs["return"].dtype == "torch.float64" for op in session.ops)
         assert all(op.autocast_enabled == autocast_enabled for op in session.ops)
+        # Storage precision alone cannot prove which engine ran.
         assert all(
-            row["cost"]["compute_type"] == expected for row in report["analysis"]["ops"]
+            row["cost"]["compute_type"] is None for row in report["analysis"]["ops"]
         )
+        # Check the offline rule with an explicit provider contract. Autocast
+        # can change the execution precision, invalidating that contract.
+        session.ops[0] = replace(
+            session.ops[0], static_traits={"compute_type": declared}
+        )
+        bound = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
+        assert bound["compute_type"] == (None if autocast_enabled else declared)
 
 
-def test_native_ranges_preserve_thread_nesting_and_gpu_projection(tmp_path):
-    nsys = os.environ.get("TOKENSPEED_TEST_NSYS")
-    if not nsys or not torch.cuda.is_available():
+@pytest.fixture
+def nsys():
+    binary = os.environ.get("TOKENSPEED_TEST_NSYS")
+    if not binary or not torch.cuda.is_available():
         pytest.skip("Requires CUDA and TOKENSPEED_TEST_NSYS pointing to Nsight 2026.5+")
-    kernel_root = Path(__file__).resolve().parents[2]
-    hardware = tmp_path / "hardware.json"
-    hardware.write_text(
-        json.dumps(
-            {
-                "name": "analytical test peaks",
-                "compute_flops_per_second": {"bf16_tensor": 1e12},
-                "hbm_bytes_per_second": 1e12,
-                "source": "synthetic capacities for export consistency test",
-            }
-        )
+    return binary
+
+
+def _run_nsys(*args, timeout, env=None):
+    subprocess.run(
+        args, check=True, env=env, capture_output=True, text=True, timeout=timeout
     )
-    output = tmp_path / "capture"
-    output.mkdir()
-    script = tmp_path / "workload.py"
+
+
+def _capture(nsys, code, output, *, distributed=False):
+    script = output.with_suffix(".py")
     script.write_text(textwrap.dedent("""\
         import sys
-        from itertools import count
         from pathlib import Path
         import torch
-        from tokenspeed_kernel import profile_nvtx
-        from tokenspeed_kernel.numerics.torch.gemm import torch_mm
-        from tokenspeed_kernel.op_profile import CostRegistry, ProfileSession, profiled
-        from tokenspeed_kernel.profile_costs import register_compute_costs
+        from tokenspeed_kernel.op_profile import CostRegistry, OpProfile, ProfileSession, profiled
         from tokenspeed_kernel.profile_nvtx import NvtxTimeline
         from tokenspeed_kernel.profile_utilization import HardwareProfile
+        from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
+
+        root = Path(sys.argv[1])
+    """) + textwrap.dedent(code))
+    env = dict(
+        os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2] / "python")
+    )
+    launcher = [sys.executable]
+    if distributed:
+        env["OMP_NUM_THREADS"] = "1"
+        launcher.extend(
+            ["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2"]
+        )
+    _run_nsys(
+        nsys,
+        "profile",
+        "--trace=cuda,nvtx",
+        "--sample=none",
+        "--cpuctxsw=none",
+        f"--output={output}",
+        *launcher,
+        str(script),
+        str(output.parent),
+        env=env,
+        timeout=180,
+    )
+    return output.with_suffix(".nsys-rep")
+
+
+def _finalize(nsys, trace, metadata):
+    return finalize_nsight(
+        nsys=nsys,
+        trace=trace,
+        metadata=metadata,
+        output=metadata.with_suffix(".nsight.json"),
+    )
+
+
+def _projection(nsys, trace):
+    prefix = trace.parent / "projection"
+    _run_nsys(
+        nsys,
+        "stats",
+        "--report=nvtx_gpu_proj_trace",
+        "--format=csv",
+        f"--output={prefix}",
+        str(trace),
+        timeout=120,
+    )
+    return trace.parent / "projection_nvtx_gpu_proj_trace.csv"
+
+
+def test_native_ranges_preserve_thread_nesting_and_gpu_projection(tmp_path, nsys):
+    hardware = tmp_path / "hardware.json"
+    peaks = dict(
+        name="analytical test peaks",
+        compute_flops_per_second={"bf16_tensor": 1e12},
+        hbm_bytes_per_second=1e12,
+        source="synthetic capacities for export consistency test",
+    )
+    hardware.write_text(json.dumps(peaks))
+    output = tmp_path / "capture"
+    output.mkdir()
+    code = """\
+        from itertools import count
+        from tokenspeed_kernel import profile_nvtx
+        from tokenspeed_kernel.numerics.torch.gemm import torch_mm
+        from tokenspeed_kernel.profile_costs import register_compute_costs
 
         class TwoMatmulLayer(torch.nn.Module):
             def __init__(self):
@@ -259,8 +332,7 @@ def test_native_ranges_preserve_thread_nesting_and_gpu_projection(tmp_path):
                 hidden = torch_mm(x, self.up, None, None, torch.bfloat16)
                 return torch_mm(hidden, self.down, None, None, torch.bfloat16)
 
-        root = Path(sys.argv[1])
-        output = root / "capture"
+        output = root
         profile_nvtx._scope_ids = count((1 << 53) + 1)
         layer = TwoMatmulLayer()
         x = torch.randn_like(layer.up)
@@ -274,7 +346,7 @@ def test_native_ranges_preserve_thread_nesting_and_gpu_projection(tmp_path):
         register_compute_costs(costs, hbm_policy="logical_io_once")
         with NvtxTimeline(
             session, costs=costs,
-            hardware=HardwareProfile.from_json(root / "hardware.json"),
+            hardware=HardwareProfile.from_json(root.parent / "hardware.json"),
             stream=torch.cuda.current_stream(), max_scopes=6,
             output=output / "metrics.json",
         ):
@@ -282,28 +354,9 @@ def test_native_ranges_preserve_thread_nesting_and_gpu_projection(tmp_path):
                 with session.iteration(iter_id=iteration):
                     result = layer(x)
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
-    """))
-    env = dict(os.environ, PYTHONPATH=str(kernel_root / "python"))
-    command = [
-        nsys,
-        "profile",
-        "--trace=cuda,nvtx",
-        "--sample=none",
-        "--cpuctxsw=none",
-        f"--output={output / 'timeline'}",
-        sys.executable,
-        str(script),
-        str(tmp_path),
-    ]
-    subprocess.run(
-        command, env=env, check=True, capture_output=True, text=True, timeout=180
-    )
-    report = finalize_nsight(
-        nsys=nsys,
-        trace=output / "timeline.nsys-rep",
-        metadata=output / "metrics.json",
-        output=output / "nsight.metrics.json",
-    )
+    """
+    trace = _capture(nsys, code, output / "timeline")
+    report = _finalize(nsys, trace, output / "metrics.json")
     assert {op["implementation"] for op in report["ops"]} == {"torch_mm"}
     assert {op["cost_rule"] for op in report["ops"]} == {"torch_mm.v1"}
     rows = report["device_analysis"]["scopes"]
@@ -314,22 +367,7 @@ def test_native_ranges_preserve_thread_nesting_and_gpu_projection(tmp_path):
         assert row["estimated_mbu"] > 0
         assert row["mfu"] is None
         assert "positive FLOPs have no proven compute type" in row["mfu_missing_reason"]
-    projection = output / "projection"
-    subprocess.run(
-        [
-            nsys,
-            "stats",
-            "--report=nvtx_gpu_proj_trace",
-            "--format=csv",
-            f"--output={projection}",
-            str(output / "timeline.nsys-rep"),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    with (output / "projection_nvtx_gpu_proj_trace.csv").open() as source:
+    with _projection(nsys, trace).open() as source:
         projected = {int(row["RangeId"]): row for row in csv.DictReader(source)}
     metadata = json.loads((output / "metrics.json").read_text())
     assert metadata["device_analysis"]["nvtx_payload_type"] == "int64"
@@ -375,29 +413,17 @@ def test_native_ranges_preserve_thread_nesting_and_gpu_projection(tmp_path):
                 projection_row["Projected Duration (ns)"]
             )
         else:
-            assert row["nvtx_label"] == f"L{row['layer_id']}"
+            assert row["nvtx_label"].startswith(f"L{row['layer_id']} | MFU=")
+            assert "Est.MBU(HBM)=" in row["nvtx_label"]
+            assert "roofline=" in row["nvtx_label"]
 
 
-def test_finalize_once_and_recover_after_workload_exception(tmp_path):
-    nsys = os.environ.get("TOKENSPEED_TEST_NSYS")
-    if not nsys or not torch.cuda.is_available():
-        pytest.skip("Requires CUDA and TOKENSPEED_TEST_NSYS pointing to Nsight 2026.5+")
-    script = tmp_path / "workload.py"
-    script.write_text(textwrap.dedent("""\
+def test_finalize_once_and_recover_after_workload_exception(tmp_path, nsys):
+    code = """\
         import json
-        import sys
         from dataclasses import replace
-        from pathlib import Path
-        import torch
-        from tokenspeed_kernel.op_profile import (
-            ProfileSession, CostRegistry, OpProfile, profiled,
-        )
         from tokenspeed_kernel.profile_costs import DenseMatmulCost
-        from tokenspeed_kernel.profile_nvtx import NvtxTimeline
-        from tokenspeed_kernel.profile_utilization import HardwareProfile
-        from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
 
-        root = Path(sys.argv[1])
         def work(a, b, lengths=None):
             if b is None:
                 raise ValueError("intentional workload failure")
@@ -464,48 +490,19 @@ def test_finalize_once_and_recover_after_workload_exception(tmp_path):
         with plain.iteration(iter_id=0):
             mm(a, a, torch.tensor([3], device="cuda", dtype=torch.int32))
         assert plain.ops[0].tensor_values["lengths"] is None
-    """))
-    kernel_root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ, PYTHONPATH=str(kernel_root / "python"))
-    subprocess.run(
-        [
-            nsys,
-            "profile",
-            "--trace=cuda,nvtx",
-            "--sample=none",
-            "--cpuctxsw=none",
-            f"--output={tmp_path / 'recovery'}",
-            sys.executable,
-            str(script),
-            str(tmp_path),
-        ],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    subprocess.run(
-        [
-            nsys,
-            "export",
-            "--type=sqlite",
-            f"--output={tmp_path / 'recovery.sqlite'}",
-            str(tmp_path / "recovery.nsys-rep"),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
+    """
+    trace = _capture(nsys, code, tmp_path / "recovery")
+    _run_nsys(
+        nsys,
+        "export",
+        "--type=sqlite",
+        f"--output={tmp_path / 'recovery.sqlite'}",
+        str(trace),
         timeout=120,
     )
     windows = {}
     for case in ("valid", "failed", "cpu"):
-        report = finalize_nsight(
-            nsys=nsys,
-            trace=tmp_path / "recovery.nsys-rep",
-            metadata=tmp_path / f"{case}.json",
-            output=tmp_path / f"{case}.nsight.json",
-        )
+        report = _finalize(nsys, trace, tmp_path / f"{case}.json")
         scopes = report["device_analysis"]["scopes"]
         row = next(item for item in scopes if item["kind"] == "op")
         if case == "failed":
@@ -521,32 +518,25 @@ def test_finalize_once_and_recover_after_workload_exception(tmp_path):
     assert windows["failed"][0] < windows["failed"][1] <= windows["valid"][0]
 
 
-def test_real_collective_busbw_in_native_timeline(tmp_path):
-    nsys = os.environ.get("TOKENSPEED_TEST_NSYS")
-    if not nsys or torch.cuda.device_count() < 2:
-        pytest.skip("Requires two CUDA devices and TOKENSPEED_TEST_NSYS")
-    script = tmp_path / "collectives.py"
-    script.write_text(textwrap.dedent("""\
+def test_real_collective_busbw_in_native_timeline(tmp_path, nsys):
+    if torch.cuda.device_count() < 2:
+        pytest.skip("Requires two CUDA devices")
+    code = """\
         import os
-        import sys
         from datetime import timedelta
-        from pathlib import Path
-        import torch
         import torch.distributed as dist
-        from tokenspeed_kernel.op_profile import CostRegistry, OpProfile, ProfileSession, profiled
+        from tokenspeed_kernel.op_profile import current_op_metadata
         from tokenspeed_kernel.profile_costs import CollectiveCost, register_collective_costs
-        from tokenspeed_kernel.profile_nvtx import NvtxTimeline
-        from tokenspeed_kernel.profile_utilization import HardwareProfile
-        from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
 
-        root = Path(sys.argv[1])
         rank = int(os.environ["LOCAL_RANK"])
         torch.cuda.set_device(rank)
         dist.init_process_group("nccl", timeout=timedelta(seconds=90), device_id=torch.device("cuda", rank))
         size = dist.get_world_size()
-        def reduce(x):
-            dist.all_reduce(x, op=dist.ReduceOp.SUM)
-            return x
+        def reduce(tensor):
+            if (metadata := current_op_metadata()) is not None:
+                metadata.update(ranks=tuple(range(size)), group_name=None, is_sum=True)
+            dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+            return tensor
         def scatter(x, out):
             dist.reduce_scatter_tensor(out, x, op=dist.ReduceOp.SUM, async_op=True).wait()
             return out
@@ -559,12 +549,15 @@ def test_real_collective_busbw_in_native_timeline(tmp_path):
         costs = CostRegistry()
         register_collective_costs(costs, hbm_policy="logical_io_once")
         for name, fn in functions.items():
+            rule = "nccl_all_reduce_sum.v1" if name == "all_reduce_sum" else name
             registry.register(
                 KernelSpec(name=name, family="collective", mode=name),
                 fn,
-                profile=OpProfile(cost_rule=name),
+                profile=OpProfile(cost_rule=rule),
             )
             wrapped[name] = registry.get_impl(name)
+            if rule == "nccl_all_reduce_sum.v1":
+                continue
             is_gather = name == "all_gather"
             costs.register(name, CollectiveCost(
                 collective=name,
@@ -598,80 +591,40 @@ def test_real_collective_busbw_in_native_timeline(tmp_path):
         expected = torch.cat([torch.full_like(shard, float(i+1)) for i in range(size)])
         torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
         dist.destroy_process_group()
-    """))
-    kernel_root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ, PYTHONPATH=str(kernel_root / "python"), OMP_NUM_THREADS="1")
-    subprocess.run(
-        [
-            nsys,
-            "profile",
-            "--trace=cuda,nvtx",
-            "--sample=none",
-            "--cpuctxsw=none",
-            f"--output={tmp_path / 'collectives'}",
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            "--nproc-per-node=2",
-            str(script),
-            str(tmp_path),
-        ],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    subprocess.run(
-        [
-            nsys,
-            "stats",
-            "--report=nvtx_gpu_proj_trace",
-            "--format=csv",
-            f"--output={tmp_path / 'projection'}",
-            str(tmp_path / "collectives.nsys-rep"),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    with (tmp_path / "projection_nvtx_gpu_proj_trace.csv").open() as source:
+    """
+    trace = _capture(nsys, code, tmp_path / "collectives", distributed=True)
+    with _projection(nsys, trace).open() as source:
         projected = defaultdict(list)
         for r in csv.DictReader(source):
             projected[(int(r["TID"]), r["Name"].split(":", 1)[-1])].append(r)
     labels = set()
     for rank in range(2):
-        report = finalize_nsight(
-            nsys=nsys,
-            trace=tmp_path / "collectives.nsys-rep",
-            metadata=tmp_path / f"metrics.rank{rank}.json",
-            output=tmp_path / f"nsight.rank{rank}.json",
-        )
+        report = _finalize(nsys, trace, tmp_path / f"metrics.rank{rank}.json")
         assert report["ops"][0]["implementation"] == "all_reduce_sum"
         scopes = report["device_analysis"]["scopes"]
         assert len(scopes) == 4
         for row, expected_bytes in zip(
             scopes, (65536, 32768, 32768, 131072), strict=True
         ):
+            duration = row["gpu_duration_ns"] * 1e-9
             assert row["bus_bytes"] == expected_bytes
             assert row["busbw_bytes_per_second"] == pytest.approx(
-                expected_bytes / (row["gpu_duration_ns"] * 1e-9)
+                expected_bytes / duration
             )
-            assert row["mfu"] is None
+            assert row["useful_flops"] == row["mfu"] == row["mfu_total"] == 0
             if row["trace_label"] == report["ops"][0]["trace_label"]:
                 assert row["estimated_mbu"] == pytest.approx(
-                    2 * 65536 / (row["gpu_duration_ns"] * 1e-9) / 1e12
+                    2 * 65536 / duration / 1e12
                 )
             else:
                 assert row["estimated_mbu"] is None
             label = row["nvtx_label"]
             labels.add(row["native_nvtx_label"])
+            assert "Est.MBU(HBM)=" in label and "Est.CommBWUtil=N/A" in label
             if row["kind"] == "op":
-                assert "Est.MBU(HBM)=" in label
+                assert "commBusBW=" in label
             else:
-                assert label == f"L{row['layer_id']}"
+                assert label.startswith(f"L{row['layer_id']} | ")
             assert "MFU=" not in label and "busbw=" not in label
             native = projected[
                 (report["device_analysis"]["thread_id"], row["native_nvtx_label"])
@@ -684,7 +637,10 @@ def test_real_collective_busbw_in_native_timeline(tmp_path):
     ) as db:
         events = [
             event
-            for event in db.execute("SELECT eventType,globalTid,text FROM NVTX_EVENTS")
+            for event in db.execute(
+                """SELECT n.eventType, n.globalTid, COALESCE(s.value, n.text)
+                   FROM NVTX_EVENTS n LEFT JOIN StringIds s ON n.textId = s.id"""
+            )
             if event[2] in labels
         ]
     assert len(events) == 8

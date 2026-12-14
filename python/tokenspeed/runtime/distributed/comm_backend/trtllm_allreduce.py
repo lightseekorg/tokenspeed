@@ -33,13 +33,9 @@ once at init; model-level preparation may later grow it in place.
 """
 
 import torch
-from tokenspeed_kernel.op_profile import (
-    OpProfile,
-    current_op_metadata,
-    wrap_op_for_profiling,
-)
+from tokenspeed_kernel.op_profile import current_op_metadata
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.registry import KernelSpec
+from tokenspeed_kernel.profile_communication import profile_all_reduce
 
 from tokenspeed.runtime.distributed.comm_backend.base import CommBackend, Group
 
@@ -287,6 +283,7 @@ class TrtllmAllReduceBackend(CommBackend):
     # CommBackend interface
     # ------------------------------------------------------------------
 
+    @profile_all_reduce("trtllm_all_reduce")
     def all_reduce(
         self,
         tensor: torch.Tensor | tuple[torch.Tensor, ...],
@@ -490,14 +487,3 @@ class TrtllmAllReduceBackend(CommBackend):
         scattered_num_tokens: list[int],
     ) -> torch.Tensor:
         raise NotImplementedError("Use AutoBackend for token-aware ops")
-
-
-# The fallback runs inside this same semantic boundary. Nested NCCL recording
-# is suppressed by the shared wrapper, so each payload is accounted for once.
-TrtllmAllReduceBackend.all_reduce = wrap_op_for_profiling(
-    TrtllmAllReduceBackend.all_reduce,
-    spec=KernelSpec(
-        name="trtllm_all_reduce", family="communication", mode="all_reduce"
-    ),
-    profile=OpProfile(cost_rule="nccl_all_reduce_sum.v1"),
-)

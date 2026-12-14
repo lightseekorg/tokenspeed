@@ -77,3 +77,18 @@ def communication_inventory(paths: list[Path], *, run_id: str) -> dict[str, dict
                 "Allocation receipt lacks its sealed communication snapshot"
             )
     return receipts
+
+
+def capture_inventory(directory: Path, *, run_id: str) -> dict[str, dict] | None:
+    """Freeze peer receipts once before resolving routes across replays."""
+    paths = sorted(directory.glob("rank-*.communication.json"))
+    paths.extend(sorted(directory.glob("rank-*.mnnvl-allocation-*.json")))
+    if not paths:
+        return None
+    sources = communication_inventory(paths, run_id=run_id)
+    for path in sorted(directory.glob("rank-*.config.json")):
+        raw = path.read_bytes()
+        sources[str(path)] = dict(
+            path=str(path), bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()
+        )
+    return sources

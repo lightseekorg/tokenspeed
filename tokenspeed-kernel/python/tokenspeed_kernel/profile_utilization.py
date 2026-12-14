@@ -29,15 +29,47 @@ import os
 import re
 import subprocess
 import uuid
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from tokenspeed_kernel.profile_costs import CollectiveTraffic
+from tokenspeed_kernel.profile_native_activity import integer, scope_records
+from tokenspeed_kernel.profile_native_report import (
+    communication_diagnostics,
+    communication_rates,
+    communication_utilization_label,
+    roofline_label,
+)
 
 
 def _positive(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _positive_int(value):
+    return integer(value, minimum=1)
+
+
+# The measured route and the published capacity must use identical terms.
+_ROUTE = ("transport", "topology", "backend", "algorithm", "protocol")
+_ROUTE_SOURCES = (
+    "transport_source",
+    "topology_source",
+    "placement_source",
+    "route_source",
+)
+_ONE_SHOT = "trtllm_mnnvl_oneshot_remote_payload"
+_TWO_SHOT = "trtllm_mnnvl_twoshot_remote_payload"
+_NVLINK_VERSIONS = (None, "1.0", "2.0", "2.2", "3.0", "3.1", "4.0", "5.0", "6.0")
+
+
+def _matches_peak(value, expected):
+    return math.isclose(value, expected, rel_tol=1e-12)
+
+
+def _nonempty_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _communication_text(value: Any) -> bool:
@@ -105,12 +137,7 @@ def _partition_from_inventory(cuda_uuid: str, inventory: str) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class HardwareProfile:
-    """Rank-local dense peaks; legacy profiles remain readable without SKU proof.
-
-    Version 2 records exact device scope, explicit units and published-to-dense
-    conversions. Input bytes and their hash travel with every report; runtime
-    observations audit the explicit selection, never supply theoretical peaks.
-    """
+    """Per-rank dense peaks with immutable source evidence for version 2."""
 
     name: str
     compute_flops_per_second: dict[str, float]
@@ -127,16 +154,10 @@ class HardwareProfile:
     selection: dict[str, Any] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
-        if (
-            not isinstance(self.name, str)
-            or not self.name.strip()
-            or not isinstance(self.source, str)
-            or not self.source.strip()
-        ):
+        if not _nonempty_text(self.name) or not _nonempty_text(self.source):
             raise ValueError("Hardware name and peak source must be recorded")
         if not isinstance(self.compute_flops_per_second, dict) or any(
-            not isinstance(key, str) or not key.strip()
-            for key in self.compute_flops_per_second
+            not _nonempty_text(key) for key in self.compute_flops_per_second
         ):
             raise ValueError("Compute peaks must have explicit compute type keys")
         values = list(self.compute_flops_per_second.values())
@@ -149,8 +170,8 @@ class HardwareProfile:
         if self.schema_version == 2:
             self._validate_v2()
         elif any(
-            value is not None
-            for value in (
+            field is not None
+            for field in (
                 self.device,
                 self.units,
                 self.compute_metadata,
@@ -166,16 +187,13 @@ class HardwareProfile:
                 snapshot.get("content"), str
             ):
                 raise ValueError("Invalid hardware input snapshot")
-            if hashlib.sha256(
-                snapshot["content"].encode("utf-8")
-            ).hexdigest() != snapshot.get("sha256"):
+            digest = hashlib.sha256(snapshot["content"].encode()).hexdigest()
+            if digest != snapshot.get("sha256"):
                 raise ValueError("Hardware input snapshot SHA256 mismatch")
             original = _read_hardware(snapshot["content"], snapshot["suffix"])
             original.pop("input_snapshot", None)
             original.pop("selection", None)
-            if replace(self, input_snapshot=None, selection=None) != HardwareProfile(
-                **original
-            ):
+            if self != HardwareProfile(**original):
                 raise ValueError(
                     "Hardware capacities differ from the saved input snapshot"
                 )
@@ -185,21 +203,16 @@ class HardwareProfile:
         if not isinstance(device, dict) or device.get("vendor") != "NVIDIA":
             raise ValueError("Version 2 requires an explicit NVIDIA device identity")
         for key in ("sku", "form_factor"):
-            if not isinstance(device.get(key), str) or not device[key].strip():
+            if not _nonempty_text(device.get(key)):
                 raise ValueError(f"Missing device {key}")
-        if not _positive(device.get("memory_gb")) or not _positive(
-            device.get("power_watts")
-        ):
+        if not all(_positive(device.get(k)) for k in ("memory_gb", "power_watts")):
             raise ValueError(
                 "Device memory_gb and nominal power_watts must be positive"
             )
         if device.get("partition") not in {"full_device", "mig"}:
             raise ValueError("Device partition must be full_device or mig")
         if device["partition"] == "mig":
-            if (
-                not isinstance(device.get("mig_profile"), str)
-                or not device["mig_profile"].strip()
-            ):
+            if not _nonempty_text(device.get("mig_profile")):
                 raise ValueError("MIG profiles require the exact mig_profile")
         elif device.get("mig_profile") is not None:
             raise ValueError("Full-device profiles cannot carry a MIG profile")
@@ -207,7 +220,7 @@ class HardwareProfile:
         if (
             not isinstance(names, list)
             or not names
-            or any(not isinstance(name, str) or not name.strip() for name in names)
+            or any(not _nonempty_text(name) for name in names)
             or len(names) != len(set(names))
         ):
             raise ValueError("match_names must contain unique exact device names")
@@ -218,7 +231,7 @@ class HardwareProfile:
         ids = []
         for source in self.sources:
             if not isinstance(source, dict) or any(
-                not isinstance(source.get(key), str) or not source[key].strip()
+                not _nonempty_text(source.get(key))
                 for key in ("id", "title", "url", "accessed")
             ):
                 raise ValueError("Sources require id, title, url and accessed")
@@ -233,11 +246,11 @@ class HardwareProfile:
             and self.bandwidth_source_id not in ids
         ):
             raise ValueError("Bandwidth needs an explicit source ID")
-        if not isinstance(self.compute_metadata, dict) or set(
-            self.compute_metadata
-        ) != set(self.compute_flops_per_second):
+        peaks = self.compute_flops_per_second
+        info = self.compute_metadata
+        if not isinstance(info, dict) or info.keys() != peaks.keys():
             raise ValueError("Every compute peak needs matching explicit metadata")
-        for key, metadata in self.compute_metadata.items():
+        for key, metadata in info.items():
             if not isinstance(metadata, dict):
                 raise ValueError(f"Invalid compute metadata for {key}")
             precision, engine = metadata.get("precision"), metadata.get("engine")
@@ -276,9 +289,7 @@ class HardwareProfile:
                 ):
                     raise ValueError("Unsupported derived scalar throughput contract")
                 expected = self.compute_flops_per_second[base] * ratio
-                if not math.isclose(
-                    self.compute_flops_per_second[key], expected, rel_tol=1e-12
-                ):
+                if not _matches_peak(peaks[key], expected):
                     raise ValueError(
                         "Derived peak disagrees with source throughput ratio"
                     )
@@ -304,9 +315,7 @@ class HardwareProfile:
                     "Published compute peaks need explicit values and units"
                 )
             expected = value * (1e12 if unit == "TFLOP/s" else 1) * factor
-            if not math.isclose(
-                self.compute_flops_per_second[key], expected, rel_tol=1e-12
-            ):
+            if not _matches_peak(peaks[key], expected):
                 raise ValueError(
                     f"Dense peak for {key} disagrees with its published conversion"
                 )
@@ -321,16 +330,7 @@ class HardwareProfile:
         for capacity in capacities:
             if not isinstance(capacity, dict):
                 raise ValueError("Communication capacity must be a mapping")
-            for key in (
-                "id",
-                "transport",
-                "topology",
-                "backend",
-                "algorithm",
-                "protocol",
-                "normalization_reason",
-                "conversion_reason",
-            ):
+            for key in ("id", *_ROUTE, "normalization_reason", "conversion_reason"):
                 if not _communication_text(capacity.get(key)):
                     raise ValueError(f"Communication capacity requires {key}")
             if capacity["id"] in identities:
@@ -342,14 +342,14 @@ class HardwareProfile:
                 or capacity.get("normalization")
                 not in {
                     "nccl_tests_bus_bytes",
-                    "trtllm_mnnvl_oneshot_remote_payload",
+                    _ONE_SHOT,
                 }
                 or self.device["partition"] != "full_device"
             ):
                 raise ValueError(
                     "Communication capacity requires full-device per-rank one-direction bandwidth and a supported traffic model"
                 )
-            if capacity["normalization"] == "trtllm_mnnvl_oneshot_remote_payload" and (
+            if capacity["normalization"] == _ONE_SHOT and (
                 capacity["backend"] != "trtllm"
                 or capacity["algorithm"] != "oneshot"
                 or capacity["protocol"] != "mnnvl"
@@ -370,12 +370,10 @@ class HardwareProfile:
             for key in ("source_id", "conversion_source_id", "normalization_source_id"):
                 if capacity.get(key) not in source_ids:
                     raise ValueError(f"Communication capacity requires a valid {key}")
-            value, factor = capacity.get("published_value"), capacity.get(
-                "conversion_factor"
-            )
-            unit, direction = capacity.get("published_unit"), capacity.get(
-                "published_direction"
-            )
+            value = capacity.get("published_value")
+            factor = capacity.get("conversion_factor")
+            unit = capacity.get("published_unit")
+            direction = capacity.get("published_direction")
             published_scope = capacity.get("published_scope")
             board = capacity.get("nvlink_board")
             if "nvlink_board" in capacity and (
@@ -390,8 +388,7 @@ class HardwareProfile:
                     type(board.get(key)) is not int or not 0 < board[key] <= 0xFFFFFFFF
                     for key in ("pci_device_id", "pci_subsystem_id")
                 )
-                or type(board.get("switch_count")) is not int
-                or board["switch_count"] < 1
+                or not _positive_int(board.get("switch_count"))
                 or any(
                     not _communication_text(board.get(key))
                     or board[key] not in source_ids
@@ -409,8 +406,7 @@ class HardwareProfile:
             if published_scope == "per_link":
                 links = capacity.get("active_link_count")
                 if (
-                    type(links) is not int
-                    or links < 1
+                    not _positive_int(links)
                     or capacity["transport"] != "nvlink"
                     or not _positive(
                         capacity.get("required_link_rate_bytes_per_second")
@@ -421,28 +417,20 @@ class HardwareProfile:
                     )
                 if board is None:
                     # This enum namespace only applies to profiles selecting it.
-                    generations = {
-                        1: "1.0",
-                        2: "2.0",
-                        3: "2.2",
-                        4: "3.0",
-                        5: "3.1",
-                        6: "4.0",
-                        7: "5.0",
-                        8: "6.0",
-                    }
                     version = capacity.get("link_version")
                     source_id = capacity.get("link_version_source_id")
                     if (
                         type(version) is not int
-                        or version not in generations
-                        or generations[version] != capacity.get("link_generation")
+                        or not 0 < version < len(_NVLINK_VERSIONS)
+                        or _NVLINK_VERSIONS[version] != capacity.get("link_generation")
                         or not _communication_text(source_id)
                         or source_id not in source_ids
                     ):
                         raise ValueError(
                             "NVML link_version enum does not match its sourced link_generation"
                         )
+            peak = capacity.get("bytes_per_second")
+            scale = 1e9 if unit == "GB/s" else 1
             if (
                 not _positive(value)
                 or not _positive(factor)
@@ -450,23 +438,15 @@ class HardwareProfile:
                 or direction not in {"one_direction", "bidirectional_sum"}
                 or published_scope not in {"per_rank", "per_link"}
                 or factor != (0.5 if direction == "bidirectional_sum" else 1)
-                or not _positive(capacity.get("bytes_per_second"))
-                or not math.isclose(
-                    capacity["bytes_per_second"],
-                    value * (1e9 if unit == "GB/s" else 1) * factor * links,
-                    rel_tol=1e-12,
-                )
+                or not _positive(peak)
+                or not _matches_peak(peak, value * scale * factor * links)
             ):
                 raise ValueError(
                     "Communication capacity needs an explicit supported directional conversion"
                 )
+            duplex = capacity.get("bidirectional_bytes_per_second")
             if "bidirectional_bytes_per_second" in capacity and (
-                not _positive(capacity["bidirectional_bytes_per_second"])
-                or not math.isclose(
-                    capacity["bidirectional_bytes_per_second"],
-                    2 * capacity["bytes_per_second"],
-                    rel_tol=1e-12,
-                )
+                not _positive(duplex) or not _matches_peak(duplex, 2 * peak)
             ):
                 raise ValueError(
                     "Symmetric bidirectional capacity must equal twice the directional reference"
@@ -498,23 +478,20 @@ class HardwareProfile:
     @classmethod
     def from_selection(cls, path: str | Path | None) -> HardwareProfile:
         """Choose an explicit path or TOKENSPEED_PROFILE_HARDWARE; never a GPU default."""
-        selected = (
-            path if path is not None else os.environ.get("TOKENSPEED_PROFILE_HARDWARE")
-        )
+        environment_path = os.environ.get("TOKENSPEED_PROFILE_HARDWARE")
+        selected = environment_path if path is None else path
         if not selected:
             raise ValueError("Supply --hardware or TOKENSPEED_PROFILE_HARDWARE")
         profile = cls.from_file(selected)
-        environment_path = os.environ.get("TOKENSPEED_PROFILE_HARDWARE")
-        matches_environment = (
-            environment_path is not None
-            and Path(environment_path).resolve() == Path(selected).resolve()
-        )
-        expected = (
-            os.environ.get("TOKENSPEED_PROFILE_HARDWARE_SHA256")
-            if path is None or matches_environment
-            else None
-        )
-        if expected is not None and profile.input_snapshot["sha256"] != expected:
+        expected = os.environ.get("TOKENSPEED_PROFILE_HARDWARE_SHA256")
+        if (
+            expected is not None
+            and environment_path is not None
+            and (
+                Path(environment_path).resolve() == Path(selected).resolve()
+                and profile.input_snapshot["sha256"] != expected
+            )
+        ):
             raise ValueError(
                 "Worker hardware profile SHA256 differs from launcher selection"
             )
@@ -527,23 +504,26 @@ class HardwareProfile:
         remain recorded as unverified; configured power limits are observations,
         never substituted for published peak specifications.
         """
+        board_fields = ("sku", "form_factor", "memory_gb", "power_watts")
         if self.schema_version == 1:
             return replace(
                 self,
-                selection={
-                    "status": "legacy_unverified",
-                    "observed": observed,
-                    "unverified_fields": [
-                        "sku",
-                        "form_factor",
-                        "memory_gb",
-                        "power_watts",
-                        "partition",
-                    ],
-                },
+                selection=dict(
+                    status="legacy_unverified",
+                    observed=observed,
+                    unverified_fields=[*board_fields, "partition"],
+                ),
             )
         device = self.device
-        if observed.get("name") not in device["match_names"]:
+        name = observed.get("name")
+        # Some drivers append a memory revision. Capacity is checked separately.
+        if (
+            device["sku"] == "H20"
+            and device["memory_gb"] == 141
+            and isinstance(name, str)
+        ):
+            name = name.removesuffix("-3e")
+        if name not in device["match_names"]:
             raise ValueError(
                 f"Selected hardware {self.name} does not match observed device {observed.get('name')}"
             )
@@ -557,7 +537,7 @@ class HardwareProfile:
         ):
             raise ValueError("Selected MIG profile does not match observed device")
         verified = ["name", "partition"]
-        for key in ("sku", "form_factor", "memory_gb", "power_watts"):
+        for key in board_fields:
             if key in observed:
                 if observed[key] != device[key]:
                     raise ValueError(
@@ -571,9 +551,7 @@ class HardwareProfile:
                 "observed": observed,
                 "verified_fields": verified,
                 "unverified_fields": [
-                    key
-                    for key in ("sku", "form_factor", "memory_gb", "power_watts")
-                    if key not in verified
+                    key for key in board_fields if key not in verified
                 ],
             },
         )
@@ -616,7 +594,6 @@ class HardwareProfile:
                     "Cannot verify full-device/MIG identity with nvidia-smi -L"
                 ) from exc
             observed.update(_partition_from_inventory(cuda_uuid, inventory))
-        if self.schema_version == 2:
             # CUDA reports allocatable memory, below nominal capacity. Reject
             # different memory SKUs, but permit reserved memory and decimal/GiB labels.
             actual_gb = properties.total_memory / 1e9
@@ -663,8 +640,9 @@ class ScopeTiming:
             raise ValueError("Invalid native scope timestamps")
 
 
-def _bus_metrics(entries: list[dict[str, Any]], duration_ns: float) -> dict[str, Any]:
-    costs = [entry["cost"] for entry in entries if entry["cost"] is not None]
+def _bus_metrics(
+    costs: list[dict[str, Any]], op_count: int, duration_ns: float
+) -> dict[str, Any]:
     traffic = [
         CollectiveTraffic(**cost["communication"])
         for cost in costs
@@ -673,16 +651,14 @@ def _bus_metrics(entries: list[dict[str, Any]], duration_ns: float) -> dict[str,
     # Cost assumptions use this exact prefix for positively known, unmodeled
     # communication. Ordinary missing traffic does not imply communication.
     prefix = "comm_unavailable_reason: "
-    unmodeled_reasons = sorted(
-        {
-            assumption.removeprefix(prefix)
-            for cost in costs
-            for assumption in cost.get("assumptions", ())
-            if assumption.startswith(prefix) and assumption.removeprefix(prefix)
-        }
-    )
+    unmodeled_reasons = {
+        text[len(prefix) :]
+        for cost in costs
+        for text in cost.get("assumptions", ())
+        if text.startswith(prefix) and len(text) > len(prefix)
+    }
     result: dict[str, Any] = {
-        "comm_unavailable_reason": "; ".join(unmodeled_reasons) or None,
+        "comm_unavailable_reason": "; ".join(sorted(unmodeled_reasons)) or None,
         "collective_count": len(traffic),
         "communication_collectives": [item.collective for item in traffic],
         "communication_group": None,
@@ -694,7 +670,7 @@ def _bus_metrics(entries: list[dict[str, Any]], duration_ns: float) -> dict[str,
         "busbw_missing_reason": None,
         "busbw_definition": "nccl_tests_normalized_bytes_over_scope_window",
     }
-    if len(costs) != len(entries):
+    if len(costs) != op_count:
         result["busbw_missing_reason"] = "incomplete cost coverage"
     elif not traffic:
         result["busbw_missing_reason"] = "no recorded collective traffic"
@@ -705,16 +681,15 @@ def _bus_metrics(entries: list[dict[str, Any]], duration_ns: float) -> dict[str,
     else:
         result["communication_group"] = traffic[0].group
         result["communication_world_size"] = traffic[0].world_size
-        result["collective_total_bytes"] = sum(item.total_bytes for item in traffic)
-        result["bus_bytes"] = sum(item.bus_bytes for item in traffic)
+        payload = sum(item.total_bytes for item in traffic)
+        bus = sum(item.bus_bytes for item in traffic)
+        result.update(collective_total_bytes=payload, bus_bytes=bus)
         if not math.isfinite(duration_ns) or duration_ns <= 0:
             result["busbw_missing_reason"] = "positive finite GPU duration unavailable"
         else:
             seconds = duration_ns * 1e-9
-            result["algbw_bytes_per_second"] = (
-                result["collective_total_bytes"] / seconds
-            )
-            result["busbw_bytes_per_second"] = result["bus_bytes"] / seconds
+            result["algbw_bytes_per_second"] = payload / seconds
+            result["busbw_bytes_per_second"] = bus / seconds
     return result
 
 
@@ -726,15 +701,7 @@ def scope_metrics(
     scope_kind: str | None = None,
     communication_observation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Calculate rank-local metrics for explicit unique cost entries and GPU duration.
-
-    Callers own scope membership and choose the measured GPU denominator. Returns
-    the shared compute, HBM and collective metrics with missing-value reasons.
-    Only scope_kind="op" enables communication peak normalization. Optional
-    communication_observation is that OpRecord's scalar_args, with comm_* host
-    evidence described in docs/hardware-profiles/communication.md. Omission keeps
-    effective bandwidth available without claiming a utilization denominator.
-    """
+    """Normalize one GPU span. Only Op observations can establish a route."""
     costs = [entry["cost"] for entry in entries if entry["cost"] is not None]
     result: dict[str, Any] = {
         "op_count": len(entries),
@@ -754,7 +721,7 @@ def scope_metrics(
         "estimated_mbu": None,
         "mfu_missing_reason": None,
         "mbu_missing_reason": None,
-        **_bus_metrics(entries, duration_ns),
+        **_bus_metrics(costs, len(entries), duration_ns),
     }
     result.update(
         _communication_utilization(
@@ -794,17 +761,9 @@ def scope_metrics(
     for cost in costs:
         components = cost.get("compute_components")
         if components is None:
-            components = [
-                {
-                    "useful_flops": cost["useful_flops"],
-                    "compute_type": cost.get("compute_type"),
-                }
-            ]
+            components = (cost,)
         if (
-            any(
-                type(item.get("useful_flops")) is not int or item["useful_flops"] < 0
-                for item in components
-            )
+            not all(integer(item.get("useful_flops")) for item in components)
             or sum(item["useful_flops"] for item in components) != cost["useful_flops"]
         ):
             result["mfu_missing_reason"] = result["mfu_total_missing_reason"] = (
@@ -840,19 +799,18 @@ def scope_metrics(
     if any(cost["estimated_hbm_bytes"] is None for cost in costs):
         result["mbu_missing_reason"] = "HBM traffic estimate unavailable"
     else:
-        result["estimated_hbm_bytes"] = sum(
-            cost["estimated_hbm_bytes"] for cost in costs
-        )
-        result["estimated_hbm_bytes_per_second"] = (
-            result["estimated_hbm_bytes"] / seconds
-        )
+        total = sum(cost["estimated_hbm_bytes"] for cost in costs)
+        rate = total / seconds
+        result.update(estimated_hbm_bytes=total, estimated_hbm_bytes_per_second=rate)
         if hardware.hbm_bytes_per_second is None:
             result["mbu_missing_reason"] = "HBM bandwidth peak unavailable"
         else:
-            result["estimated_mbu"] = (
-                result["estimated_hbm_bytes_per_second"] / hardware.hbm_bytes_per_second
-            )
+            result["estimated_mbu"] = rate / hardware.hbm_bytes_per_second
     return result
+
+
+def _rank_vector(values, size):
+    return isinstance(values, (tuple, list)) and len(values) == size
 
 
 def _nvlink_capacity_missing_reason(
@@ -862,12 +820,9 @@ def _nvlink_capacity_missing_reason(
     if not _communication_text(link_source):
         return "active NVLink evidence source unavailable"
 
+    link_count = capacity["active_link_count"]
     exact_rank_fields = [
-        (
-            "active link count",
-            "comm_rank_active_link_counts",
-            capacity["active_link_count"],
-        ),
+        ("active link count", "comm_rank_active_link_counts", link_count)
     ]
     rate_fields = ["comm_rank_min_link_rate_bytes_per_second"]
     board = capacity.get("nvlink_board")
@@ -894,21 +849,12 @@ def _nvlink_capacity_missing_reason(
             != snapshot
         ):
             return "NVLink board, link, topology and route snapshots differ"
-        exact_rank_fields.extend(
-            (
-                (
-                    "GPU PCI device ID",
-                    "comm_rank_pci_device_ids",
-                    board["pci_device_id"],
-                ),
-                (
-                    "GPU PCI subsystem ID",
-                    "comm_rank_pci_subsystem_ids",
-                    board["pci_subsystem_id"],
-                ),
-                ("full GPU device", "comm_rank_full_devices", True),
-            )
-        )
+        for key, title in (
+            ("pci_device_id", "GPU PCI device ID"),
+            ("pci_subsystem_id", "GPU PCI subsystem ID"),
+        ):
+            exact_rank_fields.append((title, f"comm_rank_{key}s", board[key]))
+        exact_rank_fields.append(("full GPU device", "comm_rank_full_devices", True))
         switches = observation.get("comm_switch_pci_addresses")
         if (
             not isinstance(switches, (list, tuple))
@@ -927,40 +873,42 @@ def _nvlink_capacity_missing_reason(
             return "observed NVLink switch endpoints do not match capacity"
         peer_counts = observation.get("comm_peer_nvlink_counts")
         if (
-            not isinstance(peer_counts, (list, tuple))
-            or len(peer_counts) != 1
+            not _rank_vector(peer_counts, 1)
             or type(peer_counts[0]) is not int
-            or peer_counts[0] != capacity["active_link_count"]
+            or peer_counts[0] != link_count
         ):
             return "observed NVLink peer matrix does not match capacity"
         rate_fields.append("comm_rank_max_link_rate_bytes_per_second")
 
-    for label, field, expected in exact_rank_fields:
-        values = observation.get(field)
-        if (
-            not isinstance(values, (tuple, list))
-            or len(values) != size
-            or any(
-                type(value) is not type(expected) or value != expected
-                for value in values
-            )
+    for label, key, expected in exact_rank_fields:
+        values = observation.get(key)
+        if not _rank_vector(values, size) or any(
+            type(value) is not type(expected) or value != expected for value in values
         ):
             return f"observed rank NVLink {label} does not match capacity"
-    for field in rate_fields:
-        rates = observation.get(field)
-        if (
-            not isinstance(rates, (tuple, list))
-            or len(rates) != size
-            or any(
-                not _positive(rate)
-                or not math.isclose(
-                    rate, capacity["required_link_rate_bytes_per_second"], rel_tol=1e-6
-                )
-                for rate in rates
+    for key in rate_fields:
+        rates = observation.get(key)
+        if not _rank_vector(rates, size) or any(
+            not _positive(rate)
+            or not math.isclose(
+                rate, capacity["required_link_rate_bytes_per_second"], rel_tol=1e-6
             )
+            for rate in rates
         ):
             return "observed rank NVLink rates do not match required full-rate state"
     return None
+
+
+def _directional_fields(*suffixes):
+    return tuple(
+        f"estimated_comm_{direction}_{suffix}"
+        for suffix in suffixes
+        for direction in ("tx", "rx")
+    )
+
+
+_DIRECTIONAL_BYTES = _directional_fields("payload_bytes", "capacity_bytes_per_second")
+_DIRECTIONAL_RATES = _directional_fields("payload_bytes_per_second", "utilization")
 
 
 def _communication_utilization(
@@ -979,14 +927,7 @@ def _communication_utilization(
         "estimated_comm_reference_efficiency_definition": "nccl_tests_normalized_busbw / matching_one_direction_reference; not directional payload utilization",
         "estimated_comm_reference_efficiency_warning": None,
         "communication_payload_model": None,
-        "estimated_comm_tx_payload_bytes": None,
-        "estimated_comm_rx_payload_bytes": None,
-        "estimated_comm_tx_payload_bytes_per_second": None,
-        "estimated_comm_rx_payload_bytes_per_second": None,
-        "estimated_comm_tx_utilization": None,
-        "estimated_comm_rx_utilization": None,
-        "estimated_comm_tx_capacity_bytes_per_second": None,
-        "estimated_comm_rx_capacity_bytes_per_second": None,
+        **dict.fromkeys(_DIRECTIONAL_BYTES + _DIRECTIONAL_RATES),
         "communication_bottleneck_direction": None,
         "communication_capacity": None,
         "communication_observation": observation,
@@ -997,7 +938,9 @@ def _communication_utilization(
         return result
 
     if scope_kind != "op":
-        return unavailable("communication utilization is defined only for an Op")
+        return unavailable(
+            "directional payloads for all member operations are required"
+        )
     if metrics["op_count"] != 1:
         return unavailable(
             "communication utilization requires exactly one Op cost entry"
@@ -1016,18 +959,7 @@ def _communication_utilization(
         return unavailable(
             "selected communication route and placement evidence unavailable"
         )
-    for key in (
-        "group",
-        "transport",
-        "topology",
-        "backend",
-        "algorithm",
-        "protocol",
-        "transport_source",
-        "topology_source",
-        "placement_source",
-        "route_source",
-    ):
+    for key in ("group", *_ROUTE, *_ROUTE_SOURCES):
         value = observation.get(f"comm_{key}")
         if not _communication_text(value):
             if observation.get("comm_algorithm") == "twoshot" and _communication_text(
@@ -1042,11 +974,10 @@ def _communication_utilization(
     rank = observation.get("comm_rank")
     if (
         observation["comm_group"] != metrics["communication_group"]
-        or type(observation.get("comm_world_size")) is not int
+        or not integer(observation.get("comm_world_size"))
         or observation["comm_world_size"] != size
-        or not isinstance(ranks, (tuple, list))
-        or len(ranks) != size
-        or any(type(item) is not int or item < 0 for item in ranks)
+        or not _rank_vector(ranks, size)
+        or not all(map(integer, ranks))
         or len(set(ranks)) != size
         or type(rank) is not int
         or rank not in ranks
@@ -1060,10 +991,8 @@ def _communication_utilization(
             "communication evidence ranks differ from recorded collective ranks"
         )
     for name, values in (("hosts", hosts), ("device UUIDs", devices)):
-        if (
-            not isinstance(values, (tuple, list))
-            or len(values) != size
-            or any(not _communication_text(item) for item in values)
+        if not _rank_vector(values, size) or any(
+            not _communication_text(item) for item in values
         ):
             return unavailable(f"ordered communication rank {name} unavailable")
     normalized_devices = [device.removeprefix("GPU-").lower() for device in devices]
@@ -1079,30 +1008,24 @@ def _communication_utilization(
     placement = "single_node" if len(set(hosts)) == 1 else "multi_node"
     if observation.get("comm_placement") != placement:
         return unavailable("communication placement disagrees with ordered rank hosts")
-    twoshot = (
-        observation.get("comm_normalization") == "trtllm_mnnvl_twoshot_remote_payload"
-    )
-    if twoshot:
-        if not (
-            observation.get("comm_algorithm") == "twoshot"
-            and observation.get("comm_offline_binding_verified") is True
-            and observation.get("comm_all_rank_mapping_verified") is True
-        ):
-            return unavailable("MNNVL two-shot route lacks sealed all-rank binding")
+    twoshot = observation.get("comm_normalization") == _TWO_SHOT
+    if twoshot and not (
+        observation.get("comm_algorithm") == "twoshot"
+        and observation.get("comm_offline_binding_verified") is True
+        and observation.get("comm_all_rank_mapping_verified") is True
+    ):
+        return unavailable("MNNVL two-shot route lacks sealed all-rank binding")
     match_fields = (
         "scope",
         "direction",
         "placement",
-        "transport",
-        "topology",
-        "backend",
-        "protocol",
         "world_size",
+        *(k for k in _ROUTE if k != "algorithm"),
     )
     # Use the compatible physical endpoint peak already in the capture.
     # Two-shot normalization remains tied to the observed native route.
     reference_contract = (
-        ("oneshot", "trtllm_mnnvl_oneshot_remote_payload")
+        ("oneshot", _ONE_SHOT)
         if twoshot
         else (observation.get("comm_algorithm"), observation.get("comm_normalization"))
     )
@@ -1122,7 +1045,7 @@ def _communication_utilization(
             **capacity,
             "id": f"{capacity['id']}/two-shot-endpoint-reference",
             "algorithm": "twoshot",
-            "normalization": "trtllm_mnnvl_twoshot_remote_payload",
+            "normalization": _TWO_SHOT,
             "endpoint_reference_profile_entry_id": capacity["id"],
             "normalization_reason": "reviewed two-shot peer-unicast scatter and reduced multicast payloads divided by the whole Op GPU span",
         }
@@ -1146,6 +1069,7 @@ def _communication_utilization(
             "only NCCL-equivalent reference efficiency is available; selected route has no reviewed directional payload model"
         )
     expected_oneshot = not twoshot
+    payload = observation.get("comm_payload_bytes")
     if (
         observation.get("comm_payload_model") != capacity["normalization"]
         or observation.get("comm_addressing")
@@ -1159,35 +1083,25 @@ def _communication_utilization(
         or observation.get("comm_workspace") != "mnnvl"
         or type(observation.get("comm_payload_element_size")) is not int
         or observation["comm_payload_element_size"] != 2
-        or type(observation.get("comm_payload_bytes")) is not int
-        or observation["comm_payload_bytes"] != metrics["collective_total_bytes"]
-        or observation["comm_payload_bytes"] <= 0
-        or observation["comm_payload_bytes"] % 16
+        or not _positive_int(payload)
+        or payload != metrics["collective_total_bytes"]
+        or payload % 16
         or metrics["communication_collectives"] != ["all_reduce_sum"]
     ):
         algorithm = "two-shot" if twoshot else "one-shot"
         return unavailable(
             f"selected MNNVL {algorithm} directional payload contract is incomplete or differs from collective cost"
         )
-    payload = metrics["collective_total_bytes"]
-    rx_payload = (size - 1) * payload
-    model_details = {
-        "tx_definition": "one complete S-byte input stored once to the NVLS multicast mapping",
-        "rx_definition": "(P-1)*S useful bytes from the other ranks delivered to this rank's local replica",
-    }
     if twoshot:
         tokens = observation.get("comm_payload_tokens")
         row_bytes = observation.get("comm_payload_bytes_per_token")
         if (
-            type(tokens) is not int
-            or tokens <= 0
-            or type(row_bytes) is not int
-            or row_bytes <= 0
+            not _positive_int(tokens)
+            or not _positive_int(row_bytes)
             or row_bytes % 16
             or tokens * row_bytes != payload
             or not _communication_text(observation.get("comm_native_kernel"))
-            or type(observation.get("comm_native_kernel_rowid")) is not int
-            or observation["comm_native_kernel_rowid"] <= 0
+            or not _positive_int(observation.get("comm_native_kernel_rowid"))
         ):
             return unavailable("MNNVL two-shot native payload geometry unavailable")
         owned = (tokens + size - 1 - ranks.index(rank)) // size
@@ -1205,40 +1119,33 @@ def _communication_utilization(
             "multicast_tx_payload_bytes": multicast_tx,
             "multicast_rx_payload_bytes": multicast_rx,
         }
+    else:
+        rx_payload = (size - 1) * payload
+        model_details = {
+            "tx_definition": "one complete S-byte input stored once to the NVLS multicast mapping",
+            "rx_definition": "(P-1)*S useful bytes from the other ranks delivered to this rank's local replica",
+        }
     tx_rate = metrics["algbw_bytes_per_second"]
     rx_rate = tx_rate * (rx_payload / payload)
-    tx_util = tx_rate / capacity["bytes_per_second"]
-    rx_util = rx_rate / capacity["bytes_per_second"]
-    result.update(
-        communication_payload_model={
-            "id": capacity["normalization"],
-            **model_details,
-            "unmodeled": [
-                "self-replica physical switch loopback",
-                "packet/encoding overhead",
-                "retries and protocol control traffic",
-            ],
-            "local_only": [
-                "Lamport polling of local replicas",
-                "buffer_flags and dirty-buffer clear",
-                "local register reduction and fused epilogue",
-            ],
-            "source": observation["comm_payload_model_source"],
-        },
-        estimated_comm_tx_payload_bytes=payload,
-        estimated_comm_rx_payload_bytes=rx_payload,
-        estimated_comm_tx_payload_bytes_per_second=tx_rate,
-        estimated_comm_rx_payload_bytes_per_second=rx_rate,
-        estimated_comm_tx_utilization=tx_util,
-        estimated_comm_rx_utilization=rx_util,
-        estimated_comm_tx_capacity_bytes_per_second=capacity["bytes_per_second"],
-        estimated_comm_rx_capacity_bytes_per_second=capacity["bytes_per_second"],
-        communication_bottleneck_direction=(
-            "rx" if rx_payload > payload else "tx_and_rx"
-        ),
-    )
-    value = max(tx_util, rx_util)
+    result["communication_payload_model"] = {
+        "id": capacity["normalization"],
+        **model_details,
+        "unmodeled": [
+            "self-replica physical switch loopback",
+            "packet/encoding overhead",
+            "retries and protocol control traffic",
+        ],
+        "local_only": [
+            "Lamport polling of local replicas",
+            "buffer_flags and dirty-buffer clear",
+            "local register reduction and fused epilogue",
+        ],
+        "source": observation["comm_payload_model_source"],
+    }
+    _directional_metrics(result, capacity, payload, rx_payload, tx_rate, rx_rate)
+    value = result["estimated_comm_utilization"]
     if not math.isfinite(value) or value < 0:
+        result["estimated_comm_utilization"] = None
         return unavailable(
             "communication utilization ratio is not finite and nonnegative"
         )
@@ -1247,67 +1154,155 @@ def _communication_utilization(
         result["estimated_comm_utilization_warning"] = (
             "modeled directional payload bandwidth exceeds reference capacity; review timing/model/peak; not measured physical saturation"
         )
-    result["estimated_comm_utilization"] = value
     return result
 
 
-def _communication_utilization_label(metrics: dict[str, Any]) -> str:
-    value = metrics.get("estimated_comm_utilization")
-    return "Est.CommBWUtil=" + ("N/A" if value is None else f"{value * 100:.3g}%")
+def _directional_metrics(metrics, capacity, tx, rx, tx_rate, rx_rate):
+    peak = capacity["bytes_per_second"]
+    for direction, amount, rate in (("tx", tx, tx_rate), ("rx", rx, rx_rate)):
+        prefix = f"estimated_comm_{direction}_"
+        metrics[prefix + "payload_bytes"] = amount
+        metrics[prefix + "payload_bytes_per_second"] = rate
+        metrics[prefix + "capacity_bytes_per_second"] = peak
+        metrics[prefix + "utilization"] = rate / peak
+    metrics.update(
+        communication_capacity=capacity,
+        communication_bottleneck_direction=(
+            "tx_and_rx" if tx == rx else "tx" if tx > rx else "rx"
+        ),
+        estimated_comm_utilization=max(tx_rate, rx_rate) / peak,
+    )
+
+
+def _aggregate_communication(metrics, members, duration_ns):
+    """Sum bytes by direction once, normalizing over the parent GPU window."""
+    traffic = [op for op in members if op["collective_count"]]
+    if (
+        not traffic
+        or metrics["busbw_missing_reason"]
+        or metrics["comm_unavailable_reason"]
+    ):
+        return
+    first = traffic[0]
+    if any(
+        op["estimated_comm_utilization"] is None
+        or op["communication_capacity"] != first["communication_capacity"]
+        or op["communication_observation"]["comm_ranks"]
+        != first["communication_observation"]["comm_ranks"]
+        for op in traffic
+    ):
+        return
+    tx = sum(op["estimated_comm_tx_payload_bytes"] for op in traffic)
+    rx = sum(op["estimated_comm_rx_payload_bytes"] for op in traffic)
+    seconds = duration_ns * 1e-9
+    _directional_metrics(
+        metrics, first["communication_capacity"], tx, rx, tx / seconds, rx / seconds
+    )
+    metrics.update(
+        estimated_comm_utilization_missing_reason=None,
+        estimated_comm_utilization_definition="max(sum(TX),sum(RX)) / per-rank one-way capacity / scope GPU duration",
+    )
 
 
 def _gpu_duration_label(duration_ns) -> str:
-    if (
-        type(duration_ns) not in (int, float)
-        or not math.isfinite(duration_ns)
-        or duration_ns <= 0
-    ):
+    if not _positive(duration_ns):
         return "GPU=N/A"
     return f"GPU={duration_ns / 1000:.5g}us"
 
 
 def _communication_details(metrics: dict[str, Any]) -> str:
     """Return effective communication rates and estimated utilization for one Op."""
-    fields = (
-        ("algbw_bytes_per_second", "commAlgBW", 1e9, "GB/s"),
-        ("busbw_bytes_per_second", "commBusBW", 1e9, "GB/s"),
-    )
     parts = []
     if metrics.get("comm_unavailable_reason"):
         parts.append(f"Comm=N/A: {metrics['comm_unavailable_reason']}")
         if not metrics.get("collective_count"):
             return " | ".join(parts)
-    for key, title, scale, unit in fields:
-        value = metrics.get(key)
-        display = "N/A" if value is None else f"{value / scale:.3g}{unit}"
-        parts.append(f"{title}={display}")
+    parts.extend(communication_rates(metrics, directional=False))
     if metrics.get("collective_count"):
         parts.append("comm BW denominator=whole Op GPU span")
     if metrics.get("communication_bottleneck_direction"):
         parts.append(
             f"modeled payload direction={metrics['communication_bottleneck_direction']}"
         )
-    for key, title in (
-        ("busbw_missing_reason", "comm"),
-        ("estimated_comm_utilization_missing_reason", "comm util"),
-    ):
-        if metrics.get(key):
-            parts.append(f"{title} N/A: {metrics[key]}")
-    if metrics.get("estimated_comm_utilization_warning"):
-        parts.append(metrics["estimated_comm_utilization_warning"])
+    parts.extend(communication_diagnostics(metrics, native=False))
     return " | ".join(parts)
 
 
 def communication_label(metrics: dict[str, Any]) -> str:
     """Lead with directional utilization, retaining rates and evidence details."""
-    return " | ".join(
-        filter(
-            None,
-            (
-                _communication_utilization_label(metrics),
-                _communication_details(metrics),
-            ),
+    label = communication_utilization_label(metrics)
+    details = _communication_details(metrics)
+    return f"{label} | {details}" if details else label
+
+
+def invalidate_metrics(metrics: dict, reason: str, *, partial: bool) -> None:
+    """Preserve known subtotals only for incomplete graph projections."""
+    if partial:
+        for key in ("mfu", "mfu_total", "estimated_mbu"):
+            if metrics.get(key) is not None:
+                metrics[f"{key}_known"] = metrics[key]
+    else:
+        metrics.update(
+            useful_flops_per_second=None,
+            estimated_hbm_bytes_per_second=None,
+            mfu_total_known=None,
+            mfu_by_compute_type={},
         )
+    for key in (
+        "mfu",
+        "mfu_total",
+        "estimated_mbu",
+        "algbw_bytes_per_second",
+        "busbw_bytes_per_second",
+        "estimated_comm_utilization",
+        "estimated_comm_reference_efficiency",
+        *_DIRECTIONAL_RATES,
+    ):
+        metrics[key] = None
+    for key in (
+        "mfu_missing_reason",
+        "mfu_total_missing_reason",
+        "mbu_missing_reason",
+        "busbw_missing_reason",
+        "estimated_comm_utilization_missing_reason",
+    ):
+        metrics[key] = (
+            f"{metrics[key]}; {reason}" if partial and metrics.get(key) else reason
+        )
+
+    metrics["estimated_comm_utilization_warning"] = None
+    metrics["estimated_comm_reference_efficiency_warning"] = None
+
+
+def costs_by_label(report: dict) -> dict:
+    return {
+        op["trace_label"]: entry
+        for op, entry in zip(report["ops"], report["analysis"]["ops"], strict=True)
+    }
+
+
+def _percentage(value: float | None) -> str:
+    return "N/A" if value is None else f"{100 * value:.2f}%"
+
+
+def scope_row(kind, record, entries, duration, hardware):
+    """Publish the same cost and coverage fields for all timeline sources."""
+    return dict(
+        kind=kind,
+        trace_label=record["trace_label"],
+        layer_id=record["layer_id"],
+        occurrence=record["occurrence"],
+        gpu_duration_ns=duration,
+        coverage_scope="opted_in_registered_calls",
+        **scope_metrics(
+            entries,
+            duration,
+            hardware,
+            scope_kind=kind,
+            communication_observation=(
+                record.get("scalar_args") if kind == "op" else None
+            ),
+        ),
     )
 
 
@@ -1322,110 +1317,65 @@ def analyze_utilization(
     by_label = {timing.trace_label: timing for timing in timings}
     if len(by_label) != len(timings):
         raise ValueError("Duplicate scope timing")
-    records = [("op", op) for op in report["ops"]] + [
-        ("layer", layer) for layer in report["layers"]
-    ]
+    records = list(scope_records(report))
     if set(by_label) != {record["trace_label"] for _, record in records}:
         raise ValueError("Every recorded op/layer needs exactly one timing")
-    op_costs = dict(
-        zip(
-            (op["trace_label"] for op in report["ops"]),
-            report["analysis"]["ops"],
-            strict=True,
-        )
-    )
+    op_costs = costs_by_label(report)
     for label, entry in op_costs.items():
-        if by_label[label].unavailable_reason is not None:
-            op_costs[label] = {
-                **entry,
-                "cost": None,
-                "missing_reason": by_label[label].unavailable_reason,
-            }
+        reason = by_label[label].unavailable_reason
+        if reason is not None:
+            op_costs[label] = dict(entry, cost=None, missing_reason=reason)
     rows = []
+    op_metrics = {}
     for kind, record in records:
         timing = by_label[record["trace_label"]]
         if kind == "op":
             entries = [op_costs[record["trace_label"]]]
         else:
-            entries = [
-                entry
-                for label, entry in op_costs.items()
+            children = [
+                label
+                for label in op_costs
                 if timing.start_timestamp <= by_label[label].start_timestamp
                 and by_label[label].end_timestamp <= timing.end_timestamp
             ]
-        metrics = scope_metrics(
-            entries,
-            timing.gpu_duration_ns,
-            hardware,
-            scope_kind=kind,
-            communication_observation=(
-                record.get("scalar_args") if kind == "op" else None
-            ),
-        )
+            entries = [op_costs[label] for label in children]
+        metrics = scope_row(kind, record, entries, timing.gpu_duration_ns, hardware)
+        if kind == "op":
+            op_metrics[record["trace_label"]] = metrics
+        elif metrics["collective_count"]:
+            _aggregate_communication(
+                metrics,
+                [op_metrics[label] for label in children],
+                timing.gpu_duration_ns,
+            )
         invalid_reason = timing.unavailable_reason
         if record["error"] is not None:
             invalid_reason = f"{kind} failed: {record['error']}"
         if invalid_reason is not None:
-            metrics["useful_flops_per_second"] = None
-            metrics["estimated_hbm_bytes_per_second"] = None
-            metrics["mfu"] = metrics["estimated_mbu"] = None
-            metrics["mfu_total"] = metrics["mfu_total_known"] = None
-            metrics["mfu_total_missing_reason"] = invalid_reason
-            metrics["mfu_by_compute_type"] = {}
-            metrics["mfu_missing_reason"] = metrics["mbu_missing_reason"] = (
-                invalid_reason
-            )
-            metrics["busbw_bytes_per_second"] = None
-            metrics["algbw_bytes_per_second"] = None
-            metrics["busbw_missing_reason"] = invalid_reason
-            metrics["estimated_comm_utilization"] = None
-            metrics["estimated_comm_utilization_missing_reason"] = invalid_reason
-            metrics["estimated_comm_utilization_warning"] = None
-            metrics["estimated_comm_reference_efficiency"] = None
-            metrics["estimated_comm_reference_efficiency_warning"] = None
-            for key in (
-                "estimated_comm_tx_payload_bytes_per_second",
-                "estimated_comm_rx_payload_bytes_per_second",
-                "estimated_comm_tx_utilization",
-                "estimated_comm_rx_utilization",
-            ):
-                metrics[key] = None
+            invalidate_metrics(metrics, invalid_reason, partial=False)
 
-        def percentage(value: float | None) -> str:
-            return "N/A" if value is None else f"{100 * value:.2f}%"
-
-        # Layer ranges organize the timeline; full identities and aggregate
-        # metrics remain in metadata. Only op ranges display utilization.
-        label = f"L{record['layer_id']}" if kind == "layer" else record["op_name"]
+        label = (
+            record["op_name"]
+            if kind == "op"
+            else ("Model" if record["layer_id"] is None else f"L{record['layer_id']}")
+        )
         collective_only = (
             metrics["collective_count"] > 0
             and metrics["collective_count"] == metrics["op_count"]
             and all(entry["cost"]["useful_flops"] == 0 for entry in entries)
         )
-        if kind == "op":
-            communication = bool(
-                metrics["collective_count"] or metrics["comm_unavailable_reason"]
-            )
-            if communication:
-                label += f" | {_communication_utilization_label(metrics)} | {_gpu_duration_label(timing.gpu_duration_ns)}"
-            if collective_only:
-                label += f" | Est.MBU(HBM)={percentage(metrics['estimated_mbu'])}"
-            else:
-                label += f" | MFU={percentage(metrics['mfu'])}"
-                label += f" Est.MBU(HBM)={percentage(metrics['estimated_mbu'])}"
-            if communication:
-                label += f" | {_communication_details(metrics)}"
-        rows.append(
-            {
-                "kind": kind,
-                "trace_label": record["trace_label"],
-                "nvtx_label": label,
-                "iter_id": record["iter_id"],
-                "layer_id": record["layer_id"],
-                "occurrence": record["occurrence"],
-                "gpu_duration_ns": timing.gpu_duration_ns,
-                "coverage_scope": "opted_in_registered_calls",
-                **metrics,
-            }
+        communication = (
+            metrics["collective_count"] or metrics["comm_unavailable_reason"]
         )
+        if communication:
+            label += f" | {communication_utilization_label(metrics)} | {_gpu_duration_label(timing.gpu_duration_ns)}"
+        label += " | "
+        if not collective_only:
+            label += f"MFU={_percentage(metrics['mfu'])} "
+        label += f"Est.MBU(HBM)={_percentage(metrics['estimated_mbu'])}"
+        label += " | " + roofline_label(metrics)
+        if communication and kind == "op":
+            label += f" | {_communication_details(metrics)}"
+        metrics.update(iter_id=record["iter_id"], nvtx_label=label)
+        rows.append(metrics)
     return rows

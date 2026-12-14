@@ -21,21 +21,20 @@
 from __future__ import annotations
 
 import math
-from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.op_profile import (
     OpProfile,
     current_op_metadata,
+    profile_function,
     record_selected_kernel,
-    wrap_op_for_profiling,
 )
 from tokenspeed_kernel.ops.gemm import bmm as gemm_bmm
 from tokenspeed_kernel.ops.gemm.flashinfer import autotune_bf16_gemm
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
-from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
+from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import (
     KernelPlan,
     NoKernelFoundError,
@@ -422,12 +421,11 @@ def plan_mla_project_value(
     )
 
 
-@partial(
-    wrap_op_for_profiling,
-    spec=KernelSpec(
-        name="mla_project_value_api", family="attention", mode="mla_project_value"
-    ),
-    profile=OpProfile(cost_rule="mla_project_value.v2"),
+@profile_function(
+    "attention",
+    "mla_project_value",
+    implementation="mla_project_value_api",
+    profile=OpProfile("mla_project_value.v2"),
 )
 def mla_project_value(
     attention: torch.Tensor,
@@ -1459,11 +1457,12 @@ def supports_mla_decode_query_blocks(
     ) and noncausal_block_size in spec.traits.get("noncausal_block_size", ())
 
 
-@partial(
-    wrap_op_for_profiling,
-    spec=KernelSpec(name="mla_decode_api", family="attention", mode="mla_decode"),
+@profile_function(
+    "attention",
+    "mla_decode",
+    implementation="mla_decode_api",
     profile=OpProfile(
-        cost_rule="mla_decode.v2",
+        "mla_decode.v2",
         scalar_args=(
             "kv_lora_rank",
             "qk_rope_head_dim",

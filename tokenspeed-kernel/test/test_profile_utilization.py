@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 
 import pytest
@@ -29,7 +29,6 @@ from tokenspeed_kernel.op_profile import (
     OpProfile,
     ProfileSession,
     profiled,
-    wrap_op_for_profiling,
 )
 from tokenspeed_kernel.profile_costs import (
     AttentionMatmulCost,
@@ -44,6 +43,81 @@ from tokenspeed_kernel.profile_utilization import (
     analyze_utilization,
 )
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, register_kernel
+from torch.testing import assert_close
+
+
+@contextmanager
+def _record(run_id):
+    session = ProfileSession(run_id=run_id, model_id="test", rank=0, backend="none")
+    with session.iteration(iter_id=0):
+        yield session
+
+
+def _with_input(record, name, **changes):
+    tensor = replace(record.inputs[name], **changes)
+    return replace(record, inputs={**record.inputs, name: tensor})
+
+
+def _report(session, policy):
+    costs = CostRegistry()
+    register_compute_costs(costs, hbm_policy=policy)
+    return session.report(costs=costs)
+
+
+def _analysis(session, index=0):
+    # Both policies see the same captured operation, including malformed metadata.
+    plain = _report(session, "unavailable")["analysis"]["ops"][index]
+    logical = _report(session, "logical_io_once")["analysis"]["ops"][index]
+    cost, baseline = logical["cost"], plain["cost"]
+    if cost is None:
+        assert baseline is None
+        assert plain["missing_reason"] == logical["missing_reason"]
+    else:
+        assert baseline is not None, plain["missing_reason"]
+        assert baseline["estimated_hbm_bytes"] is None
+        assert (
+            cost["estimated_hbm_bytes"]
+            == cost["logical_read_bytes"] + cost["logical_write_bytes"]
+        )
+        # Only the HBM estimate and its documented assumptions may change.
+        for field in cost.keys() - {"estimated_hbm_bytes", "assumptions"}:
+            assert baseline[field] == cost[field], field
+    return logical
+
+
+def _check_cost(session, *, flops, reads, writes, index=0):
+    entry = _analysis(session, index)
+    cost = entry["cost"]
+    assert cost is not None, entry["missing_reason"]
+    assert cost["useful_flops"] == flops
+    assert cost["logical_read_bytes"] == reads
+    assert cost["logical_write_bytes"] == writes
+    assert cost["compute_type"] is None
+    return cost
+
+
+def _check_missing(session, reason, index=0):
+    entry = _analysis(session, index)
+    assert entry["cost"] is None
+    assert reason in entry["missing_reason"]
+
+
+def _cuda_descriptors(record):
+    def on_cuda(tensors):
+        return {key: replace(t, device="cuda:0") for key, t in tensors.items()}
+
+    return replace(
+        record, inputs=on_cuda(record.inputs), outputs=on_cuda(record.outputs)
+    )
+
+
+def _reference(fn, family, mode, rule, *, traits=None, **profile):
+    registry = KernelRegistry()
+    spec = KernelSpec(
+        name=f"profile_{mode}_reference", family=family, mode=mode, traits=traits or {}
+    )
+    registry.register(spec, fn, profile=OpProfile(cost_rule=rule, **profile))
+    return registry.get_impl(spec.name)
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -53,25 +127,20 @@ def test_registered_compute_costs(batched):
     batch = (2,) if batched else ()
     a, b = torch.randn(*batch, 3, 5), torch.randn(*batch, 4, 5)
     fn = torch_bmm if batched else torch_mm
-    session = ProfileSession(run_id="compute", model_id="test", rank=0, backend="none")
-    with session.iteration(iter_id=0):
+    with _record("compute") as session:
         result = fn(a, b, None, None, torch.float64)
-    torch.testing.assert_close(result, (a @ b.transpose(-1, -2)).double())
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy="unavailable")
+    assert_close(result, (a @ b.transpose(-1, -2)).double())
     record = session.ops[0]
     assert record.implementation == ("torch_bmm" if batched else "torch_mm")
-    report = session.report(costs=costs)
-    cost = report["analysis"]["ops"][0]["cost"]
-    assert cost["useful_flops"] == 2 * (2 if batched else 1) * 3 * 4 * 5
-    assert cost["logical_read_bytes"] == (a.numel() + b.numel()) * 4
-    assert cost["logical_write_bytes"] == result.numel() * 8
-    assert cost["compute_type"] is None
-    assert cost["estimated_hbm_bytes"] is None
+    _check_cost(
+        session,
+        flops=2 * (2 if batched else 1) * 3 * 4 * 5,
+        reads=(a.numel() + b.numel()) * 4,
+        writes=result.numel() * 8,
+    )
 
 
-@pytest.mark.parametrize("hbm_policy", ["unavailable", "logical_io_once"])
-def test_fp8_block_matmul_counts_scales_without_assuming_compute_engine(hbm_policy):
+def test_fp8_block_matmul_counts_scales_without_assuming_compute_engine():
     def reference(A, B, A_scales, B_scales, *, out):
         a = A.float() * A_scales.repeat_interleave(128, 1)
         b = (
@@ -81,65 +150,32 @@ def test_fp8_block_matmul_counts_scales_without_assuming_compute_engine(hbm_poli
         out.copy_(a @ b.T)
         return out
 
-    registry = KernelRegistry()
-    registry.register(
-        KernelSpec(name="profile_fp8_reference", family="gemm", mode="mm"),
-        reference,
-        profile=OpProfile(cost_rule="fp8_block_mm.v1"),
-    )
+    mm = _reference(reference, "gemm", "mm", "fp8_block_mm.v1")
     a = torch.full((3, 256), 0.5).to(torch.float8_e4m3fn)
     b = torch.full((192, 256), 0.25).to(torch.float8_e4m3fn)
     a_scale, b_scale = torch.full((3, 2), 0.5), torch.full((2, 2), 2.0)
     out = torch.empty(3, 192, dtype=torch.bfloat16)
-    session = ProfileSession(run_id="fp8", model_id="test", rank=0, backend="none")
-    with session.iteration(iter_id=0):
-        result = registry.get_impl("profile_fp8_reference")(
-            a, b, a_scale, b_scale, out=out
-        )
+    with _record("fp8") as session:
+        result = mm(a, b, a_scale, b_scale, out=out)
     assert result is out
-    torch.testing.assert_close(result, torch.full_like(result, 32))
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy=hbm_policy)
-    cost = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
-    assert cost["useful_flops"] == 294912
-    assert cost["logical_read_bytes"] == 49960
-    assert cost["logical_write_bytes"] == 1152
-    assert cost["estimated_hbm_bytes"] == (
-        51112 if hbm_policy == "logical_io_once" else None
-    )
-    assert cost["compute_type"] is None
+    assert_close(result, torch.full_like(result, 32))
+    _check_cost(session, flops=294912, reads=49960, writes=1152)
 
     # Only descriptors move to CUDA; this precision-policy check uses no device.
     record = session.ops[0]
-    session.ops[0] = replace(
-        record,
-        inputs={key: replace(t, device="cuda:0") for key, t in record.inputs.items()},
-        outputs={key: replace(t, device="cuda:0") for key, t in record.outputs.items()},
-    )
+    session.ops[0] = _cuda_descriptors(record)
     # CUDA placement alone cannot prove the selected FP8 mainloop.
-    cuda_cost = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
+    cuda_cost = _analysis(session)["cost"]
     assert cuda_cost["compute_type"] is None
     assert "FP8 matrix mainloop" in cuda_cost["compute_components"][0]["missing_reason"]
     session.ops[0] = replace(session.ops[0], autocast_enabled=True)
-    assert (
-        session.report(costs=costs)["analysis"]["ops"][0]["cost"]["compute_type"]
-        is None
-    )
-    session.ops[0] = replace(
-        record,
-        inputs={
-            **record.inputs,
-            "B_scales": replace(record.inputs["B_scales"], shape=(1, 2)),
-        },
-    )
-    invalid = session.report(costs=costs)["analysis"]["ops"][0]
-    assert invalid["cost"] is None
-    assert "scales disagree" in invalid["missing_reason"]
+    assert _analysis(session)["cost"]["compute_type"] is None
+    session.ops[0] = _with_input(record, "B_scales", shape=(1, 2))
+    _check_missing(session, "scales disagree")
 
 
 @pytest.mark.parametrize("parallel", [False, True])
-@pytest.mark.parametrize("hbm_policy", ["unavailable", "logical_io_once"])
-def test_rmsnorm_cost_counts_explicit_outputs(parallel, hbm_policy):
+def test_rmsnorm_cost_counts_explicit_outputs(parallel):
     def reference(input, weight, eps=1e-6, out=None):
         value = input.float() * torch.rsqrt(
             input.float().square().mean(-1, keepdim=True) + eps
@@ -154,120 +190,74 @@ def test_rmsnorm_cost_counts_explicit_outputs(parallel, hbm_policy):
         reference(input2, weight2, eps, out=output2)
 
     rule = "rmsnorm_fused_parallel.v1" if parallel else "rmsnorm.v1"
-    fn = wrap_op_for_profiling(
-        reference_parallel if parallel else reference,
-        spec=KernelSpec(
-            name="profile_norm_reference", family="layernorm", mode="rmsnorm"
-        ),
-        profile=OpProfile(cost_rule=rule),
+    fn = _reference(
+        reference_parallel if parallel else reference, "layernorm", "rmsnorm", rule
     )
-    x = (
-        torch.arange(8 if parallel else 24, dtype=torch.bfloat16).reshape(
-            (2, 4) if parallel else (2, 3, 4)
-        )
-        / 8
-    )
+    shape = (2, 4) if parallel else (2, 3, 4)
+    x = torch.arange(8 if parallel else 24, dtype=torch.bfloat16).reshape(shape) / 8
     weight = torch.tensor([0.25, 0.5, 1.0, 2.0], dtype=x.dtype)
     out = torch.empty_like(x)
     x2, weight2 = torch.ones(2, 8, dtype=x.dtype), torch.full((8,), 0.5, dtype=x.dtype)
-    session = ProfileSession(run_id="norm", model_id="test", rank=0, backend="none")
-    with session.iteration(iter_id=0):
+    with _record("norm") as session:
         result = (
             fn(x, weight, out, x2, weight2, x2) if parallel else fn(x, weight, out=out)
         )
     if parallel:
         assert result is None and not session.ops[0].outputs
-        torch.testing.assert_close(x2, torch.full_like(x2, 0.5))
+        assert_close(x2, torch.full_like(x2, 0.5))
     else:
         assert result is out
-    torch.testing.assert_close(
+    assert_close(
         out,
         torch.nn.functional.rms_norm(x.float(), (4,), weight.float(), eps=1e-6).to(
             x.dtype
         ),
     )
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy=hbm_policy)
-    cost = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
     # Both cases normalize 24 elements. Weight reads differ; output1/out is
     # write-only, while the aliased input2/output2 has one read and one write.
     reads = 72 if parallel else 56
-    assert cost["useful_flops"] == 96
-    assert cost["logical_read_bytes"] == reads
-    assert cost["logical_write_bytes"] == 48
-    assert cost["estimated_hbm_bytes"] == (
-        reads + 48 if hbm_policy == "logical_io_once" else None
-    )
-    assert cost["compute_type"] is None
+    _check_cost(session, flops=96, reads=reads, writes=48)
     record = session.ops[0]
-    session.ops[0] = replace(
-        record,
-        inputs={key: replace(t, device="cuda:0") for key, t in record.inputs.items()},
-        outputs={key: replace(t, device="cuda:0") for key, t in record.outputs.items()},
-    )
-    assert (
-        session.report(costs=costs)["analysis"]["ops"][0]["cost"]["compute_type"]
-        == "fp32_simt"
-    )
-    inputs = dict(record.inputs)
+    session.ops[0] = _cuda_descriptors(record)
+    assert _analysis(session)["cost"]["compute_type"] == "fp32_simt"
     name = "output2" if parallel else "weight"
-    inputs[name] = replace(inputs[name], shape=(1,))
-    session.ops[0] = replace(record, inputs=inputs)
-    invalid = session.report(costs=costs)["analysis"]["ops"][0]
-    assert invalid["cost"] is None and "RMSNorm" in invalid["missing_reason"]
+    session.ops[0] = _with_input(record, name, shape=(1,))
+    _check_missing(session, "RMSNorm")
 
 
-@pytest.mark.parametrize("hbm_policy", ["unavailable", "logical_io_once"])
 @pytest.mark.parametrize("fixed_format", [False, True])
-def test_fp8_quantization_cost_counts_values_and_scales(hbm_policy, fixed_format):
+def test_fp8_quantization_cost_counts_values_and_scales(fixed_format):
     from tokenspeed_kernel.numerics.torch.quantization import (
         torch_quantize_fp8_with_scale,
     )
 
-    registry = KernelRegistry()
-    registry.register(
-        KernelSpec(
-            name="profile_quant_reference",
-            family="quantization",
-            mode="fp8_with_scale",
-            traits={
-                "granularity": frozenset(
-                    {"token_group_128"}
-                    if fixed_format
-                    else {"token", "token_group_128"}
-                ),
-                "scale_encoding": frozenset(
-                    {"float32"} if fixed_format else {"float32", "ue8m0"}
-                ),
-                "scale_layout": frozenset({"mn_major"}),
-            },
+    traits = {
+        "granularity": frozenset(
+            {"token_group_128"} if fixed_format else {"token", "token_group_128"}
         ),
+        "scale_encoding": frozenset(
+            {"float32"} if fixed_format else {"float32", "ue8m0"}
+        ),
+        "scale_layout": frozenset({"mn_major"}),
+    }
+    quantize = _reference(
         torch_quantize_fp8_with_scale,
-        profile=OpProfile(cost_rule="fp8_token_group_128.v1"),
+        "quantization",
+        "fp8_with_scale",
+        "fp8_token_group_128.v1",
+        traits=traits,
     )
     x = torch.full((3, 256), 0.5, dtype=torch.bfloat16)
-    session = ProfileSession(run_id="quant", model_id="test", rank=0, backend="none")
-    with session.iteration(iter_id=0):
-        values, scales = registry.get_impl("profile_quant_reference")(
+    with _record("quant") as session:
+        values, scales = quantize(
             x,
             granularity="token_group",
             group_size=128,
             scale_encoding="float32",
             enable_pdl=False,
         )
-    torch.testing.assert_close(
-        values.float() * scales.repeat_interleave(128, 1), x.float()
-    )
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy=hbm_policy)
-    cost = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
-    assert cost["useful_flops"] == 768
-    assert cost["logical_read_bytes"] == 1536
-    assert cost["logical_write_bytes"] == 792
-    assert cost["estimated_hbm_bytes"] == (
-        2328 if hbm_policy == "logical_io_once" else None
-    )
-    assert cost["compute_type"] is None
+    assert_close(values.float() * scales.repeat_interleave(128, 1), x.float())
+    cost = _check_cost(session, flops=768, reads=1536, writes=792)
     record = session.ops[0]
     assert "group_size" not in record.scalar_args
     for scales in (
@@ -277,10 +267,9 @@ def test_fp8_quantization_cost_counts_values_and_scales(hbm_policy, fixed_format
         session.ops[0] = replace(
             record, outputs={**record.outputs, "return[1]": scales}
         )
-        invalid = session.report(costs=costs)["analysis"]["ops"][0]
-        assert invalid["cost"] is None and "FP32 scales" in invalid["missing_reason"]
+        _check_missing(session, "FP32 scales")
     session.ops[0] = replace(record, scalar_args={})
-    without_args = session.report(costs=costs)["analysis"]["ops"][0]
+    without_args = _analysis(session)
     if fixed_format:
         assert record.scalar_args["profile_argument_group_size"] == 128
         assert without_args["cost"] == cost
@@ -293,18 +282,12 @@ def test_fp8_quantization_cost_counts_values_and_scales(hbm_policy, fixed_format
         assert without_args["cost"] is None
         assert "128-wide groups" in without_args["missing_reason"]
     session.ops[0] = replace(
-        record,
-        scalar_args={
-            "granularity": "token",
-            "scale_encoding": "float32",
-        },
+        record, scalar_args={"granularity": "token", "scale_encoding": "float32"}
     )
-    invalid = session.report(costs=costs)["analysis"]["ops"][0]
-    assert invalid["cost"] is None and "128-wide groups" in invalid["missing_reason"]
+    _check_missing(session, "128-wide groups")
 
 
-@pytest.mark.parametrize("hbm_policy", ["unavailable", "logical_io_once"])
-def test_mla_nope_cost_describes_holders_and_counts_touched_cache_rows(hbm_policy):
+def test_mla_nope_cost_describes_holders_and_counts_touched_cache_rows():
     from tokenspeed_kernel.ops.attention.prologue.types import (
         LatentKVCache,
         MLAPrologueOutput,
@@ -315,13 +298,8 @@ def test_mla_nope_cost_describes_holders_and_counts_touched_cache_rows(hbm_polic
         cache.kv_cache[cache.slots, 0] = latent_cache
         return MLAPrologueOutput(query=query, key=None, value=None)
 
-    registry = KernelRegistry()
-    registry.register(
-        KernelSpec(
-            name="profile_nope_reference", family="attention", mode="mla_prologue"
-        ),
-        reference,
-        profile=OpProfile(cost_rule="mla_nope_prologue.v1"),
+    prologue = _reference(
+        reference, "attention", "mla_prologue", "mla_nope_prologue.v1"
     )
     query = torch.full((2, 3, 8), 42, dtype=torch.bfloat16)
     q_pe = torch.full((2, 3, 2), 0.5, dtype=query.dtype)
@@ -332,26 +310,15 @@ def test_mla_nope_cost_describes_holders_and_counts_touched_cache_rows(hbm_polic
         slots=torch.tensor([3, 17]),
         write_mask=None,
     )
-    session = ProfileSession(run_id="cache", model_id="test", rank=0, backend="none")
-    with session.iteration(iter_id=0):
-        output = registry.get_impl("profile_nope_reference")(
-            query=query, q_pe=q_pe, latent_cache=latent, cache=cache
-        )
+    with _record("cache") as session:
+        output = prologue(query=query, q_pe=q_pe, latent_cache=latent, cache=cache)
     assert output.query is query
-    torch.testing.assert_close(query[..., :6], torch.full_like(query[..., :6], 42))
-    torch.testing.assert_close(query[..., 6:], q_pe)
-    torch.testing.assert_close(cache.kv_cache[cache.slots, 0], latent)
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy=hbm_policy)
-    cost = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
-    assert cost["useful_flops"] == 0 and cost["compute_type"] is None
+    assert_close(query[..., :6], torch.full_like(query[..., :6], 42))
+    assert_close(query[..., 6:], q_pe)
+    assert_close(cache.kv_cache[cache.slots, 0], latent)
     # Twelve query-tail elements + sixteen latent elements, plus two int64 slots.
     # The other 126 cache rows and 36 query-prefix elements are untouched.
-    assert cost["logical_read_bytes"] == 72
-    assert cost["logical_write_bytes"] == 56
-    assert cost["estimated_hbm_bytes"] == (
-        128 if hbm_policy == "logical_io_once" else None
-    )
+    _check_cost(session, flops=0, reads=72, writes=56)
     record = session.ops[0]
     assert record.inputs["cache.kv_cache"].shape == (128, 1, 8)
     assert record.outputs["return.query"].shape == (2, 3, 8)
@@ -363,13 +330,11 @@ def test_mla_nope_cost_describes_holders_and_counts_touched_cache_rows(hbm_polic
         session.ops[0] = replace(
             record, inputs={**record.inputs, field: record.inputs["cache.slots"]}
         )
-        invalid = session.report(costs=costs)["analysis"]["ops"][0]
-        assert invalid["cost"] is None and message in invalid["missing_reason"]
+        _check_missing(session, message)
 
 
 @pytest.mark.parametrize("paged", [False, True])
-@pytest.mark.parametrize("hbm_policy", ["unavailable", "logical_io_once"])
-def test_mla_cache_copy_cost_counts_only_accessed_rows(paged, hbm_policy):
+def test_mla_cache_copy_cost_counts_only_accessed_rows(paged):
     def scatter(kv_buffer, loc, cache_k_nope, cache_k_rope, *, write_mask):
         values = torch.cat((cache_k_nope, cache_k_rope), dim=-1)
         if write_mask is not None:
@@ -384,13 +349,7 @@ def test_mla_cache_copy_cost_counts_only_accessed_rows(paged, hbm_policy):
         cache_k_rope.copy_(values[..., 6:])
 
     scatter, gather = (
-        wrap_op_for_profiling(
-            fn,
-            spec=KernelSpec(
-                name=f"reference_mla_{mode}", family="kvcache", mode=f"mla_{mode}"
-            ),
-            profile=OpProfile(cost_rule=f"mla_cache_{mode}.v1"),
-        )
+        _reference(fn, "kvcache", f"mla_{mode}", f"mla_cache_{mode}.v1")
         for fn, mode in ((scatter, "scatter"), (gather, "gather"))
     )
     # Paged storage deliberately has a gap between pages. Neither those gaps
@@ -405,30 +364,17 @@ def test_mla_cache_copy_cost_counts_only_accessed_rows(paged, hbm_policy):
     indices = (slots // 16, slots % 16) if paged else slots
     expected = storage.clone()
     expected[indices] = source.to(storage.dtype)
-    session = ProfileSession(
-        run_id="cache-copy", model_id="test", rank=0, backend="none"
-    )
-    with session.iteration(iter_id=0):
+    with _record("cache-copy") as session:
         assert (
             scatter(cache, slots, source[..., :6], source[..., 6:], write_mask=None)
             is None
         )
         assert gather(cache, slots, output[..., :6], output[..., 6:]) is None
-    torch.testing.assert_close(output, source, rtol=0, atol=0)
-    torch.testing.assert_close(storage, expected, rtol=0, atol=0)
+    assert_close(output, source, rtol=0, atol=0)
+    assert_close(storage, expected, rtol=0, atol=0)
     assert all(not record.outputs for record in session.ops)
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy=hbm_policy)
-    analysis = session.report(costs=costs)["analysis"]["ops"]
-    for entry, reads, writes in zip(analysis, (120, 72), (48, 96)):
-        cost = entry["cost"]
-        assert cost is not None
-        assert cost["useful_flops"] == 0 and cost["compute_type"] is None
-        assert cost["logical_read_bytes"] == reads
-        assert cost["logical_write_bytes"] == writes
-        assert cost["estimated_hbm_bytes"] == (
-            168 if hbm_policy == "logical_io_once" else None
-        )
+    _check_cost(session, flops=0, reads=120, writes=48, index=0)
+    _check_cost(session, flops=0, reads=72, writes=96, index=1)
 
     # A real partial write still executes, but its cost must not charge all
     # rows without an explicit snapshot of the mask's values.
@@ -437,14 +383,34 @@ def test_mla_cache_copy_cost_counts_only_accessed_rows(paged, hbm_policy):
         scatter(
             cache, slots, source[..., :6] + 100, source[..., 6:] + 100, write_mask=mask
         )
-    torch.testing.assert_close(
-        cache[indices][1], source[1].to(cache.dtype), rtol=0, atol=0
-    )
-    torch.testing.assert_close(
+    assert_close(cache[indices][1], source[1].to(cache.dtype), rtol=0, atol=0)
+    assert_close(
         cache[indices][mask], (source[mask] + 100).to(cache.dtype), rtol=0, atol=0
     )
-    masked = session.report(costs=costs)["analysis"]["ops"][-1]
-    assert masked["cost"] is None and "masked write count" in masked["missing_reason"]
+    _check_missing(session, "masked write count", index=-1)
+
+
+def _attention_scores(scores, causal):
+    if causal:
+        qlen, klen = scores.shape[-2:]
+        mask = torch.arange(klen)[None, :] > klen - qlen + torch.arange(qlen)[:, None]
+        scores.masked_fill_(mask, -torch.inf)
+    return scores.softmax(-1).nan_to_num(), scores.logsumexp(-1)
+
+
+def _check_visible_pairs(outputs, lse, lengths, causal):
+    """Zero queries and unit values make LSE the log of the visible key count."""
+    row = pairs = 0
+    for qlen, klen in lengths:
+        for i in range(qlen):
+            visible = sum(not causal or j <= klen - qlen + i for j in range(klen))
+            pairs += visible
+            assert_close(outputs[row], torch.full_like(outputs[row], int(visible > 0)))
+            expected = torch.tensor(float(visible)).log().expand(outputs.shape[1])
+            assert_close(lse[row], expected)
+            row += 1
+    assert row == len(outputs)
+    return pairs
 
 
 @pytest.mark.parametrize(
@@ -458,74 +424,47 @@ def test_paged_mla_uses_visible_length_snapshots(query_length, causal):
         for i, length in enumerate(cache_seqlens.tolist()):
             kv = k_cache[block_table[i]].flatten(0, 2)[:length].float()
             scores = torch.einsum("qhd,kd->hqk", q[i].float(), kv)
-            if causal:
-                visible = (
-                    torch.arange(length)[None, :]
-                    <= length - q.shape[1] + torch.arange(q.shape[1])[:, None]
-                )
-                scores.masked_fill_(~visible, -torch.inf)
-            probabilities = scores.softmax(-1).nan_to_num()
+            probabilities, lse = _attention_scores(scores, causal)
             outputs.append(
                 torch.einsum("hqk,kv->qhv", probabilities, kv[:, :head_dim_v])
             )
-            normalizers.append(scores.logsumexp(-1))
+            normalizers.append(lse)
         return torch.stack(outputs).to(q.dtype), torch.stack(normalizers)
 
-    registry = KernelRegistry()
-    registry.register(
-        KernelSpec(
-            name="profile_paged_mla_reference", family="attention", mode="mla_decode"
-        ),
+    decode = _reference(
         reference,
-        profile=OpProfile(
-            cost_rule="flashmla_decode.v1",
-            scalar_args=("head_dim_v", "causal", "is_fp8_kvcache"),
-            integer_tensor_args=("cache_seqlens",),
-        ),
+        "attention",
+        "mla_decode",
+        "flashmla_decode.v1",
+        scalar_args=("head_dim_v", "causal", "is_fp8_kvcache"),
+        integer_tensor_args=("cache_seqlens",),
     )
     q = torch.zeros(2, query_length, 2, 4, dtype=torch.bfloat16)
     cache = torch.ones(32, 4, 1, 4, dtype=q.dtype)
     table = torch.tensor([[3, 8], [5, 11]], dtype=torch.int32)
     lengths = torch.tensor([2, 5], dtype=torch.int32)
-    session = ProfileSession(run_id="paged", model_id="test", rank=0, backend="none")
-    with session.iteration(iter_id=0):
-        output, lse = registry.get_impl("profile_paged_mla_reference")(
-            q, cache, table, lengths, head_dim_v=2, causal=causal
-        )
+    with _record("paged") as session:
+        output, lse = decode(q, cache, table, lengths, head_dim_v=2, causal=causal)
         lengths.fill_(99)  # A later step reuses the same metadata buffer.
     assert session.ops[0].tensor_values["cache_seqlens"] == (2, 5)
-    pair_count = 0
-    for b, length in enumerate((2, 5)):
-        for i in range(query_length):
-            visible = sum(
-                not causal or j <= length - query_length + i for j in range(length)
-            )
-            pair_count += visible
-            torch.testing.assert_close(
-                output[b, i], torch.full_like(output[b, i], 1 if visible else 0)
-            )
-            expected_lse = torch.tensor(float(visible)).log().expand(2)
-            torch.testing.assert_close(lse[b, :, i], expected_lse)
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy="logical_io_once")
-    cost = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
-    assert cost["useful_flops"] == 2 * 2 * pair_count * (4 + 2)
-    # Seven logical latent rows, not all 128 allocated rows; V is a key prefix.
-    assert cost["logical_read_bytes"] == q.numel() * 2 + 7 * 4 * 2 + 3 * 4 + 2 * 4
-    assert cost["logical_write_bytes"] == output.numel() * 2 + lse.numel() * 4
-    assert (
-        cost["estimated_hbm_bytes"]
-        == cost["logical_read_bytes"] + cost["logical_write_bytes"]
+    lengths = [(query_length, 2), (query_length, 5)]
+    pair_count = _check_visible_pairs(
+        output.flatten(0, 1), lse.transpose(-1, -2).flatten(0, 1), lengths, causal
     )
-    assert cost["compute_type"] is None
+    # Seven logical latent rows, not all 128 allocated rows; V is a key prefix.
+    _check_cost(
+        session,
+        flops=2 * 2 * pair_count * (4 + 2),
+        reads=q.numel() * 2 + 7 * 4 * 2 + 3 * 4 + 2 * 4,
+        writes=output.numel() * 2 + lse.numel() * 4,
+    )
     record = session.ops[0]
     for values, message in (
         (None, "snapshot unavailable"),
         ((2, 9), "visible lengths disagree"),
     ):
         session.ops[0] = replace(record, tensor_values={"cache_seqlens": values})
-        invalid = session.report(costs=costs)["analysis"]["ops"][0]
-        assert invalid["cost"] is None and message in invalid["missing_reason"]
+        _check_missing(session, message)
 
 
 @pytest.mark.parametrize("causal", [False, True])
@@ -548,72 +487,43 @@ def test_varlen_attention_cost_uses_actual_causal_pairs(causal):
             key = k[ks:ke].repeat_interleave(2, dim=1).float()
             value = v[ks:ke].repeat_interleave(2, dim=1).float()
             scores = torch.einsum("qhd,khd->hqk", q[qs:qe].float(), key)
-            if causal:
-                mask = (
-                    torch.arange(ke - ks)[None, :]
-                    > ke - ks - (qe - qs) + torch.arange(qe - qs)[:, None]
-                )
-                scores.masked_fill_(mask[None], -torch.inf)
-            outputs.append(
-                torch.einsum("hqk,khd->qhd", scores.softmax(-1).nan_to_num(), value)
-            )
-            normalizers.append(scores.logsumexp(-1))
+            probabilities, lse = _attention_scores(scores, causal)
+            outputs.append(torch.einsum("hqk,khd->qhd", probabilities, value))
+            normalizers.append(lse)
         return torch.cat(outputs).to(q.dtype), torch.cat(normalizers, dim=1)
 
-    registry = KernelRegistry()
-    registry.register(
-        KernelSpec(name="varlen_reference", family="attention", mode="mha_varlen"),
+    varlen = _reference(
         reference,
-        profile=OpProfile(
-            cost_rule="attention_varlen.v1",
-            scalar_args=("causal", "window_size", "attention_chunk"),
-            integer_tensor_args=("cu_seqlens_q", "cu_seqlens_k"),
-        ),
+        "attention",
+        "mha_varlen",
+        "attention_varlen.v1",
+        scalar_args=("causal", "window_size", "attention_chunk"),
+        integer_tensor_args=("cu_seqlens_q", "cu_seqlens_k"),
     )
     q = torch.zeros(4, 4, 4, dtype=torch.bfloat16)
     k = torch.ones(7, 2, 4, dtype=q.dtype)
     v = torch.ones(7, 2, 3, dtype=q.dtype)
     cu_q = torch.tensor([0, 3, 4], dtype=torch.int32)
     cu_k = torch.tensor([0, 2, 7], dtype=torch.int32)
-    session = ProfileSession(run_id="varlen", model_id="test", rank=0, backend="none")
-    with session.iteration(iter_id=0):
-        out, lse = registry.get_impl("varlen_reference")(
-            q, k, v, cu_q, cu_k, causal=causal
-        )
+    with _record("varlen") as session:
+        out, lse = varlen(q, k, v, cu_q, cu_k, causal=causal)
         cu_q.fill_(99)
         cu_k.fill_(99)
-    pairs = 0
-    row = 0
-    for qlen, klen in ((3, 2), (1, 5)):
-        for i in range(qlen):
-            visible = sum(not causal or j <= klen - qlen + i for j in range(klen))
-            pairs += visible
-            torch.testing.assert_close(
-                out[row], torch.full_like(out[row], 1 if visible else 0)
-            )
-            torch.testing.assert_close(
-                lse[:, row], torch.tensor(float(visible)).log().expand(4)
-            )
-            row += 1
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy="logical_io_once")
-    cost = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
-    assert cost["useful_flops"] == 2 * 4 * pairs * (4 + 3)
-    assert cost["logical_read_bytes"] == (q.numel() + k.numel() + v.numel()) * 2 + 24
-    assert cost["logical_write_bytes"] == out.numel() * 2 + lse.numel() * 4
-    assert (
-        cost["estimated_hbm_bytes"]
-        == cost["logical_read_bytes"] + cost["logical_write_bytes"]
+    pairs = _check_visible_pairs(out, lse.T, ((3, 2), (1, 5)), causal)
+    cost = _check_cost(
+        session,
+        flops=2 * 4 * pairs * (4 + 3),
+        reads=(q.numel() + k.numel() + v.numel()) * 2 + 24,
+        writes=out.numel() * 2 + lse.numel() * 4,
     )
     record = session.ops[0]
-    used = torch.tensor([1, 3], dtype=torch.int32)
     used_desc = replace(record.inputs["cu_seqlens_k"], shape=(2,), logical_bytes=8)
     session.ops[0] = replace(
         record,
         inputs={**record.inputs, "seqused_k": used_desc},
-        tensor_values={**record.tensor_values, "seqused_k": tuple(used.tolist())},
+        tensor_values={**record.tensor_values, "seqused_k": (1, 3)},
     )
-    used_cost = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
+    used_cost = _analysis(session)["cost"]
     assert used_cost["useful_flops"] == 2 * 4 * (4 if causal else 6) * (4 + 3)
     assert used_cost["logical_read_bytes"] == cost["logical_read_bytes"] + 8
     with_lengths = session.ops[0]
@@ -622,29 +532,20 @@ def test_varlen_attention_cost_uses_actual_causal_pairs(causal):
             with_lengths,
             tensor_values={**record.tensor_values, "seqused_k": values},
         )
-        invalid = session.report(costs=costs)["analysis"]["ops"][0]
-        assert (
-            invalid["cost"] is None
-            and "seqused_k live lengths" in invalid["missing_reason"]
-        )
+        _check_missing(session, "seqused_k live lengths")
     for lengths, reason in ((None, "snapshot unavailable"), ((0, 5, 4), "partition")):
         session.ops[0] = replace(
             record, tensor_values={**record.tensor_values, "cu_seqlens_q": lengths}
         )
-        invalid = session.report(costs=costs)["analysis"]["ops"][0]
-        assert invalid["cost"] is None and reason in invalid["missing_reason"]
+        _check_missing(session, reason)
     session.ops[0] = replace(
         record, scalar_args={**record.scalar_args, "window_size": (1, 0)}
     )
-    assert (
-        "native attention only"
-        in session.report(costs=costs)["analysis"]["ops"][0]["missing_reason"]
-    )
+    _check_missing(session, "native attention only")
 
 
 @pytest.mark.parametrize("inplace", [False, True])
-@pytest.mark.parametrize("hbm_policy", ["unavailable", "logical_io_once"])
-def test_attention_merge_cost_counts_boundary_io(inplace, hbm_policy):
+def test_attention_merge_cost_counts_boundary_io(inplace):
     def merge(out_a, lse_a, out_b, lse_b, *, inplace):
         lse = torch.logaddexp(lse_a, lse_b)
         output = (
@@ -655,11 +556,8 @@ def test_attention_merge_cost_counts_boundary_io(inplace, hbm_policy):
             return out_a.copy_(output), lse_a.copy_(lse)
         return output, lse
 
-    registry = KernelRegistry()
-    registry.register(
-        KernelSpec(name="merge_reference", family="attention", mode="attn_merge_state"),
-        merge,
-        profile=OpProfile(cost_rule="attention_merge_state.v1"),
+    merge_op = _reference(
+        merge, "attention", "attn_merge_state", "attention_merge_state.v1"
     )
     out_a = torch.arange(24, dtype=torch.bfloat16).reshape(2, 3, 4)
     out_b = out_a.flip(-1)
@@ -671,54 +569,25 @@ def test_attention_merge_cost_counts_boundary_io(inplace, hbm_policy):
         out_a.float() * weights[0, ..., None] + out_b.float() * weights[1, ..., None]
     ).to(out_a.dtype)
     expected_lse = logits.logsumexp(0)
-    session = ProfileSession(run_id="merge", model_id="test", rank=0, backend="none")
-    with session.iteration(iter_id=0):
-        output, lse = registry.get_impl("merge_reference")(
-            out_a, lse_a, out_b, lse_b, inplace=inplace
-        )
-    torch.testing.assert_close(output, expected)
-    torch.testing.assert_close(lse, expected_lse)
+    with _record("merge") as session:
+        output, lse = merge_op(out_a, lse_a, out_b, lse_b, inplace=inplace)
+    assert_close(output, expected)
+    assert_close(lse, expected_lse)
     assert (output is out_a) is inplace and (lse is lse_a) is inplace
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy=hbm_policy)
-    cost = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
-    assert cost is not None
-    assert cost["useful_flops"] == 72
+    # Both BF16 values and FP32 LSEs.
+    cost = _check_cost(session, flops=72, reads=144, writes=72)
     assert cost["executed_flops"] is None
-    assert cost["logical_read_bytes"] == 144  # Both BF16 values and FP32 LSEs.
-    assert cost["logical_write_bytes"] == 72
-    assert cost["estimated_hbm_bytes"] == (
-        216 if hbm_policy == "logical_io_once" else None
-    )
-    assert cost["compute_type"] is None
     record = session.ops[0]
-    session.ops[0] = replace(
-        record,
-        inputs={name: replace(t, device="cuda:0") for name, t in record.inputs.items()},
-        outputs={
-            name: replace(t, device="cuda:0") for name, t in record.outputs.items()
-        },
-    )
-    assert (
-        session.report(costs=costs)["analysis"]["ops"][0]["cost"]["compute_type"]
-        == "fp32_simt"
-    )
-    session.ops[0] = replace(
-        record,
-        inputs={
-            **record.inputs,
-            "lse_b": replace(record.inputs["lse_b"], dtype="torch.bfloat16"),
-        },
-    )
-    invalid = session.report(costs=costs)["analysis"]["ops"][0]
-    assert invalid["cost"] is None and "FP32" in invalid["missing_reason"]
+    session.ops[0] = _cuda_descriptors(record)
+    assert _analysis(session)["cost"]["compute_type"] == "fp32_simt"
+    session.ops[0] = _with_input(record, "lse_b", dtype="torch.bfloat16")
+    _check_missing(session, "FP32")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("hbm_policy", ["unavailable", "logical_io_once"])
 def test_registered_causal_conv_cost_counts_packed_channels_and_used_state(
-    hbm_policy, weight_dtype
+    weight_dtype,
 ):
     from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
         build_causal_conv1d_prefill_metadata,
@@ -731,8 +600,7 @@ def test_registered_causal_conv_cost_counts_packed_channels_and_used_state(
     state = torch.ones((8, channels, width - 1), device="cuda", dtype=torch.bfloat16)
     boundaries = torch.tensor([0, 5, 12], device="cuda", dtype=torch.int32)
     metadata = build_causal_conv1d_prefill_metadata(boundaries, torch.tensor([5, 7]), 8)
-    session = ProfileSession(run_id="conv", model_id="test", rank=0, backend="none")
-    with session.iteration(iter_id=0):
+    with _record("conv") as session:
         output = triton_causal_conv1d_prefill(
             x,
             weight,
@@ -745,25 +613,14 @@ def test_registered_causal_conv_cost_counts_packed_channels_and_used_state(
             prefill_metadata=metadata,
         )
     expected = torch.tensor([5, 6, 7, 8, 8, 5, 6, 7, 8, 8, 8, 8], dtype=output.dtype)
-    torch.testing.assert_close(output.cpu(), expected.expand(channels, -1))
-    torch.testing.assert_close(
+    assert_close(output.cpu(), expected.expand(channels, -1))
+    assert_close(
         state[[2, 5]].cpu(), torch.full((2, channels, 3), 2.0, dtype=state.dtype)
     )
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy=hbm_policy)
-    report = session.report(costs=costs)
-    cost = report["analysis"]["ops"][0]["cost"]
-    assert cost["useful_flops"] == 2 * tokens * channels * width
     # Only two state rows are accessed, although eight rows are allocated.
     state_bytes = 2 * channels * (width - 1) * 2
     reads = x.numel() * 2 + weight.numel() * weight.element_size() + state_bytes
     writes = output.numel() * 2 + state_bytes
-    assert cost["logical_read_bytes"] == reads
-    assert cost["logical_write_bytes"] == writes
-    assert cost["estimated_hbm_bytes"] == (
-        reads + writes if hbm_policy == "logical_io_once" else None
-    )
-    assert cost["compute_type"] == "fp32_simt"
     timing = ScopeTiming(
         trace_label=session.ops[0].trace_label,
         start_timestamp=0,
@@ -776,18 +633,29 @@ def test_registered_causal_conv_cost_counts_packed_channels_and_used_state(
         1e12,
         "synthetic peaks for normalization validation",
     )
-    row = analyze_utilization(report, [timing], hardware)[0]
-    assert row["mfu"] == pytest.approx(cost["useful_flops"] / 1e6)
-    assert "MFU=N/A" not in row["nvtx_label"]
-    if hbm_policy == "logical_io_once":
-        assert row["estimated_mbu"] == pytest.approx((reads + writes) / 1e6)
-    missing = analyze_utilization(
-        report,
-        [timing],
-        replace(hardware, compute_flops_per_second={"bf16_tensor": 10e12}),
-    )[0]
-    assert missing["mfu"] is None
-    assert missing["mfu_missing_reason"] == "peak unavailable for fp32_simt"
+    total = reads + writes
+    for policy, expected_bytes in (("unavailable", None), ("logical_io_once", total)):
+        report = _report(session, policy)
+        cost = report["analysis"]["ops"][0]["cost"]
+        assert cost["useful_flops"] == 2 * tokens * channels * width
+        assert cost["logical_read_bytes"] == reads
+        assert cost["logical_write_bytes"] == writes
+        assert cost["estimated_hbm_bytes"] == expected_bytes
+        assert cost["compute_type"] == "fp32_simt"
+        row = analyze_utilization(report, [timing], hardware)[0]
+        assert row["mfu"] == pytest.approx(cost["useful_flops"] / 1e6)
+        assert "MFU=N/A" not in row["nvtx_label"]
+        if expected_bytes is None:
+            assert row["estimated_mbu"] is None
+        else:
+            assert row["estimated_mbu"] == pytest.approx(expected_bytes / 1e6)
+        missing = analyze_utilization(
+            report,
+            [timing],
+            replace(hardware, compute_flops_per_second={"bf16_tensor": 10e12}),
+        )[0]
+        assert missing["mfu"] is None
+        assert missing["mfu_missing_reason"] == "peak unavailable for fp32_simt"
 
 
 def test_gated_delta_cost_counts_recurrence_and_returned_state():
@@ -801,33 +669,28 @@ def test_gated_delta_cost_counts_recurrence_and_returned_state():
             outputs.append(torch.einsum("hvk,hk->hv", state, qt))
         return torch.stack(outputs), state.unsqueeze(0)
 
-    registry = KernelRegistry()
-    registry.register(
-        KernelSpec(name="profile_delta", family="attention", mode="delta"),
-        scan,
-        profile=OpProfile(cost_rule="gated_delta_prefill.v1"),
-    )
+    delta = _reference(scan, "attention", "delta", "gated_delta_prefill.v1")
     q = torch.full((4, 2, 3), 0.1)
     k, g = torch.full_like(q, 0.2), torch.full_like(q, 0.9)
     v = torch.ones(4, 2, 5)
     initial_state = torch.zeros(1, 2, 5, 3)
-    session = ProfileSession(run_id="delta", model_id="test", rank=0, backend="none")
-    with session.iteration(iter_id=0):
-        output, final_state = registry.get_impl("profile_delta")(
-            q, k, v, g, initial_state
-        )
+    with _record("delta") as session:
+        output, final_state = delta(q, k, v, g, initial_state)
     first, state = scan(q[:2], k[:2], v[:2], g[:2], initial_state)
     second, split_final = scan(q[2:], k[2:], v[2:], g[2:], state)
-    torch.testing.assert_close(output, torch.cat((first, second)))
-    torch.testing.assert_close(final_state, split_final)
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy="logical_io_once")
-    cost = session.report(costs=costs)["analysis"]["ops"][0]["cost"]
-    assert cost["useful_flops"] == 880
-    assert cost["logical_read_bytes"] == 568
-    assert cost["logical_write_bytes"] == 280
-    assert cost["estimated_hbm_bytes"] == 848
-    assert cost["executed_flops"] is None and cost["compute_type"] is None
+    assert_close(output, torch.cat((first, second)))
+    assert_close(final_state, split_final)
+    cost = _check_cost(session, flops=880, reads=568, writes=280)
+    assert cost["executed_flops"] is None
+
+
+def _timings(records, duration):
+    return [
+        ScopeTiming(
+            r.trace_label, r.cpu_start_ns, r.cpu_start_ns + r.cpu_duration_ns, duration
+        )
+        for r in records
+    ]
 
 
 @pytest.fixture
@@ -862,38 +725,36 @@ def fixture(fresh_registry):
             dense(op), compute_type="synthetic", estimated_hbm_bytes=104
         ),
     )
-    timings = [
-        ScopeTiming(
-            r.trace_label, r.cpu_start_ns, r.cpu_start_ns + r.cpu_duration_ns, duration
-        )
-        for records, duration in (
-            (session.ops, 100_000_000),
-            (session.layers, 200_000_000),
-        )
-        for r in records
-    ]
+    timings = _timings(session.ops, 100_000_000) + _timings(session.layers, 200_000_000)
     hardware = HardwareProfile("test", {"synthetic": 1000}, 1000, "analytical fixture")
     return session, costs, timings, hardware, layer
 
 
-def test_metrics_match_analytical_reference_and_repeated_calls(fixture):
+@pytest.fixture
+def analysis_inputs(fixture):
     session, costs, timings, hardware, _ = fixture
-    rows = analyze_utilization(session.report(costs=costs), timings, hardware)
+    return session.report(costs=costs), timings, hardware
+
+
+def test_metrics_match_analytical_reference_and_repeated_calls(analysis_inputs):
+    report, timings, hardware = analysis_inputs
+    rows = analyze_utilization(report, timings, hardware)
     assert len(rows) == 4
     ops = [r for r in rows if r["kind"] == "op"]
     layers = [r for r in rows if r["kind"] == "layer"]
-    for row in ops:
-        assert row["useful_flops_per_second"] == pytest.approx(480)
-        assert row["estimated_hbm_bytes_per_second"] == pytest.approx(1040)
-        assert row["mfu"] == pytest.approx(0.48)
-        assert row["estimated_mbu"] == pytest.approx(1.04)  # Never clamp to 100%.
-        assert "MFU=48.00% Est.MBU(HBM)=104.00%" in row["nvtx_label"]
+    for group, flops, bandwidth, mfu, mbu in (
+        (ops, 480, 1040, 0.48, 1.04),
+        (layers, 240, 520, 0.24, 0.52),
+    ):
+        for row in group:
+            assert row["useful_flops_per_second"] == pytest.approx(flops)
+            assert row["estimated_hbm_bytes_per_second"] == pytest.approx(bandwidth)
+            assert row["mfu"] == pytest.approx(mfu)
+            assert row["estimated_mbu"] == pytest.approx(mbu)
+            assert f"MFU={mfu:.2%} Est.MBU(HBM)={mbu:.2%}" in row["nvtx_label"]
     for row in layers:
         assert row["op_count"] == 1
-        assert row["useful_flops_per_second"] == pytest.approx(240)
-        assert row["estimated_hbm_bytes_per_second"] == pytest.approx(520)
-        assert row["mfu"] == pytest.approx(0.24)
-        assert row["estimated_mbu"] == pytest.approx(0.52)
+        assert "AI=0.4615 FLOP/B | roofline=HBM" in row["nvtx_label"]
     assert [r["occurrence"] for r in layers] == [0, 1]
 
 
@@ -910,15 +771,7 @@ def test_nested_layer_counts_each_descendant_op_once(fixture):
     session.bind_layer(parent, layer_id=0)
     with session.iteration(iter_id=1):
         parent.forward()
-    timings = [
-        ScopeTiming(
-            r.trace_label,
-            r.cpu_start_ns,
-            r.cpu_start_ns + r.cpu_duration_ns,
-            400_000_000,
-        )
-        for r in [*session.ops, *session.layers]
-    ]
+    timings = _timings([*session.ops, *session.layers], 400_000_000)
     rows = analyze_utilization(session.report(costs=costs), timings, hardware)
     row = next(r for r in rows if r["kind"] == "layer" and r["layer_id"] == 0)
     assert row["op_count"] == row["covered_op_count"] == 2
@@ -926,24 +779,79 @@ def test_nested_layer_counts_each_descendant_op_once(fixture):
     assert row["mfu"] == pytest.approx(0.24)
 
 
+def test_torch_trace_projects_only_correlated_device_work(analysis_inputs):
+    from tokenspeed_kernel.profile_nsys import annotate_torch_trace
+
+    report, _, hardware = analysis_inputs
+    report["layers"][1]["layer_id"] = None
+
+    def event(cat, name, start, duration, correlation=None, tid=5):
+        return dict(
+            cat=cat,
+            name=name,
+            ts=start,
+            dur=duration,
+            pid=1,
+            tid=tid,
+            ph="X",
+            args={"correlation": correlation},
+        )
+
+    op, other = report["ops"]
+    layer, model = report["layers"]
+    events = [
+        event("user_annotation", model["trace_label"], 0, 50),
+        event("user_annotation", layer["trace_label"], 1, 20),
+        event("user_annotation", op["trace_label"], 2, 17),
+        event("user_annotation", other["trace_label"], 23, 22),
+        event("cuda_driver", "cuLaunchKernel", 3, 1, 11),
+        event("cuda_runtime", "cudaMemsetAsync", 7, 1, 12),
+        event("cuda_driver", "cuLaunchKernel", 26, 1, 13),
+        event("cuda_driver", "other thread", 11, 1, 14, tid=8),
+        event("kernel", "gemm", 100, 5, 11),
+        event("gpu_memset", "memset", 108, 2, 12),
+        event("kernel", "gemm", 150, 7, 13),
+        event("kernel", "unrelated", 300, 500, 14),
+    ]
+    trace = annotate_torch_trace(report, {"traceEvents": events}, hardware)
+    projected = trace["traceEvents"][len(events) :]
+    assert [(e["tid"], e["dur"]) for e in projected] == [
+        ("Op", 10),
+        ("Op", 7),
+        ("Layer", 10),
+        ("Model", 57),
+    ]
+    assert all("AI=" in e["name"] and "roofline=HBM" in e["name"] for e in projected)
+    assert trace["tokenspeed"]["scopes"][-1]["useful_flops"] == 96
+    no_gpu = annotate_torch_trace(report, {"traceEvents": events[:4]}, hardware)
+    assert all(row["mfu"] is None for row in no_gpu["tokenspeed"]["scopes"])
+    assert no_gpu["traceEvents"] == events[:4]
+
+
+def _check_no_metrics(row):
+    assert row["mfu"] is None and row["estimated_mbu"] is None
+    assert row["useful_flops_per_second"] is None
+    assert row["estimated_hbm_bytes_per_second"] is None
+
+
 def test_missing_cost_is_unavailable_and_has_reason(fixture):
     session, _, timings, hardware, _ = fixture
     rows = analyze_utilization(session.report(costs=CostRegistry()), timings, hardware)
     for row in rows:
-        assert row["mfu"] is None and row["estimated_mbu"] is None
-        assert row["useful_flops_per_second"] is None
-        assert row["estimated_hbm_bytes_per_second"] is None
+        _check_no_metrics(row)
         assert row["covered_op_count"] == 0
         assert "cost rule unavailable" in row["mfu_missing_reason"]
         if row["kind"] == "op":
             assert "MFU=N/A Est.MBU(HBM)=N/A" in row["nvtx_label"]
         else:
-            assert row["nvtx_label"] == f"L{row['layer_id']}"
+            assert row["nvtx_label"].startswith(
+                f"L{row['layer_id']} | MFU=N/A Est.MBU(HBM)=N/A"
+            )
+            assert "roofline=N/A" in row["nvtx_label"]
 
 
-def test_missing_peaks_and_hbm_estimates_are_independent(fixture):
-    session, costs, timings, hardware, _ = fixture
-    report = session.report(costs=costs)
+def test_missing_peaks_and_hbm_estimates_are_independent(analysis_inputs):
+    report, timings, hardware = analysis_inputs
     rows = analyze_utilization(
         report, timings, replace(hardware, compute_flops_per_second={})
     )
@@ -964,70 +872,61 @@ def test_missing_peaks_and_hbm_estimates_are_independent(fixture):
     assert rows[0]["mbu_missing_reason"] == "HBM traffic estimate unavailable"
 
 
-def test_unqualified_device_time_invalidates_parent_utilization(fixture):
-    session, costs, timings, hardware, _ = fixture
+def test_unqualified_device_time_invalidates_parent_utilization(analysis_inputs):
+    report, timings, hardware = analysis_inputs
     timings[0] = replace(timings[0], unavailable_reason="different CUDA device")
-    rows = analyze_utilization(session.report(costs=costs), timings, hardware)
+    rows = analyze_utilization(report, timings, hardware)
     for row in (rows[0], rows[2]):
-        assert row["mfu"] is None and row["estimated_mbu"] is None
-        assert row["useful_flops_per_second"] is None
-        assert row["estimated_hbm_bytes_per_second"] is None
+        _check_no_metrics(row)
         assert "different CUDA device" in row["mfu_missing_reason"]
     assert rows[1]["mfu"] is not None
 
 
+def _extend_layer(timings, label):
+    end = max(t.end_timestamp for t in timings)
+    return [
+        replace(t, end_timestamp=end) if t.trace_label == label else t for t in timings
+    ]
+
+
 @pytest.mark.parametrize("other_flops", [48, 0])
-def test_layer_normalizes_only_nonzero_compute_types(fixture, other_flops):
-    session, costs, timings, hardware, _ = fixture
-    report = session.report(costs=costs)
+def test_layer_normalizes_only_nonzero_compute_types(analysis_inputs, other_flops):
+    report, timings, hardware = analysis_inputs
     other_cost = report["analysis"]["ops"][1]["cost"]
     other_cost["useful_flops"] = other_flops
     other_cost["compute_type"] = "other" if other_flops else None
     # A parent layer encloses both ops; its own event window is the denominator.
-    parent = report["layers"][0]
-    label = parent["trace_label"]
-    timings = [
-        (
-            replace(t, end_timestamp=max(x.end_timestamp for x in timings))
-            if t.trace_label == label
-            else t
-        )
-        for t in timings
-    ]
+    label = report["layers"][0]["trace_label"]
+    timings = _extend_layer(timings, label)
     hardware = replace(
         hardware, compute_flops_per_second={"synthetic": 1000, "other": 2000}
     )
     rows = analyze_utilization(report, timings, hardware)
     row = next(r for r in rows if r["trace_label"] == label)
     assert row["estimated_mbu"] == pytest.approx(1.04)
+    expected = {"synthetic": 0.24}
     if other_flops:
-        assert row["mfu"] == pytest.approx(0.36)
-        assert row["mfu_by_compute_type"] == pytest.approx(
-            {"synthetic": 0.24, "other": 0.12}
-        )
-        assert row["mfu_missing_reason"] is None
-        assert row["mfu_total"] == pytest.approx(0.36)
+        expected["other"] = 0.12
+    total = sum(expected.values())
+    assert row["mfu_by_compute_type"] == pytest.approx(expected)
+    assert row["mfu"] == pytest.approx(total)
+    assert row["mfu_missing_reason"] is None
+    if other_flops:
+        assert row["mfu_total"] == pytest.approx(total)
         assert row["mfu_total_missing_reason"] is None
-    else:
-        assert row["mfu"] == pytest.approx(0.24)
-        assert row["mfu_by_compute_type"] == pytest.approx({"synthetic": 0.24})
-        assert row["mfu_missing_reason"] is None
 
 
 @pytest.mark.parametrize("duration", [0, -1, float("nan"), float("inf")])
-def test_invalid_device_time_never_uses_cpu_time(fixture, duration):
-    session, costs, timings, hardware, _ = fixture
+def test_invalid_device_time_never_uses_cpu_time(analysis_inputs, duration):
+    report, timings, hardware = analysis_inputs
     timings[0] = replace(timings[0], gpu_duration_ns=duration)
-    row = analyze_utilization(session.report(costs=costs), timings, hardware)[0]
-    assert row["mfu"] is None and row["estimated_mbu"] is None
-    assert row["useful_flops_per_second"] is None
-    assert row["estimated_hbm_bytes_per_second"] is None
+    row = analyze_utilization(report, timings, hardware)[0]
+    _check_no_metrics(row)
     assert "GPU duration unavailable" in row["mfu_missing_reason"]
 
 
-def test_attribution_gaps_and_duplicate_timings_are_rejected(fixture):
-    session, costs, timings, hardware, _ = fixture
-    report = session.report(costs=costs)
+def test_attribution_gaps_and_duplicate_timings_are_rejected(analysis_inputs):
+    report, timings, hardware = analysis_inputs
     with pytest.raises(ValueError, match="exactly one timing"):
         analyze_utilization(report, timings[1:], hardware)
     with pytest.raises(ValueError, match="Duplicate"):
@@ -1035,9 +934,10 @@ def test_attribution_gaps_and_duplicate_timings_are_rejected(fixture):
 
 
 @pytest.mark.parametrize("failed", [True, False])
-def test_invalid_layer_does_not_report_throughput_or_utilization(fixture, failed):
-    session, costs, timings, hardware, _ = fixture
-    report = session.report(costs=costs)
+def test_invalid_layer_does_not_report_throughput_or_utilization(
+    analysis_inputs, failed
+):
+    report, timings, hardware = analysis_inputs
     if failed:
         report["layers"][0]["error"] = "RuntimeError"
         reason = "layer failed: RuntimeError"
@@ -1046,17 +946,15 @@ def test_invalid_layer_does_not_report_throughput_or_utilization(fixture, failed
         timings[2] = replace(timings[2], unavailable_reason=reason)
     rows = analyze_utilization(report, timings, hardware)
     row = next(r for r in rows if r["kind"] == "layer")
-    assert row["mfu"] is None and row["estimated_mbu"] is None
-    assert row["useful_flops_per_second"] is None
-    assert row["estimated_hbm_bytes_per_second"] is None
+    _check_no_metrics(row)
     assert row["mfu_missing_reason"] == reason
 
 
 @pytest.mark.parametrize("suffix", [".json", ".yaml", ".yml"])
-def test_hardware_file_formats_preserve_metrics(fixture, tmp_path, suffix):
+def test_hardware_file_formats_preserve_metrics(analysis_inputs, tmp_path, suffix):
     if suffix != ".json":
         pytest.importorskip("yaml", reason="YAML profiles require the profiling extra")
-    session, costs, timings, hardware, _ = fixture
+    report, timings, hardware = analysis_inputs
     path = tmp_path / f"hardware{suffix}"
     path.write_text(
         json.dumps(asdict(hardware))
@@ -1071,7 +969,6 @@ source: analytical fixture
     )
     loaded = HardwareProfile.from_file(path)
     assert loaded == hardware
-    report = session.report(costs=costs)
     assert analyze_utilization(report, timings, loaded) == analyze_utilization(
         report, timings, hardware
     )
@@ -1131,26 +1028,62 @@ def test_collective_bytes_and_busbw(
     assert row["busbw_bytes_per_second"] == pytest.approx(bus / 0.1)
     assert row["algbw_bytes_per_second"] == pytest.approx(total / 0.1)
     assert row["estimated_mbu"] is None
-    assert "Est.MBU(HBM)=N/A" in row["nvtx_label"]
+    label = row["nvtx_label"]
+    assert "Est.MBU(HBM)=N/A" in label
     if fused_compute:
         assert row["mfu"] == pytest.approx(48 / (1000 * 0.1))
-        assert "MFU=48.00%" in row["nvtx_label"]
+        assert "MFU=48.00%" in label
     else:
         assert row["mfu"] == row["mfu_total"] == 0
         assert row["mfu_missing_reason"] is None
-        assert "MFU=" not in row["nvtx_label"]
-    assert "commAlgBW=" in row["nvtx_label"]
-    assert "commBusBW=" in row["nvtx_label"]
-    heading = row["nvtx_label"].split(" | ")
+        assert "MFU=" not in label
+    assert "commAlgBW=" in label
+    assert "commBusBW=" in label
+    heading = label.split(" | ")
     assert heading[:2] == [session.ops[0].op_name, "Est.CommBWUtil=N/A"]
     assert heading[2].startswith("GPU=") and heading[2].endswith("us")
     assert float(heading[2][4:-2]) == 100000
     assert (
-        row["nvtx_label"].index("Est.CommBWUtil=")
-        < row["nvtx_label"].index("Est.MBU(HBM)=")
-        < row["nvtx_label"].index("commAlgBW=")
+        label.index("Est.CommBWUtil=")
+        < label.index("Est.MBU(HBM)=")
+        < label.index("commAlgBW=")
     )
-    assert "comm util N/A:" in row["nvtx_label"]
+    assert "comm util N/A:" in label
+
+
+def test_parent_communication_uses_its_own_gpu_span_and_one_direction():
+    from tokenspeed_kernel.profile_utilization import _aggregate_communication
+
+    op = {
+        "collective_count": 1,
+        "communication_capacity": {"bytes_per_second": 1000},
+        "communication_observation": {"comm_ranks": [0, 1]},
+        "estimated_comm_utilization": 0.8,
+        "estimated_comm_tx_payload_bytes": 80,
+        "estimated_comm_rx_payload_bytes": 20,
+    }
+    reverse = {
+        **op,
+        "estimated_comm_tx_payload_bytes": 20,
+        "estimated_comm_rx_payload_bytes": 80,
+    }
+    # Each op takes 100ms. The layer also includes 200ms of other work.
+    layer = dict(
+        busbw_missing_reason=None,
+        comm_unavailable_reason=None,
+        estimated_comm_utilization=None,
+    )
+    model = layer.copy()
+    _aggregate_communication(layer, [op, reverse], 400_000_000)
+    _aggregate_communication(model, [op, reverse], 500_000_000)
+    assert layer["estimated_comm_utilization"] == pytest.approx(0.25)
+    assert model["estimated_comm_utilization"] == pytest.approx(0.20)
+    assert model["communication_bottleneck_direction"] == "tx_and_rx"
+    missing = dict(model, estimated_comm_utilization=None)
+    _aggregate_communication(
+        missing, [op, dict(reverse, estimated_comm_utilization=None)], 500_000_000
+    )
+    assert missing["estimated_comm_utilization"] is None
 
 
 def test_layer_busbw_window_and_unavailable_results(fixture):
@@ -1159,29 +1092,17 @@ def test_layer_busbw_window_and_unavailable_results(fixture):
     report["analysis"]["ops"][0]["cost"] = asdict(
         CollectiveCost("all_reduce_sum", "a", "input", 2, "tp")(session.ops[0])
     )
-    layer_label = session.layers[0].trace_label
-    timings = [
-        (
-            replace(t, end_timestamp=max(x.end_timestamp for x in timings))
-            if t.trace_label == layer_label
-            else t
-        )
-        for t in timings
-    ]
+    timings = _extend_layer(timings, session.layers[0].trace_label)
     rows = analyze_utilization(report, timings, hardware)
     assert rows[0]["busbw_bytes_per_second"] == pytest.approx(24 / 0.1)
     assert rows[2]["busbw_bytes_per_second"] == pytest.approx(24 / 0.2)
     assert rows[2]["mfu"] == pytest.approx(48 / (1000 * 0.2))
     invalid = [replace(timings[0], gpu_duration_ns=0), *timings[1:]]
-    assert (
-        analyze_utilization(report, invalid, hardware)[0]["busbw_bytes_per_second"]
-        is None
-    )
+    invalid_op = analyze_utilization(report, invalid, hardware)[0]
+    assert invalid_op["busbw_bytes_per_second"] is None
     report["layers"][0]["error"] = "failed"
-    assert (
-        analyze_utilization(report, timings, hardware)[2]["busbw_bytes_per_second"]
-        is None
-    )
+    failed_layer = analyze_utilization(report, timings, hardware)[2]
+    assert failed_layer["busbw_bytes_per_second"] is None
     report["layers"][0]["error"] = None
     saved = report["analysis"]["ops"][1]["cost"]
     report["analysis"]["ops"][1].update(cost=None, missing_reason="unknown")
@@ -1204,13 +1125,7 @@ def test_attention_cost_uses_query_heads_and_causal_pairs():
             q, k, v, attn_mask=attn_mask, enable_gqa=True
         )
 
-    registry = KernelRegistry()
-    registry.register(
-        KernelSpec(name="test", family="attention", mode="gqa"),
-        attention,
-        profile=OpProfile(cost_rule="attention"),
-    )
-    wrapped = registry.get_impl("test")
+    wrapped = _reference(attention, "attention", "gqa", "attention")
     session = ProfileSession(
         run_id="attention", model_id="test", rank=0, backend="none"
     )
@@ -1261,15 +1176,19 @@ def test_attention_cost_uses_query_heads_and_causal_pairs():
     ],
 )
 def test_nsight_timestamps_are_the_only_gpu_denominator(
-    fixture, tmp_path, missing_gpu, wrong_capture, python_payload, signed_failure
+    analysis_inputs,
+    tmp_path,
+    missing_gpu,
+    wrong_capture,
+    python_payload,
+    signed_failure,
 ):
     import csv
     import sqlite3
 
     from tokenspeed_kernel.profile_nsys import analyze_nsight
 
-    session, costs, timings, hardware, _ = fixture
-    report = session.report(costs=costs)
+    report, timings, hardware = analysis_inputs
     report["hardware"] = asdict(hardware)
     report["device_analysis"] = {"process_id": 17, "thread_id": 23, "scopes": []}
     payload_column = "int64Value" if python_payload else "uint64Value"
@@ -1379,16 +1298,13 @@ def test_nsight_timestamps_are_the_only_gpu_denominator(
         writer = csv.DictWriter(target, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    if signed_failure:
+    if signed_failure or wrong_capture:
         reason = {
             "no_domain_schema": "lacks TokenSpeed domain or push/pop evidence",
             "wrong_prefix": "projection and NVTX capture do not match",
+            None: "do not match",
         }.get(signed_failure, "closed same-thread TokenSpeed push/pop range")
         with pytest.raises(ValueError, match=reason):
-            analyze_nsight(report, database=database, projection=projection)
-        return
-    if wrong_capture:
-        with pytest.raises(ValueError, match="do not match"):
             analyze_nsight(report, database=database, projection=projection)
         return
     result = analyze_nsight(report, database=database, projection=projection)
@@ -1514,7 +1430,7 @@ def test_native_collection_records_identity_without_events_or_timing_sync(
             metadata_slots=1,
             max_metadata_bytes=64,
             max_steps=1,
-            source_context={"profile_config_sha256": "a" * 64},
+            profile_config_sha256="a" * 64,
         )
         step = ProfileStep(
             owner=collector,

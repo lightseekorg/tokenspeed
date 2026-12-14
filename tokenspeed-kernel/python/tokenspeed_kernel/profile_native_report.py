@@ -33,61 +33,102 @@ import csv
 import hashlib
 import json
 import re
-import sqlite3
 import subprocess
 import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from tokenspeed_kernel.profile_native_activity import (
+    ancestors,
+    open_trace,
+    trace_tables,
+)
+
+
+def roofline_label(metrics: dict) -> str:
+    """Compare ideal compute, IO and communication times over a common GPU span."""
+    flops = metrics.get("useful_flops")
+    size = metrics.get("estimated_hbm_bytes")
+    intensity = (
+        f"{flops / size:.4g}"
+        if size is not None and size > 0 and flops is not None
+        else "N/A"
+    )
+    # Each fraction is the resource's ideal time divided by the same duration.
+    # This also handles mixed-precision work without inventing a single peak.
+    fractions = {
+        "compute": metrics.get("mfu_total"),
+        "HBM": metrics.get("estimated_mbu"),
+    }
+    if metrics.get("collective_count") or metrics.get("comm_unavailable_reason"):
+        fractions["communication"] = metrics.get("estimated_comm_utilization")
+    limit = "N/A"
+    if None not in fractions.values() and max(fractions.values()) > 0:
+        limit = "+".join(
+            k for k, v in fractions.items() if v == max(fractions.values())
+        )
+    return f"AI={intensity} FLOP/B | roofline={limit}"
+
+
+def communication_utilization_label(metrics: dict) -> str:
+    value = metrics.get("estimated_comm_utilization")
+    return "Est.CommBWUtil=" + ("N/A" if value is None else f"{value * 100:.3g}%")
+
+
+def communication_rates(row: dict, *, directional: bool):
+    """Format the collective rates shared by the two timeline exporters."""
+    rates = (
+        ("algbw_bytes_per_second", "commAlgBW"),
+        ("busbw_bytes_per_second", "commBusBW"),
+    )
+    directional_rates = (
+        ("estimated_comm_tx_payload_bytes_per_second", "Est.TXPayloadBW"),
+        ("estimated_comm_rx_payload_bytes_per_second", "Est.RemoteRXPayloadBW"),
+    )
+    if directional and (
+        row.get("communication_payload_model")
+        or any(row.get(field) is not None for field, _ in directional_rates)
+    ):
+        rates += directional_rates
+    for field, title in rates:
+        value = row.get(field)
+        rate = "N/A" if value is None else f"{value / 1e9:.3g}GB/s"
+        yield f"{title}={rate}"
+
+
+def communication_diagnostics(row, *, native):
+    if row.get("busbw_missing_reason"):
+        yield f"comm N/A: {row['busbw_missing_reason']}"
+    reason = row.get("estimated_comm_utilization_missing_reason")
+    if reason or (native and row.get("estimated_comm_utilization") is None):
+        yield "comm util N/A: " + (
+            reason or "communication normalization metadata unavailable"
+        )
+    if row.get("estimated_comm_utilization_warning"):
+        yield row["estimated_comm_utilization_warning"]
+    if native and row.get("estimated_comm_reference_efficiency_warning"):
+        yield row["estimated_comm_reference_efficiency_warning"]
+
 
 def _scope_message(row: dict) -> str:
     mfu, mfu_reason = _mfu_display(row)
-    mbu = (
-        "N/A" if row["estimated_mbu"] is None else f"{row['estimated_mbu'] * 100:.3g}%"
-    )
-    if row["estimated_mbu"] is None and row.get("estimated_mbu_known") is not None:
-        mbu = f"{row['estimated_mbu_known'] * 100:.3g}% (partial)"
+    mbu = _percentage(row, "estimated_mbu")
     collective_only = (
         row.get("collective_count", 0) > 0 and row.get("useful_flops") == 0
     )
     message = f"{row['native_nvtx_label']} | "
-    communication = row.get("kind") == "op" and (
-        row.get("collective_count") or row.get("comm_unavailable_reason")
-    )
+    communication = row.get("collective_count") or row.get("comm_unavailable_reason")
     if communication:
-        utilization = row.get("estimated_comm_utilization")
-        display = "N/A" if utilization is None else f"{100 * utilization:.3g}%"
-        message += f"Est.CommBWUtil={display}"
-        rates = (
-            ("algbw_bytes_per_second", "commAlgBW"),
-            ("busbw_bytes_per_second", "commBusBW"),
-        )
-        directional_rates = (
-            ("estimated_comm_tx_payload_bytes_per_second", "Est.TXPayloadBW"),
-            ("estimated_comm_rx_payload_bytes_per_second", "Est.RemoteRXPayloadBW"),
-        )
-        if row.get("communication_payload_model") or any(
-            row.get(field) is not None for field, _ in directional_rates
-        ):
-            rates += directional_rates
-        for field, title in rates:
-            value = row.get(field)
-            rate = "N/A" if value is None else f"{value / 1e9:.3g}GB/s"
-            message += f" | {title}={rate}"
+        message += communication_utilization_label(row)
+        for rate in communication_rates(row, directional=True):
+            message += f" | {rate}"
         message += f" | GPU={row['gpu_duration_ns'] / 1000:.5g}us | "
     if not (row.get("kind") == "op" and collective_only):
         message += f"MFU_total={mfu} "
-    message += f"Est.MBU(HBM)={mbu}"
+    message += f"Est.MBU(HBM)={mbu} | {roofline_label(row)}"
     message += f" | iter={row['iter_id']} layer={row['layer_id']}"
     if row.get("step_id") is not None:
         message += f" step={row['step_id']} ForwardId={row.get('forward_id')}"
-    if row.get("scheduler_status") is not None:
-        status = row["scheduler_status"]
-        message += f" status={status['completion_status']}"
-        message += f" scheduled={status['scheduled']} GPUobserved={status['gpu_observed']} device_ready={status['device_ready']} authoritative_commit={status['authoritative_commit']}"
-        for commit in status["token_commits"]:
-            first, last = commit["accepted_token_interval"]
-            message += f" | rid={commit['rid']} generation={commit['generation']} accepted_tokens=({first},{last}]"
     if row.get("kind") == "op" and row.get("collective_count"):
         efficiency = row.get("estimated_comm_reference_efficiency")
         display = "N/A" if efficiency is None else f"{efficiency / 0.01:.3g}%"
@@ -100,20 +141,8 @@ def _scope_message(row: dict) -> str:
         message += f" | Est.CommBWUtil model={model_name or 'N/A'} bottleneck={direction or 'N/A'}"
         message += " max(TX/capacity,RX/capacity); excludes unmodeled wire overhead"
         message += " | CommRefEff=normalized bus BW/reference; not physical saturation"
-        if row.get("busbw_missing_reason"):
-            message += f" | comm N/A: {row['busbw_missing_reason']}"
-        if row.get("estimated_comm_utilization_missing_reason"):
-            message += (
-                f" | comm util N/A: {row['estimated_comm_utilization_missing_reason']}"
-            )
-        elif row.get("estimated_comm_utilization") is None:
-            message += (
-                " | comm util N/A: communication normalization metadata unavailable"
-            )
-        if row.get("estimated_comm_utilization_warning"):
-            message += f" | {row['estimated_comm_utilization_warning']}"
-        if row.get("estimated_comm_reference_efficiency_warning"):
-            message += f" | {row['estimated_comm_reference_efficiency_warning']}"
+        for detail in communication_diagnostics(row, native=True):
+            message += f" | {detail}"
     if row.get("kind") == "op" and row.get("comm_unavailable_reason"):
         message += f" | Comm=N/A: {row['comm_unavailable_reason']}"
 
@@ -136,67 +165,51 @@ def _display_groups(rows, default_rank):
     def key(row):
         return row.get("rank", default_rank), row["iter_id"], row.get("scope_id")
 
-    scopes = {key(row): row for row in rows if row.get("scope_id") is not None}
+    iterations = defaultdict(dict)
+    for row in rows:
+        rank, iteration, identity = key(row)
+        if identity is not None:
+            iterations[rank, iteration][identity] = row
 
-    def ancestors(row):
-        rank, iteration, _ = key(row)
-        seen = set()
-        parent = row.get("parent_scope_id")
-        while parent is not None:
-            if parent in seen:
-                raise ValueError("Cycle in recorded scope ancestry")
-            seen.add(parent)
-            scope = scopes.get((rank, iteration, parent))
-            if scope is None:
-                raise ValueError("Missing recorded parent scope")
-            yield scope
-            parent = scope.get("parent_scope_id")
+    def parents(row):
+        return ancestors(row, iterations[key(row)[:2]])
 
     layer_ids = defaultdict(set)
+    models = set()
     for row in rows:
         if row["kind"] == "layer" and row.get("scope_id") is not None:
-            for scope in (row, *ancestors(row)):
+            if row.get("parent_scope_id") is None and row["layer_id"] is None:
+                models.add(key(row))
+            for scope in (row, *parents(row)):
                 layer_ids[key(scope)].add(row["layer_id"])
-    model_keys = {identity for identity, ids in layer_ids.items() if len(ids) > 1}
-    model_keys.update(
-        key(row)
-        for row in rows
-        if row["kind"] == "layer"
-        and row.get("scope_id") is not None
-        and row.get("parent_scope_id") is None
-        and row.get("layer_id") is None
-    )
+    models.update(identity for identity, ids in layer_ids.items() if len(ids) > 1)
     groups = defaultdict(list)
     for row in rows:
         rank = row.get("rank", default_rank)
         if row["kind"] == "op":
             level = (2, 0, "Op")
-        elif key(row) in model_keys or rank == "all":
+        elif row.get("layer_id") is None or key(row) in models or rank == "all":
             level = (0, 0, "Model")
         else:
             depth = sum(
-                parent["kind"] == "layer" and key(parent) not in model_keys
-                for parent in ancestors(row)
+                p["kind"] == "layer" and key(p) not in models for p in parents(row)
             )
-            label = "Layer" if depth == 0 else f"Module depth={depth}"
-            level = (1, depth, label)
-        groups[(str(rank), *level)].append(row)
+            level = (1, depth, "Layer" if not depth else f"Module depth={depth}")
+        groups[str(rank), *level].append(row)
     return groups
 
 
 def _mfu_display(row):
-    """Use the explicit ideal-time total, retaining older graph report fields."""
-    if "mfu_total" in row:
-        value, known = row["mfu_total"], row.get("mfu_total_known")
-        reason = row.get("mfu_total_missing_reason")
-    else:
-        value, known = row["mfu"], row.get("mfu_known")
-        reason = row["mfu_missing_reason"]
-    if value is not None:
-        return f"{value * 100:.3g}%", reason
-    if known is not None:
-        return f"{known * 100:.3g}% (partial)", reason
-    return "N/A", reason
+    """Use the ideal-time total and support older graph reports."""
+    field = "mfu_total" if "mfu_total" in row else "mfu"
+    return _percentage(row, field), row.get(f"{field}_missing_reason")
+
+
+def _percentage(row: dict, key: str) -> str:
+    if row[key] is not None:
+        return f"{row[key] * 100:.3g}%"
+    known = row.get(f"{key}_known")
+    return "N/A" if known is None else f"{known * 100:.3g}% (partial)"
 
 
 def fingerprint(db, table, fields):
@@ -309,6 +322,34 @@ def audit_nvtx_locators(raw, annotated):
     }
 
 
+def export_sqlite(nsys, trace, database):
+    subprocess.run(
+        [nsys, "export", "--type=sqlite", f"--output={database}", str(trace.resolve())],
+        check=True,
+    )
+    return database
+
+
+def _next_process_id(db):
+    # Nsight uses both packed global IDs and plain process IDs.
+    highest = 0
+    for table in trace_tables(db):
+        if table not in {"NVTX_EVENTS", "NVTXT_EVENTS"} and not table.startswith(
+            "CUPTI_ACTIVITY_KIND_"
+        ):
+            continue
+        for _, field, *_ in db.execute(f'PRAGMA table_info("{table}")'):
+            if field in {"globalPid", "globalTid"}:
+                expr = f'("{field}" >> 24) & 16777215'
+            elif field in {"processId", "processID", "pid"}:
+                expr = f'"{field}"'
+            else:
+                continue
+            value = db.execute(f'SELECT MAX({expr}) FROM "{table}"').fetchone()[0]
+            highest = max(highest, value or 0)
+    return highest + 1
+
+
 def annotate_report(
     *,
     report: Path,
@@ -363,17 +404,10 @@ def annotate_report(
         if end - start != row["gpu_duration_ns"]:
             raise ValueError("Scope duration does not match its GPU boundaries")
 
-    def fingerprint(path):
-        digest = hashlib.sha256()
-        with path.open("rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-
-    original_hash = fingerprint(report)
+    original_hash = fingerprint_file(report)
     if analysis.get("source_report_sha256") != original_hash:
         raise ValueError("Metrics were calculated from a different capture")
-    source_database_hash = None
+    source = None
     if source_database is not None:
         source_database = source_database.expanduser().resolve(strict=True)
         if not source_database.is_file():
@@ -383,56 +417,65 @@ def annotate_report(
             raise ValueError(
                 "Source database reuse requires matching report provenance"
             )
-        source_database_hash = fingerprint_file(source_database)
-        if provenance.get("database", {}).get("sha256") != source_database_hash:
+        source = file_source(source_database)
+        if provenance.get("database", {}).get("sha256") != source["sha256"]:
             raise ValueError("Source database SHA256 differs from metrics provenance")
-    # Inspect original measurements and existing derived lanes without writing them.
-    with tempfile.TemporaryDirectory(prefix="tokenspeed-native-source-") as directory:
-        collision_database = source_database
-        if collision_database is None:
-            collision_database = Path(directory) / "source.sqlite"
+    with tempfile.TemporaryDirectory(prefix="tokenspeed-native-") as directory:
+        root = Path(directory)
+        database = source_database or export_sqlite(
+            nsys, report, root / "source.sqlite"
+        )
+        with open_trace(database) as raw:
+            process_base = _next_process_id(raw)
+            nvtxt, processes, lanes = _write_ranges(
+                rows, data["rank"], process_base, output
+            )
             subprocess.run(
                 [
-                    nsys,
-                    "export",
-                    "--type=sqlite",
-                    f"--output={collision_database}",
+                    str(importer),
+                    "--cmd",
+                    "merge",
+                    "-i",
                     str(report),
+                    "-n",
+                    str(nvtxt),
+                    "-o",
+                    str(output),
+                    "--target",
+                    target_id,
                 ],
                 check=True,
             )
-        with sqlite3.connect(
-            f"{collision_database.resolve().as_uri()}?mode=ro", uri=True
-        ) as db:
-            occupied = set()
-            tables = {
-                row[0]
-                for row in db.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
-            for table in tables:
-                if table not in {
-                    "NVTX_EVENTS",
-                    "NVTXT_EVENTS",
-                } and not table.startswith("CUPTI_ACTIVITY_KIND_"):
-                    continue
-                fields = {row[1] for row in db.execute(f'PRAGMA table_info("{table}")')}
-                for field in fields & {"globalPid", "globalTid"}:
-                    occupied.update(
-                        (row[0] >> 24) & 0xFFFFFF
-                        for row in db.execute(
-                            f'SELECT DISTINCT "{field}" FROM "{table}" WHERE "{field}" IS NOT NULL'
-                        )
-                    )
-                for field in fields & {"processId", "processID", "pid"}:
-                    occupied.update(
-                        row[0]
-                        for row in db.execute(
-                            f'SELECT DISTINCT "{field}" FROM "{table}" WHERE "{field}" IS NOT NULL'
-                        )
-                    )
-        process_base = max(occupied | {0}) + 1
+            if fingerprint_file(report) != original_hash:
+                raise RuntimeError("Source capture changed during annotation")
+            if not output.is_file():
+                raise RuntimeError("Writer did not produce a report")
+            annotated = export_sqlite(nsys, output, root / "annotated.sqlite")
+            with open_trace(annotated) as db:
+                verification = _verify_annotation(raw, db, nvtxt)
+    if fingerprint_file(report) != original_hash:
+        raise RuntimeError("Source capture changed during verification")
+    if source is not None and file_source(source_database) != source:
+        raise RuntimeError("Source database changed during annotation or verification")
+    receipt = {
+        "source_sha256": original_hash,
+        "reused_source_database": source,
+        "output_sha256": fingerprint_file(output),
+        "metrics_sha256": fingerprint_file(metrics),
+        "annotated_scopes": len(rows),
+        "omitted_unavailable_scopes": omitted_scopes,
+        "annotation_lanes": lanes,
+        "import_target_id": target_id,
+        "synthetic_process_ids": processes,
+        **verification,
+    }
+    verification_path = output.with_suffix(".verification.json")
+    with verification_path.open("x") as stream:
+        stream.write(json.dumps(receipt, indent=2) + "\n")
+    return receipt
+
+
+def _write_ranges(rows, rank, process_base, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     nvtxt = output.with_suffix(".nvtxt")
     if nvtxt.exists() or output.with_suffix(".verification.json").exists():
@@ -452,7 +495,7 @@ def annotate_report(
     # Put each hierarchy level on its own visible lane, and split any overlap
     # within a level so no longer range can cover a shorter one.
     lane_rows = []
-    groups = _display_groups(rows, data["rank"])
+    groups = _display_groups(rows, rank)
     processes = {
         rank: process_base + index
         for index, rank in enumerate(sorted({key[0] for key in groups}))
@@ -465,7 +508,7 @@ def annotate_report(
             grouped,
             key=lambda item: (item["gpu_start_ns"], -item["gpu_end_ns"]),
         ):
-            start, end = row["gpu_start_ns"], row["gpu_end_ns"]
+            start = row["gpu_start_ns"]
             for assigned in tracks:
                 if start >= assigned[-1]["gpu_end_ns"]:
                     assigned.append(row)
@@ -480,15 +523,12 @@ def annotate_report(
             # native viewer. Each rank uses a new process ID with new threads.
             process = processes[rank]
             lane_rows.append((process, name, assigned))
-    process_names = {
-        value: f"Rank {rank} | MFU / Est.MBU(HBM) / Est.CommBWUtil | derived GPU analysis"
-        for rank, value in processes.items()
-    }
-    for process in sorted({entry[0] for entry in lane_rows}):
-        lines.append(f'NameProcess,{process},"{process_names[process]}"')
-    for lane, (process, name, assigned) in enumerate(
-        sorted(lane_rows, key=lambda item: item[0]), 1
-    ):
+    for rank, process in processes.items():
+        title = (
+            f"Rank {rank} | MFU / Est.MBU(HBM) / Est.CommBWUtil | derived GPU analysis"
+        )
+        lines.append(f'NameProcess,{process},"{title}"')
+    for lane, (process, name, assigned) in enumerate(lane_rows, 1):
         lines.append(f'NameOsThread,{process},{lane},"{name}"')
         for order, row in enumerate(assigned):
             start, end = row["gpu_start_ns"], row["gpu_end_ns"]
@@ -512,71 +552,28 @@ def annotate_report(
             events.append((end, 0, -start, -order, f"RangePop,{end},{process},{lane}"))
     lines.extend(event[-1] for event in sorted(events))
     nvtxt.write_text("\n".join(lines) + "\n")
-    subprocess.run(
-        [
-            str(importer),
-            "--cmd",
-            "merge",
-            "-i",
-            str(report),
-            "-n",
-            str(nvtxt),
-            "-o",
-            str(output),
-            "--target",
-            target_id,
-        ],
-        check=True,
-    )
-    if fingerprint(report) != original_hash:
-        raise RuntimeError("Source capture changed during annotation")
-    if not output.is_file():
-        raise RuntimeError("Writer did not produce a report")
-    verification = _verify_annotation(
-        report=report,
-        output=output,
-        nvtxt=nvtxt,
-        nsys=nsys,
-        source_database=source_database,
-    )
-    if fingerprint_file(report) != original_hash:
-        raise RuntimeError("Source capture changed during verification")
-    if (
-        source_database is not None
-        and fingerprint_file(source_database) != source_database_hash
-    ):
-        raise RuntimeError("Source database changed during annotation or verification")
-    receipt = {
-        "source_sha256": original_hash,
-        "reused_source_database": (
-            None
-            if source_database is None
-            else {
-                "path": str(source_database),
-                "sha256": source_database_hash,
-            }
-        ),
-        "output_sha256": fingerprint_file(output),
-        "metrics_sha256": fingerprint_file(metrics),
-        "annotated_scopes": len(rows),
-        "omitted_unavailable_scopes": omitted_scopes,
-        "annotation_lanes": len(lane_rows),
-        "import_target_id": target_id,
-        "synthetic_process_ids": processes,
-        **verification,
-    }
-    verification_path = output.with_suffix(".verification.json")
-    with verification_path.open("x") as stream:
-        stream.write(json.dumps(receipt, indent=2) + "\n")
-    return receipt
+    return nvtxt, processes, len(lane_rows)
+
+
+def file_source(path: Path) -> dict[str, str]:
+    """Return the resolved source path and a streaming SHA256 fingerprint."""
+    path = path.resolve(strict=True)
+    return {"path": str(path), "sha256": fingerprint_file(path)}
 
 
 def fingerprint_file(path: Path) -> str:
+    return fingerprint_and_size(path)[0]
+
+
+def fingerprint_and_size(path: Path) -> tuple[str, int]:
+    """Hash and count the same bytes, even for multi-GB Nsight reports."""
     digest = hashlib.sha256()
+    size = 0
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
-    return digest.hexdigest()
+            size += len(block)
+    return digest.hexdigest(), size
 
 
 def _nvtxt_ranges(path: Path) -> Counter:
@@ -595,74 +592,38 @@ def _nvtxt_ranges(path: Path) -> Counter:
     return ranges
 
 
-def _verify_annotation(
-    *,
-    report: Path,
-    output: Path,
-    nvtxt: Path,
-    nsys: str,
-    source_database: Path | None = None,
-) -> dict:
+def _verify_annotation(raw, annotated, nvtxt: Path) -> dict:
     """Audit full CUPTI/clone rows and original NVTX measurement multisets."""
-    with tempfile.TemporaryDirectory(prefix="tokenspeed-native-audit-") as directory:
-        paths = [Path(directory) / f"{name}.sqlite" for name in ("source", "annotated")]
-        if source_database is not None:
-            paths[0] = source_database
-        for index, (trace, database) in enumerate(
-            zip((report, output), paths, strict=True)
+    audit = audit_nvtx_locators(raw, annotated)
+    measurements = {}
+    tables, after_tables = trace_tables(raw), trace_tables(annotated)
+    for table in tables | after_tables:
+        if table != "CUDA_GRAPH_NODE_EVENTS" and not table.startswith(
+            "CUPTI_ACTIVITY_KIND_"
         ):
-            if index == 0 and source_database is not None:
-                continue
-            subprocess.run(
-                [nsys, "export", "--type=sqlite", f"--output={database}", str(trace)],
-                check=True,
-            )
-        with sqlite3.connect(
-            f"{paths[0].resolve().as_uri()}?mode=ro", uri=True
-        ) as raw, sqlite3.connect(
-            f"{paths[1].resolve().as_uri()}?mode=ro", uri=True
-        ) as annotated:
-            audit = audit_nvtx_locators(raw, annotated)
-            measurements = {}
-            tables = {
-                row[0]
-                for row in raw.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
-            after_tables = {
-                row[0]
-                for row in annotated.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
-            for table in tables | after_tables:
-                if table != "CUDA_GRAPH_NODE_EVENTS" and not table.startswith(
-                    "CUPTI_ACTIVITY_KIND_"
-                ):
-                    continue
-                if table not in tables or table not in after_tables:
-                    raise ValueError(f"Measurement table changed: {table}")
-                fields = [
-                    row[1] for row in raw.execute(f'PRAGMA table_info("{table}")')
-                ]
-                if fields != [
-                    row[1] for row in annotated.execute(f'PRAGMA table_info("{table}")')
-                ]:
-                    raise ValueError(f"Measurement schema changed: {table}")
-                before = fingerprint(raw, table, fields)
-                if before != fingerprint(annotated, table, fields):
-                    raise ValueError(f"Original measurement rows changed: {table}")
-                measurements[table] = before
-            expected = _nvtxt_ranges(nvtxt)
-            if "NVTXT_EVENTS" in tables:
-                expected.update(raw.execute("SELECT start,end,text FROM NVTXT_EVENTS"))
-            if "NVTXT_EVENTS" not in after_tables or expected != Counter(
-                annotated.execute("SELECT start,end,text FROM NVTXT_EVENTS")
-            ):
-                raise ValueError(
-                    "Derived NVTXT labels/timestamps differ or previous annotations changed"
-                )
+            continue
+        if table not in tables or table not in after_tables:
+            raise ValueError(f"Measurement table changed: {table}")
+        fields = [row[1] for row in raw.execute(f'PRAGMA table_info("{table}")')]
+        if fields != [
+            row[1] for row in annotated.execute(f'PRAGMA table_info("{table}")')
+        ]:
+            raise ValueError(f"Measurement schema changed: {table}")
+        before = fingerprint(raw, table, fields)
+        if before != fingerprint(annotated, table, fields):
+            raise ValueError(f"Original measurement rows changed: {table}")
+        measurements[table] = before
+    expected = _nvtxt_ranges(nvtxt)
+    if "NVTXT_EVENTS" in tables:
+        expected.update(
+            map(tuple, raw.execute("SELECT start,end,text FROM NVTXT_EVENTS"))
+        )
+    if "NVTXT_EVENTS" not in after_tables or expected != Counter(
+        map(tuple, annotated.execute("SELECT start,end,text FROM NVTXT_EVENTS"))
+    ):
+        raise ValueError(
+            "Derived NVTXT labels/timestamps differ or previous annotations changed"
+        )
     return {
         "validator_passed": True,
         "original_measurements_preserved": measurements,
@@ -676,7 +637,7 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--metrics", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--import-nvtxt", type=Path, required=True)
+    parser.add_argument("--import-nvtxt", dest="importer", type=Path, required=True)
     parser.add_argument(
         "--target-id", required=True, help="Actual Hw:Vm ID from report info"
     )
@@ -686,16 +647,7 @@ def main():
         type=Path,
         help="Reuse original SQLite export verified against metrics report/database SHA256",
     )
-    args = parser.parse_args()
-    result = annotate_report(
-        report=args.report,
-        metrics=args.metrics,
-        output=args.output,
-        importer=args.import_nvtxt,
-        target_id=args.target_id,
-        nsys=args.nsys,
-        source_database=args.source_database,
-    )
+    result = annotate_report(**vars(parser.parse_args()))
     print(json.dumps(result))
 
 
