@@ -2876,5 +2876,157 @@ TEST(IndependentPoolTest, RetractedHostShortfallBreaksMutualSharingTieWithoutDea
     EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 5);
 }
 
+TEST(IndependentPoolTest, MixedModeDecodeProgressesWhenNewPromptsSealedByRetractedRequest) {
+    SchedulerConfig config;
+    config.role = Role::kFused;
+    config.enable_mixed_prefill_decode = true;
+    config.state_checkpoint_in_forward = true;
+    config.prefix_granularity = 4;
+    // Exact boundary allowed by Validate(): max_scheduled_tokens == checkpoint_granularity,
+    // so reserving MinPrefillChunkTokens(8) for a sealed Submitted prompt leaves < decode_input_tokens(2)
+    // and would starve all resident decodes into a permanent deadlock.
+    config.max_scheduled_tokens = 8;
+    config.decode_input_tokens = 2;
+    config.max_batch_size = 4;
+    config.max_resident_requests = 4;
+    config.device_allocator.total_pages = 33;
+    config.disable_l2_cache = true;
+    config.disable_prefix_cache = false;
+    config.debug_force_retraction_interval = 3;
+    config.debug_force_retraction_max_per_request = 1;
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "full_attention",
+        .block_granularity = 4,
+        .total_pages = 6,  // 5 usable Host pages: r1 pins 2, r2 takes 3 (incl. copy-in) -> 0 free
+        .attn_kind = AttnKind::kFull,
+        .l1_mapped_host_pool = true,
+    });
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "linear_attention_0",
+        .block_granularity = 0,
+        .total_pages = 33,
+        .cache_blocks_per_lcm_block = 1,
+        .attn_kind = AttnKind::kState,
+        .checkpoint_granularity = 8,
+    });
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "gpu_kv",
+        .block_granularity = 4,
+        .total_pages = 32 * 4 + 1,
+        .cache_blocks_per_lcm_block = 4,
+        .attn_kind = AttnKind::kFull,
+    });
+    SetTestSnapshotPool(config);
+    config.snapshot_allocator.total_pages = 16;
+    config = WithHostPackingFromDevice(config);
+    Scheduler scheduler{config};
+    const Scheduler::PlanOptions mixed_options{.allow_prefill = true, .apply_prefill_watermark = false};
+
+    const auto find_store = [](const ExecutionPlan& p) -> const SnapshotStoreBatch* {
+        for (const auto& op : p.Operations()) {
+            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                if (const auto* batch = std::get_if<SnapshotStoreBatch>(cache_op)) {
+                    return batch;
+                }
+            }
+        }
+        return nullptr;
+    };
+    const auto find_restore = [](const ExecutionPlan& p) -> const SnapshotRestoreBatch* {
+        for (const auto& op : p.Operations()) {
+            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                if (const auto* batch = std::get_if<SnapshotRestoreBatch>(cache_op)) {
+                    return batch;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    // 1. Run r1 (5 tokens -> 2 Host pages) to Decoding, then force-retract at plan 3 (pins 2 Host pages in place).
+    std::vector<std::uint32_t> pending_stores;
+    scheduler.SubmitRequests({RequestSpec{.request_id = "r1", .tokens = {1, 2, 3, 4, 5}, .max_new_tokens = 0}});
+    {
+        const auto plan = scheduler.NextExecutionPlan(mixed_options);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r1", .tokens = {200}}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(mixed_options);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r1", .tokens = {201}}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(mixed_options);
+        const auto* store = find_store(plan);
+        ASSERT_NE(store, nullptr);
+        ASSERT_EQ(store->request_ids, std::vector<std::string>{"r1"});
+        pending_stores.insert(pending_stores.end(), store->op_ids.begin(), store->op_ids.end());
+    }
+
+    // 2. While r1's snapshot store is still in flight, admit r2 (distinct 5 tokens -> fills remaining 3 Host pages),
+    // then land r1's store and submit a waiting prompt r_wait.
+    scheduler.SubmitRequests({RequestSpec{.request_id = "r2", .tokens = {11, 12, 13, 14, 15}, .max_new_tokens = 0}});
+    {
+        const auto plan = scheduler.NextExecutionPlan(mixed_options);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r2"});
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r2", .tokens = {300}}));
+    }
+    for (std::uint32_t op_id : pending_stores) {
+        scheduler.Advance(ExecutionEvent{}.With(cache::SnapshotDone{.op_id = op_id}));
+    }
+    ASSERT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
+    scheduler.SubmitRequests({RequestSpec{.request_id = "r_wait", .tokens = {21, 22, 23, 24, 25}, .max_new_tokens = 0}});
+
+    // 3. r1's restore fails (host_avail == 0) and seals new_prompts_sealed, while r_wait is Submitted.
+    // Mixed mode must NOT reserve MinPrefillChunkTokens for sealed r_wait: r2 must decode immediately.
+    {
+        const auto plan = scheduler.NextExecutionPlan(mixed_options);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr) << "Resident decode r2 must not be starved by sealed Submitted prompt r_wait";
+        EXPECT_EQ(batch->request_ids, std::vector<std::string>{"r2"});
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r2", .tokens = {301}}));
+        scheduler.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "r2"}));
+    }
+
+    // 4. After r2 finishes, r1 restores; both r1 and r_wait then run and drain cleanly with zero leaks.
+    {
+        const auto plan = scheduler.NextExecutionPlan(mixed_options);
+        const auto* restore = find_restore(plan);
+        ASSERT_NE(restore, nullptr);
+        ASSERT_EQ(restore->request_ids, std::vector<std::string>{"r1"});
+        for (std::uint32_t op_id : restore->op_ids) {
+            scheduler.Advance(ExecutionEvent{}.With(cache::RestoreDone{.op_id = op_id}));
+        }
+    }
+    bool r1_finished = false;
+    bool r_wait_finished = false;
+    for (int step = 0; step < 8 && !(r1_finished && r_wait_finished); ++step) {
+        const auto plan = scheduler.NextExecutionPlan(mixed_options);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        ExecutionEvent ev;
+        for (const std::string& rid : batch->request_ids) {
+            if (rid == "r1") {
+                ev.With(forward::ExtendResult{.request_id = "r1", .tokens = {202}})
+                    .With(forward::Finish{.request_id = "r1"});
+                r1_finished = true;
+            } else if (rid == "r_wait") {
+                ev.With(forward::ExtendResult{.request_id = "r_wait", .tokens = {400}})
+                    .With(forward::Finish{.request_id = "r_wait"});
+                r_wait_finished = true;
+            }
+        }
+        scheduler.Advance(std::move(ev));
+    }
+    EXPECT_TRUE(r1_finished);
+    EXPECT_TRUE(r_wait_finished);
+    (void)scheduler.NextExecutionPlan(mixed_options);
+    EXPECT_TRUE(scheduler.ClearCache());
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 5);
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

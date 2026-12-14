@@ -2660,11 +2660,16 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     }
     if (config_.enable_mixed_prefill_decode) {
         // The decode batch's prefill reserve exists to protect a prefill that
-        // may ride beside it; with the delay gate closed no prefill can, so
-        // the decodes take the whole budget.
+        // may ride beside it; when the delay gate is closed, or when a failed
+        // readmission sealed newcomers (or no request slot is free) and no
+        // chunked prefill is in progress, no prefill can run so decodes take
+        // the whole budget instead of starving behind a sealed prompt.
+        const bool newcomers_can_run = !new_prompts_sealed && req_pool_allocator_.AvailableSlots() > 0;
         const bool has_local_prefill =
-            !interval_owes_decodes && std::ranges::any_of(candidates, [this, &build](const Request* request) {
-                return request->IsAnyOf<fsm::Prefilling, fsm::Submitted>() && prefillAllowed(*request, build);
+            !interval_owes_decodes &&
+            std::ranges::any_of(candidates, [this, &build, newcomers_can_run](const Request* request) {
+                return (request->Is<fsm::Prefilling>() || (newcomers_can_run && request->Is<fsm::Submitted>())) &&
+                       prefillAllowed(*request, build);
             });
         build.pending_prefill_reserve = has_local_prefill ? MinPrefillChunkTokens(coordinator_) : 0;
         scheduleDecodeBatch(feedback, build, candidates);
