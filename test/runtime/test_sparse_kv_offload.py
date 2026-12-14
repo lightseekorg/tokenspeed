@@ -792,3 +792,53 @@ def test_offload_adapter_same_layer_prefetch_skips_redundant_seed_and_exposes_re
         host[selection[history_mask].cpu().long()],
     )
     assert torch.equal(hot_reads[selection < 0], selection[selection < 0])
+
+
+def test_reset_requests_has_no_host_sync():
+    names = ("layer.0.latent_kv", "layer.1.latent_kv")
+    hosts = {
+        name: torch.arange(256 * 16, dtype=torch.int16).view(256, 1, 16).pin_memory()
+        for name in names
+    }
+    config = KVOffloadConfig(
+        field_ids=names,
+        hot_tokens=16,
+        reserved_tokens=4,
+        request_slots=4,
+        topk=8,
+        queries=1,
+        host_budget_bytes=1 << 20,
+        overlap=False,
+        cyclic_tokens=0,
+        selection_consumers=(),
+        device_rows=128,
+    )
+    cache = make_offload(
+        SimpleNamespace(device="cuda", field=hosts.__getitem__), config
+    )
+    stream = torch.cuda.current_stream()
+    for state in cache.fields.values():
+        state.keys.fill_(77)
+        state.seeded.fill_(1)
+        state.lru_slots.fill_(0)
+    rids_i32 = torch.tensor([1], dtype=torch.int32, device="cuda")
+    rids_i64 = torch.tensor([3], dtype=torch.int64, device="cuda")
+    empty = torch.empty(0, dtype=torch.int64, device="cuda")
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        cache.reset_requests(rids_i32, stream=stream)
+        cache.reset_requests(rids_i64, stream=stream)
+        cache.reset_requests(empty, stream=stream)
+    finally:
+        torch.cuda.set_sync_debug_mode(0)
+    torch.cuda.synchronize()
+    for state in cache.fields.values():
+        keys = state.keys.view(config.request_slots, -1)
+        lru = state.lru_slots.view(config.request_slots, config.hot_tokens)
+        assert keys[1].eq(-1).all() and keys[3].eq(-1).all()
+        assert keys[2].eq(77).all()
+        assert state.seeded[1].item() == 0 and state.seeded[3].item() == 0
+        assert state.seeded[2].item() == 1
+        assert lru[1].cpu().tolist() == list(range(config.hot_tokens))
+        assert lru[3].cpu().tolist() == list(range(config.hot_tokens))
