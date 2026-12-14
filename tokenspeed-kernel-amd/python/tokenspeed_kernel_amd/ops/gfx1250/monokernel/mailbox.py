@@ -49,8 +49,10 @@ goes on, with that poll's payloads undefined. Every poll checks the word at
 its clock checks and gives up as soon as it is set, so a broken test or bench
 ends its launch instead of hanging the GPU.
 
-Not ported yet: peer regions (plans of ``world`` > 1), flags with untagged
-words, throttled polls (``pre_poll``) and stuck-poll records.
+Bulk values go as untagged words under one flag (``store_words``,
+``raise_flag``, ``poll_flags``, ``load_words``). Not ported yet: peer
+regions (plans of ``world`` > 1), throttled polls (``pre_poll``) and
+stuck-poll records.
 """
 
 from __future__ import annotations
@@ -93,6 +95,20 @@ def put(scratch, offsets, payload, tag, mask=None):
         mask: Optional lanes to publish.
     """
     _put(scratch + offsets, payload, tag, mask)
+
+
+@gluon.jit
+def _wait_stores():
+    """Wait until this wave's global stores are acknowledged (gfx12 counts
+    stores apart from loads: ``s_wait_storecnt``)."""
+    gl.inline_asm_elementwise(
+        asm="s_wait_storecnt 0x0",
+        constraints="=v,0",
+        args=[gl.arange(0, 32, gl.BlockedLayout([1], [32], [gl.num_warps()], [0]))],
+        dtype=gl.int32,
+        is_pure=False,
+        pack=1,
+    )
 
 
 @gluon.jit
@@ -255,6 +271,66 @@ class Mailbox:
     def put(self, region: gl.constexpr, index, payload, mask=None):
         """Publish ``payload`` at ``index`` of ``region``."""
         _put(self.scratch + self._base(region) + index, payload, self.tag, mask)
+
+    @gluon.jit
+    def _words(self, region: gl.constexpr):
+        """``int32`` base pointer of ``region``'s 32-bit words (a region of
+        ``n`` pairs holds ``2 n`` words)."""
+        return (self.scratch + self._base(region)).to(
+            gl.pointer_type(gl.int32), bitcast=True
+        )
+
+    @gluon.jit
+    def store_words(self, region: gl.constexpr, index, values, mask=None):
+        """Store 32-bit ``values`` at word ``index`` of ``region`` without
+        tags, for a producer that writes many values and one flag
+        (:meth:`raise_flag`) instead of a tagged pair each. The stores write
+        through to memory, so a consumer on another XCD reads them past its
+        L2 after it sees the flag (:meth:`load_words`). Row ``r``'s copy
+        starts at word ``2 * row_offset(r)``."""
+        gl.amd.cdna5.buffer_store(
+            values.to(gl.int32, bitcast=True),
+            self._words(region),
+            index,
+            mask=mask,
+            cache=".wt",
+        )
+
+    @gluon.jit
+    def raise_flag(self, region: gl.constexpr, index):
+        """Publish the CTA's earlier :meth:`store_words` with the flag pair
+        ``index`` of ``region``: every wave waits for its stores to land,
+        the CTA meets at a barrier, then one thread puts the pair."""
+        _wait_stores()
+        gl.barrier()
+        lanes = gl.arange(0, 32 * gl.num_warps(), trace.lane_layout(gl.num_warps()))
+        _put(
+            self.scratch + self._base(region) + index + lanes * 0,
+            gl.full(lanes.shape, 1, gl.int32, lanes.type.layout),
+            self.tag,
+            lanes == 0,
+        )
+
+    @gluon.jit
+    def poll_flags(self, region: gl.constexpr, indices):
+        """Wait for the flag pairs at ``indices`` of ``region`` (any layout),
+        then meet at a barrier, so no :meth:`load_words` issues before every
+        wave saw them."""
+        _poll(self.scratch + self._base(region) + indices, self.tag, self.fail, self.plan)
+        gl.barrier()
+
+    @gluon.jit
+    def load_words(self, region: gl.constexpr, index, mask=None):
+        """Load the 32-bit words at ``index`` of ``region`` (int32) that a
+        producer published with :meth:`raise_flag`, past the caches. Call it
+        after :meth:`poll_flags`."""
+        if mask is None:
+            words = gl.amd.cdna5.buffer_load(self._words(region), index, cache=".cg")
+        else:
+            words = gl.amd.cdna5.buffer_load(
+                self._words(region), index, mask=mask, other=0, cache=".cg"
+            )
+        return words
 
     @gluon.jit
     def poll(self, region: gl.constexpr, index):

@@ -183,3 +183,51 @@ def test_a_set_fail_word_stops_every_poll_at_its_next_check():
     failed, seconds = _stuck(1, 24)
     assert failed == 1
     assert seconds < 1.0
+
+
+_WORDS_PLAN = Plan(
+    grid=256,
+    stages=(Stage("produce", 64, 192, writes=("words", "flags")), Stage("consume", 128, 0, reads=("words", "flags"))),
+    regions=(("words", 64 * 256), ("flags", 64)),
+    rows=1,
+    chain=1,
+).key
+
+
+@gluon.jit
+def _words_kernel(scratch, step_ptr, bad, fail, PLAN: gl.constexpr):
+    # 64 producers (CTAs 192-255) each store 512 words under one flag; 128
+    # consumers (CTAs 0-127, other XCDs included) poll every flag and check
+    # every word.
+    box = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 5), PLAN, None, fail)
+    PER: gl.constexpr = 512
+    layout: gl.constexpr = gl.BlockedLayout([PER // (32 * gl.num_warps())], [32], [gl.num_warps()], [0])
+    task, active = schedule.stage_task(PLAN, "produce")
+    if active:
+        i = gl.arange(0, PER, layout)
+        box.store_words("words", task * PER + i, task * 100003 + i + box.tag)
+        box.raise_flag("flags", task)
+    task, active = schedule.stage_task(PLAN, "consume")
+    if active:
+        flags = gl.arange(0, 64, gl.BlockedLayout([1], [32], [gl.num_warps()], [0]))
+        box.poll_flags("flags", flags)
+        j = gl.arange(0, 64 * PER, gl.BlockedLayout([64 * PER // (32 * gl.num_warps())], [32], [gl.num_warps()], [0]))
+        got = box.load_words("words", j)
+        expect = (j // PER) * 100003 + j % PER + box.tag
+        gl.store(bad + task, gl.sum((got != expect).to(gl.int32), axis=0))
+
+
+def test_words_under_a_flag_reach_consumers_on_every_xcd():
+    pairs = Plan(grid=256, stages=(), regions=(("words", 64 * 256), ("flags", 64)), rows=1, chain=1).scratch_pairs
+    scratch = torch.zeros(pairs, dtype=torch.int64, device="cuda")
+    step = torch.zeros(1, dtype=torch.int32, device="cuda")
+    fail = torch.zeros(1, dtype=torch.int32, device="cuda")
+    bad = torch.full((128,), -1, dtype=torch.int32, device="cuda")
+    # Several steps reuse the buffer: each must see only its own words.
+    for value in (1, 2, 3):
+        step.fill_(value)
+        bad.fill_(-1)
+        _words_kernel[(256,)](scratch, step, bad, fail, _WORDS_PLAN, num_warps=8)
+        torch.cuda.synchronize()
+        assert fail.item() == 0
+        assert bad.tolist() == [0] * 128
