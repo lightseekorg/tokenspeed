@@ -2620,7 +2620,7 @@ class Eagle3DeepseekV2ForCausalLM(DeepseekV3ForCausalLM):
         self.load_lm_head_from_target = False
         self._embed_loaded_from_checkpoint = False
         if self.config.tie_word_embeddings:
-            if self.mapping.attn.has_dp and self.mapping.lm_head.has_tp:
+            if self.mapping.lm_head.has_tp:
                 raise ValueError(
                     "--lm-head-tp-size > 1 vocab-shards the LM head, but this "
                     "draft ties it to its replicated embedding (tie_word_embeddings)"

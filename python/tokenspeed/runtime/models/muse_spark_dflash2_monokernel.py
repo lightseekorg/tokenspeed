@@ -122,7 +122,7 @@ KERNEL_DFLASH = {
 }
 RMS_NORM_EPS = 1e-5
 
-NOT_TP8 = "attention and the dense layers are not one TP8 group"
+NOT_TP8 = "attention, the dense layers and the LM head must share one TP8 group"
 OTHER_SHAPES = "draft dimensions other than the kernel's"
 OTHER_ATTENTION = (
     "an attention other than the kernel's (non-causal GQA, NeoX RoPE, "
@@ -175,10 +175,12 @@ def model_reasons(model: torch.nn.Module) -> list[str]:
         return [MLA_DRAFT]
     config, mapping = model.config, model.mapping
     reasons = []
+    # The packed head uses the attention rank to compute its vocabulary offset.
     if not (
         mapping.attn.tp_size == WORLD
         and mapping.dense.tp_size == WORLD
         and mapping.attn.tp_group == mapping.dense.tp_group
+        and mapping.lm_head.tp_group == mapping.attn.tp_group
         and mapping.pp_size == 1
     ):
         reasons.append(NOT_TP8)

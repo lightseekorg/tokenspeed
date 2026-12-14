@@ -11,6 +11,7 @@ import sys
 
 import pytest
 import torch
+from transformers import DeepseekV3Config
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(
@@ -20,7 +21,19 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.models import deepseek_v3 as dsv3
+from tokenspeed.runtime.utils.env import global_server_args_dict
+
+
+def test_tied_mla_draft_requires_a_replicated_head(monkeypatch):
+    config = DeepseekV3Config(
+        num_hidden_layers=1, num_attention_heads=4, tie_word_embeddings=True
+    )
+    mapping = Mapping(rank=0, world_size=4, attn_tp_size=4, lm_head_tp_size=2)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    with torch.device("meta"), pytest.raises(ValueError, match="replicated embedding"):
+        dsv3.Eagle3DeepseekV2ForCausalLM(config, mapping)
 
 
 class TestDraftRopeScalingTest:

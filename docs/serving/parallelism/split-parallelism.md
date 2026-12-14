@@ -151,9 +151,19 @@ synchronizes across the eight attention ranks. Use 1 for a full head on
 each rank. The head width must divide the stage size and is independent of
 MoE EP.
 
-Tied heads use the embedding's attention TP group. Query context parallelism
-gathers sharded rows over that same group, and `--dp-sampling` partitions
-the batch over it. These cases require the full attention TP width.
+With `--sampling-backend sonic`, a narrower LM head disables shard-local
+top-k sampling. Each LM head group gathers full vocabulary logits before
+sampling, which can increase communication.
+
+Tied heads follow the embedding layout. A Llama EAGLE3 draft with tied
+embeddings uses the attention TP group, while a DeepSeek EAGLE3 draft with
+tied embeddings requires LM head TP 1 because its embedding is replicated.
+The Muse Spark DFlash2 draft with `--decode-monokernel` requires the LM head
+to share the attention TP8 group.
+
+Query context parallelism gathers sharded rows over the attention TP group,
+and `--dp-sampling` partitions the batch over it. Both require the full
+attention TP width.
 The V4.1 DSpark Markov walk scores local rows, so its head group must
 stay within one attention replica.
 

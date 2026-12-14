@@ -366,7 +366,8 @@ def test_shards_need_tp_and_whole_row_readers_off() -> None:
     assert sharded.supports_vocab_shard(torch.bfloat16, SHARD, RANKS)
     assert sharded.supports_vocab_shard(torch.float32, SHARD, RANKS)
     assert not sharded.supports_vocab_shard(torch.float16, SHARD, RANKS)
-    assert not sharded.supports_vocab_shard(torch.bfloat16, SHARD, 2)
+    # A two-way LM head still covers the vocabulary, but sampling uses four ranks.
+    assert not sharded.supports_vocab_shard(torch.bfloat16, VOCAB // 2, 2)
     for overrides in (
         dict(tp_group=None),
         dict(enable_output_logprobs=True),

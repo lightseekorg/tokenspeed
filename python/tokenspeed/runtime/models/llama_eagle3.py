@@ -59,6 +59,7 @@ from tokenspeed.runtime.models.base import (
     BaseDecoderLayer,
     BaseTransformerModel,
 )
+from tokenspeed.runtime.models.base.causal_lm import tied_lm_head_logits_processor
 from tokenspeed.runtime.models.llama import LlamaAttention as BaseLlamaAttention
 from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
 
@@ -597,12 +598,10 @@ class LlamaForCausalLMEagle3(BaseCausalLM):
 
         self.load_lm_head_from_target = False
         if self.config.tie_word_embeddings:
-            if mapping.attn.has_dp and mapping.lm_head.has_tp:
-                raise ValueError(
-                    "--lm-head-tp-size > 1 vocab-shards the LM head, but this "
-                    "draft ties it to its replicated embedding (tie_word_embeddings)"
-                )
             self.lm_head = self.model.embed_tokens
+            self.logits_processor = tied_lm_head_logits_processor(
+                LogitsProcessor, config, mapping, do_argmax=True
+            )
         else:
             if getattr(config, "draft_vocab_size", None) is None:
                 self.load_lm_head_from_target = True
@@ -618,17 +617,16 @@ class LlamaForCausalLMEagle3(BaseCausalLM):
                 tp_group=mapping.lm_head.tp_group,
                 prefix=add_prefix("lm_head", prefix),
             )
-
-        self.logits_processor = LogitsProcessor(
-            config,
-            skip_all_gather=self.mapping.attn.has_dp,
-            do_argmax=True,
-            tp_rank=self.mapping.lm_head.tp_rank,
-            tp_size=self.mapping.lm_head.tp_size,
-            tp_group=self.mapping.lm_head.tp_group,
-            attn_tp_size=self.mapping.attn.tp_size,
-            dp_lm_head_tp=self.mapping.attn.has_dp and self.mapping.lm_head.has_tp,
-        )
+            self.logits_processor = LogitsProcessor(
+                config,
+                skip_all_gather=mapping.attn.has_dp,
+                do_argmax=True,
+                tp_rank=mapping.lm_head.tp_rank,
+                tp_size=mapping.lm_head.tp_size,
+                tp_group=mapping.lm_head.tp_group,
+                attn_tp_size=mapping.attn.tp_size,
+                dp_lm_head_tp=mapping.attn.has_dp and mapping.lm_head.has_tp,
+            )
         self.capture_aux_hidden_states = True
         self.hot_token_id = None
 
@@ -719,6 +717,12 @@ class LlamaForCausalLMEagle3(BaseCausalLM):
         ):
             return
         if embed.shape != self.model.embed_tokens.weight.shape:
+            # Replacing the embedding would leave the tied head on the old shard.
+            if self.config.tie_word_embeddings:
+                raise ValueError(
+                    "Cannot share a target embedding with a different layout "
+                    "when the EAGLE3 draft has a tied LM head"
+                )
             # Target embedding layout differs (e.g. replicated instead of
             # vocab-parallel); rebuild the draft embedding to match it.
             with torch.device("meta"):

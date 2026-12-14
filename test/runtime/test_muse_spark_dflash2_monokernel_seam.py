@@ -138,11 +138,12 @@ def _config(**overrides) -> PretrainedConfig:
     return PretrainedConfig(**config)
 
 
-def _mapping(tp: int) -> Mapping:
+def _mapping(tp: int, lm_head_tp_size: int | None = None) -> Mapping:
     return Mapping(
         rank=0,
         world_size=tp,
         attn_tp_size=tp,
+        lm_head_tp_size=lm_head_tp_size,
         attn_dp_size=1,
         dense_tp_size=tp,
         dense_dp_size=1,
@@ -161,12 +162,14 @@ def _mapping(tp: int) -> Mapping:
     )
 
 
-def _draft(config: PretrainedConfig, tp: int = 8) -> DFlash2DraftModel:
+def _draft(
+    config: PretrainedConfig, tp: int = 8, *, lm_head_tp_size: int | None = None
+) -> DFlash2DraftModel:
     previous = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
     try:
         with torch.device("meta"):
-            return DFlash2DraftModel(config, _mapping(tp))
+            return DFlash2DraftModel(config, _mapping(tp, lm_head_tp_size))
     finally:
         torch.set_default_dtype(previous)
 
@@ -177,6 +180,13 @@ def test_muse_spark_opens_draft_at_tp8_has_monokernels() -> None:
 
 def test_a_tp4_draft_has_no_layer_monokernels() -> None:
     assert model_reasons(_draft(_config(), tp=4)) == [NOT_TP8]
+
+
+@pytest.mark.parametrize("width", [1, 2, 4])
+def test_tp8_draft_monokernel_rejects_a_narrower_head(width: int) -> None:
+    draft = _draft(_config(decode_monokernel=True), lm_head_tp_size=width)
+    with pytest.raises(ValueError, match="LM head"):
+        draft.load_weights(iter(()))
 
 
 def test_decode_monokernel_refuses_a_draft_it_cannot_pack() -> None:
@@ -230,8 +240,9 @@ def test_an_mla_draft_under_decode_monokernel_fails_at_packing() -> None:
         draft.load_weights(_mla_checkpoint(draft))
 
 
-def test_without_decode_monokernel_the_same_draft_loads() -> None:
-    draft = _draft(_config(), tp=4)
+@pytest.mark.parametrize("tp", [4, 8])
+def test_without_decode_monokernel_the_same_draft_loads(tp: int) -> None:
+    draft = _draft(_config(), tp=tp, lm_head_tp_size=4)
     draft.load_weights(iter(()))
     assert draft.monokernel_state is None
 

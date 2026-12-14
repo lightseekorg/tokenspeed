@@ -67,9 +67,13 @@ def _tp1_mapping() -> Mapping:
 
 
 def _build_model(
-    monkeypatch: pytest.MonkeyPatch, config: LlamaConfig
+    monkeypatch: pytest.MonkeyPatch,
+    config: LlamaConfig,
+    *,
+    mapping: Mapping | None = None,
 ) -> LlamaForCausalLMEagle3:
-    mapping = _tp1_mapping()
+    if mapping is None:
+        mapping = _tp1_mapping()
     monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
     monkeypatch.setitem(global_server_args_dict, "max_model_len", 256)
     monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
@@ -109,6 +113,32 @@ def _torchspec_checkpoint_weights() -> list[tuple[str, torch.Tensor]]:
         ("lm_head.weight", meta(_VOCAB, _HIDDEN)),
         ("norm.weight", meta(_HIDDEN)),
     ]
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_tied_draft_rejects_a_narrower_head(monkeypatch, width):
+    mapping = Mapping(rank=0, world_size=4, attn_tp_size=4, lm_head_tp_size=width)
+    config = _draft_config(tie_word_embeddings=True)
+    with pytest.raises(ValueError, match="tied LM head"):
+        _build_model(monkeypatch, config, mapping=mapping)
+
+
+def test_tied_draft_gathers_the_embedding_shards_under_attention_dp(monkeypatch):
+    mapping = Mapping(rank=2, world_size=4, attn_tp_size=2, attn_dp_size=2)
+    config = _draft_config(tie_word_embeddings=True)
+    draft = _build_model(monkeypatch, config, mapping=mapping)
+    assert draft.logits_processor.tp_group == (2, 3)
+    assert not draft.logits_processor.skip_all_gather
+
+
+def test_tied_draft_cannot_replace_a_shard_with_a_full_embedding(monkeypatch):
+    mapping = Mapping(rank=0, world_size=2, attn_tp_size=2)
+    draft = _build_model(
+        monkeypatch, _draft_config(tie_word_embeddings=True), mapping=mapping
+    )
+    embed = torch.nn.Parameter(torch.empty(_VOCAB, _HIDDEN, device="meta"))
+    with pytest.raises(ValueError, match="tied LM head"):
+        draft.set_embed_and_head(embed, None)
 
 
 def test_eagle3_default_config_has_no_fc_norm(
