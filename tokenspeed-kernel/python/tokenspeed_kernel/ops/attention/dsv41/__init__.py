@@ -134,6 +134,8 @@ __all__ = [
     "rope_weights_inplace",
     "rope_pad_query",
     "rope_pad_query_swa_scatter",
+    "rmsnorm_quantize_fp8_group32_swa_scatter",
+    "has_rmsnorm_quantize_fp8_group32_swa_scatter",
     "rope_quantize_fp8_grouped",
     "verify_layout",
     "select_verify_budget",
@@ -856,12 +858,19 @@ def selected_attention_rope(
     schedule: object | None,
     positions: torch.Tensor,
     cos_sin_cache: torch.Tensor,
+    query_cos_sin: torch.Tensor | None,
 ) -> torch.Tensor:
     """Paged decode ``selected_attention`` followed by ``rope_inplace`` on its output.
 
     Arguments follow ``selected_attention`` (paged inputs, query_chunk_size 256)
     and ``rope_inplace``. A kernel that rotates the output in its epilogue is
     used when one is registered; otherwise the two ops run back to back.
+
+    With ``query_cos_sin`` (an FP32 [positions, 64] table), q's RoPE tail is
+    not yet rotated and is rotated with that table before the attention, as
+    ``rope_pad_query`` would. A kernel may rotate it in its prologue and leave
+    q unchanged; otherwise q's tail is rotated in place. With None, q is
+    already rotated.
     """
     try:
         kernel = select_kernel(
@@ -875,6 +884,8 @@ def selected_attention_rope(
             override=None,
         )
     except NoKernelFoundError:
+        if query_cos_sin is not None:
+            rope_inplace(q, positions, query_cos_sin, None)
         out = selected_attention(
             q,
             swa_cache,
@@ -906,6 +917,7 @@ def selected_attention_rope(
         schedule,
         positions,
         cos_sin_cache,
+        query_cos_sin,
     )
 
 
@@ -1271,16 +1283,15 @@ def index_topk(
         override=None,
     )
     spec = KernelRegistry.get().get_by_name(kernel.name)
-    if packed and (
-        spec is None or True not in spec.traits.get("supports_prepared_index_query", ())
-    ):
+    heads = query_values.shape[1]
+    if packed and not _accepts_heads(kernel, "prepared_index_query_heads", heads):
         raise ValueError("Selected scorer cannot consume prepared index queries")
-    if isinstance(index_q, IndexQueryInput) and (
-        spec is None or True not in spec.traits.get("supports_index_query_input", ())
+    if isinstance(index_q, IndexQueryInput) and not _accepts_heads(
+        kernel, "index_query_input_heads", heads
     ):
-        # Kernels that take only post-RoPE Q get it applied here, so every
-        # supplied preprocessing input is still honored. Preserve projected Q
-        # for other query windows.
+        # Kernels that take only post-RoPE Q, or not at this head count, get it
+        # applied here, so every supplied preprocessing input is still honored.
+        # Preserve projected Q for other query windows.
         index_q, weights = index_query_rope_weights(
             query_values.clone(),
             weights,
@@ -1352,6 +1363,17 @@ def _validate_selection_slots(slots, tokens, topk, page_table):
         raise ValueError(
             "slots needs an integer [requests, pages] table, ratio >= 1, pages >= 0"
         )
+
+
+def _accepts_heads(kernel, key, heads):
+    """Whether the selected scorer's head-valued ``key`` trait lists ``heads``.
+
+    The traits are read after selection (an override skips trait checks), and
+    the local head count keys them because a scorer's fused query pack reads
+    fixed-width head planes whatever the global head count.
+    """
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    return spec is not None and heads in spec.traits.get(key, ())
 
 
 def _index_topk_traits(query_heads, query_is_cuda, index_cache, process_group):
@@ -1717,6 +1739,82 @@ def rope_pad_query_swa_scatter(
         norm_weight,
         norm_eps,
         heads_out,
+    )
+
+
+def has_rmsnorm_quantize_fp8_group32_swa_scatter(values: torch.Tensor) -> bool:
+    """Whether this device has a registered kernel for rmsnorm_quantize_fp8_group32_swa_scatter."""
+    if values.device.type == "cpu":
+        return False
+    try:
+        select_kernel(
+            "attention",
+            "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+            dense_format_signature(("values",), (values.dtype,)),
+            traits={},
+        )
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def rmsnorm_quantize_fp8_group32_swa_scatter(
+    values: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    scale_layout: str,
+    return_normalized: bool,
+    swa: torch.Tensor,
+    swa_positions: torch.Tensor,
+    swa_cos_sin_cache: torch.Tensor,
+    swa_cache: torch.Tensor,
+    slots: torch.Tensor,
+    cache_format: str,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    solution: str | None,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """``rmsnorm_quantize_fp8_group32`` of the decode tokens' q latent and
+    :func:`swa_rope_scatter` (without ``out``) of their SWA rows in one launch,
+    each bit for bit its op's portable Triton kernel.
+
+    Args:
+        values, weight, eps, scale_layout, return_normalized: As
+            ``rmsnorm_quantize_fp8_group32``'s ``x``, ``weight``, ``eps``,
+            ``scale_layout`` and ``return_normalized``.
+        swa, swa_positions, swa_cos_sin_cache, swa_cache, slots, cache_format,
+        norm_weight, norm_eps: As :func:`swa_rope_scatter`'s ``values``,
+            ``positions``, ``cos_sin_cache``, ``cache``, ``slots``,
+            ``cache_format``, ``norm_weight`` and ``norm_eps``; each SWA row
+            corresponds to a row of ``values``.
+        solution: Optional registered implementation restriction.
+
+    Returns:
+        A tuple (normalized, codes, scales) returned by
+        rmsnorm_quantize_fp8_group32, where normalized is the BF16 normalized
+        rows or None, codes the E4M3 codes and scales the group-32 scales.
+    """
+    kernel = select_kernel(
+        "attention",
+        "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+        dense_format_signature(("values",), (values.dtype,)),
+        traits={},
+        solution=solution,
+    )
+    return kernel(
+        values,
+        weight,
+        eps,
+        scale_layout,
+        return_normalized,
+        swa,
+        swa_positions,
+        swa_cos_sin_cache,
+        swa_cache,
+        slots,
+        cache_format,
+        norm_weight,
+        norm_eps,
     )
 
 
@@ -2526,11 +2624,15 @@ def _prefill_indices(
     )
 
 
-def selection_table(positions, requests, table, ratio):
+def selection_table(
+    positions, requests, table, ratio, *, active_only: bool | None = None
+):
     """Gather indexer page rows and visible lengths for logical queries [N].
 
     Returns int32 table[N,table_width] with null/invalid request entries -1,
     and int32 visible lengths[N]. ratio is raw tokens per global cache row.
+    When active_only is True, only page columns covering [0, visible_len) are
+    guaranteed to be populated.
     """
     if not positions.is_cuda and not (
         positions.device.type == "npu" and current_platform().is_ascend_950
@@ -2552,7 +2654,9 @@ def selection_table(positions, requests, table, ratio):
                 )
             )
         return out, ((positions + 1).clamp_min(0) // ratio).to(torch.int32)
-    return _kernel("selection_table", positions)(positions, requests, table, ratio)
+    return _kernel("selection_table", positions)(
+        positions, requests, table, ratio, active_only=active_only
+    )
 
 
 def prefill_addresses(
@@ -2996,12 +3100,13 @@ def prepare_index_query(
             rows when this count is supplied.
 
     Returns:
-        (PreparedIndexQuery, scaled_weights) if the selected native MXFP4 scorer
-        accepts packed queries. A candidate consumer with supported sparse
-        page geometry gets BF16 weights. Full scoring uses the dtype selected
-        by TOKENSPEED_DSV41_MQA_REDUCE_DTYPE (FP32 by default). The fallback
-        rotates query.values in place and returns (rotated_query, scaled_weights)
-        with BF16 weights.
+        (PreparedIndexQuery, scaled_weights) if the selected MXFP4 scorer
+        accepts packed queries. For the native scorer, a candidate consumer
+        with supported sparse page geometry gets BF16 weights and Full scoring
+        uses the dtype selected by TOKENSPEED_DSV41_MQA_REDUCE_DTYPE (FP32 by
+        default); other scorers (AMD Gluon) take 32-head queries with FP32
+        weights. The fallback rotates query.values in place and returns
+        (rotated_query, scaled_weights) with BF16 weights.
     """
     args = (
         query.values,
@@ -3013,30 +3118,36 @@ def prepare_index_query(
     traits = _index_topk_traits(
         query.values.shape[1], index_cache.is_cuda, index_cache, None
     )
-    if traits["native_indexer"] and traits["index_k_format"] == "mxfp4":
-        kernel = select_kernel(
-            "attention",
-            "dsv41_index_topk",
-            dense_format_signature(("x",), (torch.bfloat16,)),
-            features=None,
-            platform=None,
-            traits=traits,
-            solution=None,
-            override=None,
-        )
-        spec = KernelRegistry.get().get_by_name(kernel.name)
-        if spec is not None and True in spec.traits.get(
-            "supports_prepared_index_query", ()
+    if traits["index_k_format"] == "mxfp4":
+        try:
+            kernel = select_kernel(
+                "attention",
+                "dsv41_index_topk",
+                dense_format_signature(("x",), (torch.bfloat16,)),
+                features=None,
+                platform=None,
+                traits=traits,
+                solution=None,
+                override=None,
+            )
+        except NoKernelFoundError:
+            kernel = None
+        # The scorer lists the local head counts its packed planes hold.
+        if kernel is not None and _accepts_heads(
+            kernel, "prepared_index_query_heads", query.values.shape[1]
         ):
-            from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import (
-                mqa_weights_dtype,
-                sparse_candidate_pages_supported,
-            )
+            # Portable-path scorers (AMD Gluon) fold FP32 head weights.
+            dtype = torch.float32
+            if traits["native_indexer"]:
+                from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import (
+                    mqa_weights_dtype,
+                    sparse_candidate_pages_supported,
+                )
 
-            dtype = mqa_weights_dtype(
-                sparse=candidate_consumer
-                and sparse_candidate_pages_supported(index_cache)
-            )
+                dtype = mqa_weights_dtype(
+                    sparse=candidate_consumer
+                    and sparse_candidate_pages_supported(index_cache)
+                )
             (data, scales), scaled = index_query_rope_quant(*args, dtype, num_live_rows)
             return PreparedIndexQuery(data, scales), scaled
     return index_query_rope_weights(*args)

@@ -51,6 +51,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_single,
     all_to_all_single,
     gather_owned_topk,
+    lends_exchange_input,
     supports_gather_owned_topk,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
@@ -171,6 +172,13 @@ def merge_index_candidates(
     if _exchanges_packed_records(offsets, scores):
         packed = pack_index_candidates(offsets, scores)
         if len(group) > 1:
+            if lends_exchange_input(packed.nbytes, group):
+                # A pull exchange gathers only the storage it lends, in one
+                # hop; the copy in costs less than the generic gather.
+                send = acquire_exchange_input(packed.nbytes, packed, group)
+                send = send.view(packed.dtype).view(packed.shape)
+                send.copy_(packed)
+                packed = send
             records = torch.empty(
                 (len(group), *packed.shape), dtype=packed.dtype, device=packed.device
             )
