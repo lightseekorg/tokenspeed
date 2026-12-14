@@ -167,6 +167,22 @@ def test_build_scores_the_cost_datas_last_interval_by_default() -> None:
         assert compact_w_table(table, 16).cap(16, cached, 16) == cap
 
 
+def test_build_costs_a_verify_past_the_widest_measured_width() -> None:
+    # Window 32 (graphs 4, 8, 16, 32): measure_run timed width 24 on the
+    # 32-row graph, which the full-window verify logged at w32 replays.
+    data = {16: _cost([{1: 15.0, 4: 15.0, 8: 21.0, 16: 23.0, 24: 33.0}])}
+    al = {**_AL, 24: 4.2, 32: 4.3}
+    accept = {16: {32: {"rounds": 100, "ms": 40.0, "requests": 1600, "al": al}}}
+    table, report = build_w_table(data, accept, verify_num=32, step=1024)
+    # Width 16: 4.0 / (40 - 10) ms beats 4.2 / 40 ms at 24 and 3.6 / 28 at 8.
+    assert table.rows == ((16, (16, 16)),)
+    assert report[16][0][24][1] == 40.0 and report[16][0][16][1] == 30.0
+    # Cost data up to a rung (16): the w32 verify's graph is not measured.
+    data = {16: _cost([{1: 15.0, 4: 15.0, 8: 21.0, 16: 23.0}])}
+    with pytest.raises(ValueError):
+        build_w_table(data, accept, verify_num=32, step=1024)
+
+
 def test_build_needs_a_well_measured_curve() -> None:
     data = {4: _cost([{1: 10.0, 8: 11.0}])}
     accept = {4: {8: {"rounds": 5, "ms": 20.0, "requests": 20, "al": _AL}}}

@@ -67,6 +67,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     BatchCost,
     load_cost_data,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
+    verify_graph_width,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
     WTable,
     run_dir_w_table,
@@ -171,7 +174,9 @@ def build_w_table(
     The curve is the widest well-measured verify's (``min_rounds``), with
     widths past it from wider verifies; a round at width ``W`` takes the
     logged time at ``W`` when well measured, else at the widest well-measured
-    width ``R``, plus ``cost(W, L) - cost(R, 0)``.
+    width ``R`` with a cost, plus ``cost(W, L) - cost(R, 0)``. A logged width
+    past the cost data's widest, whose verify replays that width's graph,
+    takes its cost.
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's
@@ -197,8 +202,23 @@ def build_w_table(
         al: dict[int, float] = {}
         for w in sorted(curves, key=lambda w: (w in measured, w)):
             al.update(logged[w]["al"])
-        ref = max(measured)
         base = _verify_ms(cost, 0)
+        # measure_run times a width on the narrowest verify graph holding it:
+        # a verify past its widest width replays that width's graph when no
+        # bucket lies between them, so it costs what that width measured.
+        top = max(base)
+        top_graph = verify_graph_width(bs, top, verify_num, full_only=False)
+
+        def cost_width(w: int) -> int:
+            return top if top < w <= top_graph else w
+
+        # The reference: the widest well-measured verify with a cost.
+        ref = max(
+            (w for w in measured if _interp(base, cost_width(w)) is not None),
+            default=None,
+        )
+        if ref is None:
+            continue
         # The verify graphs measure_run measured (width 1 verifies the root
         # alone, in the narrowest graph: no speculation).
         widths = [w for w in sorted(base) if 1 < w <= verify_num]
@@ -214,7 +234,7 @@ def build_w_table(
             for w in widths:
                 a = _interp(al, w)
                 from_w = w if w in measured else ref
-                v_w, v_from = _interp(at, w), _interp(base, from_w)
+                v_w, v_from = _interp(at, w), _interp(base, cost_width(from_w))
                 if a is None or v_w is None or v_from is None:
                     continue
                 ms = measured[from_w]["ms"] + v_w - v_from
