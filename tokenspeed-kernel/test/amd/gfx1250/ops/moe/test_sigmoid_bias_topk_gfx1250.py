@@ -388,3 +388,103 @@ def test_token_count_does_not_recompile() -> None:
     with assert_no_triton_compile(gluon_sigmoid_bias_topk_route_gfx1250):
         for tokens in (2, 4, 16, 17, 48, 64, 130, 255, 512, 1000):
             _route(logits[:tokens], bias, 8, scale=2.5)
+
+
+def _shared_down_case(rows: int, seed: int):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    logits = torch.randn((rows, 896), generator=generator, device="cuda") * 3.0
+    bias = torch.randn((896,), generator=generator, device="cuda") * 0.05
+    hidden = torch.randn(
+        (rows, 768), generator=generator, device="cuda", dtype=torch.bfloat16
+    )
+    weight = (
+        torch.randn((7168, 768), generator=generator, device="cuda") * 0.02
+    ).to(torch.bfloat16)
+    return logits, bias, hidden, weight
+
+
+@pytest.mark.parametrize(
+    "rows", [*range(2, 18), 24, 32, 33, 48, 64, 65, 72, 96, 128, 129, 192, 256, 257, 288]
+)
+@pytest.mark.parametrize("normalize,scale", [(True, 2.5), (False, 1.0)])
+def test_kimi3_route_carrying_the_shared_down_keeps_both_kernels_bits(
+    rows: int, normalize: bool, scale: float
+) -> None:
+    """One launch gives the decode router's routes and the regular shared
+    down projection, bit for bit, into a contiguous, a row-strided and a new
+    output."""
+    from tokenspeed_kernel.ops.gemm import kimi3_shared_down_projection
+    from tokenspeed_kernel.ops.moe import (
+        kimi3_sigmoid_bias_topk_shared_down,
+        kimi3_topk_carries_shared_down,
+    )
+
+    logits, bias, hidden, weight = _shared_down_case(rows, 100 + rows)
+    want_weights, want_ids = kimi3_sigmoid_bias_topk_gfx1250(
+        logits,
+        bias,
+        routed_scaling_factor=scale,
+        normalize_topk_weights=normalize,
+    )
+    want = kimi3_shared_down_projection(hidden, weight)
+    lane = torch.full((rows, 2 * 7168), 7.0, device="cuda", dtype=torch.bfloat16)
+    strided = lane[:, :7168]
+    want_strided = kimi3_shared_down_projection(
+        hidden, weight, out=torch.empty_like(lane)[:, :7168]
+    )
+    assert torch.equal(want_strided, want)
+    for out in (None, torch.empty_like(want), strided):
+        assert kimi3_topk_carries_shared_down(logits, hidden, weight, out)
+        weights, ids, got = kimi3_sigmoid_bias_topk_shared_down(
+            logits,
+            bias,
+            routed_scaling_factor=scale,
+            normalize_topk_weights=normalize,
+            shared_down=(hidden, weight, out),
+        )
+        assert torch.equal(ids, want_ids)
+        assert torch.equal(weights, want_weights)
+        assert torch.equal(got, want)
+        if out is not None:
+            assert got.data_ptr() == out.data_ptr()
+    # The strided launch left the lane's other half alone.
+    assert torch.all(lane[:, 7168:] == 7.0)
+
+
+def test_kimi3_route_carries_only_the_decode_rows_and_shapes_it_keeps() -> None:
+    from tokenspeed_kernel.ops.moe import kimi3_topk_carries_shared_down
+
+    logits, _, hidden, weight = _shared_down_case(8, 3)
+    assert kimi3_topk_carries_shared_down(logits, hidden, weight, None)
+    for rows in (1, 289):
+        more_logits, _, more_hidden, _ = _shared_down_case(rows, 4)
+        assert not kimi3_topk_carries_shared_down(more_logits, more_hidden, weight, None)
+    assert not kimi3_topk_carries_shared_down(logits, hidden[:4], weight, None)
+    assert not kimi3_topk_carries_shared_down(logits, hidden.float(), weight, None)
+    assert not kimi3_topk_carries_shared_down(logits, hidden, weight[:, ::2], None)
+    overlapping = torch.empty((8, 7168), device="cuda", dtype=torch.bfloat16)[:, ::2]
+    assert not kimi3_topk_carries_shared_down(logits, hidden, weight, overlapping)
+
+
+def test_kimi3_route_carrying_the_shared_down_replays_without_recompiling() -> None:
+    from tokenspeed_kernel.ops.moe import kimi3_sigmoid_bias_topk_shared_down
+
+    for rows in (2, 8):
+        logits, bias, hidden, weight = _shared_down_case(rows, 9)
+        kimi3_sigmoid_bias_topk_shared_down(
+            logits,
+            bias,
+            routed_scaling_factor=1.0,
+            normalize_topk_weights=True,
+            shared_down=(hidden, weight, None),
+        )
+    with assert_no_triton_compile():
+        for rows in range(2, 17):  # one 16-row tile: the row count is a runtime value
+            logits, bias, hidden, weight = _shared_down_case(rows, 10 + rows)
+            kimi3_sigmoid_bias_topk_shared_down(
+                logits,
+                bias,
+                routed_scaling_factor=1.0,
+                normalize_topk_weights=True,
+                shared_down=(hidden, weight, None),
+            )

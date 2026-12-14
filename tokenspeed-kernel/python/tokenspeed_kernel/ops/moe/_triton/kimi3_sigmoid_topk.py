@@ -704,6 +704,77 @@ def kimi3_sorted_routing_fuses_shared_down(
     )
 
 
+def kimi3_topk_carries_shared_down(
+    router_logits: torch.Tensor,
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor | None,
+) -> bool:
+    """Whether ``kimi3_sigmoid_bias_topk_shared_down`` routes these logits
+    and makes this down projection in one launch: on CDNA5, 2-288 rows of
+    contiguous FP32 ``[rows, 896]`` logits and a contiguous BF16 projection
+    the dense decode kernel runs unsplit; ``out``, when given, BF16
+    ``[rows, N]`` with unit inner stride and non-overlapping rows."""
+    if (
+        not current_platform().is_cdna5
+        or router_logits.dim() != 2
+        or router_logits.shape[1] != 896
+        or router_logits.dtype != torch.float32
+        or not router_logits.is_cuda
+        or not router_logits.is_contiguous()
+    ):
+        return False
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.kimi3_sigmoid_topk import (
+        kimi3_sigmoid_bias_topk_carries_shared_down_gfx1250,
+    )
+
+    return kimi3_sigmoid_bias_topk_carries_shared_down_gfx1250(
+        router_logits, hidden_states, weight, out
+    )
+
+
+def kimi3_sigmoid_bias_topk_shared_down(
+    router_logits: torch.Tensor,
+    correction_bias: torch.Tensor,
+    *,
+    routed_scaling_factor: float,
+    normalize_topk_weights: bool,
+    shared_down: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
+    weights_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Route like ``kimi3_sigmoid_bias_topk`` and make the shared experts'
+    down projection in the same launch.
+
+    The two read only the latent input's outputs, so one launch runs them
+    side by side: the routes are the decode router's and the projection the
+    dense decode kernel's, bit for bit.
+
+    Args:
+        router_logits: Contiguous FP32 ``[rows, 896]`` logits.
+        correction_bias: FP32 ``[896]`` selection bias.
+        routed_scaling_factor: Scale applied to the selected weights.
+        normalize_topk_weights: Normalize the selected sigmoid scores.
+        shared_down: ``(hidden_states, weight, out)`` that
+            ``kimi3_topk_carries_shared_down`` accepts.
+        weights_dtype: Dtype of the returned route weights.
+
+    Returns:
+        ``(topk_weights, topk_ids, projection)``.
+    """
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.kimi3_sigmoid_topk import (
+        kimi3_sigmoid_bias_topk_shared_down_gfx1250,
+    )
+
+    return kimi3_sigmoid_bias_topk_shared_down_gfx1250(
+        router_logits,
+        correction_bias.float().contiguous(),
+        routed_scaling_factor=routed_scaling_factor,
+        normalize_topk_weights=normalize_topk_weights,
+        shared_down=shared_down,
+        weights_dtype=weights_dtype,
+    )
+
+
 def kimi3_sigmoid_bias_topk_sorted(
     router_logits: torch.Tensor,
     correction_bias: torch.Tensor,
@@ -872,9 +943,11 @@ def kimi3_sigmoid_bias_topk_sorted(
 
 __all__ = [
     "kimi3_sigmoid_bias_topk",
+    "kimi3_sigmoid_bias_topk_shared_down",
     "kimi3_sigmoid_bias_topk_sorted",
     "kimi3_sorted_routing_accepts",
     "kimi3_sorted_routing_fuses_shared_down",
     "kimi3_sorted_routing_scratch",
     "kimi3_sorted_routing_supported",
+    "kimi3_topk_carries_shared_down",
 ]
