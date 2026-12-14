@@ -72,6 +72,7 @@ MeasurePolicy (exec mode 2) decides on the host.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 from collections.abc import Callable
@@ -100,6 +101,8 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     max_batch_size,
 )
 from tokenspeed.runtime.utils.env import envs
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["DevicePolicy", "write_round_slots"]
 
@@ -738,11 +741,28 @@ class DevicePolicy:
         self._rounds = 0
         max_bs = max_batch_size(compute_intensity)
         self.max_bs = max_bs
+        # A tree round's verify_num, tagged as go_host (select_verify stores
+        # it). Only where the host launches each depth: device-chained rounds
+        # (CUDA) never read it, so their select_verify stores nothing.
+        self.publishes_verify_num = (
+            not self.chain and not eagle_harness_device_chain_available()
+        )
         # Each live batch size's verify width cap
         # (TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP); the tables hold a tree's.
-        self.verify_cap = parse_verify_cap(
-            envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get(), max_bs, verify_num
-        )
+        # Only a published verify_num is capped: elsewhere a cap would only
+        # bound the history (and the verify floor) of full-window verifies.
+        cap_spec = envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get()
+        self.verify_cap = parse_verify_cap(cap_spec, max_bs, verify_num)
+        if not self.publishes_verify_num and self.verify_cap != [verify_num] * (
+            max_bs + 1
+        ):
+            logger.warning(
+                "EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP=%s is ignored: "
+                "%s verify the full window",
+                cap_spec,
+                "chains" if self.chain else "device-chained tree rounds",
+            )
+            self.verify_cap = [verify_num] * (max_bs + 1)
         self._tables = _build_tables(self, cost_data, max_bs)
         # Loaded here: the first launch may be inside a graph capture.
         eagle_harness_policy_load()
@@ -786,12 +806,6 @@ class DevicePolicy:
             (self.tree_depth + 1,), dtype=torch.int64, pin_memory=True
         )
         self._go_host_view = self.go_host.numpy()
-        # A tree round's verify_num, tagged as go_host (select_verify stores
-        # it). Only where the host launches each depth: device-chained rounds
-        # (CUDA) never read it, so their select_verify stores nothing.
-        self.publishes_verify_num = (
-            not self.chain and not eagle_harness_device_chain_available()
-        )
         self.verify_host = torch.zeros((1,), dtype=torch.int64, pin_memory=True)
         self._verify_host_view = self.verify_host.numpy()
 
