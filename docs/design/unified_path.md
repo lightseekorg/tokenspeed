@@ -124,28 +124,32 @@ pure extend; `None` otherwise). The one leaf that attends a shard — GPU DSA
 prefix-chunk gathers by page owner the same way. On a pure KVP extend the
 GPU DSA leaf also bounds the index pages any rank owns from it
 (`max_owned_index_pages`), so its indexer tiles span that owned width with the
-same plan on every rank. Where the leaf prefills over gathered histories
-(`dsa_kvp_history_prefill`: on AMD, and on NVIDIA where the registry's sparse
-prefill core declares `row_shard`), it plans a pure KVP extend from the same host
-mirror instead: every rank gathers each request group's history pages from
-their owners into a fixed workspace, each rank attending every row with its
-own heads. Where the registry's sparse prefill core declares `row_shard`
-(one read of a row's selected KV serves all its heads;
-`dsa_kvp_history_rows_sharded`), each rank instead scores and attends only
-its share of each group's rows with every rank's heads, and hands the heads
-back. That arm's workspace holds `min(context_len, 128k)` tokens, and a
-group's gather takes the group size times its busiest owner's page count. An
-extend takes the row-sharded arm only if its rows pay for the gather (a
-measured bound on history tokens per extend row: a short extend on a long
-prefix keeps the head-sharded arm; `_row_shards_kvp_extend`, on host sums) and
-then every request's owner-padded gather fits (`_history_fits_workspace`, which
-counts page owners only once the first holds); otherwise it keeps the
-head-sharded arm. No default values: the runner
+same plan on every rank. No default values: the runner
 passes the `[:num_extends]` slices of its input buffers on every call (the
 idle replay passes the empty `[:0]` slices), so a node that reads a field
 can never see a silently-defaulted one. This is deliberate — a `= False`
 default once hid `extend_with_prefix` being swallowed by a composite's
 `**kwargs`, and FlashMLA planned a ragged prefill for a prefix-cached batch.
+
+Where the leaf prefills over gathered histories (`dsa_kvp_history_prefill`:
+on AMD, and on NVIDIA where the registry's sparse prefill core declares
+`row_shard`), it plans a pure KVP extend from the same host mirror instead:
+every rank gathers each request group's history pages from their owners into
+a fixed workspace, each rank attending every row with its own heads (the
+head-sharded arm). Where the core declares `row_shard` (one read of a row's
+selected KV serves all its heads; `dsa_kvp_history_rows_sharded`), each rank
+can instead score and attend only its share of each group's rows with every
+rank's heads, and hand the heads back (the row-sharded arm).
+
+The row-sharded arm's workspace holds `min(context_len, 128k)` tokens, and a
+group's gather takes the group size times its busiest owner's page count.
+
+An extend takes the row-sharded arm only if its rows pay for the gather (a
+measured bound on history tokens per extend row: a short extend on a long
+prefix keeps the head-sharded arm; `_row_shards_kvp_extend`, on host sums) and
+then every request's owner-padded gather fits (`_history_fits_workspace`, which
+counts page owners only once the first holds); otherwise it keeps the
+head-sharded arm.
 
 Extend planning uses the existing CPU length mirrors for host arithmetic:
 total cache length is the cached prefix plus the current input length.
