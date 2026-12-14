@@ -37,19 +37,22 @@ its go flag lands. The round drafts on the drafter's round stream, which owns
 the kernel workspace until the next forward's settle (``complete_round``)
 joins it.
 
-There, one request's tree round also verifies only its tree (a narrow verify):
-the decode graph is captured at 8, 16, 32, ... rows below the full window
-``N`` and at ``N`` (``decode_graph_query_capacities``), and the next forward
-replays the narrowest that holds the round's ``verify_num`` nodes
-(``prepare_decode_graph_token_layout``). The round's finalize mirrors
+There, a tree round also verifies only its trees (a narrow verify): the
+decode graph is captured at 8, 16, 32, ... rows per request below the full
+window ``N`` (a batch's start at 4) and at ``N``
+(``decode_graph_query_capacities``), and the next forward replays the
+narrowest that holds the round's ``verify_num`` nodes
+(``prepare_decode_graph_token_layout``). A batch forwards each request's
+leading ``R`` window rows, gathered request-major with their tree metadata
+(``target_forward_context``). The round's finalize mirrors
 ``verify_num`` to a pinned host word, tagged with the round as the go flags
 (``eagle_harness_policy_select_verify``); after ``complete_round`` the host
 waits on the finalize's event, which the depths' launches already waited
 behind, and reads it. ``pad_verify_rows`` pads the target's outputs back to
-``N`` rows. A request whose tree the last round did not draft (another
-request's round ran since, or its slot was reset: ``on_slots_reset``),
-batches, chains, attention DP and vocabulary-sharded logits verify the full
-window.
+``N`` rows per request. A batch holding a request whose tree no tracked round
+drafted (another request's round ran since, or its slot was reset:
+``on_slots_reset``), eager forwards, chains, attention DP,
+vocabulary-sharded logits and DP sampling verify the full window.
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 
@@ -71,10 +74,10 @@ can reach a depth its padded batch did not capture raises before it launches.
 Where it departs from ``docs/design/tree-speculation.md``:
 
 * Its chains (``chain_intensity``) are one-child trees on the tree path.
-* Its one-request ROCm tree rounds verify ``R < N`` rows, the narrowest
-  captured width holding the tree (above), over the same ``W = N`` window,
+* Its ROCm tree rounds verify ``R < N`` rows per request, the narrowest
+  captured width holding the trees (above), over the same ``W = N`` window,
   whose keys past ``R`` are masked out: the target's verify writes the first
-  ``R`` keys of the window only.
+  ``R`` keys of each request's window only.
 * Its lane windows exceed ``(S - 1) * K <= N``: up to 128 slots, so a lane
   row's ancestor mask takes two 64-bit words (bit ``j % 64`` of word
   ``j // 64``), and its deepest lanes can write past the reserved next verify
