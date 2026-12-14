@@ -107,7 +107,10 @@ logger = logging.getLogger(__name__)
 __all__ = ["DevicePolicy", "write_round_slots"]
 
 
-# Scalars of the int32 state tensor (``State`` in eagle_harness_policy.cu).
+# Scalars of the int32 state tensor (``State`` in eagle_harness_policy.cu, up
+# to ``_TABLE_WIDTH``). ``_VERIFY_CAP`` is a Triton-build-only scalar the .cu
+# enum does not know (its kernels never touch the word, and on CUDA the cap is
+# 0): a scalar added to that enum must take a placeholder ``kVerifyCap`` first.
 (
     _TINY,
     _TIER,
