@@ -151,7 +151,6 @@ VENDOR_KERNEL_SOLUTIONS = {
     ),
 }
 VENDOR_KERNEL_THIRDPARTY = {
-    "amd": frozenset(),
     "nvidia": frozenset(
         {
             "cuda",

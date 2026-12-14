@@ -112,9 +112,9 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
             (cols < N)[:, None] & (group_k < K // 32)[None, :],
             other=127,
         )
-        a = gl.convert_layout(a, a_dot)
+        a = gl.convert_layout(a, a_dot).to(gl.float8e4nv, bitcast=True)
         sa = gl.convert_layout(sa, a_scale)
-        b = gl.convert_layout(b.T, b_dot)
+        b = gl.convert_layout(b.T, b_dot).to(gl.float8e4nv, bitcast=True)
         sb = gl.convert_layout(sb, b_scale)
         acc = gl.amd.cdna4.mfma_scaled(a, sa, "e4m3", b, sb, "e4m3", acc)
         if GATE_UP:
@@ -128,7 +128,7 @@ def gluon_mxfp8_precomputed_moe_apply_gfx950(
                 (cols < N)[:, None] & (group_k < K // 32)[None, :],
                 other=127,
             )
-            up = gl.convert_layout(up.T, b_dot)
+            up = gl.convert_layout(up.T, b_dot).to(gl.float8e4nv, bitcast=True)
             su = gl.convert_layout(su, b_scale)
             up_acc = gl.amd.cdna4.mfma_scaled(a, sa, "e4m3", up, su, "e4m3", up_acc)
     if GATE_UP:
