@@ -188,7 +188,7 @@ def test_router_mega_draft_step_descriptor_and_can_run_mega_without_capture_gate
     class _Leaf(PagedAttentionBackend):
         def __init__(self):
             self.forward_decode_metadata = object()
-            self.decode_seq_lens_buffer = torch.zeros((4,), dtype=torch.int64)
+            self.seq_lens_buf = torch.zeros((4,), dtype=torch.int64)
             self.block_decode_expansion = 1
             self.spec_num_tokens = 8
             self.max_context_len = 4096
@@ -218,7 +218,7 @@ def test_router_mega_draft_step_descriptor_and_can_run_mega_without_capture_gate
     )
     desc = router.mega_draft_step_descriptor()
     assert desc is not None
-    assert desc["leaf_seq_lens"] is leaf.decode_seq_lens_buffer
+    assert desc["leaf_seq_lens"] is leaf.seq_lens_buf
     assert desc["leaf_min_len"] == 8
     assert desc["leaf_max_len"] == 4096
 
