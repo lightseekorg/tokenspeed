@@ -95,7 +95,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     IntervalCost,
     max_batch_size,
 )
-from tokenspeed.runtime.utils.triton import tl, triton
 
 __all__ = ["DevicePolicy", "write_round_slots"]
 
@@ -190,28 +189,9 @@ _CHAIN_CLIFF_RATIO = 1.5
 _CHAIN_WIDTH_INDEX = [0, *range(1, 16, 2)]
 # The kernels' limit of measured target widths per interval.
 _MAX_WIDTHS = 32
-# verify_host packs (round << _VERIFY_TAG_SHIFT) | verify_num; verify_num <= 64.
+# verify_host packs (round << _VERIFY_TAG_SHIFT) | verify_num, as
+# eagle_harness_policy_select_verify stores it; verify_num <= 64.
 _VERIFY_TAG_SHIFT = 8
-
-
-@triton.jit
-def _publish_verify_num_kernel(
-    state_ptr,
-    device_rounds_ptr,
-    verify_host_ptr,
-    VERIFY_NUM: tl.constexpr,
-    VERIFY_TAG_SHIFT: tl.constexpr,
-):
-    """Stores the round's ``verify_num`` tagged with its ``begin_round``
-    count into the pinned host word the host polls."""
-    verify_num = tl.load(state_ptr + VERIFY_NUM).to(tl.int64)
-    rounds = tl.load(device_rounds_ptr)
-    # Write-through: the store reaches host memory, not only the device's caches.
-    tl.store(
-        verify_host_ptr,
-        (rounds << VERIFY_TAG_SHIFT) | verify_num,
-        cache_modifier=".wt",
-    )
 
 
 _INT32_MAX = 2**31 - 1
@@ -741,9 +721,9 @@ class DevicePolicy:
             (self.tree_depth + 1,), dtype=torch.int64, pin_memory=True
         )
         self._go_host_view = self.go_host.numpy()
-        # A tree round's verify_num, tagged as go_host (select_verify). Only
-        # where the host launches each depth: device-chained rounds (CUDA)
-        # never read it, so they skip its publish kernel.
+        # A tree round's verify_num, tagged as go_host (select_verify stores
+        # it). Only where the host launches each depth: device-chained rounds
+        # (CUDA) never read it, so their select_verify stores nothing.
         self.publishes_verify_num = (
             not self.chain and not eagle_harness_device_chain_available()
         )
@@ -892,9 +872,13 @@ class DevicePolicy:
                 "the device ranked scores replicate torch's default cumsum, not its "
                 "deterministic one"
             )
+        self._select_verify(self._state, top_scores)
+
+    def _select_verify(self, state: torch.Tensor, top_scores: torch.Tensor) -> None:
         t = self._tables
+        publish = self.publishes_verify_num
         eagle_harness_policy_select_verify(
-            self._state,
+            state,
             self._recent,
             self._hist,
             self._ranked,
@@ -905,28 +889,21 @@ class DevicePolicy:
             t.verify_f64,
             self.tree_depth,
             self.exec_mode,
-        )
-        if self.publishes_verify_num:
-            self._publish_verify_num()
-
-    def _publish_verify_num(self) -> None:
-        _publish_verify_num_kernel[(1,)](
-            self._state,
-            self._device_rounds,
-            self.verify_host,
-            VERIFY_NUM=_VERIFY_NUM,
-            VERIFY_TAG_SHIFT=_VERIFY_TAG_SHIFT,
+            seq=self._device_rounds if publish else None,
+            verify_host=self.verify_host if publish else None,
         )
 
     def warm_up_verify_publish(self) -> None:
-        """Compile and load ``select_verify``'s publish kernel (a Triton JIT
-        kernel) on the current stream outside graph capture, whose first
-        launch it cannot hold; then restore the mirror (no round's tag)."""
+        """Compile and load ``select_verify``'s kernel that mirrors
+        ``verify_num`` to the host (a Triton JIT kernel) outside graph
+        capture, whose first launch it cannot hold: launched on a zeroed
+        state, of no live request, it writes nothing."""
         if not self.publishes_verify_num:
             return
-        self._publish_verify_num()
-        torch.cuda.current_stream().synchronize()
-        self._verify_host_view[0] = 0
+        self._select_verify(
+            torch.zeros_like(self._state),
+            torch.zeros((1, 1), dtype=torch.float32, device=self._state.device),
+        )
 
     def verify_ready(self) -> int | None:
         """The current tree round's ``verify_num``, from the pinned mirror

@@ -126,9 +126,9 @@ _ROOT_SCORE = 1.001
 
 logger = logging.getLogger(__name__)
 
-# Verify widths a one-request decode graph captures below the full window
-# (num_draft_tokens, always captured too); EAGLE-4's measured verify widths.
-_VERIFY_WIDTH_BUCKETS = (8, 16)
+# The narrowest verify width a one-request decode graph captures below the
+# full window (num_draft_tokens, always captured too); the next ones double it.
+_MIN_VERIFY_WIDTH = 8
 
 
 @dataclasses.dataclass
@@ -801,7 +801,8 @@ class EagleHarness(Eagle4):
     @override
     def decode_graph_query_capacities(self, bs: int) -> tuple[int, ...]:
         """One request's tree rounds verify at the narrowest of the widths
-        ``_VERIFY_WIDTH_BUCKETS`` and the full window that holds the round's
+        8, 16, 32, ... below the full window (``_MIN_VERIFY_WIDTH`` doubled)
+        and the full window itself that holds the round's
         ``verify_num`` nodes (``prepare_decode_graph_token_layout``); the
         tree's nodes come first, so the rows past them are never accepted
         and need no forward. Larger batches, chains and platforms with
@@ -828,7 +829,12 @@ class EagleHarness(Eagle4):
             )
         ):
             return (full,)
-        return tuple(w for w in _VERIFY_WIDTH_BUCKETS if w < full) + (full,)
+        widths = []
+        width = _MIN_VERIFY_WIDTH
+        while width < full:
+            widths.append(width)
+            width *= 2
+        return (*widths, full)
 
     @override
     def prepare_decode_graph_token_capture_layout(
@@ -866,18 +872,18 @@ class EagleHarness(Eagle4):
         return width
 
     def _wait_verify_num(self) -> int:
-        """The pending inputs' tree's ``verify_num``: its finalize is queued,
-        so poll the mirror until it lands."""
-        while True:
-            # Queried first: a finished finalize has published its verify_num.
-            finished = self._finalize_done.query()
-            verify_num = self.policy.verify_ready()
-            if verify_num is not None:
-                return verify_num
-            if finished:
-                raise RuntimeError(
-                    "EAGLE-Harness round has no verify_num after its finalize"
-                )
+        """The pending inputs' tree's ``verify_num``, which its finalize
+        mirrors to the host: waits on the finalize's event (an event wait,
+        which ``torch.cuda.set_sync_debug_mode`` does not flag), so the host
+        sleeps through the round's last depth and finalize instead of
+        spinning on the mirror."""
+        self._finalize_done.synchronize()
+        verify_num = self.policy.verify_ready()
+        if verify_num is None:
+            raise RuntimeError(
+                "EAGLE-Harness round has no verify_num after its finalize"
+            )
+        return verify_num
 
     @override
     def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
