@@ -4,18 +4,7 @@ name: NVIDIA GB300 Tests
 # run no task; use Slurm Dispatch after review. Pull requests always start it,
 # so it always reports `finish`; plan.py decides which tasks run.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "python/pyproject.toml"
-      - "python/tokenspeed/**"
-      - "tokenspeed-kernel/**"
-      - "tokenspeed-mla/**"
-      - "tokenspeed-engine/**"
-      - "tokenspeed-scheduler/**"
-      - "test/**"
-      - ".github/workflows/nvidia-gb300-tests.yml"
-      - ".github/actions/run-slurm/**"
+  workflow_call:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
