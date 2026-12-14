@@ -71,9 +71,10 @@ can reach a depth its padded batch did not capture raises before it launches.
 Where it departs from ``docs/design/tree-speculation.md``:
 
 * Its chains (``chain_intensity``) are one-child trees on the tree path.
-* Its one-request ROCm tree rounds verify ``R = W`` rows, the narrowest
-  captured width holding the tree (above), not ``N``: the target's verify
-  writes those rows of the window only.
+* Its one-request ROCm tree rounds verify ``R < N`` rows, the narrowest
+  captured width holding the tree (above), over the same ``W = N`` window,
+  whose keys past ``R`` are masked out: the target's verify writes the first
+  ``R`` keys of the window only.
 * Its lane windows exceed ``(S - 1) * K <= N``: up to 128 slots, so a lane
   row's ancestor mask takes two 64-bit words (bit ``j % 64`` of word
   ``j // 64``), and its deepest lanes can write past the reserved next verify
