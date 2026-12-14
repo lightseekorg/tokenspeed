@@ -312,6 +312,28 @@ class Mailbox:
         )
 
     @gluon.jit
+    def release_flag(self, region: gl.constexpr, index):
+        """Publish the CTA's earlier plain (cached) global stores with the
+        flag pair ``index`` of ``region``: every wave waits for its stores,
+        the CTA meets at a barrier, then one thread puts the pair with a
+        device-scope release, which writes this XCD's dirty L2 lines back to
+        memory first. A consumer polls the flag and reads the data past its
+        caches. Partial-line stores then cost what cached stores cost, where
+        write-through ones (:meth:`store_words`) write each line through."""
+        _wait_stores()
+        gl.barrier()
+        lanes = gl.arange(0, 32 * gl.num_warps(), trace.lane_layout(gl.num_warps()))
+        bits = gl.full(lanes.shape, 1, gl.int64, lanes.type.layout)
+        pair = (self.tag.to(gl.int64) << 32) | bits
+        gl.atomic_xchg(
+            self.scratch + self._base(region) + index + lanes * 0,
+            pair,
+            mask=lanes == 0,
+            sem="release",
+            scope="gpu",
+        )
+
+    @gluon.jit
     def poll_flags(self, region: gl.constexpr, indices):
         """Wait for the flag pairs at ``indices`` of ``region`` (any layout),
         then meet at a barrier, so no :meth:`load_words` issues before every
