@@ -235,12 +235,12 @@ def prepare_draft_extend_metadata(
     as the pure-decode path: the prefill init reads the accepted-prefix
     seq_lens view, then the unified refresh prepares the draft's step-1+
     decode metadata. Drafters republish their in-loop seq_lens edits through
-    advance_draft_forward_metadata / update_draft_forward_metadata. A drafter
+    advance_draft_forward_metadata / update_draft_forward_metadata. Called by
+    the forward step for every extend and by the drafter prefill graph's
+    capture for its dummy extends, so both prepare the same state. A drafter
     that refreshes before each of its own draft forwards
     (``refreshes_own_decode_metadata``) skips step two, which nothing would
-    read. Called by the forward step for every extend and by the drafter
-    prefill graph's capture for its dummy extends, so both prepare the same
-    state.
+    read.
 
     Args:
         draft_attn_backend: The draft model's attention backend.
