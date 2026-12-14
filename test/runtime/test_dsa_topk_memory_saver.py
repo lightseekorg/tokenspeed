@@ -133,8 +133,70 @@ def _check_workspace_survives_release() -> None:
         req_rows_ptr = None
         want_req_rows = None
 
+    from tokenspeed_kernel.ops.attention import dsa as dsa_ops
+
+    dcp_plan = None
+    if current_platform().is_blackwell:
+        with saver.named_region("runtime_states"):
+            dcp_q = torch.zeros(8, 32, 128, device=device, dtype=torch.bfloat16)
+            dcp_weights = torch.ones(8, 32, device=device)
+            dcp_cache = torch.zeros(3 * 64, 132, device=device, dtype=torch.uint8)
+            dcp_cache.view(3, 64 * 132)[:, 64 * 128 :] = 127
+            dcp_table = torch.full((2, 8), -1, device=device, dtype=torch.int32)
+            dcp_table[:, 0] = torch.tensor([1, 2], device=device)
+            dcp_requests = torch.arange(8, device=device, dtype=torch.int32) // 4
+            dcp_lengths = torch.tensor(
+                [61, 62, 63, 64] * 2, device=device, dtype=torch.int32
+            )
+            dcp_plan = dsa_ops.plan_dsa_index_candidates(
+                dcp_q,
+                dcp_weights,
+                dcp_cache,
+                dcp_table,
+                dcp_requests,
+                dcp_lengths,
+                query_group_size=4,
+                logits_dtype=torch.float32,
+                page_size=64,
+                solution="deep_gemm",
+            )
+            assert dcp_plan.scoring_plan is not None
+        dcp_plan_ptr = dcp_plan.scoring_plan.data_ptr()
+        expected_dcp_plan = dcp_plan.scoring_plan.cpu()
+
+    def select_dcp():
+        if dcp_plan is None:
+            return
+        positions, scores = dsa_ops.dsa_index_candidates(
+            dcp_q,
+            dcp_weights,
+            dcp_cache,
+            dcp_table,
+            dcp_requests,
+            dcp_lengths,
+            query_group_size=4,
+            logits_dtype=torch.float32,
+            page_size=64,
+            topk=512,
+            softmax_scale=1.0,
+            initial_tokens=0,
+            local_tokens=0,
+            solution="deep_gemm",
+            pages=dcp_plan,
+        )
+        for row, length in enumerate([61, 62, 63, 64] * 2):
+            live = positions[row] >= 0
+            assert torch.equal(
+                positions[row][live].sort().values.cpu(),
+                torch.arange(length, dtype=torch.int32),
+            )
+            assert (scores[row][live] == 0).all()
+        assert dcp_plan.scoring_plan.data_ptr() == dcp_plan_ptr
+        assert torch.equal(dcp_plan.scoring_plan.cpu(), expected_dcp_plan)
+
     def select() -> torch.Tensor:
         select_vocab()
+        select_dcp()
         # Rows [0, length) select the same keys as the decode rows.
         cute_dsl.gvr_prefill_topk(
             logits, row_starts, seq_lens, max_row_keys=width, out=prefill_out

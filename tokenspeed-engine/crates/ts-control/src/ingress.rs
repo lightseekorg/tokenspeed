@@ -794,6 +794,19 @@ fn refusal(
                 .to_owned(),
         );
     }
+    // The sampler's stop table holds 32-bit ids: refuse an id outside the
+    // vocabulary here, before admission narrows it.
+    if let Some(id) = params
+        .stop_token_ids
+        .iter()
+        .flatten()
+        .find(|&&id| !(0..limits.vocab_size).contains(&id))
+    {
+        return Some(format!(
+            "stop_token_ids must be in [0, {}], got {id}.",
+            limits.vocab_size - 1
+        ));
+    }
     sampling::verify_with_top_k_limit(params, limits.vocab_size, limits.top_k_exclusive_max).err()
 }
 
@@ -1518,6 +1531,24 @@ mod tests {
             ["type", "message", "err_type", "status_code"]
         );
         assert_eq!(details.0[3].1, Value::from(400));
+    }
+
+    #[test]
+    fn a_stop_token_outside_the_vocabulary_is_a_client_error() {
+        // 2^32 + 2 would otherwise narrow to token 2 and stop there.
+        for id in [-1, 1000, (1 << 32) + 2] {
+            let stop = SamplingParams {
+                stop_token_ids: Some(vec![id]),
+                ..Default::default()
+            };
+            let Some(Admitted::Refused { state, .. }) =
+                admit(request("a", vec![1], stop), &limits())
+            else {
+                panic!("expected a refusal for {id}");
+            };
+            let details = state.finished_reason.expect("finished").details();
+            assert_eq!(details.0[3].1, Value::from(400), "{id}");
+        }
     }
 
     #[test]
