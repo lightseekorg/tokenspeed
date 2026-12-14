@@ -109,6 +109,46 @@ def test_shard_topk_keeps_a_short_last_split_in_column_order(
     torch.testing.assert_close(ids, expected, rtol=0, atol=0)
 
 
+def _key_reference(scores: torch.Tensor, k: int) -> torch.Tensor:
+    """``_select_reference`` on torch.topk's order of bf16 values: NaN above
+    +inf, -0.0 below +0.0."""
+    bits = scores.view(torch.int16).int() & 0xFFFF
+    key = torch.where(bits >= 0x8000, bits ^ 0xFFFF, bits ^ 0x8000)
+    key = torch.where(scores.isnan(), 0xFFFF, key)
+    return _select_reference(key.float(), k)
+
+
+def test_shard_topk_orders_negatives_nan_and_infinities(device: str) -> None:
+    """Negative scores with NaN, +-inf and signed zeros: a few NaN and +inf
+    on top, -inf ties as the k-th largest, more NaN than k, and -0.0 as the
+    k-th largest below +0.0."""
+    rows, cols, k = 4, 62080, 128
+    gen = torch.Generator().manual_seed(3985)
+    scores = -(torch.randint(1, 17, (rows, cols), generator=gen).float() / 16)
+
+    def spots(n: int) -> torch.Tensor:
+        return torch.randperm(cols, generator=gen)[:n]
+
+    scores[0, spots(20)] = float("nan")
+    scores[0, spots(30)] = float("inf")
+    scores[0, spots(500)] = float("-inf")
+    keep = spots(40)
+    finite = scores[1, keep].clone()
+    scores[1] = float("-inf")
+    scores[1, keep] = finite
+    scores[2, spots(300)] = float("nan")
+    scores[3, spots(100)] = 0.0
+    scores[3, spots(100)] = -0.0
+    scores = scores.to(device, torch.bfloat16)
+    ids = torch.empty((rows, k), dtype=torch.int64, device=device)
+    eagle4_shard_topk(scores, k, 11, ids)
+    torch.testing.assert_close(ids, _key_reference(scores, k) + 11, rtol=0, atol=0)
+    # The kept values are torch.topk's.
+    kept = scores.gather(1, ids - 11).float().sort(-1, descending=True).values
+    expected = torch.topk(scores.float(), k, dim=-1).values
+    torch.testing.assert_close(kept, expected, rtol=0, atol=0, equal_nan=True)
+
+
 def test_shard_topk_writes_strided_rows_and_compiles_once(device: str) -> None:
     """Ids land in a row-strided view, and the row count never compiles."""
     scores = _scores(64, 62080, 64, 3, device)

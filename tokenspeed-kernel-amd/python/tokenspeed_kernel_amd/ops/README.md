@@ -3360,6 +3360,9 @@ CUDA kernels serve SM90 onward. Both solutions return the same results.
   128 and 256, `R * NC <= 1024` and `top_k <= 32`. Row counts and strides
   are runtime arguments; `k`, `NC`, `R`, `top_k` and the split count, which
   `N` fixes, are compile-time.
+- The shard top-k allocates a scratch pool of `ceil(N / 4096) * k * 8` bytes
+  a row: 61 KiB at `N = 248320` and `k = 128`, 19 MiB at 320 draft rows (80
+  requests at a tree top-k of 4).
 
 #### Algorithm
 
