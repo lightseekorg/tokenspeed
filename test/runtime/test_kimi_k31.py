@@ -64,6 +64,7 @@ from tokenspeed.runtime.layers.attention.registry import (
     _validate_mla_dcp_backend,
 )
 from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
+from tokenspeed.runtime.moe.expert_location import build_expert_placement
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -133,6 +134,34 @@ def _load_k31_model_config(tmp_path: Path) -> ModelConfig:
 
 
 # ---------------------------------------------------------------- config
+
+
+def test_k31_static_placement_preserves_logical_routes(tmp_path) -> None:
+    model = _load_k31_model_config(tmp_path)
+    model.hf_config.text_config.num_experts = 896
+    args = ServerArgs(
+        model=str(tmp_path),
+        world_size=24,
+        nnodes=6,
+        nprocs_per_node=4,
+        attn_tp_size=1,
+        data_parallel_size=24,
+        moe_tp_size=1,
+        ep_size=24,
+        ep_num_redundant_experts=16,
+        ep_dispatch_algorithm="static",
+        all2all_backend="none",
+    )
+    args.device = "cpu"
+    args.mapping.rank = 23
+    placement = build_expert_placement(args, model, draft=False)
+    assert placement.local_slot_logical_experts(1, 23) == [
+        *range(874, 896),
+        *range(16),
+    ]
+    slots = placement.rank_dispatch_map()[1].long()
+    logical = placement.physical_to_logical_map[1, slots]
+    torch.testing.assert_close(logical, torch.arange(896))
 
 
 def test_config_parses_dsa_geometry_and_layer_map(tmp_path) -> None:

@@ -89,6 +89,8 @@ def token_cases(world_size: int) -> List[List[int]]:
     ]
     if world_size >= 4:
         cases.append([1, 20, 3] + [0] * (world_size - 3))
+        cases.append([64, 65, 63] + [0] * (world_size - 3))
+        cases.append([0] * world_size)
     else:
         cases.append([3] + [0] * (world_size - 1))
     return cases
