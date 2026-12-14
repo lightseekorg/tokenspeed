@@ -350,7 +350,7 @@ def kimi_k3_moe_tail_rows(layer: KimiK3MoeTailLayer) -> frozenset[int]:
     """The row counts :func:`kimi_k3_moe_tail` takes for ``layer``: the
     shape's rows, and multiples of them where the kernel takes several
     requests' steps in one launch."""
-    return getattr(layer.options, "rows", None) or frozenset((layer.tail.shape.rows,))
+    return layer.options.rows
 
 
 # Registers the tail kernels with the registry.

@@ -145,7 +145,7 @@ if _moe_tail is not None:
         applies_attn_norm: bool
         # The row counts a launch takes: the shape's and its multiples up
         # to MAX_ROWS, several requests' decode steps in one launch.
-        rows: frozenset = frozenset()
+        rows: frozenset[int]
 
     @register_kernel(
         "kimi_k3",
@@ -265,11 +265,7 @@ if _moe_tail is not None:
             slot=slot,
             starts_step=starts_step,
             applies_attn_norm=_moe_tail.gated_norm_rows(shape.rows),
-            rows=frozenset(
-                range(shape.rows, _moe_tail.MAX_ROWS + 1, shape.rows)
-                if _moe_tail.MAX_ROWS > 8
-                else (shape.rows,)
-            ),
+            rows=frozenset(range(shape.rows, _moe_tail.MAX_ROWS + 1, shape.rows)),
         )
 
     def _check_rows(tensor: torch.Tensor, rows: int, width: int, what: str) -> None:

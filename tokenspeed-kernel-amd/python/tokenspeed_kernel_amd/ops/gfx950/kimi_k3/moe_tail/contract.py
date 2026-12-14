@@ -255,15 +255,15 @@ def flags_offset() -> int:
     return peer_bytes(NARROW_ROWS)
 
 
-def peer_offset(tokens: int = 1) -> int:
+def peer_offset(tokens: int) -> int:
     """Return the offset of a ``tokens``-row launch's tagged halves in the peer
     buffer: 0 within NARROW_ROWS rows, else past the one-request regions."""
     if tokens <= NARROW_ROWS:
         return 0
-    return _align(sent_offset() + 2 * sent_half_bytes(), 4096)
+    return _align(sent_offset(NARROW_ROWS) + 2 * sent_half_bytes(NARROW_ROWS), 4096)
 
 
-def sent_layout(tokens: int = 1) -> dict[str, tuple[int, int]]:
+def sent_layout(tokens: int) -> dict[str, tuple[int, int]]:
     """Return one parity half of the four-byte exchange words.
 
     Each is two BF16 values a rank sends to every peer: ``ars`` the attention
@@ -279,11 +279,11 @@ def sent_layout(tokens: int = 1) -> dict[str, tuple[int, int]]:
     return result
 
 
-def sent_half_bytes(tokens: int = 1) -> int:
+def sent_half_bytes(tokens: int) -> int:
     return max(offset + size for offset, size in sent_layout(tokens).values())
 
 
-def sent_offset(tokens: int = 1) -> int:
+def sent_offset(tokens: int) -> int:
     """Return the offset of a ``tokens``-row launch's exchange words in the
     peer buffer."""
     if tokens <= NARROW_ROWS:
@@ -296,7 +296,7 @@ def peer_alloc_bytes() -> int:
     return sent_offset(MAX_ROWS) + 2 * sent_half_bytes(MAX_ROWS)
 
 
-def mix_scratch_layout(tokens: int = 1) -> dict[str, tuple[int, int]]:
+def mix_scratch_layout(tokens: int) -> dict[str, tuple[int, int]]:
     """Return the next-layer mix's scratch regions, after the tagged rows.
 
     ``mixrow`` holds the layer's output rows and ``mixrdy`` their ready
