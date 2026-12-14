@@ -66,16 +66,16 @@ _NUM_CUS = 256
 # round that costs 57-84 us. Up to this many of them go to the decode kernels
 # instead (17-34 us; 3072 tokens: 144.1 -> 116.3 us, 8480: 348.9 -> 302.2),
 # and more, while one wave holds them, to 128-row tiles (3360: 154.9 ->
-# 140.8, 3840: 163.5 -> 158.4).
+# 140.8, 3840: 163.5 -> 158.4, on two-slot rings).
 _DECODE_TAIL_MAX = 640
-# From the decode kernels' limit through this many rows, two decode launches
-# (the first _DECODE_SPLIT_LEAD rows, then the rest) beat one short wave of
-# 128-row tiles: cold weights, MI455X, 641 rows 60.2 -> 50.7 us, 704 60.9 ->
-# 50.6, 768 60.4 -> 51.2, 896 61.6 -> 58.3; from about 1000 rows they tie or
-# lose (1000: 64.9 vs 62.3), and as the tail of a large batch (3360 rows'
-# 800) they lose to the 128-row tiles (145.4 vs 135.6 us).
-_DECODE_SPLIT_MAX = 896
-_DECODE_SPLIT_LEAD = 512
+# K tiles a 128-row tile keeps in LDS. Its step is short next to a copy, so
+# with two slots (one tile in flight) every step waited out a copy's latency:
+# three slots take cold weights at 1024 rows from 62.1 to 46.3 us and 1280
+# rows from 65.4 to 49.1 us, the time two slots reach on cached weights. That
+# also beats two decode launches from 641 rows (641: 50.1 -> 44.5 us, 768:
+# 50.9 -> 44.4, 896: 58.9 -> 45.5). Four slots, and three of 256-row tiles,
+# do not fit LDS.
+_SMALL_RING = 3
 # MI450 places consecutive workgroups on its eight XCDs in turn.
 _NUM_XCDS = 8
 
@@ -172,15 +172,17 @@ def _consume_tile(
     BLOCK_K: gl.constexpr,
     REFILL: gl.constexpr,
     CLUSTER: gl.constexpr,
+    AHEAD: gl.constexpr = 0,
 ):
-    """Multiply the K tile in ``slot`` while refilling ``refill_slot``.
+    """Multiply the K tile in ``slot`` while refilling ``refill_slot``;
+    ``AHEAD`` later K tiles' copies may still be in flight.
 
     Each K tile runs as two half-K steps of two stages: operand reads from
     LDS, then WMMA. The two waves sharing a SIMD run a stage apart, so one
     reads LDS while the other issues WMMA.
     """
     half_k: gl.constexpr = BLOCK_K // 2
-    gl.amd.cdna5.tdm.async_wait(0)
+    gl.amd.cdna5.tdm.async_wait(3 * AHEAD)
     with gl.amd.warp_pipeline_stage("lds"):
         if REFILL:
             # Waves 0-3 (one per SIMD) issue the refill of the other slot.
@@ -347,6 +349,7 @@ def gluon_latent_input_largem_gfx1250(
     SHARED_N: gl.constexpr,
     HAS_LINEAR_BETA: gl.constexpr,
     K: gl.constexpr,
+    RING: gl.constexpr = 2,
 ):
     """One ``CTA_M x CTA_N`` cluster of the packed projection, fanned out by region.
 
@@ -420,40 +423,48 @@ def gluon_latent_input_largem_gfx1250(
         block_shape=(PANEL_N, BLOCK_K),
         layout=SHARED_B,
     )
+    gl.static_assert(2 <= RING and RING <= num_k_tiles, "the ring holds 2 or more K tiles")
     a_smem = gl.allocate_shared_memory(
-        a_ptr.dtype.element_ty, [2, BLOCK_M, BLOCK_K], SHARED_A
+        a_ptr.dtype.element_ty, [RING, BLOCK_M, BLOCK_K], SHARED_A
     )
     lo_smem = gl.allocate_shared_memory(
-        b_ptr.dtype.element_ty, [2, PANEL_N, BLOCK_K], SHARED_B
+        b_ptr.dtype.element_ty, [RING, PANEL_N, BLOCK_K], SHARED_B
     )
     hi_smem = gl.allocate_shared_memory(
-        b_ptr.dtype.element_ty, [2, PANEL_N, BLOCK_K], SHARED_B
+        b_ptr.dtype.element_ty, [RING, PANEL_N, BLOCK_K], SHARED_B
     )
 
-    gl.amd.cdna5.tdm.async_load(a_desc, [0, 0], a_smem.index(0), warp_used_hint=0b1111)
-    gl.amd.cdna5.tdm.async_load(
-        lo_desc, [0, 0], lo_smem.index(0), warp_used_hint=0b1111
-    )
-    gl.amd.cdna5.tdm.async_load(
-        hi_desc, [0, 0], hi_smem.index(0), warp_used_hint=0b1111
-    )
-    a_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(a_desc, add_offsets=[0, BLOCK_K])
-    lo_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
-        lo_desc, add_offsets=[0, BLOCK_K]
-    )
-    hi_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
-        hi_desc, add_offsets=[0, BLOCK_K]
-    )
+    # RING - 1 K tiles lead the one being multiplied: a step is short next to
+    # a copy, so with one tile in flight every step waits out its latency.
+    for lead in gl.static_range(RING - 1):
+        gl.amd.cdna5.tdm.async_load(
+            a_desc, [0, 0], a_smem.index(lead), warp_used_hint=0b1111
+        )
+        gl.amd.cdna5.tdm.async_load(
+            lo_desc, [0, 0], lo_smem.index(lead), warp_used_hint=0b1111
+        )
+        gl.amd.cdna5.tdm.async_load(
+            hi_desc, [0, 0], hi_smem.index(lead), warp_used_hint=0b1111
+        )
+        a_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+            a_desc, add_offsets=[0, BLOCK_K]
+        )
+        lo_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+            lo_desc, add_offsets=[0, BLOCK_K]
+        )
+        hi_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+            hi_desc, add_offsets=[0, BLOCK_K]
+        )
     acc_lo = gl.zeros((BLOCK_M, PANEL_N), gl.float32, WMMA_LAYOUT)
     acc_hi = gl.zeros((BLOCK_M, PANEL_N), gl.float32, WMMA_LAYOUT)
-    # Double buffer: consuming K tile i refills the other slot with tile i + 1.
-    for i in range(0, num_k_tiles - 1):
+    # Consuming K tile i refills the slot tile i - 1 left with tile i + RING - 1.
+    for i in range(0, num_k_tiles - (RING - 1)):
         a_desc, lo_desc, hi_desc, acc_lo, acc_hi = _consume_tile(
             a_smem,
             lo_smem,
             hi_smem,
-            i % 2,
-            (i + 1) % 2,
+            i % RING,
+            (i + RING - 1) % RING,
             a_desc,
             lo_desc,
             hi_desc,
@@ -464,24 +475,27 @@ def gluon_latent_input_largem_gfx1250(
             BLOCK_K,
             True,
             CLUSTER,
+            RING - 2,
         )
-    a_desc, lo_desc, hi_desc, acc_lo, acc_hi = _consume_tile(
-        a_smem,
-        lo_smem,
-        hi_smem,
-        (num_k_tiles - 1) % 2,
-        0,
-        a_desc,
-        lo_desc,
-        hi_desc,
-        acc_lo,
-        acc_hi,
-        dot_a,
-        dot_b,
-        BLOCK_K,
-        False,
-        CLUSTER,
-    )
+    for last in gl.static_range(RING - 1):
+        a_desc, lo_desc, hi_desc, acc_lo, acc_hi = _consume_tile(
+            a_smem,
+            lo_smem,
+            hi_smem,
+            (num_k_tiles - (RING - 1) + last) % RING,
+            0,
+            a_desc,
+            lo_desc,
+            hi_desc,
+            acc_lo,
+            acc_hi,
+            dot_a,
+            dot_b,
+            BLOCK_K,
+            False,
+            CLUSTER,
+            RING - 2 - last,
+        )
 
     if pid_n >= direct_tiles:
         # Round both projections through bf16 first so the result matches a
@@ -599,22 +613,13 @@ def launch_gluon_latent_input_largem_gfx1250(
     if beta <= 0.0 or (linear_beta is not None and linear_beta <= 0.0):
         raise ValueError("Kimi K3 SiTU beta values must be positive")
 
-    device = hidden_states.device
-    if tokens <= _DECODE_SPLIT_MAX:
-        outputs = (
-            torch.empty((tokens, _ROUTER_N), dtype=torch.float32, device=device),
-            torch.empty((tokens, _LATENT_N), dtype=torch.bfloat16, device=device),
-            torch.empty((tokens, _SHARED_N), dtype=torch.bfloat16, device=device),
-        )
-        _launch_split_decode(hidden_states, packed_weight, beta, linear_beta, outputs)
-        return outputs
     if triton.cdiv(tokens, _SMALL_TILE_M) * _N_SLICES <= _NUM_CUS:
         # One short wave: a per-K-tile cluster barrier costs more than the
         # multicast saves.
-        cluster, tile_m, group_m = (1, 1), _SMALL_TILE_M, _SMALL_GROUP_M
+        cluster, tile_m, group_m, ring = (1, 1), _SMALL_TILE_M, _SMALL_GROUP_M, _SMALL_RING
         tail = 0
     else:
-        cluster, tile_m, group_m = _CLUSTER, _TILE_M, _GROUP_M
+        cluster, tile_m, group_m, ring = _CLUSTER, _TILE_M, _GROUP_M, 2
         tail = _cluster_tail(tokens)
     device = hidden_states.device
     outputs = (
@@ -632,6 +637,7 @@ def launch_gluon_latent_input_largem_gfx1250(
         cluster=cluster,
         tile_m=tile_m,
         group_m=group_m,
+        ring=ring,
     )
     rest = tuple(output[lead:] for output in outputs)
     if tail > _DECODE_TAIL_MAX:
@@ -644,6 +650,7 @@ def launch_gluon_latent_input_largem_gfx1250(
             cluster=(1, 1),
             tile_m=_SMALL_TILE_M,
             group_m=_SMALL_GROUP_M,
+            ring=_SMALL_RING,
         )
     elif tail:
         _launch_decode(
@@ -655,29 +662,6 @@ def launch_gluon_latent_input_largem_gfx1250(
             rest,
         )
     return outputs
-
-
-def _launch_split_decode(
-    hidden_states: torch.Tensor,
-    packed_weight: torch.Tensor,
-    beta: float,
-    linear_beta: float | None,
-    outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-) -> None:
-    """Project up to _DECODE_SPLIT_MAX rows as two decode launches: the first
-    _DECODE_SPLIT_LEAD rows, then the rest."""
-    tokens = hidden_states.shape[0]
-    lead = min(_DECODE_SPLIT_LEAD, tokens)
-    for start, stop in ((0, lead), (lead, tokens)):
-        if stop > start:
-            _launch_decode(
-                hidden_states[start:stop],
-                packed_weight,
-                beta,
-                linear_beta,
-                _decode_config(stop - start),
-                tuple(output[start:stop] for output in outputs),
-            )
 
 
 def _cluster_tail(tokens: int) -> int:
@@ -700,6 +684,7 @@ def _launch_largem(
     cluster: tuple[int, int],
     tile_m: int,
     group_m: int,
+    ring: int = 2,
 ) -> None:
     tokens = hidden_states.shape[0]
     router_out, routed_out, shared_out = outputs
@@ -734,6 +719,7 @@ def _launch_largem(
         SHARED_N=_SHARED_N,
         HAS_LINEAR_BETA=linear_beta is not None,
         K=_HIDDEN,
+        RING=ring,
         num_warps=_NUM_WARPS,
         waves_per_eu=2,
         num_ctas=cta_m * cta_n,
