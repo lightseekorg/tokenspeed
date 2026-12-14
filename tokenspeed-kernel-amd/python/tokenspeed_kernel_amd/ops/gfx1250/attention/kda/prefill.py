@@ -950,7 +950,10 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
 
     M and B arrive by TDM through an LDS ring a few groups ahead, since a
     step is short next to a load. M's B-operand reads run down columns,
-    which global loads would split into 2-byte accesses.
+    which global loads would split into 2-byte accesses. Each entry state
+    leaves through an LDS slot as one TDM store of whole rows: stored from
+    the WMMA layout it is sixteen 4-byte stores a lane, which took about
+    half of a step.
 
     ``PLANNED``: as the walk's; two groups need no chain.
     """
@@ -960,7 +963,7 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
         num_groups = gl.load(plan)
         if num_groups <= 2:
             return
-    NW: gl.constexpr = 4
+    NW: gl.constexpr = gl.num_warps()
     RING: gl.constexpr = 4
     layout: gl.constexpr = _wmma_layout(NW, 1, 2)
     a_op: gl.constexpr = gl.DotOperandLayout(0, layout, k_width=8)
@@ -971,6 +974,7 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
     )
     m_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, K, K], m_layout)
     b_ring = gl.allocate_shared_memory(gl.float32, [RING, BV, K], b_layout)
+    entry_ring = gl.allocate_shared_memory(gl.float32, [RING, BV, K], b_layout)
     value0 = gl.program_id(0) * BV
     sequence_head = gl.program_id(1)
     planes = gl.num_programs(1)
@@ -981,6 +985,9 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
     )
     b_desc = cdna5.tdm.make_tensor_descriptor(
         group_b, (num_groups * planes * V, K), (K, 1), (BV, K), b_layout
+    )
+    entry_desc = cdna5.tdm.make_tensor_descriptor(
+        group_entry, (num_groups * planes * V, K), (K, 1), (BV, K), b_layout
     )
     rows = value0 + gl.arange(0, BV, layout=gl.SliceLayout(1, layout))
     keys = gl.arange(0, K, layout=gl.SliceLayout(0, layout))
@@ -994,7 +1001,10 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
         cdna5.tdm.async_load(b_desc, [plane * V + value0, 0], b_ring.index(lead))
     for group in range(1, num_groups - 1):
         slot = (group - 1) % RING
-        # Wait for this group's pair only; later groups stay in flight.
+        # Wait for this group's pair; the later groups' loads stay in flight.
+        # The entry stores count too, so from the fourth step on this also
+        # waits for some of those loads. The store that last used this step's
+        # entry slot is older than the pair, so it has left LDS.
         cdna5.tdm.async_wait(2 * (RING - 2))
         ahead = (group + RING - 1) * planes + sequence_head
         cdna5.tdm.async_load(
@@ -1008,8 +1018,14 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
             m_ring.index(slot).load(b_op),
             b_ring.index(slot).load(layout),
         )
-        next_plane = ((group + 1) * planes + sequence_head).to(gl.int64) * (V * K)
-        cdna5.buffer_store(state, group_entry + next_plane, state_offsets)
+        entry_ring.index(slot).store(state)
+        gl.barrier()
+        cdna5.tdm.async_store(
+            entry_desc,
+            [((group + 1) * planes + sequence_head) * V + value0, 0],
+            entry_ring.index(slot),
+        )
+    cdna5.tdm.async_wait(0)
 
 
 def launch_gluon_kda_paged_prefill_gfx1250(
@@ -1534,7 +1550,8 @@ def _launch_state_walk(
                 K=key_dim,
                 V=value_dim,
                 BV=16,
-                num_warps=4,
+                # Eight warps: a step 0.40 -> 0.36 us next to four.
+                num_warps=8,
                 **planned,
             )
 
