@@ -217,6 +217,7 @@ protected:
                                                CacheCoordinator::AdmissionShortfall* admission_shortfall) const {
         _assert(demands_.size() == groups_.size(), "demands/groups size mismatch");
         _assert(shapes_.empty() || shapes_.size() == groups_.size(), "shapes/groups size mismatch");
+        ProfileSpan profile_span{"AdmissionPlanner::fitWithEviction"};
         const bool fast_eligible =
             shapes_.empty() && !copy_in_point_ && !prefix_.device.tail && prefix_.host.per_group.empty();
         if (fast_eligible && fitsWithoutEvictionFast()) {
@@ -308,7 +309,6 @@ protected:
 
     bool fitWithEviction(std::span<const BlockPlacementDemand> block_demands, AdmissionSelectionState& selection,
                          CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
-        ProfileSpan profile_span{"AdmissionPlanner::fitWithEviction"};
         AdmissionCandidateConstraints constraints =
             BuildAdmissionCandidateConstraints(store_, demands_, num_computed_tokens_, prefix_,
                                                planned_claim_locations_, &selection.scratch, publication_);

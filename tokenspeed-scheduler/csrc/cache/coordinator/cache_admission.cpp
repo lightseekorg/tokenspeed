@@ -175,9 +175,12 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         std::max(plan.prefix.device.num_common_tokens, plan.prefix.host.num_common_tokens);
     const std::int32_t kv_tokens = std::max(plan.prefix.device.kv_tokens, plan.prefix.host.kv_tokens);
     const bool state_prefix_cached = plan.prefix.state_at_prompt_end.has_value();
-    AcquiredPrefix acquired_prefix = (admitted_tokens > 0 || state_prefix_cached)
-                                         ? acquirePrefix(std::move(plan.prefix), access_epoch)
-                                         : AcquiredPrefix{};
+    AcquiredPrefix acquired_prefix;
+    if (admitted_tokens > 0 || state_prefix_cached) {
+        acquired_prefix = acquirePrefix(std::move(plan.prefix), access_epoch);
+    } else {
+        ProfileSpan profile_span{"CacheCoordinator::acquirePrefix"};
+    }
     if (!request_access_epoch.has_value()) {
         history_.RecordAdmission(access_epoch);
     }
