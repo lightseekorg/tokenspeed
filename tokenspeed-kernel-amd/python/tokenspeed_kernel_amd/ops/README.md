@@ -4920,9 +4920,9 @@ never reaches memory.
   sigmoid gate, so only the accumulation order differs (at most one ulp).
   Split partials are summed in split order, so results are deterministic.
 - Row counts are runtime arguments within the decode tile buckets (down
-  projection at `4 * H <= 8192`: up to 128, 192 and 256 rows, otherwise up to
+  projection at `4 * H <= 8192`: up to 128, 192, and 256 rows, otherwise up to
   32 and 256; up projection at a single 256 head: up to 32, 64, 128, 192 and
-  256 rows, with a tail: up to 16, 32, 48, 96, 128, 192 and 256) and one
+  256 rows, with a tail: up to 16, 32, 48, 96, 128, 192, and 256) and one
   prefill tile. The workgroup bound is where the
   split-K pair stops beating the GEMM path (cold cache, rows 193 to 256 at
   H2048 / R256: about 25 us against 30 us; 256 rows at H2560 / R320: 1 to 2 us
@@ -4959,9 +4959,9 @@ The up projection gives each workgroup 16 hidden columns (32 for the wide
 buckets) of all four branches as one MFMA tile, one branch per wave, with
 the rank loaded as a power-of-two head and tail (256 + 64 for R320, a single
 256 head for R256) so every load is in flight at once. A single 256 head
-wants about 256 workgroups (16-row tiles up to 32 rows, 32-row tiles to 64,
+uses about 256 workgroups (16-row tiles up to 32 rows, 32-row tiles to 64,
 then 32 x 32 or 32 x 16 tiles, 64 x 32 from 193 rows); a rank with a tail
-prefers fewer, wider tiles. The epilogue
+uses fewer, wider tiles. The epilogue
 multiplies `sigmoid(gate)` with the matching normalized branch and sums the
 four branches across waves, so the gate tensor never reaches memory.
 

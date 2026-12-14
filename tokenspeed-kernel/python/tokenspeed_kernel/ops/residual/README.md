@@ -100,7 +100,7 @@ is bitwise `moe_finalize_gate_add` followed by `gated_residual_combine_norm`.
 
 `triton_hyperconnection_finalize_combine_norm` (gfx950) does both in one
 launch: each program finalizes its token's output row with the finalize
-kernel's code, then combines and normalizes one, two or four branches with
+kernel's code, then combines and normalizes one, two, or four branches with
 the combine-norm kernel's code (`moe_finalize_gate_add_columns` and
 `gated_residual_combine_norm_store`). Both separate kernels reduce a row with
 four warps up to 2,048 columns, so one launch reproduces both reductions there;
