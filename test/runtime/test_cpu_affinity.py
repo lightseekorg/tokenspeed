@@ -150,6 +150,7 @@ def test_npu_spawn_policy_is_independent(
     else:
         monkeypatch.setenv(switch, npu_flag)
     monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", gpu_flag)
+    monkeypatch.setenv("TOKENSPEED_NPU_CPU_TOPOLOGY_PATH", "/etc/npu-cpus.json")
     bound = []
     configured = []
 
@@ -161,8 +162,9 @@ def test_npu_spawn_policy_is_independent(
         finally:
             bound.pop()
 
-    def prepare(device_ids, reserve):
+    def prepare(device_ids, reserve, *, topology_path):
         assert device_ids == (2, 4)
+        assert topology_path == "/etc/npu-cpus.json"
         return bind
 
     @contextmanager

@@ -471,7 +471,9 @@ def prepare_worker_start_context(
         mapping.base_gpu_id + i * mapping.gpu_id_step for i in range(worker_count)
     )
     bind_cpu = prepare_npu_worker_cpu_affinity(
-        device_ids, envs.TOKENSPEED_NPU_CPU_RESERVE_PERCENT.get()
+        device_ids,
+        envs.TOKENSPEED_NPU_CPU_RESERVE_PERCENT.get(),
+        topology_path=envs.TOKENSPEED_NPU_CPU_TOPOLOGY_PATH.get(),
     )
 
     @contextlib.contextmanager

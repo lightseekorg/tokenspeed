@@ -17,16 +17,14 @@ Before you configure worker affinity, prepare the deployment environment:
 - Install the TokenSpeed runtime, `tokenspeed-kernel`, and
   `tokenspeed-kernel-npu` from the same revision. Older NPU wheels do not
   contain this planner.
-- Make the ACL and DCMI libraries and valid device mappings available to the
-  launcher.
+- For automatic placement, make the ACL and DCMI libraries and valid device
+  mappings available to the launcher.
 - Expose `/sys/devices/system/node/node*/cpulist` and
   `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` in the
   container.
-- TokenSpeed partitions a restricted `taskset` or container cpuset; it never
-  expands the allowed CPUs. When a container cpuset exposes mixed SMT widths
-  across physical cores (for example, host system cores reserved linearly),
-  TokenSpeed plans worker masks over the full-width physical cores and leaves
-  partial-SMT cores in the reserved pool.
+- TokenSpeed partitions the CPUs allowed by `taskset` and the container cpuset.
+  The cpuset can expose different numbers of CPUs per NUMA node or only one
+  thread of some SMT cores.
 - If you run independent launchers on the same host, assign them disjoint CPU
   sets as described in [Multiple engines on one
   host](#multiple-engines-on-one-host).
@@ -76,10 +74,45 @@ Configure the launcher environment before starting the server:
    Startup logs report each worker's NPU ordinal, NUMA node, and complete CPU
    mask. Continue with [Verify worker CPU affinity](#verification).
 
+## Assign CPU ranges by visible NPU ID
+
+Set `TOKENSPEED_NPU_CPU_TOPOLOGY_PATH` to a JSON file to supply exact worker
+masks. The keys are the NPU IDs visible to this launcher after device
+remapping. Include one entry for each NPU used by this launch. Values are
+Linux logical CPU IDs, with commas separating inclusive ranges or single IDs.
+
+For example, on a host with one thread per core, two workers sharing NUMA
+node 3 can use 38 of the 48 allowed CPUs in `144-191` and leave 10 free.
+
+```json
+{
+  "0": "144-162",
+  "1": "163-181"
+}
+```
+
+Save the file as `/etc/tokenspeed/npu-cpus.json` and set the path before launch.
+
+```bash
+export TOKENSPEED_NPU_CPU_TOPOLOGY_PATH=/etc/tokenspeed/npu-cpus.json
+```
+
+The launcher reads the file once and skips ACL/DCMI affinity discovery. Choose
+the local CPUs for each NPU yourself. The launcher validates the masks against
+its allowed CPUs and host NUMA and SMT topology. For example, if CPUs 0 and 32
+are siblings, use `"0-3,32-35"` to include both threads of four such cores.
+Include every visible sibling of each selected core, even in a restricted
+cpuset. Each worker needs equal physical and logical CPU counts, exclusive
+cores, and a single NUMA node. The configured reserve is a minimum checked
+against the CPUs left free. Valid masks are applied exactly as written.
+
+An unreadable file, invalid map, or insufficient reserve fails startup before
+any worker starts. Unset the path to return to automatic placement.
+
 ## Optional: Disable automatic worker affinity
 
 To keep the inherited CPU mask or use PTA's `CPU_AFFINITY_CONF`, disable the
-NPU switch before launch:
+NPU switch before launch. This also disables file-based placement.
 
 ```bash
 export TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY=false
@@ -92,14 +125,13 @@ the NPU backend.
 <a id="placement-and-container-requirements"></a>
 ## CPU placement behavior
 
-The NPU implementation lives in `tokenspeed-kernel-npu`. The launcher accesses
-it through `tokenspeed-kernel` and plans all local workers together before the
-native host and PTA create threads:
+The launcher uses `tokenspeed-kernel` to plan all local workers together in
+`tokenspeed-kernel-npu` before the native host and PTA create threads.
 
 ```text
 Allowed CPUs (sched_getaffinity) + sysfs NUMA/SMT relationships
                           +
-Torch-visible NPU IDs -> ACL physical IDs -> DCMI card/chip CPU locality
+Explicit CPU lists OR driver locality (visible IDs -> ACL -> DCMI)
                           |
            equal, disjoint, single-NUMA worker masks
                           |
@@ -114,11 +146,29 @@ subsequently created threads inherit the assignment. ACL discovery runs in a
 short-lived child process, which preserves visible-device mapping without
 creating an NPU context in the launcher.
 
-Missing libraries, invalid device mappings, and incomplete topology fail
-startup with the missing detail. Only DCMI's explicit `NOT_SUPPORT` response
-selects host-NUMA balancing, as on fully connected A3 supernodes. Ascend 910B
-ARM and x86 systems use driver-reported locality; the planner requires no
-architecture-specific core counts or SMT assumptions.
+Automatic placement first maximizes the number of workers using only
+device-local CPUs. When remote placement is unavoidable, the planner prefers
+the lowest total NUMA distance if Linux exposes the distance matrix. If a
+container exposes only NUMA node 0 but includes NPUs attached to node 1,
+workers can still use disjoint cores on node 0. The launcher warns for each
+worker placed outside its reported CPU affinity.
+
+For that placement cost, the planner maximizes the number of full-width
+cores per worker, then adds equal numbers of cores with fewer visible SMT
+threads. It applies the reserve percentage both to the total number of
+visible physical cores and to the group with the most visible siblings.
+For example, with 90 full SMT2 cores and 20 single-thread groups on one node,
+50 full SMT2 cores and 30 single-thread groups on another, and four local
+workers on each, a 20% reserve gives each worker 12 full cores and five
+single-thread groups (17 physical cores, 29 logical CPUs).
+
+If host NUMA or SMT information is missing, the launcher warns and all local
+workers inherit its CPU mask. Automatic placement also skips binding when
+DCMI reports `NOT_SUPPORT` for any device or no equal partition fits.
+An unsupported query leaves locality unknown. Use an explicit CPU map in
+that case. A device whose reported CPU list covers the entire cpuset can
+use any allowed node. Driver errors, inconsistent topology, and failures
+applying a mask propagate to the caller.
 
 Automatic affinity sets only CPU masks. It does not set NUMA memory policy or
 exclude operating-system threads, interrupts, or other applications from

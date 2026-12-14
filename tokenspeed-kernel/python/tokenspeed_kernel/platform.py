@@ -990,10 +990,14 @@ def _hip_host_get_device_pointer(host_ptr: int) -> int:
 
 
 def prepare_npu_worker_cpu_affinity(
-    device_ids: tuple[int, ...], reserve_percent: int
+    device_ids: tuple[int, ...],
+    reserve_percent: int,
+    *,
+    topology_path: str | None = None,
 ) -> Callable[[int], contextlib.AbstractContextManager[None]]:
     """Plan CPU masks for the given visible NPU IDs and reserve percentage.
 
+    An optional topology_path provides exact CPU lists keyed by visible NPU ID.
     The returned callable takes a device ID and binds CPUs for one spawn.
 
     Import the NPU backend only for the NPU launcher; CUDA/ROCm keep their
@@ -1001,4 +1005,6 @@ def prepare_npu_worker_cpu_affinity(
     """
     from tokenspeed_kernel_npu.cpu_affinity import prepare_worker_cpu_affinity
 
-    return prepare_worker_cpu_affinity(device_ids, reserve_percent)
+    return prepare_worker_cpu_affinity(
+        device_ids, reserve_percent, topology_path=topology_path
+    )
