@@ -525,16 +525,22 @@ class EagleHarness(Eagle4):
         caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
         # Full-window verifies gain nothing from a table: its caps would only
         # shrink each round's tree. Only an explicit table still applies.
+        # (Chains and device-chained rounds publish no verify_num: there even
+        # an explicit table caps nothing.)
         full_only = self._verify_full_only()
         if full_only and caps.w_table is not None:
-            if caps.source == "env":
+            publishes = (
+                harness.compute_intensity != "chain_intensity"
+                and not self._device_chain_available
+            )
+            if caps.source == "env" and publishes:
                 logger.warning(
                     "EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_W_TABLE caps the "
                     "trees, but these rounds verify the full window "
                     "(_verify_full_only)."
                 )
             else:
-                logger.info(
+                (logger.warning if caps.source == "env" else logger.info)(
                     "EAGLE-Harness: rounds verify the full window "
                     "(_verify_full_only): no verify width table (%s)",
                     caps.source,

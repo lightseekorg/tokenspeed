@@ -1430,7 +1430,7 @@ def test_requests_verify_the_full_window_where_widths_cannot_narrow(
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("source", ["run_dir", "env", "none"])
+@pytest.mark.parametrize("source", ["run_dir", "env", "none", "env_device_chained"])
 def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
     tmp_path, monkeypatch, caplog, source
 ) -> None:
@@ -1438,21 +1438,26 @@ def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
     from a verify width table, whose caps would only shrink their trees:
     a run directory's (or a shipped) table resolves to none and the missing
     table goes unwarned, while an explicit
-    ``TOKENSPEED_EAGLE_HARNESS_W_TABLE`` still applies, with a warning."""
+    ``TOKENSPEED_EAGLE_HARNESS_W_TABLE`` still applies, with a warning
+    (but for device-chained rounds, which publish no ``verify_num`` to cap:
+    it is dropped too)."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
     drafter = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE).drafter
     drafter.draft_model_runner.mapping = Mapping(rank=0, world_size=2, attn_dp_size=2)
+    explicit = source.startswith("env")
+    if source == "env_device_chained":
+        drafter._device_chain_available = True
     assert drafter._verify_full_only()
     spec = '{"step": 1024, "caps": {"2": [4]}}'
     table = parse_w_table(spec)
-    if source != "env":
+    if not explicit:
         caps = VerifyCaps(table if source == "run_dir" else None, source)
         monkeypatch.setattr(drafter_module, "resolve_verify_caps", lambda *key: caps)
     with (
         envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(spec)
-        if source == "env"
+        if explicit
         else nullcontext()
     ), caplog.at_level(logging.INFO):
         caplog.clear()
@@ -1461,8 +1466,11 @@ def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
         assert drafter._verify_caps == VerifyCaps(table, "env")
         assert "TOKENSPEED_EAGLE_HARNESS_W_TABLE caps the trees" in caplog.text
     else:
-        assert drafter._verify_caps == VerifyCaps(None, source)
+        assert drafter._verify_caps == VerifyCaps(None, "env" if explicit else source)
         assert policy.verify_cap == [NODES] * (policy.max_bs + 1)
+        assert "caps the trees" not in caplog.text
+    if source == "env_device_chained":
+        assert "no verify width table (env)" in caplog.text
     assert "no verify width table for this target" not in caplog.text
 
 
