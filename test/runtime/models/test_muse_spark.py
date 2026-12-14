@@ -558,6 +558,8 @@ class _AddLayer(torch.nn.Module):
         self.comm_manager = SimpleNamespace(
             gather_residual=lambda rows, ctx: rows,
             needs_pre_attn_all_gather=lambda: False,
+            gather_final_residual=lambda rows, ctx: rows,
+            needs_final_all_gather=lambda: False,
         )
 
     def forward(

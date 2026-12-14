@@ -641,7 +641,7 @@ class RuntimeStates:
         block_tables: Mapping[str, torch.Tensor],
         req_pool_indices: torch.Tensor,
         state_group_ids: Sequence[str],
-    ) -> dict[str, torch.Tensor]:
+    ) -> Mapping[str, torch.Tensor]:
         """The batch's block tables with stopped requests' state rows padded.
 
         A padding row (both slots ``-1``) reads the zero state and writes
@@ -655,7 +655,7 @@ class RuntimeStates:
         tables end to end, so one launch reads the stopped flags and pads
         them all; tables laid out any other way take one launch each.
         """
-        tables = dict(block_tables)
+        tables = block_tables
         state_tables = [tables[group_id] for group_id in state_group_ids]
         stacked = _stacked_view(state_tables)
         if stacked is not None:

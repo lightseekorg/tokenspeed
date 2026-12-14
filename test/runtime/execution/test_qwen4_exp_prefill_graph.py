@@ -233,6 +233,7 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
         is_draft=False,
         rows_are_capture_ready=lambda mode: False,
         scores_budget_bytes=lambda: 256 << 20,
+        page_counts_for_topk=lambda ctx, num_rows, queries_per_request: None,
     )
     backend.attention_backend = SimpleNamespace(sparse_topk=SparseTopKShare())
 

@@ -28,6 +28,7 @@ from dataclasses import replace
 from test.runtime.cache_pool_test_utils import (
     make_mha_pool_for_groups,
     make_qsa_pool_for_layers,
+    make_qwen4_exp_recipe,
 )
 from types import SimpleNamespace
 
@@ -99,9 +100,6 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.scheduler_bridge import (
     SchedulerLimits,
     capacity_model,
-)
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
-    prepare_cache_setup,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     FULL_ATTENTION,
@@ -820,6 +818,10 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
         return torch.zeros(8, indexer.block_topk, dtype=torch.int32)
 
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH", path)
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB", str(budget_mb))
+    backend = _qsa_root(
+        kernel_page_size=64, max_bs=4, spec=4, is_draft=False
+    ).indexer_backend
     monkeypatch.setattr(qsa_indexer_module, "qwen4_exp_qsa_block_topk", select_blocks)
     monkeypatch.setattr(
         qsa_indexer_module,
@@ -837,15 +839,19 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
         complete_blocks=complete,
         queries_per_request=8,
         defer_slots=False,
-        max_logits_bytes=budget_mb << 20,
+        live_page_counts=None,
+        backend=backend,
     )
     assert selection.selected_slots is output
     assert selection.selected_blocks.shape == (8, indexer.block_topk)
     assert selection.block_size == indexer.compress_ratio
     assert len(calls) == 1
     assert calls[0]["path"] == path
-    assert calls[0]["max_logits_bytes"] == budget_mb << 20
+    # The backend's budget: the env value, raised to one decode step's scores.
+    assert calls[0]["max_logits_bytes"] == backend.scores_budget_bytes()
+    assert backend.scores_budget_bytes() >= budget_mb << 20
     assert calls[0]["queries_per_request"] == 8
+    assert calls[0]["live_page_counts"] is None
 
 
 def test_qsa_deferred_slots_stay_with_the_eager_target_forward() -> None:
@@ -1636,7 +1642,10 @@ def test_qwen4_exp_qsa_select_slots_matches_reference(defer_slots) -> None:
         complete_blocks=complete.to(torch.int32),
         queries_per_request=1,
         defer_slots=defer_slots,
-        max_logits_bytes=256 << 20,
+        live_page_counts=None,
+        backend=_qsa_root(
+            kernel_page_size=64, max_bs=4, spec=4, is_draft=False
+        ).indexer_backend,
     )
     selected = physical_slots(selection.selected_slots)
     for row in range(2):
@@ -2611,11 +2620,10 @@ def test_qwen4_exp_cache_recipe_adds_ple_and_qsa_groups() -> None:
         kv_offload_config=None,
         mamba_ssm_dtype="float32",
         enable_qsa_prefill_bf16_scratch=False,
-        qwen4_exp_flat_kv=False,
     )
 
-    setup = prepare_cache_setup(
-        family="qwen4_exp",
+    setup = make_qwen4_exp_recipe(
+        flat_kv=False,
         server_args=server_args,
         model_config=model_config,
         attn_config=attn_config,
@@ -2625,7 +2633,7 @@ def test_qwen4_exp_cache_recipe_adds_ple_and_qsa_groups() -> None:
         probe_batch_rows=None,
         decode_input_tokens=1,
         overlap_schedule_depth=0,
-    )
+    ).setup()
     fields = {field.field_id: field for field in setup.spec.memory_plan.fields}
     groups = {group.group_id: group for group in setup.spec.cache_group_specs}
 
@@ -2781,10 +2789,9 @@ def _fp8_kv_qwen4_exp_cache_setup(*, with_ple: bool):
         mamba_ssm_dtype="float32",
         mapping=Mapping(rank=0, world_size=1),
         enable_qsa_prefill_bf16_scratch=False,
-        qwen4_exp_flat_kv=False,
     )
-    return prepare_cache_setup(
-        family="qwen4_exp",
+    return make_qwen4_exp_recipe(
+        flat_kv=False,
         server_args=server_args,
         model_config=model_config,
         attn_config=attn_config,
@@ -2794,7 +2801,7 @@ def _fp8_kv_qwen4_exp_cache_setup(*, with_ple: bool):
         probe_batch_rows=None,
         decode_input_tokens=1,
         overlap_schedule_depth=0,
-    )
+    ).setup()
 
 
 def test_qwen4_exp_ple_state_wider_than_an_fp8_k_page_adds_no_parent_bytes() -> None:

@@ -142,7 +142,7 @@ The registry keeps the same split, one-token and multi-token producer choices:
 | `vllm_triton_kda_recoverssm_verify` | FP16/BF16 activations and generic head geometry |
 | `cute_dsl_kda_recoverssm_verify` | SM100/103/107, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
 | `cute_dsl_kda_fused_paged_verify_step` | SM100/103/107, BF16, 128-wide heads/gate rank, one-token windows |
-| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 when the batch has at most 16 requests or the launch uses whole-head value tiles |
+| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–8 at any batch size, and windows 9–16 when `batch_size * num_heads <= 192` |
 
 `kda_fused_paged_verify_fuses_producers` resolves the fixed window and padded
 batch geometry before the caller prepares projections. Split verification uses
@@ -226,6 +226,15 @@ record's key, weighted by the later decays, becomes a row that a separate pass
 multiplies by the window's decayed keys and queries while the base copy lands,
 and each value channel adds its records' U weighted by those rows' products.
 Requests without records skip all of it.
+
+On whole-head tiles (FP32 checkpoint, factored rows, windows of 4 to 8
+tokens), the fused window multiplies on tcgen05 tensor cores in TF32 instead:
+one MMA chain takes the base tile, copied into a swizzled K-major layout, times
+the records' decay-scaled M, and another the factored and history rows times
+M, both into TMEM. Key and query norms, coefficients, the records' share, and
+the solve stay FP32 on CUDA cores, so outputs, corrections, and committed
+states differ from the CUDA-core product by TF32 rounding of the checkpoint and
+M.
 
 On Blackwell (`sm_100` / `sm_103` / `sm_107`), whole-head (128-row) BF16 states with
 `window >= 4` and 16-byte aligned base addresses and page/head strides

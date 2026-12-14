@@ -594,6 +594,9 @@ if platform.is_amd:
         invoke_sigmoid_bias_topk_route_prefill_gluon,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
+        ROUTER_TOPK_MAX_EXPERTS as _GFX950_SIGMOID_ROUTER_MAX_EXPERTS,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
         ROUTER_TOPK_MAX_TOKENS as _GFX950_SIGMOID_ROUTER_MAX_TOKENS,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
@@ -673,10 +676,10 @@ if platform.is_amd:
         traits={
             # Beats the router GEMM (two hipBLASLt kernels) plus the top-k
             # kernel up to 32 rows; its token tiles re-read the weight too
-            # often beyond that. Each lane owns E / 64 experts (at most 8)
-            # and a program 16 experts per wave.
+            # often beyond that. A routing lane scans ceil(E / 64) keys per
+            # round; past 512 experts the separate kernels win.
             "tokens": frozenset(range(1, _GFX950_SIGMOID_ROUTER_MAX_TOKENS + 1)),
-            "experts": frozenset({128, 256, 512}),
+            "experts": frozenset(range(1, _GFX950_SIGMOID_ROUTER_MAX_EXPERTS + 1)),
             "hidden_alignment": frozenset({512}),
             "top_k": frozenset(range(1, 17)),
             "routing_kind": frozenset({"bias"}),
@@ -3202,6 +3205,7 @@ if platform.is_amd:
             "internal_activation_dtype": frozenset({"mxfp4"}),
             "supports_bias": frozenset({False}),
             "combine_order": frozenset({"rank"}),
+            "supports_out": frozenset({True}),
         },
         # Beats the portable Triton dynamic-MXFP4 path on gfx950.
         priority=Priority.SPECIALIZED,
@@ -3219,6 +3223,7 @@ if platform.is_amd:
         enable_pdl: bool = False,
         *,
         routing_prepared: object | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply SiLU experts with dynamic MXFP4 activations and MXFP4 weights.
 
@@ -3244,12 +3249,15 @@ if platform.is_amd:
                 these routes, already filled (MXFP4 tokens and the expert
                 grouping, by the fused gfx950 router); the prep launch is
                 then skipped. None runs it.
+            out: Contiguous BF16 ``[tokens, hidden]`` destination of the
+                finalized output, or None for a new tensor.
 
         Returns:
-            BF16 output ``[tokens, hidden]``, or with ``do_finalize=False``
-            ``(route_outputs [tokens * top_k, hidden], FP32 route weights,
-            None)``; a shared expert fused by ``fuse_shared_expert`` adds its
-            ``[tokens, hidden]`` rows after the routed ones.
+            BF16 output ``[tokens, hidden]`` (``out`` when given), or with
+            ``do_finalize=False`` ``(route_outputs [tokens * top_k, hidden],
+            FP32 route weights, None)``; a shared expert fused by
+            ``fuse_shared_expert`` adds its ``[tokens, hidden]`` rows after
+            the routed ones.
         """
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
@@ -3276,6 +3284,7 @@ if platform.is_amd:
             swiglu_limit=swiglu_limit,
             shared=_a4w4_shared_expert(w),
             prepared=_a4w4_prepared(routing_prepared),
+            out=out,
         )
 
     def _a4w4_prepared(routing_prepared: object | None) -> A4W4PreparedRouting | None:

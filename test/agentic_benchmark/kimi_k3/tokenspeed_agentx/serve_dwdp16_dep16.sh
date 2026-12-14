@@ -36,6 +36,8 @@ export TOKENIZER_PATH="${TOKENIZER_PATH:?real-file copy of the model tokenizer, 
 export DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:?local lightseekorg/kimi-k3-eagle3-mla snapshot}"
 export DISAGGREGATION_IB_DEVICE="${DISAGGREGATION_IB_DEVICE:-mlx5_0,mlx5_1,mlx5_2,mlx5_3}"
 export NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+export SERVED_MODEL_NAME=kimi-k3-agentx-pd
+export SHARED_L2_PROVIDER_BYTES=360777252864 SHARED_L2_HEAD_PROVIDER_BYTES=200000000000
 RUN_DIR="$SCRIPT_DIR/outputs/serve_$(date +%Y%m%d_%H%M%S)"
 
 mapfile -t NODES < <(scontrol show hostnames "$(squeue -h -j "$JOBID" -o '%N')")
@@ -59,7 +61,7 @@ SRUN_ARGS=(
     --container-name="$CONTAINER_NAME"
     --container-mounts="$CONTAINER_MOUNTS"
     --container-workdir="$SCRIPT_DIR"
-    --container-env=NVIDIA_VISIBLE_DEVICES,NVIDIA_DRIVER_CAPABILITIES
+    --container-env=NVIDIA_VISIBLE_DEVICES,NVIDIA_DRIVER_CAPABILITIES,SHARED_L2_PROVIDER_BYTES,SHARED_L2_HEAD_PROVIDER_BYTES
     --container-remap-root
     --no-container-mount-home
     --container-writable
@@ -107,8 +109,8 @@ providers_joined() {
 
 wait_for_engines() {
     "${SRUN[@]}" --nodes=1 --ntasks=1 --nodelist="$AGENTX_HEAD" --job-name="${STEP_PREFIX}_ready" "${SRUN_ARGS[@]}" \
-        python3 engine_control.py wait-ready --gateway "http://$AGENTX_HEAD:8002" \
-        --prefill-dp-size 16 --decode-dp-size 16 --timeout-s 10800 > "$RUN_DIR/readiness.log" 2>&1 &
+        python3 engine_control.py wait-ready --deployment dwdp16_dep16 --gateway "http://$AGENTX_HEAD:8002" \
+        --model "$SERVED_MODEL_NAME" --timeout-s 10800 > "$RUN_DIR/readiness.log" 2>&1 &
     local ready=$! pid
     while kill -0 "$ready" 2>/dev/null; do
         for pid in "${STEP_PIDS[@]}"; do
@@ -149,12 +151,35 @@ launch decode "$DECODE_NODELIST" "$RUN_DIR/decode-%N.log" bash configs/decode_de
 launch prefill "$PREFILL_NODELIST" "$RUN_DIR/prefill-%N.log" bash configs/prefill_dwdp16.sh
 wait_for_engines
 
+prefill_metrics=()
+decode_metrics=()
+metrics_urls=()
+for node in "${NODES[@]:0:4}"; do
+    prefill_metrics+=("$node:19090")
+    metrics_urls+=("http://$node:19090/metrics")
+done
+for node in "${NODES[@]:4:4}"; do
+    decode_metrics+=("$node:19091")
+    metrics_urls+=("http://$node:19091/metrics")
+done
+SRT_PREFILL_ENDPOINTS=$(IFS=,; echo "${prefill_metrics[*]}")
+SRT_DECODE_ENDPOINTS=$(IFS=,; echo "${decode_metrics[*]}")
+SERVER_METRICS_URLS=$(IFS=,; echo "${metrics_urls[*]}")
+
+shared_l2_pool_bytes=$((2 * SHARED_L2_HEAD_PROVIDER_BYTES + 2 * (${#NODES[@]} - 1) * SHARED_L2_PROVIDER_BYTES))
+shared_l2_pool_gb=$((shared_l2_pool_bytes / 1000000000 + (shared_l2_pool_bytes % 1000000000 != 0)))
 cat > "$RUN_DIR/endpoints.env" <<ENDPOINTS
+DEPLOYMENT=dwdp16_dep16
 AGENTX_HEAD=$AGENTX_HEAD
 GATEWAY_URL=http://$AGENTX_HEAD:8002
 SHARED_L2_OWNER=tcp://$AGENTX_HEAD:47100
 MODEL_PATH=$MODEL_PATH
 TOKENIZER_PATH=$TOKENIZER_PATH
+SERVED_MODEL_NAME=$SERVED_MODEL_NAME
+SERVER_METRICS_URLS=$SERVER_METRICS_URLS
+SRT_PREFILL_ENDPOINTS=$SRT_PREFILL_ENDPOINTS
+SRT_DECODE_ENDPOINTS=$SRT_DECODE_ENDPOINTS
+KV_OFFLOAD_DRAM_SIZE=${shared_l2_pool_gb}GB
 ENDPOINTS
 echo "Ready: http://$AGENTX_HEAD:8002; run bench_agentx.sh with SERVE_DIR=$RUN_DIR"
 wait -n "${STEP_PIDS[@]}"

@@ -45,7 +45,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
@@ -1170,6 +1170,8 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
 
 class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
     """Kimi-K3.1 top-level model: the K3 model over a DSA text config."""
+
+    supports_expert_placement: ClassVar[bool] = True
 
     def __init__(self, config, mapping: Mapping, **kwargs) -> None:
         if not config.text_config.dsa_layer_ids:

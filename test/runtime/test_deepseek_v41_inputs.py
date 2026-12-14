@@ -1062,7 +1062,9 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     executor.drafter = None
     executor.full_vocab_topk = None
     executor._samples_from_vocab_shard = False
-    executor.attn_backend = SimpleNamespace(warmup_prefill_kernels=lambda: None)
+    executor.attn_backend = SimpleNamespace(
+        warmup_prefill_kernels=lambda: None, warmup_decode_kernels=lambda: None
+    )
     executor.draft_attn_backend = None
     pg = PrefillGraph.__new__(PrefillGraph)
     pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")

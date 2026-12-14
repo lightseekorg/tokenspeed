@@ -103,10 +103,11 @@ For TP8, enable either or both operator-level QCP paths with:
 --disable-prefill-graph
 ```
 
-Each query size is either 1 (disabled) or the attention TP size. Indexer QCP
-also requires sufficiently long query/history windows. Attention thresholds
-are set by `--deepseek-v41-attention-query-min-tokens` and
-`--deepseek-v41-attention-query-swa-min-tokens`.
+Each query size is either 1 (disabled) or the attention TP size. Only
+attention QCP requires `--disable-prefill-graph`; indexer QCP also runs under
+the prefill graph and requires sufficiently long query/history windows.
+Attention thresholds are set by `--deepseek-v41-attention-query-min-tokens`
+and `--deepseek-v41-attention-query-swa-min-tokens`.
 
 For V4.1 aggregated KVP+DCP, select the backend and matching sizes:
 

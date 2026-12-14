@@ -390,22 +390,49 @@ def test_tactic_hooks_must_exist_on_upstream_runner():
         _require_tactic_hooks(CacheOnly)
 
 
-def test_runner_rebinding_requires_cloned_global_reference():
-    def uses_runner():
-        return TrtllmMoERunner
+def test_runner_rebinding_requires_every_entry_through_cloned_globals():
+    def entry():
+        return get_trtllm_moe_sm100_module()
+
+    def factory():
+        return _get_trtllm_moe_sm100_module_impl()
+
+    def impl():
+        return _build_trtllm_moe_namespace()
+
+    def builder():
+        def operator():
+            return TrtllmMoERunner
+
+        return operator
 
     def omits_runner():
         return None
 
-    namespace = {"trtllm_fp4_block_scale_moe": uses_runner}
+    chain = {
+        "trtllm_fp4_block_scale_moe": entry,
+        "trtllm_fp4_block_scale_routed_moe": entry,
+        "trtllm_fp4_block_scale_moe_routing_tile_n": entry,
+        "get_trtllm_moe_sm100_module": factory,
+        "_get_trtllm_moe_sm100_module_impl": impl,
+        "_build_trtllm_moe_namespace": builder,
+    }
+    namespace = dict(chain)
     with pytest.raises(RuntimeError, match="through cloned globals"):
         _require_runner_rebinding(namespace)
 
-    namespace["trtllm_fp4_block_scale_moe"] = _clone(uses_runner, namespace)
+    for name, function in chain.items():
+        namespace[name] = _clone(function, namespace)
     _require_runner_rebinding(namespace)
 
-    namespace["trtllm_fp4_block_scale_moe"] = _clone(omits_runner, namespace)
-    with pytest.raises(RuntimeError, match="no longer construct"):
+    # One public entry left on upstream globals bypasses the private runner.
+    namespace["trtllm_fp4_block_scale_routed_moe"] = entry
+    with pytest.raises(RuntimeError, match="trtllm_fp4_block_scale_routed_moe"):
+        _require_runner_rebinding(namespace)
+
+    namespace["trtllm_fp4_block_scale_routed_moe"] = _clone(entry, namespace)
+    namespace["_build_trtllm_moe_namespace"] = _clone(omits_runner, namespace)
+    with pytest.raises(RuntimeError, match="_build_trtllm_moe_namespace"):
         _require_runner_rebinding(namespace)
 
 

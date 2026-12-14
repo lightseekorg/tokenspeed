@@ -362,6 +362,12 @@ differently:
 
 A checkpoint that declares no `block_size` leaves both flags as given.
 
+For a native `DSparkDraftModel`, set `is_causal` or `dflash_config.causal`
+to `true` to mask later proposal rows, or `false` for bidirectional block
+attention. `is_causal` takes precedence. TokenSpeed supplies the published
+Ergo draft's causal declaration when it loads the matching target and draft together.
+Legacy DSpark exports without these fields retain bidirectional blocks.
+
 ### DFlash2 architectures
 
 A checkpoint whose architecture is `DFlash2DraftModel` uses the same `DFLASH`

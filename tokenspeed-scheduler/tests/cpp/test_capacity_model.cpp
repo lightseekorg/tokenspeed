@@ -355,4 +355,50 @@ TEST(CapacityModelTest, ReadsNoPageCounts) {
     EXPECT_THROW(CapacityModel{cfg}, std::invalid_argument);
 }
 
+class SpeculativeTailReserveSuite : public SchedulerTestSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        return SizedConfig(
+            SizingConfig(Role::kFused, 128, 256, 8, 0, true, {Full("full", 128, 1), Sliding("draft", 128, 1024, 1)}),
+            32);
+    }
+};
+
+TEST_F(SpeculativeTailReserveSuite, DraftBlockPastOutputLimitHasRealPages) {
+    constexpr std::int32_t prompt = 256;
+    constexpr std::int32_t limit = 768;
+    constexpr std::int32_t width = 8;
+    Submit(RequestSpec{.request_id = "r", .tokens = MakeTokens(prompt), .max_new_tokens = limit - prompt});
+    const ExecutionPlan prefill = PlanOnce();
+    ASSERT_NE(FindForwardBatch(prefill), nullptr);
+    SendForwardDone("r", {101});
+    for (std::int32_t frontier = prompt; frontier < limit - 1; ++frontier) {
+        const ExecutionPlan plan = PlanOnce();
+        const ForwardBatch* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr) << "frontier=" << frontier;
+        ASSERT_EQ(batch->input_lengths, std::vector<std::int32_t>{width});
+        const auto tables = batch->BlockTables();
+        // One accepted token still needs a full next draft block.
+        const std::int32_t draft_end = frontier + 1 + width;
+        for (const std::string group : {"full", "draft"}) {
+            const auto& pages = tables.at(group).at(0);
+            const std::int32_t last_page = (draft_end - 1) / 128;
+            ASSERT_GT(pages.size(), static_cast<std::size_t>(last_page)) << group << " frontier=" << frontier;
+            ASSERT_GT(pages[last_page], 0) << group << " frontier=" << frontier;
+        }
+        SendForwardDone("r", {102});
+    }
+    SendFinish("r");
+    PlanOnce();
+    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+}
+
+TEST(CapacityModelTest, SingleRequestIncludesDraftPastItsOutputLimit) {
+    for (const Role role : {Role::kFused, Role::kD}) {
+        const auto config = SizingConfig(role, 128, 256, 8, 0, true, {Full("full", 128, 1)});
+        const CapacityModel model{config};
+        EXPECT_GE(model.SingleRequestGroupPages(768)[0], 7);
+    }
+}
+
 }  // namespace tokenspeed::test

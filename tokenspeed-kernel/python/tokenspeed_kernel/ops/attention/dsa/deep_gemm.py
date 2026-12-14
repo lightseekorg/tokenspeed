@@ -154,10 +154,10 @@ def _pad_index_heads(
 
 
 @functools.cache
-def _warmup_dcp_topk(capacity: int, device: torch.device) -> None:
+def _warmup_dcp_topk(capacity: int, device: torch.device, enable_pdl: bool) -> None:
     # Batch geometry can choose a different cluster during capture. Compile all
     # variants of this capacity on the first eager call, as the V4.1 indexer does.
-    _dcp_deep_select.warmup((capacity,), device)
+    _dcp_deep_select.warmup((capacity,), device, enable_pdl=enable_pdl)
 
 
 def _dcp_topk_supports_lengths(scores: torch.Tensor, topk: int) -> bool:
@@ -296,7 +296,7 @@ def _select_dcp_index_candidates(
     elif deep_select:
         selector = _dcp_deep_select
         capacity = selector.capacity_for(topk)
-        _warmup_dcp_topk(capacity, scores.device)
+        _warmup_dcp_topk(capacity, scores.device, pdl_enabled())
         cluster_size = selector.choose_cluster_size(
             *scores.shape, capacity, platform.sm_count
         )

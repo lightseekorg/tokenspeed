@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.metadata.block_lengths import broadcast_block_lengths
 from tokenspeed_kernel.ops.metadata.block_table_rows import (
     BLOCK_TABLE_ROW_FIELDS,
     expand_block_table_rows,
+    uses_compact_block_table_upload,
 )
 from tokenspeed_kernel.ops.metadata.decode_input_ids import gather_decode_input_ids
 from tokenspeed_kernel.ops.metadata.draft_round import prepare_draft_round
@@ -66,6 +67,7 @@ __all__ = [
     "apply_stop_conditions",
     "broadcast_block_lengths",
     "expand_block_table_rows",
+    "uses_compact_block_table_upload",
     "expand_k_row_lengths",
     "expand_k_row_requests",
     "gather_decode_input_ids",
