@@ -1088,7 +1088,9 @@ def test_dsa_compact_index_pages_mixed_rows_graph_replay(device, page, causal_dt
             torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
 
     def run():
-        return index_candidates.compact_index_pages(table, requests, causal, page)
+        return index_candidates.compact_index_pages(
+            table, requests, causal, page, query_group_size=1
+        )
 
     check(run())
     full = causal.clone()
@@ -1122,7 +1124,9 @@ def test_deep_gemm_index_candidates_graph_and_empty_rows(device, heads):
     )
     requests = torch.tensor([0, 1, -1, 9, 0], dtype=torch.int32, device=device)
     lens = torch.tensor([193, 80, 15, 15, 0], dtype=torch.int32, device=device)
-    pages, positions, lengths = compact_index_pages(table, requests, lens, 64)
+    pages, positions, lengths = compact_index_pages(
+        table, requests, lens, 64, query_group_size=1
+    )
     assert pages[0, :3].tolist() == [3, 1, 2]
     assert positions[0, :3].tolist() == [0, 2, 3]
     assert lengths.flatten().tolist() == [129, 0, 0, 0, 0]
@@ -1272,6 +1276,7 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
             lens,
             page_size=page_size,
             logits_dtype=torch.float32,
+            query_group_size=None,
         )
 
     def candidates(start, end, pages=None):
@@ -1299,6 +1304,7 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
             page_size=64,
             solution="triton",
             logits_dtype=torch.float32,
+            query_group_size=None,
         )
         is None
     )
@@ -1317,6 +1323,7 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
         pages.pages,
         pages.positions,
         pages.lengths,
+        query_group_size=1,
     )
     with pytest.raises(ValueError, match="planned for"):
         dsa_index_candidates(
