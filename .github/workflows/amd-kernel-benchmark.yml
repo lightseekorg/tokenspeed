@@ -5,18 +5,7 @@ name: AMD Kernel Benchmark
 # waiting for model tests. Pull requests always start it, so it always reports
 # `finish`; plan.py decides whether the benchmark runs.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "python/pyproject.toml"
-      - "python/tokenspeed/**"
-      - "tokenspeed-kernel/**"
-      - "tokenspeed-kernel-amd/**"
-      - "tokenspeed-engine/**"
-      - "tokenspeed-scheduler/**"
-      - "test/**"
-      - ".github/workflows/amd-kernel-benchmark.yml"
-      - ".github/actions/run-arc/**"
+  workflow_call:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]

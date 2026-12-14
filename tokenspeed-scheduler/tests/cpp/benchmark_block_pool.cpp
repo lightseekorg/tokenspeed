@@ -45,10 +45,10 @@ void Require(bool condition, const char* message) {
 }
 
 // Reproduce with the same optimized build and an otherwise idle CPU:
-//   cmake -S tokenspeed-scheduler -B /tmp/tokenspeed-scheduler-bench \
-//     -DCMAKE_BUILD_TYPE=Release -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON \
+//   cmake -S tokenspeed-scheduler -B /tmp/tokenspeed-scheduler-bench
+//     -DCMAKE_BUILD_TYPE=Release -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON
 //     -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF
-//   cmake --build /tmp/tokenspeed-scheduler-bench \
+//   cmake --build /tmp/tokenspeed-scheduler-bench
 //     --target tokenspeed_scheduler_block_pool_benchmark -j4
 //   /tmp/tokenspeed-scheduler-bench/tokenspeed_scheduler_block_pool_benchmark
 // One warmup and seven samples per case; each sample grows 16 requests by one
@@ -73,7 +73,8 @@ void AllocateAndRelease() {
                 pool.RegisterGroup(0, packing, buckets);
                 GroupAllocator allocator(packing, 0, buckets, 0);
                 auto seeds = pool.AcquireBlocks(0, fragmented * packing, std::vector<std::int32_t>(buckets, 0));
-                Require(seeds.size() == static_cast<std::size_t>(fragmented * packing), "seeding failed");
+                Require(seeds.size() == static_cast<std::size_t>(fragmented) * static_cast<std::size_t>(packing),
+                        "seeding failed");
                 for (auto& seed : seeds) {
                     const auto location = seed->Location();
                     if (location.slot_index == (location.lcm_block_id - 1) % packing) {

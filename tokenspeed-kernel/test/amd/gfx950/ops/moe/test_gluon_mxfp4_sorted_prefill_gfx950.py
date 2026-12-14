@@ -49,6 +49,11 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (  # noqa: E402
     sorted_route_capacity,
 )
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (  # noqa: E402
+    _mxfp4_quantize_sorted_scale_kernel,
+    _quantize_mxfp4_activation,
+    quantize_mxfp4_sorted_scale,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (  # noqa: E402
     empty_swizzled_cdna4_mxfp4_scale,
 )
@@ -160,6 +165,7 @@ def test_deterministic_sort_is_the_stable_expert_order(
             use_minimum_route_chunks=minimum,
             runtime_rows=runtime_rows,
             deterministic_order=True,
+            single_chunk=False,
             expert_start=start,
         )
 
@@ -188,6 +194,157 @@ def test_deterministic_sort_is_the_stable_expert_order(
     ]
     again = sort()[0]
     assert torch.equal(again[: len(expected)], sorted_ids[: len(expected)])
+
+
+def _decode_routes(rows: int, top_k: int, global_experts: int, seed: int):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    ids = torch.rand(rows, global_experts, device="cuda", generator=g).topk(top_k)
+    ids = ids.indices.to(torch.int32).contiguous()
+    weights = torch.rand(rows, top_k, device="cuda", generator=g)
+    return ids, weights
+
+
+def _decode_sort(ids, weights, experts, start, deterministic, single_chunk, route_rank):
+    return moe_sorting.gluon_moe_sorting(
+        ids,
+        weights,
+        experts,
+        HIDDEN,
+        torch.bfloat16,
+        32,
+        use_minimum_route_chunks=False,
+        runtime_rows=False,
+        deterministic_order=deterministic,
+        single_chunk=single_chunk,
+        expert_start=start,
+        route_rank=route_rank,
+    )
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize(
+    "rows, experts, start",
+    [
+        (9, 256, 0),  # 72 routes: 256-route histogram tile
+        (40, 256, 0),  # 320 routes: 512-route tile
+        (100, 32, 32),  # an EP shard: routes outside it get no slot
+        (383, 256, 0),  # 3064 routes: the largest one-chunk sort served
+    ],
+)
+def test_single_chunk_sort_matches_the_chunked_sort_and_records_slots(
+    rows, experts, start, deterministic
+) -> None:
+    ids, weights = _decode_routes(rows, TOP_K, 256, rows)
+    rank = torch.full((rows * TOP_K,), 7, device="cuda", dtype=torch.int32)
+    ids1, weights1, blocks1, valid1, _ = _decode_sort(
+        ids, weights, experts, start, deterministic, True, rank
+    )
+    ids0, weights0, blocks0, valid0, _ = _decode_sort(
+        ids, weights, experts, start, deterministic, False, None
+    )
+
+    n = int(valid0[0])
+    assert torch.equal(valid1, valid0)
+    assert torch.equal(blocks1[: n // 32], blocks0[: n // 32])
+    if deterministic:
+        assert torch.equal(ids1[:n], ids0[:n])
+    else:
+        # Atomics may order an expert's routes differently, but its slot
+        # range holds the same routes.
+        def keys(sorted_ids, blocks):
+            expert = blocks[: n // 32].repeat_interleave(32).long()
+            return ((expert << 32) | sorted_ids[:n].long()).sort().values
+
+        assert torch.equal(keys(ids1, blocks1), keys(ids0, blocks0))
+    routed = (ids1[:n] & 0xFFFFFF) < rows
+    tokens = (ids1[:n][routed] & 0xFFFFFF).long()
+    slots = (ids1[:n][routed] >> 24).long()
+    assert torch.equal(weights1[:n][routed], weights[tokens, slots])
+
+    # Each local route's rank is its sorted slot; other routes have none.
+    flat = ids.flatten()
+    local = (flat >= start) & (flat < start + experts)
+    route = torch.arange(rows * TOP_K, device="cuda", dtype=torch.int32)
+    packed = ((route % TOP_K) << 24) | (route // TOP_K)
+    assert torch.all(rank[~local] == -1)
+    assert torch.equal(ids1[rank[local].long()], packed[local])
+
+
+@pytest.mark.parametrize("zero_out", [False, True])
+@pytest.mark.parametrize(
+    "rows, top_k, global_experts, experts, start, hidden",
+    [
+        (12, 6, 384, 384, 0, 5120),  # V4.1 target layer
+        (132, 3, 128, 128, 0, 5120),  # V4.1 draft layer
+        (300, TOP_K, 256, 32, 32, HIDDEN),  # an EP shard
+    ],
+)
+def test_sorted_scale_quantize_writes_the_quantize_and_gather_bytes(
+    rows, top_k, global_experts, experts, start, hidden, zero_out
+) -> None:
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    x = 3 * torch.randn(rows, hidden, device="cuda", generator=g)
+    x = x.to(torch.bfloat16)
+    x[0, :64] = 0  # an all-zero scale group
+    ids, weights = _decode_routes(rows, top_k, global_experts, rows + 1)
+    rank = torch.empty((rows * top_k,), device="cuda", dtype=torch.int32)
+    sorted_ids, _, _, valid, _ = _decode_sort(
+        ids, weights, experts, start, True, True, rank
+    )
+    out = torch.full((rows, hidden), 7.0, device="cuda", dtype=torch.bfloat16)
+
+    codes, scales = quantize_mxfp4_sorted_scale(
+        x, rank, sorted_ids, valid, top_k, out if zero_out else None
+    )
+
+    want_codes, token_scales = _quantize_mxfp4_activation(x)
+    want_scales = scale.gather_package_cdna4_scale(
+        token_scales,
+        sorted_ids,
+        source_rows=rows,
+        cols=hidden,
+        top_k=top_k,
+        flatten_topk=False,
+    )
+    assert torch.equal(codes, want_codes)
+    # Whole 32-row scale blocks up to the valid extent, padding slots included.
+    extent = int(valid[0]) // 32 * 32 * hidden // 32
+    assert torch.equal(scales.view(-1)[:extent], want_scales.view(-1)[:extent])
+    assert torch.all(out == (0.0 if zero_out else 7.0))
+
+
+def test_decode_sort_and_sorted_scale_quantize_reuse_their_compilations() -> None:
+    """Decode row counts reuse the sort and sorted-scale quantize binaries.
+
+    Row counts and the zeroing choice are runtime values: after one call per
+    histogram tile, every row count of the one-chunk sort reuses the compiled
+    kernels.
+    """
+    hidden = 5120
+    x = torch.randn(512, hidden, device="cuda").to(torch.bfloat16)
+    out = torch.empty((512, hidden), device="cuda", dtype=torch.bfloat16)
+
+    def run(rows: int, zero_out: bool) -> None:
+        ids, weights = _decode_routes(rows, 6, 384, rows)
+        rank = torch.empty((rows * 6,), device="cuda", dtype=torch.int32)
+        sorted_ids, _, _, valid, _ = _decode_sort(
+            ids, weights, 384, 0, False, True, rank
+        )
+        quantize_mxfp4_sorted_scale(
+            x[:rows], rank, sorted_ids, valid, 6, out[:rows] if zero_out else None
+        )
+
+    # 6-route rows: 256-, 512- and 1024-route histogram tiles.
+    for rows in (9, 43, 100):
+        run(rows, True)
+    with assert_no_triton_compile(
+        moe_sorting.gluon_mxfp4_moe_sort_histogram_prefix_gfx950,
+        moe_sorting._moe_sorting_stage4_kernel,
+        _mxfp4_quantize_sorted_scale_kernel,
+    ):
+        for rows in (12, 16, 32, 48, 64, 85, 96, 128, 200, 256, 384, 500):
+            run(rows, rows % 2 == 0)
+    torch.cuda.synchronize()
 
 
 @pytest.mark.parametrize("rows", [9, 300, 1100])
@@ -334,6 +491,7 @@ def _sort(ids, weights, hidden: int, block_m: int):
         use_minimum_route_chunks=False,
         runtime_rows=False,
         deterministic_order=True,
+        single_chunk=False,
     )
     return sorted_ids, sorted_weights, expert_ids, valid
 
@@ -612,6 +770,7 @@ def _stage2(
         input_sorted=True,
         a_format="e2m1",
         wide_tile=wide_tile,
+        out_initialized=False,
     )
     return result.view(torch.int16)
 
@@ -891,6 +1050,7 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
             input_sorted=True,
             a_format="e2m1",
             wide_tile=True,
+            out_initialized=False,
         )
 
 

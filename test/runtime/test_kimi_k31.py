@@ -64,6 +64,7 @@ from tokenspeed.runtime.layers.attention.registry import (
     _validate_mla_dcp_backend,
 )
 from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
+from tokenspeed.runtime.moe.expert_location import build_expert_placement
 from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -133,6 +134,34 @@ def _load_k31_model_config(tmp_path: Path) -> ModelConfig:
 
 
 # ---------------------------------------------------------------- config
+
+
+def test_k31_static_placement_preserves_logical_routes(tmp_path) -> None:
+    model = _load_k31_model_config(tmp_path)
+    model.hf_config.text_config.num_experts = 896
+    args = ServerArgs(
+        model=str(tmp_path),
+        world_size=24,
+        nnodes=6,
+        nprocs_per_node=4,
+        attn_tp_size=1,
+        data_parallel_size=24,
+        moe_tp_size=1,
+        ep_size=24,
+        ep_num_redundant_experts=16,
+        ep_dispatch_algorithm="static",
+        all2all_backend="none",
+    )
+    args.device = "cpu"
+    args.mapping.rank = 23
+    placement = build_expert_placement(args, model, draft=False)
+    assert placement.local_slot_logical_experts(1, 23) == [
+        *range(874, 896),
+        *range(16),
+    ]
+    slots = placement.rank_dispatch_map()[1].long()
+    logical = placement.physical_to_logical_map[1, slots]
+    torch.testing.assert_close(logical, torch.arange(896))
 
 
 def test_config_parses_dsa_geometry_and_layer_map(tmp_path) -> None:
@@ -1695,7 +1724,7 @@ def test_the_fused_decode_topk_is_pinned_only_where_every_round_fits(
     cap = dsa_cute_dsl.FUSED_DECODE_TOPK_MAX_REQUESTS
     monkeypatch.setitem(global_server_args_dict, "max_num_seqs", cap)
     if _indexer_attention(index_topk=2048).decode_topk_solution is None:
-        pytest.skip("needs the fused decode top-k (SM100-SM103)")
+        pytest.skip("needs the fused decode top-k (SM100-SM107)")
     monkeypatch.setitem(global_server_args_dict, "max_num_seqs", cap + 1)
     attention = _indexer_attention(index_topk=2048)
     assert attention.decode_topk_solution is None
@@ -1722,7 +1751,7 @@ def test_decode_topk_scores_the_query_the_index_k_write_quantized(
     torch.manual_seed(2)
     attention = _indexer_attention(index_topk=2048)
     if not attention.index_k_write_quantizes_query:
-        pytest.skip("needs the fused decode top-k (SM100-SM103)")
+        pytest.skip("needs the fused decode top-k (SM100-SM107)")
     pool, _ = _k31_pool("cuda", num_lcm_blocks=2)
     block_ids = list(range(23, 5, -1))
     seq_len = 2200
@@ -3060,7 +3089,7 @@ def test_a_decode_round_quantizes_its_query_in_the_index_k_write(
         dsa_kernel_solution=None,
     )
     if not attention.index_k_write_quantizes_query:
-        pytest.skip("needs the fused decode top-k (SM100-SM103)")
+        pytest.skip("needs the fused decode top-k (SM100-SM107)")
     hidden = torch.randn(total, 256, device="cuda", dtype=torch.bfloat16)
     order = torch.randperm(num_blocks, generator=torch.Generator().manual_seed(3))
     blocks = (order + 1).tolist()
@@ -3283,7 +3312,7 @@ def test_a_decode_chain_round_runs_the_fused_front(
     )
     front = attention.decode_front
     if front is None:
-        pytest.skip("needs the fused decode front (SM100-SM103)")
+        pytest.skip("needs the fused decode front (SM100-SM107)")
     attention.indexer.fuse_key_weight_projections()
     attention.fuse_query_projections()
     weight = attention.pack_decode_projection()

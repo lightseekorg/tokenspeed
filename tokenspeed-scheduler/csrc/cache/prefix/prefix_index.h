@@ -103,7 +103,9 @@ private:
         }
         EvictionOrderMap::iterator Insert(EvictionOrderMap::node_type& node) noexcept {
             const auto position = entries_.insert(hint_, std::move(node));
-            FatalCheck(node.empty(), "an extracted node restores its unique order key");
+            // A successful node insert leaves the node handle empty; check that it did.
+            FatalCheck(node.empty(),  // NOLINT(bugprone-use-after-move)
+                       "an extracted node restores its unique order key");
             hint_ = position;
             return position;
         }
@@ -1760,7 +1762,6 @@ private:
             }
         }
         if (CacheEntry* peer = entry_it->common_peer) {
-            CacheEntries& source = cache_index.common_source ? cache_index : *cache_index.common_peer;
             CacheEntry& source_entry = cache_index.common_source ? *entry_it : *peer;
             source_entry.common_order.Reset();
             source_entry.boundary.SetPaired(false);

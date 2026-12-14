@@ -31,7 +31,7 @@
 #include "cache/prefix/prefix_hasher.h"
 #include "cache_test_access.h"
 
-using namespace tokenspeed;
+using namespace tokenspeed;  // NOLINT(google-build-using-namespace): a standalone benchmark binary
 
 int main(int argc, char** argv) {
     if (argc != 4) {
