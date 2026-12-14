@@ -920,7 +920,7 @@ def _check_native_tp_shared_tail_on_cuda():
     fork = StreamFork(aux)
 
     def tail(rows, *, overlap):
-        with fork.scope(enable=True, overlap=overlap):
+        with fork.scope(enable=True, overlap=overlap, hip_graph=False):
             with fork.branch_after_main():
                 # A one-device stand-in for RS's fresh output allocation.
                 reduced = shared[:rows].clone()
