@@ -157,8 +157,8 @@ E4M3 with UE8M0 ceiling scales. It does not use checkpoint input calibration
 scales because execution dynamically quantizes activations.
 
 The Triton conversion writes the new weights and scales directly, without a
-full BF16 staging tensor. Its outputs are row-major; provider-specific weight
-shuffling is a separate load step. The registered `aiter_mxfp8` MoE provider
-uses this conversion in its weight-preparation hook before shuffling for
-gfx950 execution. See [MoE ops](../moe/README.md#experimental-amd-nvfp4-checkpoint-experts)
+full BF16 staging tensor. Its row-major outputs feed the registered `gluon`
+MXFP8 MoE provider directly, without shuffling. The provider calls this
+conversion from its weight-preparation hook for gfx950 execution.
+See [MoE ops](../moe/README.md#amd-nvfp4-checkpoint-experts)
 for the provider's supported activation, routing, and parallelism contract.

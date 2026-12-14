@@ -1087,7 +1087,7 @@ def _mxfp8_quantize_kernel(
     out_row_stride,
     scale_row_stride,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     group = tl.program_id(1)
     offs = group * 32 + tl.arange(0, 32)
 

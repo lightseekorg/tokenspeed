@@ -823,7 +823,6 @@ export const recipes: Recipe[] = [
         topology: "4 or 8 GPUs",
         weights: "MXFP8 (NVFP4 experts converted on load)",
         bin: "ts serve",
-        env: ["AITER_FLYDSL_FORCE_REDUCE=1"],
         setup: ["model_dir=$(hf download MiniMaxAI/MiniMax-M3.1-Flash --quiet)"],
         model: '"$model_dir"',
         args: [
@@ -831,7 +830,7 @@ export const recipes: Recipe[] = [
           "--dtype bfloat16",
           "--kv-cache-dtype bfloat16",
           "--attention-backend triton",
-          "--moe-backend aiter_mxfp8",
+          "--moe-backend gluon",
           "--max-model-len 10240",
           "--max-total-tokens 655360",
           "--max-num-seqs 64",
@@ -869,7 +868,7 @@ export const recipes: Recipe[] = [
           "  http://127.0.0.1:8000/readiness"
         ].join("\n"),
         notes: [
-          "Target-only serving. See the recipe page for the optional AITER/FlyDSL dependencies. The MI355X selection also covers MI350X (gfx950)."
+          "Target-only serving with in-tree Gluon experts. The MI355X selection also covers MI350X (gfx950)."
         ]
       }
     ]

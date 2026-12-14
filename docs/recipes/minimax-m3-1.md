@@ -23,7 +23,7 @@ The configuration uses the common MXFP8 loader baseline; the kernel registry
 checks the selected expert provider's hardware and operation requirements
 during model construction, before checkpoint weights are loaded.
 On Blackwell, projections use MXFP8 and routed experts use NVFP4. On AMD
-gfx950, the optional `aiter_mxfp8` provider converts stored NVFP4 experts to
+gfx950, the in-tree `gluon` provider converts stored NVFP4 experts to
 MXFP8 once at load time.
 
 ## Launch the server
@@ -42,8 +42,8 @@ On AMD, turn on **Docker image** to use `lightseekorg/tokenspeed-amd` instead
 of an existing environment. Open a shell in a container with GPU and serving
 port access before running the download and launch commands. If the published
 image does not yet include these changes, build `docker/Dockerfile.amd` from
-the matching checkout. Install the optional AITER/FlyDSL dependencies below
-in that environment.
+the matching checkout. The AMD expert path uses the in-tree Triton/Gluon
+kernels without additional expert-library dependencies.
 
 Run the verification request from another terminal on the server host. It
 prints `200` when TokenSpeed is ready to accept requests.
@@ -65,26 +65,20 @@ command. The AMD configuration already serves the target alone.
 ## AMD MI350X / MI355X
 
 The target-only AMD path uses MXFP8 projections/experts and BF16 KV with
-`--attention-backend triton --moe-backend aiter_mxfp8`. It supports TP4 and TP8
+`--attention-backend triton --moe-backend gluon`. It supports TP4 and TP8
 with EP1. Expert conversion preserves separate gate/up global scales and the
 BF16 rounding before MXFP8 quantization. This is not native FP4 expert execution.
 
-Use an AITER/FlyDSL build providing `ActivationType.Swiglu`, per-1x32 MXFP8
-quantization, interleaved expert layouts and `swiglu_limit`. Validation used
-`amd-aiter==0.1.29` and `flydsl==0.4.2`. The optional
-`tokenspeed-kernel/python/requirements/rocm-aiter.txt` pins the AITER v0.1.29
-source commit and FlyDSL version. After installing the ROCm environment,
-set `AITER_USE_SYSTEM_TRITON=1` and install that file with
-`python3 -m pip install --no-build-isolation -r` followed by its path. This
-builds AITER against the installed PyTorch and retains the existing Triton.
-ROCm setup builds
-`torch_memory_saver==0.0.10` from source with `TMS_PLATFORM=hip`; PyPI's CUDA
-wheels are not a substitute.
+The in-tree Gluon kernels use native scaled MXFP8 matrix instructions for
+both expert projections, apply generalized clamped SwiGLU, and combine routed
+outputs in FP32 in route-slot order before rounding to BF16. Weight and
+activation scales cover groups of 32 values. No AITER/FlyDSL installation or
+weight shuffling is needed.
 
-The builder sets `AITER_FLYDSL_FORCE_REDUCE=1`. This explicit reduction setting
-is the tested configuration for repeatability and memory release/resume;
-it avoids BF16 atomic route accumulation. Keep a writable AITER/FlyDSL cache
-when serving from a read-only image. These bounds cover the fixed 8K/1K
-validation workload, not a million-token context claim. AMD speculative,
-multimodal and compressed-KV configurations are outside this recipe's
-validation scope.
+ROCm setup builds `torch_memory_saver` with HIP support; CUDA wheels are not
+a substitute. Weight preparation runs inside the caller's CPU-backed weights
+region so release/resume preserves the prepared weights.
+
+The recipe bounds target the fixed 8K/1K workload, not a million-token context
+claim. AMD speculative, multimodal and compressed-KV configurations remain
+outside this recipe's validation scope.

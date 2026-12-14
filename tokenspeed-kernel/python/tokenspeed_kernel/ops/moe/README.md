@@ -1494,17 +1494,23 @@ row count stays runtime, with M1 and capacity-8 kernels built together before
 capture. The native tile is a temporary CUDA implementation preserving the
 validated arithmetic; no AOT files or task-specific loader are needed.
 
-## Experimental AMD NVFP4 checkpoint experts
+## AMD NVFP4 checkpoint experts
 
-`aiter_mxfp8` reads canonical concatenated NVFP4 checkpoint weights on gfx950,
-converts them to MXFP8 group32 execution weights, and preserves independent
-gate/up decode scales. It accepts BF16 activations, precomputed FP32 route
-weights, EP=1, and generalized SwiGLU with alpha 1.702, beta 1 and a positive
-clamp limit. TokenSpeed owns TP reduction. Hidden and TP-local intermediate
-dimensions must be divisible by 64 for the shuffled weight tiles.
+The in-tree `gluon` provider on gfx950 reads canonical concatenated NVFP4
+checkpoint weights and converts them to row-major MXFP8 group32 weights once
+at load time, preserving independent gate/up decode scales and BF16 rounding.
+It accepts BF16 activations, precomputed FP32 route weights, EP1, and
+generalized clamped SwiGLU with finite alpha/beta and a positive finite limit.
+Hidden and TP-local intermediate dimensions must be divisible by 32.
 
-Install a compatible optional AITER/FlyDSL stack. Bring-up explicitly uses
-`AITER_FLYDSL_FORCE_REDUCE=1` to avoid BF16 atomic expert accumulation; this
-does not claim batch invariance. Deferred finalization, PDL and expert-parallel
-execution are rejected. Prepare weights inside the caller's CPU-backed weights
-region; the retained layout metadata shares that region's storage.
+Gluon sorts routes on-device and performs gate/up and down projections with
+native scaled MFMAs. The gate/up stage fuses activation and rounds to BF16
+before MXFP8 activation quantization. Down projections and route-slot-order
+combination accumulate in FP32; only the final result rounds to BF16.
+Invalid expert IDs contribute zero; repeated IDs keep separate route slots.
+TokenSpeed owns TP reduction. Deferred finalization, PDL and expert-parallel
+execution are rejected. The aligner requires fewer than 2^24 tokens, at most
+256 route slots per token, and a padded route count below 2^31.
+
+Prepare weights inside the caller's CPU-backed weights region. The provider
+retains no auxiliary device bank and requires no external expert library.

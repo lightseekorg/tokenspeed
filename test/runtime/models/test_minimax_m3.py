@@ -435,7 +435,7 @@ def test_minimax_m3_mxfp8_nvfp4_quant_dispatch_and_expert_names(
     if torch.version.hip:
         assert (
             layer.mlp.experts.plan["apply_kernel_name"]
-            == "aiter_mxfp8_precomputed_moe_apply"
+            == "gluon_mxfp8_precomputed_moe_apply_gfx950"
         )
 
     # compressed-tensors global scales are multipliers; the runtime loads
@@ -464,12 +464,12 @@ def test_minimax_m3_mxfp8_nvfp4_quant_dispatch_and_expert_names(
     "vendor,arch,backend,accepted",
     [
         ("amd", (9, 5), "auto", True),
-        ("amd", (9, 5), "aiter_mxfp8", True),
+        ("amd", (9, 5), "gluon", True),
         ("amd", (9, 4), "auto", False),
         ("amd", (12, 5), "auto", False),
         ("amd", (9, 5), "flashinfer_trtllm", False),
-        ("nvidia", (9, 0), "aiter_mxfp8", False),
-        ("nvidia", (10, 0), "aiter_mxfp8", False),
+        ("nvidia", (9, 0), "gluon", False),
+        ("nvidia", (10, 0), "gluon", False),
     ],
 )
 def test_mxfp8_nvfp4_provider_hardware_admission(
@@ -486,9 +486,8 @@ def test_mxfp8_nvfp4_provider_hardware_admission(
     from tokenspeed.runtime.layers.moe import utils as moe_utils
     from tokenspeed.runtime.model_loader.loader import _get_quantization_config
 
-    # Install the provider even for rejection cases so missing dependencies
-    # cannot hide a broken hardware restriction. No expert kernels are run.
-    pytest.importorskip("aiter")
+    # Exercise the in-tree provider even for rejected hardware configurations.
+    # Model construction uses meta tensors; no expert kernels are run.
     config = _tiny_config()
     config.text_config.intermediate_size = 256
     config.architectures = ["MiniMaxM3SparseForConditionalGeneration"]
@@ -522,7 +521,7 @@ def test_mxfp8_nvfp4_provider_hardware_admission(
         if accepted:
             model = _build_model(monkeypatch, quant_config=quant_config, config=config)
             assert model.model.layers[3].mlp.experts.plan["apply_kernel_name"] == (
-                "aiter_mxfp8_precomputed_moe_apply"
+                "gluon_mxfp8_precomputed_moe_apply_gfx950"
             )
         else:
             with pytest.raises(NoKernelFoundError, match="moe.*apply"):
