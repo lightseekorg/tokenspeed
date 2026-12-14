@@ -337,11 +337,13 @@ def _dense_layouts(block_m, block_n, block_k, warp_bases, partitioned):
     return padded_a, padded_b, wmma_layout
 
 
-@gluon.jit(
-    launch_metadata=_wmma_tdm_dense_launch_metadata,
-    do_not_specialize=["ACTUAL_M", "split_stride"],
-)
-def _wmma_tdm_dense_kernel(
+@gluon.jit
+def _wmma_tdm_dense_tile(
+    pid_n,
+    pid_split,
+    pid_m,
+    column_programs,
+    row_tiles,
     a_ptr,
     b_ptr,
     out_ptr,
@@ -390,46 +392,13 @@ def _wmma_tdm_dense_kernel(
     query_start=None,
     QUERY_HEADS: gl.constexpr = 0,
 ):
-    """CDNA5 dense projection with an optional add3 or sigmoid-gate epilogue.
-
-    Program ``(n, split, m)`` owns one BLOCK_M-row, BLOCK_N-column output tile
-    over one K partition, so B streams once per row tile. WARP_BASES places the
-    warps on 16x16 WMMA tiles; the tiles they leave repeat in registers. Rows
-    past ACTUAL_M and, unless EVEN_N, columns past N load as zero and are not
-    stored. A single partition stores in ``out_ptr``'s dtype; several store
-    FP32 partials for a separate reduction.
-
-    ``GROUPS > 1`` runs that many independent GEMMs in one launch: axis 0 holds
-    every group's column tiles, group g reads A, B and writes the output at
-    element offsets g * stride_ag/bg/og, and its partials are columns
-    [g * N, (g + 1) * N) of ``GROUPS * N``-wide partial rows.
-
-    ``GATE`` multiplies the output-dtype product by the sigmoid of the gate
-    element at its position (rows ``stride_gate_m`` apart, group g at
-    g * stride_og), in FP32.
-
-    ``SIGMOID_COLUMNS`` also stores the FP32 sigmoid of the output-dtype
-    product of columns [sigmoid_start, sigmoid_end), as ``tl.sigmoid`` of the
-    stored value computes it, at ``sigmoid_ptr`` (column sigmoid_start first,
-    rows ``stride_sigmoid_m`` apart).
-
-    ``ROLLED_K`` loops over the K tiles that issue a load instead of
-    unrolling them, with the same WMMAs in the same order, so every output
-    keeps its sum.
-
-    ``QUERY_HEADS > 0`` also packs the stored product's columns
-    ``[query_start, query_start + 128 * QUERY_HEADS)`` as
-    ``pack_index_queries`` does (``_pack_index_query_tile``).
-    """
-    pid_n = gl.program_id(0)
-    pid_split = gl.program_id(1)
-    pid_m = gl.program_id(2)
+    """``_wmma_tdm_dense_kernel``'s program ``(pid_n, pid_split, pid_m)`` of a
+    grid of ``column_programs`` column programs and ``row_tiles`` row tiles,
+    for a launch that runs the tile among other programs."""
     if NUM_XCDS > 1:
         # Workgroups are dispatched round-robin over the XCDs. Give each XCD a
         # contiguous run of tiles with a column strip's row tiles adjacent, so
         # they read its B through one L2.
-        column_programs = gl.num_programs(0)
-        row_tiles = gl.num_programs(2)
         num_tiles = column_programs * SPLIT_K * row_tiles
         pid = pid_n + column_programs * (pid_split + SPLIT_K * pid_m)
         xcd = pid % NUM_XCDS
@@ -706,6 +675,146 @@ def _wmma_tdm_dense_kernel(
             + tile_n[None, :]
         ).to(gl.int32)
         gl.amd.cdna5.buffer_store(acc, partial_ptr, partial_offsets, mask=mask)
+
+@gluon.jit(
+    launch_metadata=_wmma_tdm_dense_launch_metadata,
+    do_not_specialize=["ACTUAL_M", "split_stride"],
+)
+def _wmma_tdm_dense_kernel(
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    stride_om,
+    stride_on,
+    partial_ptr,
+    split_stride,
+    partial_row_stride,
+    addend_a_ptr,
+    addend_b_ptr,
+    stride_addend_am,
+    stride_addend_bm,
+    stride_ag,
+    stride_bg,
+    stride_og,
+    gate_ptr,
+    stride_gate_m,
+    sigmoid_ptr,
+    stride_sigmoid_m,
+    sigmoid_start,
+    sigmoid_end,
+    ACTUAL_M,
+    N,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    K: gl.constexpr,
+    SPLIT_K: gl.constexpr,
+    WARP_BASES: gl.constexpr,
+    EVEN_N: gl.constexpr,
+    ADD3: gl.constexpr,
+    GROUPS: gl.constexpr,
+    GATE: gl.constexpr = False,
+    NUM_XCDS: gl.constexpr = 1,
+    PARTITIONED: gl.constexpr = False,
+    SIGMOID_COLUMNS: gl.constexpr = False,
+    B_CACHE_MODIFIER: gl.constexpr = "",
+    ROLLED_K: gl.constexpr = False,
+    query_codes_ptr=None,
+    query_scales_ptr=None,
+    query_start=None,
+    QUERY_HEADS: gl.constexpr = 0,
+):
+    """CDNA5 dense projection with an optional add3 or sigmoid-gate epilogue.
+
+    Program ``(n, split, m)`` owns one BLOCK_M-row, BLOCK_N-column output tile
+    over one K partition, so B streams once per row tile. WARP_BASES places the
+    warps on 16x16 WMMA tiles; the tiles they leave repeat in registers. Rows
+    past ACTUAL_M and, unless EVEN_N, columns past N load as zero and are not
+    stored. A single partition stores in ``out_ptr``'s dtype; several store
+    FP32 partials for a separate reduction.
+
+    ``GROUPS > 1`` runs that many independent GEMMs in one launch: axis 0 holds
+    every group's column tiles, group g reads A, B and writes the output at
+    element offsets g * stride_ag/bg/og, and its partials are columns
+    [g * N, (g + 1) * N) of ``GROUPS * N``-wide partial rows.
+
+    ``GATE`` multiplies the output-dtype product by the sigmoid of the gate
+    element at its position (rows ``stride_gate_m`` apart, group g at
+    g * stride_og), in FP32.
+
+    ``SIGMOID_COLUMNS`` also stores the FP32 sigmoid of the output-dtype
+    product of columns [sigmoid_start, sigmoid_end), as ``tl.sigmoid`` of the
+    stored value computes it, at ``sigmoid_ptr`` (column sigmoid_start first,
+    rows ``stride_sigmoid_m`` apart).
+
+    ``ROLLED_K`` loops over the K tiles that issue a load instead of
+    unrolling them, with the same WMMAs in the same order, so every output
+    keeps its sum.
+
+    ``QUERY_HEADS > 0`` also packs the stored product's columns
+    ``[query_start, query_start + 128 * QUERY_HEADS)`` as
+    ``pack_index_queries`` does (``_pack_index_query_tile``).
+    """
+    _wmma_tdm_dense_tile(
+        gl.program_id(0),
+        gl.program_id(1),
+        gl.program_id(2),
+        gl.num_programs(0),
+        gl.num_programs(2),
+        a_ptr=a_ptr,
+        b_ptr=b_ptr,
+        out_ptr=out_ptr,
+        stride_am=stride_am,
+        stride_ak=stride_ak,
+        stride_bn=stride_bn,
+        stride_bk=stride_bk,
+        stride_om=stride_om,
+        stride_on=stride_on,
+        partial_ptr=partial_ptr,
+        split_stride=split_stride,
+        partial_row_stride=partial_row_stride,
+        addend_a_ptr=addend_a_ptr,
+        addend_b_ptr=addend_b_ptr,
+        stride_addend_am=stride_addend_am,
+        stride_addend_bm=stride_addend_bm,
+        stride_ag=stride_ag,
+        stride_bg=stride_bg,
+        stride_og=stride_og,
+        gate_ptr=gate_ptr,
+        stride_gate_m=stride_gate_m,
+        sigmoid_ptr=sigmoid_ptr,
+        stride_sigmoid_m=stride_sigmoid_m,
+        sigmoid_start=sigmoid_start,
+        sigmoid_end=sigmoid_end,
+        ACTUAL_M=ACTUAL_M,
+        N=N,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        NUM_BUFFERS=NUM_BUFFERS,
+        K=K,
+        SPLIT_K=SPLIT_K,
+        WARP_BASES=WARP_BASES,
+        EVEN_N=EVEN_N,
+        ADD3=ADD3,
+        GROUPS=GROUPS,
+        GATE=GATE,
+        NUM_XCDS=NUM_XCDS,
+        PARTITIONED=PARTITIONED,
+        SIGMOID_COLUMNS=SIGMOID_COLUMNS,
+        B_CACHE_MODIFIER=B_CACHE_MODIFIER,
+        ROLLED_K=ROLLED_K,
+        query_codes_ptr=query_codes_ptr,
+        query_scales_ptr=query_scales_ptr,
+        query_start=query_start,
+        QUERY_HEADS=QUERY_HEADS,
+    )
+
 
 
 def _gluon_wmma_dense_reduce_gfx1250_launch_metadata(grid, kernel, args):
