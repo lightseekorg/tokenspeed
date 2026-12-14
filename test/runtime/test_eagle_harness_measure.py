@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -270,6 +271,26 @@ def test_attention_samples_cover_the_context_grid(
         # From one step to the stop by a sixteenth of a step, once per width.
         assert len(records) == 2 * len(range(64, 1025, 4))
         assert all(r.time_intervals > 0 and r.measure_count == 2 for r in records)
+
+
+def test_an_eager_batch_measures_full_window_verifies(monkeypatch) -> None:
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+
+    monkeypatch.setattr(
+        measure_run, "eagle_harness_device_chain_available", lambda: False
+    )
+    args = SimpleNamespace(
+        compute_intensity="high_intensity",
+        num_draft_tokens=32,
+        max_cudagraph_capture_size=16,
+    )
+    widths = [1, 4, 8, 16, 32]
+    graphed = measure_run.measured_verify_rows(args, 16, widths)
+    assert graphed == {4: [1, 4], 8: [8], 16: [16], 32: [32]}
+    # Past the CUDA graph sizes every width verifies the full window.
+    assert measure_run.measured_verify_rows(args, 17, widths) == {32: widths}
+    args.max_cudagraph_capture_size = None
+    assert measure_run.measured_verify_rows(args, 17, widths) == graphed
 
 
 if __name__ == "__main__":

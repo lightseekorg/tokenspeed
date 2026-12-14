@@ -336,6 +336,29 @@ def _full_attention_layers(config) -> int:
     return sum(t == "full_attention" for t in types)
 
 
+def measured_verify_rows(args, batch_size: int, verifies) -> dict[int, list[int]]:
+    """The rows per request each verify width forwards (the narrowest verify
+    graph holding it) -> those widths. A batch past the CUDA graph sizes
+    runs eagerly, at the full window, as chains and device-chained rounds
+    do."""
+    eager = (
+        args.max_cudagraph_capture_size is not None
+        and batch_size > args.max_cudagraph_capture_size
+    )
+    full_only = (
+        args.compute_intensity == "chain_intensity"
+        or eagle_harness_device_chain_available()
+        or eager
+    )
+    verify_rows: dict[int, list[int]] = {}
+    for w in verifies:
+        rows = verify_graph_width(
+            batch_size, w, args.num_draft_tokens, full_only=full_only
+        )
+        verify_rows.setdefault(rows, []).append(w)
+    return verify_rows
+
+
 def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) -> bool:
     """Measure one batch size; whether its averages converged."""
     from tokenspeed.runtime.entrypoints.wire_driver import generate_request
@@ -368,14 +391,7 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     repeat = 8 if args.fast else 16
     if args.context_stop >= 16384:
         repeat = max(repeat // 2, 1)
-    # A verify width forwards the rows of the narrowest verify graph holding it.
-    full_only = ci == "chain_intensity" or eagle_harness_device_chain_available()
-    verify_rows: dict[int, list[int]] = {}
-    for w in verifies:
-        rows = verify_graph_width(
-            batch_size, w, args.num_draft_tokens, full_only=full_only
-        )
-        verify_rows.setdefault(rows, []).append(w)
+    verify_rows = measured_verify_rows(args, batch_size, verifies)
     timings = [
         ("llm", widths, rows, args.num_draft_tokens, (heads, kv_heads, head_dim), 0)
         for rows, widths in sorted(verify_rows.items())
