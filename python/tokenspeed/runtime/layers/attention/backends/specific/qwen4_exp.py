@@ -255,6 +255,9 @@ class Qwen4ExpBackend(AttentionBackend):
         # PLE and the QSA indexer keep their breaks and retain nothing.
         self.attention_backend.init_prefill_graph_state(max_num_tokens, max_bs)
 
+    def build_deferred_metadata(self) -> None:
+        self.attention_backend.build_deferred_metadata()
+
     def register_step_counter(self, step_counter: StepCounter) -> None:
         # Kept here as well: the prefill graph reads the root's counter to
         # keep layerwise transfer on the ordinary route.

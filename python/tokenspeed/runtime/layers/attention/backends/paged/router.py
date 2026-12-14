@@ -320,6 +320,10 @@ class CacheGroupRouter(AttentionBackend):
         for leaf in self.leaves.values():
             leaf.init_prefill_graph_state(max_num_tokens, max_bs)
 
+    def build_deferred_metadata(self) -> None:
+        for leaf in self.leaves.values():
+            leaf.build_deferred_metadata()
+
     def preallocate_history_gather_workspace(self, max_model_len: int) -> int:
         return sum(
             leaf.preallocate_history_gather_workspace(max_model_len)

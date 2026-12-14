@@ -224,12 +224,6 @@ _active_buffer_pool: ContextVar[object | None] = ContextVar(
 )
 
 
-def allocating_in_named_region() -> bool:
-    """Whether allocations made now land in an enabled saver's named region
-    (``named_region``), which keeps them across the ``weights`` lifecycle."""
-    return _active_buffer_pool.get() is not None
-
-
 _communication_initializers: ContextVar[list[Callable[[], None]] | None] = ContextVar(
     "tokenspeed_communication_initializers", default=None
 )

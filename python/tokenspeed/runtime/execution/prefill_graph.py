@@ -1527,6 +1527,8 @@ class PrefillGraph:
                 forward_mode=ForwardMode.EXTEND,
                 **extend_kwargs,
             )
+            # The capture keeps this metadata: build what the forward would defer here.
+            self.attn_backend.build_deferred_metadata()
             if draft_attn_backend is not None:
                 prepare_draft_extend_metadata(
                     draft_attn_backend,
@@ -1538,6 +1540,7 @@ class PrefillGraph:
                     forward_mode=ForwardMode.EXTEND,
                     **extend_kwargs,
                 )
+                draft_attn_backend.build_deferred_metadata()
         return ctx
 
     # ------------------------------------------------------------------

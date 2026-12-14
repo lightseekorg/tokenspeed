@@ -105,9 +105,6 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
 from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
 from tokenspeed.runtime.utils.host_sync import host_to_device
 from tokenspeed.runtime.utils.tensor import upload_packed
-from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
-    allocating_in_named_region,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -1179,9 +1176,6 @@ class MambaAttnBackend(AttentionBackend):
         else:
             # A prefill-graph replay swaps in capacity metadata that plans its own.
             self.forward_metadata.plans_on_first_read = True
-            if allocating_in_named_region():
-                # Metadata a managed region retains (startup capture) plans inside it.
-                self._eager_prefill_metadata()
         # The split decode tail refreshes its own metadata first; publish the
         # complete forward's extend layout only after that refresh finishes.
         self._prefill_request_layout = request_layout
@@ -2832,6 +2826,9 @@ class MambaAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         """Return the device boundary tensor consumed by prefill scans."""
         return query_start_loc
+
+    def build_deferred_metadata(self) -> None:
+        self._eager_prefill_metadata()
 
     def _eager_prefill_metadata(self) -> MambaForwardMetadata:
         """``forward_metadata``, with an eager extend's convolution metadata

@@ -1110,6 +1110,9 @@ class InklingAttnBackend(AttentionBackend):
     # CUDA graph hooks (decode-only, like the inner backend's)
     # ------------------------------------------------------------------
 
+    def build_deferred_metadata(self) -> None:
+        self.inner.build_deferred_metadata()
+
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
         """Allocate the static conv metadata the breakable prefill graphs bake.
 

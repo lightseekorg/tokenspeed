@@ -413,7 +413,8 @@ def capacity(saver):
     contexts = {
         bucket: graph.make_dummy_batch(bucket, 1) for bucket, _ in graph._captures
     }
-    # A capture-time dummy batch's metadata, read as its warmup forward reads it.
+    # Capture plans a dummy batch's metadata in its region, before the warmup reads it.
+    assert backend.forward_metadata.conv_prefill_metadata is not None
     retained.append(backend._eager_prefill_metadata())
 
     def extend(req_pool_indices, lens, lens_cpu):
@@ -459,15 +460,17 @@ def capacity(saver):
                 continue
             with saver.named_region("attention_state"):
                 graph.make_dummy_batch(bucket, bs)
-            # A serving extend's metadata, replaced unread by the retained capacity.
+            # Serving inits in the region (saver enabled) and still defers its plans.
             ib = graph.input_buffers
-            backend.init_forward_metadata(
-                **extend(
-                    ib.req_pool_indices_buf[:bs],
-                    ib.extend_seq_lens_buf[:bs],
-                    ib.extend_seq_lens_cpu[:bs].clone(),
+            with saver.named_region("attention_state"):
+                backend.init_forward_metadata(
+                    **extend(
+                        ib.req_pool_indices_buf[:bs],
+                        ib.extend_seq_lens_buf[:bs],
+                        ib.extend_seq_lens_cpu[:bs].clone(),
+                    )
                 )
-            )
+            assert backend.forward_metadata.conv_prefill_metadata is None
             backend.prepare_prefill_metadata(
                 bucket, bs, ForwardMode.EXTEND, capture=False
             )
