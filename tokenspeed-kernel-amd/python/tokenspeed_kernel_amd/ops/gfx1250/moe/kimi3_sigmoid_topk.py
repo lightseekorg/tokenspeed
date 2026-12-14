@@ -296,10 +296,12 @@ def kimi3_sigmoid_bias_topk_gfx1250(
     return topk_weights, topk_ids
 
 
-#: Rows of the fused launch: from two, where the decode router and the dense
-#: decode projection are the regular path's kernels, through the dense
-#: kernel's single 16-row tile.
-_SHARED_DOWN_ROWS = (2, 16)
+#: Rows of the fused launch: from two, where the decode router is the regular
+#: path's kernel, through the rows measured faster in one launch (MI455X, cold
+#: weights, router then K3's 7168 x 768 shared down -> one launch: 8 rows
+#: 4.5 -> 2.5 us, 32 rows 5.2 -> 3.1, 64 rows 5.6 -> 4.8, 128 rows 5.5 -> 4.6,
+#: 288 rows 7.4 -> 6.8; routing programs ahead of the tiles measured the same).
+_SHARED_DOWN_ROWS = (2, 288)
 
 
 @gluon.jit(do_not_specialize=["tokens"])
@@ -321,31 +323,36 @@ def _kimi3_sigmoid_bias_topk_shared_down_gfx1250_kernel(
     HAS_DISPATCH_MAP: gl.constexpr,
     N: gl.constexpr,
     K: gl.constexpr,
+    BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
     WARP_BASES: gl.constexpr,
     NUM_XCDS: gl.constexpr,
-    DOWN_PROGRAMS: gl.constexpr,
+    PARTITIONED: gl.constexpr,
+    B_CACHE_MODIFIER: gl.constexpr,
+    ROLLED_K: gl.constexpr,
+    COLUMN_PROGRAMS: gl.constexpr,
+    ROW_TILES: gl.constexpr,
 ):
     """Route the rows and project the shared experts' down in one launch.
 
     The two only read the latent input's outputs, so neither waits on the
-    other. The first DOWN_PROGRAMS programs are the dense kernel's column
-    tiles of ``[tokens, K] x [N, K]`` (``_wmma_tdm_dense_tile``: its grid,
-    program for program, so its XCD order holds and every output keeps its
-    bits); the programs after them route one row each
+    other. The first ``COLUMN_PROGRAMS * ROW_TILES`` programs are the dense
+    kernel's grid of ``[tokens, K] x [N, K]``, program for program
+    (``_wmma_tdm_dense_tile``), so its XCD order holds and every output keeps
+    its bits; the programs after them route one row each
     (``_kimi3_sigmoid_bias_topk_row``).
     """
+    DOWN_PROGRAMS: gl.constexpr = COLUMN_PROGRAMS * ROW_TILES
     program = gl.program_id(0)
     if program < DOWN_PROGRAMS:
-        zero = program - program
         _wmma_tdm_dense_tile(
-            program,
-            zero,
-            zero,
-            DOWN_PROGRAMS,
-            1,
+            program % COLUMN_PROGRAMS,
+            program - program,
+            program // COLUMN_PROGRAMS,
+            COLUMN_PROGRAMS,
+            ROW_TILES,
             a_ptr,
             b_ptr,
             out_ptr,
@@ -373,7 +380,7 @@ def _kimi3_sigmoid_bias_topk_shared_down_gfx1250_kernel(
             0,
             ACTUAL_M=tokens,
             N=N,
-            BLOCK_M=16,
+            BLOCK_M=BLOCK_M,
             BLOCK_N=BLOCK_N,
             BLOCK_K=BLOCK_K,
             NUM_BUFFERS=NUM_BUFFERS,
@@ -385,6 +392,10 @@ def _kimi3_sigmoid_bias_topk_shared_down_gfx1250_kernel(
             GROUPS=1,
             GATE=False,
             NUM_XCDS=NUM_XCDS,
+            PARTITIONED=PARTITIONED,
+            SIGMOID_COLUMNS=False,
+            B_CACHE_MODIFIER=B_CACHE_MODIFIER,
+            ROLLED_K=ROLLED_K,
         )
     else:
         _kimi3_sigmoid_bias_topk_row(
@@ -401,6 +412,38 @@ def _kimi3_sigmoid_bias_topk_shared_down_gfx1250_kernel(
         )
 
 
+#: ``(rows, K, N)`` -> the dense decode kernel's grid and compile-time tile
+#: arguments for that projection, or None when the router's launch cannot
+#: carry it. They depend on the shape alone.
+_shared_down_plans: dict = {}
+
+
+def _shared_down_plan(hidden_states, weight, out):
+    """The dense decode kernel's grid and tile arguments for this projection,
+    or None when it splits K or its tiles are not the router's four warps."""
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm
+
+    key = (hidden_states.shape[0], hidden_states.shape[1], weight.shape[0])
+    if key not in _shared_down_plans:
+        captured = []
+        try:
+            mm.gluon_wmma_tdm_dense_gfx1250(
+                hidden_states,
+                weight,
+                out=out,
+                split_k=None,
+                tile_launch=lambda *launch: captured.append(launch),
+            )
+        except ValueError:
+            pass
+        plan = None
+        if captured and captured[0][2]["num_warps"] == _NUM_WARPS:
+            grid, _, kwargs = captured[0]
+            plan = (grid, kwargs)
+        _shared_down_plans[key] = plan
+    return _shared_down_plans[key]
+
+
 def kimi3_sigmoid_bias_topk_carries_shared_down_gfx1250(
     router_logits: torch.Tensor,
     hidden_states: torch.Tensor,
@@ -408,7 +451,7 @@ def kimi3_sigmoid_bias_topk_carries_shared_down_gfx1250(
     out: torch.Tensor | None,
 ) -> bool:
     """Whether ``kimi3_sigmoid_bias_topk_shared_down_gfx1250`` takes this
-    projection beside these logits: 2-16 rows of both, contiguous BF16
+    projection beside these logits: 2-288 rows of both, contiguous BF16
     ``[rows, K]`` and ``[N, K]`` on the logits' device that the dense decode
     kernel runs unsplit on four-warp tiles, and ``out``, when given, BF16
     ``[rows, N]`` with unit inner stride and non-overlapping rows."""
@@ -434,16 +477,15 @@ def kimi3_sigmoid_bias_topk_carries_shared_down_gfx1250(
     n = weight.shape[0]
     if not mm.use_gluon_wmma_dense_decode_gfx1250(rows, k, n):
         return False
-    _, _, warp_bases, split_k, _ = mm._dense_m16_launch(k, n)
-    if split_k != 1 or 1 << len(warp_bases) != _NUM_WARPS:
-        return False
-    return out is None or (
+    if out is not None and not (
         tuple(out.shape) == (rows, n)
         and out.dtype == torch.bfloat16
         and out.device == hidden_states.device
         and out.stride(1) == 1
         and out.stride(0) >= n
-    )
+    ):
+        return False
+    return _shared_down_plan(hidden_states, weight, out) is not None
 
 
 def kimi3_sigmoid_bias_topk_shared_down_gfx1250(
@@ -471,9 +513,6 @@ def kimi3_sigmoid_bias_topk_shared_down_gfx1250(
         ``kimi3_sigmoid_bias_topk_gfx1250`` and ``hidden_states @ weight.T``
         with the bits of ``gluon_wmma_tdm_dense_gfx1250``.
     """
-    from tokenspeed_kernel_amd._triton import triton
-    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm
-
     hidden_states, weight, out = shared_down
     if not kimi3_sigmoid_bias_topk_carries_shared_down_gfx1250(
         router_logits, hidden_states, weight, out
@@ -507,15 +546,18 @@ def kimi3_sigmoid_bias_topk_shared_down_gfx1250(
     n = weight.shape[0]
     if out is None:
         out = hidden_states.new_empty((tokens, n))
-    block_n, block_k, warp_bases, _, num_buffers = mm._dense_m16_launch(k, n)
-    down_programs = triton.cdiv(n, block_n)
+    (column_programs, _, row_tiles), tile = _shared_down_plan(
+        hidden_states, weight, out
+    )
     topk_weights = torch.empty(
         (tokens, _TOPK), dtype=weights_dtype, device=router_logits.device
     )
     topk_ids = torch.empty(
         (tokens, _TOPK), dtype=torch.int32, device=router_logits.device
     )
-    _kimi3_sigmoid_bias_topk_shared_down_gfx1250_kernel[(down_programs + tokens,)](
+    _kimi3_sigmoid_bias_topk_shared_down_gfx1250_kernel[
+        (column_programs * row_tiles + tokens,)
+    ](
         router_logits,
         correction_bias,
         topk_ids,
@@ -533,21 +575,17 @@ def kimi3_sigmoid_bias_topk_shared_down_gfx1250(
         HAS_DISPATCH_MAP=logical_to_physical_map is not None,
         N=n,
         K=k,
-        BLOCK_N=block_n,
-        BLOCK_K=block_k,
-        NUM_BUFFERS=mm._dense_num_buffers(
-            num_buffers,
-            k // block_k,
-            down_programs,
-            block_m=16,
-            block_n=block_n,
-            block_k=block_k,
-        ),
-        WARP_BASES=warp_bases,
-        NUM_XCDS=(
-            mm._LARGEM_NUM_XCDS if (n, k) in mm._DENSE_M16_XCD_WEIGHTS else 1
-        ),
-        DOWN_PROGRAMS=down_programs,
+        BLOCK_M=tile["BLOCK_M"],
+        BLOCK_N=tile["BLOCK_N"],
+        BLOCK_K=tile["BLOCK_K"],
+        NUM_BUFFERS=tile["NUM_BUFFERS"],
+        WARP_BASES=tile["WARP_BASES"],
+        NUM_XCDS=tile["NUM_XCDS"],
+        PARTITIONED=tile["PARTITIONED"],
+        B_CACHE_MODIFIER=tile["B_CACHE_MODIFIER"],
+        ROLLED_K=tile["ROLLED_K"],
+        COLUMN_PROGRAMS=column_programs,
+        ROW_TILES=row_tiles,
         num_warps=_NUM_WARPS,
         num_stages=1,
         waves_per_eu=1,

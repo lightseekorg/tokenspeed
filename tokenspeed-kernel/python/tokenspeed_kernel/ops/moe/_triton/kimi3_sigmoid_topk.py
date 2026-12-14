@@ -711,7 +711,7 @@ def kimi3_topk_carries_shared_down(
     out: torch.Tensor | None,
 ) -> bool:
     """Whether ``kimi3_sigmoid_bias_topk_shared_down`` routes these logits
-    and makes this down projection in one launch: on CDNA5, 2-16 rows of
+    and makes this down projection in one launch: on CDNA5, 2-288 rows of
     contiguous FP32 ``[rows, 896]`` logits and a contiguous BF16 projection
     the dense decode kernel runs unsplit; ``out``, when given, BF16
     ``[rows, N]`` with unit inner stride and non-overlapping rows."""

@@ -403,7 +403,9 @@ def _shared_down_case(rows: int, seed: int):
     return logits, bias, hidden, weight
 
 
-@pytest.mark.parametrize("rows", range(2, 17))
+@pytest.mark.parametrize(
+    "rows", [*range(2, 18), 24, 32, 33, 48, 64, 65, 72, 96, 128, 129, 192, 256, 257, 288]
+)
 @pytest.mark.parametrize("normalize,scale", [(True, 2.5), (False, 1.0)])
 def test_kimi3_route_carrying_the_shared_down_keeps_both_kernels_bits(
     rows: int, normalize: bool, scale: float
@@ -454,7 +456,7 @@ def test_kimi3_route_carries_only_the_decode_rows_and_shapes_it_keeps() -> None:
 
     logits, _, hidden, weight = _shared_down_case(8, 3)
     assert kimi3_topk_carries_shared_down(logits, hidden, weight, None)
-    for rows in (1, 17):
+    for rows in (1, 289):
         more_logits, _, more_hidden, _ = _shared_down_case(rows, 4)
         assert not kimi3_topk_carries_shared_down(more_logits, more_hidden, weight, None)
     assert not kimi3_topk_carries_shared_down(logits, hidden[:4], weight, None)
@@ -477,7 +479,7 @@ def test_kimi3_route_carrying_the_shared_down_replays_without_recompiling() -> N
             shared_down=(hidden, weight, None),
         )
     with assert_no_triton_compile():
-        for rows in range(2, 17):
+        for rows in range(2, 17):  # one 16-row tile: the row count is a runtime value
             logits, bias, hidden, weight = _shared_down_case(rows, 10 + rows)
             kimi3_sigmoid_bias_topk_shared_down(
                 logits,
