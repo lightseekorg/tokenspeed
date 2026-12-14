@@ -265,17 +265,18 @@ class TestEagleHarnessConfig:
 
     def test_tree_capture_size_default(self, monkeypatch):
         """Trees capture every batch they admit unless the capture size is
-        given; chains, other drafts and small GPUs keep the defaults."""
+        given, never below the speculative default of 80; chains, other
+        drafts and small GPUs keep the defaults."""
         harness = {"speculative_exec_mode": 0, "speculative_data_path": "/cost/data"}
         cap = max_batch_size("high_intensity")
 
         def tree(**overrides):
             return self._resolve_tree("EAGLE4", 4, 12, 16, **{**harness, **overrides})
 
-        # Up to the old default of 80 the ladder is the one it was.
+        # Up to the old default of 80 the capture size and ladder are as they were.
         for seqs in sorted({1, 4, min(cap, 32), min(cap, 80)}):
             sa = tree(max_num_seqs=seqs)
-            assert sa.max_cudagraph_capture_size == seqs
+            assert sa.max_cudagraph_capture_size == 80
             old = tree(max_num_seqs=seqs, max_cudagraph_capture_size=80)
             assert decode_graph_floors(sa) == decode_graph_floors(old)
         # Above it, up to the tree cap (256 on AMD, 32 on NVIDIA).
@@ -286,11 +287,10 @@ class TestEagleHarnessConfig:
                 assert max(dict(decode_graph_floors(sa))) == seqs
         # Low-intensity trees and the cost measurement (exec mode 2) alike.
         sa = tree(max_num_seqs=cap, speculative_compute_intensity="low_intensity")
-        assert sa.max_cudagraph_capture_size == cap
-        assert (
-            tree(max_num_seqs=cap, speculative_exec_mode=2).max_cudagraph_capture_size
-            == cap
-        )
+        assert sa.max_cudagraph_capture_size == max(cap, 80)
+        assert tree(
+            max_num_seqs=cap, speculative_exec_mode=2
+        ).max_cudagraph_capture_size == max(cap, 80)
         # A given capture size stays.
         given = tree(max_num_seqs=cap, max_cudagraph_capture_size=16)
         assert given.max_cudagraph_capture_size == 16
