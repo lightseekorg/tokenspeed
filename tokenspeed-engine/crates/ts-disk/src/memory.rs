@@ -247,12 +247,14 @@ impl BounceMemory {
     }
 
     /// Fault-safe copy from caller memory into this bounce pool at `offset`.
+    /// Returns `(bytes_copied, outcome)` so partial transfers before a fault
+    /// (e.g., `EFAULT` on a later page) are still accounted.
     pub(crate) fn copy_from_caller(
         &self,
         offset: usize,
         caller_address: usize,
         len: usize,
-    ) -> Result<(), i32> {
+    ) -> (usize, Result<(), i32>) {
         assert!(
             offset.checked_add(len).is_some_and(|end| end <= self.size),
             "bounce write past the mapping"
@@ -278,23 +280,25 @@ impl BounceMemory {
                 if errno == libc::EINTR {
                     continue;
                 }
-                return Err(errno);
+                return (copied, Err(errno));
             }
             if written == 0 {
-                return Err(libc::EFAULT);
+                return (copied, Err(libc::EFAULT));
             }
             copied += written as usize;
         }
-        Ok(())
+        (copied, Ok(()))
     }
 
     /// Fault-safe copy from this bounce pool at `offset` into caller memory.
+    /// Returns `(bytes_copied, outcome)` so partial transfers before a fault
+    /// (e.g., `EFAULT` on a later page) are still accounted.
     pub(crate) fn copy_to_caller(
         &self,
         offset: usize,
         caller_address: usize,
         len: usize,
-    ) -> Result<(), i32> {
+    ) -> (usize, Result<(), i32>) {
         assert!(
             offset.checked_add(len).is_some_and(|end| end <= self.size),
             "bounce read past the mapping"
@@ -321,14 +325,14 @@ impl BounceMemory {
                 if errno == libc::EINTR {
                     continue;
                 }
-                return Err(errno);
+                return (copied, Err(errno));
             }
             if read == 0 {
-                return Err(libc::EFAULT);
+                return (copied, Err(libc::EFAULT));
             }
             copied += read as usize;
         }
-        Ok(())
+        (copied, Ok(()))
     }
 }
 
@@ -593,21 +597,56 @@ mod tests {
 
     #[test]
     fn bounce_memory_copies_roundtrip_and_returns_efault_on_invalid_address() {
-        let bounce = super::BounceMemory::map(8192).unwrap();
-        let mut src = Memory::map(8192).unwrap();
-        let dst = Memory::map(8192).unwrap();
-        let pattern: Vec<u8> = (0..8192).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .expect("positive page size")
+            .max(4096);
+        let total = 2 * page_size;
+        let bounce = super::BounceMemory::map(total).unwrap();
+        let mut src = Memory::map(total).unwrap();
+        let dst = Memory::map(total).unwrap();
+        let pattern: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
         src.write_at(0, &pattern);
-        bounce
-            .copy_from_caller(0, src.address(), pattern.len())
-            .unwrap();
-        bounce
-            .copy_to_caller(0, dst.address(), pattern.len())
-            .unwrap();
+        assert_eq!(
+            bounce.copy_from_caller(0, src.address(), pattern.len()),
+            (pattern.len(), Ok(()))
+        );
+        assert_eq!(
+            bounce.copy_to_caller(0, dst.address(), pattern.len()),
+            (pattern.len(), Ok(()))
+        );
         let mut out = vec![0u8; pattern.len()];
         dst.read_at(0, &mut out);
         assert_eq!(out, pattern);
-        assert_eq!(bounce.copy_from_caller(0, 4096, 4096), Err(libc::EFAULT));
-        assert_eq!(bounce.copy_to_caller(0, 4096, 4096), Err(libc::EFAULT));
+        assert_eq!(
+            bounce.copy_from_caller(0, page_size, page_size),
+            (0, Err(libc::EFAULT))
+        );
+        assert_eq!(
+            bounce.copy_to_caller(0, page_size, page_size),
+            (0, Err(libc::EFAULT))
+        );
+
+        // Partial copy before EFAULT on the second page reports bytes copied.
+        let mut partial = Memory::map(total).unwrap();
+        partial.write_at(0, &pattern);
+        // SAFETY: protecting the second page of our owned anonymous mapping.
+        assert_eq!(
+            unsafe {
+                libc::mprotect(
+                    (partial.address() + page_size) as *mut libc::c_void,
+                    page_size,
+                    libc::PROT_NONE,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            bounce.copy_from_caller(0, partial.address(), total),
+            (page_size, Err(libc::EFAULT))
+        );
+        assert_eq!(
+            bounce.copy_to_caller(0, partial.address(), total),
+            (page_size, Err(libc::EFAULT))
+        );
     }
 }

@@ -458,6 +458,14 @@ class LogitsProcessor(nn.Module):
         # Global token id of this rank's first vocabulary column when the
         # sampled rows stay vocab-sharded; see keep_sampled_logits_vocab_sharded.
         self._sampled_shard_start: int | None = None
+        # When enabled by a sampler that reads zero-copy 3-D
+        # ``[rows, tp_size, vocab_shard]`` logits directly, decode
+        # ``all_to_all_transpose`` skips the materializing transpose copy.
+        self._allow_untransposed_decode_logits: bool = False
+
+    def allow_untransposed_decode_logits(self, enabled: bool = True) -> None:
+        """Allow decode LM-head all-to-all to return zero-copy 3-D logits."""
+        self._allow_untransposed_decode_logits = bool(enabled)
 
     def require_full_vocab_logits(self) -> None:
         """Turn the fused draft argmax off so every forward returns full-vocab logits.
@@ -600,6 +608,7 @@ class LogitsProcessor(nn.Module):
                 lm_head_tp_row_counts=None,
                 local_dp_rows=None,
                 require_full_vocab=False,
+                is_decode=False,
             ),
         )
 
@@ -1075,6 +1084,11 @@ class LogitsProcessor(nn.Module):
             hidden_states=hidden_states_to_store,
             logits_layout_plan=logits_layout_plan,
             vocab_shard=vocab_shard,
+            untransposed_vocab_size=(
+                self.config.vocab_size
+                if sampled_logits is not None and sampled_logits.ndim == 3
+                else None
+            ),
             input_token_logprobs=input_token_logprobs,
             input_top_logprobs_val=None if input_top is None else input_top[0],
             input_top_logprobs_idx=None if input_top is None else input_top[1],
@@ -1334,13 +1348,17 @@ class LogitsProcessor(nn.Module):
             return kernel_mm(cast_hidden, lm_head.weight)
         if self._use_fused_lm_head:
             return _lm_head_matmul(cast_hidden, lm_head.weight)
-        return torch.matmul(cast_hidden, lm_head.weight.T)
+        return self._dense_logits_matmul(cast_hidden, lm_head.weight)
+
+    def _dense_logits_matmul(self, hidden_states: torch.Tensor, weight: torch.Tensor):
+        """Dense vocabulary projection after quantized and bitwise plans are resolved."""
+        return torch.matmul(hidden_states, weight.T)
 
     def _get_logits(
         self,
         hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
-        logits_metadata: LogitsMetadata,
+        logits_metadata: LogitsMetadata | None,
         embedding_bias: torch.Tensor | None = None,
         plan: LogitsLayoutPlan | None = None,
         *,
@@ -1349,6 +1367,10 @@ class LogitsProcessor(nn.Module):
         """Get logits from hidden_states.
 
         Args:
+            logits_metadata: Forward metadata for the step, or ``None`` when
+                projecting rows directly without a forward context (treated as
+                not-decode; valid only when the ``dp_lm_head_tp`` row-count
+                exchange is inactive).
             require_full_vocab: The caller reads the whole distribution of
                 every row and keeps the tensor across further device work
                 (prompt logprobs). Under TP this disables two shortcuts the
@@ -1374,13 +1396,16 @@ class LogitsProcessor(nn.Module):
             lm_head_tp_row_counts,
             local_dp_rows=local_dp_rows,
             require_full_vocab=require_full_vocab,
+            is_decode=(
+                logits_metadata is not None and logits_metadata.forward_mode.is_decode()
+            ),
         )
 
     def _compute_logits(
         self,
         hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
-        logits_metadata: LogitsMetadata,
+        logits_metadata: LogitsMetadata | None,
         *,
         embedding_bias: torch.Tensor | None,
         plan: LogitsLayoutPlan | None,
@@ -1412,6 +1437,10 @@ class LogitsProcessor(nn.Module):
                 # already owns the same hidden rows; no input exchange is needed.
                 local_dp_rows = slice(0, hidden_states.shape[0])
             else:
+                if logits_metadata is None:
+                    raise RuntimeError(
+                        "dp_lm_head_tp row-count exchange requires logits_metadata"
+                    )
                 lm_head_tp_row_counts = self._lm_head_tp_row_counts(
                     hidden_states, logits_metadata
                 )
@@ -1495,6 +1524,7 @@ class LogitsProcessor(nn.Module):
             lm_head_tp_row_counts,
             local_dp_rows=local_dp_rows,
             require_full_vocab=False,
+            is_decode=False,
         )
         # A DP fallback has already gathered the full vocabulary. Never apply
         # the prepared distributed argmax to these DP-local, unrelated rows.
@@ -1509,6 +1539,7 @@ class LogitsProcessor(nn.Module):
         *,
         local_dp_rows: slice | None,
         require_full_vocab: bool,
+        is_decode: bool,
     ) -> torch.Tensor:
         """Whole scaled, softcapped rows from this rank's raw head logits.
 
@@ -1537,9 +1568,31 @@ class LogitsProcessor(nn.Module):
         elif lm_head_tp_row_counts is not None:
             # [T_full, V / W] -> [T_own, V]: this rank's rows with every
             # rank's vocab shard, in rank order like the plain all-gather.
-            logits = all_to_all_transpose(
-                logits, self.tp_group, input_split_sizes=lm_head_tp_row_counts
+            keep_3d = (
+                is_decode
+                and self._allow_untransposed_decode_logits
+                and not require_full_vocab
+                and not self.final_logit_softcapping
+                and not self.do_argmax
+                and logits.dtype in (torch.bfloat16, torch.float32)
+                and self.tp_size > 1
+                and logits.shape[0] > 0
             )
+            if keep_3d:
+                logits = all_to_all_transpose(
+                    logits,
+                    self.tp_group,
+                    input_split_sizes=lm_head_tp_row_counts,
+                    return_untransposed=True,
+                )
+                if logits.ndim == 3:
+                    return logits
+            else:
+                logits = all_to_all_transpose(
+                    logits,
+                    self.tp_group,
+                    input_split_sizes=lm_head_tp_row_counts,
+                )
         elif dp_sampling and not self.skip_all_gather:
             if self._logits_layout_executor is None:
                 raise RuntimeError(

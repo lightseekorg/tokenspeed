@@ -1779,6 +1779,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             for reason in request.peer_local_reasons {
                 metrics.peer.decision(&reason);
             }
+            for (reason, tokens) in request.peer_unreused_tokens {
+                metrics.peer.unreused_tokens(&reason, tokens);
+            }
             for (expected, actual, outcome) in request.peer_usage {
                 metrics.peer.usage(expected, actual, outcome);
             }
@@ -4011,13 +4014,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .chain(replay_completed.map(|id| id.to_le_bytes().to_vec()))
             .collect();
         let (mut storage_reports, mut peer_reports) = (Vec::new(), Vec::new());
+        // The frontend owner may be idle indefinitely; this ingress exchange
+        // is interrupted by shutdown rather than the active-collective deadline.
         let relayed = if reports.is_empty() {
-            self.ranks.mesh.broadcast(replica, 0, payload)?
-        } else {
-            let gathered = self
-                .ranks
+            self.ranks
                 .mesh
-                .all_gather(replica, &relay::join(&payload, &reports))?;
+                .broadcast_with_timeout(replica, 0, payload, None)?
+        } else {
+            let gathered = self.ranks.mesh.all_gather_with_timeout(
+                replica,
+                &relay::join(&payload, &reports),
+                None,
+            )?;
             let mut relayed = Vec::new();
             for (member, part) in gathered.iter().enumerate() {
                 let (relay, parts) = relay::split(part)?;
@@ -4090,6 +4098,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 if let Some(usage) = self.outputs.peer_usage(&rid) {
                     usage.window = Some((begin, end));
                     usage.disposition = "unused_after_landing";
+                    if usage.actual.is_some() && usage.local_reason.is_none() {
+                        usage.local_reason = Some("landing_admission_fallback".to_owned());
+                    }
                     if let Some(start) = usage.lookup_at.take() {
                         metrics
                             .peer
@@ -4831,8 +4842,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.data_plane.admit(&admissions)?;
         let mut submissions = Vec::with_capacity(admissions.len());
         for (admission, room_lease) in admissions.into_iter().zip(room_leases) {
-            self.outputs
-                .register(admission.rid.clone(), admission.state);
+            self.outputs.register(
+                admission.rid.clone(),
+                admission.state,
+                &admission.sampling_params,
+            );
             let submission = Submission {
                 rid: admission.rid,
                 spec: admission.spec,

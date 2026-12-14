@@ -20,8 +20,6 @@
 
 """Exact NPU parity for compact-row expansion against the Torch reference."""
 
-from unittest.mock import patch
-
 import pytest
 import torch
 
@@ -29,26 +27,17 @@ torch_npu = pytest.importorskip("torch_npu")
 if not torch_npu.npu.is_available():
     pytest.skip("NPU unavailable", allow_module_level=True)
 
-import tokenspeed_kernel.ops.metadata.block_table_rows as _block_table_rows_mod
 from tokenspeed_kernel.numerics.torch.metadata import torch_expand_block_table_rows
 from tokenspeed_kernel.ops.metadata import expand_block_table_rows
 
 
-def test_npu_expansion_bypasses_triton_kernel():
-    rows_cpu = torch.tensor([[0, 5, 1, 4, 0], [5, 3, 3, 3, 3]], dtype=torch.int32)
-    values_cpu = torch.tensor([11, 12, 13], dtype=torch.int32)
+def test_npu_expansion_reads_strided_values():
+    rows = torch.tensor([[0, 5, 1, 4, 1], [5, 3, 3, 3, 4]], dtype=torch.int32)
+    storage = torch.arange(12, dtype=torch.int32)
     expected = torch.empty(8, dtype=torch.int32)
-    torch_expand_block_table_rows(rows_cpu, values_cpu, expected)
-    out = torch.full((8,), 0x5A5A5A5A, dtype=torch.int32, device="npu")
-
-    class _ForbiddenKernel:
-        def __getitem__(self, _grid):
-            raise AssertionError("NPU expand_block_table_rows must not launch Triton")
-
-    with patch.object(
-        _block_table_rows_mod, "_expand_block_table_rows_kernel", _ForbiddenKernel()
-    ):
-        expand_block_table_rows(rows_cpu.npu(), values_cpu.npu(), out)
+    torch_expand_block_table_rows(rows, storage[1::2], expected)
+    out = torch.full_like(expected, -999, device="npu")
+    expand_block_table_rows(rows.npu(), storage.npu()[1::2], out)
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 

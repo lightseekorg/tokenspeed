@@ -99,6 +99,7 @@ async fn epd_memory_release_waits_for_remote_write_retirement_after_request_fail
         deepstack_source: 0,
         deepstack_width: 0,
         deepstack_nbytes: 0,
+        rvq_bytes: None,
     });
     let mut request = epd_request("native-epd");
     let handshake = request.multimodal_inputs.as_mut().unwrap().mm_items[0]
@@ -244,6 +245,7 @@ async fn epd_empty_shard_cancellation_does_not_block_replica_memory_release() {
         deepstack_source: 0,
         deepstack_width: 0,
         deepstack_nbytes: 0,
+        rvq_bytes: None,
     });
     let mut request = epd_request("empty-epd");
     let item = &mut request.multimodal_inputs.as_mut().unwrap().mm_items[0];

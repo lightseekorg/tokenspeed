@@ -92,7 +92,10 @@ use std::{
 
 pub use relay::MetricEvent;
 
-use crate::{prom::PromFiles, relay::RelaySender};
+use crate::{
+    prom::{BatchWriter, PromFiles},
+    relay::RelaySender,
+};
 
 /// A failure to set an output up.
 #[derive(Debug, thiserror::Error)]
@@ -114,25 +117,44 @@ pub struct MetricsConfig {
     pub relay_endpoint: Option<String>,
 }
 
+#[derive(Debug)]
+enum Prometheus {
+    Immediate(Mutex<PromFiles>),
+    Batched(BatchWriter),
+}
+
 /// One producer's outputs, shared by its metrics.
 #[derive(Debug)]
 pub struct Exporter {
-    prom: Option<Mutex<PromFiles>>,
+    prom: Option<Prometheus>,
     relay: Option<RelaySender>,
 }
 
 impl Exporter {
-    /// The outputs `config` selects.
+    /// Publish immediately for callers that read a sample back after writing it.
     pub fn new(config: &MetricsConfig) -> Result<Arc<Self>, MetricsError> {
+        Self::open(config, |dir| {
+            Ok(Prometheus::Immediate(Mutex::new(PromFiles::new(dir))))
+        })
+    }
+
+    /// Coalesce Prometheus snapshots off the serving threads. Relay events stay per update.
+    pub fn for_serving(config: &MetricsConfig) -> Result<Arc<Self>, MetricsError> {
+        Self::open(config, |dir| {
+            BatchWriter::start(dir, Duration::from_millis(100)).map(Prometheus::Batched)
+        })
+    }
+
+    fn open(
+        config: &MetricsConfig,
+        prometheus: impl FnOnce(PathBuf) -> std::io::Result<Prometheus>,
+    ) -> Result<Arc<Self>, MetricsError> {
         let relay = match &config.relay_endpoint {
             Some(endpoint) => Some(RelaySender::connect(endpoint)?),
             None => None,
         };
         Ok(Arc::new(Self {
-            prom: config
-                .prometheus_dir
-                .clone()
-                .map(|directory| Mutex::new(PromFiles::new(directory))),
+            prom: config.prometheus_dir.clone().map(prometheus).transpose()?,
             relay,
         }))
     }
@@ -142,13 +164,22 @@ impl Exporter {
         self.relay.as_ref().map_or(0, RelaySender::dropped)
     }
 
-    fn write(&self, prefix: &'static str, key: &str, value: f64) {
-        let Some(prom) = &self.prom else {
-            return;
-        };
-        let mut files = prom.lock().expect("metrics files lock");
-        if let Err(error) = files.write(prefix, key, value) {
-            tracing::warn!(%error, prefix, "writing a Prometheus multiprocess file failed");
+    fn write<'a>(
+        &self,
+        prefix: &'static str,
+        samples: impl IntoIterator<Item = (&'a Arc<str>, f64)>,
+    ) {
+        match &self.prom {
+            None => (),
+            Some(Prometheus::Batched(writer)) => writer.record(prefix, samples.into_iter()),
+            Some(Prometheus::Immediate(prom)) => {
+                let mut files = prom.lock().expect("metrics files lock");
+                for (key, value) in samples {
+                    if let Err(error) = files.write(prefix, key, value) {
+                        tracing::warn!(%error, prefix, "writing a Prometheus multiprocess file failed");
+                    }
+                }
+            }
         }
     }
 
@@ -183,8 +214,8 @@ struct Series {
     buckets: Vec<f64>,
     sum: f64,
     /// Prometheus keys: the sample's, then each bucket's.
-    key: String,
-    bucket_keys: Vec<String>,
+    key: Arc<str>,
+    bucket_keys: Vec<Arc<str>>,
     last_gauge: Option<(f64, Instant)>,
 }
 
@@ -303,7 +334,7 @@ impl Metric {
                         let le = prom::le_label(bound);
                         let mut with_le = labels.clone();
                         with_le.push(("le", &le));
-                        prom::sample_key(self.name, &bucket, &with_le, self.help)
+                        prom::sample_key(self.name, &bucket, &with_le, self.help).into()
                     })
                     .collect()
             } else {
@@ -317,7 +348,7 @@ impl Metric {
                 value: 0.0,
                 buckets: vec![0.0; self.bounds.len()],
                 sum: 0.0,
-                key: prom::sample_key(self.name, &sample, &labels, self.help),
+                key: prom::sample_key(self.name, &sample, &labels, self.help).into(),
                 bucket_keys,
                 last_gauge: None,
             }
@@ -325,10 +356,12 @@ impl Metric {
         if created && self.kind == Kind::Histogram {
             // As `prometheus_client` does: every bucket of a new series is
             // stored, so the scrape shows the empty ones too.
-            self.exporter.write("histogram", &entry.key, 0.0);
-            for key in &entry.bucket_keys {
-                self.exporter.write("histogram", key, 0.0);
-            }
+            self.exporter.write(
+                "histogram",
+                std::iter::once(&entry.key)
+                    .chain(&entry.bucket_keys)
+                    .map(|key| (key, 0.0)),
+            );
         }
         update(entry)
     }
@@ -356,7 +389,8 @@ impl Metric {
         assert!(amount >= 0.0, "counters cannot decrease");
         self.with_series(labels, |series| {
             series.value += amount;
-            self.exporter.write("counter", &series.key, series.value);
+            self.exporter
+                .write("counter", [(&series.key, series.value)]);
             self.exporter
                 .emit(|| self.event("inc", amount, &series.labels, 1));
         });
@@ -367,7 +401,7 @@ impl Metric {
         assert_eq!(self.kind, Kind::Gauge, "{} is not a gauge", self.name);
         self.with_series(labels, |series| {
             series.value = value;
-            self.exporter.write("gauge_livemax", &series.key, value);
+            self.exporter.write("gauge_livemax", [(&series.key, value)]);
             if !self.exporter.emits() {
                 return;
             }
@@ -409,15 +443,18 @@ impl Metric {
         );
         self.with_series(labels, |series| {
             series.sum += total;
-            self.exporter.write("histogram", &series.key, series.sum);
-            if let Some(index) = self.bounds.iter().position(|&bound| value <= bound) {
-                series.buckets[index] += weight as f64;
-                self.exporter.write(
-                    "histogram",
-                    &series.bucket_keys[index],
-                    series.buckets[index],
-                );
-            }
+            let bucket = self
+                .bounds
+                .iter()
+                .position(|&bound| value <= bound)
+                .map(|index| {
+                    series.buckets[index] += weight as f64;
+                    (&series.bucket_keys[index], series.buckets[index])
+                });
+            self.exporter.write(
+                "histogram",
+                std::iter::once((&series.key, series.sum)).chain(bucket),
+            );
             self.exporter
                 .emit(|| self.event("observe", value, &series.labels, weight));
         });
@@ -1903,6 +1940,7 @@ pub struct KvTransferMetrics {
     timeouts: Metric,
     failures: Metric,
     retirement_errors: Metric,
+    decode_kv_timeout_releases: Metric,
 }
 
 impl KvTransferMetrics {
@@ -1971,6 +2009,12 @@ impl KvTransferMetrics {
                 "Failed deregistration attempts or periodic stalled-retirement reports, per rank.",
                 &["model_name", "app_key", "protocol", "stage", "rank"],
             ),
+            decode_kv_timeout_releases: Metric::counter(
+                exporter,
+                "tokenspeed:decode_kv_timeout_releases",
+                "Decode rooms released on timeout without a confirmed remote-write fence.",
+                &["model_name", "app_key", "protocol"],
+            ),
             failures: Metric::counter(
                 exporter,
                 "tokenspeed:kv_transfer_failures",
@@ -1993,6 +2037,12 @@ impl KvTransferMetrics {
             ],
             1.0,
         );
+    }
+
+    /// One timeout release decision, emitted by the decode replica's first member.
+    pub fn record_decode_kv_timeout_release(&self, protocol: &str) {
+        self.decode_kv_timeout_releases
+            .inc(&[&self.labels[0], &self.labels[1], protocol], 1.0);
     }
 
     /// One terminal handoff, emitted by the prefill replica's first member.
@@ -2468,6 +2518,8 @@ pub struct DiskExecutorStats {
     pub write_bytes: f64,
     /// Jobs that failed, cumulative.
     pub failed_jobs: f64,
+    /// Bytes copied through bounce buffers, cumulative.
+    pub actual_bounce_io_bytes_total: f64,
 }
 
 /// Each Disk executor job's time on this rank, with the L3 metrics' labels.
@@ -2516,6 +2568,7 @@ pub struct DiskMetrics {
     io_bytes: Metric,
     queued_bytes: Metric,
     failed_jobs: Metric,
+    bounce_bytes: Metric,
     /// Counter totals already exported, by counter and extra labels.
     exported: HashMap<(&'static str, Vec<String>), f64>,
 }
@@ -2586,6 +2639,12 @@ impl DiskMetrics {
                 "Executor jobs that failed on this rank.",
                 &L3_LABELS,
             ),
+            bounce_bytes: Metric::counter(
+                exporter,
+                "tokenspeed:disk_actual_bounce_io_bytes",
+                "Bytes this rank copied between caller memory and bounce buffers.",
+                &L3_LABELS,
+            ),
             exported: HashMap::new(),
         }
     }
@@ -2605,13 +2664,16 @@ impl DiskMetrics {
 
     /// Export a cumulative counter's growth since its last export.
     fn increment(&mut self, counter: &'static str, value: f64, extra: &[&str]) {
+        let first_export =
+            counter == "bounce_bytes" && !self.exported.contains_key(&(counter, Vec::new()));
         let delta = counter_growth(&mut self.exported, counter, value, extra);
-        if delta > 0.0 {
+        if delta > 0.0 || first_export {
             let metric = match counter {
                 "blocks" => &self.blocks,
                 "expirations" => &self.expirations,
                 "io_bytes" => &self.io_bytes,
                 "failed_jobs" => &self.failed_jobs,
+                "bounce_bytes" => &self.bounce_bytes,
                 _ => unreachable!("a Disk counter"),
             };
             metric.inc(&self.label_values(extra), delta);
@@ -2645,6 +2707,7 @@ impl DiskMetrics {
         self.increment("io_bytes", io.read_bytes, &["read"]);
         self.increment("io_bytes", io.write_bytes, &["write"]);
         self.increment("failed_jobs", io.failed_jobs, &[]);
+        self.increment("bounce_bytes", io.actual_bounce_io_bytes_total, &[]);
         for (state, value) in [
             ("queued_read", io.queued_read_bytes),
             ("queued_write", io.queued_write_bytes),

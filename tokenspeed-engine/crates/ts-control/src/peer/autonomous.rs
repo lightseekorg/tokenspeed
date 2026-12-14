@@ -39,10 +39,10 @@ pub struct Peer {
     metrics: Option<Arc<ts_metrics::PeerMetrics>>,
     physical_metrics: Option<Arc<ts_metrics::PeerMetrics>>,
     pusher: Arc<dyn super::push::PagePusher>,
-    push_totals: [u64; 5],
+    push_disk_read_bytes: u64,
     next_push_sample_us: i64,
     next_sample_us: i64,
-    previous_totals: [u64; 4],
+    previous_totals: [u64; 2],
 }
 
 impl Peer {
@@ -118,10 +118,10 @@ impl Peer {
             metrics: None,
             physical_metrics: None,
             pusher: transfers.pusher,
-            push_totals: [0; 5],
+            push_disk_read_bytes: 0,
             next_push_sample_us: 0,
             next_sample_us: 0,
-            previous_totals: [0; 4],
+            previous_totals: [0; 2],
         })
     }
 
@@ -296,21 +296,13 @@ impl Peer {
             if now_us >= self.next_push_sample_us {
                 self.next_push_sample_us = now_us.saturating_add(1_000_000);
                 let stats = self.pusher.push_stats();
-                let totals = [
-                    ("push_disk_read_bytes", stats.physical_disk_read_bytes),
-                    ("push_requested_bytes", stats.logical_requested_bytes),
-                    ("push_rdma_written_bytes", stats.rdma_written_bytes),
-                    ("push_shared_subchunk_hits", stats.shared_subchunk_hits),
-                    ("push_legacy_rejections", stats.legacy_rejections),
-                ];
-                for ((name, total), previous) in totals.into_iter().zip(&mut self.push_totals) {
-                    metrics.increment(name, total.saturating_sub(*previous));
-                    *previous = total;
-                }
-                metrics.snapshot(
-                    "push_active_pinned_subchunks",
-                    stats.active_pinned_subchunks as usize,
+                metrics.increment(
+                    "push_disk_read_bytes",
+                    stats
+                        .physical_disk_read_bytes
+                        .saturating_sub(self.push_disk_read_bytes),
                 );
+                self.push_disk_read_bytes = stats.physical_disk_read_bytes;
             }
         }
         let Some(metrics) = self.metrics.as_ref().filter(|_| self.member == 0) else {
@@ -329,26 +321,12 @@ impl Peer {
             ("pinned_blocks", stats.pinned_blocks),
             ("looking_requests", stats.looking_requests),
             ("landing_requests", stats.landing_requests),
-            ("frozen_targets", stats.frozen_targets),
             ("frozen_blocks", stats.frozen_blocks),
         ] {
             metrics.snapshot(name, n);
         }
-        let totals = [
-            stats.landed_tokens,
-            stats.failed_landings,
-            stats.unused_host_landings,
-            stats.frozen_landings,
-        ];
-        for (i, name) in [
-            "landed_tokens",
-            "failed_landings",
-            "unused_host_landings",
-            "frozen_landings",
-        ]
-        .iter()
-        .enumerate()
-        {
+        let totals = [stats.landed_tokens, stats.failed_landings];
+        for (i, name) in ["landed_tokens", "failed_landings"].iter().enumerate() {
             metrics.increment(name, totals[i].saturating_sub(self.previous_totals[i]));
         }
         self.previous_totals = totals;

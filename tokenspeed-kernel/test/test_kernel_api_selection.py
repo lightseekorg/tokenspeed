@@ -333,6 +333,7 @@ def test_residual_family_exports_and_modes():
         "post_norm_residual_pre_norm_bf16",
         "post_norm_residual_pre_norm_bf16_fp8",
         "prepare_mhc_decode_weight",
+        "prepare_mhc_shifted_weight",
         "residual_gate_coefficients",
         "set_gated_residual_workspace_region",
         "try_gated_residual_prefill",
@@ -362,6 +363,7 @@ def test_residual_family_exports_and_modes():
         *({"mhc_pre_fp8_group128"} if Platform.get().is_amd else set()),
         "mhc_shifted_post_pre_norm",
         "mhc_shifted_post_pre_norm_quantize_fp8",
+        *({"mhc_shifted_weight"} if Platform.get().is_amd else set()),
         "normalized_dot_gate",
     }
 
@@ -7469,9 +7471,9 @@ _CASES = [
         )
     ],
     # DeepSeek V4.1 MXFP8 projections on gfx950: the weight-streaming decode
-    # kernel through 256 rows (ahead of the skinny kernel's 64-row range),
-    # the large-tile kernel beyond, and from 64 rows on for 2**26-element
-    # weights.
+    # kernel through 256 rows (ahead of the skinny kernel's 64-row range), or
+    # 512 for shapes with a 512-row config, the large-tile kernel beyond, and
+    # from 64 rows on for 2**26-element weights.
     *[
         _case(
             _is_cdna4,
@@ -7488,7 +7490,10 @@ _CASES = [
             (65, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
             (192, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
             (256, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
-            (257, 5120, 2048, "gluon_mm_mxfp8_gfx950"),
+            (512, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
+            (513, 5120, 2048, "gluon_mm_mxfp8_gfx950"),
+            (256, 2048, 2048, "gluon_mm_mxfp8_decode_gfx950"),
+            (257, 2048, 2048, "gluon_mm_mxfp8_gfx950"),
             (65, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
             (256, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
         )

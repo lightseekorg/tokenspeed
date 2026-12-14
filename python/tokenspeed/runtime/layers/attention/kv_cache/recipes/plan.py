@@ -45,7 +45,7 @@ FLAT_KV_PLANE = "flatkv_atoms"
 
 
 def is_flat_kv_plane(plane_id: str) -> bool:
-    """Whether the plane's full-history fields use atom page IDs."""
+    """Whether the plane can expose atom-addressed fields."""
     return plane_id == FLAT_KV_PLANE or plane_id.startswith(f"{FLAT_KV_PLANE}.")
 
 
@@ -156,6 +156,22 @@ def cache_field_layer_id(field_id: str) -> int:
 def cache_field_plane(field_id: str) -> str:
     """Return the per-layer plane name a cache field ID carries after its layer."""
     return _split_cache_field_id(field_id)[1]
+
+
+def uses_atom_pages(spec: CacheGroupSpec, field_id: str) -> bool:
+    """History fields and paged MHA windows can use atom IDs in FlatKV."""
+    return spec.attn_kind == "full_history" or (
+        spec.attn_kind == "sliding_window"
+        and cache_field_plane(field_id) in ("k", "v", "k_scale", "v_scale")
+    )
+
+
+def is_mxfp8_scale_field(field: CacheFieldSpec | CacheFieldLayout) -> bool:
+    """Return whether the field stores MXFP8 key or value scales."""
+    return field.dtype == "float8_e8m0fnu" and cache_field_plane(field.field_id) in (
+        "k_scale",
+        "v_scale",
+    )
 
 
 @dataclass(frozen=True)

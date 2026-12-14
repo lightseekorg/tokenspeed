@@ -118,6 +118,7 @@ from tokenspeed_kernel.ops.moe._cute_dsl.latent_tail import multicast_backend_av
 from tokenspeed_kernel.ops.quantization import quantize_fp8_with_gate
 from tokenspeed_kernel.ops.quantization.flashinfer import fp4_quantize
 from tokenspeed_kernel.ops.residual import attn_res_fwd, attn_res_fwd_available
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from torch import nn
 
@@ -212,6 +213,8 @@ from tokenspeed.runtime.models.kimi_k3_comm import (
     K3_SHARED_RS_MAX_TOKENS,
     K3AttnComm,
     K3MoeTailComm,
+    ProjectedWindows,
+    RowWindows,
     moe_takes_owned_rows,
     project_attention_partial,
 )
@@ -801,8 +804,8 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         block_scale: torch.Tensor | None = None,
         attnres_partial_args: tuple | None = None,
         *,
-        projection_out: torch.Tensor | None,
-    ) -> torch.Tensor:
+        projection_out: torch.Tensor | RowWindows | None,
+    ) -> torch.Tensor | ProjectedWindows:
         has_tokens = hidden_states.shape[0] > 0
         # Empty owners need QKV only when peers share its projection weights.
         if has_tokens or self.qkv_parallel is not None:
@@ -864,13 +867,14 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         gate: torch.Tensor | None,
         ctx: "ForwardContext",
         *,
-        projection_out: torch.Tensor | None,
-    ) -> torch.Tensor:
+        projection_out: torch.Tensor | RowWindows | None,
+    ) -> torch.Tensor | ProjectedWindows:
         """``o_proj(attn_output * sigmoid(gate))``, the gate skipped when None
         (absent, or already applied by the value projection).
 
         Returns:
-            The ``o_proj`` partial (written into ``projection_out`` when given).
+            The ``o_proj`` partial (written into ``projection_out`` when given),
+            with its round when ``projection_out`` is ``RowWindows``.
         """
         if gate is not None:
             if self.o_proj.supports_fp8_group128_input:
@@ -2013,12 +2017,13 @@ class KimiLinearKDA(nn.Module):
         block_scale: torch.Tensor | None = None,
         attnres_partial_args: tuple | None = None,
         *,
-        projection_out: torch.Tensor | None,
+        projection_out: torch.Tensor | RowWindows | None,
         precomputed_projection: torch.Tensor | None = None,
         output_reduce: _GatedProjectionReduce | None = None,
-    ) -> torch.Tensor:
-        """This rank's o-projection partial [T, hidden], or with
-        ``output_reduce`` taking it, the reduced hidden rows."""
+    ) -> torch.Tensor | ProjectedWindows:
+        """This rank's o-projection partial [T, hidden], with its round when
+        ``projection_out`` is ``RowWindows``, or with ``output_reduce`` taking
+        it, the reduced hidden rows."""
         if (
             hidden_states.shape[0] == 0
             and self.qkv_parallel is None
@@ -2222,7 +2227,7 @@ class KimiLinearKDA(nn.Module):
         return KdaOutputNorm(out_gate, self.o_norm.weight, self.o_norm.variance_epsilon)
 
     def _o_proj_applies_output_norm(
-        self, out_gate: torch.Tensor, projection_out: torch.Tensor | None
+        self, out_gate: torch.Tensor, projection_out: torch.Tensor | RowWindows | None
     ) -> bool:
         """Whether one o-projection GEMV launch can apply the gated norm too."""
         if projection_out is None and (
@@ -2263,6 +2268,27 @@ class KimiLinearMoEGate(nn.Module):
             self.weight,
         )
 
+    def project_columns(
+        self, hidden_states: torch.Tensor, rank: int, ranks: int
+    ) -> torch.Tensor:
+        """This rank's block of the logits, one of ``ranks`` equal expert blocks."""
+        width = self.weight.shape[0] // ranks
+        return kimi3_router_projection(
+            hidden_states, self.weight.narrow(0, rank * width, width)
+        )
+
+    @staticmethod
+    def gather_columns(block: torch.Tensor, group: tuple[int, ...]) -> torch.Tensor:
+        """All-gather the ranks' expert blocks into the full logits.
+
+        The result may alias the gather backend's workspace for this (group,
+        width), which the next gather of the same width reuses, so consume it on
+        the issuing stream before that gather. Its width differs from the
+        latent's, so the two gathers in flight use separate workspaces.
+        """
+        # FP32 logits travel as BF16 pairs, so the gather moves their bits unchanged.
+        return all_gather(block.view(torch.bfloat16), group, dim=-1).view(torch.float32)
+
 
 # Largest decode batch routed through split AttnRes. On AMD, larger batches
 # would need a separate partials launch, so they use the fused or ordinary
@@ -2276,6 +2302,8 @@ ATTNRES_STREAM_FORK_THRESHOLD = float("inf") if current_platform().is_amd else 0
 # On AMD the MoE routing branch also costs more in cross-stream waits than it
 # hides, so it stays on the main stream. Preserve NVIDIA's policy.
 MOE_ROUTING_STREAM_FORK = not current_platform().is_amd
+# Fewest rows whose router splits by expert: TP8 break-even lies at 2000 to 4000 rows by GPU.
+_COLUMN_ROUTER_MIN_TOKENS = 4096
 
 
 def _attnres_mlp_slot(layer_id: int) -> int:
@@ -2724,11 +2752,8 @@ class KimiLinearMoE(nn.Module):
                 layer_index,
                 peer_weights,
             )
-        # Router (gate+topk) and shared experts run on this stream,
-        # overlapped with the main-stream routed chain
-        # (down_proj -> fused SiTU MoE -> up_proj). Collectives stay on the default
-        # stream (aux-stream collectives can deadlock across ranks), except the
-        # <=32-row shared reduce-scatter, which stays in the branch.
+        # MegaMoE polls its peers and needs the full GPU. Shared-expert work
+        # can overlap the local projections on either side of it.
         self.stream_fork = StreamFork(alt_stream)
         self.num_experts = config.num_experts
         # Routed-expert slots: the router emits slot ids when a placement is set.
@@ -3381,7 +3406,9 @@ class KimiLinearMoE(nn.Module):
         With ``next_mix``, the tail can instead return this rank's residual rows,
         the gathered ``next_mix`` activation and, with its ``next_weight``, the
         activation's projection by it (else None). Only the row-sharded input
-        projection reads ``hidden_states`` before ``attention_gather`` joins.
+        projection reads ``hidden_states`` before ``attention_gather`` joins;
+        where the shared expert waits until the routed experts' stages split,
+        it alone joins that gather, between their gate/up and down GEMMs.
         """
         if attention_gather is not None and self.native_latent_moe is not None:
             self.iris_state.join_gather(attention_gather)
@@ -3423,6 +3450,8 @@ class KimiLinearMoE(nn.Module):
             and self.iris_state.can_reduce_moe_topk_partials(shapes)
         )
         row_inputs = None
+        shared_reduced = None
+        routed_stages = nullcontext()
         if (
             prefix_is_sharded
             and num_tokens >= _IRIS_MOE_ROW_INPUT_MIN_TOKENS
@@ -3433,42 +3462,67 @@ class KimiLinearMoE(nn.Module):
             and self.packed_input_projection_weight is not None
             and not self.routed_expert_down_proj.narrowed
         ):
-            # Project each row once on its owner; gather the routes and E2M1 latent.
-            row_inputs = self.iris_state.moe_row_sharded_inputs(
-                hidden_states,
-                self.packed_input_projection_weight,
-                beta=self.shared_experts.act_fn.beta,
-                linear_beta=self.shared_experts.act_fn.linear_beta,
-                route=lambda rows, logits: self.topk(
-                    rows, logits, output_format=routing_output_format
-                )[:2],
-                attention_gather=attention_gather,
-            )
+
+            def route(rows, logits):
+                return self.topk(rows, logits, output_format=routing_output_format)[:2]
+
+            if attention_gather is not None:
+                # The shared expert waits for the gather until the routed experts' stages split.
+                deferred = self.iris_state.moe_row_sharded_inputs_and_shared(
+                    hidden_states,
+                    self.packed_input_projection_weight,
+                    self.shared_experts.down_proj.weight,
+                    outputs,
+                    beta=self.shared_experts.act_fn.beta,
+                    linear_beta=self.shared_experts.act_fn.linear_beta,
+                    route=route,
+                    attention_gather=attention_gather,
+                )
+                if deferred is not None:
+                    routed_in, topk_weights, topk_ids, shared_reduced, routed_stages = (
+                        deferred
+                    )
+                    row_inputs = (routed_in, topk_weights, topk_ids, None)
+            if row_inputs is None:
+                # Project each row once on its owner; gather the routes and E2M1 latent.
+                row_inputs = self.iris_state.moe_row_sharded_inputs(
+                    hidden_states,
+                    self.packed_input_projection_weight,
+                    beta=self.shared_experts.act_fn.beta,
+                    linear_beta=self.shared_experts.act_fn.linear_beta,
+                    route=route,
+                    attention_gather=attention_gather,
+                )
         elif attention_gather is not None:
             self.iris_state.join_gather(attention_gather)
-        shared_reduced = None
         if row_inputs is not None:
             routed_in, topk_weights, topk_ids, shared_input = row_inputs
-            # The shared rows reduce on a side stream while the experts run.
-            shared_reduced = self.iris_state.project_moe_shared(
-                shared_input, self.shared_experts.down_proj.weight, outputs
-            )
-            shared_partial = (
-                shared_out
-                if shared_reduced is not None
-                else kimi3_shared_down_projection(
-                    shared_input, self.shared_experts.down_proj.weight, out=shared_out
+            if shared_reduced is not None:
+                shared_partial = shared_out
+            else:
+                # The shared rows reduce on a side stream while the experts run.
+                shared_reduced = self.iris_state.project_moe_shared(
+                    shared_input, self.shared_experts.down_proj.weight, outputs
                 )
-            )
-            routed = self._routed_experts(
-                routed_in,
-                StandardTopKOutput(topk_weights, topk_ids, None),
-                num_global_tokens,
-                max_num_tokens_per_gpu,
-                do_finalize=True,
-                out=experts_out,
-                defer_topk_reduce=defer_topk_reduce,
-            )
+                shared_partial = (
+                    shared_out
+                    if shared_reduced is not None
+                    else kimi3_shared_down_projection(
+                        shared_input,
+                        self.shared_experts.down_proj.weight,
+                        out=shared_out,
+                    )
+                )
+            with routed_stages:
+                routed = self._routed_experts(
+                    routed_in,
+                    StandardTopKOutput(topk_weights, topk_ids, None),
+                    num_global_tokens,
+                    max_num_tokens_per_gpu,
+                    do_finalize=True,
+                    out=experts_out,
+                    defer_topk_reduce=defer_topk_reduce,
+                )
         else:
             routed, shared_partial = self._replicated_moe_experts(
                 hidden_states,
@@ -3800,6 +3854,8 @@ class KimiLinearMoE(nn.Module):
         (the whole replica at attention TP 1). The shared experts shard over the
         attention-TP group and read all of the replica's rows; their partial
         sums reduce-scatter onto the slices, and the outputs gather back.
+        In decode graphs, the shared reduction overlaps routed normalization
+        and up projection after EP combine.
         """
         counts = (
             ctx.collective_global_num_tokens
@@ -3870,8 +3926,9 @@ class KimiLinearMoE(nn.Module):
                 up_clamp=self.shared_experts.act_fn.linear_beta,
             )
 
+        graph_phase = get_is_cuda_graph_phase()
         with self.stream_fork.scope(
-            enable=get_is_cuda_graph_phase(),
+            enable=graph_phase,
             overlap=get_is_capture_mode(),
         ) as fork:
             shared_output = None
@@ -4035,31 +4092,43 @@ class KimiLinearMoE(nn.Module):
                     routed_output.contiguous(), group=self.mapping.moe.ep_group
                 )[:num_tokens]
 
+            # Idle replicas still join EP combine. A rank with no local rows
+            # in a busy replica must also join both TP collectives.
+            if replica_tokens == 0:
+                return prefix_sum
+            if self.mapping.attn.tp_size > 1:
+                with fork.branch_after_main():
+                    shared_output = token_reduce_scatter(
+                        shared_output, self.mapping.attn.tp_group, replica_slices
+                    )
+
             if num_tokens > 0 and self.routed_expert_norm is not None:
                 routed_output = self.routed_expert_norm(routed_output)
 
             projected = None
-            if (
-                shared_communication is not None
-                and self.execution_plan.owns_ep_communication
-                and num_tokens > 0
-                and not self.routed_expert_up_proj.narrowed
+            if num_tokens > 0 and (
+                (self.mapping.attn.tp_size > 1 and graph_phase)
+                or (
+                    shared_communication is not None
+                    and self.execution_plan.owns_ep_communication
+                    and not self.routed_expert_up_proj.narrowed
+                )
             ):
                 projected, _ = self.routed_expert_up_proj(routed_output)
 
-        # An idle replica still joined the expert-parallel exchange above; all
-        # of its attention-TP ranks skip the replica-local collectives together.
-        if replica_tokens == 0:
-            return prefix_sum
-        if self.mapping.attn.tp_size > 1:
-            shared_output = token_reduce_scatter(
-                shared_output, self.mapping.attn.tp_group, replica_slices
-            )
         if num_tokens == 0:
             output = local_prefix
         elif projected is not None:
             output = add3(local_prefix, projected, shared_output)
         else:
+            # Decode autotuning runs outside graph capture. Tune the graph's
+            # plain projection while still warming the fused eager path below.
+            if (
+                self.mapping.attn.tp_size > 1
+                and is_warming_up()
+                and ctx.forward_mode.is_decode()
+            ):
+                self.routed_expert_up_proj(routed_output)
             output = self.routed_expert_up_proj.forward_add3(
                 routed_output,
                 local_prefix,
@@ -4068,11 +4137,10 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
-            # Consumers (next layer's AttnRes mix + attn_reduce, capture taps,
-            # final output norm, or the per-stage clone at PPStageState handoff)
-            # finish before the next layer reuses comm_buff.
+            # The next layer can retain this residual through in-place AttnRes;
+            # its shared-expert reduce-scatter overwrites the same comm buffer.
             output = token_all_gather(
-                output, self.mapping.attn.tp_group, replica_slices, safe=False
+                output, self.mapping.attn.tp_group, replica_slices, safe=True
             )
         return output
 
@@ -4165,8 +4233,19 @@ class KimiLinearMoE(nn.Module):
         fused_inputs = self._latent_input_projections(
             hidden_states, shared_out=shared_out
         )
+        down_proj = self.routed_expert_down_proj
+        # Where the latent gathers its column shards, the logits split by expert the same way.
+        column_router = (
+            num_tokens >= _COLUMN_ROUTER_MIN_TOKENS
+            and down_proj.gathers_columns(num_tokens)
+        )
         if fused_inputs is not None:
             router_logits, routed_in, shared_partial = fused_inputs
+        elif column_router:
+            router_logits = self.gate.project_columns(
+                hidden_states, down_proj.shard_rank, down_proj.shard_size
+            )
+            routed_in = shared_partial = None
         else:
             # Router runs uncontended on main (3us; on aux it starves to 14us
             # under concurrent GEMMs). When the selected experts need
@@ -4181,6 +4260,11 @@ class KimiLinearMoE(nn.Module):
             if routed_in is None:
                 routed_in, _ = self.routed_expert_down_proj(hidden_states)
             with fork.branch():
+                if column_router:
+                    # On the branch the gather overlaps the latent GEMM instead of preceding it.
+                    router_logits = self.gate.gather_columns(
+                        router_logits, down_proj.column_group
+                    )
                 topk_output = self.topk(
                     hidden_states,
                     router_logits,
@@ -4792,15 +4876,35 @@ class KimiLinearDecoderLayer(nn.Module):
             h,
             self.self_attn.o_proj,
         )
+        mixes_for_moe = (
+            projection_out is not None
+            and self.is_moe_layer
+            and isinstance(self.block_sparse_moe, KimiLinearMoE)
+            and self.block_sparse_moe.native_latent_moe is None
+            and moe_takes_owned_rows(self.mapping)
+        )
+        # The MoE's input mix takes the projection's row windows as they land.
+        if mixes_for_moe:
+            windows = self.k3_comm.row_windows(
+                projection_out,
+                self.prev_valid_blocks + int(self.is_block_write_layer) + 1,
+                eps=self.mlp_res_norm.variance_epsilon,
+                out_norm_eps=self.post_attention_layernorm.variance_epsilon,
+            )
+        else:
+            windows = None
         attn_partial = self.self_attn(
             positions=positions,
             hidden_states=h,
             ctx=ctx,
             comm_manager=self.comm_manager,
             attnres_partial_args=next_partial_args,
-            projection_out=projection_out,
+            projection_out=projection_out if windows is None else windows,
             **attn_kwargs,
         )
+        window_round = None
+        if windows is not None:
+            attn_partial, window_round = attn_partial.partial, attn_partial.window_round
         published = (
             None
             if projection_out is None
@@ -4809,13 +4913,7 @@ class KimiLinearDecoderLayer(nn.Module):
         mixed = None
         # The MoE projects its own rows' inputs while the other rows gather.
         defer_gather = attn_partial.shape[0] >= _IRIS_MOE_ROW_INPUT_MIN_TOKENS
-        if (
-            projection_out is not None
-            and self.is_moe_layer
-            and isinstance(self.block_sparse_moe, KimiLinearMoE)
-            and self.block_sparse_moe.native_latent_moe is None
-            and moe_takes_owned_rows(self.mapping)
-        ):
+        if mixes_for_moe:
             mixed = self.k3_comm.mix_for_moe(
                 attn_partial,
                 None if self.is_block_write_layer else prefix_sum,
@@ -4829,6 +4927,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 + int(self.is_block_write_layer),
                 residual_is_sharded=residual_is_sharded,
                 published=published,
+                window_round=window_round,
                 defer_gather=defer_gather,
             )
         prefix_is_sharded = mixed is not None
@@ -5367,7 +5466,9 @@ class KimiLinearModel(nn.Module):
             group = process_group_manager.get_process_group(
                 "gloo", group_ranks, name="moe_weights"
             )
-            partition = ExpertPartition(config.num_experts, group.rank(), group.size())
+            # Equal physical shards keep peer descriptors identical on all ranks.
+            slots = ceil_div(config.num_experts, group.size()) * group.size()
+            partition = ExpertPartition(slots, group.rank(), group.size())
             store = create_peer_weight_store(
                 partition=partition,
                 group=group,
@@ -5379,7 +5480,9 @@ class KimiLinearModel(nn.Module):
                 handle_type="fabric",
                 solution="cuda",
             )
-            self.peer_weights = MoEPeerWeights(partition=partition, store=store)
+            self.peer_weights = MoEPeerWeights(
+                partition=partition, store=store, num_logical_experts=config.num_experts
+            )
 
         # Agree on parsed sizes before any shared-expert subgroup is created.
         shared_size = envs.TOKENSPEED_KIMI_K3_SHARED_EXPERT_TP_SIZE.get()
@@ -6657,6 +6760,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
         # Every placed slot is filled from the logical expert it holds,
         # replicas included.
         expert_placement = self.expert_placement
+        peers = self.model.peer_weights
         moe_loader = build_moe_checkpoint_loader(
             params_dict=params_dict,
             expert_schema=ExpertCheckpointSchema(
@@ -6667,16 +6771,9 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 if expert_placement is None
                 else expert_placement.num_physical_experts
             ),
-            ep_rank=(
-                self.mapping.moe_weight_group.index(self.mapping.rank)
-                if self.model.peer_weights is not None
-                else self.mapping.moe.ep_rank
-            ),
-            ep_size=(
-                len(self.mapping.moe_weight_group)
-                if self.model.peer_weights is not None
-                else self.mapping.moe.ep_size
-            ),
+            ep_rank=peers.partition.rank if peers else self.mapping.moe.ep_rank,
+            ep_size=peers.partition.size if peers else self.mapping.moe.ep_size,
+            num_storage_slots=peers.partition.num_experts if peers else None,
             expert_placement=expert_placement,
         )
 

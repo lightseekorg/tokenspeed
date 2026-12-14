@@ -5,9 +5,15 @@
 
 """CuTe DSL kernels for the Kimi-K3 latent-MoE tail fusion."""
 
-from .allreduce_rmsnorm_reduce_scatter_early_exit import CollectiveKernel
-from .fused_add_multicast_gemm import AdaptiveUpProjectionKernel
-from .lamport_copy import LamportCopyKernel
+from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.allreduce_rmsnorm_reduce_scatter_early_exit import (
+    CollectiveKernel,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_add_multicast_gemm import (
+    AdaptiveUpProjectionKernel,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.lamport_copy import (
+    LamportCopyKernel,
+)
 
 __all__ = [
     "AdaptiveUpProjectionKernel",

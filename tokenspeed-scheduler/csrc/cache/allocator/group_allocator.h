@@ -191,7 +191,7 @@ public:
         }
         if (!placed.empty()) {
             // Slot order: the placed run sits among the other appended slots.
-            const auto before = static_cast<std::ptrdiff_t>(first_placed_slot - run_start + run_offset);
+            const std::ptrdiff_t before = std::ptrdiff_t{first_placed_slot} - run_start + run_offset;
             block_refs.insert(block_refs.begin() + before, std::make_move_iterator(placed.begin()),
                               std::make_move_iterator(placed.end()));
         }
