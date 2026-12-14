@@ -100,12 +100,33 @@ class TestHostRegistrationLock(unittest.TestCase):
             self.fail("symlink directory accepted")
         self.assertEqual(list(target.iterdir()), [])
 
-    def test_rejects_shared_directory(self):
+    def test_shared_runtime_dir_uses_private_subdirectory(self):
+        self.runtime.mkdir(mode=0o700)
+        self.runtime.chmod(0o775)
+        subdir = self.runtime / f"tokenspeed-host-register-{os.getuid()}"
+        sub_lock = subdir / "tokenspeed-host-register.lock"
+        with _host_register_lock():
+            self.assertFalse(self.lock.exists())
+            self.assertEqual(stat.S_IMODE(subdir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(sub_lock.stat().st_mode), 0o600)
+
+    def test_rejects_shared_or_symlink_subdirectory(self):
         self.runtime.mkdir(mode=0o700)
         self.runtime.chmod(0o755)
+        subdir = self.runtime / f"tokenspeed-host-register-{os.getuid()}"
+        subdir.mkdir(mode=0o700)
+        subdir.chmod(0o755)
         with self.assertRaises(PermissionError), _host_register_lock():
-            self.fail("shared directory accepted")
-        self.assertFalse(self.lock.exists())
+            self.fail("shared subdirectory accepted")
+        self.assertFalse((subdir / "tokenspeed-host-register.lock").exists())
+
+        subdir.rmdir()
+        target = self.root / "other"
+        target.mkdir(mode=0o700)
+        subdir.symlink_to(target, target_is_directory=True)
+        with self.assertRaises(OSError), _host_register_lock():
+            self.fail("symlink subdirectory accepted")
+        self.assertEqual(list(target.iterdir()), [])
 
     def test_rejects_symlink_lock(self):
         self.runtime.mkdir(mode=0o700)
