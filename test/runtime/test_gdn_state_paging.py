@@ -80,10 +80,12 @@ def _mamba_config_pair(
     device="cpu",
     replay_ssm=False,
     draft_tree=False,
+    packed_tree_verify=None,
 ):
     """(AttnConfig, softmax spec) for MambaAttnBackend: model-wide facts live on
     the config, softmax geometry on the softmax spec, and the GDN geometry plus
-    replay_ssm on the LinearAttnConfig component."""
+    replay_ssm on the LinearAttnConfig component. ``packed_tree_verify``
+    defaults to ``draft_tree`` (an EAGLE-Harness tree)."""
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.configs.linear_attn import (
         LinearAttnConfig,
@@ -106,6 +108,9 @@ def _mamba_config_pair(
         tp_size=1,
         replay_ssm=replay_ssm,
         draft_tree=draft_tree,
+        packed_tree_verify=(
+            draft_tree if packed_tree_verify is None else packed_tree_verify
+        ),
     )
     config = AttnConfig(
         device=device,
