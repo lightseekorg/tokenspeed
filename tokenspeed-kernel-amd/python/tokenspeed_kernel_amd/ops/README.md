@@ -889,6 +889,10 @@ projection.
 - Split-K launches need zeroed int32 arrival counters
   (`gluon_mm_fp8_blockscale_decode_num_counters_gfx950`) and leave them
   zeroed (`splitk.py` protocol), so they are HIP-graph safe.
+- One binary per M bucket and activation form. Short extends, mixed batches
+  and draft steps reach buckets startup does not, so under kernel warmup the
+  block-scale dispatch compiles every bucket a weight takes
+  (`warm_gluon_mm_fp8_blockscale_decode_gfx950`).
 - Through `mm(quant="mxfp8", block_size=[128, 128])`, the registered
   `gluon_mm_fp8_blockscale_gfx950` declares the `a16_activations` feature
   (as the per-channel FP8 GEMV does): `mm` passes BF16 activations through
@@ -1800,8 +1804,16 @@ takes it from 32 rows (`_DECODE_CORE_MIN_ROWS`), where it replaced the
 64-key-tile core; below that it keeps the 32-key-tile dense core, whose
 split schedule Kimi-K3.1's projected decode repeats bit for bit. The
 projected decode of any other value shape takes it from 8 rows
-(`_PROJECTED_DECODE_CORE_MIN_ROWS`). Decodes that return an LSE (KVP
-partials, whose bits the DCP records repeat) keep the dense core.
+(`_PROJECTED_DECODE_CORE_MIN_ROWS`). Token-major decodes that return an LSE
+(KVP partials) keep the dense core. The KVP records launcher takes it from
+32 rows (`_RECORDS_DECODE_CORE_MIN_ROWS`) where the row kernel does not:
+over the rank-major query gather (`Q_LOCAL_HEADS`), every split writes a DCP
+record, a row splits only as far as its live tiles fill
+`_records_decode_core_split_tiles` each (so a one-split row's record is
+final), and the records reduction merges the rest. On MI355X with a rank's
+share of a 2048-key selection live it takes 30 us against the dense core's
+36 at 32 rows of 64 heads (GLM-5.3 KVP4) and 30 against 48 at 96 rows;
+below 32 rows its few 32-head programs lose to the dense core.
 
 #### Contract
 
@@ -1858,8 +1870,10 @@ The gfx950 and gfx1250 packages provide dense-workspace selected prefill
 - The prefill kernels accept contiguous BF16 queries shaped
   `(tokens, heads, 512)`, a dense BF16 KV workspace, contiguous int32 selected
   indices and lengths, and a contiguous BF16 or FP32 sink. Registered selected
-  widths are 128, 384, 512, 640, 768, 1024, and 1152; gfx1250 also registers
-  133, the DSpark draft window of 128 rows plus the 5-row block. On gfx950,
+  widths are 128, 133, 384, 512, 640, 768, 1024, and 1152; 133 is the DSpark
+  draft window of 128 rows plus the 5-row block. gfx950 runs a ragged width
+  in its generic kernel, whose final 32-slot tile reads out-of-range slots as
+  holes. On gfx950,
   `q` and the workspace must each be smaller than 2 GiB (32-bit buffer
   offsets).
 - Negative indices are holes. Invalid indices, empty selections, partial
@@ -2139,7 +2153,9 @@ The persistent radix kernel for long homogeneous rows takes its group count
 per row and its row-metadata alignment at run time. Startup warmup
 (`warm_variants`) compiles the scorer tiles, the sampled kernel when the top-k
 allows it and every one-workgroup prefill plan at both residencies, and the
-persistent kernel, so serving batches compile none of them.
+persistent kernel, so serving batches compile none of them. The logical top-k
+(`gluon_dsa_logical_topk_gfx950`) takes the same `warm_variants`; KPool
+prefill selection passes it under kernel warmup.
 
 ### gfx950 DCP candidate merge
 
@@ -2328,16 +2344,20 @@ CSA2 picks, for each query, the KV rows its sparse attention reads. The
 preparation, validation and tiling, and runs two steps per query tile: a
 scorer writes one row of FP32 logits per query, one per candidate column, and
 a selector turns each row into that query's sorted list of logical KV row ids.
-gfx950 runs both steps in Gluon (`gluon_dsv41_index_qtile_gfx950` when all
-queries of a tile share one page-table row, otherwise
-`gluon_dsv41_index_topk_gfx950`, then `gluon_dsv41_index_topk_select_gfx950`),
-and gfx1250 does the same (`gluon_dsv41_index_qtile_gfx1250` for Full
-scoring, `gluon_dsv41_index_topk_gfx1250` for candidate rows, then
+gfx950 runs both steps in Gluon. Its Full scorer is
+`gluon_dsv41_index_grouped_gfx950` when the rows carry request ids,
+`gluon_dsv41_index_qtile_gfx950` when all queries of a tile share one
+page-table row, and otherwise `gluon_dsv41_index_topk_gfx950`; candidate rows
+use `gluon_dsv41_index_candidates_gfx950`. Then
+`gluon_dsv41_index_topk_select_gfx950` selects the rows. gfx1250 does the
+same (`gluon_dsv41_index_qtile_gfx1250` for Full scoring,
+`gluon_dsv41_index_topk_gfx1250` for candidate rows, then
 `gluon_dsv41_index_topk_select_gfx1250`). gfx950 selects candidate blocks with
-`gluon_dsv41_index_block_max_gfx950` followed by its row selector; gfx1250
-uses the portable Triton radix select (`tokenspeed_kernel`
-`index_block_select`). Both scorers take queries packed as MXFP4 values with
-one E8M0 scale per 32 values; the adapter packs a call's queries once.
+its row selector over 8-row block maxima, which the grouped scorer writes
+(otherwise `gluon_dsv41_index_block_max_gfx950`); gfx1250 uses the portable
+Triton radix select (`tokenspeed_kernel` `index_block_select`). Both scorers
+take queries packed as MXFP4 values with one E8M0 scale per 32 values; the
+adapter packs a call's queries once.
 
 #### Contract
 
@@ -2390,6 +2410,16 @@ model-fixed selection capacities retain the existing launch policy.
 - Full selection writes finite logits only for each query's visible rows, so
   row selection reads just that prefix of the capacity-wide row (the
   per-query visible length, read on device).
+- On gfx950, Full rows with request ids and more rows than one tile holds
+  (tiles of at least 12 rows) pack their logits: each row is its visible
+  length rounded up to 64 long, in row order. A buffer of one tile holds a
+  window of these rows, and each window scores and selects the rows that start
+  in it. The window count covers capacity-wide rows, or the host bound
+  `visible_total` from `new_index_metadata` when given, so the launches do not
+  read device lengths. A bound below the rows' actual total leaves the
+  selections of the rows past it undefined.
+- The gfx950 row selector takes rows of fewer than 2**26 columns: it packs a
+  row's key counts in 26-bit fields.
 - Arena page strides are kept without copying the cache; a non-unit stride
   between page bytes, or a page stride that is not a multiple of 16 bytes, is
   normalized to contiguous storage before scoring.
@@ -2411,6 +2441,15 @@ compiled without FP contraction, so they produce the same bits.
   mode each tile also takes one scalar page lookup; with candidates it maps
   columns to pages through the candidate ids and page table. Two tiles are in
   flight. A chunk bound that is not a multiple of 32 masks its last tile.
+- The grouped scorer scores groups of 6 consecutive rows over 64-key tiles.
+  Rows of a group with the same request id share the first such row's page
+  table, so each key tile is read once for them. A group scans the tiles up to
+  its widest row's visible end. The grid is the resident waves, and the
+  programs split the groups' tiles, in group order, into shares within a tile
+  of each other; a share can span groups. When the select needs them, it also
+  writes the 8-key block maxima (three DPP maxima a tile).
+- The candidate scorer runs about three programs a CU over each row's
+  candidate tiles of 8 blocks.
 
 The gfx1250 scorers use E2M1 scaled wave32 WMMA with the 32 heads on the M
 axis. The non-transposed result layout keeps a key column's head partials in
@@ -2427,8 +2466,15 @@ keys.
   page table. It scores its whole chunk as one tile, so the dependent id,
   page and key loads are issued once per CTA.
 
-The gfx950 selector runs one 16-warp workgroup per query in a single launch
-and reads the row twice:
+The gfx950 selector reads each row's live width only. In calls of fewer than
+256 rows, rows of at most 16K columns (16 a lane) select from registers, with
+4, 8 or 16 warps by the widest row; block maxima of wider rows select in
+LDS. When the CUs
+hold at least 4 parts of each row, wider rows split by their live width into
+parts (`select_parts_gfx950`): each part selects its top-k and writes its
+picks' logits, and one merge launch selects from the parts' picks, with as few
+warps as hold them. Otherwise the selector runs one workgroup per query in
+LDS and reads the row twice:
 
 1. A histogram of the top 11 key bits finds the pivot digit of the K-th
    largest logit.
@@ -2450,11 +2496,19 @@ workgroup keeps 512 lanes and the 2048-bin histograms.
 
 Block selection takes the maximum logit of each 8-row block, forces the
 newest visible block to `+inf`, and keeps the top blocks in ascending order.
-On gfx950 one kernel writes the visible block maxima and the gfx950 row
-selector picks up to 2048 blocks. The portable Triton block select runs one
-program per query: it reads only the visible blocks, runs a four-pass MSD
-radix select (8 key bits per pass), and emits the picks in block order, so no
-sort is needed.
+On gfx950 the grouped scorer (or one kernel) writes the visible block maxima
+and the gfx950 row selector picks up to 2048 blocks. Some rows select within
+their best blocks, which hold every top-k row for finite scores: a candidate
+source with more blocks than top-k within its candidate blocks, and a Full row
+without blocks wider than `16 * topk` columns within its best `topk + 1`
+blocks (the forced newest block takes one more). Outside packed windows, such
+a Full row selects directly in tiles of more than 512 rows or when its select
+splits into at least 5 parts. The block select also gathers the picked blocks'
+logits in the same launch in packed windows and, outside them, for at most 64
+rows when it does not split; otherwise a gather kernel does. The portable
+Triton block select runs one program per query: it reads only the visible
+blocks, runs a four-pass MSD radix select (8 key bits per pass), and emits the
+picks in block order, so no sort is needed.
 
 ### gfx950 DeepSeek V4.1 selected attention
 
@@ -2476,36 +2530,37 @@ Dense-workspace prefill calls are forwarded to `dsv41_dense_prefill`.
 #### Algorithm
 
 A four-wave workgroup owns one query row, up to 64 heads and a contiguous share
-of the row's 64-row tiles (SWA tiles, then global tiles). Each wave loads 16
-contiguous bytes of a row per lane, dequantizes with the CDNA4 scaled
-conversions (`v_cvt_scalef32_pk_bf16_fp8`; E2M1 through
-`v_cvt_scalef32_pk_f32_fp4` times the exact FP32 E4M3 scale) into BF16 rows
-in LDS, and the waves split the tile's rows for QK and the head dims for PV
-(16x16x32 BF16 MFMA). Slots are prefetched two tiles ahead and rows one tile
-ahead.
+of the row's 64-row tiles (SWA tiles, then global tiles). Each wave owns 16
+rows of a tile: a lane loads a quarter of its row and, per 128-dim chunk,
+dequantizes it with the CDNA4 scaled conversions (`v_cvt_scalef32_pk_bf16_fp8`;
+E2M1 through `v_cvt_scalef32_pk_f32_fp4` times the exact FP32 E4M3 scale) and
+runs QK on it from registers (16x16x32 BF16 MFMA). Q and K share one
+permutation of the head dims, so the loaded bytes are already the QK operand.
+The chunk also goes to LDS, from which each wave reads V for its 128 head dims.
+Invalid rows read a per-device zero row instead of their slot. Slots are
+prefetched two tiles ahead and rows one tile ahead. Zero-query heads (the
+64/128-head padding of other layouts) run the same path: their scores are all
+zero.
 
-The decode layout pads queries to 64/128 heads with zero rows. A 16-head
-group whose query is all zero scores exactly zero, so its output is
-`row_sum(V) * e^-m / (count * e^-m + e^(sink - m))` with `m = max(sink, 0)`:
-such groups skip the score and PV passes, and one all-ones MFMA per tile
-accumulates the V row sum for all of them.
-
-The main kernel runs one workgroup per CU (VGPR-bound). While
-`tokens * head_blocks` is below 256, rows are split over up to 16
-workgroups that store FP32 `(max, sum, P @ V)` partials (zero-query groups store
-the row sum and count). `gluon_dsv41_selected_attention_reduce_gfx950` merges
-them in a fixed order and adds the sink once; each of its workgroups owns one
-token, 16 heads and a 64-dim slice, so the merge of a small batch still spreads
-over many CUs.
+The main kernel fits two workgroups per CU. While `tokens * head_blocks` is
+below 256, rows are split over up to 16 workgroups that store FP32
+`(max, sum)` and BF16 `P @ V` partials.
+`gluon_dsv41_selected_attention_reduce_gfx950` merges them in a fixed order
+and adds the sink once; each of its workgroups owns one token, 16 heads and a
+64-dim slice, so the merge of a small batch still spreads over many CUs.
 
 ### gfx1250 DeepSeek V4.1 selected attention
 
 `gluon_dsv41_selected_attention_gfx1250` and its reduce kernel follow the
-gfx950 contract, split and zero-query shortcut above. QK and PV use 16x16x32
-BF16 WMMA. Rows are dequantized with the CDNA5 `scaled_upcast` at a unit
-scale and then multiplied by the block scale: the E8M0 SWA scale as an exact
-BF16 power of two, the E4M3 global scale as BF16. V is read from LDS only
-after QK, so the K and V operands are never live together.
+gfx950 contract and split above. The decode layout pads queries to 64/128
+heads with zero rows. A 16-head group whose query is all zero scores exactly
+zero, so its output is `row_sum(V) * e^-m / (count * e^-m + e^(sink - m))`
+with `m = max(sink, 0)`: such groups skip the score and PV passes, and one
+all-ones WMMA per tile accumulates the V row sum for all of them. QK and PV use
+16x16x32 BF16 WMMA. Rows are dequantized with the CDNA5 `scaled_upcast` at a
+unit scale and then multiplied by the block scale: the E8M0 SWA scale as an
+exact BF16 power of two, the E4M3 global scale as BF16. V is read from LDS
+only after QK, so the K and V operands are never live together.
 
 Unlike gfx950, each split stores its `P @ V` partial in FP16, normalized by
 the split's own denominator, which bounds it by the largest value row.
@@ -3500,7 +3555,9 @@ use 32-row state panels, other cases 16-row panels. Up to six tokens per
 request and two value splits, eight waves split each panel's value rows while
 every program still has a CU, otherwise four. Programs with at most two value
 splits stage up to 16 accepted records in LDS once and replay each panel from
-there.
+there. These choices follow the request count, which a mixed batch's decode
+rows take unpadded, so under kernel warmup (`warm_variants`) one verify
+compiles the plan of every request count.
 gfx1250 walks one 16-, 32-, or 64-row panel for a value split, or two 64-row
 panels for a whole head. Its split programs prefetch the gate inputs for
 dense windows and reload them if the packed token boundaries differ. Both
@@ -3842,9 +3899,9 @@ decode sizes) and the top-k kernel. `MoEBlockFusion.ROUTER_TOPK` uses it.
 #### Contract
 
 - BF16 tokens `[M, H]` (unit inner stride), contiguous BF16 weight `[E, H]`,
-  `[E]` correction bias; `1 <= M <= 32`, `H % 512 == 0`, `E` in
-  {128, 256, 512}. Returns FP32 weights and INT32 ids `[M, top_k]` ordered by
-  descending choice.
+  `[E]` correction bias; `1 <= M <= 32`, `H % 512 == 0`, `1 <= E <= 512`
+  (GLM-5.3 routes 256 experts, GLM-5.3-Flash 288). Returns FP32 weights and
+  INT32 ids `[M, top_k]` ordered by descending choice.
 - Logits are FP32 sums rounded to BF16, as the separate GEMM returns them;
   only the FP32 summation order differs from hipBLASLt's. Scores are
   `sigmoid` rounded to BF16, selection is by `score + bias` in FP32 with ties
@@ -3854,8 +3911,8 @@ decode sizes) and the top-k kernel. `MoEBlockFusion.ROUTER_TOPK` uses it.
   the scaled weights in FP32.
 - Zeroed int32 arrival counters (one per token tile, plus one counting
   routed tiles) come from `zeroed_state`; the launch leaves them zeroed.
-- The token count is a runtime argument; one binary serves 1-16 tokens and
-  one 17-32.
+- The token count is a runtime argument; one binary serves each launch
+  shape.
 - Given the A4W4 experts' prepared routing
   (`prepare_gluon_mxfp4_a4w4_moe_routing_gfx950`, the plan's
   `prepare_routing`), the launch also does their prep launch's work, so the
@@ -3868,17 +3925,27 @@ decode sizes) and the top-k kernel. `MoEBlockFusion.ROUTER_TOPK` uses it.
 
 Programs enumerate `(token tile, K split, expert tile)`: a token tile holds
 one token per wave (the first rows of a 16-row MFMA tile), a program covers
-16 experts per wave, and its BF16 weight slice is loaded once into registers
-and multiplied with `V_MFMA_F32_16X16X32_BF16`. Each program writes its FP32
+16 experts per wave (the last expert tile reads zeros past `E` and stores
+nothing there), and its BF16 weight slice is loaded once into registers and
+multiplied with `V_MFMA_F32_16X16X32_BF16`. Each program writes its FP32
 partial through to memory and bumps the token tile's arrival counter; the
 last one sums the partials in split order and routes the tile, one token per
-wave, as a tournament: a lane owns `E / 64` experts as sorted heads, so each
-of the `top_k` rounds is one cross-lane max of one 64-bit key per lane (two
-32-bit maxima). A key holds the order-preserving choice bits over the
-inverted expert id and the BF16 score, so the winner carries its weight.
-Small batches take 512-wide K splits on 4-wave programs, 17-32 tokens 256-wide
-splits on 8-wave programs. Past 32 tokens the token tiles re-read the weight
-too often to beat the separate GEMM and top-k kernels.
+wave, as a tournament: a lane owns `ceil(E / 64)` experts, `V` consecutive
+ones (one vector load per split) in each of `G` groups of `64 V` (`V` the
+largest power of two dividing `ceil(E / 64)`: GLM-5.3's 256 experts are one
+group of 4 a lane, GLM-5.3-Flash's 288 five groups of one, so no lane holds
+padding). Each of the `top_k` rounds is the lane's max over its keys (with
+one group, the head of keys sorted once) and one cross-lane max of one 64-bit
+key per lane (two 32-bit maxima); the winning key then drops out. A key holds
+the order-preserving choice bits over the inverted expert id and the BF16
+score, so the winner carries its weight and ties go to the lower id.
+A launch takes 512-wide K splits on 4-wave programs while all its programs
+run at once on the CUs, so the switch follows the router's size and the CU
+count; then 256-wide splits on 8-wave programs, which halve the token tiles.
+Past 32 tokens the token tiles re-read the weight too often to beat the
+separate GEMM and top-k kernels; past 512 experts the routing tournament and
+the partial-logit reads cost too much (and from 2048 experts the routing
+spills registers).
 hipBLASLt's decode router GEMM (`MT16x16x1024`, workgroup `16_4_4`: local
 split-U 4, used from 20 to at least 256 tokens) accumulates each wave's
 256-wide K chunk of every 1024 in order and sums the four waves in order,
@@ -4765,6 +4832,73 @@ inputs nor evicts the dirty lines earlier kernels left behind. Smaller calls
 keep ordinary caching so the next pre-mapping can read the new streams from
 cache. The collapse runs one token per CTA so the optional RMSNorm reduces the
 whole row once.
+
+### gfx950 shifted mHC boundary
+
+`mhc_shifted_post_pre_norm` and `mhc_shifted_post_pre_norm_quantize_fp8` run
+DeepSeek V4.1's whole hc=4 sublayer boundary for decode- and prefill-sized
+batches: the
+post-mapping, the collapse of the new streams with the previous pre-mix and
+its RMSNorm, and the next sublayer's pre/post/combination coefficients. The
+unfused operations above read the new residual three times; this reads x and
+the old residual once.
+
+#### Contract
+
+- The gfx950 kernels take the mixer as two BF16 terms `[2, 24, 4 * H]` from
+  `prepare_mhc_shifted_weight` (the rounded weight and the rounded remainder,
+  16 significant bits of each FP32 weight; the unfused mixes keep all 24).
+  That signature selects them; the FP32 mixer selects the CUDA kernels.
+- Inputs: contiguous BF16 x `[T, H]` and residual `[T, 4, H]`, FP32 pre and
+  post `[T, 4]` and combination `[T, 4, 4]`, `H % 128 == 0`, fewer than 2^31
+  residual elements. Outputs: the new BF16 residual, the normalized BF16
+  input, FP32 next pre, post and combination; the quantized variant adds
+  group-32 E4M3 codes `[T, H]` and uint8 UE8M0 scales `[T, H / 32]`, rounded
+  like `mhc_apply_pre_fp8_group32`.
+- More than `SHIFTED_DECODE_MAX_TOKENS` (1536) and fewer than
+  `SHIFTED_MIN_TOKENS` (4096) rows return `None`: there the unfused path,
+  which can overlap its mixes with the sublayer, is faster.
+- The new residual and the collapse round like `mhc_post` and
+  `mhc_apply_pre` (only the RMS reduction order differs, a rare one-ulp BF16
+  difference); the coefficients are within 1e-4 of the unfused mixes.
+
+#### Algorithm
+
+`gluon_mhc_shifted_post_pre_norm_gfx950` gives a CTA 32 rows and one split of
+the hidden columns of all four streams (splits keep at least 1024 CTAs and an
+even tile count). Each 64-column K tile loads x and the four streams in a
+blocked layout with 128-byte row segments, prefetching the next tile; the
+MFMA operand layout scatters each row's accesses and streams far slower. It
+writes the four new streams and the BF16 collapse, keeps the squared sums per
+lane (one cross-lane reduction at the end), and converts each new stream to
+the MFMA operand layout right after forming it for the 24-output projection.
+The weight terms are copied asynchronously into a double LDS buffer, so they
+never occupy registers; the loop runs tile pairs so the buffer indices stay
+static. MFMA warps are 2 x 2, which leaves one blocked-layout row a lane (232
+VGPRs, two waves a SIMD). Above 2048 rows x and the residual use streaming
+(`.cs`) accesses, which leave the collapse in cache for the finish.
+`gluon_mhc_shifted_post_pre_norm_finish_gfx950` sums the split partials, forms
+the gates and Sinkhorn coefficients (the mixes reduction's arithmetic) and
+applies the collapse RMSNorm in place, four tokens a CTA, with the optional
+group-32 codes.
+
+Decode-sized batches are latency bound. Up to 768 rows with H = 5120 on a
+256-CU device, `gluon_mega_mhc_gfx950` (mega_mhc) runs the whole boundary in
+one launch of distributed split tiles. The 16-token blocks are split
+over H, and CTA b runs on XCD b % 8, so a block's splits exchange partials
+through one L2. Each split publishes its partials, counts itself in on a
+per-block arrival counter, and waits (device-scope polls) until all are in;
+every split of a block must be resident at once. Split s then runs the gates
+and Sinkhorn of some of the block's tokens, and the splits normalize their
+columns (with PAIR, the gate splits stage their collapse and a partner split
+normalizes it). The prepared weight holds the two BF16 terms and a copy packed
+as MFMA operands. The configurations per row range (splits, waves, column
+chunks, PAIR, the residual's cache policy) differ with and without codes.
+
+From 769 to 1536 rows, each CTA of the main kernel takes one K tile
+(`SINGLE_TILE`, no pair loop), and `gluon_mhc_shifted_finish_decode_gfx950`
+finishes one token a CTA: it reads the whole collapse row and sums its squares
+itself.
 
 ### gfx950 Qwen4 hyper-connection mix
 

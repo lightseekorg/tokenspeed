@@ -99,7 +99,9 @@ def _top10(logits, ids, weights, row, lane):
 
 
 class _ClusterRouter:
-    def __init__(self, ctas, threads, enable_pdl):
+    def __init__(self, ctas, threads, enable_pdl, domains):
+        self.domains = domains
+        self.local_experts = 512 // domains
         self.ctas = ctas
         self.threads = threads
         self.enable_pdl = enable_pdl
@@ -125,6 +127,7 @@ class _ClusterRouter:
         padded,
         counts,
         tile: Int32,
+        second_output_row: Int32,
         stream: cuda.CUstream,
     ):
         rows = Int32(x.shape[0])
@@ -145,6 +148,7 @@ class _ClusterRouter:
             padded,
             counts,
             tile,
+            second_output_row,
         ).launch(
             grid=((1 + quant_clusters) * self.ctas, 1, 1),
             block=(self.threads, 1, 1),
@@ -172,6 +176,7 @@ class _ClusterRouter:
         padded: cute.Tensor,
         counts: cute.Tensor,
         tile: Int32,
+        second_output_row: Int32,
     ):
         tid, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
@@ -248,25 +253,35 @@ class _ClusterRouter:
                 warp_sums[warp] = inclusive
             cute.arch.sync_threads()
             earlier = Int32(0)
-            if (lane < warp) & (lane < 16):
+            if (
+                (lane < warp)
+                & (lane < 16)
+                & (
+                    lane
+                    >= (warp // (self.local_experts // 32)) * (self.local_experts // 32)
+                )
+            ):
                 earlier = warp_sums[lane]
             first_tile = cute.arch.warp_redux_sync(earlier, "add") + inclusive - tiles
             if tid < 512:
                 offsets[tid] = first_tile * tile + before
                 if tid % self.ctas == rank:
                     counts[tid] = total
+                    domain = tid // self.local_experts
+                    cta_base = domain * (Int32(cta_expert.shape[0]) // self.domains)
+                    row_base = domain * (Int32(permuted.shape[0]) // self.domains)
                     limit = first_tile * tile + total
                     for c in range(tiles):
                         index = first_tile + c
                         end = (index + 1) * tile
                         live_end = min(limit, end)
-                        cta_expert[index] = tid
-                        cta_limit[index] = live_end
+                        cta_expert[cta_base + index] = tid % self.local_experts
+                        cta_limit[cta_base + index] = live_end
                         for pos in range(live_end, end):
-                            permuted[pos] = Int32(-1)
-                if (tid == 511) & (rank == 0):
-                    active_ctas[0] = first_tile + tiles
-                    padded[0] = (first_tile + tiles) * tile
+                            permuted[row_base + pos] = Int32(-1)
+                if (tid % self.local_experts == self.local_experts - 1) & (rank == 0):
+                    active_ctas[tid // self.local_experts] = first_tile + tiles
+                    padded[tid // self.local_experts] = (first_tile + tiles) * tile
             cute.arch.sync_threads()
             for j in cutlass.range_constexpr(self.rows_per_warp):
                 r = warp + j * self.warps
@@ -281,8 +296,12 @@ class _ClusterRouter:
                         if word != 0:
                             prefix += Int32(cute.arch.popc(Int32(masks[e])))
                     dest = offsets[e] + prefix
-                    expanded[(begin + r) * 10 + lane] = dest
-                    permuted[dest] = begin + r
+                    domain = e // self.local_experts
+                    expanded[(begin + r) * 10 + lane] = (
+                        domain * second_output_row + dest
+                    )
+                    row_base = domain * (Int32(permuted.shape[0]) // self.domains)
+                    permuted[row_base + dest] = begin + r
             # A CTA may exit only after all peers have completed remote loads.
             cute.arch.cluster_wait()
 
@@ -302,7 +321,7 @@ def _cluster_size(device):
 
 
 @cache
-def _compiled(device, wide, enable_pdl):
+def _compiled(device, wide, enable_pdl, domains):
     with torch.cuda.device(device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Warm up fused NVFP4 routing before CUDA graph capture")
@@ -325,7 +344,7 @@ def _compiled(device, wide, enable_pdl):
             )
 
         return cute.compile(
-            _ClusterRouter(ctas, threads, enable_pdl),
+            _ClusterRouter(ctas, threads, enable_pdl, domains),
             matrix(BFloat16, 512),
             matrix(BFloat16, 2560),
             vector(Float32),
@@ -335,6 +354,7 @@ def _compiled(device, wide, enable_pdl):
             matrix(BFloat16, 10),
             *(vector(Int32) for _ in range(7)),
             Int32(1),
+            Int32(0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
@@ -349,6 +369,58 @@ def fused_nvfp4_routing(
     logits are BF16. Each token has 2,560 features and 512 expert logits. Each
     cluster represents up to 512 rows. Inputs and outputs must be disjoint.
     """
+    _route(
+        logits, x, global_scale, packed, scales, ids, weights, routing, enable_pdl, 1, 0
+    )
+
+
+def fused_nvfp4_dual_domain_routing(
+    logits,
+    x,
+    global_scale,
+    *,
+    packed,
+    scales,
+    ids,
+    weights,
+    storage,
+    second_output_row,
+    enable_pdl,
+):
+    """Quantize once and generate two domain-local body maps in the routing launch.
+
+    Pass the joined storage from allocate_dual_domain_routing. The global
+    inverse map indexes the combined FC2 output; second_output_row is the
+    first output row reserved for the second domain, in rows rather than bytes.
+    """
+    _route(
+        logits,
+        x,
+        global_scale,
+        packed,
+        scales,
+        ids,
+        weights,
+        storage,
+        enable_pdl,
+        2,
+        second_output_row,
+    )
+
+
+def _route(
+    logits,
+    x,
+    global_scale,
+    packed,
+    scales,
+    ids,
+    weights,
+    routing,
+    enable_pdl,
+    domains,
+    second_output_row,
+):
     rows = x.shape[0]
     if not x.is_cuda or not 33 <= rows <= MAX_ROUTING_ROWS:
         raise ValueError("Expected 33–512 CUDA activation rows")
@@ -376,8 +448,13 @@ def fused_nvfp4_routing(
     if not isinstance(tile, int) or not 1 <= tile <= 512:
         raise ValueError("Expected an expert tile width in [1, 512]")
     routes = rows * 10
-    nonempty = min(512, routes)
+    nonempty = min(512 // domains, routes)
     tiles = nonempty + (routes - nonempty) // tile
+    if (
+        domains == 2
+        and not tiles * tile <= second_output_row <= (1 << 31) - tiles * tile
+    ):
+        raise ValueError("second FC2 offset must fit both disjoint row ranges in int32")
     maps = (
         routing.expanded_idx_to_permuted_idx,
         routing.permuted_idx_to_token_idx,
@@ -387,7 +464,18 @@ def fused_nvfp4_routing(
         routing.total_num_padded_tokens,
         routing.num_tokens_per_expert,
     )
-    for tensor, capacity in zip(maps, (routes, tiles * tile, tiles, tiles, 1, 1, 512)):
+    for tensor, capacity in zip(
+        maps,
+        (
+            routes,
+            domains * tiles * tile,
+            domains * tiles,
+            domains * tiles,
+            domains,
+            domains,
+            512,
+        ),
+    ):
         if tensor.dtype != torch.int32 or tensor.ndim != 1 or tensor.numel() < capacity:
             raise ValueError(
                 "Undersized or incompatible FlashInfer expert routing slot"
@@ -410,4 +498,6 @@ def fused_nvfp4_routing(
         raise ValueError(
             "Activation, logits and packed outputs must be 16-byte aligned"
         )
-    _compiled(x.device.index, rows > 256, enable_pdl)(*tensors, tile)
+    _compiled(x.device.index, rows > 256, enable_pdl, domains)(
+        *tensors, tile, second_output_row
+    )

@@ -132,6 +132,7 @@ namespace detail {
             logged = true;
         }
     } catch (...) {
+        logged = false;  // The logger itself failed: fall back to stderr below.
     }
     if (!logged) {
         std::fprintf(stderr, "Fatal check failed: %s at %s:%lu in %s\n", message, loc.file_name(),
@@ -156,6 +157,23 @@ inline void FatalCheck(bool condition, const char* message = "Fatal check failed
         detail::FatalCheckFailed(message, loc);
     }
 }
+
+#ifdef __clang_analyzer__
+// The static analyzer stops inlining a few calls deep, where a failed check
+// would look like it returns; expose the noreturn failure at every call site.
+// The message arguments still count as used, so a parameter that only feeds a
+// message does not look unused.
+namespace detail {
+template <typename... Args>
+constexpr void AnalyzerUse(const Args&... /*args*/) noexcept {}
+}  // namespace detail
+#define _assert(condition, ...)                                   \
+    ((condition) ? ::tokenspeed::detail::AnalyzerUse(__VA_ARGS__) \
+                 : ::tokenspeed::detail::AssertFailed("", ::tokenspeed::SourceLocation::current()))
+#define FatalCheck(condition, ...)                                \
+    ((condition) ? ::tokenspeed::detail::AnalyzerUse(__VA_ARGS__) \
+                 : ::tokenspeed::detail::FatalCheckFailed("", ::tokenspeed::SourceLocation::current()))
+#endif
 
 // (value + divisor - 1) / divisor, which is ceil(value / divisor) for
 // value >= 0 and divisor > 0, summed in int64: in int32 the sum overflows

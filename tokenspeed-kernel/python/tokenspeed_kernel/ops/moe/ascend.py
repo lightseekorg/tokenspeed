@@ -52,7 +52,7 @@ if current_platform().is_npu:
             "moe",
             "router_topk",
             name="ascend_bf16_mega_gate",
-            features={"routing_out", "random_routing"},
+            features={"routing_out", "random_routing", "masked_routing"},
             solution="deepgemm",
             capability=_CAPABILITY,
             signatures=format_signatures(
@@ -73,7 +73,7 @@ if current_platform().is_npu:
             "moe",
             "apply",
             name="ascend_deep_gemm_mxfp4_mega_moe_apply",
-            features={"routed_fp8_input_buffers"},
+            features={"routed_fp8_input_buffers", "decode_low_latency"},
             solution="mega_moe",
             capability=_CAPABILITY,
             signatures=format_signatures("x", "dense", {torch.bfloat16}),

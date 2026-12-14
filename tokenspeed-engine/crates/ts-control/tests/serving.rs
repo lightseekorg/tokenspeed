@@ -56,7 +56,7 @@ use ts_control::{
     grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
     kv_events::{KvEventProgress, KvEventPublisher, KvEventsConfig},
-    output::{FinishLog, ForwardResult, LogprobPlan, OutputProcessor, Role, StreamedOutput},
+    output::{ForwardResult, LogprobPlan, OutputProcessor, RequestLogConfig, Role, StreamedOutput},
     shared_l2::{PoolClient, PoolError},
     startup,
     transport::EngineTransport,
@@ -922,6 +922,7 @@ impl EmbeddingReceiver for FakeReceiver {
                     row_start: 0,
                     row_count: item.rows,
                     rows: item.rows,
+                    rvq_bytes: None,
                 });
             }
             if !newly.is_empty() {
@@ -2397,9 +2398,9 @@ fn run_rank<F: Frontend>(
         None,
         role,
         false,
-        FinishLog {
-            enabled: true,
-            request_stats: true,
+        RequestLogConfig {
+            is_reporting_rank: true,
+            include_finish_stats: true,
         },
         metrics_dir.is_some(),
         None,
@@ -12562,9 +12563,9 @@ fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
             None,
             Role::Plain,
             false,
-            FinishLog {
-                enabled: false,
-                request_stats: false,
+            RequestLogConfig {
+                is_reporting_rank: false,
+                include_finish_stats: false,
             },
             false,
             None,

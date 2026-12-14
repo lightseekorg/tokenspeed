@@ -219,10 +219,26 @@ merges therefore preserve a zero-history request's current causal result.
 
 ### DeepSeek V4.1 on Ascend 950
 
-The optional Ascend builds of DeepGEMM and FlashMLA provide the
-`deep_gemm` and `flash_mla` Python modules. Build both against the same CANN,
-PyTorch and torch-npu stack used by the worker. Ascend DeepGEMM also requires
-its matched communication libraries at runtime.
+Build the decode wheels with the worker's ARM64 Python 3.12, CANN 9.3,
+PyTorch 2.13.0 and TorchNPU 2.13.0 environment. Ascend DeepGEMM also needs
+its matching DeepJIT, DeepEP-Ascend and SHMEM runtime libraries. The
+[pinned build script](third_party/dsv41/build-wheels.sh) checks out
+DeepSelect `e90f113`, DeepGEMM-Ascend `fd5d22d` and FlashMLA `bfba1fd`
+and initializes their pinned submodules. Supply the `aclnnGemmSyrkGetWorkspaceSize`
+signature from your CANN headers: choose `syrk-with-output-dtype` if it has
+the output data type argument before workspace size, or
+`syrk-without-output-dtype` for the original signature.
+
+```bash
+bash tokenspeed-kernel-npu/third_party/dsv41/build-wheels.sh "$PWD/ascend-wheels" syrk-with-output-dtype
+python -m pip install --no-index --no-deps --force-reinstall "$PWD"/ascend-wheels/*.whl
+```
+
+The script applies the [FlashMLA page-planar reader](third_party/dsv41/flashmla-page-planar.patch)
+and, when selected, the [DeepGEMM CANN signature change](third_party/dsv41/deepgemm-syrk-output-dtype.patch).
+A stock FlashMLA wheel with the same version lacks `decode_page_planar`. Paged
+Full decode requires DeepSelect's per-row `end` and `return_value` API and
+supports fewer than 2,097,152 score columns per row.
 
 For MXFP4 routed experts use `--moe-backend mega_moe` with MoE TP 1 and
 an EP process group. The expert intermediate size must be at least 512 and a
@@ -230,10 +246,9 @@ multiple of 256. The kernel takes precomputed top-k IDs and weights.
 It packs the routed weights and compatible FP8 shared expert into their
 checkpoint parameter storage and shares one symmetric communication buffer
 across sequential layers of the same geometry. Sparse attention passes the
-compact BF16 prefill workspace to Ascend FlashMLA. For paged inputs it gathers
-the selected rows in bounded query tiles, preserving TokenSpeed's page-planar
-SWA and global cache layouts. Ascend FlashMLA's direct paged reader expects
-interleaved rows.
+compact BF16 prefill workspace to Ascend FlashMLA. Fused decode reads selected SWA
+and global KV records directly from TokenSpeed's page-planar caches. It uses
+separate data and scale planes at the existing page stride.
 
 V4.1 routes text tokens from BF16 hidden states using DeepGEMM-Ascend
 MegaGate. The expert correction bias affects selection. Expert outputs use

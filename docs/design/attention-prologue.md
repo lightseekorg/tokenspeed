@@ -216,6 +216,10 @@ heads before rotating, so the two produce the same bytes. An override naming
 another fails rather than drop that rounding point. Norm-module pairs keep their current
 selection, and models still never normalize heads themselves.
 
+With bitwise numerics, the regular Triton kernel keeps its decode tile for
+fused QK norm that rounds after rotation. Materialized and FP4 norms already
+use a fixed reduction order.
+
 Solutions that round once produce the same bytes wherever two serve a request.
 Tests compare them byte for byte. The CUDA and Triton `embedding.rope`
 kernels, `embedding.rope_mla`, and the Triton prologue kernels rotate a pair as

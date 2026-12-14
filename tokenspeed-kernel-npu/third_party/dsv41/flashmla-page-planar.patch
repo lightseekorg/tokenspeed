@@ -1,0 +1,296 @@
+diff --git a/csrc/api/api.cpp b/csrc/api/api.cpp
+index 69efb2f..3c00d1a 100644
+--- a/csrc/api/api.cpp
++++ b/csrc/api/api.cpp
+@@ -8,7 +8,7 @@ STABLE_TORCH_LIBRARY(flash_mla, m) {
+     m.def("dense_prefill_bwd(Tensor(a!) workspace_buffer, Tensor d_o, Tensor q, Tensor k, Tensor v, Tensor o, Tensor lse, Tensor cumulative_seqlen_q, Tensor cumulative_seqlen_kv, Tensor(b!) dq, Tensor(c!) dk, Tensor(d!) dv, int mask_mode_code, float softmax_scale, int max_seqlen_q, int max_seqlen_kv, bool is_varlen) -> ()");
+ #endif
+     m.def("fused_norm_rope_attn_rope_cast_fwd(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v, Tensor? attn_sink, Tensor? topk_length, bool enable_q_norm, float rms_norm_eps, Tensor token_positions, bool is_rope_neox_style, int rope_dim, Tensor cos_sin_cache, int n_wv_group, int num_per_channels, bool use_tma_aligned_col_major_sf, bool round_sf, bool use_packed_ue8m0) -> Tensor[]");
+-    m.def("fused_norm_rope_attn_rope_cast_decode(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v, Tensor? attn_sink, Tensor? topk_length, Tensor? extra_kv, Tensor? extra_indices, Tensor? extra_topk_length, bool enable_q_norm, float rms_norm_eps, Tensor token_positions, bool is_rope_neox_style, int rope_dim, Tensor cos_sin_cache, int n_wv_group, int num_per_channels, bool use_tma_aligned_col_major_sf, bool round_sf, bool use_packed_ue8m0) -> Tensor[]");
++    m.def("fused_norm_rope_attn_rope_cast_decode(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v, Tensor? attn_sink, Tensor? topk_length, Tensor? extra_kv, Tensor? extra_indices, Tensor? extra_topk_length, bool enable_q_norm, float rms_norm_eps, Tensor token_positions, bool is_rope_neox_style, int rope_dim, Tensor cos_sin_cache, int n_wv_group, int num_per_channels, bool use_tma_aligned_col_major_sf, bool round_sf, bool use_packed_ue8m0, bool page_planar_kv=False) -> Tensor[]");
+     m.def("permute_q_b_proj(Tensor q_b_proj, Tensor scale_factors, int h_q, int d_q) -> Tensor[]");
+     m.def("permute_wv_proj(Tensor wv_proj, Tensor scale_factors, int wv_group_size, int d_o) -> Tensor[]");
+ }
+diff --git a/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp b/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
+index 417f221..af61973 100644
+--- a/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
++++ b/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
+@@ -309,11 +309,13 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
+     int64_t num_per_channels,
+     bool use_tma_aligned_col_major_sf,
+     bool round_sf,
+-    bool use_packed_ue8m0
++    bool use_packed_ue8m0,
++    bool page_planar_kv
+ ) {
+     const float sm_scale = static_cast<float>(sm_scale_fp64);   // the canonical API's float parameter, see csrc/api/common.h
+     const float rms_norm_eps = static_cast<float>(rms_norm_eps_fp64);   // likewise, see csrc/api/common.h
+ #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
++    STD_TORCH_CHECK(!page_planar_kv, "Page-planar KV reads require Ascend");
+     Arch arch = Arch();
+     STD_TORCH_CHECK(arch.is_sm100f(), "Fused Norm + RoPE + Core Attn + RoPE + Cast (fused_norm_rope_attn_rope_cast_decode) is only supported on SM100f architectures.");
+ #endif
+@@ -486,6 +488,7 @@ std::vector<Tensor> fused_norm_rope_attn_rope_cast_decode(
+     params.stride_q_b = int64_stride_to_int(q.stride(0));
+     params.stride_q_s_q = int64_stride_to_int(q.stride(1));
+     params.stride_q_h_q = int64_stride_to_int(q.stride(1));
++    params.page_planar_kv = page_planar_kv;
+     params.stride_kv_block = int64_stride_to_int(kv.stride(0));
+     params.stride_kv_row = int64_stride_to_int(kv.stride(1));
+     params.stride_indices_b = int64_stride_to_int(indices.stride(0));
+diff --git a/csrc/params.h b/csrc/params.h
+index cc4558b..d8b4db2 100644
+--- a/csrc/params.h
++++ b/csrc/params.h
+@@ -170,6 +170,7 @@ struct SparseAttnDecodeParams {
+     DecodingSchedMeta* __restrict__ tile_scheduler_metadata_ptr; // [num_sm_parts], tile scheduling metadata
+     int* __restrict__ num_splits_ptr; // [batch_size+1], cumulative split counts per request
+     int num_sm_parts;               // Number of SM partitions for split-KV scheduling
++    bool page_planar_kv = false;    // Separate payload and scale arrays within each page.
+ };
+
+ // Parameters for the fused Q-b-norm + Q RoPE + Core Attention Forward (prefill/decoding) + O RoPE + O Cast kernel
+diff --git a/flash_mla/fused_norm_rope_attn_rope_cast.py b/flash_mla/fused_norm_rope_attn_rope_cast.py
+index fe5af58..eccc670 100644
+--- a/flash_mla/fused_norm_rope_attn_rope_cast.py
++++ b/flash_mla/fused_norm_rope_attn_rope_cast.py
+@@ -1,3 +1,4 @@
++from functools import partial
+ from typing import Optional, Tuple
+
+ import torch
+@@ -106,6 +107,7 @@ def decode(
+     extra_k_cache: Optional[torch.Tensor] = None,
+     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
+     extra_topk_length: Optional[torch.Tensor] = None,
++    page_planar_kv: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     """
+     Fused Decoding kernel: Q Norm + Q RoPE + Core Attn (decode, with paged FP8 KV cache) + O RoPE + O cast to FP8, for DeepSeek-V4.1
+@@ -115,6 +117,8 @@ def decode(
+
+     The batch size is always 1, and the batch dimension is not included in any tensor shape below.
+
++    With page_planar_kv=True, each Ascend page stores all payloads followed by all scales.
++
+     Args (Norm):
+         enable_q_norm: bool, whether to apply Q RMSNorm
+         rms_norm_eps: float. EPS for RMSNorm
+@@ -157,11 +161,14 @@ def decode(
+         attn_sink, topk_length,
+         extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
+         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
+-        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0
++        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0, page_planar_kv
+     )
+     return out_fp8, out_sf, lse
+
+
++decode_page_planar = partial(decode, page_planar_kv=True)
++
++
+ def permute_q_b_proj(
+     weight_and_sf: Tuple[torch.Tensor, torch.Tensor],
+     h_q: int,
+diff --git a/csrc/ascend_kernels/prefill/sparse/config.h b/csrc/ascend_kernels/prefill/sparse/config.h
+--- a/csrc/ascend_kernels/prefill/sparse/config.h
++++ b/csrc/ascend_kernels/prefill/sparse/config.h
+@@ -261,7 +261,7 @@
+     static constexpr uint32_t SYNC_BEFORE_SF_TRANSPOSE = 0;
+ };
+
+-template<ModelType CACHE_MODEL_TYPE = MODEL_TYPE>
++template<ModelType CACHE_MODEL_TYPE = MODEL_TYPE, bool PAGE_PLANAR = false>
+ static __simd_vf__ void process_kv_index_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t index_buf_idx, uint32_t s_kv, uint32_t stride_kv_block, int valid_len, uint32_t page_block_size, FastDivMod page_block_size_fast_div_mod);
+ static __simd_vf__ void clear_kv_buf_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx);
+ static __simd_vf__ void kv_nd2nz_for_prefill_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx);
+diff --git a/csrc/ascend_kernels/prefill/sparse/kernel_body.h b/csrc/ascend_kernels/prefill/sparse/kernel_body.h
+--- a/csrc/ascend_kernels/prefill/sparse/kernel_body.h
++++ b/csrc/ascend_kernels/prefill/sparse/kernel_body.h
+@@ -85,7 +85,7 @@
+ namespace ascend::prefill::sparse_fwd {
+
+ template<Config CONFIG>
+-template<ModelType CACHE_MODEL_TYPE>
++template<ModelType CACHE_MODEL_TYPE, bool PAGE_PLANAR>
+ __simd_vf__ void Kernel<CONFIG>::process_kv_index_vf(
+     __ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t index_buf_idx,
+     uint32_t s_kv, uint32_t stride_kv_block, int32_t valid_len, // Use `int32_t` dtype for `valid_len` because we're going to subtract its
+@@ -94,6 +94,8 @@
+     using CacheFormat = KVCacheFormat<CACHE_MODEL_TYPE>;
+     vector_bool full_mask = asc_create_mask_b32(PAT_ALL);
+     vector_int32_t full_stride_vec;
++    [[maybe_unused]] vector_uint32_t invalid_scale_bit;
++    if constexpr (PAGE_PLANAR) asc_duplicate_scalar(invalid_scale_bit, 0x80000000u);
+     [[maybe_unused]] vector_int32_t full_stride_kv_block_vec, full_zeros_vec, full_0xffffffff_vec;
+     [[maybe_unused]] vector_uint32_t full_block_size_fastdivmod_multiplier_vec;
+     if constexpr (IS_DECODE) {
+@@ -107,7 +109,7 @@
+             D_QK * sizeof(bf16)     // We've asserted about `params.stride_kv_s_kv`
+         );
+     }
+-    if constexpr (IS_DECODE) {
++    if constexpr (IS_DECODE && !PAGE_PLANAR) {
+         // Override s_kv for decode to let compiler optimize more aggressively
+         s_kv = 0x80000000u;
+     }
+@@ -199,9 +201,10 @@
+             GET_BLOCK_IDX_AND_OFFSET_IN_BLOCK(block_idx_larger, offset_in_block_larger, cur_indices_larger);
+             #undef GET_BLOCK_IDX_AND_OFFSET_IN_BLOCK
+
+-            // global_kv_ptr_offset = block_idx_smaller * stride_kv_block + offset_in_block_smaller * CacheFormat::BYTES_PER_TOKEN
++            constexpr uint32_t payload_bytes = PAGE_PLANAR ? CacheFormat::QUANT_BYTES : CacheFormat::BYTES_PER_TOKEN;
++            // global_kv_ptr_offset = block_idx_smaller * stride_kv_block + offset_in_block_smaller * payload_bytes
+             vector_uint32_t offset_in_block_smaller_bytes;
+-            asc_mul_scalar(offset_in_block_smaller_bytes, offset_in_block_smaller, CacheFormat::BYTES_PER_TOKEN, full_mask);
++            asc_mul_scalar(offset_in_block_smaller_bytes, offset_in_block_smaller, payload_bytes, full_mask);
+             vector_int32_t global_kv_ptr_offset_lo32bit, global_kv_ptr_offset_hi32bit;
+             asc_mul_and_add_wo_intlv(
+                 global_kv_ptr_offset_lo32bit, global_kv_ptr_offset_hi32bit,
+@@ -215,14 +218,14 @@
+                 global_kv_ptr_offset_lo32bit, global_kv_ptr_offset_hi32bit
+             );
+
+-            // src_stride = block_idx_delta * stride_kv_block + offset_in_block_delta * CacheFormat::BYTES_PER_TOKEN
++            // src_stride = block_idx_delta * stride_kv_block + offset_in_block_delta * payload_bytes
+             // For positions where the larger index is invalid, block_idx_delta = offset_in_block_delta = 0
+             vector_int32_t block_idx_delta, offset_in_block_delta;
+             asc_sub(block_idx_delta, *(vector_int32_t*)&block_idx_larger, *(vector_int32_t*)&block_idx_smaller, is_valid_larger);
+             asc_sub(offset_in_block_delta, *(vector_int32_t*)&offset_in_block_larger, *(vector_int32_t*)&offset_in_block_smaller, is_valid_larger);
+
+             vector_int32_t offset_in_block_delta_bytes;
+-            asc_mul_scalar(offset_in_block_delta_bytes, offset_in_block_delta, CacheFormat::BYTES_PER_TOKEN, full_mask);
++            asc_mul_scalar(offset_in_block_delta_bytes, offset_in_block_delta, payload_bytes, full_mask);
+             vector_int32_t offset_in_block_delta_bytes_hi;
+             asc_shiftright_scalar(offset_in_block_delta_bytes_hi, offset_in_block_delta_bytes, 31, full_mask);  // Sign-extend the bias to 64 bits
+             asc_mul_and_add(
+@@ -230,6 +233,20 @@
+                 block_idx_delta, full_stride_kv_block_vec, offset_in_block_delta_bytes,
+                 offset_in_block_delta_bytes_hi, full_mask
+             );
++            if constexpr (PAGE_PLANAR) {
++                // Keep the scale displacement in the words consumed later by softmax.
++                // A valid displacement fits int32 because each page stride fits int32.
++                // Set the high bit on masked lanes; a missing second slot reads the first.
++                constexpr uint32_t scale_bytes = CacheFormat::BYTES_PER_TOKEN - payload_bytes;
++                vector_uint32_t first, second, masked_first;
++                asc_mul_scalar(first, offset_in_block_smaller, uint32_t(scale_bytes - payload_bytes), full_mask);
++                asc_mul_scalar(second, offset_in_block_larger, uint32_t(scale_bytes - payload_bytes), full_mask);
++                asc_add_scalar(first, first, page_block_size * payload_bytes, full_mask);
++                asc_add_scalar(second, second, page_block_size * payload_bytes, full_mask);
++                asc_or(masked_first, first, invalid_scale_bit, full_mask);
++                asc_select(cur_indices_smaller, first, masked_first, is_valid_smaller);
++                asc_select(cur_indices_larger, second, masked_first, is_valid_larger);
++            }
+         }
+
+         asc_storealign_postupdate(
+@@ -1392,15 +1409,29 @@
+             get_buf(PIPE_V, VectorCoreBufIDs::PROCESSED_INDICES, false);
+             if constexpr (IS_DECODE) {
+                 dispatch_cache_format(is_extra_kv, [&]<ModelType CACHE_MODEL_TYPE>() __aicore__ {
+-                    process_kv_index_vf<CACHE_MODEL_TYPE>(
+-                        ub_buf,
+-                        cur_index_buf_for_run_process_index,
+-                        0x7FFFFFFFu,
+-                        is_extra_kv ? params.stride_extra_kv_block : params.stride_kv_block,
+-                        valid_len,
+-                        is_extra_kv ? params.extra_page_block_size : params.page_block_size,
+-                        is_extra_kv ? aux_params.extra_page_block_size_fast_div_mod : aux_params.page_block_size_fast_div_mod
+-                    );
++                    if (params.page_planar_kv) {
++                        uint64_t capacity = uint64_t(is_extra_kv ? params.extra_num_blocks : params.num_blocks)
++                                          * (is_extra_kv ? params.extra_page_block_size : params.page_block_size);
++                        process_kv_index_vf<CACHE_MODEL_TYPE, true>(
++                            ub_buf,
++                            cur_index_buf_for_run_process_index,
++                            capacity < 0x7fffffffu ? uint32_t(capacity) : 0x7fffffffu,
++                            is_extra_kv ? params.stride_extra_kv_block : params.stride_kv_block,
++                            valid_len,
++                            is_extra_kv ? params.extra_page_block_size : params.page_block_size,
++                            is_extra_kv ? aux_params.extra_page_block_size_fast_div_mod : aux_params.page_block_size_fast_div_mod
++                        );
++                    } else {
++                        process_kv_index_vf<CACHE_MODEL_TYPE>(
++                            ub_buf,
++                            cur_index_buf_for_run_process_index,
++                            0x7FFFFFFFu,
++                            is_extra_kv ? params.stride_extra_kv_block : params.stride_kv_block,
++                            valid_len,
++                            is_extra_kv ? params.extra_page_block_size : params.page_block_size,
++                            is_extra_kv ? aux_params.extra_page_block_size_fast_div_mod : aux_params.page_block_size_fast_div_mod
++                        );
++                    }
+                 });
+             } else {
+                 process_kv_index_vf<MODEL_TYPE>(
+@@ -1435,6 +1466,7 @@
+         };
+
+         uint32_t cur_run_issue_kv_gather_kv_buf_idx = 0u;   // Self-incremental
++        uint32_t planar_index_buf = NUM_INDEX_BUFS - 1;
+         auto run_issue_kv_gather = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
+             // Gather two complete tokens (raw + scales for decode) with one MTE2 instruction.
+             bool is_extra_kv = kv_block_idx >= args.num_orig_topk_blocks;
+@@ -1457,6 +1489,53 @@
+                     if constexpr (F::IS_FP4) dst = ub_buf.gathered_kv_fp4[kv_buf_idx][0];
+                     else dst = (__ubuf__ uint8_t*)ub_buf.gathered_kv[kv_buf_idx][0];
+                     __gm__ uint8_t* kv_base = (__gm__ uint8_t*)(is_extra_kv ? params.extra_kv : params.kv);
++                    if (params.page_planar_kv) {
++                        if (kv_block_idx_in_group == 0)
++                            plus_one_and_mod<NUM_INDEX_BUFS>(planar_index_buf);
++                        const uint32_t pair = (kv_block_idx_in_group * B_TOPK + subblock_idx * B_TOPK_PER_V) / 2;
++                        constexpr uint32_t scale_bytes = F::BYTES_PER_TOKEN - F::QUANT_BYTES;
++                        constexpr auto hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
++                        // Adjacent physical slots in one planar page have two strided runs in HBM.
++                        // Check each pair before widening the copy; holes use the ordinary pair path.
++                        constexpr uint32_t group_pairs = 4;
++                        static_assert(B_TOPK_PER_V % (2 * group_pairs) == 0);
++                        #pragma unroll
++                        for (uint32_t group = 0; group < B_TOPK_PER_V / 2; group += group_pairs) {
++                            const uint64_t base = cur_ub_global_kv_ptr_offset[group];
++                            bool consecutive = base != UINT64_MAX && cur_ub_src_stride_in_gather2_ptr[group] == F::QUANT_BYTES;
++                            if (consecutive) {
++                                #pragma unroll
++                                for (uint32_t j = 1; j < group_pairs; ++j) {
++                                    consecutive &= uint64_t(cur_ub_global_kv_ptr_offset[group + j]) == base + 2 * j * F::QUANT_BYTES
++                                                && cur_ub_src_stride_in_gather2_ptr[group + j] == F::QUANT_BYTES;
++                                }
++                            }
++                            if (consecutive) {
++                                const uint32_t scale = ub_buf.smaller_indices[planar_index_buf][pair + group];
++                                asc_copy_gm2ub_align(dst, kv_base + base, 2 * group_pairs, F::QUANT_BYTES, 0, 0,
++                                                     false, hint, F::QUANT_BYTES, UB_TOKEN_BYTES);
++                                asc_copy_gm2ub_align(dst + F::QUANT_BYTES, kv_base + base + scale, 2 * group_pairs,
++                                                     scale_bytes, 0, 0, false, hint, scale_bytes, UB_TOKEN_BYTES);
++                                dst += 2 * group_pairs * UB_TOKEN_BYTES;
++                            } else {
++                                #pragma unroll
++                                for (uint32_t j = 0; j < group_pairs; ++j) {
++                                    const uint32_t i = group + j;
++                                    const uint64_t data = cur_ub_global_kv_ptr_offset[i];
++                                    const uint32_t bursts = data != UINT64_MAX ? 2 : 0;
++                                    asc_copy_gm2ub_align(dst, kv_base + data, bursts, F::QUANT_BYTES, 0, 0, false, hint,
++                                                         cur_ub_src_stride_in_gather2_ptr[i], UB_TOKEN_BYTES);
++                                    const uint32_t first = ub_buf.smaller_indices[planar_index_buf][pair + i] & 0x7fffffffu;
++                                    const uint32_t second = ub_buf.larger_indices[planar_index_buf][pair + i] & 0x7fffffffu;
++                                    const int64_t scale_stride = cur_ub_src_stride_in_gather2_ptr[i] + int64_t(second) - first;
++                                    asc_copy_gm2ub_align(dst + F::QUANT_BYTES, kv_base + data + first, bursts, scale_bytes,
++                                                         0, 0, false, hint, scale_stride, UB_TOKEN_BYTES);
++                                    dst += 2 * UB_TOKEN_BYTES;
++                                }
++                            }
++                        }
++                        return;
++                    }
+                     #pragma unroll
+                     for (uint32_t i = 0; i < B_TOPK_PER_V / 2; ++i) {
+                         uint64_t offset = cur_ub_global_kv_ptr_offset[i];
+@@ -1593,6 +1672,7 @@
+             uint32_t s_kv;
+             if constexpr (IS_DECODE) {
+                 s_kv = 0x7FFFFFFF;
++                if (params.page_planar_kv) s_kv = 0x80000000u;
+             } else {
+                 s_kv = params.s_kv; // TODO Comment what is "invalid" for smaller / larger indices
+             }

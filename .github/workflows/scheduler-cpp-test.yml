@@ -19,13 +19,35 @@ concurrency:
 
 jobs:
   test:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The plain build: every compiler warning in the scheduler's own
+          # targets fails it (TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS).
+          - name: gcc
+            sanitize: ""
+            cxx_flags: ""
+            werror: "ON"
+          # AddressSanitizer with LeakSanitizer, and UndefinedBehaviorSanitizer.
+          # -O1 without NDEBUG keeps the debug-only invariant checks.
+          - name: asan-ubsan
+            sanitize: "address;undefined"
+            cxx_flags: "-O1 -g1"
+            werror: "OFF"
+          # ThreadSanitizer, for the GDS rank worker thread and its queues.
+          - name: tsan
+            sanitize: "thread"
+            cxx_flags: "-O1 -g1"
+            werror: "OFF"
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
@@ -35,15 +57,30 @@ jobs:
           sudo apt-get install -y cmake ninja-build
           python -m pip install "nanobind>=2.13.0" tokenspeed-spdlog==1.15.1
 
+      # GCC 13's ThreadSanitizer cannot map its shadow memory with the 32 bits
+      # of mmap randomization the runner's kernel uses ("FATAL:
+      # ThreadSanitizer: unexpected memory mapping").
+      - name: Reduce ASLR entropy for ThreadSanitizer
+        if: matrix.sanitize == 'thread'
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
       - name: Configure scheduler C++ tests
         run: |
           cmake -S tokenspeed-scheduler -B tokenspeed-scheduler/build \
             -G Ninja \
+            "-DCMAKE_CXX_FLAGS=${{ matrix.cxx_flags }}" \
             -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON \
-            -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF
+            -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF \
+            -DTOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS=${{ matrix.werror }} \
+            "-DTOKENSPEED_SCHEDULER_SANITIZE=${{ matrix.sanitize }}"
 
       - name: Build scheduler C++ tests
-        run: cmake --build tokenspeed-scheduler/build --target tokenspeed_scheduler_tests
+        run: cmake --build tokenspeed-scheduler/build --target tokenspeed_scheduler_tests --parallel "$(nproc)"
 
       - name: Run scheduler C++ tests
-        run: ./tokenspeed-scheduler/build/tokenspeed_scheduler_tests
+        working-directory: tokenspeed-scheduler/build
+        env:
+          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1:strict_string_checks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: ctest --output-on-failure --parallel "$(nproc)" --timeout 1800

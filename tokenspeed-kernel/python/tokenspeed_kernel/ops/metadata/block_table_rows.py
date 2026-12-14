@@ -28,10 +28,17 @@ same as uploading every entry.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import current_platform
 
-__all__ = ["BLOCK_TABLE_ROW_FIELDS", "expand_block_table_rows"]
+__all__ = [
+    "BLOCK_TABLE_ROW_FIELDS",
+    "expand_block_table_rows",
+    "uses_compact_block_table_upload",
+]
 
 #: Columns of one ``rows`` entry: where the row starts in ``out``, its width,
 #: its span ``[start, end)`` and where the span's entries start in ``values``.
@@ -39,9 +46,32 @@ BLOCK_TABLE_ROW_FIELDS = 5
 _BLOCK = 1024
 
 
+def uses_compact_block_table_upload(
+    device: torch.device,
+    *,
+    host_tables: bool,
+    absolute_entries: int,
+    window_shapes: Iterable[tuple[int, int]],
+) -> bool:
+    """Choose the upload representation from the device and the host table geometry.
+
+    Each window shape is (requests, stored page columns). Both representations
+    produce the same absolute device tables, including null holes and padding.
+    """
+    if device.type != "npu":
+        return True
+    if host_tables or not current_platform().is_ascend_950:
+        return False
+    compact_entries = sum(
+        rows * (width + BLOCK_TABLE_ROW_FIELDS) for rows, width in window_shapes
+    )
+    # On 950, expansion amortizes its launch at roughly 2 MiB of avoided H2D.
+    return absolute_entries - compact_entries >= (2 * 1024 * 1024 // 4)
+
+
 @triton.jit(do_not_specialize_on_alignment=["Values"])
 def _expand_block_table_rows_kernel(Rows, Values, Out, BLOCK: tl.constexpr):
-    row = Rows + tl.program_id(0) * 5
+    row = Rows + tl.program_id(0).to(tl.int64) * 5
     # The fields are int32 (the public op bounds them); offsets go int64.
     out = Out + tl.load(row).to(tl.int64)
     width = tl.load(row + 1)
@@ -56,6 +86,37 @@ def _expand_block_table_rows_kernel(Rows, Values, Out, BLOCK: tl.constexpr):
         index = tl.maximum(col - start, 0)
         value = tl.load(values + index, (col >= start) & (col < end), other=0)
         tl.store(out + col, tl.where(col < end, value, -1), col < width)
+
+
+@triton.jit(
+    do_not_specialize=["value_stride"],
+    do_not_specialize_on_alignment=["Values", "Rows", "Out"],
+)
+def _ascend_expand_block_table_rows(
+    Rows, Values, Out, value_stride, BLOCK: tl.constexpr
+):
+    row = Rows + tl.program_id(0).to(tl.int64) * 5
+    dest = Out + tl.load(row).to(tl.int64)
+    width = tl.load(row + 1)
+    start = tl.load(row + 2)
+    end = tl.load(row + 3)
+    src = Values + tl.load(row + 4).to(tl.int64) * value_stride
+    for tile in range(
+        tl.program_id(1), width // BLOCK + (width % BLOCK != 0), tl.num_programs(1)
+    ):
+        begin = tile * BLOCK
+        col = begin + tl.arange(0, BLOCK)
+        value = tl.where(col < start, 0, -1)
+        # Empty spans and all-padding tiles never read Values. Clamp both ends
+        # before loading, including lanes beyond the last allocation boundary.
+        if (start < end) & (begin < end) & (begin > start - BLOCK):
+            index = tl.minimum(tl.maximum(col - start, 0), end - start - 1)
+            value = tl.where(
+                (col >= start) & (col < end),
+                tl.load(src + index.to(tl.int64) * value_stride),
+                value,
+            )
+        tl.store(dest + col, value, col < width)
 
 
 def _expand_block_table_rows_torch(
@@ -113,6 +174,14 @@ def expand_block_table_rows(
     if max(out.numel(), values.numel()) >= 1 << 31:
         raise ValueError("block tables beyond 2**31 entries need int64 row fields")
     if not rows.shape[0] or not out.numel():
+        return
+    if out.device.type == "npu" and current_platform().is_ascend_950:
+        block = 4096
+        tiles = triton.cdiv(out.numel(), block)
+        groups = min(64, triton.cdiv(tiles, rows.shape[0]))
+        _ascend_expand_block_table_rows[(rows.shape[0], groups)](
+            rows, values if values.numel() else rows, out, values.stride(0), BLOCK=block
+        )
         return
     if out.device.type != "cuda":
         _expand_block_table_rows_torch(rows, values, out)

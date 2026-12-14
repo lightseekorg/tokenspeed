@@ -23,6 +23,10 @@
 
 import torch
 from deep_gemm import get_num_sms, tf32_hc_prenorm_gemm
+from tile_kernels.engram import (
+    engram_gate_fwd,
+)
+from tile_kernels.engram import fused_weight as engram_fused_weight
 from tile_kernels.mhc import (
     default_n_splits,
     mhc_post_fwd,
@@ -125,3 +129,30 @@ def ascend_tile_mhc_mixes(
     )
     mhc_sinkhorn_fwd(logits, comb, sinkhorn_iters, hc_eps)
     return pre, post, comb
+
+
+def ascend_tile_normalized_dot_gate(
+    residual, key_value, query_weight, key_weight, mask, eps
+):
+    """Apply Ascend TileKernels Engram normalized dot gate for 128-aligned dims."""
+    hc, dim = residual.shape[-2:]
+    tokens = residual.numel() // (hc * dim)
+    if not tokens:
+        return torch.empty_like(residual)
+    # Recompute the small [hc, dim] fused weight rather than holding a global
+    # device cache so memory-saver release and in-place weight reload stay
+    # stateless with zero retained HBM.
+    fused_w = engram_fused_weight(query_weight, key_weight)
+    image_token_mask = mask.reshape(tokens).eq(0).contiguous()
+    out, *_ = engram_gate_fwd(
+        residual.reshape(tokens, hc, dim),
+        key_value.reshape(tokens, hc + 1, dim),
+        fused_w,
+        None,
+        eps,
+        1e-6,
+        save_for_backward=False,
+        image_token_mask=image_token_mask,
+        inplace=False,
+    )
+    return out.view_as(residual)

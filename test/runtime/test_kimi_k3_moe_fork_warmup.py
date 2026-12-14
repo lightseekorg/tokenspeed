@@ -676,6 +676,7 @@ def test_sharded_attention_residual_is_gathered_before_moe_fallback(
         assert fork.events == ["fork", "join", "gather", "reduce", "project"]
 
 
+@pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("gathering", [False, True])
 @pytest.mark.parametrize("publishes", [False, True])
 @pytest.mark.parametrize(
@@ -688,13 +689,15 @@ def test_sharded_attention_residual_is_gathered_before_moe_fallback(
     ],
 )
 def test_row_sharded_moe_inputs_feed_experts_and_tail(
-    monkeypatch, rows, declined, accepted, publishes, gathering
+    monkeypatch, rows, declined, accepted, publishes, gathering, deferred
 ):
     from tokenspeed.runtime.models import kimi_k3 as mod
 
     group = tuple(range(8))
     attempted = rows >= mod._IRIS_MOE_ROW_INPUT_MIN_TOKENS
-    row_inputs = attempted and not declined
+    # With the attention gather pending, the shared expert may wait for the experts' stages.
+    deferred_taken = attempted and gathering and deferred
+    row_inputs = attempted and (deferred_taken or not declined)
     routed = torch.empty((rows, 3584), dtype=torch.bfloat16, device="meta")
     shared = torch.empty((rows, 7168), dtype=torch.bfloat16, device="meta")
     shard = torch.empty((rows // 8, 7168), dtype=torch.bfloat16, device="meta")
@@ -771,6 +774,14 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
         return record
 
     record = object() if publishes else None
+    deferred_record = object()
+
+    @contextmanager
+    def routed_stages():
+        fork.events.append("stages")
+        yield
+        fork.events.append("shared")
+
     joined = mock.Mock(side_effect=reduce_moe)
     moe._routed_experts = mock.Mock(side_effect=experts)
     moe.iris_state = SimpleNamespace(
@@ -780,8 +791,19 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
             side_effect=lambda *args: fork.events.append("join_shared")
         ),
         join_gather=mock.Mock(),
+        moe_row_sharded_inputs_and_shared=mock.Mock(
+            return_value=(
+                (packed, weights, ids, deferred_record, routed_stages())
+                if deferred
+                else None
+            )
+        ),
         moe_row_sharded_inputs=mock.Mock(
-            return_value=(packed, weights, ids, shared_input) if row_inputs else None
+            return_value=(
+                (packed, weights, ids, shared_input)
+                if attempted and not declined
+                else None
+            )
         ),
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=joined,
@@ -806,6 +828,7 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
     )
 
     if not attempted:
+        moe.iris_state.moe_row_sharded_inputs_and_shared.assert_not_called()
         moe.iris_state.moe_row_sharded_inputs.assert_not_called()
         # Every row is read below: the attention gather joins first.
         if gathering:
@@ -814,10 +837,24 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
             moe.iris_state.join_gather.assert_not_called()
         assert fork.events == ["fork", "experts", "join", "tail"]
         return
-    call = moe.iris_state.moe_row_sharded_inputs.call_args
-    assert call.args == (full, moe.packed_input_projection_weight)
-    # The row-sharded projection joins the gather itself after the owned rows.
-    assert call.kwargs["attention_gather"] is pending
+    if gathering:
+        call = moe.iris_state.moe_row_sharded_inputs_and_shared.call_args
+        assert call.args == (
+            full,
+            moe.packed_input_projection_weight,
+            moe.shared_experts.down_proj.weight,
+            (routed, shared),
+        )
+        assert call.kwargs["attention_gather"] is pending
+    else:
+        moe.iris_state.moe_row_sharded_inputs_and_shared.assert_not_called()
+    if deferred_taken:
+        moe.iris_state.moe_row_sharded_inputs.assert_not_called()
+    else:
+        call = moe.iris_state.moe_row_sharded_inputs.call_args
+        assert call.args == (full, moe.packed_input_projection_weight)
+        # The row-sharded projection joins the gather itself after the owned rows.
+        assert call.kwargs["attention_gather"] is pending
     moe.iris_state.join_gather.assert_not_called()
     assert call.kwargs["beta"] == 4.0 and call.kwargs["linear_beta"] == 25.0
     # The router allocates its outputs; the gather copies the (weights, ids) pair.
@@ -827,6 +864,26 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
     assert route(routed_rows, full) == (weights, ids)
     assert moe.topk.call_args.args == (routed_rows, full)
     assert "out" not in moe.topk.call_args.kwargs
+    if deferred_taken:
+        # The experts run inside the shared expert's context, whose record
+        # joins before the tail like a published reduce.
+        moe.iris_state.project_moe_shared.assert_not_called()
+        assert fork.events == ["stages", "experts", "shared", "tail"] + (
+            [] if accepted else ["join_shared", "reduce"]
+        )
+        assert candidate.call_args.kwargs["shared_reduced"] is deferred_record
+        if not accepted:
+            moe.iris_state.join_moe_shared.assert_called_once_with(
+                deferred_record, shared
+            )
+        assert candidate.call_args.kwargs["prefix_is_sharded"] is True
+        if accepted:
+            assert result is expected
+            joined.assert_not_called()
+        else:
+            joined.assert_called_once_with((routed, shared), shared_owned_columns=False)
+            assert result._base is expected
+        return
     declined_tail = [] if accepted else (["join_shared"] if publishes else [])
     declined_tail += [] if accepted else ["reduce"]
     if row_inputs:

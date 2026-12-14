@@ -930,13 +930,11 @@ def rsag_restore_hidden(
 # these constants so the two can never drift apart.
 _RSAG_BLOCK_THREADS = 1024
 _RSAG_NUMEL_PER_THREAD = 8
-# The multimem kernels grid-stride, so the CTA count is a free tuning knob, not
-# fixed by the data. Reduce-scatter scales it with the payload between these
-# bounds: _RSAG_MIN_BLOCKS is the smallest grid we ever launch (and the
-# all-gather fallback); _RSAG_MAX_BLOCKS caps it at a count that still saturates
-# NVLink while bounding the signal-pad slots nvidia_create_rsag_state reserves.
+# Reduce-scatter scales with the payload. The maximum grid also determines
+# how many barrier slots nvidia_create_rsag_state reserves for both collectives.
 _RSAG_MIN_BLOCKS = 4
 _RSAG_MAX_BLOCKS = 32
+_RSAG_TOKEN_ALL_GATHER_BLOCKS = 8
 
 
 def nvidia_rsag_get_launch_config(
@@ -951,8 +949,6 @@ def nvidia_rsag_get_launch_config(
     ), f"The number of elements must be {bytes_per_thread} bytes aligned"
     block_size = max_block_size
     num_warps = max_block_size // warp_size
-    # Reduce-scatter passes a payload-scaled count; the all-gather paths leave it
-    # None and fall back to the minimum grid.
     num_blocks = _RSAG_MIN_BLOCKS if num_blocks is None else num_blocks
     return num_blocks, block_size, num_warps, numel_per_thread
 
@@ -1174,7 +1170,7 @@ def nvidia_rsag_multimem_all_gather(
             f"{num_elts} elements, got ptr={input_tensor.data_ptr()}, numel={input_tensor.numel()}"
         )
     num_blocks, block_size, num_warps, numel_per_thread = nvidia_rsag_get_launch_config(
-        num_elts
+        num_elts, num_blocks=_RSAG_TOKEN_ALL_GATHER_BLOCKS
     )
     symm_mem_hdl = symm_mem.rendezvous(state.comm_buff, group=state.group)
     assert state.rank_in_group == symm_mem_hdl.rank, "Mismatched rank id"
