@@ -380,6 +380,9 @@ class MambaAttnBackend(AttentionBackend):
         self._tree_node_state_workspace = (
             linear_attn is not None and linear_attn.tree_node_state_workspace
         )
+        self._packed_tree_verify = linear_attn is not None and bool(
+            linear_attn.packed_tree_verify
+        )
         self._tree_node_states: torch.Tensor | None = None
         self._replay_payload_addresses: torch.Tensor | None = None
         self._replay_payload_rows: torch.Tensor | None = None
@@ -694,7 +697,10 @@ class MambaAttnBackend(AttentionBackend):
                     decay_lower_bound=self._decay_lower_bound,
                 )
             node_state_nodes = tree_node_state_nodes(
-                draft_token_num, state_dtype=ssm.dtype, q_dtype=self.dtype
+                draft_token_num,
+                self._packed_tree_verify and max_bs > 1,
+                state_dtype=ssm.dtype,
+                q_dtype=self.dtype,
             )
             if self.draft_tree and self._tree_node_state_workspace and node_state_nodes:
                 self._tree_node_states = torch.zeros(

@@ -80,7 +80,13 @@ CONV_DIM = 2 * KEY_DIM + VALUE_DIM
 DEVICE = "cuda"
 
 
-def _config(*, replay: bool, draft_tree: bool = False, draft_tokens=DRAFT_TOKENS):
+def _config(
+    *,
+    replay: bool,
+    draft_tree: bool = False,
+    draft_tokens=DRAFT_TOKENS,
+    packed_tree_verify=None,
+):
     """(AttnConfig, primary spec) with replay_ssm on the linear component."""
     return _mamba_config_pair(
         torch,
@@ -90,6 +96,7 @@ def _config(*, replay: bool, draft_tree: bool = False, draft_tokens=DRAFT_TOKENS
         device=DEVICE,
         replay_ssm=replay,
         draft_tree=draft_tree,
+        packed_tree_verify=packed_tree_verify,
     )
 
 
@@ -100,6 +107,7 @@ def _make_backend(
     replay: bool,
     draft_tree=False,
     draft_tokens=DRAFT_TOKENS,
+    packed_tree_verify=None,
 ):
     if replay and not gdn_replay_commit_supported(
         torch.bfloat16, num_householder=1, decay_lower_bound=None
@@ -107,7 +115,12 @@ def _make_backend(
         pytest.skip("GDN ReplaySSM kernel unavailable on this platform")
     pool = _ContractPool({0: ("linear_attention", conv_state, recurrent_state)})
     backend = MambaAttnBackend(
-        *_config(replay=replay, draft_tree=draft_tree, draft_tokens=draft_tokens)
+        *_config(
+            replay=replay,
+            draft_tree=draft_tree,
+            draft_tokens=draft_tokens,
+            packed_tree_verify=packed_tree_verify,
+        )
     )
     backend.set_kv_pool(pool)
     # The persistent decode buffers exist from construction, as at the
@@ -359,7 +372,10 @@ def test_qwen_replay_tree_matches_staged_tree(state_dtype, parents, paths):
     torch.cuda.synchronize()
     assert (replay_backend._tree_node_states is not None) == bool(
         tree_node_state_nodes(
-            tree.num_nodes, state_dtype=state_dtype, q_dtype=torch.bfloat16
+            tree.num_nodes,
+            packed_verify=True,
+            state_dtype=state_dtype,
+            q_dtype=torch.bfloat16,
         )
     )
     tol = dict(atol=0.0, rtol=0.0)
@@ -547,12 +563,15 @@ def test_qwen_replay_chain_matches_staged_verify(state_dtype, draft_tokens):
 @pytest.mark.parametrize(
     "size", ["3", "packed", "below", "min", "16", "17", "max", "above"]
 )
+@pytest.mark.parametrize("packed", [True, False])
 def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
-    state_dtype, size
+    state_dtype, size, packed
 ):
     """A tree verified step by step keeps its nodes' states; a chunked one
-    those of its packed width-4 verify where that one runs step by step (none
-    where device-side graph launch verifies the full window only)."""
+    those of its packed width-4 verify where that one runs step by step, only
+    where a batch may verify packed (EAGLE-Harness trees; none where
+    device-side graph launch verifies the full window only, nor for other
+    draft trees, e.g. EAGLE3 with topk > 1)."""
     low = gdn_tree_verify_chunked_min_nodes(state_dtype, torch.bfloat16)
     draft_tokens = {
         "3": 3,
@@ -570,7 +589,8 @@ def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
 
     node_states = 0 if chunked(draft_tokens) else draft_tokens
     if (
-        chunked(draft_tokens)
+        packed
+        and chunked(draft_tokens)
         and draft_tokens > PACKED_TREE_VERIFY_MIN_NODES
         and not chunked(PACKED_TREE_VERIFY_MIN_NODES)
         and not eagle_harness_device_chain_available()
@@ -578,7 +598,12 @@ def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
         node_states = PACKED_TREE_VERIFY_MIN_NODES
     conv, recurrent = _initial_pools(state_dtype=state_dtype)
     backend, _ = _make_backend(
-        conv, recurrent, replay=True, draft_tree=True, draft_tokens=draft_tokens
+        conv,
+        recurrent,
+        replay=True,
+        draft_tree=True,
+        draft_tokens=draft_tokens,
+        packed_tree_verify=packed,
     )
     backend.preallocate_verify_workspace(BATCH, draft_tokens)
     if node_states == 0:
