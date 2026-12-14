@@ -300,7 +300,9 @@ class HYV4FlashTextConfig(PretrainedConfig):
             if swa_qk_rope_head_dim is not None
             else qk_rope_head_dim
         )
-        self.swa_v_head_dim = swa_v_head_dim if swa_v_head_dim is not None else v_head_dim
+        self.swa_v_head_dim = (
+            swa_v_head_dim if swa_v_head_dim is not None else v_head_dim
+        )
         self.swa_qk_head_dim = (
             swa_qk_head_dim
             if swa_qk_head_dim is not None
@@ -311,7 +313,8 @@ class HYV4FlashTextConfig(PretrainedConfig):
         self.mlp_layer_types = (
             list(mlp_layer_types)
             if mlp_layer_types is not None
-            else ["dense"] * dense_layers + ["sparse"] * (num_hidden_layers - dense_layers)
+            else ["dense"] * dense_layers
+            + ["sparse"] * (num_hidden_layers - dense_layers)
         )
 
         if layer_types is None:

@@ -97,9 +97,9 @@ def _dfly_eager_reference(
         k_pass, k_pe = full_latent.split(
             [attn.kv_lora_rank, attn.qk_rope_head_dim], dim=-1
         )
-        kv_exp = attn.kv_b_proj(
-            k_pass.reshape(bsz * kv_len, attn.kv_lora_rank)
-        )[0].view(
+        kv_exp = attn.kv_b_proj(k_pass.reshape(bsz * kv_len, attn.kv_lora_rank))[
+            0
+        ].view(
             bsz, kv_len, attn.num_local_heads, attn.qk_nope_head_dim + attn.v_head_dim
         )
         k_nope, v_states = kv_exp.split(

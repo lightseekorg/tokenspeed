@@ -352,6 +352,12 @@ def _compute_hy4_flash_mrope_positions(
     spatial_merge_size = int(hf_config.vision_config.spatial_merge_size)
     image_token_id = int(hf_config.image_token_id)
     video_token_id = int(hf_config.video_token_id)
+    image_newline_token_id_raw = getattr(hf_config, "image_newline_token_id", None)
+    image_newline_token_id = (
+        int(image_newline_token_id_raw)
+        if image_newline_token_id_raw is not None
+        else None
+    )
 
     # First try explicit placeholder offsets supplied on multimodal items.
     segments: list[tuple[int, int, tuple[int, int, int]]] = []
@@ -399,10 +405,6 @@ def _compute_hy4_flash_mrope_positions(
         while idx < seq_len:
             token = int(input_ids[idx])
             if token == image_token_id or token == video_token_id:
-                start_i = idx
-                while idx < seq_len and int(input_ids[idx]) == token:
-                    idx += 1
-                end_i = idx - 1
                 grid_iter = image_iter if token == image_token_id else video_iter
                 try:
                     t, h, w = next(grid_iter)
@@ -411,7 +413,26 @@ def _compute_hy4_flash_mrope_positions(
                         "HYV4Flash input_ids contain more vision placeholder spans "
                         "than grid_thw entries"
                     ) from exc
-                segments.append((start_i, end_i, (int(t), int(h), int(w))))
+                t_i, h_i, w_i = int(t), int(h), int(w)
+                if h_i % spatial_merge_size != 0 or w_i % spatial_merge_size != 0:
+                    raise ValueError(
+                        f"HYV4Flash vision grid {(t_i, h_i, w_i)} must be divisible "
+                        f"by spatial_merge_size={spatial_merge_size}"
+                    )
+                expected_len = (
+                    t_i * (h_i // spatial_merge_size) * (w_i // spatial_merge_size + 1)
+                )
+                allowed = (
+                    (token, image_newline_token_id)
+                    if image_newline_token_id is not None
+                    else (token,)
+                )
+                start_i = idx
+                scan_end = min(start_i + expected_len, seq_len)
+                while idx < scan_end and int(input_ids[idx]) in allowed:
+                    idx += 1
+                end_i = idx - 1
+                segments.append((start_i, end_i, (t_i, h_i, w_i)))
             else:
                 idx += 1
 

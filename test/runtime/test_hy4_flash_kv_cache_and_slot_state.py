@@ -128,16 +128,34 @@ def test_hybrid_hy4_pool_index_k_views_and_tail_state():
 
 def test_hy4_router_shared_topk_slots_lifecycle():
     router = Hy4FlashCacheGroupRouter.__new__(Hy4FlashCacheGroupRouter)
+    router._hy4_shared_topk_layers = frozenset()
     router._hy4_shared_topk_slots = {}
     router._hy4_shared_prefill_topk_slots = {}
+    router._offload_adapter = None
 
     t25 = torch.tensor([[0, 1, 2, -1]], dtype=torch.int32)
     p25 = torch.tensor([[3, 4, 5, -1]], dtype=torch.int32)
+
+    # Disabled by default when DFLY is inactive: nothing is retained.
     router.record_shared_topk_slots(25, t25)
     router.record_shared_prefill_topk_slots(25, p25)
+    assert router.get_shared_topk_slots(25) is None
+    assert router.get_shared_prefill_topk_slots(25) is None
+
+    # Only configured DFLY target index layers are recorded.
+    router.enable_shared_topk_for_layers((25, 33))
+    router.record_shared_topk_slots(25, t25)
+    router.record_shared_prefill_topk_slots(25, p25)
+    router.record_shared_prefill_topk_slots(29, p25)
     assert router.get_shared_topk_slots(25) is t25
     assert router.get_shared_prefill_topk_slots(25) is p25
     assert router.get_shared_topk_slots(29) is None
+    assert router.get_shared_prefill_topk_slots(29) is None
+
+    # KV release drops transient prefill tensors while keeping decode views.
+    router.prepare_kv_release()
+    assert router.get_shared_prefill_topk_slots(25) is None
+    assert router.get_shared_topk_slots(25) is t25
 
     router.clear_shared_topk_slots_for_layer(25)
     assert router.get_shared_topk_slots(25) is None
@@ -366,6 +384,7 @@ def test_dfly_mixed_batch_context_slot_resolution():
     from tokenspeed.runtime.execution.drafter.dfly import DFly
 
     router = Hy4FlashCacheGroupRouter.__new__(Hy4FlashCacheGroupRouter)
+    router._hy4_shared_topk_layers = frozenset({0})
     router._hy4_shared_topk_slots = {}
     router._hy4_shared_prefill_topk_slots = {}
 
@@ -396,5 +415,10 @@ def test_dfly_mixed_batch_context_slot_resolution():
     assert len(slots_list) == 1
     assert slots_list[0].shape == (2, 4)
     assert torch.equal(slots_list[0][0], prefill_slots[4])
-    assert torch.equal(slots_list[0][1], torch.tensor([200, 201, 202, -1], dtype=torch.int32))
+    assert torch.equal(
+        slots_list[0][1], torch.tensor([200, 201, 202, -1], dtype=torch.int32)
+    )
     assert torch.equal(lens_list[0], torch.tensor([4, 3], dtype=torch.int32))
+    # Transient prefill top-k slots are cleared immediately after consumption.
+    assert router.get_shared_prefill_topk_slots(0) is None
+    assert router.get_shared_topk_slots(0) is decode_slots

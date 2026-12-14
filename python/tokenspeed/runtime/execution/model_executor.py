@@ -858,6 +858,11 @@ class ModelExecutor:
                 )
                 self.drafter.bind_memory_saver_adapter(self.memory_saver_adapter)
             self.drafter.wire_target(self.model_runner.model)
+            target_index_layers = getattr(self.drafter, "target_index_layers", None)
+            if target_index_layers is not None and hasattr(
+                self.attn_backend, "enable_shared_topk_for_layers"
+            ):
+                self.attn_backend.enable_shared_topk_for_layers(target_index_layers)
             MultimodalRuntime.wire_drafter(
                 self.input_buffers, self.model_runner.model_config
             )

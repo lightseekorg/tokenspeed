@@ -659,7 +659,9 @@ class HYV4FlashDFlyAttention(nn.Module):
         page_size = target_kv_buffer.shape[1]
         num_slots = target_kv_buffer.shape[0] * page_size
         safe_slots = ctx_slots.clamp(min=0, max=num_slots - 1).to(torch.int64)
-        ctx_latent = target_kv_buffer[safe_slots // page_size, safe_slots % page_size, 0]
+        ctx_latent = target_kv_buffer[
+            safe_slots // page_size, safe_slots % page_size, 0
+        ]
         scores = (
             torch.einsum("bshd,bkd->bhsk", q_absorbed.float(), ctx_latent.float())
             * self.scaling
