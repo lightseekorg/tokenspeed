@@ -21,6 +21,7 @@
 """The aux-capture mixins: tap installation, validation and hand-off."""
 
 import os
+import re
 import sys
 from types import SimpleNamespace
 
@@ -204,6 +205,24 @@ def test_dflash_ids_past_the_last_layer_are_refused(model_cls):
 
 
 @pytest.mark.parametrize("model_cls", _MIGRATED)
+def test_refusals_state_the_valid_ids(model_cls):
+    lm = _entry(model_cls)
+    n = NUM_LAYERS
+    final = model_cls in _FINAL_NORM_TAP
+    eagle3 = f"-1 to {n - 2}" + (
+        f", and {n} (the final norm's residual)" if final else ""
+    )
+    dflash = f"0 to {n - 2}" + (
+        f", and {n - 1} (the final norm's residual)" if final else ""
+    )
+
+    with pytest.raises(ValueError, match=rf"valid ids are {re.escape(eagle3)}\.$"):
+        lm.set_eagle3_layers_to_capture([n - 1])
+    with pytest.raises(ValueError, match=rf"valid ids are {re.escape(dflash)}\.$"):
+        lm.set_dflash_layers_to_capture([n])
+
+
+@pytest.mark.parametrize("model_cls", _MIGRATED)
 def test_dflash_refuses_negative_and_repeated_ids(model_cls):
     lm = _entry(model_cls)
 
@@ -288,15 +307,12 @@ def test_hand_over_tap_passes_each_new_tap_in_concat_order():
     model.hand_over_tap(1, aux, _ctx(None))
 
 
-def test_aux_capture_output_returns_the_taps_or_the_no_tap_value():
+def test_aux_capture_output_returns_the_taps_or_none():
     model = _Backbone(2)
     tap = torch.ones(2, 3)
-    mtp_state = [torch.zeros(2, 6)]
 
     assert model.aux_capture_output([tap]) == [tap]
     assert model.aux_capture_output([]) is None
-    assert model.aux_capture_output([], no_taps=mtp_state) is mtp_state
-    assert model.aux_capture_output([tap], no_taps=mtp_state) == [tap]
 
 
 class _TapLayer:

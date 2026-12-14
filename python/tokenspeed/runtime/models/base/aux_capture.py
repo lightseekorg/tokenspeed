@@ -181,22 +181,17 @@ class AuxCaptureModelMixin:
             )
 
     def aux_capture_output(
-        self,
-        aux_hidden_states: list[torch.Tensor],
-        no_taps: list[torch.Tensor] | None = None,
+        self, aux_hidden_states: list[torch.Tensor]
     ) -> list[torch.Tensor] | None:
         """The forward's second return value: the taps when any were
-        collected, otherwise ``no_taps``.
+        collected, otherwise ``None``.
 
-        ``no_taps`` is what the model returns without EAGLE3/DFLASH taps:
-        ``None`` by default, or the state another consumer reads (for
-        example the hidden state an MTP draft reads). Keyed on the collected
-        taps rather than ``layers_to_capture`` because an idle forward of
-        ``BaseDecoderLayer`` appends no tap: it then returns ``no_taps``, not
-        an empty list. Layers that append a zero-row tap on an idle forward
-        get the same result either way.
+        Keyed on the collected taps rather than ``layers_to_capture`` because
+        an idle forward of ``BaseDecoderLayer`` appends no tap: it then
+        returns ``None``, not an empty list. Layers that append a zero-row tap
+        on an idle forward get the same result either way.
         """
-        return aux_hidden_states if aux_hidden_states else no_taps
+        return aux_hidden_states if aux_hidden_states else None
 
 
 class AuxCaptureCausalLMMixin:
@@ -234,11 +229,12 @@ class AuxCaptureCausalLMMixin:
         if layer_ids is None:
             capture_layers = [2, num_layers // 2, num_layers - 3]
         else:
-            capture_layers = [val + 1 for val in layer_ids]
-            # A negative id taps the embedding output (capture index 0).
+            # Id -1 taps the embedding output (layer 0's input); id
+            # num_layers taps the final norm's residual, if the backbone has it.
             self._refuse_untappable(
-                layer_ids, capture_layers, "EAGLE3", allow_negative=True
+                layer_ids, "EAGLE3", first_id=-1, final_id=num_layers
             )
+            capture_layers = [val + 1 for val in layer_ids]
         self.capture_aux_hidden_states = True
         self.model.layers_to_capture = capture_layers
 
@@ -256,18 +252,13 @@ class AuxCaptureCausalLMMixin:
         if len(set(layer_ids)) != len(layer_ids):
             raise ValueError("DFLASH target_layer_ids must be unique.")
         num_layers = len(self.model.layers)
+        # The last layer's id takes the final-norm tap, if the backbone has it.
+        self._refuse_untappable(
+            layer_ids, "DFLASH", first_id=0, final_id=num_layers - 1
+        )
         capture_layers = [
             val + 1 if val + 1 < num_layers else num_layers + 1 for val in layer_ids
         ]
-        # Only the last layer takes the final-norm clamp: ids past it name no
-        # layer, and would otherwise alias the last layer's tap.
-        self._refuse_untappable(
-            layer_ids,
-            capture_layers,
-            "DFLASH",
-            allow_negative=False,
-            max_id=num_layers - 1,
-        )
         capture_layers.sort()
         self.capture_aux_hidden_states = True
         self.model.layers_to_capture = capture_layers
@@ -276,35 +267,30 @@ class AuxCaptureCausalLMMixin:
         }
 
     def _refuse_untappable(
-        self,
-        layer_ids: list[int],
-        capture_layers: list[int],
-        algorithm: str,
-        *,
-        allow_negative: bool,
-        max_id: int | None = None,
+        self, layer_ids: list[int], algorithm: str, *, first_id: int, final_id: int
     ) -> None:
-        """Raise for the target layer ids whose capture index the forward
-        produces no tap for (and for negative ids unless ``allow_negative``,
-        and ids above ``max_id`` when given).
+        """Raise for the target layer ids the forward produces no tap for.
+
+        Id ``i`` from ``first_id`` to ``num_layers - 2`` is tapped at layer
+        ``i + 1``'s input; ``final_id`` names the final norm's residual
+        (capture index ``num_layers + 1``), valid only where the backbone
+        taps it.
         """
+        num_layers = len(self.model.layers)
         tappable = self.model.capture_indices()
+        layer_tap_ids = sorted(c - 1 for c in tappable if first_id < c < num_layers)
+        has_final = num_layers + 1 in tappable
         invalid = [
             val
-            for val, capture_idx in zip(layer_ids, capture_layers)
-            if capture_idx not in tappable
-            or (val < 0 and not allow_negative)
-            or (max_id is not None and val > max_id)
+            for val in layer_ids
+            if val not in layer_tap_ids and not (has_final and val == final_id)
         ]
         if not invalid:
             return
-        last_layer = (
-            "and the last layer at the final norm's residual"
-            if self.model.taps_final_norm_residual
-            else "so the last layer cannot be named"
-        )
+        valid = [f"{layer_tap_ids[0]} to {layer_tap_ids[-1]}"] if layer_tap_ids else []
+        if has_final:
+            valid.append(f"{final_id} (the final norm's residual)")
         raise ValueError(
             f"{algorithm} target layer ids {invalid} have no tap in this "
-            f"{len(self.model.layers)}-layer model: target layer i is tapped "
-            f"at layer i + 1's input, {last_layer}."
+            f"{num_layers}-layer model: valid ids are {', and '.join(valid) or 'none'}."
         )
