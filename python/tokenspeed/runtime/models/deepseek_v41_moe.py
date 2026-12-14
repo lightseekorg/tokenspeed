@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.moe import (
     moe_topk,
 )
 from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
+from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 from transformers import PretrainedConfig
@@ -607,11 +608,15 @@ class DeepseekV4MoE(nn.Module):
         ctx: ForwardContext | None = None,
         comm_manager: CommManager | None = None,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Run the shared expert, from producer-quantized rows when supplied.
 
         ``x_quantized`` is the gate/up projection's input when the producer
         quantized ``hidden_states`` (E4M3 codes and their block scales).
+        ``out`` is a destination for the shared expert's rows; it then
+        quantizes ``hidden_states`` itself when the projections take group-32
+        FP8 rows, so its gate/up GEMM applies SwiGLU in the epilogue.
         """
         if self.shared_experts is None:
             return None
@@ -620,31 +625,55 @@ class DeepseekV4MoE(nn.Module):
         if hidden_states.shape[0] == 0:
             return None
         with nvtx_range("moe_shared_experts"):
+            if (
+                out is not None
+                and x_quantized is None
+                and comm_manager is None
+                and self._shared_takes_group32_fp8(hidden_states)
+            ):
+                x_quantized = quantize_fp8(
+                    hidden_states,
+                    granularity="token_group",
+                    group_size=32,
+                    scale_encoding="ue8m0",
+                )
             if x_quantized is None or comm_manager is not None:
                 shared = self.shared_experts(hidden_states)
             else:
-                shared = self._forward_shared_experts_fp8(x_quantized, hidden_states)
+                shared = self._forward_shared_experts_fp8(
+                    x_quantized, hidden_states, out
+                )
         if comm_manager is not None:
             shared, _ = comm_manager.post_dense_comm(shared, None, ctx)
+        if out is not None and shared is not out:
+            shared = out.copy_(shared)
         return shared
 
+    def _shared_takes_group32_fp8(self, hidden_states: torch.Tensor) -> bool:
+        """Whether the shared expert's fused SwiGLU path serves these rows."""
+        return (
+            isinstance(self.shared_experts.act_fn, SiluAndMul)
+            and hidden_states.dtype == torch.bfloat16
+            and _is_group32_fp8_projection(self.shared_experts.gate_up_proj)
+            and _is_group32_fp8_projection(self.shared_experts.down_proj)
+        )
+
     def _forward_shared_experts_fp8(
-        self, x_quantized: tuple[torch.Tensor, torch.Tensor], hidden_states
+        self,
+        x_quantized: tuple[torch.Tensor, torch.Tensor],
+        hidden_states,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The shared expert from its input's group-32 FP8 rows.
 
         The gate/up GEMM applies SwiGLU and quantizes for the down projection
-        in its epilogue when a kernel serves the shape.
+        in its epilogue when a kernel serves the shape. The down projection
+        writes ``out`` when given.
         """
         gate_up_proj = self.shared_experts.gate_up_proj
         down_proj = self.shared_experts.down_proj
         activated = None
-        if (
-            isinstance(self.shared_experts.act_fn, SiluAndMul)
-            and hidden_states.dtype == torch.bfloat16
-            and _is_group32_fp8_projection(gate_up_proj)
-            and _is_group32_fp8_projection(down_proj)
-        ):
+        if self._shared_takes_group32_fp8(hidden_states):
             activated = mm_mxfp8_swiglu_quantize_fp8(
                 *x_quantized,
                 gate_up_proj.weight,
@@ -652,7 +681,9 @@ class DeepseekV4MoE(nn.Module):
                 self.shared_experts.act_fn.swiglu_limit,
             )
         if activated is not None:
-            shared, _ = down_proj(*activated)
+            shared, _ = down_proj(
+                *activated, **({"out": out} if out is not None else {})
+            )
             return shared
         gate_up, _ = gate_up_proj(*x_quantized, hidden_states.dtype)
         shared, _ = down_proj.forward_with_activation(
@@ -888,10 +919,8 @@ class DeepseekV4MoE(nn.Module):
                 def shared_addend(dst: torch.Tensor | None) -> torch.Tensor:
                     with fork.branch():
                         addend = self._forward_shared_experts(
-                            hidden_states, None, None, shared_x_quantized
+                            hidden_states, None, None, shared_x_quantized, dst
                         )
-                        if dst is not None:
-                            addend = dst.copy_(addend)
                     fork.join()
                     return addend
 
