@@ -270,6 +270,11 @@ run directory that serving reads (`--speculative-data-path RUN`):
    loses 22-26% at 15k.
    The H32 table is W=0 from 192 requests below 8k tokens of context
    (192 and 256 requests measured to 8k; at 96 and 128 W=0 loses there).
+   Both were built with batches up to 256 in CUDA graphs: their W=0 rows
+   need a `--max-cudagraph-capture-size` of at least 128 (H16) or 192
+   (H32): at the default 80 those batches run eagerly (or, at the default
+   `--max-num-seqs` of 80, are not admitted), and the server captures no
+   W=0 graphs (it logs so).
 
 Serving then reads, the first that applies:
 
