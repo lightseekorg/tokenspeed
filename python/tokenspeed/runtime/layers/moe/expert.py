@@ -642,7 +642,7 @@ class MoELayer(torch.nn.Module):
             if (
                 self.tp_size != 1
                 or self.ep_size != 1
-                or num_experts != partition.num_experts
+                or num_experts != peer_weights.num_logical_experts
             ):
                 raise ValueError(
                     "Peer weights require local full-expert TP1/EP1 compute"
@@ -666,6 +666,7 @@ class MoELayer(torch.nn.Module):
                 )
             self._storage_spec = replace(
                 self._spec,
+                num_experts=partition.num_experts,
                 ep_rank=partition.rank,
                 ep_size=partition.size,
                 num_local_experts=partition.count,
@@ -744,6 +745,13 @@ class MoELayer(torch.nn.Module):
 
             validate_w8a16_weights(module.w13_weight, module.w13_weight_scale_inv)
             validate_w8a16_weights(module.w2_weight, module.w2_weight_scale_inv)
+        if self.peer_weights is not None and self._quant_kind == "nvfp4":
+            partition = self.peer_weights.partition
+            valid = max(0, self.peer_weights.num_logical_experts - partition.first)
+            if valid < partition.count:
+                # No checkpoint initializes the per-tensor scales of padding rows.
+                module.w13_weight_scale_2.data[valid:].fill_(1)
+                module.w2_weight_scale_2.data[valid:].fill_(1)
         prepared = kernel_moe_process_weights(
             self.plan, module, communication_initializer=initialize_communication
         )
