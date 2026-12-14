@@ -187,6 +187,26 @@ class SparseTopKShare:
 class CachePoolBinding:
     """A node's bound cache pool."""
 
+    def warmup_prefill_kernels(self) -> None:
+        """Compile prefill kernels the startup's dummy extends never reach.
+
+        Runs inside ``kernel_warmup`` after those extends, so it must leave
+        the cache and every request's state unchanged. Default: warm the
+        composed nodes; a leaf has none."""
+        for child in self.child_backends():
+            child.warmup_prefill_kernels()
+
+    def warmup_decode_kernels(self) -> None:
+        """Compile decode kernels only a round with live requests runs.
+
+        Capture and the dummy decodes run padding rows alone, so a node's
+        per-round work on live rows (paging, commits) first runs on a served
+        batch. Runs inside ``kernel_warmup``; it must leave the cache and
+        every request's state unchanged. Default: warm the composed nodes;
+        a leaf has none."""
+        for child in self.child_backends():
+            child.warmup_decode_kernels()
+
     def preallocate_prefill_workspace(self, pool_options: object | None = None) -> int:
         """Allocate recipe-budgeted Prefill storage; options belong to its owner."""
         return sum(
@@ -614,12 +634,6 @@ class AttentionBackend(CachePoolBinding, ABC):
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
         """Allocate static buffers the breakable prefill graphs bake.
         Default: no-op — attention stays eager at the break points."""
-
-    def warmup_prefill_kernels(self) -> None:
-        """Compile prefill kernels the startup's dummy extends never reach.
-
-        Runs inside ``kernel_warmup`` after those extends, so it must leave
-        the cache and every request's state unchanged. Default: no-op."""
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         """Allocate graph-stable target verify buffers and return their bytes.

@@ -25,7 +25,7 @@ import logging
 from dataclasses import dataclass
 
 import torch
-from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
+from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32, mm_mxfp8_swiglu_quantize_fp8
 from tokenspeed_kernel.ops.moe import (
     EplbDispatch,
     ExpertDispatch,
@@ -42,6 +42,8 @@ from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_step import get_is_capture_mode
+from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
 from tokenspeed.runtime.layers.mlp import GatedMLP, gated_activation
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import (
@@ -213,6 +215,24 @@ class DeepseekV4TopK(TopK):
             topk_weights_dtype=self.weights_dtype,
         )
         return StandardTopKOutput(topk_weights, topk_ids, router_logits)
+
+
+def _is_group32_fp8_projection(proj: nn.Module) -> bool:
+    """Whether a projection holds E4M3 weights with UE8M0 [N, K / 32] scales."""
+    method = proj.quant_method
+    if not (
+        isinstance(method, Fp8LinearMethod)
+        and method.block_quant
+        and method.quant_config.is_checkpoint_fp8_serialized
+    ):
+        return False
+    weight = proj.weight
+    scales = proj.weight_scale_inv
+    return (
+        weight.dtype == torch.float8_e4m3fn
+        and scales.dtype == torch.uint8
+        and scales.shape == (weight.shape[0], weight.shape[1] // 32)
+    )
 
 
 def _deepseek_v4_routed_expert_quant_config(
@@ -582,7 +602,13 @@ class DeepseekV4MoE(nn.Module):
         hidden_states: torch.Tensor,
         ctx: ForwardContext | None = None,
         comm_manager: CommManager | None = None,
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | None:
+        """Run the shared expert, from producer-quantized rows when supplied.
+
+        ``x_quantized`` is the gate/up projection's input when the producer
+        quantized ``hidden_states`` (E4M3 codes and their block scales).
+        """
         if self.shared_experts is None:
             return None
         if comm_manager is not None:
@@ -590,9 +616,44 @@ class DeepseekV4MoE(nn.Module):
         if hidden_states.shape[0] == 0:
             return None
         with nvtx_range("moe_shared_experts"):
-            shared = self.shared_experts(hidden_states)
+            if x_quantized is None or comm_manager is not None:
+                shared = self.shared_experts(hidden_states)
+            else:
+                shared = self._forward_shared_experts_fp8(x_quantized, hidden_states)
         if comm_manager is not None:
             shared, _ = comm_manager.post_dense_comm(shared, None, ctx)
+        return shared
+
+    def _forward_shared_experts_fp8(
+        self, x_quantized: tuple[torch.Tensor, torch.Tensor], hidden_states
+    ) -> torch.Tensor:
+        """The shared expert from its input's group-32 FP8 rows.
+
+        The gate/up GEMM applies SwiGLU and quantizes for the down projection
+        in its epilogue when a kernel serves the shape.
+        """
+        gate_up_proj = self.shared_experts.gate_up_proj
+        down_proj = self.shared_experts.down_proj
+        activated = None
+        if (
+            isinstance(self.shared_experts.act_fn, SiluAndMul)
+            and hidden_states.dtype == torch.bfloat16
+            and _is_group32_fp8_projection(gate_up_proj)
+            and _is_group32_fp8_projection(down_proj)
+        ):
+            activated = mm_mxfp8_swiglu_quantize_fp8(
+                *x_quantized,
+                gate_up_proj.weight,
+                gate_up_proj.weight_scale_inv,
+                self.shared_experts.act_fn.swiglu_limit,
+            )
+        if activated is not None:
+            shared, _ = down_proj(*activated)
+            return shared
+        gate_up, _ = gate_up_proj(*x_quantized, hidden_states.dtype)
+        shared, _ = down_proj.forward_with_activation(
+            gate_up, self.shared_experts.act_fn
+        )
         return shared
 
     def forward_mega_moe(
@@ -712,10 +773,12 @@ class DeepseekV4MoE(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         out: torch.Tensor | None = None,
+        shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Write the routed + shared sum into out when supplied.
 
         The following all-reduce can read this memory in place.
+        ``shared_x_quantized`` is ``_forward_shared_experts``'s ``x_quantized``.
         """
         output, _ = self._forward_normal(
             hidden_states,
@@ -724,6 +787,7 @@ class DeepseekV4MoE(nn.Module):
             max_num_tokens_per_gpu,
             False,
             out,
+            shared_x_quantized,
         )
         return output
 
@@ -733,11 +797,13 @@ class DeepseekV4MoE(nn.Module):
         input_ids: torch.Tensor,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """forward_normal's routed and shared outputs, unsummed.
 
         For a reduction that adds them itself. The shared output is None for
-        a layer without a separate one.
+        a layer without a separate one. ``shared_x_quantized`` is
+        ``forward_normal``'s.
         """
         return self._forward_normal(
             hidden_states,
@@ -746,6 +812,7 @@ class DeepseekV4MoE(nn.Module):
             max_num_tokens_per_gpu,
             True,
             None,
+            shared_x_quantized,
         )
 
     def _forward_normal(
@@ -756,6 +823,7 @@ class DeepseekV4MoE(nn.Module):
         max_num_tokens_per_gpu: int,
         split_shared: bool,
         out: torch.Tensor | None,
+        shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return (routed, shared) with ``split_shared``, else (sum, None)."""
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
@@ -782,7 +850,9 @@ class DeepseekV4MoE(nn.Module):
                     routing_staged=False,
                 )
             with fork.branch():
-                shared = self._forward_shared_experts(hidden_states)
+                shared = self._forward_shared_experts(
+                    hidden_states, None, None, shared_x_quantized
+                )
         if deferred_finalize:
             # Reduce routed rows and add the shared expert in one finalize.
             gemm2_out, expert_weights, expanded_idx = routed
@@ -812,11 +882,20 @@ class DeepseekV4MoE(nn.Module):
         staging: MegaMoEStagingBuffers | None = None,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         gate_rows: V41GateRows | None = None,
+        shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """The MoE output; ``staging`` is ``forward_mega_moe``'s."""
+        """Return the MoE output.
+
+        ``staging`` is ``forward_mega_moe``'s and ``shared_x_quantized`` is
+        ``forward_normal``'s.
+        """
         if self.use_mega_moe:
             if out is not None:
                 raise ValueError("DeepSeek V4 MegaMoE does not support out")
+            if shared_x_quantized is not None:
+                raise ValueError(
+                    "DeepSeek V4 MegaMoE does not support shared_x_quantized"
+                )
             return self.forward_mega_moe(
                 hidden_states,
                 input_ids,
@@ -831,5 +910,10 @@ class DeepseekV4MoE(nn.Module):
         if staging is not None or x_quantized is not None or gate_rows is not None:
             raise ValueError("Pre-staged MoE inputs require MegaMoE")
         return self.forward_normal(
-            hidden_states, input_ids, num_global_tokens, max_num_tokens_per_gpu, out
+            hidden_states,
+            input_ids,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            out,
+            shared_x_quantized,
         )

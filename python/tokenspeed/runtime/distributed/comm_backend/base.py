@@ -119,6 +119,36 @@ class CommBackend(ABC):
         """
         return False
 
+    def reserve_pull_exchange(self, group: Group, max_bytes: int) -> None:
+        """Reserve the memory :meth:`prepare_pull_exchange` takes for
+        ``group``, before the backend's shared buffers exist. Nothing where
+        the backend prepares none."""
+
+    def prepare_pull_exchange(self, group: Group, max_bytes: int) -> bool:
+        """Collectively prepare an exchange that pulls lent inputs in place.
+
+        Inputs of up to ``max_bytes`` per rank from
+        :meth:`acquire_exchange_input` are then storage the exchange lends,
+        which an ``all_gather_single`` or even ``all_to_all_single`` over
+        ``group`` pulls from every rank in one hop
+        (:meth:`lends_exchange_input`). A group that has one already keeps
+        it. Every rank of ``group`` calls this in the same order, before
+        graph capture, after :meth:`reserve_pull_exchange`.
+
+        Returns:
+            Whether the group's lent inputs hold ``max_bytes``; False keeps
+            the generic collectives for inputs past the lent capacity.
+        """
+        return False
+
+    def lends_exchange_input(self, nbytes: int, group: Group) -> bool:
+        """Whether :meth:`acquire_exchange_input` of ``nbytes`` lends storage
+        the group's exchanges pull in place, so that a producer that would
+        otherwise write elsewhere pays a copy into it only where the copy
+        buys the one-hop exchange. Host values only: every rank of ``group``
+        decides alike."""
+        return False
+
     def all_gather_float_words_single(
         self, output: torch.Tensor, input: torch.Tensor, group: Group
     ) -> None:

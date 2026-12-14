@@ -107,7 +107,7 @@ std::vector<CacheGroupSpec> TwoStateSpecs() {
 
 // Two Full blocks per pool parent, one State block.
 struct HybridPool : SharedL2Pool {
-    HybridPool(std::int32_t num_lcm_blocks, std::int32_t headroom_lcm_blocks = 0)
+    explicit HybridPool(std::int32_t num_lcm_blocks, std::int32_t headroom_lcm_blocks = 0)
         : SharedL2Pool(HybridSpecs(), kPage, {2, 1}, num_lcm_blocks, headroom_lcm_blocks, kRetention,
                        /*checkpoint_retention_leaf_distance=*/0) {}
 };
