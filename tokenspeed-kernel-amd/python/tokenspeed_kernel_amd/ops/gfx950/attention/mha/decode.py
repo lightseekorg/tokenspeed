@@ -2172,7 +2172,7 @@ def launch_gluon_mha_decode_gfx950(
 # for every layer of the same shape. With row_blocks (KV head, row block)
 # pairs per request, every split covers split_pages pages, except a request's
 # last: the fewest pages per split whose work items fit in
-# _BALANCED_TARGET_PROGRAMS (two work-groups per CU), at least
+# _BALANCED_TARGET_PROGRAMS (four work-groups per CU), at least
 # _BALANCED_MIN_SPLIT_PAGES and at most _BALANCED_MAX_SPLITS splits per
 # request. A padding request takes one split. A slot is one split of one
 # request; its row_blocks work items are adjacent, and the slots of all
@@ -2191,7 +2191,11 @@ def launch_gluon_mha_decode_gfx950(
 # alone, whether its calls should take the balanced path; callers use the
 # split grid otherwise.
 
-_BALANCED_TARGET_PROGRAMS = 2 * _GFX950_SM_COUNT
+# Four work-groups per CU: smaller splits leave less of the last split per
+# request unfilled, and a second round of work-groups hides more load latency.
+# At Muse Spark decode (8 rows, 32/4 heads, d64, FP8 KV, ~190k mean context,
+# 20-32 requests) this is 6-8 % faster per call than two per CU (MI355X).
+_BALANCED_TARGET_PROGRAMS = 4 * _GFX950_SM_COUNT
 _BALANCED_MIN_SPLIT_PAGES = 2
 _BALANCED_MAX_SPLITS = 128
 # Two LDS buffers: with one round of work-groups, deeper pipelines did not
