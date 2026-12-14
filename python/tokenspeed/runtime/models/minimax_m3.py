@@ -673,15 +673,8 @@ class MiniMaxM3Model(BaseTransformerModel):
             prefix=add_prefix("layers", prefix),
         )
 
-    def __init__(
-        self,
-        config: MiniMaxM3VLTextConfig,
-        mapping: Mapping,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__(config, mapping, quant_config, prefix)
-        self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+    def resolve_norm(self, config: MiniMaxM3VLTextConfig) -> nn.Module:
+        return GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
 
 class MiniMaxM3SparseForCausalLM(BaseCausalLM):
