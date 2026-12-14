@@ -118,8 +118,8 @@ extern "C" fn ts_grammar_fill_bitmask(
     width: i64,
     row: i32,
 ) -> i32 {
-    // SAFETY: the data plane passes a live tensor of that shape.
     with(handle, -1, |m| {
+        // SAFETY: the data plane passes a live tensor of that shape.
         match unsafe { m.fill_bitmask(data, rows, width, row) } {
             Ok(()) => 0,
             Err(_) => -1,
@@ -147,6 +147,7 @@ extern "C" fn ts_grammar_traverse_draft_tree(
     let column =
         |address: usize| unsafe { std::slice::from_raw_parts(address as *const i64, nodes) };
     with(handle, -1, |m| {
+        // SAFETY: as for `column` above.
         match unsafe {
             m.traverse_draft_tree(
                 column(next_node),

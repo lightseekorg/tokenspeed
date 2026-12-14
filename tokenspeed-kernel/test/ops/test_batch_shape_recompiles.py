@@ -308,7 +308,7 @@ def test_dsa_index_candidates_table_width():
         table = torch.zeros(rows, cols, dtype=torch.int32, device=DEVICE)
         table[: base.shape[0], : base.shape[1]] = base
         pages, positions, lengths = ic.compact_index_pages(
-            table, requests, causal, page
+            table, requests, causal, page, query_group_size=1
         )
         want = torch_dsa_compact_index_pages(
             table.cpu(), requests.cpu(), causal.cpu(), page
