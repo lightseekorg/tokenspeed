@@ -107,7 +107,7 @@ TEST(CacheEvictionCandidates, PrescanReplaysPolicyOrderAcrossPinnedEpochsAndSnap
             for (int i = 0; i < (group == 0 ? 10000 : 32); ++i) {
                 auto block = pool.AcquireBlock(group);
                 const CacheKey key{.group_id = group, .content_hash = ContentHash{std::to_string(i)}};
-                groups.back().Index().Register(pool, block, key, static_cast<std::uint64_t>(i / 16 + 1), i,
+                groups.back().Index().Register(pool, block, key, static_cast<std::uint64_t>(i / 16) + 1, i,
                                                CacheBoundaryKind::kChunk, nullptr, nullptr);
                 if (i >= 16 && i < 32) pinned.push_back(block);
             }
