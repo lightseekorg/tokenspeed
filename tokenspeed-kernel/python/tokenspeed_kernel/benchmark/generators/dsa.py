@@ -1671,6 +1671,7 @@ def _owned_candidates(
         solution=request.solution,
         index_k_format=config.index_k_format,
         logits_dtype=torch.float32,
+        query_group_size=q_len_per_req,
     )
     return {
         "q": q,

@@ -969,6 +969,7 @@ class _CaptureCausalLM:
     supports_aux_capture = True
     require_aux_capture = BaseCausalLM.require_aux_capture
     set_dflash_layers_to_capture = BaseCausalLM.set_dflash_layers_to_capture
+    _capture_indices = BaseCausalLM._capture_indices
 
 
 def test_taps_shift_by_one_and_sort_for_positional_concat() -> None:
@@ -1027,6 +1028,7 @@ class _TapCausalLM:
     supports_aux_capture = True
     require_aux_capture = BaseCausalLM.require_aux_capture
     set_dflash_layers_to_capture = BaseCausalLM.set_dflash_layers_to_capture
+    _capture_indices = BaseCausalLM._capture_indices
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

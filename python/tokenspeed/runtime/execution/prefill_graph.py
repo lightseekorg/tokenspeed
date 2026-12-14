@@ -1293,16 +1293,24 @@ class PrefillGraph:
         # Built on the host: make_dummy_batch's only use of these is
         # ``.cpu().numpy()`` for the contract packer, so a device tensor here
         # would be allocated and copied straight back off per group per bucket.
+        specs = self.token_to_kv_pool.arena.cache_group_specs
+        if not specs:
+            return out
+        contract = self.token_to_kv_pool.arena.runtime_contract
+        independent_groups = getattr(contract, "independent_group_ids", ())
         parent_offset = 0
-        for spec in self.token_to_kv_pool.arena.cache_group_specs:
-            packing = self.token_to_kv_pool.arena.runtime_contract.virtual_packing[
-                spec.group_id
-            ]
-            # Groups share byte planes, so each must own separate physical parents.
-            first_block = (
-                torch.arange(1, bs + 1, dtype=torch.int32) + parent_offset * packing
-            )
-            parent_offset += -(-bs // packing)
+        for spec in specs:
+            packing = contract.virtual_packing[spec.group_id]
+            if spec.group_id in independent_groups:
+                # Independent Host groups own private page planes and do not
+                # share LCM parents with other groups.
+                first_block = torch.arange(1, bs + 1, dtype=torch.int32)
+            else:
+                # Groups share byte planes, so each must own separate physical parents.
+                first_block = (
+                    torch.arange(1, bs + 1, dtype=torch.int32) + parent_offset * packing
+                )
+                parent_offset += -(-bs // packing)
             if spec.attn_kind == "state":
                 rows = torch.zeros((bs, STATE_TABLE_SLOTS), dtype=torch.int32)
                 rows[:, STATE_LIVE_SLOT] = first_block
