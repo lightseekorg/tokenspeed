@@ -948,10 +948,9 @@ class QKVParallelLinear(ColumnParallelLinear):
                 ),
             ]
             for shard_id, shard_offset, shard_size in shard_offsets:
-                if not self.use_presharded_weights:
-                    loaded_weight_shard = loaded_weight.narrow(
-                        output_dim, shard_offset, shard_size
-                    )
+                loaded_weight_shard = loaded_weight.narrow(
+                    output_dim, shard_offset, shard_size
+                )
                 self.weight_loader(param, loaded_weight_shard, shard_id)
             return
 
