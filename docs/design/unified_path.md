@@ -1991,7 +1991,11 @@ one launch for every state group.
 The slot math lives in
 `paged/write_locations.py` as pure functions with one invariant: `slot = table[req, pos // P] * P + pos % P` is page-size
 invariant, so locations computed over the kernel-page stack equal
-raw-table locations bit for bit.
+raw-table locations bit for bit. Decode and window gathers keep inactive lanes
+on a valid request row and select column zero for overflow before addressing
+the table. Overflow still produces dummy slot zero, even if the first page
+is live. A table with zero columns yields zero slots without a page load.
+Only the active output prefix is written.
 
 `CacheBatchMetadata` travels no further than the runner; no backend receives
 it (`cache_metadata` / `forward_batch` kwargs are gone). V4.1 consumes the
@@ -2602,8 +2606,11 @@ chunk on every rank, the executor builds a `QueryShardPlan` from the request
 lengths (`execution/query_shard.py`) and puts it on
 `ForwardContext.query_shard`. The shard is zigzag per request: every
 request's new rows are cut into `2N` near-equal segments and rank `r` takes
-segments `r` and `2N - 1 - r` of every request, so every rank holds an early
-and a late part of sufficiently long requests — under causal attention the
+segments `s` and `2N - 1 - s`, where `s = (r - i) % N` for request
+`i`. Rotating the owners spreads retained CED tails across ranks without a
+boundary exchange. A single request retains the original ownership. Every rank
+still holds an early and a late part of sufficiently long requests — under
+causal attention the
 two approximately balance. Short requests can leave ranks empty; those ranks
 still join every history collective.
 A contiguous split of the chunk would hand whole requests to single ranks

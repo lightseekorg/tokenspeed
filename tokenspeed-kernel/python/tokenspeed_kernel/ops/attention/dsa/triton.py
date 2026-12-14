@@ -1296,7 +1296,10 @@ def triton_dsa_index_candidates(
     "dsa_merge_candidates",
     name="triton_dsa_merge_candidates",
     solution="triton",
-    signatures=frozenset({format_signature(records=dense_tensor_format(torch.int32))}),
+    signatures=frozenset(
+        format_signature(records=dense_tensor_format(dtype))
+        for dtype in (torch.int32, torch.uint8)
+    ),
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     priority=Priority.PORTABLE,
 )

@@ -3678,6 +3678,36 @@ hot partition throughout PD landing and execution, so request-slot allocation
 and history-page admission provide the admission checks. Null and padding
 requests are masked before installing tags or writing KV.
 
+**Independent Host history.** With `independent_host_groups: true` in the
+Lite offload config, a completely offloaded `full_attention` group has a
+contiguous Host-only page ID space (tracked in the C++ scheduler as an
+`l1_mapped_host_pool` separate from shared GPU LCM parents). Its budget covers
+page zero and OS-page rounding of each field's mapping; startup CUDA-graph
+probes validate the full budget and bind only the probe's working pages. C++
+admission, eviction, prefill watermarking, and victim selection track each
+L1 mapped host pool alongside the GPU LCM pool without cross-pool candidate
+scanning, and reject unsupported GDS or Host L2 combinations explicitly.
+The group's prefix location index starts at its own parent, not at the first
+shared parent. Only L1 mapped Host groups count pinned prefix entries
+incrementally so admission can read their reclaimable capacity without
+walking the index. Shared GPU and Disk groups skip this accounting. Host L2
+continues to track pins per boundary for eviction.
+The normal scheduler tables and PD transfer manifests carry the pages of
+each group, so the prefill and decode ranks may use different placements.
+Device history, hot rows and metadata fit the ordinary device budget.
+
+The arena uses explicit registration for independent groups on NVIDIA CUDA.
+Non-NVIDIA platforms use the PyTorch pinned allocator. Coupled
+capacity uses logical Host bytes, including the null parent. Coupled arenas
+use explicit registration when the power-of-two allocations exceed the
+budget and the OS-page-rounded mappings fit. Otherwise they keep the cached
+pinned allocator and its allocation rounding. Workers prefault
+pages under the GPU's NUMA policy, with one worker faulting pages per node.
+Workers release the per-node lock before waiting for serialized CUDA
+registration, while keeping the NUMA policy active. Every interior
+registration boundary, including after a retry, aligns to both an OS page
+and a KV page so a DMA operation never spans two registrations.
+
 **Router access.** `KVOffloadAdapter` in `paged/offload_adapter.py` binds
 router layers to offloaded fields and groups. It selects the group's kernel
 page table and uses `seed_locations` to produce physical history/hot row
@@ -4200,3 +4230,26 @@ row counts and payload bytes. Unsupported timing devices report no duration.
 These observations do not alter admission or retention. Full planning-attempt,
 cleaning and dependency-mutation profile spans include failed attempts; the
 committed-plan time counter alone is not total cache or scheduler CPU time.
+
+### V4.1 prefill Indexer packed-history scratch
+
+KVP Indexer history materialization may retain its packed result within one
+model forward. This is disposable execution scratch, not a prefix-cache entry
+or request state: LCM pages remain authoritative and no scratch survives a
+forward boundary or retraction. The backend clears it on pool publication,
+metadata replacement, global writes, and forward begin/end. Standalone stages
+clear it before use as well.
+
+Reuse keys are canonical owner, request index and history row count. Query
+counts and scoring-window counts are deliberately absent: ranks with no local
+queries still visit the request and participate in its first gather. Repeated
+local scoring windows reuse the same packed bytes, including page-local scales
+and the zero null page. Reindex can reuse K but still computes its own scores.
+Decode keeps its existing fixed-shape materialization and local-index paths.
+
+Retention is bounded by the packed size of one maximum-context ratio-1 history,
+charged separately to prefill KVP workspace. Eviction uses the common sequence
+of canonical request keys, with consecutive duplicate visits permitted across
+ranks. Requests larger than the reservation fail rather than silently taking
+rank-dependent fallback collectives. This requires identical owner/request
+traversal and cache invalidation on all members of the KVP group.

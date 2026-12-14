@@ -957,7 +957,10 @@ def _check_native_tp_shared_tail_on_cuda():
     capture_and_check()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA VMM")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA VMM",
+)
 def test_native_tp_shared_tail_survives_repeated_memory_release():
     _run_with_cuda_memory_saver(_check_native_tp_shared_tail_on_cuda, timeout=180)
 
@@ -1276,6 +1279,30 @@ def test_v41_prefill_graph_inputs_survive_sleep_and_growth():
 )
 def test_prefill_count_weights_survive_release_and_resume():
     _run_with_cuda_memory_saver(_check_prefill_count_weights_on_cuda)
+
+
+@torch.inference_mode()
+def _check_k31_qkv_gate_indexer_on_cuda():
+    from test.runtime.test_kimi_k31 import _indexer_attention
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        attention = _indexer_attention(index_topk=2048)
+        attention.prepare_indexer_projections()
+        packed = attention.qkv_gate_indexer_weight
+        for part in attention.input_projection_parts():
+            part.normal_()
+        attention.prepare_indexer_projections()
+    expected = torch.cat([p.cpu() for p in attention.input_projection_parts()])
+    _check_weights_release_and_resume(saver, [(packed, packed.data_ptr(), expected)])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_k31_qkv_gate_indexer_survives_reload_and_memory_release():
+    _run_with_cuda_memory_saver(_check_k31_qkv_gate_indexer_on_cuda)
 
 
 @torch.inference_mode()
