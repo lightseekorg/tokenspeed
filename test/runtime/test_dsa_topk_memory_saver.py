@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GPU release/resume checks for the DSA top-k's persistent workspace."""
+"""GPU release/resume checks for the DSA top-k persistent buffers."""
 
 import subprocess
 import sys
@@ -43,7 +43,8 @@ def _ordinary_bytes() -> int:
 
 
 def _check_workspace_survives_release() -> None:
-    """Release and resume the GVR workspace the runtime's region allocates."""
+    """Release and resume the GVR workspace and DeepGEMM cached constant buffers
+    allocated under the memory saver."""
     import tokenspeed_kernel.workspace as workspace
     from tokenspeed_kernel.ops.sampling import vocab_shard_topk
     from tokenspeed_kernel.ops.tuning import kernel_warmup
@@ -58,6 +59,8 @@ def _check_workspace_survives_release() -> None:
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     # What ModelExecutor registers before warmup and capture.
     workspace.set_zeroed_state_region(partial(saver.named_region, "workspace"))
+    workspace.register_workspace_region(partial(saver.named_region, "workspace"))
+    device = torch.device("cuda", torch.cuda.current_device())
     width, q_len_per_req, topk = 1 << 17, 1, 2048
     with saver.named_region("executor_inputs"):
         generator = torch.Generator(device="cuda").manual_seed(5)
@@ -118,9 +121,82 @@ def _check_workspace_survives_release() -> None:
         select_vocab()
 
     from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa_deep_gemm
+
+    # Exercise lazy allocation + growth of DeepGEMM persistent constant buffers.
+    req_rows = dsa_deep_gemm._request_rows(16, device, 4)
+    if req_rows is not None:
+        req_rows = dsa_deep_gemm._request_rows(64, device, 4)
+        req_rows_ptr = req_rows.data_ptr()
+        want_req_rows = req_rows.cpu()
+    else:
+        req_rows_ptr = None
+        want_req_rows = None
+
+    from tokenspeed_kernel.ops.attention import dsa as dsa_ops
+
+    dcp_plan = None
+    if current_platform().is_blackwell:
+        with saver.named_region("runtime_states"):
+            dcp_q = torch.zeros(8, 32, 128, device=device, dtype=torch.bfloat16)
+            dcp_weights = torch.ones(8, 32, device=device)
+            dcp_cache = torch.zeros(3 * 64, 132, device=device, dtype=torch.uint8)
+            dcp_cache.view(3, 64 * 132)[:, 64 * 128 :] = 127
+            dcp_table = torch.full((2, 8), -1, device=device, dtype=torch.int32)
+            dcp_table[:, 0] = torch.tensor([1, 2], device=device)
+            dcp_requests = torch.arange(8, device=device, dtype=torch.int32) // 4
+            dcp_lengths = torch.tensor(
+                [61, 62, 63, 64] * 2, device=device, dtype=torch.int32
+            )
+            dcp_plan = dsa_ops.plan_dsa_index_candidates(
+                dcp_q,
+                dcp_weights,
+                dcp_cache,
+                dcp_table,
+                dcp_requests,
+                dcp_lengths,
+                query_group_size=4,
+                logits_dtype=torch.float32,
+                page_size=64,
+                solution="deep_gemm",
+            )
+            assert dcp_plan.scoring_plan is not None
+        dcp_plan_ptr = dcp_plan.scoring_plan.data_ptr()
+        expected_dcp_plan = dcp_plan.scoring_plan.cpu()
+
+    def select_dcp():
+        if dcp_plan is None:
+            return
+        positions, scores = dsa_ops.dsa_index_candidates(
+            dcp_q,
+            dcp_weights,
+            dcp_cache,
+            dcp_table,
+            dcp_requests,
+            dcp_lengths,
+            query_group_size=4,
+            logits_dtype=torch.float32,
+            page_size=64,
+            topk=512,
+            softmax_scale=1.0,
+            initial_tokens=0,
+            local_tokens=0,
+            solution="deep_gemm",
+            pages=dcp_plan,
+        )
+        for row, length in enumerate([61, 62, 63, 64] * 2):
+            live = positions[row] >= 0
+            assert torch.equal(
+                positions[row][live].sort().values.cpu(),
+                torch.arange(length, dtype=torch.int32),
+            )
+            assert (scores[row][live] == 0).all()
+        assert dcp_plan.scoring_plan.data_ptr() == dcp_plan_ptr
+        assert torch.equal(dcp_plan.scoring_plan.cpu(), expected_dcp_plan)
 
     def select() -> torch.Tensor:
         select_vocab()
+        select_dcp()
         # Rows [0, length) select the same keys as the decode rows.
         cute_dsl.gvr_prefill_topk(
             logits, row_starts, seq_lens, max_row_keys=width, out=prefill_out
@@ -141,17 +217,25 @@ def _check_workspace_survives_release() -> None:
         want = logits[row, :length].topk(topk).indices.sort().values.cpu()
         assert torch.equal(expected[0, row], want.to(torch.int32)), row
         assert torch.equal(expected[1, row], want.to(torch.int32)), row
-    for _ in range(3):
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        saver.pause()
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        ordinary_bytes = _ordinary_bytes()
-        assert ordinary_bytes == 0, ordinary_bytes
-        saver.resume()
-        # A workspace that lost its zeros miscounts the multi-CTA rows.
-        assert torch.equal(select(), expected)
+    try:
+        for _ in range(3):
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            saver.pause()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary_bytes = _ordinary_bytes()
+            assert ordinary_bytes == 0, ordinary_bytes
+            saver.resume()
+            # A workspace that lost its zeros miscounts the multi-CTA rows.
+            assert torch.equal(select(), expected)
+            if req_rows_ptr is not None:
+                resumed_rows = dsa_deep_gemm._request_rows(64, device, 4)
+                assert resumed_rows is not None
+                assert resumed_rows.data_ptr() == req_rows_ptr
+                assert torch.equal(resumed_rows.cpu(), want_req_rows)
+    finally:
+        workspace.register_workspace_region(None)
 
 
 @pytest.mark.skipif(

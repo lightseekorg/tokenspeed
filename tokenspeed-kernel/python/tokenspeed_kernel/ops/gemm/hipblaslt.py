@@ -46,6 +46,7 @@ __all__ = [
     "AUTOTUNE_ENV",
     "hipblaslt_autotune_enabled",
     "hipblaslt_online_tuning",
+    "hipblaslt_replays_tuned_mm",
     "load_hipblaslt_tuned_solutions",
 ]
 
@@ -85,6 +86,34 @@ def _load_default() -> bool:
     if torch.version.hip is None:
         return False
     return tuning.load_hipblaslt_tuned_solutions()
+
+
+_TUNABLE_OPS = {
+    torch.bfloat16: "GemmTunableOp_BFloat16_TN",
+    torch.float16: "GemmTunableOp_Half_TN",
+}
+
+
+def hipblaslt_replays_tuned_mm(
+    m: int, n: int, k: int, dtype: torch.dtype = torch.bfloat16
+) -> bool:
+    """Whether ``torch.mm(x, weight.t())`` replays a tuned BLAS solution here.
+
+    Args:
+        m: Rows of ``x`` (``m x k``, row-major).
+        n: Rows of ``weight`` (``n x k``, row-major).
+        k: Shared dimension.
+        dtype: Operand dtype.
+
+    Returns:
+        True when this process loaded (``load_hipblaslt_tuned_solutions``) or
+        tuned online (``hipblaslt_online_tuning``) a solution for that GEMM.
+        False on a non-ROCm build.
+    """
+    op = _TUNABLE_OPS.get(dtype)
+    if torch.version.hip is None or op is None:
+        return False
+    return tuning.replays_hipblaslt_tuned_solution(op, f"tn_{n}_{m}_{k}_ld_{k}_{k}_{n}")
 
 
 def hipblaslt_autotune_enabled() -> bool:

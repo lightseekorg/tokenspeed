@@ -83,7 +83,7 @@ class ChangeSelectionTest(unittest.TestCase):
         for path, watched in (
             ("docs/topic.md", False),
             ("tokenspeed-kernel-npu/topic.py", True),
-            (".github/workflows/ci-run-npu.yml", True),
+            (".github/actions/run-npu/action.yml", True),
         ):
             with self.subTest(path=path):
                 result = self.select_pr(pr_event(), GitHubFixture([{"filename": path}]))

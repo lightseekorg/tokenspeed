@@ -44,7 +44,6 @@ from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
 from tokenspeed_kernel_amd._triton import (  # noqa: E402
-    cdna4_async_copy,
     gl,
     gluon,
     triton,
@@ -796,7 +795,7 @@ def _a_tile_probe(
                 _publish_a(smem, a, 2, 8)
         else:
             _copy_a(smem, x, offsets, kt, BUFFER_SAFE)
-            cdna4_async_copy.wait_group(0)
+            gl.amd.cdna4.async_copy.wait_group(0)
         gl.barrier()
         for mi in gl.static_range(BM // 16):
             for kh in gl.static_range(2):

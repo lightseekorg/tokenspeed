@@ -25,9 +25,8 @@ import cutlass.cute as cute
 import torch
 import torch.distributed._symmetric_memory as symm_mem
 from cutlass import Float32, Int32, Int64, Uint32
-
-from .mailbox import rearm
-from .primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.mailbox import rearm
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     add_rn,
     at,
     load_vector,

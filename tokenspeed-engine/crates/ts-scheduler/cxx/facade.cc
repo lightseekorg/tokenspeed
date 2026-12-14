@@ -194,7 +194,11 @@ rust::Vec<PeerPageView> ToView(const std::vector<tokenspeed::PeerPage>& pages) {
     out.reserve(pages.size());
     for (const tokenspeed::PeerPage& page : pages) {
         out.push_back(PeerPageView{
-            .group_id = page.group_id, .slot = page.slot, .tier = ToView(page.tier), .block_id = page.block_id});
+            .group_id = page.group_id,
+            .slot = page.slot,
+            .tier = ToView(page.tier),
+            .block_id = page.block_id,
+            .slot_gen = page.slot_gen});
     }
     return out;
 }
@@ -214,7 +218,11 @@ std::vector<tokenspeed::PeerPage> FromView(rust::Slice<const PeerPageView> pages
     out.reserve(pages.size());
     for (const PeerPageView& page : pages) {
         out.push_back(tokenspeed::PeerPage{
-            .group_id = page.group_id, .slot = page.slot, .tier = FromView(page.tier), .block_id = page.block_id});
+            .group_id = page.group_id,
+            .slot = page.slot,
+            .tier = FromView(page.tier),
+            .block_id = page.block_id,
+            .slot_gen = page.slot_gen});
     }
     return out;
 }

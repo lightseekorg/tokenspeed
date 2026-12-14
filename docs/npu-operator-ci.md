@@ -1,6 +1,6 @@
 # Ascend NPU ARM operator CI
 
-Use this runbook to deploy, operate, troubleshoot, and extend Ascend NPU ARM CI. It covers the operator workflow and the separate Qwen3 model evaluation workflow that shares the NPU runner infrastructure.
+Use this runbook to deploy, operate, troubleshoot, and extend Ascend NPU ARM CI. It covers the operator and Qwen3 model evaluation jobs of the same Ascend NPU Tests workflow, which share the NPU runner infrastructure.
 
 ## Prerequisites
 
@@ -29,11 +29,11 @@ For a fork or another allowed repository, enable hardware jobs after you complet
    | `TOKENSPEED_NPU_CI_REPOSITORY` | Set the full `owner/repository` value for forks. The official `lightseekorg/tokenspeed` repository is already on the allowlist. |
    | `TOKENSPEED_NPU_ARM_CI_ENABLED` | In other allowed repositories, set to `true` only after deployment requirements are met. Leave unset to disable hardware jobs. Upstream does not require this variable. |
 
-3. Open an **Ascend NPU Tests** run and confirm that the `select` job completes. A matching change must produce `should_run=true` before GitHub schedules the hardware job.
+3. Open an **Ascend NPU Tests** run and confirm that the `plan` job completes. A matching change must plan the operator task before GitHub schedules the hardware job.
 
 In other allowed repositories, leaving `TOKENSPEED_NPU_ARM_CI_ENABLED` unset skips the hardware job without entering a runner queue. A positive selection result does not mean the operators have run. Verify execution through the phase reports and uploaded evidence.
 
-To disable NPU CI upstream, disable the **Ascend NPU Tests** and **Ascend NPU Model Tests** workflows in GitHub Actions. The enable variable controls only other allowed repositories.
+To disable NPU CI upstream, disable the **Ascend NPU Tests** workflow in GitHub Actions. The enable variable controls only other allowed repositories.
 
 The NPU allowlist uses its own `TOKENSPEED_NPU_CI_REPOSITORY` variable. It does not require the shared repository variable used by GPU workflows, so enabling NPU CI does not enable other vendors' scheduling.
 
@@ -49,7 +49,7 @@ The workflow has the following triggers and execution boundaries:
 
 ### Change selection behavior
 
-The GitHub-hosted `select` job checks out the event commit, runs the CPU-only API regression tests with `python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py`, and then runs `test/ci_system/npu/changes.py`. Selection uses the same GitHub API change-list checks as the independent NPU workflow:
+The GitHub-hosted `plan` job of `.github/workflows/ascend-npu-tests.yml` checks out the event commit, runs the CPU-only API regression tests with `python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py`, and then runs `test/ci_system/plan.py --selector npu`, which selects the operator tests with the manifest and the model tests with its NPU model paths, both through `test/ci_system/npu/changes.py`. Selection uses the following GitHub API change-list checks:
 
 - **PRs:** Read every page of `/pulls/<number>/files` with 100 files per page. The current PR head and base must match the event before and after reading. The file count must remain stable and match the complete response. More than 3,000 files, duplicates, malformed paths, or partial responses fail selection.
 - **Pushes:** Read `/compare/<before>...<after>`. Both SHAs must be nonzero. Responses with 300 or more files fail because the compare API can truncate the list. Creating a branch with an all-zero `before` fails selection instead of guessing missing changes.
@@ -58,11 +58,11 @@ The GitHub-hosted `select` job checks out the event commit, runs the CPU-only AP
 
 The selector uses the event's PR identity and the complete API file list without depending on the parents of GitHub's temporary test-merge commit. GitHub can supply an older test-merge SHA while refreshing that reference. The hardware job still checks out and verifies the event's exact `GITHUB_SHA`; selection does not substitute the PR head SHA. The selection step receives only the read-permission `GITHUB_TOKEN` through `GH_TOKEN`; no token is passed to operator test processes.
 
-Path rules in `test/ci/npu/manifest.json` cover the NPU package, the shared `tokenspeed-kernel/python/` dependency, dependency configuration, NPU CI scripts, the task YAML and pipeline, and both the NPU caller and the NPU task workflow. Documentation changes ending in `.md` or `.rst` are excluded. Matching is case-sensitive and includes additions, modifications, deletions, and both sides of a rename within the API completeness limits.
+Path rules in `test/ci/npu/manifest.json` cover the NPU package, the shared `tokenspeed-kernel/python/` dependency, dependency configuration, NPU CI scripts, the task YAML and pipeline, and both the Ascend NPU Tests workflow and the `run-npu` action. Documentation changes ending in `.md` or `.rst` are excluded. Matching is case-sensitive and includes additions, modifications, deletions, and both sides of a rename within the API completeness limits.
 
-Any matching path selects every registered operator. Unrelated changes emit `should_run=false` and `reason=no-watched-changes`. The workflow has no top-level path filter, so unrelated changes still produce a selection result.
+Any matching path selects every registered operator. Unrelated changes plan no task, and the plan log shows `reason=no-watched-changes`. The workflow has no top-level path filter, so unrelated changes still produce a selection result.
 
-The caller passes the selected `test/ci/ut/npu-operators.yaml` task to `.github/workflows/ci-run-npu.yml` with the dedicated NPU runner label. This workflow invokes `test/ci_system/pipeline.py` in the existing NPU environment; the task has no dependency-install stage or Docker requirement.
+The `unit-test` job runs the selected `test/ci/ut/npu-operators.yaml` task on the dedicated NPU runner label through the `.github/actions/run-npu` action. The action invokes `test/ci_system/pipeline.py` in the existing NPU environment; the task has no dependency-install stage or Docker requirement.
 
 NPU CI implementation and operator tests live under `test/ci_system/npu/` and `test/ci/npu/`; new operators do not require changes to GPU task lists. The dedicated `npu` matrix group selects the `tokenspeed-npu-arm64-` runner family. AMD MI350, AMD MI450, and NVIDIA groups exclude that runner. GPU path selection also ignores NPU-only task YAML changes.
 
@@ -85,7 +85,7 @@ The `tests/` directory contains the registered operator scripts. Each `<operator
 
 ### CI phase order
 
-Before invoking the pipeline, the NPU task workflow validates NPU deployment, platform, and event inputs, creates an isolated run/attempt directory, and checks out the requested SHA. `NPU_CI_WORK` identifies that directory, and commands run from its `checkout/` directory.
+Before invoking the pipeline, the `run-npu` action validates NPU deployment, platform, and event inputs, creates an isolated run/attempt directory, and checks out the requested SHA. `NPU_CI_WORK` identifies that directory, and commands run from its `checkout/` directory.
 
 The task runs exactly two sequential commands:
 
@@ -96,7 +96,7 @@ Accuracy tests for all operators finish before performance tests begin. The exec
 
 Performance reuses the directory only after accuracy succeeds. Both commands retain the existing Linux, ARM64, SHA, and clean-checkout checks and cache preparation in `run_step.sh`. The runner image supplies the environment, and the scheduler owns the exclusive NPU allocation.
 
-The NPU task workflow checks out the requested SHA with `actions/checkout` and does not persist checkout credentials for NPU tasks. Scripts use the image-provided `python3` from `PATH` with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
+The `run-npu` action checks out the requested SHA with `actions/checkout` and does not persist checkout credentials for NPU tasks. Scripts use the image-provided `python3` from `PATH` with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
 
 ### Test coverage and performance measurements
 
@@ -132,7 +132,7 @@ Test subprocesses run in private process groups. Completion, nonzero exit, timeo
 
 ### Cleanup behavior
 
-The scheduler retains the NPU allocation for the lifetime of the ephemeral runner, including both phases and cleanup. Source recording, artifact upload, and work-directory cleanup use the NPU task workflow. Cleanup runs even after a task failure; phase process cleanup remains in the existing executor.
+The scheduler retains the NPU allocation for the lifetime of the ephemeral runner, including both phases and cleanup. Source recording, artifact upload, and work-directory cleanup use the `run-npu` action. Cleanup runs even after a task failure; phase process cleanup remains in the existing executor.
 
 ## Runner deployment contract and evidence locations
 
@@ -150,7 +150,7 @@ The scheduler retains the NPU allocation for the lifetime of the ephemeral runne
 
 ### Evidence locations
 
-The NPU task workflow creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches. The following table lists the evidence available in each location:
+The `run-npu` action creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches. The following table lists the evidence available in each location:
 
 | Location | Contents |
 | --- | --- |
@@ -277,7 +277,7 @@ For field validation and examples, see [`validate_accuracy` and `validate_perfor
 
 ## Qwen3 model evaluation
 
-The [model workflow](https://github.com/lightseekorg/tokenspeed/blob/main/.github/workflows/ascend-npu-model-tests.yml) in `.github/workflows/ascend-npu-model-tests.yml` runs the separate `test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml` task on one NPU. The evaluation uses the following settings:
+The `model-test` job of [Ascend NPU Tests](https://github.com/lightseekorg/tokenspeed/blob/main/.github/workflows/ascend-npu-tests.yml) runs the separate `test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml` task on one NPU. The evaluation uses the following settings:
 
 | Setting | Value |
 | --- | --- |
@@ -291,7 +291,7 @@ The [model workflow](https://github.com/lightseekorg/tokenspeed/blob/main/.githu
 
 The task fails if the checkpoint is absent and does not download model weights. The accuracy floor is a bounded regression check, not a full benchmark result.
 
-The model workflow uses the same repository allowlist, enable variable, and non-draft PR gate as operator CI. It runs for runtime, kernel, and CI changes and on manual dispatch.
+The model job uses the same repository allowlist, enable variable, and non-draft PR gate as operator CI. It runs for runtime, kernel, and CI changes and on manual dispatch, after the operator tests when both run.
 
 ### Model environment and cache contract
 
@@ -302,9 +302,9 @@ Torchvision uses the matching CPU wheel to avoid CUDA-linked operators in the NP
 Model runner images have the following optional preinstallation and caching behavior:
 
 - Images can preinstall runtime dependencies, Rust, and the engine's declared build requirements and advertise `NPU_CI_PREINSTALLED=1`. Images advertising this marker must also provide ccache 4.5 or later.
-- The model workflow resolves build requirements before computing the existing source/environment wheel key. It restores a matching Actions cache into `RUNNER_TEMP` and saves only a successfully imported wheel under that exact key.
-- The **Ascend NPU Model Tests** push-to-`main` job populates the default-branch cache that fork jobs can restore. Fork jobs never save it; their temporary build outputs are discarded with the runner. Shared host wheel caches remain disabled for forks.
-- On a wheel miss, the model workflow restores job-local compiler caches. CMake's C/C++ compilation, including the scheduler and xgrammar, uses ccache capped at 256 MB.
+- The model job resolves build requirements before computing the existing source/environment wheel key. It restores a matching Actions cache into `RUNNER_TEMP` and saves only a successfully imported wheel under that exact key.
+- The **Ascend NPU Tests** push-to-`main` model job populates the default-branch cache that fork jobs can restore. Fork jobs never save it; their temporary build outputs are discarded with the runner. Shared host wheel caches remain disabled for forks.
+- On a wheel miss, the model job restores job-local compiler caches. CMake's C/C++ compilation, including the scheduler and xgrammar, uses ccache capped at 256 MB.
 - Images can additionally provide sccache 0.21.0 at a versioned executable path to cache Rust libraries and dependencies, capped at 512 MB. Older images continue without Rust caching. Rust binaries, dynamic libraries, procedural macros, and build-script executables still compile and link normally.
 - A matching build environment can reuse unchanged compilation results across source revisions. Compiler, flags, source, and header checks remain enabled. Checkout paths are normalized for cache lookup, while Rust environment dependencies that embed manifest paths retain their original values in the key. Both caches use the wheel cache's fork isolation and report per-job hits and misses. Each job owns its sccache socket and stops the server before publishing the compiler cache.
 - An image can expose a separate EvalScope 1.15.1 environment through `EVALSCOPE_VENV`; the model task validates and reuses it. Older images keep the task-local installation path.

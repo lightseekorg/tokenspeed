@@ -749,6 +749,45 @@ class TestSelectKernel:
                 traits={"head_dim": 128},
             )
 
+    def test_missed_selection_is_cached_until_the_operator_registers(
+        self, h100_platform
+    ):
+        reg = KernelRegistry.get()
+        checks = []
+
+        def spec(name, head_dim):
+            return KernelSpec(
+                name=name,
+                family="trait_op",
+                mode="m",
+                solution="triton",
+                priority=10,
+                format_signatures=frozenset({INPUT_BF16}),
+                traits={"head_dim": frozenset({head_dim})},
+                availability=lambda: checks.append(name) is None,
+            )
+
+        def select():
+            return select_kernel(
+                "trait_op",
+                "m",
+                INPUT_BF16,
+                platform=h100_platform,
+                traits={"head_dim": 128},
+            )
+
+        reg.register(spec("trait_64", 64), lambda: None)
+        for _ in range(2):
+            with pytest.raises(NoKernelFoundError, match="traits"):
+                select()
+        assert checks == ["trait_64"]
+
+        reg.register(spec("trait_128", 128), lambda: None)
+        assert select().name == "trait_128"
+        reg.unregister("trait_128")
+        with pytest.raises(NoKernelFoundError, match="traits"):
+            select()
+
     def test_selects_exact_mixed_operand_signature(self, h100_platform):
         reg = KernelRegistry.get()
         scale = ScaleFormat(

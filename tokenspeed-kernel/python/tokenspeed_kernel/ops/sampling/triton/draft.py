@@ -72,6 +72,7 @@ def _draft_logits(
         "bias_col_stride",
         "step",
         "offset_scale",
+        "bs",
     ]
 )
 def _draft_sample_partials(
@@ -91,6 +92,7 @@ def _draft_sample_partials(
     bias_col_stride,
     step,
     offset_scale,
+    bs,
     V: tl.constexpr,
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -99,7 +101,7 @@ def _draft_sample_partials(
     tile = tl.program_id(1)
     columns = tile * BLOCK + tl.arange(0, BLOCK)
     mask = columns < V
-    slot = tl.load(slots + row).to(tl.int64)
+    slot = tl.load(slots + row % bs).to(tl.int64)
     temp = tl.maximum(tl.load(temperature + slot), 1.0e-20)
     greedy = tl.load(top_k + slot) == 1
     values = _draft_logits(
@@ -127,9 +129,11 @@ def _draft_sample_partials(
         seed = tl.load(seeds + slot).to(tl.int64)
         if round_offsets is None:
             position = tl.load(valid_lengths + slot).to(tl.int64)
-            offset = position * offset_scale + _DRAFT_SALT + step
+            offset = position * offset_scale + _DRAFT_SALT + step + row // bs
         else:
-            offset = tl.where(slot == 0, 0, tl.load(round_offsets + row) + step)
+            offset = tl.where(
+                slot == 0, 0, tl.load(round_offsets + row % bs) + step + row // bs
+            )
         mixed_seed = tl.randint(seed, offset)
         uniform = tl.maximum(tl.rand(mixed_seed, columns), 1.0e-7)
         scores = tl.where(mask, scaled - tl.log(-tl.log(uniform)), float("-inf"))
@@ -145,7 +149,7 @@ def _draft_sample_partials(
     tl.store(partial_ids + row * TILES + tile, token)
 
 
-@triton.jit(do_not_specialize=["out_stride"])
+@triton.jit(do_not_specialize=["out_stride", "out_step_stride", "bs"])
 def _draft_sample_reduce(
     partials,
     partial_ids,
@@ -154,6 +158,8 @@ def _draft_sample_reduce(
     normalizers,
     out,
     out_stride,
+    out_step_stride,
+    bs,
     V: tl.constexpr,
     TILES: tl.constexpr,
     PAD: tl.constexpr,
@@ -174,10 +180,10 @@ def _draft_sample_reduce(
     ids = tl.load(partial_ids + row * TILES + tile, mask, other=2147483647)
     best = tl.max(scores, 0)
     token = tl.min(tl.where(mask & (scores == best), ids, 2147483647), 0)
-    slot = tl.load(slots + row).to(tl.int64)
+    slot = tl.load(slots + row % bs).to(tl.int64)
     greedy = tl.load(top_k + slot) == 1
     token = tl.where(greedy & (token == 2147483647), 0, tl.minimum(token, V - 1))
-    tl.store(out + row * out_stride, token)
+    tl.store(out + (row % bs) * out_stride + (row // bs) * out_step_stride, token)
 
 
 @triton.jit(
@@ -189,6 +195,8 @@ def _draft_sample_reduce(
         "q_pool_stride",
         "q_step_stride",
         "out_stride",
+        "out_step_stride",
+        "bs",
         "step",
     ]
 )
@@ -210,6 +218,8 @@ def _draft_sample_record(
     q_pool_stride,
     q_step_stride,
     out_stride,
+    out_step_stride,
+    bs,
     step,
     sentinel,
     V_RECORD: tl.constexpr,
@@ -224,8 +234,8 @@ def _draft_sample_record(
     else:
         draft_columns = tl.load(inverse_map + columns, mask, other=-1)
         mapped = mask & (draft_columns >= 0)
-    slot = tl.load(slots + row).to(tl.int64)
-    write_slot = tl.load(write_slots + row).to(tl.int64)
+    slot = tl.load(slots + row % bs).to(tl.int64)
+    write_slot = tl.load(write_slots + row % bs).to(tl.int64)
     temp = tl.maximum(tl.load(temperature + slot), 1.0e-20)
     greedy = tl.load(top_k + slot) == 1
     maximum = tl.load(normalizers + row * 2)
@@ -243,11 +253,15 @@ def _draft_sample_record(
     )
     probabilities = tl.exp(values / temp - maximum) * inverse_sum
     if greedy:
-        chosen = tl.load(tokens + row * out_stride)
+        chosen = tl.load(
+            tokens + (row % bs) * out_stride + (row // bs) * out_step_stride
+        )
         probabilities = (draft_columns == chosen).to(tl.float32)
     probabilities = tl.where(inverse_sum > 0, probabilities, sentinel)
     probabilities = tl.where(mapped, probabilities, 0.0)
-    base = q + write_slot * q_pool_stride + step.to(tl.int64) * q_step_stride
+    base = (
+        q + write_slot * q_pool_stride + (step + row // bs).to(tl.int64) * q_step_stride
+    )
     tl.store(base + columns, probabilities, mask)
 
 
@@ -257,6 +271,7 @@ def _draft_sample_record(
     name="triton_draft_sample_and_record",
     solution="triton",
     priority=Priority.PORTABLE,
+    traits={"probability_order": frozenset({"tiled"})},
     signatures=frozenset(
         format_signature(
             logits=dense_tensor_format(dtype), q=dense_tensor_format(torch.float32)
@@ -283,6 +298,11 @@ def triton_draft_sample_and_record(
     bias,
     out,
 ):
+    bs = logits.shape[-2]
+    if logits.ndim == 3:
+        logits = logits.reshape(-1, logits.shape[-1])
+        if bias is not None:
+            bias = bias.reshape(-1, bias.shape[-1])
     rows, vocab = logits.shape
     tiles = workspace.partial_ids.shape[1]
     strides = (
@@ -305,6 +325,7 @@ def triton_draft_sample_and_record(
         *strides,
         step,
         offset_scale,
+        bs,
         V=vocab,
         TILES=tiles,
         BLOCK=DRAFT_SAMPLE_BLOCK,
@@ -317,6 +338,8 @@ def triton_draft_sample_and_record(
         workspace.normalizers,
         out,
         out.stride(0),
+        0 if out.ndim == 1 else out.stride(1),
+        bs,
         V=vocab,
         TILES=tiles,
         PAD=triton.next_power_of_2(tiles),
@@ -336,6 +359,8 @@ def triton_draft_sample_and_record(
         q.stride(0),
         q.stride(1),
         out.stride(0),
+        0 if out.ndim == 1 else out.stride(1),
+        bs,
         step,
         sentinel,
         V_RECORD=q.shape[2],

@@ -34,6 +34,7 @@ def create_dense_weight_pair(
     *,
     params_dtype: torch.dtype,
     with_bias: bool = False,
+    padding_value: float | None = None,
 ) -> int:
     ispp = spec.intermediate_size // spec.tp_size
     w13_rows = 2 * ispp if spec.gated else ispp
@@ -61,7 +62,7 @@ def create_dense_weight_pair(
     layer.register_parameter("w13_weight", w13_weight)
     layer.register_parameter("w2_weight", w2_weight)
 
-    weight_loader = make_weight_loader(spec)
+    weight_loader = make_weight_loader(spec, padding_value=padding_value)
     set_weight_attrs(w13_weight, {"weight_loader": weight_loader})
     set_weight_attrs(w2_weight, {"weight_loader": weight_loader})
 
@@ -76,7 +77,9 @@ def create_dense_weight_pair(
         )
         layer.register_parameter("w13_weight_bias", w13_weight_bias)
         layer.register_parameter("w2_weight_bias", w2_weight_bias)
-        bias_loader = make_weight_loader(spec, is_bias=True)
+        bias_loader = make_weight_loader(
+            spec, is_bias=True, padding_value=padding_value
+        )
         set_weight_attrs(w13_weight_bias, {"weight_loader": bias_loader})
         set_weight_attrs(w2_weight_bias, {"weight_loader": bias_loader})
 

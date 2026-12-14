@@ -26,9 +26,10 @@ import torch
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 
 
-def run(p, q, c, u, f, device):
+def run_pool(p, q, slots, c, u, f, device):
     p = torch.as_tensor(p, dtype=torch.float32, device=device).contiguous()
     q = torch.as_tensor(q, dtype=torch.float32, device=device).contiguous()
+    slots = torch.as_tensor(slots, dtype=torch.int32, device=device).contiguous()
     c = torch.as_tensor(c, dtype=torch.int32, device=device)
     b, n, _ = p.shape
     out = torch.full((b * n,), -99, dtype=torch.int32, device=device)
@@ -45,9 +46,14 @@ def run(p, q, c, u, f, device):
         ),
         target_probs=p,
         draft_probs=q,
+        draft_pool_indices=slots,
         reject_draft_prob_threshold=2.0,
     )
     return out.cpu(), idx.cpu(), length.cpu()
+
+
+def run(p, q, c, u, f, device):
+    return run_pool(p, q, range(len(p)), c, u, f, device)
 
 
 def test_later_prefix_recovery():
@@ -236,6 +242,7 @@ def test_gpu_graph_replay_reads_refreshed_probabilities_and_coins():
         "uniform_samples_for_final_sampling": f.cuda(),
         "target_probs": p.cuda(),
         "draft_probs": q.cuda(),
+        "draft_pool_indices": torch.arange(b, device="cuda", dtype=torch.int32),
         "reject_draft_prob_threshold": 2.0,
     }
     stream = torch.cuda.Stream()
@@ -247,17 +254,19 @@ def test_gpu_graph_replay_reads_refreshed_probabilities_and_coins():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         block_speculative_sampling(**args)
-    for sentinel in (False, True):
+    for sentinel, order in ((False, [0, 1]), (False, [1, 0]), (True, [1, 0])):
         if sentinel:
             q[0] = 3
         u = torch.rand((b, n), generator=gen)
         f = torch.rand((b,), generator=gen)
+        slots = torch.tensor(order, dtype=torch.int32)
         args["draft_probs"].copy_(q)
+        args["draft_pool_indices"].copy_(slots)
         args["uniform_samples"].copy_(u)
         args["uniform_samples_for_final_sampling"].copy_(f)
         args["predicts"].fill_(-99)
         graph.replay()
-        expected = run(p, q, c, u, f, "cpu")
+        expected = run(p, q[slots.long()], c, u, f, "cpu")
         for name, value in zip(
             ("predicts", "accept_index", "accept_token_num"), expected
         ):
@@ -318,3 +327,55 @@ def test_gpu_coin_draws_do_not_recompile():
         for b in (1, 16, 17, 64):
             step(b)
             offsets_pool.add_(n)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires GPU"
+            ),
+        ),
+    ],
+)
+def test_pool_indexed_draft_probs_matches_gathered(device):
+    gen = torch.Generator().manual_seed(17)
+    pool_rows, bs, n, vocab = 9, 4, 5, 2050
+    p = torch.softmax(torch.randn(bs, n, vocab, generator=gen), dim=-1)
+    q_pool = torch.softmax(torch.randn(pool_rows, n, vocab, generator=gen), dim=-1)
+    slots = [7, 2, 5, 0]
+    c = torch.randint(0, vocab, (bs, n), generator=gen, dtype=torch.int32)
+    u = torch.rand(bs, n, generator=gen)
+    f = torch.rand(bs, generator=gen)
+
+    out_ref, idx_ref, len_ref = run(p, q_pool[slots], c, u, f, device)
+    out_ind, idx_ind, len_ind = run_pool(p, q_pool, slots, c, u, f, device)
+    assert torch.equal(len_ind, len_ref)
+    assert torch.equal(idx_ind, idx_ref)
+    live = idx_ref >= 0
+    assert torch.equal(out_ind.view(bs, n)[live], out_ref.view(bs, n)[live])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_pool_indexed_draft_probs_uses_int64_offsets():
+    # Pool offset past 2^31; reject (r_1=0.5 < u=0.8) so all three kernels read q[far_slot].
+    n, vocab = 2, 163840
+    far_slot = (1 << 31) // (n * vocab) + 2
+    pool_rows = far_slot + 1
+    needed = pool_rows * n * vocab * 4 + (1 << 28)
+    if torch.cuda.mem_get_info()[0] < needed:
+        pytest.skip(f"the past-2^31 pool needs {needed / 2**30:.1f} GiB free")
+    p = torch.zeros((1, n, vocab), dtype=torch.float32, device="cuda")
+    p[0, 0, 5], p[0, 0, 9], p[0, 1, 7] = 0.5, 0.5, 1.0
+    q_pool = torch.empty((pool_rows, n, vocab), dtype=torch.float32, device="cuda")
+    q_pool[far_slot].zero_()
+    q_pool[far_slot, 0, 5] = 1.0
+    out, idx, length = run_pool(
+        p, q_pool, [far_slot], [[0, 5]], [[0.8, 0.8]], [0.1], "cuda"
+    )
+    assert length.tolist() == [0]
+    assert out[0].item() == 9
+    assert idx.tolist() == [[0, -1]]

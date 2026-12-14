@@ -43,9 +43,9 @@ from tokenspeed_kernel import platform  # noqa: E402
 if (
     not platform.ArchVersion(10, 0)
     <= platform.current_platform().arch_version
-    <= platform.ArchVersion(10, 3)
+    <= platform.ArchVersion(10, 7)
 ):
-    pytest.skip("requires SM100 or SM103", allow_module_level=True)
+    pytest.skip("requires SM100 to SM107", allow_module_level=True)
 
 from ops import test_attention_dsa  # noqa: E402
 from tokenspeed_kernel import selection, signature  # noqa: E402

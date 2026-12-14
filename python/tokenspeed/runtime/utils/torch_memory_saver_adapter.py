@@ -258,7 +258,7 @@ def _defer_communication_initializers():
 
 class TorchMemorySaverAdapter(ABC):
     # Startup reads the selected class without constructing an allocator.
-    supports_replica_memory_transitions: ClassVar[bool] = False
+    requires_replica_memory_transitions: ClassVar[bool] = False
 
     @staticmethod
     def adapter_class(enable: bool, *, device: str) -> type["TorchMemorySaverAdapter"]:
@@ -362,6 +362,9 @@ class TorchMemorySaverAdapter(ABC):
 
 
 class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
+    # A leader's local completion cannot certify its peers' device mappings.
+    requires_replica_memory_transitions: ClassVar[bool] = True
+
     @contextmanager
     def named_region(self, name: str):
         """Resolve the owner's pool and reuse it across nested allocation scopes."""

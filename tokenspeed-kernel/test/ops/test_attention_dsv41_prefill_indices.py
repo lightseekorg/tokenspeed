@@ -57,7 +57,7 @@ def _inputs(tokens, queries, width, seed):
 def test_prefill_indices_slice_rows(queries, width):
     swa, logical, slots, base = _inputs(queries + 11, queries, width, queries)
     rows = slice(5, 5 + queries)
-    got = dsv41.prefill_indices(swa, logical, slots, rows, base)
+    got = dsv41.prefill_indices(swa, logical, slots, rows, base, swa_offset=0)
     assert got.dtype == torch.int32 and got.is_contiguous()
     torch.testing.assert_close(
         got, _reference(swa, logical, slots, rows, base), rtol=0, atol=0
@@ -68,7 +68,7 @@ def test_prefill_indices_slice_rows(queries, width):
 def test_prefill_indices_reordered_rows(queries):
     swa, logical, slots, base = _inputs(400, queries, 512, 7)
     rows = torch.randperm(400, device="cuda")[:queries]
-    got = dsv41.prefill_indices(swa, logical, slots, rows, base)
+    got = dsv41.prefill_indices(swa, logical, slots, rows, base, swa_offset=0)
     torch.testing.assert_close(
         got, _reference(swa, logical, slots, rows, base), rtol=0, atol=0
     )
@@ -77,16 +77,16 @@ def test_prefill_indices_reordered_rows(queries):
 def test_prefill_indices_cpu_matches_cuda():
     swa, logical, slots, base = _inputs(50, 20, 512, 3)
     rows = torch.arange(30, 10, -1, device="cuda")
-    want = dsv41.prefill_indices(swa, logical, slots, rows, base)
+    want = dsv41.prefill_indices(swa, logical, slots, rows, base, swa_offset=0)
     got = dsv41.prefill_indices(
-        swa.cpu(), logical.cpu(), slots.cpu(), rows.cpu(), base.cpu()
+        swa.cpu(), logical.cpu(), slots.cpu(), rows.cpu(), base.cpu(), swa_offset=0
     )
     torch.testing.assert_close(got, want.cpu(), rtol=0, atol=0)
 
 
 def test_prefill_indices_empty():
     swa, logical, slots, base = _inputs(4, 0, 512, 1)
-    got = dsv41.prefill_indices(swa, logical, slots, slice(0, 0), base)
+    got = dsv41.prefill_indices(swa, logical, slots, slice(0, 0), base, swa_offset=0)
     assert got.shape == (0, 640)
 
 
@@ -104,7 +104,7 @@ def test_prefill_indices_rows_beyond_int32_offsets():
     slots[rows] = torch.randint(-1, 9, (2, 512), device="cuda").to(torch.int32)
     swa = torch.randint(-1, 99, (2, 128), device="cuda", dtype=torch.int32)
     base = torch.tensor([7, 70_000], device="cuda", dtype=torch.int32)
-    got = dsv41.prefill_indices(swa, logical, slots, rows, base)
+    got = dsv41.prefill_indices(swa, logical, slots, rows, base, swa_offset=0)
     torch.testing.assert_close(
         got, _reference(swa, logical, slots, rows, base), rtol=0, atol=0
     )
@@ -118,12 +118,12 @@ def test_prefill_indices_no_recompile_across_steps():
     for has_rows in (False, True):
         swa, logical, slots, base = _inputs(64, 16, 512, 0)
         rows = torch.arange(16, device="cuda") if has_rows else slice(0, 16)
-        dsv41.prefill_indices(swa, logical, slots, rows, base)
+        dsv41.prefill_indices(swa, logical, slots, rows, base, swa_offset=0)
     with assert_no_triton_compile(_prefill_indices_kernel):
         for queries, start in ((1, 3), (17, 0), (33, 31), (250, 5)):
             swa, logical, slots, base = _inputs(start + queries + 2, queries, 512, 1)
             dsv41.prefill_indices(
-                swa, logical, slots, slice(start, start + queries), base
+                swa, logical, slots, slice(start, start + queries), base, swa_offset=0
             )
             dsv41.prefill_indices(
                 swa,
@@ -131,4 +131,48 @@ def test_prefill_indices_no_recompile_across_steps():
                 slots,
                 torch.arange(start, start + queries, device="cuda"),
                 base,
+                swa_offset=0,
             )
+
+
+def test_prefill_workspace_sparse_request_ids_and_large_source_offsets():
+    # Omit batch row 5 from the retained CED view. Source row addresses can
+    # exceed int32 even when the group and its local workspace are small.
+    large = (1 << 31) + 3
+    spans = torch.tensor(
+        [[0, 0, large, 2, 0, 0], [0] * 6, [2, 2, large + 2, 1, 7, 15]],
+        dtype=torch.int64,
+    )
+    requests = torch.tensor([4, 4, 6, 6, 6])
+    expected = (
+        [[large, large + 1, large + 2], [0, 1, 4]],
+        [[large + i for i in range(5)], [2, 3, 5, 6, 7]],
+        [[-1, 0, 1, 2], [0, 1, 2, 3], [-1, -1, 4, 5], [-1, 4, 5, 6], [4, 5, 6, 7]],
+        [[0, 0, 7, 7, 7], [0, 0, 15, 15, 15]],
+    )
+    for device in ("cuda", "cpu"):
+        got = dsv41.prefill_workspace_rows(
+            requests.to(device), spans.to(device), 4, large, 3, 4
+        )
+        assert [tensor.tolist() for tensor in got] == list(expected)
+
+
+def test_prefill_workspace_reuses_triton_for_changing_requests_and_prefixes():
+    from tokenspeed_kernel.ops.attention.dsv41.triton import (
+        _prefill_workspace_rows_kernel,
+    )
+
+    def run(rows, request, prefix, start):
+        spans = torch.tensor([[0, 0, 0, prefix, 0]], device="cuda")
+        requests = torch.full((rows,), request, device="cuda")
+        prefix_map, current, indices, _ = dsv41.prefill_workspace_rows(
+            requests, spans, request, start, prefix, 128
+        )
+        assert prefix_map.shape[1] == prefix
+        assert current[0, -1].item() == start + rows - 1
+        assert indices[-1, -1].item() == prefix + rows - 1
+
+    run(3, 2, 1, 7)
+    with assert_no_triton_compile(_prefill_workspace_rows_kernel):
+        for params in ((16, 0, 0, 0), (1, 7, 8, 18), (33, 16, 16, 32)):
+            run(*params)

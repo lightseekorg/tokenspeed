@@ -461,13 +461,14 @@ class ArgmaxKernel(ReductionBase):
         mO_max: cute.Tensor,
         mO_idx: cute.Tensor,
         stream: cuda.CUstream,
+        active_mask: Optional[cute.Pointer] = None,
     ):
         self._set_cluster_n()
         tiler_mn, tv_layout = self._get_tv_layout()
         num_threads = cute.size(tv_layout, mode=[0])
         num_warps = num_threads // cute.arch.WARP_SIZE
 
-        self.kernel(mX, mO_max, mO_idx, tv_layout, tiler_mn).launch(
+        self.kernel(mX, mO_max, mO_idx, tv_layout, tiler_mn, active_mask).launch(
             grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, 1],
             block=[num_threads, 1, 1],
             cluster=(
@@ -481,6 +482,37 @@ class ArgmaxKernel(ReductionBase):
 
     @cute.kernel
     def kernel(
+        self,
+        mX: cute.Tensor,
+        mO_max: cute.Tensor,
+        mO_idx: cute.Tensor,
+        tv_layout: cute.Layout,
+        tiler_mn: cute.Shape,
+        active_mask: Optional[cute.Pointer],
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        row_block, col_block, _ = cute.arch.block_idx()
+        if cutlass.const_expr(active_mask is not None and tiler_mn[0] == 1):
+            # Every CTA in this cluster covers the same row and takes the same branch.
+            row = cutlass.Int64(row_block)
+            if active_mask[row]:
+                self._body(mX, mO_max, mO_idx, tv_layout, tiler_mn)
+            else:
+                if tidx == 0 and col_block == 0:
+                    mO_max[row] = -cutlass.Float32.inf
+                    mO_idx[row] = 0
+        else:
+            self._body(mX, mO_max, mO_idx, tv_layout, tiler_mn)
+            if cutlass.const_expr(active_mask is not None):
+                threads_per_row = self._calculate_threads_per_row()
+                row = cutlass.Int64(row_block) * tiler_mn[0] + tidx // threads_per_row
+                if tidx % threads_per_row == 0 and col_block == 0 and row < mX.shape[0]:
+                    if not active_mask[row]:
+                        mO_max[row] = -cutlass.Float32.inf
+                        mO_idx[row] = 0
+
+    @cute.jit
+    def _body(
         self,
         mX: cute.Tensor,
         mO_max: cute.Tensor,

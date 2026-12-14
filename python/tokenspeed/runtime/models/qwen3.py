@@ -247,16 +247,6 @@ class Qwen3ForCausalLM(BaseCausalLM):
                 if fused in name
             }
             names.update(sources or {name})
-        if "Embedding" in self.config.name_or_path:
-            # Match the original checkpoint namespace before load_weights adds
-            # the backbone prefix; prefixed input would otherwise be skipped.
-            unmapped = {name for name in names if not name.startswith("model.")}
-            if unmapped:
-                raise ValueError(
-                    "The embedding loader has no checkpoint source for "
-                    f"parameters outside the backbone: {sorted(unmapped)}"
-                )
-            return {name.removeprefix("model.") for name in names}
         return names
 
     def weight_discard_redundant_checkpoint_names(self) -> frozenset[str]:
@@ -281,8 +271,6 @@ class Qwen3ForCausalLM(BaseCausalLM):
             for prefix in prefixes
             for name in self.get_skip_weight_names()
         }
-        if "Embedding" in self.config.name_or_path:
-            names = {name.removeprefix("model.") for name in names}
         # Qwen3 builds its decoder and embedding on every rank, but only
         # the last pipeline rank owns the output head.
         if not self.mapping.is_last_pp_rank:
@@ -292,13 +280,25 @@ class Qwen3ForCausalLM(BaseCausalLM):
     def weight_discard_preserved_tensors(self) -> tuple[torch.Tensor, ...]:
         return tuple(self.buffers())
 
-    def load_weights(
-        self, weights: Iterable[tuple[str, torch.Tensor]], **kwargs: Any
-    ) -> set[str]:
-        # Qwen3-Embedding checkpoints omit the backbone's model prefix.
-        if "Embedding" in self.config.name_or_path:
-            weights = ((add_prefix(name, "model"), w) for name, w in weights)
-        return super().load_weights(weights, **kwargs)
+    @staticmethod
+    def canonical_checkpoint_items(
+        items: Iterable[tuple[str, Any]],
+    ) -> Iterable[tuple[str, Any]]:
+        """Qwen3-Embedding exports the same backbone without the model prefix."""
+        sources: dict[str, str] = {}
+        for name, value in items:
+            canonical = (
+                f"model.{name}"
+                if name.startswith(("layers.", "embed_tokens.", "norm.", "rotary_emb."))
+                else name
+            )
+            previous = sources.setdefault(canonical, name)
+            if previous != name:
+                raise ValueError(
+                    f"Conflicting checkpoint names {previous!r} and {name!r} "
+                    f"both supply {canonical!r}"
+                )
+            yield canonical, value
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

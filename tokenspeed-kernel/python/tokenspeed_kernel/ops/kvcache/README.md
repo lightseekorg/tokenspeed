@@ -45,6 +45,12 @@ outputs below `2**-126` can differ. The AMD per-layer chain normalizes with the
 Triton RMSNorm, whose reduction order differs, so the fused write there matches
 it to rounding only.
 
+## MLA latent writes
+
+`set_mla_kv_buffer_triton` picks its launch shape, and so its kernel, from
+the row count. A prefill writes as many rows as it commits, so under kernel
+warmup (`warm_variants`) one write compiles every shape.
+
 ## Range clearing
 
 `kvcache.zero_byte_ranges` dispatches by physical placement. Device allocations
@@ -231,3 +237,9 @@ snapshot transfers on Ascend NPU without mapped-Host zero-copy kernels:
   colocated RL `pause("kv_cache")` releases staging HBM without CPU backup,
   while static geometry and block-ID metadata remain in
   `named_region("cache_transfer")`.
+
+
+On Ascend 950, monolithic arena clears across groups share one launch.
+A step uploads validated page IDs and per-group field-table addresses, then
+tiles over just those pages on the clearing stream. All offsets are in bytes.
+The arena owns the field tables for the lifetime of its backing allocation.

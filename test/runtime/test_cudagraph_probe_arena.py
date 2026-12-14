@@ -492,7 +492,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         )
 
     target = SimpleNamespace(
-        model=SimpleNamespace(),
+        model=torch.nn.Module(),
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda _tokens: None,
     )

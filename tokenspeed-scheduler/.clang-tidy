@@ -1,0 +1,44 @@
+---
+# clang-diagnostic-* also turns on every clang warning the compile database
+# enables: CMakeLists.txt builds the scheduler's targets with -Wall -Wextra.
+#
+# bugprone-* minus checks that are noise for this code base:
+# - easily-swappable-parameters: most functions take several int32 counts.
+# - unchecked-optional-access: optionals are checked through _assert, which
+#   the dataflow analysis does not follow; it is also the slowest check.
+# - implicit-widening-of-multiplication-result, narrowing-conversions: block
+#   and token arithmetic is int32 by design and bounded by the pool sizes.
+# - exception-escape: _assert throws, and a violated invariant inside a
+#   noexcept function is meant to terminate.
+# - branch-clone: parallel branches are kept apart on purpose, one per case.
+#
+# clang-analyzer-optin.performance.Padding: member order in Scheduler and the
+# cache classes follows destruction order, which matters more than padding.
+#
+# google-*: the Google style checks that catch bugs or ambiguity, not layout
+# (clang-format owns layout, and the code base does not brace every if).
+Checks: >-
+  clang-diagnostic-*,
+  clang-analyzer-*,
+  -clang-analyzer-optin.performance.Padding,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-unchecked-optional-access,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-narrowing-conversions,
+  -bugprone-exception-escape,
+  -bugprone-branch-clone,
+  google-build-explicit-make-pair,
+  google-build-namespaces,
+  google-build-using-namespace,
+  google-default-arguments,
+  google-explicit-constructor,
+  google-global-names-in-headers,
+  google-readability-avoid-underscore-in-googletest-name,
+  google-readability-casting,
+  google-runtime-int,
+  google-runtime-operator,
+  google-upgrade-googletest-case
+WarningsAsErrors: '*'
+HeaderFilterRegex: 'tokenspeed-scheduler/(csrc|bindings|tests)/'
+...

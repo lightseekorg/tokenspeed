@@ -23,6 +23,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -45,13 +46,12 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     reserve_flashinfer_trtllm_dsa_buffers,
     trtllm_sparse_mla_query_heads,
 )
-from tokenspeed_kernel.ops.attention.mla import mla_project_value
-from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_ops import (
@@ -92,6 +92,7 @@ from tokenspeed.runtime.layers.attention.dcp.comm import (
     gather_query_heads,
     gather_query_heads_padded,
     gather_query_heads_rank_major,
+    project_values,
     token_major_query_heads,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import (
@@ -136,28 +137,11 @@ _ROW_SHARD_MIN_ROWS = 4096
 def _projected(
     latent: torch.Tensor, heads: int, projection: ValueProjection | None
 ) -> torch.Tensor:
-    """``latent`` rows, or their projection through ``projection`` when given."""
+    """``latent`` rows, or their projection through ``projection`` when given
+    (``project_values``: its FP8 group outputs filled too)."""
     if projection is None:
         return latent
-    out = mla_project_value(
-        latent.view(latent.shape[0], heads, -1),
-        projection.weight,
-        gate=projection.gate,
-        out=projection.out,
-    )
-    _quantize_projected_groups(projection)
-    return out
-
-
-def _quantize_projected_groups(projection: ValueProjection) -> None:
-    """Fill ``projection``'s FP8 group outputs, when it carries them, from its
-    projected ``out``: the routes that project without the projected decode
-    (whose launch emits them) run the standalone reciprocal token-group
-    quantizer it matches bit for bit."""
-    if projection.fp8_out is not None or projection.fp8_scales_out is not None:
-        fp8_group_quantize_into(
-            projection.out, projection.fp8_out, projection.fp8_scales_out
-        )
+    return project_values(latent.view(latent.shape[0], heads, -1), projection)
 
 
 def _priority_band(name: str) -> str:
@@ -536,6 +520,8 @@ class DSABackend(PagedAttentionBackend):
         self._dcp_records_core: bool = False
         # Whether that selection runs the trtllm-gen core, which takes a padded query.
         self._dcp_padded_query: bool = False
+        # Whether every KVP decode selection runs that core too.
+        self._dcp_padded_decode_query: bool = False
         # Whether every KVP decode selection runs gfx950's dense core on an
         # FP8 cache, whose DCP records form the head-sharded decode runs.
         self._dcp_decode_records_core: bool = False
@@ -645,7 +631,8 @@ class DSABackend(PagedAttentionBackend):
             return
         # Probed here: a router's solution pin lands after construction.
         self._dcp_records_core = self._probe_dcp_records_core()
-        self._dcp_padded_query = self._probe_dcp_padded_query()
+        self._dcp_padded_query = self._probe_dcp_padded_query("dsa_prefill")
+        self._dcp_padded_decode_query = self._probe_dcp_padded_query("dsa_decode")
         self._dcp_decode_records_core = self._probe_dcp_decode_records_core()
         self._owned_decode_topk = len(
             self.kvp_group
@@ -654,6 +641,7 @@ class DSABackend(PagedAttentionBackend):
             rows=1,
             topk=self.index_topk,
             rank_stride=self.index_topk,
+            score_dtype=self.indexer_logits_dtype,
         )
         self._log_sparse_leaves()
         self._reserve_trtllm_sparse_buffers()
@@ -733,28 +721,36 @@ class DSABackend(PagedAttentionBackend):
             return core.name == "triton_dsa_prefill"
         return False
 
-    def _probe_dcp_padded_query(self) -> bool:
-        """Whether the head-sharded KVP prefill may gather its query heads
-        straight into the trtllm-gen core's padded query.
+    def _probe_dcp_padded_query(self, mode: str) -> bool:
+        """Whether the head-sharded KVP ``mode`` (``dsa_prefill`` or
+        ``dsa_decode``) may land its gathered query heads straight in the
+        trtllm-gen core's padded query.
 
         That core runs 65..127 heads (K3.1's 96 gathered at KVP8) as 128 and
         would pad the token-major gather with a second copy of every row;
-        ``gather_query_heads_padded`` lands the rank-major gather in the
-        padded query with one. Only where the forward's own LSE
-        ``dsa_prefill`` selection picks ``flashinfer_trtllm_dsa_prefill``
-        without a plan, on an FP8 cache, whose query takes the NCCL gather
-        either way (as :meth:`_probe_dcp_records_core`). Boot configuration
-        only, so every rank of the group agrees.
+        ``gather_query_heads_padded`` (or ``token_major_query_heads`` for a
+        decode's owned top-k rider) lands the rank-major gather in the padded
+        query with one. Only where every LSE ``mode`` selection of the
+        forward picks ``flashinfer_trtllm_<mode>`` without a plan, on an FP8
+        cache. Boot configuration only, so every rank of the group agrees.
         """
+        plans = {
+            "dsa_prefill": self.prefill_kernel_plan,
+            "dsa_decode": self.decode_kernel_plan,
+        }
+        if mode not in plans:
+            raise ValueError(f"no padded query probe for sparse mode {mode!r}")
+        plan = plans[mode]
         if (
             len(self.kvp_group) <= 1
-            or self.prefill_kernel_plan is not None
+            or plan is not None
             or self.data_type != torch.float8_e4m3fn
             or current_platform().is_npu
         ):
             return False
-        for _, mode, signature, traits, solution, _ in self._sparse_leaf_probes():
-            if mode != "dsa_prefill" or not traits["return_lse"]:
+        cores: set[str] = set()
+        for _, probe_mode, signature, traits, solution, _ in self._sparse_leaf_probes():
+            if probe_mode != mode or not traits["return_lse"]:
                 continue
             try:
                 core = select_kernel(
@@ -762,8 +758,8 @@ class DSABackend(PagedAttentionBackend):
                 )
             except NoKernelFoundError:
                 return False
-            return core.name == "flashinfer_trtllm_dsa_prefill"
-        return False
+            cores.add(core.name)
+        return cores == {f"flashinfer_trtllm_{mode}"}
 
     def _probe_dcp_decode_records_core(self) -> bool:
         """Whether the head-sharded KVP decode may run the DCP records core.
@@ -846,13 +842,20 @@ class DSABackend(PagedAttentionBackend):
                     self.prefill_kernel_plan,
                 )
             )
+        # A KVP decode's core attends the group's gathered heads.
+        decode_heads = self.num_local_heads * len(self.kvp_group)
         for q_len in sorted({1, self.spec_num_tokens}):
             probes.append(
                 (
                     f"dsa_decode(q_len={q_len}, return_lse={use_dcp})",
                     "dsa_decode",
                     signature,
-                    {**traits, "q_len": q_len, "return_lse": use_dcp},
+                    {
+                        **traits,
+                        "num_heads": decode_heads,
+                        "q_len": q_len,
+                        "return_lse": use_dcp,
+                    },
                     self.kernel_solution,
                     self.decode_kernel_plan,
                 )
@@ -1311,73 +1314,61 @@ class DSABackend(PagedAttentionBackend):
             num_extends=num_extends,
             for_graph_replay=for_graph_replay,
         )
-        metadata = self.forward_decode_metadata
-        if metadata._dsa_seq_lens_2d is None:
-            # First refresh at a lazily-built bs (no capture ran): allocate the
-            # per-token rows once on the dense leaf's per-bs view; later
-            # refreshes (and the drafter's re-anchor) rewrite them in place.
-            metadata._dsa_seq_lens_2d = _k_row_context_lengths(
-                seq_lens[:bs], self.spec_num_tokens
-            ).contiguous()
-            metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=metadata._dsa_seq_lens_2d.view(bs, self.spec_num_tokens),
-                page_size=self.kernel_page_size,
-            )
-            self._publish_kv_seq_lens(metadata, bs)
-        elif metadata._dsa_kv_seq_lens is None:
-            self._publish_k_row_indexer_rows(metadata, seq_lens, bs, None)
-            self._publish_kv_seq_lens(metadata, bs)
-        else:
-            # A target verify's allocated causal KV rows ride the same launch.
-            self._publish_k_row_indexer_rows(
-                metadata, seq_lens, bs, metadata._dsa_kv_seq_lens
-            )
+        self._publish_k_row_indexer_rows(
+            self.forward_decode_metadata, seq_lens, bs, num_extends=num_extends
+        )
 
     def _publish_k_row_indexer_rows(
         self,
         metadata,
         seq_lens: torch.Tensor,
         bs: int,
-        causal_kv_seq_lens: torch.Tensor | None,
+        *,
+        num_extends: int,
     ) -> None:
-        """Rewrite the per-token indexer rows to ``seq_lens[:bs]`` (``k`` rows
-        per request) and refresh their plan, both in place: fixed shapes and
-        storage, so a captured graph replays the edit. ``causal_kv_seq_lens``,
-        a target verify's rows from :meth:`_publish_kv_seq_lens`, is rewritten
-        in the same launch; None leaves them alone."""
+        """Refresh per-bs context rows, causal KV lengths and the decode plan.
+
+        Decode and mixed forwards share retained storage. Only the first use
+        of a batch size allocates inside the persistent workspace region.
+        """
         k = self.spec_num_tokens
+        if metadata._dsa_seq_lens_2d is None:
+            with persistent_workspace_region():
+                metadata._dsa_seq_lens_2d = torch.empty(
+                    (bs * k, 1), device=seq_lens.device, dtype=torch.int32
+                )
         rows = metadata._dsa_seq_lens_2d
         if rows.shape[0] != bs * k:
             raise RuntimeError(
-                "DSA draft per-token rows do not match the decode batch: "
+                "DSA per-token rows do not match the decode batch: "
                 f"rows={rows.shape[0]}, requests={bs}, width={k}"
             )
+        if not self.is_draft and k > 1 and metadata._dsa_kv_seq_lens is None:
+            with persistent_workspace_region():
+                metadata._dsa_kv_seq_lens = torch.empty(
+                    bs * k, dtype=torch.int32, device=seq_lens.device
+                )
+        causal = metadata._dsa_kv_seq_lens
         expand_k_row_lengths(
             seq_lens[:bs],
-            None if causal_kv_seq_lens is None else metadata.seq_lens_k[:bs],
+            None if causal is None else metadata.seq_lens_k[:bs],
             k=k,
             context_out=rows.view(-1),
-            causal_out=causal_kv_seq_lens,
+            causal_out=causal,
         )
-        dsa_plan(
-            seq_lens_2d=rows.view(bs, k),
-            page_size=self.kernel_page_size,
-            out=metadata._dsa_plan,
+        # Mixed forwards plan only decode rows; all-extend keeps a placeholder.
+        plan_rows = rows.view(bs, k)
+        if num_extends < bs:
+            plan_rows = plan_rows[num_extends:]
+        region = (
+            persistent_workspace_region if metadata._dsa_plan is None else nullcontext
         )
-
-    def _publish_kv_seq_lens(self, metadata, bs: int) -> None:
-        """Publish the sparse decode core's per-token causal KV lengths for a
-        target verify. They derive from the dense leaf's ``seq_lens_k`` (its
-        verify-clamped copy, padded graph rows included), so they equal what
-        ``forward_sparse_decode`` would derive; written in place once
-        allocated, so a captured graph replays the edit."""
-        if self.is_draft or self.spec_num_tokens <= 1:
-            return
-        causal = _k_row_causal_lengths(metadata.seq_lens_k[:bs], self.spec_num_tokens)
-        if metadata._dsa_kv_seq_lens is None:
-            metadata._dsa_kv_seq_lens = causal
-        else:
-            metadata._dsa_kv_seq_lens.copy_(causal)
+        with region():
+            metadata._dsa_plan = dsa_plan(
+                seq_lens_2d=plan_rows,
+                page_size=self.kernel_page_size,
+                out=metadata._dsa_plan,
+            )
 
     def advance_draft_forward_metadata(self, seq_lens: torch.Tensor) -> None:
         """Eagle chain step: one query row per request, so the plan is
@@ -1412,7 +1403,7 @@ class DSABackend(PagedAttentionBackend):
             )
         bs = metadata.seq_lens_k.numel()
         metadata.seq_lens_k.copy_(frontier[:bs])
-        self._publish_k_row_indexer_rows(metadata, frontier, bs, None)
+        self._publish_k_row_indexer_rows(metadata, frontier, bs, num_extends=0)
 
     def init_forward_metadata(
         self,
@@ -1494,23 +1485,8 @@ class DSABackend(PagedAttentionBackend):
         # A draft's plan is rebuilt by the wrapper's refresh_decode_metadata
         # after this init (the unified draft contract).
         if forward_mode.is_mixed() and not self.is_draft:
-            metadata = self.forward_decode_metadata
-            metadata._dsa_seq_lens_2d = _k_row_context_lengths(
-                seq_lens, self.spec_num_tokens
-            ).contiguous()
-            self._publish_kv_seq_lens(metadata, bs)
-            if num_extends < bs:
-                # Decode rows only: skip the extend requests' per-token block.
-                seq_lens_2d = metadata._dsa_seq_lens_2d[
-                    num_extends * self.spec_num_tokens :
-                ]
-            else:
-                # The dsa_plan is unused, alias to full-batch seq_lens_2d to
-                # generate dsa_plan as a placeholder
-                seq_lens_2d = metadata._dsa_seq_lens_2d
-            metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=seq_lens_2d.view(-1, self.spec_num_tokens),
-                page_size=self.kernel_page_size,
+            self._publish_k_row_indexer_rows(
+                self.forward_decode_metadata, seq_lens, bs, num_extends=num_extends
             )
 
         self._prefill_page_table = None
@@ -2716,6 +2692,8 @@ class DSABackend(PagedAttentionBackend):
         # under head TP over the query shards, which exchange nothing)
         # gathers heads in and reduce-scatters them back.
         keep_all_heads = use_dcp and self._query_holds_every_head(heads)
+        # Gathered heads the core's padded query holds; None for an unpadded query.
+        live_heads = None
         topk_slots = topk_indices.view(num_tokens, -1)
         if (
             value_projection is not None
@@ -2782,17 +2760,23 @@ class DSABackend(PagedAttentionBackend):
                     value_projection=value_projection,
                 )
                 if value_projection is not None:
-                    _quantize_projected_groups(value_projection)
                     return out
                 return _projected(
                     out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
                 )
+            gathered_heads = heads * len(self.kvp_group)
+            core_heads = gathered_heads
+            if self._dcp_padded_decode_query and not keep_all_heads:
+                core_heads = trtllm_sparse_mla_query_heads(gathered_heads)
+            if core_heads != gathered_heads:
+                live_heads = gathered_heads
             if gathered_query is not None:
                 # Every rank's heads, from the owned top-k's score gather.
                 q_view = token_major_query_heads(
-                    self._rank_major_query(gathered_query, q_view),
-                    heads * len(self.kvp_group),
+                    self._rank_major_query(gathered_query, q_view), core_heads
                 )
+            elif live_heads is not None:
+                q_view = gather_query_heads_padded(q_view, self.kvp_group, core_heads)
             elif not keep_all_heads:
                 q_view = gather_query_heads(q_view, self.kvp_group)
         out = dsa_decode(
@@ -2818,6 +2802,9 @@ class DSABackend(PagedAttentionBackend):
         )
         if use_dcp:
             local_output, local_lse = out
+            if live_heads is not None:
+                local_output = local_output[:, :live_heads]
+                local_lse = local_lse[:, :live_heads]
             if value_projection is not None and not keep_all_heads:
                 out = combine_project_attention_partials(
                     local_output,
@@ -2826,7 +2813,6 @@ class DSABackend(PagedAttentionBackend):
                     rank=self.kvp_rank,
                     projection=value_projection,
                 )
-                _quantize_projected_groups(value_projection)
                 return out
             out = combine_attention_partials(
                 local_output,

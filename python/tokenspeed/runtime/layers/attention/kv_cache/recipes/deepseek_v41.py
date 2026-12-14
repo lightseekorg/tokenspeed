@@ -47,8 +47,10 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_WINDOW_SIZE,
     v41_dspark_field_name,
     v41_layer_mapping,
-    v41_prefill_kv_workspace_rows,
     v41_table_widths,
+)
+from tokenspeed.runtime.layers.attention.deepseek_v41_kvp import (
+    index_history_reuse_bytes,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecipe
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -301,6 +303,7 @@ class DeepseekV41Recipe(CacheRecipe):
         """
         from tokenspeed_kernel.ops.attention.dsv41 import (
             index_logit_rows,
+            paged_decode_index_workspace_bytes,
             prefill_indexer_batching_supported,
             tiled_index_logit_bytes,
             tiled_index_logits_supported,
@@ -353,12 +356,7 @@ class DeepseekV41Recipe(CacheRecipe):
         # Persistent BF16 workspace of batched prefill attention: each batch's
         # owner histories and SWA keys, sized for a few worst-case requests.
         compact_kv = (
-            v41_prefill_kv_workspace_rows(
-                self.attn_config.context_len,
-                total_queries,
-                spec.kv_owners,
-                spec.compress_ratios,
-            )
+            spec.prefill_kv_workspace_rows(self.attn_config.context_len)
             * V41_HEAD_DIM
             * 2
         )
@@ -378,7 +376,7 @@ class DeepseekV41Recipe(CacheRecipe):
         )
         # A P role never decodes and a D role never prefills
         # (docs/design/scheduler.md), so each charges only its own scorers.
-        role = self.server_args.disaggregation_mode
+        role = spec.disaggregation_mode
         prefills = role != "decode"
         decodes = role != "prefill"
         decode_rows = max_bs * self.decode_input_tokens
@@ -449,12 +447,24 @@ class DeepseekV41Recipe(CacheRecipe):
             if prefills
             else 0
         )
+        paged_decode_workspace = (
+            paged_decode_index_workspace_bytes(
+                self.attn_config.device,
+                decode_rows,
+                decode_columns,
+                spec.candidate_topk if has_reindex else 0,
+                rows.index_row_bytes,
+            )
+            if decodes and batched_indexer
+            else 0
+        )
         index_selection = (
             max(
                 dense_scores,
                 sparse_scores,
                 3 * paged_scores,
                 tiled_scores,
+                paged_decode_workspace,
                 portable_scratch,
             )
             + packed_histories
@@ -469,6 +479,10 @@ class DeepseekV41Recipe(CacheRecipe):
             kvp_history = history_rows * (
                 4 * max(rows.global_row_bytes, rows.index_row_bytes) + 64
             )
+            if prefills:
+                kvp_history += index_history_reuse_bytes(
+                    self.attn_config.context_len, rows.index_row_bytes
+                )
         return (
             kvp_history
             + metadata

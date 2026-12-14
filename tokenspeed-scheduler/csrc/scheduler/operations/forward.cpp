@@ -477,6 +477,7 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request, st
     const std::int32_t replay_tokens = std::max(config_.prefix_replay_tokens, 1);
     const std::int32_t max_cacheable_tokens = std::max(
         std::min({request->PrefillSize() - replay_tokens, request->MaxCachedPrefixTokens(), max_probe_tokens}), 0);
+    match.max_cacheable_tokens = max_cacheable_tokens;
     // The last token is recomputed, so a page the prompt fills exactly can
     // never be hit -- except on the D role, whose prompt-end state check
     // needs the prompt's last page hashed when the prompt ends on it.
@@ -579,10 +580,6 @@ std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan
     fsm::CacheProgress& cache_progress = request.CacheProgressRef();
     if (progress.completed_pages) {
         registerKvEventPublication(request, cache_progress.prefix_hashes, *progress.completed_pages);
-    } else {
-        registerKvEventPrefixPages(request, cache_progress.prefix_hashes,
-                                   static_cast<std::int32_t>(cache_progress.prefix_hashes.size()),
-                                   static_cast<std::int32_t>(cache_progress.prefix_hashes.size()));
     }
     const StepCopyIns copy_ins = StepCopyInsOf(request, progress, copy_in_point);
     const auto attempt = [&] {
@@ -664,7 +661,7 @@ std::optional<Scheduler::ColdFirstChunkAdmission> Scheduler::tryAdmitLoneFirstCh
         return std::nullopt;
     }
     CheckpointMaterializationPlan cold_plan = PlanCheckpointMaterialization(
-        state_checkpoint, /*first_pos=*/0, cold_tokens, /*junction_tokens=*/0, config_.max_scheduled_tokens,
+        state_checkpoint, /*first_pos=*/0, cold_tokens, /*junction=*/0, config_.max_scheduled_tokens,
         coordinator_.PrefixGranularity(), checkpoints_.production, config_.cache_groups);
     if (cold_plan.NeedsExtraOutput()) {
         cold_plan = cold_plan.WithoutExtraOutput();
@@ -825,7 +822,6 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     if (tokens_this_round == 0) {
         return FirstChunkOutcome{};
     }
-    const std::int32_t after_tokens = hit_tokens + tokens_this_round;
     // Every admission on a decoding role (D, Fused) secures real headroom
     // before the prefill starts: the rest of the prompt plus decode room
     // that starts at one safe-step window and grows with each retraction
@@ -878,6 +874,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // Read before the lone-request hand-over below may take the probe.
     std::int32_t probed_device_full_page_tokens = match.probe.device.full_page_tokens;
     const bool had_state_hit = hit_tokens > 0 || match.probe.state_at_prompt_end.has_value();
+    bool cold_start_fallback = false;
     std::optional<AdmissionResult> admission;
     if (writes_checkpoint) {
         ++checkpoint_stats_->planned;
@@ -924,12 +921,12 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             if (std::optional<ColdFirstChunkAdmission> cold_admission = tryAdmitLoneFirstChunkWithoutPrefixHit(
                     plan, *request, source, tables, unyielded_budget, decode_input_tokens, kv_token_limit, yield_tokens,
                     headroom, state_checkpoint)) {
+                cold_start_fallback = true;
                 admission = std::move(cold_admission->admission);
                 tokens_this_round = cold_admission->tokens;
                 hit_tokens = 0;
                 junction_tokens = 0;
                 unscheduled = request->PrefillSize();
-                host_won = false;
                 host_gain_tokens = 0;
                 probed_device_full_page_tokens = 0;
                 writes_checkpoint = false;
@@ -944,8 +941,37 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         feedback.admission_failed = true;
         return FirstChunkOutcome{};
     }
-    registerKvEventPrefixPages(*request, match.candidate_prefix_hashes, 0,
-                               static_cast<std::int32_t>(match.candidate_prefix_hashes.size()));
+    if (const auto& landed = request->GetIf<fsm::Submitted>()->admission.peer_landing) {
+        if (hit_tokens >= landed->end_tokens) {
+            request->peer_local_reason = nullptr;
+        } else {
+            const char* miss_reason = nullptr;
+            const char* detail = nullptr;
+            if (cold_start_fallback) {
+                miss_reason = "landing_admission_fallback";
+                detail = "cold_start_fallback";
+            } else if (landed->cache_cleared) {
+                miss_reason = "landing_cache_cleared";
+                detail = "cache_cleared";
+            } else if (landed->ready_hold_expired) {
+                miss_reason = "landing_ready_hold_expired";
+                detail = "ready_hold_expired";
+            } else if (match.max_cacheable_tokens < landed->end_tokens) {
+                miss_reason = "landing_admission_fallback";
+                detail = "probe_clamped";
+            } else if (landed->has_tail && landed->end_tokens % prefix_granularity != 0 &&
+                       hit_tokens >= (landed->end_tokens / prefix_granularity) * prefix_granularity) {
+                miss_reason = "landing_evicted";
+                detail = "tail_evicted";
+            } else {
+                miss_reason = "landing_evicted";
+                detail = "base_evicted";
+            }
+            request->peer_local_reason = miss_reason;
+            spdlog::debug("[Peer] rid={} Host landing [{}, {}) reused {} tokens at admission (reason={}, detail={})",
+                          request->Id(), landed->begin_tokens, landed->end_tokens, hit_tokens, miss_reason, detail);
+        }
+    }
     request->HoldSessionAccess(std::move(admission->session_access));
     const bool completes_prefill = tokens_this_round == unscheduled;
     const std::int32_t decode_reserve = completes_prefill ? decode_input_tokens : 0;
@@ -975,12 +1001,15 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         // the bytes available before any forward reads them). A Host tail is
         // loaded into the hitter's private page and stays unpublished.
         const std::int32_t first_extension_prefix_page = probed_device_full_page_tokens / prefix_granularity;
+        registerKvEventPrefixPages(*request, match.prefix_hashes, first_extension_prefix_page,
+                                   static_cast<std::int32_t>(match.prefix_hashes.size()));
         for (std::size_t i = 0; i < match.extension_hashes.size(); ++i) {
             coordinator_.CacheFullBlocks(
                 tables, std::span<const std::string>(match.extension_hashes).subspan(i, 1), admission->access_epoch,
                 first_extension_prefix_page + static_cast<std::int32_t>(i), CacheBoundaryKind::kChunk);
         }
     }
+    registerUndescribedLowerTierKvEventPages(*request, match.candidate_prefix_hashes);
     const std::int32_t shared_l2_hit_prefix_pages =
         shared_l2_proxy_ ? request->GetIf<fsm::Submitted>()->admission.shared_l2_hit_prefix_pages : 0;
     _assert(shared_l2_hit_prefix_pages >= 0, "shared L2 hit prefix pages must be non-negative");
@@ -1221,12 +1250,11 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         // reserved speculative slots after a prefill interrupts decode instead
         // of charging another verify span on every restart.
         const std::int64_t verify_end = std::int64_t{num_computed_tokens} + pending_decode_tokens + decode_width;
-        // Draft writes land in the next verify window up to the token limit; admission covers none without a budget.
-        const std::int64_t draft_end =
-            request->HasDeclaredBudget()
-                ? std::min({verify_end + CapacityModel::DraftWindowTokens(config_), request->TokenLimit(),
-                            std::int64_t{std::numeric_limits<std::int32_t>::max()}})
-                : verify_end;
+        // Non-causal draft attention reads the whole block past the output limit;
+        // clamp its anchor so every position has a real KV page.
+        const std::int64_t draft_end = request->HasDeclaredBudget() ? std::min(verify_end, request->TokenLimit()) +
+                                                                          CapacityModel::DraftWindowTokens(config_)
+                                                                    : verify_end;
         const std::int32_t decode_end =
             CheckedInt32(std::max(verify_end, draft_end), "a decode window exceeds int32 token positions");
         std::int32_t reserved_end = decode_end;

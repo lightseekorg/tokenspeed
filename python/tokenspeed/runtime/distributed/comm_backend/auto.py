@@ -570,6 +570,24 @@ class AutoBackend(CommBackend):
             x, residual, post, comb, pre, weight, eps, group
         )
 
+    def defers_all_reduce_to_mhc_post(self) -> bool:
+        # The AMD fusion is Iris's all-reduce + mHC post; CUDA's is TRT-LLM's
+        # all-reduce + mHC post + norm.
+        return current_platform().is_amd
+
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Admit Iris's fused all-reduce and mHC post where all_reduce_mhc_post runs it."""
+        return (
+            current_platform().is_amd
+            and not self._batch_invariant_collectives()
+            and not self._force_deterministic_rsag()
+            and self.route(Collective.ALL_REDUCE, x, group) is Route.TIERED
+            and not self._trtllm_ar.has_trtllm_ar(group)
+            and not self._group_spans_nodes(group)
+            and self._iris_reaches(group)
+            and self._iris.supports_all_reduce_mhc_post(x, group)
+        )
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,
@@ -577,6 +595,7 @@ class AutoBackend(CommBackend):
         post: torch.Tensor,
         comb: torch.Tensor,
         group: Group,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Delegate fused all-reduce and mHC post to Iris when routing permits.
 
@@ -592,7 +611,9 @@ class AutoBackend(CommBackend):
             or not self._iris_reaches(group)
         ):
             return None
-        return self._iris.all_reduce_mhc_post(tensor, residual, post, comb, group)
+        return self._iris.all_reduce_mhc_post(
+            tensor, residual, post, comb, group, addend
+        )
 
     def prepare_all_reduce_lane(self, group: Group, hidden_dim: int) -> bool:
         return self._trtllm_ar.ensure_group_lane(group, hidden_dim)
@@ -739,6 +760,54 @@ class AutoBackend(CommBackend):
         if self._iris_reaches(group):
             return self._iris.acquire_exchange_input(nbytes, like, group)
         return super().acquire_exchange_input(nbytes, like, group)
+
+    def _takes_pull_exchange(self, group: Group) -> bool:
+        """Whether ``group`` may get an Iris pull exchange of its own: two to
+        eight CDNA4 ranks whose Iris state this backend may prepare (the
+        exchange pulls through that state's peers)."""
+        return (
+            current_platform().is_cdna4
+            and len(group) <= 8
+            and self.can_prepare_all_reduce_buffers(group, torch.bfloat16)
+        )
+
+    def reserve_pull_exchange(self, group: Group, max_bytes: int) -> None:
+        if max_bytes <= 0 or not self._takes_pull_exchange(group):
+            return
+        from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
+            IrisPullExchange,
+        )
+        from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+
+        reserve_iris_heap(
+            f"pull_exchange{group}",
+            IrisPullExchange.heap_bytes(max_bytes, len(group)),
+        )
+
+    def prepare_pull_exchange(self, group: Group, max_bytes: int) -> bool:
+        if max_bytes <= 0 or not self._takes_pull_exchange(group):
+            return False
+        prepared = self._iris.pull_exchange(group)
+        if prepared is not None:
+            # A model prepared the group's exchange: its storage may be
+            # captured already, so it is kept rather than grown.
+            return prepared.max_bytes >= max_bytes
+        if not self.prepare_all_reduce_runtime(group, torch.bfloat16):
+            return False
+        from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
+            IrisPullExchange,
+        )
+
+        peers = self._iris.state(group, torch.bfloat16).peers
+        exchange = IrisPullExchange(peers, max_bytes)
+        peers.finish_prepare()
+        self._iris.install_pull_exchange(group, exchange)
+        return True
+
+    def lends_exchange_input(self, nbytes: int, group: Group) -> bool:
+        return self._iris_reaches(group) and self._iris.lends_exchange_input(
+            nbytes, group
+        )
 
     def try_combine_records(
         self,

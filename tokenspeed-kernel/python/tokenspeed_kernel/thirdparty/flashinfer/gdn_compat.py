@@ -30,15 +30,16 @@ import hashlib
 import importlib
 import inspect
 from pathlib import Path
+from types import ModuleType
 from typing import Literal
 
-_VERSION = "0.7.6"
+_VERSION = "0.7.7"
 # SHA256 of the official PyPI wheel sources. Update with ABI review and GPU
 # validation; a version string alone does not identify locally patched code.
 _SOURCES = {
     "prefill": {
         "gdn_prefill": "6cc45de6c8e645965d183041703991b88fab7f659dda59e49291259b0d7414f9",
-        "api_logging": "2fa173c4c2a7f89132382273bc9183ca886d38ee8a1865cdfb9b857ac7e3d420",
+        "api_logging": "ab30344011ae976e9f88f471beacbf90327417095c96f42f393cf5cb349b51b7",
         "gdn_kernels.blackwell.gdn_prefill": "0068d71f55cc5028f91fe1537e9d7b42143f4ab1cb089ded2d1307ee73438ae6",
         "gdn_kernels.blackwell.gated_delta_net_chunked": "943312e93d876b952d91454603f12dbf487f1ac715b55e6dcfbca797b3f67629",
         "gdn_kernels.blackwell.gated_delta_net_chunked_sm107": "bb62ffeb6d1f428ee5df03dabc0da609d74d0597e5ed214081b0e015d5955e1e",
@@ -47,6 +48,36 @@ _SOURCES = {
         "gdn_kernels.gdn_decode_bf16_state_rubin": "4c9a841b1ed82afca447b649f9b3120de57c70ebd50479e54aeb87d56e0b481c",
     },
 }
+# The other modules whose code gdn_pdl copies.
+_PDL_SOURCES = {
+    "gdn_decode": "bc479cb63214c574d6b22fe8897f0da19a8fc0117db1587f2b6f50f7b3f36d6d",
+    "gdn_kernels.gdn_decode_mtp": "a4961632a76eb36917f81b352becef8b5fd441c8f61ee9bf54b3acb1b7699139",
+    "gdn_kernels.gdn_decode_bf16_state": "81b2ce5e19433ccb697a648ab216a488ed70b541e2d4851600417e8e7d08c3df",
+    "gdn_kernels.gdn_decode_pretranspose": "3c6fd4497b649302172414eb8eb36db32b76b2a851f5c76438f8bdd6208933b6",
+}
+_AUDITED = {}
+for _sources in (*_SOURCES.values(), _PDL_SOURCES):
+    for _name, _digest in _sources.items():
+        if f"flashinfer.{_name}" in _AUDITED:
+            raise RuntimeError(f"flashinfer.{_name} is pinned twice")
+        _AUDITED[f"flashinfer.{_name}"] = _digest
+
+
+def source_error(module: ModuleType) -> str | None:
+    """Return why ``module`` is not an audited upstream source, or None.
+
+    Args:
+        module: An imported module whose code an adapter reuses.
+
+    Returns:
+        A diagnostic for a module without an audited source or with another one.
+    """
+    expected = _AUDITED.get(module.__name__)
+    if expected is None:
+        return f"{module.__name__} has no audited source"
+    if hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest() != expected:
+        return f"unsupported upstream source {module.__name__}"
+    return None
 
 
 @functools.cache
@@ -70,13 +101,12 @@ def compatibility_error(operation: Literal["prefill", "decode"]) -> str | None:
                 f"{prefix} requires FlashInfer {_VERSION}; got {flashinfer.__version__}"
             )
         modules = {}
-        for name, expected in sources.items():
+        for name in sources:
             module = importlib.import_module(f"flashinfer.{name}")
-            if (
-                hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
-                != expected
-            ):
-                return f"{prefix}: unsupported upstream source flashinfer.{name}"
+            # The same check gdn_pdl makes before adapting a module.
+            reason = source_error(module)
+            if reason is not None:
+                return f"{prefix}: {reason}"
             modules[name] = module
         if operation == "decode":
             module = modules["gdn_kernels.gdn_decode_bf16_state_rubin"]

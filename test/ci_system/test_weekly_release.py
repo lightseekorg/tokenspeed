@@ -367,7 +367,7 @@ def test_weekly_schedule_and_failure_resume_contract():
     assert reusable["jobs"]["stage"]["steps"][0]["with"]["persist-credentials"] is False
     for component in ("scheduler", "mla"):
         pipeline = yaml.safe_load(
-            (ROOT / f".github/workflows/{component}-release.yml").read_text()
+            (ROOT / f".github/workflows/release-{component}.yml").read_text()
         )
         assert set(pipeline.get("on") or pipeline.get(True)) == {"workflow_dispatch"}
         assert pipeline["concurrency"] == workflow["concurrency"]

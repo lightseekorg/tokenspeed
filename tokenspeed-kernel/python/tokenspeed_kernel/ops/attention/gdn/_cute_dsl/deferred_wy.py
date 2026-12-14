@@ -496,8 +496,6 @@ class GdnDeferredWYKernel:
         prepared_lengths: bool,
         tiles: int,
         packed_current_qk: bool,
-        prepare_pending_before_pdl: bool,
-        wait_for_convolution_completion: bool,
         flat_checkpoint_tma: bool,
         retain_replay_keys: bool,
     ):
@@ -512,8 +510,6 @@ class GdnDeferredWYKernel:
         self.tiles_per_head = 4
         self.tiles = tiles
         self.packed_current_qk = packed_current_qk
-        self.prepare_pending_before_pdl = prepare_pending_before_pdl
-        self.wait_for_convolution_completion = wait_for_convolution_completion
         self.flat_checkpoint_tma = flat_checkpoint_tma
         self.retain_replay_keys = retain_replay_keys
         self.consumer_warps = 3
@@ -697,9 +693,7 @@ class GdnDeferredWYKernel:
             ),
             block=(self.block_threads, 1, 1),
             stream=stream,
-            # The kernel still issues its outgoing launch hint. This flag
-            # controls admission before convolution has finished.
-            use_pdl=self.enable_pdl and not self.wait_for_convolution_completion,
+            use_pdl=self.enable_pdl,
             min_blocks_per_mp=self.resident_blocks,
         )
 
@@ -988,7 +982,7 @@ class GdnDeferredWYKernel:
         terminal_source,
         store_geometry,
     ):
-        if cutlass.const_expr(self.enable_pdl and not self.prepare_pending_before_pdl):
+        if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
         tid = cute.arch.thread_idx()[0]
@@ -1128,34 +1122,11 @@ class GdnDeferredWYKernel:
                     )
             cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.prepare_pending_before_pdl):
-            if warp == 0:
-                qk_bytes = Int32(2 * 4 * 128 * 2)
-                if accepted > 0:
-                    qk_bytes += Int32(4 * 128 * 2)
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(qk_bar.iterator, qk_bytes)
-                if accepted > 0:
-                    self.prefetch_previous_key(
-                        raw_qk,
-                        atoms[2],
-                        sources[2],
-                        key_head,
-                        old_row,
-                        old_bank,
-                        qk_bar.iterator,
-                    )
-            cute.arch.griddepcontrol_wait()
-            # With a complete incoming edge, a single resident wave can let
-            # kernel completion trigger the next layer's convolution.
-            if cutlass.const_expr(not self.wait_for_convolution_completion):
-                cute.arch.griddepcontrol_launch_dependents()
         if warp == 0:
-            if cutlass.const_expr(not self.prepare_pending_before_pdl):
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(
-                        qk_bar.iterator, 3 * 4 * 128 * 2
-                    )
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    qk_bar.iterator, 3 * 4 * 128 * 2
+                )
             for role in cutlass.range_constexpr(2):
                 if cutlass.const_expr(self.packed_current_qk and role == 0):
                     target = cute.make_tensor(
@@ -1186,16 +1157,15 @@ class GdnDeferredWYKernel:
                         cute.group_modes(source, 0, 2),
                     )
                     cute.copy(atoms[role], src, dst, tma_bar_ptr=qk_bar.iterator)
-            if cutlass.const_expr(not self.prepare_pending_before_pdl):
-                self.prefetch_previous_key(
-                    raw_qk,
-                    atoms[2],
-                    sources[2],
-                    key_head,
-                    old_row,
-                    old_bank,
-                    qk_bar.iterator,
-                )
+            self.prefetch_previous_key(
+                raw_qk,
+                atoms[2],
+                sources[2],
+                key_head,
+                old_row,
+                old_bank,
+                qk_bar.iterator,
+            )
         for tile in cutlass.range_constexpr(self.stages):
             if cutlass.const_expr(tile < self.tiles and (self.stages < 3 or tile == 0)):
                 self.prefetch(
@@ -1631,12 +1601,11 @@ def launch_gdn_deferred_wy(
         )
     ):
         kernel = GdnDeferredWYKernel
-        packed = (4, True, False)
-        packed_after_conv = (4, True, True)
-        tile_configs = ((1, False, False), (4, False, False), packed)
+        packed = (4, True)
+        tile_configs = ((1, False), (4, False), packed)
         head_ctas = batch * vheads
         if head_ctas < 768:
-            tile_config = (1, False, False)
+            tile_config = (1, False)
         else:
             packed_current_qk = (
                 q.dtype == k.dtype == torch.bfloat16
@@ -1647,26 +1616,9 @@ def launch_gdn_deferred_wy(
                 and k.data_ptr() - q.data_ptr() == heads * 128 * q.element_size()
                 and q.untyped_storage().data_ptr() == k.untyped_storage().data_ptr()
             )
-            tile_config = (4, packed_current_qk, False)
-        # The banked convolution waits before its launch signal. Standalone
-        # callers only get the ordering provided by their own stream.
-        if (
-            tile_config == packed
-            and prepared_lengths
-            and pdl
-            and isinstance(pending, GdnConvolutionPendingReplay)
-            and torch.cuda.is_current_stream_capturing()
-        ):
-            tile_config = packed_after_conv
+            tile_config = (4, packed_current_qk)
         single_wave = head_ctas <= _ROLLING_CTAS_PER_SM * current_platform().sm_count
-        wait_for_convolution_completion = (
-            tile_config == packed_after_conv and single_wave
-        )
-        retain_replay_keys = (
-            prepared_lengths
-            and single_wave
-            and tile_config in (packed, packed_after_conv)
-        )
+        retain_replay_keys = prepared_lengths and single_wave and tile_config == packed
         # Bound the signed flat tile coordinate before narrowing it in device code.
         state_pages = initial_state.shape[0]
         flat_checkpoint_tma = (
@@ -1675,21 +1627,11 @@ def launch_gdn_deferred_wy(
             and state_pages * (row_stride // 128) < 2**31
         )
         tile_configs = tuple(
-            (*config, False, flat_checkpoint_tma, False) for config in tile_configs
+            (*config, flat_checkpoint_tma, False) for config in tile_configs
         )
         if prepared_lengths:
-            tile_configs += ((*packed, False, flat_checkpoint_tma, True),)
-            if pdl:
-                tile_configs += (
-                    (*packed_after_conv, False, flat_checkpoint_tma, False),
-                    (*packed_after_conv, True, flat_checkpoint_tma, True),
-                )
-        tile_config = (
-            *tile_config,
-            wait_for_convolution_completion,
-            flat_checkpoint_tma,
-            retain_replay_keys,
-        )
+            tile_configs += ((*packed, flat_checkpoint_tma, True),)
+        tile_config = (*tile_config, flat_checkpoint_tma, retain_replay_keys)
         width = pending.payload.shape[-1]
         bank_stride = pending.payload.stride(0)
         layer_offset = (

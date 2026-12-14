@@ -36,6 +36,8 @@ from tokenspeed_kernel.ops.attention.dsa import (
     plan_dsa_index_candidates,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
+    candidate_record_views,
+    new_candidate_records,
     pack_index_candidates,
 )
 
@@ -51,6 +53,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_single,
     all_to_all_single,
     gather_owned_topk,
+    lends_exchange_input,
     supports_gather_owned_topk,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
@@ -72,7 +75,7 @@ def _tile_rows(
     """Query rows per candidate tile: the logits budget, else every row,
     never more than 32-bit logits offsets allow."""
     width = columns * page_size
-    element_bytes = 2 if logits_dtype == torch.bfloat16 else 4
+    element_bytes = logits_dtype.itemsize
     alignment = _LOGITS_ROW_ALIGNMENT_BYTES // element_bytes
     padded_width = (width + alignment - 1) // alignment * alignment
     limit = max(1, _MAX_TILE_LOGITS // padded_width)
@@ -81,12 +84,10 @@ def _tile_rows(
     return min(rows, limit)
 
 
-# Per candidate: an 8-byte gathered record plus a 4-byte FP32 merge score.
+# Budget for the widest records (FP32). BF16 uses two fewer bytes per score.
 _EXCHANGE_BYTES_PER_CANDIDATE = 12
 # Row-owner: 8-byte records sent and received, FP32 score, int32 selection, any degree.
 _ROW_OWNER_EXCHANGE_BYTES_PER_CANDIDATE = 24
-# The int32 bits of FP32 -inf (0xFF800000): the score of a padding candidate.
-_NEG_INF_BITS = -(1 << 23)
 
 
 def _exchange_rows(
@@ -146,7 +147,7 @@ def _exchanges_packed_records(offsets: torch.Tensor, scores: torch.Tensor) -> bo
     return (
         offsets.is_cuda
         and offsets.dtype == torch.int32
-        and scores.dtype == torch.float32
+        and scores.dtype in (torch.float32, torch.bfloat16)
     )
 
 
@@ -160,8 +161,7 @@ def merge_index_candidates(
     """Merge disjoint local candidates with one global Top-K selection.
 
     Communicates only K candidate positions and scores per query and rank.
-    Int32 positions and FP32 scores share one all-gather as interleaved int32
-    records; scores are reinterpreted bitwise, including mandatory +inf.
+    Int32 positions and BF16 or FP32 scores share one bit-preserving all-gather.
     Returns global logical positions and valid counts, identical on every rank.
     Positive infinity marks mandatory candidates; negative infinity is padding.
     Equal-score candidates have no prescribed logical-position order.
@@ -171,6 +171,13 @@ def merge_index_candidates(
     if _exchanges_packed_records(offsets, scores):
         packed = pack_index_candidates(offsets, scores)
         if len(group) > 1:
+            if lends_exchange_input(packed.nbytes, group):
+                # A pull exchange gathers only the storage it lends, in one
+                # hop; the copy in costs less than the generic gather.
+                send = acquire_exchange_input(packed.nbytes, packed, group)
+                send = send.view(packed.dtype).view(packed.shape)
+                send.copy_(packed)
+                packed = send
             records = torch.empty(
                 (len(group), *packed.shape), dtype=packed.dtype, device=packed.device
             )
@@ -221,9 +228,8 @@ def merge_index_candidates_row_owner(
     the same ``rows`` and record shape.
 
     Args:
-        records: This rank's packed candidates
-            (:func:`pack_index_candidates`), contiguous int32
-            ``[padded_rows, candidates, 2]``: ``rows`` query rows, then
+        records: This rank's contiguous packed candidates
+            (:func:`pack_index_candidates`): ``rows`` query rows, then
             padding rows of invalid candidates (-1, -inf) up to the next
             multiple of the group's size.
         rows: Query rows before the padding.
@@ -236,18 +242,19 @@ def merge_index_candidates_row_owner(
         identical on every rank.
     """
     degree = len(group)
+    packed = (
+        records.dtype == torch.int32 and records.ndim == 3 and records.shape[2] == 2
+    ) or (records.dtype == torch.uint8 and records.ndim == 2)
     if (
-        records.ndim != 3
-        or records.shape[2] != 2
-        or records.dtype != torch.int32
+        not packed
         or not records.is_contiguous()
         or topk <= 0
         or records.shape[0] % degree
         or not records.shape[0] - degree < rows <= records.shape[0]
     ):
         raise ValueError(
-            "Row-owner candidates must be contiguous int32 [rows, candidates, 2] "
-            "records padded to the next multiple of the group size"
+            "Row-owner candidates must be contiguous packed rows padded "
+            "to the next multiple of the group size"
         )
     padded = records.shape[0]
     received = torch.empty(
@@ -353,6 +360,7 @@ def build_dcp_index_metadata(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    query_group_size: int | None,
     logits_dtype: torch.dtype,
     placement: CachePlacement,
     page_size: int,
@@ -363,6 +371,7 @@ def build_dcp_index_metadata(
 
     ``q``, ``weights`` and ``index_k_cache`` select the candidate leaf the
     pages are planned for; any indexer layer's tensors serve every layer.
+    ``query_group_size`` is the decode verify width, or None for prefill.
 
     ``columns`` (a prefill's) bounds the pages any row owns on any rank
     (``placement.max_owned_index_pages``) and plans the pages that wide, so
@@ -397,6 +406,7 @@ def build_dcp_index_metadata(
             query_requests,
             causal_lens,
             page_size=page_size,
+            query_group_size=query_group_size,
             columns=columns,
             index_k_format=index_k_format,
             logits_dtype=logits_dtype,
@@ -455,7 +465,7 @@ def select_dsa_topk(
     ``row_owner`` merges each row on one rank of a multi-rank group
     (:func:`merge_index_candidates_row_owner`) instead of on every rank, with
     the same selection; its exchange holds ``topk * 24`` bytes per row. It
-    needs the int32 positions and FP32 scores CUDA candidate leaves emit.
+    needs the int32 positions and BF16 or FP32 scores CUDA candidate leaves emit.
     ``columns`` tiles a call without ``metadata`` by that owned width, each
     tile planning its pages at it, as ``build_dcp_index_metadata``'s
     ``columns`` does (metadata carries its own). An owned-width tile also
@@ -465,8 +475,8 @@ def select_dsa_topk(
     ``q_scales`` is the FP32 ``[rows, index_heads]`` scale of FP8 E4M3
     queries, or the int32 UE8M0 scale words of mxfp4 (uint8) ones, its rows
     aligned with ``q``'s and sliced to each tile like them; None for BF16
-    queries. With ``q_scales``, ``query_group_size``
-    consecutive rows are one request's verify window and share key tiles,
+    queries. ``query_group_size`` consecutive rows form one request's verify
+    window and share key tiles,
     each row keeping its own causal length. A tile whose first or end row is
     not a multiple of it scores its rows in groups of one.
     ``index_k_format`` names the plane's format where its dtype does not
@@ -563,7 +573,7 @@ def select_dsa_topk(
         if not _exchanges_packed_records(offsets, scores):
             raise ValueError(
                 "The row-owner candidate merge exchanges CUDA int32 positions "
-                "and FP32 scores"
+                "and BF16 or FP32 scores"
             )
         return merge_index_candidates_row_owner(
             pack_index_candidates(offsets, scores),
@@ -612,6 +622,7 @@ def _tile_pages(
         metadata.query_requests[start:end],
         metadata.causal_lens[start:end],
         page_size=page_size,
+        query_group_size=None,
         columns=metadata.columns,
         index_k_format=metadata.index_k_format,
         logits_dtype=metadata.logits_dtype,
@@ -765,7 +776,8 @@ def owned_dsa_topk_fits(
         ranks=len(metadata.placement.group),
         rows=rows,
         topk=topk,
-        rank_stride=rows * topk + rider_bytes // 4,
+        rank_stride=rows * topk + rider_bytes // metadata.logits_dtype.itemsize,
+        score_dtype=metadata.logits_dtype,
     )
 
 
@@ -867,16 +879,17 @@ def select_owned_dsa_topk(
             out=out,
             lens_out=lens_out,
         )
-    score_bytes = rows * topk * 4
+    score_dtype = metadata.logits_dtype
+    score_bytes = rows * topk * score_dtype.itemsize
     if len(group) > 1:
         # Every rank's chunk is its scores, then its rider rows, written
         # where an exchange that pulls in place reads them.
         send = acquire_exchange_input(
             score_bytes + (0 if rider is None else rider.numel()), q, group
         )
-        local = send[:score_bytes].view(torch.float32).view(rows, topk)
+        local = send[:score_bytes].view(score_dtype).view(rows, topk)
     else:
-        local = torch.empty((rows, topk), device=q.device, dtype=torch.float32)
+        local = torch.empty((rows, topk), device=q.device, dtype=score_dtype)
     positions, _ = _score_owned_rows(
         q,
         weights,
@@ -901,10 +914,9 @@ def select_owned_dsa_topk(
         gathered = torch.empty(
             (len(group), send.numel()), device=q.device, dtype=torch.uint8
         )
-        # FP32 scores and the query's float words.
         all_gather_float_words_single(gathered.flatten(), send, group)
         scores = (
-            gathered[:, :score_bytes].view(torch.float32).view(len(group), rows, topk)
+            gathered[:, :score_bytes].view(score_dtype).view(len(group), rows, topk)
         )
         if rider is not None:
             gathered_rider = gathered[:, score_bytes:].view(len(group), rows, -1)
@@ -1005,15 +1017,15 @@ def _join_tiles(
         if padded == rows or not _exchanges_packed_records(offsets, scores):
             return offsets, scores
         # One tile whose rows do not split evenly: copy it into padded records.
-        records = _joined_records(rows, padded, offsets)
+        records = _joined_records(rows, padded, scores)
         records[:rows].copy_(pack_index_candidates(offsets, scores))
-        return records[..., 0], records[..., 1].view(torch.float32)
+        return candidate_record_views(records)
     records, parts = None, []
     for start in range(first, last, tile_rows):
         end = min(last, start + tile_rows)
         offsets, scores = score_tile(start, end)
         if records is None and not parts and _exchanges_packed_records(offsets, scores):
-            records = _joined_records(rows, padded, offsets)
+            records = _joined_records(rows, padded, scores)
         if records is not None:
             # Copy each tile in and free it before scoring the next; packing is free.
             records[start - first : end - first].copy_(
@@ -1022,20 +1034,20 @@ def _join_tiles(
         else:
             parts.append((offsets, scores))
     if records is not None:
-        return records[..., 0], records[..., 1].view(torch.float32)
+        return candidate_record_views(records)
     return (
         torch.cat([part[0] for part in parts]),
         torch.cat([part[1] for part in parts]),
     )
 
 
-def _joined_records(rows: int, padded: int, like: torch.Tensor) -> torch.Tensor:
-    """Int32 ``[padded, candidates, 2]`` records for ``like``'s candidates;
-    rows past ``rows`` hold invalid candidates (-1, -inf), the rest is unset."""
-    records = torch.empty(
-        (padded, like.shape[1], 2), dtype=torch.int32, device=like.device
+def _joined_records(rows: int, padded: int, scores: torch.Tensor) -> torch.Tensor:
+    """Allocate packed rows with invalid candidates (-1, -inf) in the padding."""
+    records = new_candidate_records(
+        padded, scores.shape[1], scores.dtype, scores.device
     )
     if padded > rows:
-        records[rows:, :, 0].fill_(-1)
-        records[rows:, :, 1].fill_(_NEG_INF_BITS)
+        offsets, values = candidate_record_views(records[rows:])
+        offsets.fill_(-1)
+        values.fill_(-float("inf"))
     return records

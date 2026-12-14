@@ -30,7 +30,10 @@ def test_state_helpers_use_shared_implementations():
     from tokenspeed.runtime.layers.attention.backends.state import checkpoint, mamba
 
     assert mamba._prepare_cache_prefill_state_inputs is prepare_prefill_state_inputs
-    assert mamba.compute_state_block_indices is checkpoint.compute_state_block_indices
+    assert (
+        mamba.compute_group_state_block_indices
+        is checkpoint.compute_group_state_block_indices
+    )
 
 
 class _ContractPool:
@@ -262,6 +265,29 @@ class TestCacheContractStateBlocksTest:
         assert (state_out["linear_attention_0"].tolist()) == ([8, 9])
         assert (state_in["linear_attention_1"].tolist()) == ([17, 0])
         assert (state_out["linear_attention_1"].tolist()) == ([18, 19])
+
+    def test_wide_group_tables_resolve_to_aligned_unit_stride_blocks(self):
+        torch = self.torch
+        state_in, state_out = self.backend._cache_contract_state_blocks(
+            torch.tensor([4, 0, 2], dtype=torch.int32),
+            {
+                "linear_attention_0": torch.tensor(
+                    [[7, 8, 1], [0, 9, 2], [0, 10, 3]], dtype=torch.int32
+                ),
+                "linear_attention_1": torch.tensor(
+                    [[17, 18, 1], [0, 19, 2], [-1, -1, -1]], dtype=torch.int32
+                ),
+            },
+            validate=False,
+        )
+        assert (state_in["linear_attention_0"].tolist()) == ([7, 0, 10])
+        assert (state_out["linear_attention_0"].tolist()) == ([8, 9, 10])
+        assert (state_in["linear_attention_1"].tolist()) == ([17, 0, -1])
+        assert (state_out["linear_attention_1"].tolist()) == ([18, 19, -1])
+        for blocks in (*state_in.values(), *state_out.values()):
+            assert blocks.dtype == torch.int32
+            assert blocks.stride() == (1,)
+            assert blocks.data_ptr() % 16 == 0
 
     def test_a_missing_group_table_is_a_delivery_bug(self):
         torch = self.torch

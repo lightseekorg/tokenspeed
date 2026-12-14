@@ -459,7 +459,7 @@ def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
         )
 
     # Clear the compiler lookup cache; live plans retain their own binaries.
-    decode._get_compiled_decode.cache_clear()
+    decode.get_compiled_decode.cache_clear()
     original_k, original_v = k.clone(), v.clone()
     with (
         kernel_warmup(enabled=False),
@@ -468,7 +468,7 @@ def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
         forward(*case((1,)))
     torch.testing.assert_close(k, original_k, atol=0, rtol=0)
     torch.testing.assert_close(v, original_v, atol=0, rtol=0)
-    misses = decode._get_compiled_decode.cache_info().misses
+    misses = decode.get_compiled_decode.cache_info().misses
     # Check every native-legal group independently of the adapter's candidates,
     # including short routes and both native scheduler choices.
     max_rows = get_autotune_max_num_tokens()
@@ -500,12 +500,12 @@ def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
                 kv_scale_factors=None,
                 split_kv=False,
             )
-            assert decode._get_compiled_decode.cache_info().misses == misses
+            assert decode.get_compiled_decode.cache_info().misses == misses
             torch.testing.assert_close(output[row_ids], expected, atol=4e-3, rtol=1e-2)
     for lengths in ((7,), (128,), (1024,), (5, 3), (511, 513), (8,) + (1,) * 120):
         q, selected, metadata = case(lengths)
         eager = forward(q, selected, metadata)
-        assert decode._get_compiled_decode.cache_info().misses == misses
+        assert decode.get_compiled_decode.cache_info().misses == misses
         row_ids = [0, q.shape[0] - 1]
         torch.testing.assert_close(
             eager[row_ids],
@@ -520,7 +520,7 @@ def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
         graph.replay()
         expected = _reference(q[row_ids], k, v, selected[row_ids], 1 / 16)
         torch.testing.assert_close(captured[row_ids], expected, atol=4e-3, rtol=1e-2)
-        assert decode._get_compiled_decode.cache_info().misses == misses
+        assert decode.get_compiled_decode.cache_info().misses == misses
 
 
 def test_prims_qsa_kernel_warmup_does_not_enable_extra_compilation(device):
@@ -556,15 +556,15 @@ def test_prims_qsa_kernel_warmup_does_not_enable_extra_compilation(device):
             sparse_metadata=metadata,
         )
 
-    decode._get_compiled_decode.cache_clear()
+    decode.get_compiled_decode.cache_clear()
     with autotune(tune_mode=False, tuning_buckets=None, round_up=None):
         with kernel_warmup(enabled=False):
             forward()
-        misses = decode._get_compiled_decode.cache_info().misses
+        misses = decode.get_compiled_decode.cache_info().misses
         assert misses > 0
         with kernel_warmup(enabled=True):
             actual = forward()
-    assert decode._get_compiled_decode.cache_info().misses == misses
+    assert decode.get_compiled_decode.cache_info().misses == misses
     torch.testing.assert_close(
         actual, _reference(q, k, v, slots, 1 / 16), atol=4e-3, rtol=1e-2
     )

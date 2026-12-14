@@ -390,7 +390,7 @@ def test_token_limit_retains_kda_working_set(limit, kvp_size):
 
 @pytest.mark.parametrize("capacity", [4, 8, 24])
 def test_kda_history_capacity_sizes_each_execution_slot(capacity):
-    """--kda-history-capacity sets the records an execution slot keeps per
+    """--linear-attn-history-capacity sets the records an execution slot keeps per
     layer; resident requests beyond max_bs keep none."""
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
         kda_execution_slot_bytes,
