@@ -912,7 +912,10 @@ class ModelExecutor:
 
         self.tree_spec: TreeSpec | None = None
         if config.spec_draft_tree:
-            self._init_tree_spec(max_bs)
+            # The tree state, verify inputs and the drafter's policy persist
+            # across memory saver releases, as the runtime states do.
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self._init_tree_spec(max_bs)
 
         self.grammar_runtime = create_grammar_runtime(
             grammar_backend=config.grammar_backend,
