@@ -1087,8 +1087,10 @@ no persistent activation tensors are cached per layer by this adapter.
 
 With attention DP and TP, decode graphs start the shared-expert reduce-scatter
 after EP combine and overlap it with routed normalization and up projection.
-Decode warmup prepares both the standalone projection and the fused projection
-with residual addition used by eager forwards.
+Startup warmup prepares both the standalone projection and the fused projection
+with residual addition used by eager forwards. Graphs whose stream-fork
+branches stay on the capturing stream (HIP) cannot overlap the reduction, so
+they keep the fused projection.
 
 ## Kimi-K3 MXFP4 MegaMoE (`flashinfer_cutedsl.py`)
 
@@ -1106,8 +1108,12 @@ share one set of workspaces (`thirdparty/flashinfer/kimi_mega_moe.py`).
 A workspace's token capacity is a compile-time parameter; the live row count
 is not. Both MegaMoE runners use the runtime's startup tuning capacity.
 `MoELayer.input_buffers` prepares shared storage in the CPU-backed workspace
-region during warmup. MXFP4 compiles power-of-two capacities from 128 to that
+region during warmup. MXFP4 compiles power-of-two capacities from 64 to that
 bound over shared storage, with fixed region and counter offsets across variants.
+The 64- and 128-token buckets signal each input as soon as it is ready.
+They use 64-row expert tiles when the average number of routes per expert
+at capacity (`capacity * top_k * ep_size / num_experts`) is at most 32.
+Larger buckets keep FlashInfer's default tactics.
 Each variant is warmed before capture. The router writes IDs and scores directly
 into the selected capacity's buffers, and the quantizer writes MXFP8 values
 and scales there. Only unused route rows need masking; there is no routing-copy
@@ -1443,12 +1449,10 @@ input, and an output gate on MLA; `attention_supports()` in
    (`split_tactic`): 64-row weight tiles, one token tile, the deepest K split
    in {4, 2, 1} whose grid fits the SMs (2 for every K3 shard on 212 SMs,
    about 200 CTAs for KDA) and the deepest pipeline.
-   A Kimi-K3.1 DSA layer's projection also carries its indexer's `wk` and
-   `weights_proj` rows, which read the same attention input:
-   `[q_a | kv_a | gate | wk | weights_proj]`, 3808 rows per rank. The model
-   packs that weight once when it binds the chain (`pack_decode_projection`);
-   the parameters become views of its rows, so no weight is duplicated and
-   every other path reads the same values.
+   Kimi-K3.1 DSA layers reuse the BF16 input projection shared by prefill
+   and decode. At TP8, `pack_input_projection` returns 3,808 rows per rank
+   in `[q_a | kv_a | gate | wk | weights_proj]` order. The parameters are
+   views of the packed weight, so in-place reloads update it directly.
 3. Run the attention core as usual, through the attention's `o_proj_input`
    (Kimi-K3.1's DSA layers select their indexer's top-k there, as in their
    `forward`, with the index keys and head weights read from the packed
