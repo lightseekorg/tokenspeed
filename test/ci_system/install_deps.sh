@@ -4,7 +4,7 @@ set -e
 # ============================================================
 # Platform dispatcher
 #
-# AMD/ROCm runners (e.g. amd-mi35x-* and amd-mi355-*) share the same
+# AMD/ROCm runners (e.g. amd-mi350-* and amd-mi355-*) share the same
 # install entry point in CI yaml configs, but need a different toolchain.
 # Hand off to the ROCm-specific script when running on an AMD runner.
 # ============================================================
