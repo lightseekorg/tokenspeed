@@ -232,3 +232,17 @@ def test_hy4_flash_3d_mrope_positions_image_and_text():
     assert positions[0, -1].item() == positions[1, -1].item() == positions[2, -1].item()
     assert positions[0, -1].item() - positions[0, -2].item() == 1
     assert delta is not None
+
+    # Fallback scan without explicit offsets handles image_newline_token_id identically.
+    mm_item_no_offsets = MultimodalDataItem(
+        modality=Modality.IMAGE,
+        offsets=None,
+        feature=torch.zeros((16, 1)),
+        model_specific_data={"image_grid_thw": [[1, 4, 4]]},
+    )
+    fallback_positions, fallback_delta = compute_mrope_positions(
+        cfg, input_ids, [mm_item_no_offsets]
+    )
+    assert fallback_positions is not None
+    assert torch.equal(fallback_positions, positions)
+    assert torch.equal(fallback_delta, delta)

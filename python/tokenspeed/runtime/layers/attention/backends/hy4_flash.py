@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
 import torch
@@ -54,8 +55,15 @@ class Hy4FlashCacheGroupRouter(CacheGroupRouter):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._hy4_shared_topk_layers: frozenset[int] = frozenset()
         self._hy4_shared_topk_slots: dict[int, torch.Tensor] = {}
         self._hy4_shared_prefill_topk_slots: dict[int, torch.Tensor] = {}
+
+    def enable_shared_topk_for_layers(self, layer_ids: Iterable[int]) -> None:
+        """Enable top-k slot sharing for the given target DSA layer ids."""
+        self._hy4_shared_topk_layers = frozenset(
+            int(layer_id) for layer_id in layer_ids
+        )
 
     def leaf_for(self, layer) -> Hy4FlashDSABackend | Hy4FlashSWABackend:
         """Return the paged leaf serving ``layer``'s bound cache group."""
@@ -87,7 +95,10 @@ class Hy4FlashCacheGroupRouter(CacheGroupRouter):
 
     def record_shared_topk_slots(self, layer_id: int, slots: torch.Tensor) -> None:
         """Record the latest decode global KV slots selected by DSA layer ``layer_id``."""
-        self._hy4_shared_topk_slots[int(layer_id)] = slots
+        layer_idx = int(layer_id)
+        if layer_idx not in self._hy4_shared_topk_layers:
+            return
+        self._hy4_shared_topk_slots[layer_idx] = slots
 
     def get_shared_topk_slots(self, layer_id: int) -> torch.Tensor | None:
         """Return the most recently recorded decode global KV slots for ``layer_id``."""
@@ -97,11 +108,18 @@ class Hy4FlashCacheGroupRouter(CacheGroupRouter):
         self, layer_id: int, slots: torch.Tensor
     ) -> None:
         """Record the latest prefill global KV slots selected by DSA layer ``layer_id``."""
-        self._hy4_shared_prefill_topk_slots[int(layer_id)] = slots
+        layer_idx = int(layer_id)
+        if layer_idx not in self._hy4_shared_topk_layers:
+            return
+        self._hy4_shared_prefill_topk_slots[layer_idx] = slots
 
     def get_shared_prefill_topk_slots(self, layer_id: int) -> torch.Tensor | None:
         """Return the most recently recorded prefill global KV slots for ``layer_id``."""
         return self._hy4_shared_prefill_topk_slots.get(int(layer_id))
+
+    def clear_shared_prefill_topk_slots(self) -> None:
+        """Drop transient per-step prefill top-k slot tensors."""
+        self._hy4_shared_prefill_topk_slots.clear()
 
     def clear_shared_topk_slots(self) -> None:
         self._hy4_shared_topk_slots.clear()
@@ -112,6 +130,25 @@ class Hy4FlashCacheGroupRouter(CacheGroupRouter):
 
     def clear_shared_prefill_topk_slots_for_layer(self, layer_id: int) -> None:
         self._hy4_shared_prefill_topk_slots.pop(int(layer_id), None)
+
+    def init_forward_metadata(self, *args, **kwargs) -> None:
+        self.clear_shared_prefill_topk_slots()
+        super().init_forward_metadata(*args, **kwargs)
+
+    def refresh_decode_metadata(self, *args, **kwargs) -> None:
+        self.clear_shared_prefill_topk_slots()
+        super().refresh_decode_metadata(*args, **kwargs)
+
+    def init_forward_metadata_capture_cuda_graph(self, *args, **kwargs) -> None:
+        self.clear_shared_prefill_topk_slots()
+        super().init_forward_metadata_capture_cuda_graph(*args, **kwargs)
+
+    def prepare_kv_release(self) -> None:
+        # Prefill top-k slots are transient ordinary-allocator tensors; decode
+        # slots are views into persistent memory-saver workspaces needed across
+        # CUDA-graph replay after resume.
+        self.clear_shared_prefill_topk_slots()
+        super().prepare_kv_release()
 
 
 class Hy4FlashDSABackend(DSABackend):

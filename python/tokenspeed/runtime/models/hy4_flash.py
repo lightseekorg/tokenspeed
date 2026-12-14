@@ -592,7 +592,9 @@ class HYV4FlashCompressedIndexer(nn.Module):
             gather_cols = torch.remainder(
                 group_base.unsqueeze(1) + group_offsets.unsqueeze(0), tail_width
             )
-            grouped = tail_token_keys[safe_req_slots.unsqueeze(1), gather_cols]  # [R, 4, D]
+            grouped = tail_token_keys[
+                safe_req_slots.unsqueeze(1), gather_cols
+            ]  # [R, 4, D]
             pooled = self.pool_groups(grouped)
             # Read slot 0's 3D coordinates from the ring entry matching group_base
             # so rejected speculative candidates cannot clobber open groups.
@@ -1614,10 +1616,7 @@ class HYV4FlashLatentMoE(nn.Module):
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=local_tokens,
         )
-        if (
-            self.mapping.moe.tp_ep_size > 1
-            and not self.experts.supports_all_to_all_ep
-        ):
+        if self.mapping.moe.tp_ep_size > 1 and not self.experts.supports_all_to_all_ep:
             routed_latent = all_reduce(
                 routed_latent, group=self.mapping.moe.tp_ep_group
             )
