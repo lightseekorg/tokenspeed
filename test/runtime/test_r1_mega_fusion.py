@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -191,6 +192,21 @@ def test_router_mega_draft_step_descriptor_and_can_run_mega_without_capture_gate
             self.block_decode_expansion = 1
             self.spec_num_tokens = 8
             self.max_context_len = 4096
+
+        def init_forward_metadata(self, *args, **kwargs):
+            pass
+
+        def refresh_decode_metadata(self, *args, **kwargs):
+            pass
+
+        def forward_decode(self, *args, **kwargs):
+            pass
+
+        def forward_extend(self, *args, **kwargs):
+            pass
+
+        def _init_prefill_metadata(self, *args, **kwargs):
+            pass
 
     leaf = _Leaf()
     router = object.__new__(CacheGroupRouter)
@@ -382,14 +398,21 @@ def test_dflash_shared_dp_head_fused_publish_with_unequal_total(monkeypatch):
     drafter._shares_dp_head = True
     drafter.draft_sampler = None
     drafter._dist_argmax_state = None
+    drafter._head_max_bs = 5
     drafter.spec_num_tokens = 4
     drafter.hidden_size = 8
     drafter.device = SimpleNamespace(type="npu")
     drafter._published_in_draft = False
     drafter._publish_state_req_indices = None
-    drafter._packed_local_argmax_buf = None
-    drafter._packed_gathered_argmax_buf = None
+    drafter._packed_argmax_local_buf = None
+    drafter._packed_argmax_gather_buf = None
+    drafter._packed_argmax_cap = 0
     drafter._proposal_hidden_buf = None
+    drafter.draft_model_runner = SimpleNamespace(
+        memory_saver_adapter=SimpleNamespace(
+            named_region=lambda _name: nullcontext()
+        )
+    )
     drafter.runtime_states = SimpleNamespace(
         future_input_map=torch.zeros((16, 4), dtype=torch.int32),
         spec_candidates_ready=torch.zeros((16,), dtype=torch.bool),
