@@ -664,6 +664,11 @@ class MHAAttnBackend(PagedAttentionBackend):
         )
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
 
+    def root_verify_decode_supported(self) -> bool:
+        """``forward_decode`` decodes a one-row verify's root over
+        ``_tree_root_seq_lens``."""
+        return True
+
     def tree_support(self) -> TreeSupport:
         # The Triton cascade reads model-dtype K/V; the one-pass tree decode
         # (gfx950 Gluon) also reads a unit-scale FP8 E4M3 cache.

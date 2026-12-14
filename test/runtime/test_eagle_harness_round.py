@@ -432,10 +432,17 @@ class _Rounds:
 
 
 def _rounds(
-    root: str, *, late: bool | None, forward_cycles: int, shape: _Shape
+    root: str,
+    *,
+    late: bool | None,
+    forward_cycles: int,
+    shape: _Shape,
+    root_verify: bool = True,
 ) -> _Rounds:
     """A drafter of ``shape`` as the executor builds and binds it, on cost
-    data at ``root``; ``late`` times its policy's launches (None: as served)."""
+    data at ``root``; ``late`` times its policy's launches (None: as served).
+    ``root_verify``: whether the target's attention verifies a root alone
+    (``TreeSpec.root_verify_supported``)."""
     nodes = shape.nodes
     states = RuntimeStates(
         req_pool_size=POOL,
@@ -473,13 +480,13 @@ def _rounds(
         vocab_size=VOCAB,
         harness=harness,
     )
-    drafter.bind_tree(
-        TreeSpec(
-            TreeSpecConfig(topk=shape.k, num_steps=shape.steps, num_nodes=nodes),
-            max_bs=MAX_BS,
-            device=drafter.device,
-        )
+    tree_spec = TreeSpec(
+        TreeSpecConfig(topk=shape.k, num_steps=shape.steps, num_nodes=nodes),
+        max_bs=MAX_BS,
+        device=drafter.device,
     )
+    tree_spec.root_verify_supported = root_verify
+    drafter.bind_tree(tree_spec)
     if late is not None:
         drafter.policy = _TimedPolicy(
             load_cost_data(os.path.join(root, "cost")),
@@ -822,7 +829,8 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
     only, so the round after it is W=0 too, whatever its batch. The
     one-request rounds after them draft the trees of a drafter that never ran
     the W=0 rounds: the drafting state resumes as if they had not
-    happened."""
+    happened. Eager rounds (no round graphs: an eager forward verifies the
+    full window) are never W=0: they all draft as without the table."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
     )
@@ -855,12 +863,19 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
     batches = [1, 3, 1, 1, 2, 8, 1, 1, 5, 1, 1]
     for i, bs in enumerate(batches):
         # From two requests, or after a K/V-only verify (one row, from two).
-        skip = bs >= 2 or (i > 0 and batches[i - 1] >= 2)
+        skip = graphs and (bs >= 2 or (i > 0 and batches[i - 1] >= 2))
         forwards = runner.forwards
         slots = random.Random(100 + i).sample(range(POOL), bs)
         rounds.draft(bs, random.Random(i), slots)
         rounds.finish_round(bs)
         drafter.complete_round()
+        if not graphs:
+            assert not drafter._skip_inputs
+            reference.draft(bs, random.Random(i), slots)
+            reference.finish_round(bs)
+            reference.drafter.complete_round()
+            assert torch.equal(rounds.verify_tree(slots), reference.verify_tree(slots))
+            continue
         rows = drafter.prepare_decode_graph_token_layout(
             rounds.decode_ctx(bs), actual_bs=bs, padded_bs=bs
         )
@@ -885,7 +900,9 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
             w for w in (8, 16, NODES) if w >= int(drafter.policy.verify_num.item())
         )
         assert max(_depths(tree[0, NODES:])) > 0
-    assert policy_rounds == [1, 1, 1, 1] and len(waits) == 4
+    assert policy_rounds == ([1, 1, 1, 1] if graphs else batches)
+    if graphs:
+        assert len(waits) == 4
     assert drafter.policy._rounds == reference.drafter.policy._rounds
     assert torch.equal(drafter.policy._hist, reference.drafter.policy._hist)
 
@@ -917,6 +934,17 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
         above = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
     assert above.drafter._w0_from == 0 and not above.drafter.root_verify_decodes
     assert 1 not in above.drafter.decode_graph_query_capacities(1)
+    # Nor on a target whose attention does not verify a root alone.
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"4": [0]}}'
+    ):
+        unsupported = _rounds(
+            str(tmp_path), late=True, forward_cycles=0, shape=_TREE, root_verify=False
+        )
+    assert unsupported.drafter._w0_from == 0
+    assert 1 not in unsupported.drafter.decode_graph_query_capacities(1)
+    # W=0 rounds run on graph replays alone.
+    rounds.capture((MAX_BS,))
     rng = random.Random(11)
     for prefill_bs, w0 in ((1, False), (2, True), (1, False)):
         slots = rng.sample(range(POOL), 2 + prefill_bs)
@@ -929,7 +957,8 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
         rounds.draft(prefill_bs, rng, prefill)
         drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * prefill_bs)
         drafter.finish_round(
-            replace(rounds.decode_ctx(prefill_bs), num_extends=prefill_bs), None
+            replace(rounds.decode_ctx(prefill_bs), num_extends=prefill_bs),
+            rounds.graph_bs(prefill_bs),
         )
         drafter.complete_round()
         assert drafter._skip_inputs == w0
@@ -1010,6 +1039,8 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, monkeypatch) -> None:
         rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
     drafter, buffers = rounds.drafter, rounds.buffers
     assert drafter._w0_from == 2
+    # W=0 rounds run on graph replays alone.
+    rounds.capture((MAX_BS,))
     assert drafter._skip_round(2, 1023) and not drafter._skip_round(2, 1024)
     assert not drafter._skip_round(1, 0)
     calls = []

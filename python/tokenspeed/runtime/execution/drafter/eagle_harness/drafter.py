@@ -637,6 +637,14 @@ class EagleHarness(Eagle4):
                 "narrower verify graphs; running without them"
             )
             return 0
+        if not self.tree_spec.root_verify_supported:
+            logger.warning(
+                "EAGLE-Harness W=0 rounds verify each request's root alone, which "
+                "this target's attention backend does not decode over the "
+                "committed prefix alone (--attention-backend mha does); running "
+                "without them"
+            )
+            return 0
         logger.info("EAGLE-Harness W=0 rounds from %d requests", w0_from)
         self._w0_table = table
         return w0_from
@@ -917,7 +925,11 @@ class EagleHarness(Eagle4):
             if joined > bs:
                 # The joined requests' mean, the rest at the decode batch's.
                 ctx_len = (bs * ctx_len + (joined - bs) * self._decode_ctx) // joined
-            skip = kv_only or self._skip_round(joined, ctx_len)
+            # An eager forward (no graph) verifies the full window whatever
+            # its tree: a W=0 round there would only drop its drafts.
+            skip = kv_only or (
+                graph_bs is not None and self._skip_round(joined, ctx_len)
+            )
             if self._accept_stats is not None:
                 if graph_bs is None:
                     # The forward ran eagerly: it verified the full window

@@ -115,6 +115,9 @@ class TreeSpec:
         self.mask_buf = self.chain_mask.repeat(max_bs)
         # The verify leaves' view of these buffers (TreeVerifyInputs), once bound.
         self.verify_inputs: TreeVerifyInputs | None = None
+        # Whether the target's attention verifies a request's root alone
+        # exactly (``root_verify_decode_supported``), once bound.
+        self.root_verify_supported = False
 
     @property
     def num_nodes(self) -> int:

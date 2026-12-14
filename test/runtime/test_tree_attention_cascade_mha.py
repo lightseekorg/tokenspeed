@@ -449,6 +449,8 @@ def test_a_narrower_tree_verify_matches_the_padded_window(rows, bs):
     nodes, dim = 32, 128
     seq_lens = [300 + 17 * i + nodes for i in range(bs)]
     backend = _backend(nodes, max_bs=8, is_draft=False, dim=dim)
+    # The capability EAGLE-Harness W=0 rounds require of the target.
+    assert backend.root_verify_decode_supported()
     table, q, bits, pool, _ = _problem(
         seq_lens, nodes, nodes, backend.max_num_pages, gen, dim
     )
