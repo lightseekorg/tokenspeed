@@ -21,6 +21,7 @@
 """Abstract base class for communication backends."""
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 import torch
@@ -33,6 +34,16 @@ if TYPE_CHECKING:
         ProjectionWorkspace,
     )
     from tokenspeed.runtime.execution.workspace import WorkspacePool
+
+
+@dataclass(frozen=True)
+class PeerScores:
+    """A region every rank of a group reads in place
+    (:meth:`CommBackend.owned_scores`): this rank's bytes and every rank's
+    region address (int64 ``[ranks]``), in rank order."""
+
+    local: torch.Tensor
+    peers: torch.Tensor
 
 
 class CommWork(Protocol):
@@ -108,16 +119,33 @@ class CommBackend(ABC):
         return False
 
     def prepare_small_exchange(
-        self, group: Group, cap_bytes: int, float_cap_bytes: int, timeout_ns: int
+        self,
+        group: Group,
+        cap_bytes: int,
+        float_cap_bytes: int,
+        score_cap_bytes: int,
+        timeout_ns: int,
     ) -> bool:
         """Collectively prepare a one-hop exchange for small payloads.
 
         It serves ``all_gather_single``, ``all_gather`` and equal-split
         ``all_to_all_single`` calls of up to ``cap_bytes`` per rank, and
         ``all_gather_float_words_single`` calls of up to ``float_cap_bytes``
-        (0 for none); False keeps the generic collectives.
+        (0 for none), and lends :meth:`owned_scores` regions of up to
+        ``score_cap_bytes`` (0 for none); False keeps the generic collectives.
         """
         return False
+
+    def owned_scores(self, nbytes: int, group: Group) -> PeerScores | None:
+        """A region of ``nbytes`` per rank that every rank of ``group`` reads
+        in place, or None where the backend lends none.
+
+        Returns this rank's region and every rank's region address. Peers read
+        it in place: between their reads and this rank's next write to it, the
+        group must pass a collective every rank enters after its reads. Only
+        sizes and the group decide, the same on every rank.
+        """
+        return None
 
     def reserve_pull_exchange(self, group: Group, max_bytes: int) -> None:
         """Reserve the memory :meth:`prepare_pull_exchange` takes for

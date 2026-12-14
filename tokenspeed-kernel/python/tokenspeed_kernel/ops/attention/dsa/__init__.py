@@ -1979,6 +1979,140 @@ def dsa_select_owned_candidates(
         )
 
 
+def _owned_topm_traits(*, ranks: int, topk: int, sent: int) -> dict:
+    """:func:`dsa_send_owned_topm` and :func:`dsa_select_owned_topm`'s
+    selection traits, which their leaves' ``problem_filter`` checks."""
+    return {"ranks": int(ranks), "topk": int(topk), "sent": int(sent)}
+
+
+def dsa_select_owned_topm_supported(
+    *,
+    ranks: int,
+    topk: int,
+    sent: int,
+    score_dtype: torch.dtype,
+    solution: str | None,
+) -> bool:
+    """Whether :func:`dsa_send_owned_topm` and :func:`dsa_select_owned_topm`
+    serve ``ranks`` ranks' top-``topk`` from each rank's best ``sent`` scores
+    in ``score_dtype``.
+
+    Host values only, so every rank of a KVP group decides alike before any
+    score is gathered. ``solution`` as for the launches.
+    """
+    signature = format_signature(scores=dense_tensor_format(score_dtype))
+    traits = _owned_topm_traits(ranks=ranks, topk=topk, sent=sent)
+    return _selects("dsa_send_owned_topm", signature, traits, solution) and _selects(
+        "dsa_select_owned_topm", signature, traits, solution
+    )
+
+
+def dsa_send_owned_topm(
+    scores: torch.Tensor,
+    *,
+    ranks: int,
+    out: torch.Tensor,
+    solution: str | None,
+) -> torch.Tensor:
+    """Each row's best ``out.shape[1]`` of this rank's candidate scores, the
+    part of them :func:`dsa_select_owned_topm` gathers from every rank.
+
+    Args:
+        scores: FP32 ``[rows, topk]`` this rank's ``dsa_index_candidates``
+            scores (invalid ones ``-inf``), rows contiguous.
+        ranks: Ranks of the KVP group the selection spans.
+        out: FP32 ``[rows, sent]``, rows contiguous: the row's largest live
+            scores in no particular order (at a tie at the cut, as many as
+            fit), ``-inf`` after; NaN and ``-inf`` scores are not live.
+        solution: None selects the best supported kernel; a name forces one.
+
+    Returns:
+        ``out``.
+    """
+    rows, topk = scores.shape
+    kernel = select_kernel(
+        "attention",
+        "dsa_send_owned_topm",
+        _attention_format_signature(scores=scores),
+        traits=_owned_topm_traits(ranks=ranks, topk=topk, sent=out.shape[1]),
+        solution=solution,
+    )
+    with kernel_scope(
+        "attention", "dsa_send_owned_topm", scores.dtype, kernel_name=kernel.name
+    ):
+        return kernel(scores, out=out)
+
+
+def dsa_select_owned_topm(
+    gathered: torch.Tensor,
+    peers: torch.Tensor,
+    positions: torch.Tensor,
+    local_page_table: torch.Tensor,
+    query_requests: torch.Tensor,
+    *,
+    rank: int,
+    topk: int,
+    page_size: int,
+    solution: str | None,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`dsa_select_owned_candidates`' result, bit for bit, from every
+    rank's best scores (:func:`dsa_send_owned_topm`) instead of all of them.
+
+    A rank whose best scores cannot vouch for the rest of its candidates (it
+    sent as many live ones as fit, all at or above the gathered union's k-th)
+    is read in full from its memory, so the selection stays exact.
+
+    Args:
+        gathered: FP32 ``[ranks, rows, sent]`` every rank's best scores in the
+            all-gather's rank-major layout, rows contiguous; the rank stride
+            may be wider.
+        peers: Int64 ``[ranks]`` device address of every rank's FP32
+            ``[rows, topk]`` candidate scores (rows ``topk`` scores apart),
+            this rank's own included, readable from this rank until the group
+            passes a collective every rank enters after this call.
+        positions: Int32 ``[rows, topk]`` logical positions of this rank's
+            candidates, rows contiguous.
+        local_page_table: Int32 ``[requests, pages]`` local pages of this
+            rank (``-1`` where not owned), rows contiguous.
+        query_requests: Int32 ``[rows]`` request of every row.
+        rank: This rank's index in ``gathered``.
+        topk: Entries selected per row over all ranks.
+        page_size: Tokens per page of ``local_page_table``.
+        solution: None selects the best supported kernel; a name forces one.
+        out: Contiguous int32 ``[rows, topk]`` output.
+        lens_out: Contiguous int32 ``[rows]`` output.
+
+    Returns:
+        ``(out, lens_out)`` as :func:`dsa_select_owned_candidates` returns them.
+    """
+    kernel = select_kernel(
+        "attention",
+        "dsa_select_owned_topm",
+        _attention_format_signature(scores=gathered),
+        traits=_owned_topm_traits(
+            ranks=gathered.shape[0], topk=topk, sent=gathered.shape[2]
+        ),
+        solution=solution,
+    )
+    with kernel_scope(
+        "attention", "dsa_select_owned_topm", gathered.dtype, kernel_name=kernel.name
+    ):
+        return kernel(
+            gathered,
+            peers,
+            positions,
+            local_page_table,
+            query_requests,
+            rank=rank,
+            topk=topk,
+            page_size=page_size,
+            out=out,
+            lens_out=lens_out,
+        )
+
+
 def _decode_candidate_traits(
     *,
     requests: int,

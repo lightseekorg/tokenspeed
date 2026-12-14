@@ -184,6 +184,7 @@ def _prepare_value_tail(heads: int):
         decode_rows=64,
         float_words=True,
         pull_bytes=0,
+        score_pull_bytes=0,
     )
     return (
         comm._VALUE_TAILS[group],

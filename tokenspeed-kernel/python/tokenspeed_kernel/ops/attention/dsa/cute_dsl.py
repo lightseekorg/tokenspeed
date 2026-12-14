@@ -1092,6 +1092,156 @@ if _fused_indexer is not None:
         )
 
 
+# Owned selection from every rank's best scores: the same share, fewer bytes gathered.
+
+if _fused_indexer is not None:
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_topm import (
+        cute_dsl_select_owned_topm,
+        cute_dsl_send_owned_topm,
+        owned_topm_supported,
+    )
+
+    _OWNED_TOPM_CAPABILITY = CapabilityRequirement(
+        min_arch_version=ArchVersion(10, 0),
+        max_arch_version=ArchVersion(10, 7),
+        vendors=frozenset({"nvidia"}),
+    )
+    _OWNED_TOPM_TRAITS = {
+        "problem_filter": frozenset(
+            {traits_problem_filter(owned_topm_supported, "ranks", "topk", "sent")}
+        ),
+    }
+
+    @register_kernel(
+        "attention",
+        "dsa_send_owned_topm",
+        name="cute_dsl_dsa_send_owned_topm",
+        solution="cute_dsl",
+        capability=_OWNED_TOPM_CAPABILITY,
+        signatures=frozenset(
+            {format_signature(scores=dense_tensor_format(torch.float32))}
+        ),
+        traits=_OWNED_TOPM_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_dsa_send_owned_topm(
+        scores: torch.Tensor, *, out: torch.Tensor
+    ) -> torch.Tensor:
+        """Run ``dsa_send_owned_topm`` in one launch, one CTA per row.
+
+        Args:
+            scores: FP32 ``[rows, topk]`` candidate scores, rows contiguous.
+            out: FP32 ``[rows, sent]`` output, rows contiguous.
+
+        Returns:
+            ``out``: each row's best live scores, ``-inf`` after.
+        """
+        if (
+            scores.dtype != torch.float32
+            or out.dtype != torch.float32
+            or scores.dim() != 2
+            or out.shape[0] != scores.shape[0]
+            or scores.stride(1) != 1
+            or out.stride(1) != 1
+            or scores.data_ptr() % 16
+            or out.data_ptr() % 16
+        ):
+            raise ValueError(
+                "the best-scores pass needs FP32 [rows, topk] scores and a "
+                f"[rows, sent] output with 16-byte aligned contiguous rows; got "
+                f"{tuple(scores.shape)} and {tuple(out.shape)}"
+            )
+        return cute_dsl_send_owned_topm(scores, out)
+
+    @register_kernel(
+        "attention",
+        "dsa_select_owned_topm",
+        name="cute_dsl_dsa_select_owned_topm",
+        solution="cute_dsl",
+        capability=_OWNED_TOPM_CAPABILITY,
+        signatures=frozenset(
+            {format_signature(scores=dense_tensor_format(torch.float32))}
+        ),
+        traits=_OWNED_TOPM_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_dsa_select_owned_topm(
+        gathered: torch.Tensor,
+        peers: torch.Tensor,
+        positions: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        *,
+        rank: int,
+        topk: int,
+        page_size: int,
+        out: torch.Tensor,
+        lens_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run ``dsa_select_owned_topm`` in one launch, one CTA per row.
+
+        Args:
+            gathered: FP32 ``[ranks, rows, sent]`` every rank's best scores,
+                rows contiguous; the rank stride may be wider.
+            peers: Int64 ``[ranks]`` addresses of every rank's FP32
+                ``[rows, topk]`` scores.
+            positions: Int32 ``[rows, topk]`` this rank's candidate positions.
+            local_page_table: Int32 ``[requests, pages]`` this rank's pages.
+            query_requests: Int32 ``[rows]`` request of every row.
+            rank: This rank's index in ``gathered``.
+            topk: Entries selected per row over all ranks.
+            page_size: Tokens per page of ``local_page_table``.
+            out: Contiguous int32 ``[rows, topk]`` output.
+            lens_out: Contiguous int32 ``[rows]`` output.
+
+        Returns:
+            ``(out, lens_out)``: this rank's kept candidates as local slots in
+            candidate order, ``-1`` after, and their count per row.
+        """
+        degree, rows, sent = gathered.shape
+        if gathered.dtype != torch.float32 or gathered.stride()[1:] != (sent, 1):
+            raise ValueError(
+                "the best-scores selection needs FP32 [ranks, rows, sent] "
+                f"scores with contiguous rows; got {tuple(gathered.shape)} "
+                f"strided {gathered.stride()}"
+            )
+        if not 0 <= rank < degree:
+            raise ValueError(f"rank {rank} is outside {degree} ranks")
+        if peers.dtype != torch.int64 or peers.shape != (degree,):
+            raise ValueError("every rank needs the int64 address of its scores")
+        if any(
+            value.dtype != torch.int32
+            for value in (positions, local_page_table, query_requests)
+        ):
+            raise TypeError(
+                "candidate positions, local pages, and requests must be int32"
+            )
+        if positions.shape != (rows, topk) or positions.stride(1) != 1:
+            raise ValueError(
+                "this rank's candidate positions need contiguous [rows, topk] rows"
+            )
+        if local_page_table.stride(1) != 1:
+            raise ValueError("local pages need contiguous rows")
+        if query_requests.shape != (rows,) or not query_requests.is_contiguous():
+            raise ValueError("every row needs its request")
+        if out.shape != (rows, topk) or not out.is_contiguous():
+            raise ValueError("owned slots need a contiguous [rows, topk] output")
+        if lens_out.shape != (rows,) or not lens_out.is_contiguous():
+            raise ValueError("owned counts need a contiguous [rows] output")
+        return cute_dsl_select_owned_topm(
+            gathered,
+            peers,
+            positions,
+            local_page_table,
+            query_requests,
+            rank=rank,
+            topk=topk,
+            page_size=page_size,
+            out=out,
+            lens_out=lens_out,
+        )
+
+
 # KVP decode candidates: a rank's local index candidates in two launches.
 
 if _fused_indexer is not None:

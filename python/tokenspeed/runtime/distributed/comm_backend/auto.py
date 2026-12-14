@@ -38,6 +38,7 @@ from tokenspeed.runtime.distributed.comm_backend.base import (
     CommBackend,
     CommWork,
     Group,
+    PeerScores,
 )
 from tokenspeed.runtime.distributed.comm_backend.iris import (
     IrisBackend,
@@ -866,7 +867,12 @@ class AutoBackend(CommBackend):
         )
 
     def prepare_small_exchange(
-        self, group: Group, cap_bytes: int, float_cap_bytes: int, timeout_ns: int
+        self,
+        group: Group,
+        cap_bytes: int,
+        float_cap_bytes: int,
+        score_cap_bytes: int,
+        timeout_ns: int,
     ) -> bool:
         # Pure data movement over symmetric memory; the NCCL-only switch keeps NCCL.
         if group in self._small_exchanges:
@@ -874,6 +880,7 @@ class AutoBackend(CommBackend):
             return (
                 state.cap_bytes >= cap_bytes
                 and state.float_cap_bytes >= float_cap_bytes
+                and state.score_cap_bytes >= score_cap_bytes
             )
         if len(group) < 2 or not current_platform().is_nvidia:
             return False
@@ -886,6 +893,7 @@ class AutoBackend(CommBackend):
             torch.device("cuda", torch.cuda.current_device()),
             cap_bytes=cap_bytes,
             float_cap_bytes=float_cap_bytes,
+            score_cap_bytes=score_cap_bytes,
             timeout_ns=timeout_ns,
             eligible=not self._force_deterministic_rsag(),
         )
@@ -893,6 +901,14 @@ class AutoBackend(CommBackend):
             return False
         self._small_exchanges[group] = state
         return True
+
+    def owned_scores(self, nbytes: int, group: Group) -> PeerScores | None:
+        state = self._small_exchanges.get(group)
+        region = None if state is None else state.scores(nbytes)
+        if region is None:
+            return None
+        local, peers = region
+        return PeerScores(local=local, peers=peers)
 
     def prepare_broadcast(self, group: Group, cap_bytes: int, timeout_ns: int) -> bool:
         # Pure data movement over symmetric memory; the NCCL-only switch keeps NCCL.
