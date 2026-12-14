@@ -567,7 +567,9 @@ def test_a_query_without_rows_returns_the_value_projections_output(
     extend = (1, 1, 1)
     # Three one-row requests leave a rank of the shard group without rows.
     rank = _plan(0, extend=extend).row_counts.index(0)
-    backend = _backend(rank, workspace_rows=11, index_k_format="fp8_scaled", qcp=sharded)
+    backend = _backend(
+        rank, workspace_rows=11, index_k_format="fp8_scaled", qcp=sharded
+    )
     if sharded:
         plan = _plan(rank, extend=extend)
         assert plan.local_rows == 0
