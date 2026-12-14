@@ -33,7 +33,7 @@
 #include "cache/prefix/prefix_hasher.h"
 #include "cache_test_access.h"
 
-using namespace tokenspeed;
+using namespace tokenspeed;  // NOLINT(google-build-using-namespace): a standalone benchmark binary
 namespace {
 std::int64_t CpuNs() {
     timespec now{};
