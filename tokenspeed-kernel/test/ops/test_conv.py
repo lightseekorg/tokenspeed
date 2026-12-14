@@ -1318,6 +1318,7 @@ def test_banked_conv_replay_addresses_past_int32(device):
         conv_state_indices=source,
         output_state_indices=destinations,
         parent_indices=None,
+        ready_history_row_step=None,
         replay_payload=(expected_payload, a, b),
     )
     # Reserve a large virtual allocation but touch only the two small payloads.
@@ -1340,6 +1341,7 @@ def test_banked_conv_replay_addresses_past_int32(device):
         conv_state_indices=source,
         output_state_indices=destinations,
         parent_indices=None,
+        ready_history_row_step=None,
         replay_payload=payload,
     )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

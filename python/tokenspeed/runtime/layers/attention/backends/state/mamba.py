@@ -1797,6 +1797,7 @@ class MambaAttnBackend(AttentionBackend):
             conv_state_indices=read_indices,
             output_state_indices=state_out_blocks.view(-1, 1),
             parent_indices=None,
+            ready_history_row_step=None,
         )
 
         query, key, value = torch.split(

@@ -863,7 +863,7 @@ def causal_conv1d_update(
     validate_data=False,
     *,
     parent_indices: torch.Tensor | None,
-    ready_history_row_step: int | None = None,
+    ready_history_row_step: int | None,
     out: torch.Tensor | None = None,
     replay_payload: (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor] | BankedConvReplayPayload | None
