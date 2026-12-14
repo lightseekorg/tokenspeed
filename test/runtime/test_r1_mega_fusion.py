@@ -189,7 +189,7 @@ def test_router_mega_draft_step_descriptor_and_can_run_mega_without_capture_gate
         def __init__(self):
             self.forward_decode_metadata = object()
             self.seq_lens_buf = torch.zeros((4,), dtype=torch.int64)
-            self.block_decode_expansion = 1
+            self.draft_block_decode = False
             self.spec_num_tokens = 8
             self.max_context_len = 4096
 
