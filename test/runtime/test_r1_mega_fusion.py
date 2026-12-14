@@ -211,7 +211,7 @@ def test_router_mega_draft_step_descriptor_and_can_run_mega_without_capture_gate
     leaf = _Leaf()
     router = object.__new__(CacheGroupRouter)
     router.leaves = {"full": leaf}
-    router.stacks = SimpleNamespace(
+    router._stacks = SimpleNamespace(
         tables=torch.zeros((1, 4, 16), dtype=torch.int32),
         page_sizes=torch.tensor([128], dtype=torch.int32),
         decode_locs=torch.zeros((1, 32), dtype=torch.int64),
