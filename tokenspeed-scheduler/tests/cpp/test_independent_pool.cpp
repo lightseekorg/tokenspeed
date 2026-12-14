@@ -485,7 +485,7 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
             coordinator.GroupPrefixIndex(kHostGroup)
                 .Register(pool, host_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{"host_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(i + 1), /*logical_block_index=*/i,
+                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, /*logical_block_index=*/i,
                           CacheBoundaryKind::kChunk, nullptr, nullptr);
         }
     }
@@ -498,7 +498,7 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
             coordinator.GroupPrefixIndex(kIndexGroup)
                 .Register(pool, gpu_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kIndexGroup, .content_hash = ContentHash{"gpu_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(50000 + i), /*logical_block_index=*/i,
+                          /*access_epoch=*/50000 + static_cast<std::uint64_t>(i), /*logical_block_index=*/i,
                           CacheBoundaryKind::kChunk, nullptr, nullptr);
         }
     }
@@ -603,7 +603,7 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
             coordinator.GroupPrefixIndex(kHostGroup)
                 .Register(pool, host_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{"h_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(100 + i), i, CacheBoundaryKind::kChunk, nullptr,
+                          /*access_epoch=*/100 + static_cast<std::uint64_t>(i), i, CacheBoundaryKind::kChunk, nullptr,
                           nullptr);
         }
     }
@@ -733,7 +733,7 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
             coordinator.GroupPrefixIndex(kHostGroup)
                 .Register(pool, host_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{"jh_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(i + 1), i, CacheBoundaryKind::kChunk, nullptr,
+                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, i, CacheBoundaryKind::kChunk, nullptr,
                           nullptr);
         }
     }
@@ -745,7 +745,7 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
             coordinator.GroupPrefixIndex(kIndexGroup)
                 .Register(pool, gpu_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kIndexGroup, .content_hash = ContentHash{"jg_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(50000 + i), i, CacheBoundaryKind::kChunk, nullptr,
+                          /*access_epoch=*/50000 + static_cast<std::uint64_t>(i), i, CacheBoundaryKind::kChunk, nullptr,
                           nullptr);
         }
     }
@@ -945,7 +945,7 @@ TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingA
                 return planAdmissionWith<Planner>(
                     coordinator.Store(), coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
                     coordinator.Prober().ProbePrefix(probed), demands, computed, copy_in_point, /*shapes=*/{},
-                    /*claimed=*/{}, /*evicts_segments=*/false, nullptr);
+                    /*planned_claim_locations=*/{}, /*evicts_segments=*/false, nullptr);
             };
             const auto expect_same_plan = [&](std::optional<std::int32_t> copy_in_point) {
                 const auto shortcut = plan.template operator()<CountingIndependentPlanner>(copy_in_point);
@@ -1214,7 +1214,7 @@ TEST(IndependentPoolTest, PrefillWatermarkEnforcesL1MappedHostActiveRatioAndDedu
     const Scheduler::PlanOptions no_watermark{.allow_prefill = true, .apply_prefill_watermark = false};
 
     // First, publish a 6-block prefix so two live requests can share it.
-    const std::vector<std::int32_t> shared_prefix = MakeAlignedTokens(6, /*page_size=*/2, /*start=*/1);
+    const std::vector<std::int32_t> shared_prefix = MakeAlignedTokens(6, /*granularity=*/2, /*start=*/1);
     scheduler.SubmitRequests({RequestSpec{.request_id = "seed", .tokens = shared_prefix, .max_new_tokens = 1}});
     ASSERT_FALSE(FindForwardBatch(scheduler.NextExecutionPlan(no_watermark))->request_ids.empty());
     scheduler.Advance(ExecutionEvent{}
@@ -1238,7 +1238,7 @@ TEST(IndependentPoolTest, PrefillWatermarkEnforcesL1MappedHostActiveRatioAndDedu
 
     // Waiting request sees prefill gate OPEN at 0.80 active ratio.
     scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "waiter", .tokens = MakeAlignedTokens(1, /*page_size=*/2, /*start=*/9000)}});
+        {RequestSpec{.request_id = "waiter", .tokens = MakeAlignedTokens(1, /*granularity=*/2, /*start=*/9000)}});
     EXPECT_TRUE(scheduler.ProbePrefillGate().wants_prefill);
 
     // Advance a and b with decode steps that allocate 2 more distinct Host blocks -> 10/10 = 1.0 > 0.9 watermark,
@@ -1367,7 +1367,7 @@ TEST(IndependentPoolTest, NoProgressAbortDetailIncludesL1MappedHostPoolSummary) 
     ASSERT_EQ(pinned.size(), 4u);
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*page_size=*/2, /*start=*/1)}});
+        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*granularity=*/2, /*start=*/1)}});
     std::optional<SchedulerAbort> abort;
     for (std::int64_t round = 0; round < Scheduler::kNoProgressAbortPlans + 2; ++round) {
         const auto plan = scheduler.NextExecutionPlan(options);
@@ -1399,7 +1399,7 @@ TEST(IndependentPoolTest, EffectiveOccupancyReflectsL1MappedHostBottleneck) {
     // Admit one 14-token prompt (7 blocks of 2 tokens => 7/10 = 70% of L1 mapped host pool).
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*page_size=*/2, /*start=*/1)}});
+        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*granularity=*/2, /*start=*/1)}});
     const auto plan = scheduler.NextExecutionPlan(options);
     const auto* batch = FindForwardBatch(plan);
     ASSERT_NE(batch, nullptr);
@@ -1491,7 +1491,7 @@ TEST(IndependentPoolTest, EffectiveAvailableAndAdmissionCurveReflectL1MappedHost
     // Admit one 14-token prompt (7 prompt + 1 decode reserve = 8/10 pinned L1 blocks -> 20% available).
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*page_size=*/2, /*start=*/1)}});
+        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*granularity=*/2, /*start=*/1)}});
     ASSERT_NE(FindForwardBatch(scheduler.NextExecutionPlan(options)), nullptr);
     EXPECT_GT(scheduler.AvailableLcmBlocks(), 80);
     EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 20);
@@ -1513,7 +1513,7 @@ TEST(IndependentPoolTest, LoneRequestRecoverySkipsGpuCompactionOnL1MappedHostOnl
     ASSERT_EQ(pinned.size(), 4u);
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*page_size=*/2, /*start=*/1)}});
+        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*granularity=*/2, /*start=*/1)}});
     (void)scheduler.NextExecutionPlan(options);
     EXPECT_EQ(scheduler.GetHostCacheStats().lone_compactions, 0u);
 }
@@ -1542,6 +1542,41 @@ TEST(IndependentPoolTest, SegmentedLocationIndexForEachParentSliceHonorsFirstPar
 
     EXPECT_TRUE(index.ForEachParentSlice(kFirstParent, collect));
     EXPECT_EQ(visited, (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 303}, {41, 410}}));
+}
+
+TEST(IndependentPoolTest, SharedTiersKeepHostBoundaryPinsWithoutMappedHostCounts) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    BlockPool disk(2, {1});
+    BoundaryTree tree(BoundaryTree::Config{.prefix_granularity = 8,
+                                           .closed_blocks_per_page = 1,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = true,
+                                           .has_disk_tier = true,
+                                           .queue_dead_candidates = true},
+                      /*checkpoints=*/nullptr);
+    PrefixCacheIndex index(0);
+    index.TrackBoundaries(tree, device, &host, &disk, /*state=*/false, /*closed=*/true);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"page"}, .page_offset = 0};
+    for (BlockPool* pool : {&device, &host, &disk}) {
+        CacheBlockRef block = pool->AcquireBlock(0);
+        index.Register(*pool, block, key, /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
+                       /*newly_cached=*/nullptr, /*session=*/nullptr);
+        const auto* node = tree.Find(key.content_hash);
+        ASSERT_NE(node, nullptr);
+        EXPECT_THROW(index.NumTrackedPinnedEntries(*pool), std::runtime_error);
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
+        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
+
+        CacheBlockRef hit = index.Find(*pool, key);
+        ASSERT_TRUE(hit);
+        block.reset();
+        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
+        hit.reset();
+        EXPECT_EQ(node->PinnedHostEntries(), 0);
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
+    }
 }
 
 TEST(IndependentPoolTest, PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecycle) {

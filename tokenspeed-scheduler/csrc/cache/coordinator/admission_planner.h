@@ -1177,7 +1177,11 @@ protected:
                             continue;
                         }
                         maximum.Remove(group_id, entry.location);
-                        if (group_shortfall > 0 && --group_shortfall == 0) {
+                        if (group_shortfall <= 0) {
+                            continue;
+                        }
+                        --group_shortfall;
+                        if (group_shortfall == 0) {
                             --unsatisfied_l1_mapped_host;
                             return shared_shortfall == 0 && unsatisfied_l1_mapped_host == 0
                                        ? CacheEvictionCandidates::PreScanAction::kFit

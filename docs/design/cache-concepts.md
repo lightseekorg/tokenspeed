@@ -3688,7 +3688,10 @@ admission, eviction, prefill watermarking, and victim selection track each
 L1 mapped host pool alongside the GPU LCM pool without cross-pool candidate
 scanning, and reject unsupported GDS or Host L2 combinations explicitly.
 The group's prefix location index starts at its own parent, not at the first
-shared parent.
+shared parent. Only L1 mapped Host groups count pinned prefix entries
+incrementally so admission can read their reclaimable capacity without
+walking the index. Shared GPU and Disk groups skip this accounting. Host L2
+continues to track pins per boundary for eviction.
 The normal scheduler tables and PD transfer manifests carry the pages of
 each group, so the prefill and decode ranks may use different placements.
 Device history, hot rows and metadata fit the ordinary device budget.

@@ -55,6 +55,7 @@ class PrefixCacheIndex {
 private:
     struct CacheEntry;
     struct CacheEntries;
+    enum class PinTracking { kNone, kL1MappedHost, kHostBoundary };
     using CacheEntryList = std::pmr::list<CacheEntry>;
     using CacheEntryIterator = CacheEntryList::iterator;
     using ConstCacheEntryIterator = CacheEntryList::const_iterator;
@@ -396,6 +397,9 @@ public:
             _assert(cache_index.boundary_tree == nullptr && cache_index.entries.empty(),
                     "an index tier binds its boundary tree once, before anything is registered");
             cache_index.boundary_tree = &tree;
+            if (tier == CacheTier::kHost) {
+                cache_index.pin_tracking = PinTracking::kHostBoundary;
+            }
             cache_index.boundary_entry_kind = BoundaryTree::EntryKind{.tier = tier, .state = state, .closed = closed};
         };
         bind(device_pool, CacheTier::kDevice);
@@ -1018,7 +1022,7 @@ public:
         return static_cast<std::int32_t>(std::ranges::count_if(
             cache_index->entries, [](const CacheEntry& cache_entry) { return cache_entry.block_ref.use_count() > 1; }));
     }
-    // O(1): pins observed at the index's own hand-out points (Register, Find,
+    // L1 mapped Host groups only. O(1): pins observed at the index's own hand-out points (Register, Find,
     // AcquireMatched, AcquireCleaningSource, Relocate), cleared by the
     // block's unique-owner notification. For per-step capacity gauges.
     std::int32_t NumTrackedPinnedEntries(const BlockPool& pool) const {
@@ -1026,6 +1030,8 @@ public:
         if (cache_index == nullptr) {
             return 0;
         }
+        _assert(cache_index->pin_tracking == PinTracking::kL1MappedHost,
+                "only L1 mapped host groups track pinned entry counts");
 #ifndef NDEBUG
         _assert(cache_index->pinned_entries == NumPinnedEntries(pool),
                 "tracked pinned entry count drifted from the tier's owners");
@@ -1455,7 +1461,7 @@ private:
         CacheEntry* common_peer{nullptr};
         CacheEntry* disk_peer{nullptr};
         SessionCacheOwner session;
-        // Non-null while this entry is counted in pin_owner->pinned_entries.
+        // Non-null while the one-shot pin observer is armed for this entry.
         CacheEntries* pin_owner{nullptr};
         // Declared after `boundary` and `block_ref` so destruction disconnects
         // before either is torn down.
@@ -1492,6 +1498,7 @@ private:
         OrderIndex common_order;
         OrderIndex disk_common_order;
         CacheEntryList entries{&entry_memory};
+        PinTracking pin_tracking{PinTracking::kNone};
         std::int32_t pinned_entries{0};
         // Both lookups answer entries.end() for an absent entry.
         FlatPointerIndex<CacheEntryIterator, CacheKey, EntryKey, CacheKeyHash> by_key{entries.end()};
@@ -1562,26 +1569,30 @@ private:
 
     static void clearPinned(void* context) noexcept {
         auto& entry = *static_cast<CacheEntry*>(context);
-        if (entry.pin_owner != nullptr) {
-            FatalCheck(entry.pin_owner->pinned_entries > 0, "pinned entry count underflowed");
-            --entry.pin_owner->pinned_entries;
-            entry.pin_owner = nullptr;
+        CacheEntries* owner = std::exchange(entry.pin_owner, nullptr);
+        if (owner == nullptr) {
+            return;
         }
-        entry.boundary.SetHostPinned(false);
+        if (owner->pin_tracking == PinTracking::kL1MappedHost) {
+            FatalCheck(owner->pinned_entries > 0, "pinned entry count underflowed");
+            --owner->pinned_entries;
+        } else {
+            entry.boundary.SetHostPinned(false);
+        }
     }
 
     static void notePinned(CacheEntries& cache_index, CacheEntry& entry) noexcept {
-        if (entry.block_ref.unique()) {
+        // Shared Device and Disk entries need no pin observer on publish or hit.
+        if (cache_index.pin_tracking == PinTracking::kNone || entry.pin_owner != nullptr) {
             return;
         }
-        if (entry.pin_owner == nullptr) {
-            entry.pin_owner = &cache_index;
+        if (cache_index.pin_tracking == PinTracking::kL1MappedHost) {
             ++cache_index.pinned_entries;
-        }
-        if (cache_index.boundary_tree != nullptr && cache_index.boundary_entry_kind.tier == CacheTier::kHost &&
-            entry.boundary) {
+        } else {
             entry.boundary.SetHostPinned(true);
         }
+        entry.pin_owner = &cache_index;
+        // Observe calls back immediately if the index is already the sole owner.
         entry.pin_observer.Observe(entry.block_ref, clearPinned, &entry);
     }
 
@@ -1739,10 +1750,12 @@ private:
             return *cache_index;
         }
         const BlockPool::LocationParentRange parents = pool.LocationParents(group_id_);
-        return *cache_entries_by_pool_
-                    .emplace_back(&pool, std::make_unique<CacheEntries>(pool.LocationSlotCount(group_id_),
-                                                                        parents.count, parents.first))
-                    .second;
+        auto entries = std::make_unique<CacheEntries>(pool.LocationSlotCount(group_id_), parents.count, parents.first);
+        // Mapped Host history belongs to the Device tier, independently of Host L2.
+        if (pool.IsL1MappedHostGroup(group_id_)) {
+            entries->pin_tracking = PinTracking::kL1MappedHost;
+        }
+        return *cache_entries_by_pool_.emplace_back(&pool, std::move(entries)).second;
     }
     CacheEntries* findCacheEntries(const BlockPool& pool) {
         return const_cast<CacheEntries*>(std::as_const(*this).findCacheEntries(pool));
