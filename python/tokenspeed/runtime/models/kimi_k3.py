@@ -440,12 +440,14 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         *,
         qkv_parallel: DenseLayerMapping | None,
         output_parallel: DenseLayerMapping | None,
+        indexer_output_size: int = 0,
         **kwargs,
     ) -> None:
         # The parent factories construct the final modules once, without a
         # transient replicated weight allocation for every sharded layer.
         self.qkv_parallel = qkv_parallel
         self.output_parallel = output_parallel
+        self._indexer_output_size = indexer_output_size
         self.use_output_gate = config.mla_use_output_gate
         # Fused gated-layout row widths; _make_qkv_a_projection (invoked from
         # super().__init__) fills them only for the gated layout.
@@ -516,6 +518,9 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
                 projection = KimiMLAColumnProj(
                     hidden=self.hidden_size,
                     rows=self._qkv_a_width + self._gate_width,
+                    indexer_output_size=(
+                        0 if self._fused_qkv_a_fp8_layout else self._indexer_output_size
+                    ),
                     parallel=self.qkv_parallel,
                     block_fp8=self._fused_qkv_a_fp8_layout,
                     prefix=fused_prefix,
@@ -950,18 +955,12 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         projection = self.fused_qkv_a_proj_with_mqa.weight
         return (projection, self.q_b_proj.weight, *absorbed, self.o_proj.weight)
 
-    def decode_projection_parts(self) -> tuple[torch.Tensor, ...]:
-        """The weights stacked row-wise into the decode chain's input projection.
-
-        In output order: the packed [q_a | kv_a | gate] projection alone.
-        """
+    def input_projection_parts(self) -> tuple[torch.Tensor, ...]:
+        """MLA loads [q_a | kv_a | gate] as a single weight."""
         return (self.fused_qkv_a_proj_with_mqa.weight,)
 
-    def pack_decode_projection(self) -> torch.Tensor:
-        """The decode chain's input projection weight.
-
-        It is the [q_a | kv_a | gate] projection as loaded.
-        """
+    def pack_input_projection(self) -> torch.Tensor:
+        """Return the already packed MLA input projection."""
         return self.fused_qkv_a_proj_with_mqa.weight
 
 
@@ -1282,7 +1281,7 @@ def _moe_tail_reads_layer(layer: "KimiLinearDecoderLayer") -> bool:
     kda = isinstance(attn, KimiLinearKDA)
     # An ungated MLA layer may have no fused projection to read.
     projection = (
-        () if kda or not attn.use_output_gate else attn.decode_projection_parts()
+        () if kda or not attn.use_output_gate else attn.input_projection_parts()
     )
     dense = (
         attn.o_proj.weight,
@@ -2149,18 +2148,12 @@ class KimiLinearKDA(nn.Module):
         """
         return (self.qkvgb_proj.weight, self.f_b_proj.weight, self.o_proj.weight)
 
-    def decode_projection_parts(self) -> tuple[torch.Tensor, ...]:
-        """The weights stacked row-wise into the decode chain's input projection.
-
-        In output order: the merged input projection alone.
-        """
+    def input_projection_parts(self) -> tuple[torch.Tensor, ...]:
+        """KDA loads its input projection as a single weight."""
         return (self.qkvgb_proj.weight,)
 
-    def pack_decode_projection(self) -> torch.Tensor:
-        """The decode chain's input projection weight.
-
-        It is the merged input projection as loaded.
-        """
+    def pack_input_projection(self) -> torch.Tensor:
+        """Return the already packed KDA input projection."""
         return self.qkvgb_proj.weight
 
     def _recurrent_core(
@@ -4368,10 +4361,8 @@ class _MoeTailBinding:
 
     Attributes:
         layer: The packed layer.
-        projection_weight: The packed attention input projection that
-            ``o_proj_input`` takes on an MLA layer
-            (``pack_decode_projection``); None on a KDA layer, whose merged
-            projection serves.
+        projection_weight: The weight returned by ``pack_input_projection``
+            for MLA. KDA uses its own merged projection and stores None here.
         next_layer: The next layer when the tail also writes its attention
             input, which it then reads instead of mixing; else None.
     """
@@ -6297,7 +6288,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 projection_weight=(
                     None
                     if isinstance(layer.self_attn, KimiLinearKDA)
-                    else layer.self_attn.pack_decode_projection()
+                    else layer.self_attn.pack_input_projection()
                 ),
                 next_layer=next_layer,
             )
@@ -6445,7 +6436,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
             # The chain owns the o-projection's reduction and gates MLA outputs.
             attn = layer.self_attn
             kda = isinstance(attn, KimiLinearKDA)
-            parts = attn.decode_projection_parts()
+            parts = attn.input_projection_parts()
             return (
                 attn.qkv_parallel is None
                 and attn.output_parallel is None
@@ -6465,7 +6456,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
         )
         # Packed before the MoE layers record the next attention's weights.
         projections = (
-            [layer.self_attn.pack_decode_projection() for layer in decoders]
+            [layer.self_attn.pack_input_projection() for layer in decoders]
             if serve_attention
             else []
         )
