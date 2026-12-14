@@ -227,14 +227,28 @@ multiplies by the window's decayed keys and queries while the base copy lands,
 and each value channel adds its records' U weighted by those rows' products.
 Requests without records skip all of it.
 
-On whole-head tiles (FP32 checkpoint, factored rows, windows of 4 to 8
-tokens), the fused window multiplies on tcgen05 tensor cores in TF32 instead:
-one MMA chain takes the base tile, copied into a swizzled K-major layout, times
-the records' decay-scaled M, and another the factored and history rows times
-M, both into TMEM. Key and query norms, coefficients, the records' share, and
-the solve stay FP32 on CUDA cores, so outputs, corrections, and committed
-states differ from the CUDA-core product by TF32 rounding of the checkpoint and
-M.
+For whole-head FP32 checkpoints with factored rows and windows of 4 to 8
+tokens, the fused window uses `tensor_product` when the factored and history
+rows fit in 32 lanes. Two TF32 tcgen05 MMA chains accumulate into TMEM: the
+small chain multiplies the factored and history rows by M, and the base chain
+multiplies the checkpoint by the records' decay-scaled M. Key and query norms,
+coefficients, the records' contribution and the solve stay FP32 on CUDA cores.
+TF32 rounding of the checkpoint and M can change outputs, corrections and
+committed states relative to the CUDA-core product.
+
+The fused window requires fewer than `2^31` checkpoint pages; larger pools
+use split producers.
+
+The two chains share two `[128, 32]` FP32 staging slots. Slot 0 holds the
+small rows first, then K tiles 1 and 3. Slot 1 streams K tiles 0 and 2.
+For a 16-byte aligned checkpoint base and page/head strides, `0 < pages < 2^31`
+and both outer strides below `2^38` FP32 elements, 4D 128B-swizzled TMA
+loads the four tiles with `evict_first`. Other supported layouts use four
+`cp.async` tiles in the same order. Once the small chain finishes, the history
+matrix D reuses the plain B buffer. To stay within 56 KiB of shared memory
+per CTA, the kernel stages Q and gate in `columns` when needed, before writing
+B. The low-concurrency grid bucket with a nonzero shared-memory floor retains
+`f_b` prefetching.
 
 On Blackwell (`sm_100` / `sm_103` / `sm_107`), whole-head (128-row) BF16 states with
 `window >= 4` and 16-byte aligned base addresses and page/head strides
@@ -245,7 +259,8 @@ accumulation in TMEM, preserving FP32 accuracy without relaxing tolerances)
 while `FusedVerifyWindow` streams `f_b` via 3D 64B-swizzled TMA into
 `tcgen05.mma` interleaved with QKV convolution and passes raw gate outputs in
 registers. Odd-stride 8-byte aligned BF16 states (`stride % 8 == 4`), smaller
-windows (`window < 4`), and FP32 states keep the existing staging path.
+windows (`window < 4`), and FP32 tiles outside `tensor_product` keep their
+previous staging paths.
 
 ## Output norm and prefill
 
