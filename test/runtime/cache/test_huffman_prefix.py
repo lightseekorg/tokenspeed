@@ -25,26 +25,22 @@ import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 import torch
 
 
-def _mixed_store():
-    import tokenspeed_scheduler as ts
+def _mixed_store(executor):
+    from tokenspeed_engine import scheduler as ts
 
     cfg = ts.SchedulerConfig()
     cfg.prefix_granularity = 32
     cfg.num_device_pages = 5
-    cfg.num_host_pages = 5
-    cfg.host_group_packing = [3, 1]
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
     cfg.disable_l2_cache = False
     cfg.disable_prefix_cache = False
-    cfg.num_snapshot_pages = 4
-    cfg.snapshot_group_packing = [2, 1]
+    cfg.num_snapshot_pages = executor.num_snapshot_pages
     cfg.max_retracted_requests = 1
-    cfg.max_scheduled_tokens = 64
+    cfg.max_scheduled_tokens = 160
     cfg.max_batch_size = 1
     cfg.max_resident_requests = 1
     cfg.cache_groups = [
@@ -62,13 +58,14 @@ def _mixed_store():
             attn_kind=ts.AttnKind.State,
         ),
     ]
-    cfg.set_host_tails(group=0, parts=2, capacity=4)
+    executor.huffman.configure_scheduler(cfg)
     cfg.debug_force_retraction_interval = 1
     cfg.debug_force_retraction_max_per_request = 1
     scheduler = ts.Scheduler(cfg)
+    executor.huffman.bind(scheduler.host_tails)
     request = ts.RequestSpec()
     request.request_id = "a"
-    request.tokens = list(range(63))
+    request.tokens = list(range(95))
     scheduler.submit_requests([request])
     for token in (123, 124):
         scheduler.next_execution_plan()
@@ -77,12 +74,11 @@ def _mixed_store():
         event.tokens = [token]
         _advance(scheduler, event)
     plan = scheduler.next_execution_plan()
-    [store] = [op for op in plan.cache if isinstance(op, ts.Cache.WriteBackOp)]
-    return scheduler, store
+    return scheduler, plan
 
 
 def _advance(scheduler, event):
-    import tokenspeed_scheduler as ts
+    from tokenspeed_engine import scheduler as ts
 
     batch = ts.ExecutionEvent()
     batch.add_event(event)
@@ -90,16 +86,25 @@ def _advance(scheduler, event):
 
 
 def _exercise():
-    import tokenspeed_scheduler as ts
-    from tokenspeed_kernel.ops.kvcache.host_transfer import BlockTransferBatch
+    from tokenspeed_engine import scheduler as ts
 
-    from tokenspeed.runtime.cache.host_storage import HostCacheStorage
+    from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.l2.huffman_pool import OnlineCalibration
-    from tokenspeed.runtime.cache.l2.huffman_prefix import HuffmanPrefix
+    from tokenspeed.runtime.cache.l2.huffman_prefix import HuffmanConfig
+    from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest
     from tokenspeed.runtime.cache.transfer.layout import (
         CacheField,
         CacheGroupLayout,
         CacheTransferLayout,
+    )
+    from tokenspeed.runtime.cache.transfer.ops import (
+        CacheTransfer,
+        PrefixLoadOp,
+        PrefixLoadTelemetry,
+    )
+    from tokenspeed.runtime.engine.scheduler_utils import cache_ops_from_plan
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
+        CacheRuntimeContract,
     )
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
@@ -107,37 +112,44 @@ def _exercise():
     )
 
     saver = TorchMemorySaverAdapter.create(True, device="cuda")
-    scheduler, store = _mixed_store()
-    groups, src, dst = store.group_ids[0], store.src_pages[0], store.dst_pages[0]
-
-    def by_group(pages):
-        return [
-            np.asarray(pages, dtype=np.int64)[np.asarray(groups) == i] for i in range(2)
-        ]
-
-    first = BlockTransferBatch.from_group_pairs(by_group(src), by_group(dst))
-    compressed, raw = first.device_groups[0]
-    assert len(first.host_groups[1]) > 0
-    source = torch.zeros((9, 4096), dtype=torch.uint8)
-    source[int(compressed)].fill_(8)
-    source[int(raw)] = torch.arange(256, dtype=torch.uint8).repeat(16)
-    state = torch.arange(5, dtype=torch.uint8)[:, None].repeat(1, 8192)
+    source = torch.zeros((9, 8192), dtype=torch.uint8)
+    state = torch.arange(5, dtype=torch.uint8)[:, None].repeat(1, 16384)
     with saver.named_region("cache_transfer"):
-        kv = source.cuda()
-        aux = state.cuda()
-    groups = (
-        CacheGroupLayout(
-            "kv",
-            2,
-            (
-                CacheField("a.k", 0, 0, 4096, 2048),
-                CacheField("a.v", 0, 2048, 4096, 2048),
+        arena = torch.cat((source.flatten(), state.flatten())).cuda()
+    kv = arena[: source.numel()].view_as(source)
+    aux = arena[source.numel() :].view_as(state)
+    target = CacheTransferLayout(
+        4,
+        (
+            CacheGroupLayout(
+                "kv",
+                2,
+                (
+                    CacheField("a.k", 0, 0, 8192, 2048),
+                    CacheField("a.v", 0, 2048, 8192, 2048),
+                ),
+            ),
+            CacheGroupLayout(
+                "aux", 1, (CacheField("a.state", 0, source.numel(), 16384, 16384),)
             ),
         ),
-        CacheGroupLayout("aux", 1, (CacheField("a.state", 1, 0, 8192, 8192),)),
+        (arena,),
+        (("a.k", "a.v", "a.state"), ()),
     )
-    layout = CacheTransferLayout(
-        4, groups, (kv.view(-1), aux.view(-1)), (("a.k", "a.v", "a.state"), ())
+    draft = CacheTransferLayout(
+        4,
+        (
+            CacheGroupLayout(
+                "kv",
+                2,
+                (
+                    CacheField("d.k", 0, 4096, 8192, 2048),
+                    CacheField("d.v", 0, 6144, 8192, 2048),
+                ),
+            ),
+        ),
+        (arena,),
+        (("d.k", "d.v"),),
     )
     specs = [
         CacheGroupSpec(
@@ -149,69 +161,133 @@ def _exercise():
         ),
         CacheGroupSpec("aux", "state", replayable=False),
     ]
-    storage = HostCacheStorage(
-        layout,
-        group_specs=specs,
-        num_host_lcm_blocks=5,
-        block_alignment=128,
-        align_host_buffer=False,
-        register_chunk_bytes=0,
-        register_serialize=False,
-        numa_node=None,
+    contract = CacheRuntimeContract(
+        32, 4, 128, tuple(specs), {"kv": 9, "aux": 5}, {"kv": 2, "aux": 1}
     )
-    storage.host_buffer.fill_(79)
-    prefix = HuffmanPrefix(
-        layout,
-        storage,
-        host_tails=scheduler.host_tails,
-        slot_bytes=1280,
-        alignment=128,
-        channels=64,
-        tokens_per_page=16,
-        calibration=OnlineCalibration(groups_per_kind=1, target_pages=2),
-        chunk_blocks=1,
-        layers_per_chunk=1,
-        memory_saver=saver,
-    )
-    assert storage.group_packing == (2, 1)
-    assert prefix.group_packing == (3, 1)
-    assert prefix.capacity.parents == 4
 
-    write, read = torch.cuda.Stream(), torch.cuda.Stream()
+    class Pool:
+        def __init__(self, layout):
+            self.layout = layout
+            self.arena = self
+            self.memory_saver_adapter = saver
+            self.runtime_contract = contract
+            self.tracker = None
+
+        def cache_transfer_layout(self):
+            return self.layout
+
+        def register_layerwise_load_tracker(self, tracker):
+            self.tracker = tracker
+
+    pool, draft_pool = Pool(target), Pool(draft)
+    executor = HostCacheExecutor(
+        pool,
+        draft_pool=draft_pool,
+        l2_tier=True,
+        host_ratio=1.25,
+        host_size_gb=0,
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
+        host_headroom_bytes=0,
+        snapshot_pool=RetractionPoolRequest(
+            host_gb=0,
+            ratio=0.75,
+            max_retracted_requests=1,
+            tail_lcm_blocks_per_request=1,
+        ),
+        slot_state_exporters=(),
+        io_backend="kernel",
+        block_alignment=1,
+        attn_tp_rank=0,
+        kvp_rank=0,
+        nprocs_per_node=1,
+        world_cpu_group=None,
+        cache_observation_capacity=32,
+        huffman_config=HuffmanConfig(
+            group_id="kv",
+            parts=2,
+            slot_bytes=2560,
+            alignment=128,
+            tail_count=4,
+            channels=64,
+            tokens_per_page=16,
+            calibration=OnlineCalibration(groups_per_kind=1, target_pages=2),
+            chunk_blocks=1,
+            layers_per_chunk=1,
+        ),
+    )
+    assert executor.num_host_pages == 5
+    assert executor.host_group_packing == (3, 1)
+    assert executor.snapshot_storage.group_packing == (2, 1)
+    scheduler, plan = _mixed_store(executor)
+    tails = scheduler.host_tails
+    [store] = [op for op in plan.cache if isinstance(op, ts.Cache.WriteBackOp)]
+    [snapshot] = [op for op in plan.cache if isinstance(op, ts.Cache.SnapshotOp)]
+    compressed, raw = store.src_pages[0]
+    source[compressed, :4096].fill_(8)
+    source[compressed, 4096:].fill_(17)
+    source[raw] = torch.arange(256, dtype=torch.uint8).repeat(32)
+    source[snapshot.src_pages[0][0]].fill_(42)
+    kv.copy_(source)
+    expected = {
+        (tier, group, host): (source, state)[group][dev]
+        for tier, op in enumerate((store, snapshot))
+        for group, dev, host in zip(
+            op.group_ids[0], op.src_pages[0], op.dst_pages[0], strict=True
+        )
+    }
     main = torch.cuda.current_stream()
 
-    def restore(rows):
-        kv.fill_(93)
-        aux.fill_(99)
-        read.wait_stream(main)
-        ready = [torch.cuda.Event() for _ in range(2)]
-        finish = prefix.load(rows, read, layer_ready=lambda i: ready[i].record())
-        main.wait_event(ready[-1])
-        for i, (arena, expected) in enumerate(((kv, source), (aux, state))):
-            for row in rows.device_groups[i]:
-                assert torch.equal(arena[row].cpu(), expected[row])
-        main.wait_event(finish)
+    def ops(plan):
+        return cache_ops_from_plan(plan, request_admission=lambda _: 1).device
 
-    write.wait_stream(main)
-    ticket = prefix.write_back(first, write)
-    with pytest.raises(RuntimeError, match="not ready"):
-        prefix.load(first, read, layer_ready=lambda _: None)
-    main.wait_event(ticket.finish)
-    kv.zero_()
-    aux.zero_()
-    ticket.finish.synchronize()
-    assert prefix.poll_write(ticket)
-    assert prefix.available_tails == 0
-    with pytest.raises(RuntimeError, match="not ready"):
-        prefix.load(first, read, layer_ready=lambda _: None)
-    done = ts.Cache.WriteBackDoneEvent()
-    [done.op_id] = store.op_ids
+    executor.submit_write_backs(ops(plan), prerequisite_stream=main, fence_stream=main)
+    # An admission can reuse the source bytes before either ACK arrives.
+    other = ts.RequestSpec()
+    other.request_id = "b"
+    other.tokens = list(range(2000, 2096))
+    scheduler.submit_requests([other])
+    assert not scheduler.next_execution_plan().cache
+    kv.fill_(93)
+    aux.fill_(99)
+    result = ts.ForwardEvent.ExtendResult()
+    result.request_id = "b"
+    result.tokens = [9876]
+    _advance(scheduler, result)
+    done = ts.ForwardEvent.Finish()
+    done.request_id = "b"
     _advance(scheduler, done)
-    assert prefix.available_tails == 2
-    with pytest.raises(RuntimeError, match="stale"):
-        prefix.poll_write(ticket)
-    restore(first)
-    for _ in range(2):
+    main.synchronize()
+    acks = executor.poll_results()
+    assert len(acks) == 2
+    assert tails.available == 0
+    with pytest.raises(RuntimeError, match="not ready"):
+        tails.read_ids(store.dst_pages[0])
+    for event in acks:
+        _advance(scheduler, event)
+    assert tails.available == 2
+    assert not executor.poll_results()
+
+    def load_prefix(op_id):
+        # Exercise ordinary prefix hits against the same image's pinned rows.
+        transfers = tuple(
+            CacheTransfer(0, h, i, "", 0) for i, h in enumerate(store.dst_pages[0], 1)
+        )
+        load = PrefixLoadOp(op_id, "hit", PrefixLoadTelemetry(2, 0, 1, 1), transfers)
+        kv.fill_(99)
+        executor.submit_load_backs([load], prerequisite_stream=main)
+        pool.tracker.wait_for_layer(0)
+        assert torch.equal(kv[1, :4096].cpu(), source[compressed, :4096])
+        draft_pool.tracker.wait_for_layer(0)
+        assert torch.equal(kv[1].cpu(), source[compressed])
+        assert torch.equal(kv[2].cpu(), source[raw])
+        pool.tracker.wait_for_all_layers()
+        executor.load_stream.synchronize()
+        [ack] = executor.poll_results()
+        assert isinstance(ack, ts.Cache.LoadBackDoneEvent) and ack.op_id == op_id
+
+    load_prefix(100)
+    for i in range(2):
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -227,8 +303,34 @@ def _exercise():
             )
         finally:
             saver.resume(tag="weights")
-        restore(first)
-    torch.cuda.synchronize()
+        load_prefix(101 + i)
+    restore_plan = scheduler.next_execution_plan()
+    [restore] = restore_plan.cache
+    assert set(restore.source_tiers[0]) == {0, 1}
+    kv.fill_(93)
+    executor.submit_load_backs(ops(restore_plan), prerequisite_stream=main)
+    assert not pool.tracker.consumer_indices and not draft_pool.tracker.consumer_indices
+    executor.load_stream.synchronize()
+    [ack] = executor.poll_results()
+    assert isinstance(ack, ts.Cache.RestoreDoneEvent)
+    for tier, group, host, dev in zip(
+        restore.source_tiers[0],
+        restore.group_ids[0],
+        restore.src_pages[0],
+        restore.dst_pages[0],
+        strict=True,
+    ):
+        assert torch.equal((kv, aux)[group][dev].cpu(), expected[tier, group, host])
+    _advance(scheduler, ack)
+    assert scheduler.retracted_size() == 0
+    done.request_id = "a"
+    _advance(scheduler, done)
+    assert scheduler.clear_cache() and tails.available == 4
+    events, _ = executor.poll_cache_observations()
+    hits = [row for row in events if row["kind"] == "prefix_load"]
+    assert len(hits) == 3
+    assert all(row["h2d_batch_timing"]["backend"] == "huffman" for row in hits)
+    executor.shutdown()
 
 
 @pytest.mark.skipif(

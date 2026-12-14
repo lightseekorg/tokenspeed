@@ -236,32 +236,51 @@ class HuffmanPool:
         self.enc.copy_(enc)
         self.lut.copy_(lut)
 
+    def _gather(self, blocks: torch.Tensor, buf: _Scratch) -> None:
+        huffman_fields(
+            buf.pages,
+            self.arena,
+            self.fields,
+            blocks,
+            first_layer=0,
+            layer_count=len(self.consumers),
+            gather=True,
+        )
+
+    def _store(self, blocks: torch.Tensor, ids: torch.Tensor, buf: _Scratch) -> None:
+        huffman_encode(buf.pages, self.groups, self.enc, buf.slots, buf.tails)
+        huffman_host(
+            buf.pages,
+            blocks,
+            ids,
+            buf.slots,
+            buf.tails,
+            self.host_slots,
+            self.host_tails,
+            write=True,
+            first_layer=0,
+            layer_count=len(self.consumers),
+        )
+
+    def warmup(self) -> None:
+        """Round-trip an unassigned block without sampling it for calibration."""
+        device = self.arena.device
+        blocks = torch.ones((1, 2), dtype=torch.int64, device=device)
+        ids = torch.arange(self.parts, dtype=torch.int32, device=device)
+        buf = self.writer.prefix(self.parts)
+        self._gather(blocks, buf)
+        if self.counts is not None:
+            kv_byte_histogram(buf.pages, self.counts)
+            self.counts.zero_()
+        self._store(blocks, ids, buf)
+        self.load(blocks, ids, layer_ready=lambda _: None)
+
     def write_back(self, pairs: torch.Tensor, tail_ids: torch.Tensor) -> None:
         """Enqueue the whole batch on the current write stream before ACK."""
         for blocks, ids, buf in self._chunks(pairs, tail_ids, self.writer):
-            huffman_fields(
-                buf.pages,
-                self.arena,
-                self.fields,
-                blocks,
-                first_layer=0,
-                layer_count=len(self.consumers),
-                gather=True,
-            )
+            self._gather(blocks, buf)
             self._observe(buf.pages)
-            huffman_encode(buf.pages, self.groups, self.enc, buf.slots, buf.tails)
-            huffman_host(
-                buf.pages,
-                blocks,
-                ids,
-                buf.slots,
-                buf.tails,
-                self.host_slots,
-                self.host_tails,
-                write=True,
-                first_layer=0,
-                layer_count=len(self.consumers),
-            )
+            self._store(blocks, ids, buf)
 
     def load(
         self,

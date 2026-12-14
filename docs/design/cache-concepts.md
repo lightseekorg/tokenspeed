@@ -1144,8 +1144,13 @@ group packs as many fixed-size slots as fit. Other groups retain their raw
 geometry. Only advertise the reduced parent count. Snapshot storage is
 separate and keeps its raw packing, even for the same group.
 
-Pass the scheduler's `host_tails` handle to the rank-local transfer
-pool. Group order, parent count and packing must agree. The scheduler
+A single-rank `HostCacheExecutor` can take a `HuffmanConfig` for one
+kernel-backed L2 group. It advertises only prefix parents and translates
+their block IDs with the new packing. The snapshot pool and its translation
+keep the original packing. Before constructing the scheduler, apply
+`executor.huffman.configure_scheduler(config)`, then bind the resulting
+`scheduler.host_tails` with `executor.huffman.bind`. Both ends check the
+group geometry. The scheduler
 reserves the worst case before granting destinations and owns all tail
 IDs through the last Host reference (see [scheduler](scheduler.md)).
 A completed write fence protects Device source reuse. Poll it once to
@@ -1156,7 +1161,12 @@ It must never acknowledge a partial copy.
 Loads use only committed IDs. Ordinary fields run first on the same
 stream, then KV publishes in consumer order, including consumers with
 no KV fields. The caller holds all sources through load completion.
-This component does not enable compression in the serving executor.
+The executor warms an unassigned block before serving without training the
+codebook on it. Ordered writes use the same source fence and completion
+queue as raw copies. An ordinary load signals target and draft layer events
+after the last scatter for each consumer. An image restore uses the same
+decoder without publishing layer events. One completion covers L2, raw
+snapshot rows and slot state. Compression is opt-in at executor construction.
 
 ### Retraction image: two Host tiers, one executor, one ownership translation
 

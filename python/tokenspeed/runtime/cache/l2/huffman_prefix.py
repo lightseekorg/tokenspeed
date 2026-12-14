@@ -43,12 +43,26 @@ from tokenspeed.runtime.utils import get_device_module
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
-    from tokenspeed_scheduler.tokenspeed_scheduler_ext import (
-        HostTailPool,
-        HostTailWrite,
-    )
+    from tokenspeed_engine._host import scheduler as native
+    from tokenspeed_engine.scheduler import SchedulerConfig
 
 device_module = get_device_module()
+
+
+@dataclass(frozen=True, slots=True)
+class HuffmanConfig:
+    """Storage and transfer geometry for a single full-history group."""
+
+    group_id: str
+    parts: int
+    slot_bytes: int
+    tail_count: int
+    alignment: int
+    channels: int
+    tokens_per_page: int
+    calibration: OnlineCalibration | HuffmanTables
+    chunk_blocks: int
+    layers_per_chunk: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +71,7 @@ class PrefixWrite:
 
     finish: device_module.Event
     blocks: np.ndarray
-    reservation: HostTailWrite
+    reservation: native.HostTailWrite
 
 
 class HuffmanPrefix:
@@ -73,54 +87,39 @@ class HuffmanPrefix:
         layout: CacheTransferLayout,
         storage: HostCacheStorage,
         *,
-        host_tails: HostTailPool,
-        slot_bytes: int,
-        alignment: int,
-        channels: int,
-        tokens_per_page: int,
-        calibration: OnlineCalibration | HuffmanTables,
-        chunk_blocks: int,
-        layers_per_chunk: int,
+        config: HuffmanConfig,
         memory_saver: TorchMemorySaverAdapter,
     ):
-        group_index = host_tails.group
-        if (
-            not 0 <= group_index < len(layout.groups)
-            or tuple(g.group_id for g in layout.groups) != storage.group_ids
-        ):
+        group_index = storage.group_ids.index(config.group_id)
+        if tuple(g.group_id for g in layout.groups) != storage.group_ids:
             raise ValueError("prefix group layout mismatch")
         self.group_index = group_index
         self.capacity = HuffmanLayout.plan(
             total_parents=storage.num_host_lcm_blocks,
             parent_bytes=storage.host_lcm_block_bytes,
             block_bytes=sum(f.payload_bytes for f in layout.groups[group_index].fields),
-            parts=host_tails.parts,
-            slot_bytes=slot_bytes,
-            tail_count=host_tails.capacity,
-            alignment=alignment,
+            parts=config.parts,
+            slot_bytes=config.slot_bytes,
+            tail_count=config.tail_count,
+            alignment=config.alignment,
         )
         slots, tails = self.capacity.views(storage.host_buffer)
         self.group_packing = tuple(
             self.capacity.packing if i == group_index else p
             for i, p in enumerate(storage.group_packing)
         )
-        if (self.capacity.parents, self.group_packing) != (
-            host_tails.parents,
-            tuple(host_tails.packing),
-        ):
-            raise ValueError("scheduler and Host prefix packing disagree")
-        self._tails = host_tails
+        self._tails: native.HostTailPool | None = None
         self._saver = memory_saver
         self._layout = layout
         self._storage = storage
         self._pool = HuffmanPool(
             layout,
             group_index=group_index,
-            channels=channels,
-            tokens_per_page=tokens_per_page,
-            calibration=calibration,
-            chunk_blocks=chunk_blocks,
-            layers_per_chunk=layers_per_chunk,
+            channels=config.channels,
+            tokens_per_page=config.tokens_per_page,
+            calibration=config.calibration,
+            chunk_blocks=config.chunk_blocks,
+            layers_per_chunk=config.layers_per_chunk,
             host_slots=slots,
             host_tails=tails,
             memory_saver=memory_saver,
@@ -128,13 +127,49 @@ class HuffmanPrefix:
         self._writer = HostTransferLane(memory_saver)
         self._reader = HostTransferLane(memory_saver)
         with memory_saver.named_region("cache_transfer"):
-            self._ordinary = build_transfer_geometry(
+            self.ordinary_geometry = build_transfer_geometry(
                 layout, storage, io_backend="kernel"
             )
 
+    def configure_scheduler(self, config: SchedulerConfig) -> None:
+        """Advertise only usable L2 parents and preserve the raw snapshot layout."""
+        if (
+            tuple(group.group_id for group in config.cache_groups)
+            != self._storage.group_ids
+        ):
+            raise ValueError("scheduler and Host prefix group order disagree")
+        config.num_host_pages = self.capacity.parents + 1
+        config.host_group_packing = list(self.group_packing)
+        if config.num_snapshot_pages > 1:
+            config.snapshot_group_packing = list(self._storage.group_packing)
+        config.set_host_tails(
+            self.group_index, self.capacity.parts, self.capacity.tail_count
+        )
+
+    def bind(self, host_tails: native.HostTailPool) -> None:
+        """Bind once, before the control thread takes ownership of the scheduler."""
+        if self._tails is not None:
+            raise RuntimeError("Host tail pool already bound")
+        if host_tails is None or (
+            host_tails.group != self.group_index
+            or host_tails.parts != self.capacity.parts
+            or host_tails.capacity != self.capacity.tail_count
+            or host_tails.parents != self.capacity.parents
+            or tuple(host_tails.packing) != self.group_packing
+        ):
+            raise ValueError("scheduler and Host prefix geometry disagree")
+        self._tails = host_tails
+
     @property
-    def available_tails(self) -> int:
-        return self._tails.available
+    def tails(self) -> native.HostTailPool:
+        if self._tails is None:
+            raise RuntimeError("Host tail pool must be bound before transfers")
+        return self._tails
+
+    def warmup(self) -> None:
+        """Warm the codec on the current stream while Host blocks are unassigned."""
+        with self._saver.named_region("cache_transfer"):
+            self._pool.warmup()
 
     def _split(self, batch: BlockTransferBatch):
         # Check all local coordinates against the reduced prefix capacity
@@ -179,7 +214,7 @@ class HuffmanPrefix:
                 ordinary,
                 device_buffers=self._layout.buffers,
                 host_buffer=self._storage.host_buffer,
-                geometry=self._ordinary,
+                geometry=self.ordinary_geometry,
                 stream=stream,
                 prerequisite_stream=None,
                 backend="triton",
@@ -189,7 +224,7 @@ class HuffmanPrefix:
         """Submit a granted write. A launch failure must not produce a store ACK."""
         ordinary = self._split(batch)
         blocks = batch.host_groups[self.group_index].copy()
-        ticket = self._tails.begin_write(blocks.tolist())
+        ticket = self.tails.begin_write(blocks.tolist())
         try:
             with device_module.stream(stream):
                 self._transfer(ordinary, stream, write=True)
@@ -206,18 +241,15 @@ class HuffmanPrefix:
             stream.synchronize()
             raise
 
-    def poll_write(self, write: PrefixWrite) -> bool:
+    def complete_write(self, write: PrefixWrite) -> None:
         """Report the spill mask once after the fence, before the scheduler ACK."""
-        if not write.finish.query():
-            return False
         parent, child = np.divmod(write.blocks - 1, self.capacity.packing)
         words = self._pool.host_slots.numpy()[parent, child, :, 0]
         if np.any(words < 0) or np.any(words > self.capacity.slot_bytes // 4):
             raise ValueError("invalid Host slot lengths")
-        self._tails.report(
+        self.tails.report(
             write.reservation, (words == 0).astype(np.uint8).ravel().tolist()
         )
-        return True
 
     def load(
         self, batch: BlockTransferBatch, stream, *, layer_ready: Callable[[int], None]
@@ -225,7 +257,7 @@ class HuffmanPrefix:
         """Restore all groups and return the event protecting the Host sources."""
         ordinary = self._split(batch)
         ids = np.asarray(
-            self._tails.read_ids(batch.host_groups[self.group_index].tolist()),
+            self.tails.read_ids(batch.host_groups[self.group_index].tolist()),
             dtype=np.int32,
         )
         with device_module.stream(stream):
