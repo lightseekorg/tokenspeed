@@ -245,6 +245,49 @@ def test_projected_decode_reuses_its_binaries_across_token_counts() -> None:
         )
 
 
+# 4 rows take the dense core, 12 the decode core.
+@pytest.mark.parametrize("tokens", (4, 12))
+def test_mixed_batch_rows_read_their_selections_from_any_row(tokens: int) -> None:
+    """A mixed batch's decode rows read their top-k from the forward's
+    workspaces at its first decode row. KPool selections are 2051 slots wide,
+    so those slices start unaligned; every offset decodes what the first
+    did, with its binaries."""
+    heads, width = 8, 2051
+    kwargs, value_weight = _inputs(tokens, heads, seed=11)
+    selections = torch.cat(
+        (
+            kwargs["topk_slots"],
+            torch.full((tokens, width - _TOPK), -1, device="cuda", dtype=torch.int32),
+        ),
+        dim=1,
+    )
+
+    def decode_at(offset: int) -> torch.Tensor:
+        slots = torch.full(
+            (offset + tokens, width), -1, device="cuda", dtype=torch.int32
+        )
+        lens = torch.zeros(offset + tokens, device="cuda", dtype=torch.int32)
+        slots[offset:] = selections
+        lens[offset:] = kwargs["topk_lens"]
+        out = torch.empty((tokens, heads * _VALUE), device="cuda", dtype=torch.bfloat16)
+        dsa_decode_projected_value(
+            value_weight=value_weight,
+            gate=None,
+            out=out,
+            **{**kwargs, "topk_slots": slots[offset:], "topk_lens": lens[offset:]},
+        )
+        return out
+
+    want = decode_at(0)
+    with assert_no_triton_compile(
+        gfx950_dsa._dsa_dense_mfma_kv_kernel,
+        gfx950_dsa._dsa_sparse_decode_fp8_kernel,
+        gfx950_dsa._dsa_dense_mfma_reduce_project_kernel,
+    ):
+        for offset in (1, 2, 3):
+            torch.testing.assert_close(decode_at(offset), want, atol=0, rtol=0)
+
+
 def test_decode_core_reuses_its_binaries_across_token_counts() -> None:
     heads = 8
     # 40 and 48 rows share the decode core's splits and KV stages (two
@@ -269,7 +312,9 @@ def test_decode_core_reuses_its_binaries_across_token_counts() -> None:
 def test_sorted_slot_order_reaches_the_gluon_cores(tokens: int) -> None:
     # --dsa-slot-order sorted: the cores reduce the slots as the top-k leaf
     # emitted them, so an ascending selection gives the same bits under
-    # either order.
+    # either order. The union prefill core serves the selection order only
+    # (it walks adjacent rows' merged selections); pin the row core, which
+    # serves both.
     kwargs, value_weight = _inputs(tokens, 8, seed=200 + tokens)
     kwargs["topk_slots"] = torch.sort(
         torch.where(kwargs["topk_slots"] >= 0, kwargs["topk_slots"], _SLOTS),
@@ -288,7 +333,11 @@ def test_sorted_slot_order_reaches_the_gluon_cores(tokens: int) -> None:
         by_order[slot_order] = (
             dsa_decode(sparse_kv_cache=None, **kwargs),
             out,
-            dsa_prefill(sparse_kv_cache=None, **kwargs),
+            dsa_prefill(
+                sparse_kv_cache=None,
+                override="gluon_dsa_prefill_fp8_dense_gfx950",
+                **kwargs,
+            ),
         )
     for expected, got in zip(by_order["selection"], by_order["sorted"]):
         assert torch.equal(got.view(torch.int16), expected.view(torch.int16))

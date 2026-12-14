@@ -98,6 +98,7 @@ def _backend(
             max_req_pool_size=POOL,
             vocab_size=vocab,
             device="cuda",
+            enable_packed_verify=False,
         )
     )
 

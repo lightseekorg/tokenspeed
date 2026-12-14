@@ -148,9 +148,13 @@ class _CpuStore:
         return sum(t.numel() * t.element_size() for t in self.slots)
 
 
-def _manager(num_layers):
+def _manager(num_layers, *, num_logical_experts=4):
     store = _CpuStore()
-    manager = MoEPeerWeights(partition=ExpertPartition(4, 0, 2), store=store)
+    manager = MoEPeerWeights(
+        partition=ExpertPartition(4, 0, 2),
+        store=store,
+        num_logical_experts=num_logical_experts,
+    )
     layers = []
     for index in range(num_layers):
         layer = torch.nn.Linear(3, 2, bias=False)
@@ -165,6 +169,19 @@ def _manager(num_layers):
         layers.append(layer)
     manager.finalize()
     return manager, layers, store
+
+
+def test_padding_is_invisible_to_compute_across_staging_slot_reuse():
+    manager, layers, store = _manager(3, num_logical_experts=3)
+    try:
+        manager.prefetch_first()
+        for index, layer in enumerate(layers):
+            with manager.read(index):
+                assert layer.weight.data_ptr() == store.slots[index % 2].data_ptr()
+                expected = store.sources[index][:3]
+                torch.testing.assert_close(layer(torch.eye(3)), expected.T)
+    finally:
+        manager.close()
 
 
 @pytest.mark.parametrize("num_layers", [1, 2, 3, 4])
@@ -311,4 +328,22 @@ def test_peer_weight_update_and_sleep_wake_preserve_view_addresses():
             assert float(layer.weight[0, 0]) == 31.0 + index
             assert float(layer.weight[2, 0]) == 41.0 + index
     assert [layer.weight.data_ptr() for layer in layers] == addresses
+
+    # A wrapper that holds the model without delegating its controller still
+    # quiesces and refreshes the model's peer storage.
+    class _Wrapper(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = model
+
+        def load_weights(self, weights):
+            self.language_model.load_weights(weights)
+
+    store.events.clear()
+    model.events.clear()
+    wrapper = _Wrapper()
+    with weight_update_session([wrapper], require_complete=False, cpu_group=None):
+        wrapper.load_weights([("0", torch.tensor(51.0)), ("1", torch.tensor(52.0))])
+    assert store.events == ["prepare", "refresh"]
+    assert model.events == ["load", "post_load"]
     manager.close()

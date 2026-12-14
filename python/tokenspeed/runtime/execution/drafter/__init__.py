@@ -301,8 +301,12 @@ def get_drafter_impl(
 
     if spec_algo == "DFLASH":
         from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
+        from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
         from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel
+        from tokenspeed.runtime.models.dflash2_domino import DFlash2DominoDraftModel
 
+        if isinstance(model, DFlash2DominoDraftModel):
+            return DFlash2Domino
         if isinstance(model, DFlash2DraftModel):
             return DFlash2
 

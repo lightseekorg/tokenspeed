@@ -40,6 +40,8 @@ import sys
 import pytest
 import torch
 
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test.runtime.test_gdn_state_paging import (
@@ -119,6 +121,7 @@ def _scheduler(ts, make_config, *, in_forward: bool):
             prefix_cache_evict_policy="lru",
             prefix_cache_gds_prefill_cost=None,
             prefix_cache_gds_disk_block_costs=(),
+            evict_host_tail_checkpoints_first=False,
             num_device_pages=65,
             max_scheduled_tokens=BUDGET,
             max_batch_size=4,
@@ -464,7 +467,9 @@ class TestGdnStateCheckpointInForward:
 
         spare = torch.tensor([[61, 62]], dtype=torch.int32, device="cuda")
         self._init_metadata(backend, [3], 0, bucket, spare, [0])
-        capture = BreakableCapture()
+        capture = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
         with capture:
             layer()
         assert capture.num_segments == 3

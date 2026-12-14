@@ -99,3 +99,26 @@ the kernel with `(x, weight, eps, residual)`.
 
 Tests: `test/ops/test_layernorm.py` (both kernels, and no recompilation of the
 Triton kernels across batch sizes).
+
+## `nextn_input_rmsnorm`
+
+`nextn_input_rmsnorm(embed_weight, input_ids, positions, hidden_states,
+enorm_weight, hnorm_weight, eps, *, column_start, width)` builds a column
+window of a NextN (MTP) layer's `eh_proj` input, `[enorm(e) | hnorm(hidden)]`
+with `e = embed_weight[input_ids]`, zeroed where `positions == 0` when
+`positions` is given (GLM-MoE-DSA's draft; DeepSeek's passes None). One launch
+per row gathers the embedding from the whole table, normalizes only the halves
+the window touches, and stores the window: the row-parallel `eh_proj` of
+`DeepseekModelNextN` takes one window per attention-TP rank, so a rank of
+TP4/TP8 normalizes one of the two inputs. Each norm uses `_rmsnorm_kernel`'s
+arithmetic and layout (FP32 mean of squares over `BLOCK = next_pow2(hidden)`
+lanes with the default four warps, `rsqrt(mean + eps)`, the weight multiply in
+FP32, one rounding), so the window is bit-identical to `rmsnorm` of the
+gathered rows and their concatenation. Ids outside the table are clamped, as
+the unsharded embedding lookup clamps graph-capture warmup ids. Hidden size,
+`eps` and the mask are compile-time; rows, the window start and width are
+runtime.
+
+Tests: `test/ops/test_nextn_input_rmsnorm.py` (every TP1-TP8 window bitwise
+against the eager statements, strided hidden rows, clamped ids, no
+recompilation across row counts).

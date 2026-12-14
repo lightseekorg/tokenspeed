@@ -264,6 +264,25 @@ def _weightless_rmsnorm_gated_sigmoid_kernel(
     tl.store(out_ptr + offsets, output, mask=mask)
 
 
+def _overlaps(first: torch.Tensor, second: torch.Tensor) -> bool:
+    """Whether the byte ranges two 2-D row-major views span intersect."""
+
+    def span(view: torch.Tensor) -> tuple[int, int]:
+        rows, columns = view.shape
+        row_stride, column_stride = view.stride()
+        last = (rows - 1) * row_stride + (columns - 1) * column_stride
+        start = view.data_ptr()
+        return start, start + (last + 1) * view.element_size()
+
+    (first_start, first_end), (second_start, second_end) = span(first), span(second)
+    return (
+        first.numel() > 0
+        and second.numel() > 0
+        and first_start < second_end
+        and second_start < first_end
+    )
+
+
 @register_kernel(
     "layernorm",
     "weightless_rmsnorm_gated_sigmoid",
@@ -279,6 +298,8 @@ def triton_weightless_rmsnorm_gated_sigmoid(
     head_dim: int,
     eps: float,
     enable_pdl: bool,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Triton kernel of :func:`tokenspeed_kernel.ops.layernorm.weightless_rmsnorm_gated_sigmoid`."""
     if num_heads <= 0 or head_dim <= 0:
@@ -291,7 +312,23 @@ def triton_weightless_rmsnorm_gated_sigmoid(
         raise ValueError("x and gate must be GPU tensors")
     if not x.is_contiguous() or gate.stride(1) != 1:
         raise ValueError("x must be contiguous and gate must have unit inner stride")
-    output = torch.empty_like(x)
+    if out is not None and (
+        out.shape != x.shape
+        or out.dtype != x.dtype
+        or out.device != x.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("out must be a contiguous tensor like x")
+    # One program reads its token's x and gate rows whole before storing, so
+    # out may be x or gate itself; a partial overlap would let one token's
+    # store reach another token's unread input.
+    if out is not None and any(
+        _overlaps(out, source)
+        and (out.data_ptr(), out.stride()) != (source.data_ptr(), source.stride())
+        for source in (x, gate)
+    ):
+        raise ValueError("out may alias x or gate only exactly")
+    output = torch.empty_like(x) if out is None else out
     if x.shape[0] == 0:
         return output
     block_h = triton.next_power_of_2(num_heads)

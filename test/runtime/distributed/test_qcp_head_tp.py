@@ -245,6 +245,7 @@ def _absorbed_forward(attn, positions, hidden, ctx, comm, span_slots):
             topk_slots=torch.empty(Q.shape[0], 0, dtype=torch.int32),
             topk_lens=torch.zeros(Q.shape[0], dtype=torch.int32),
             max_seq_len=0,
+            output_fp8=None,
         )
     else:
         attn.forward_absorb_attn_v_proj(Q, ctx, output)

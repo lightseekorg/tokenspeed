@@ -79,7 +79,8 @@ class SelectionSlots:
     [tokens] (query causality and table row), the owner's integer
     [requests, pages] LCM block table, raw tokens per global row (ratio) and
     the field's page bound. out ends up equal to global_slots of the selected
-    row IDs. Slicing selects query rows. This record owns no cached state.
+    row IDs. A full-row slice preserves this record; a subrange shares its
+    output storage. This record owns no cached state.
     """
 
     out: torch.Tensor
@@ -96,6 +97,9 @@ class SelectionSlots:
             raise TypeError(
                 "SelectionSlots supports only slice indexing, so out stays a view"
             )
+        size = self.out.shape[0]
+        if rows.indices(size) == (0, size, 1):
+            return self
         return SelectionSlots(
             self.out[rows],
             self.positions[rows],
@@ -115,3 +119,30 @@ class PreparedIndexQuery:
 
     def __getitem__(self, rows) -> PreparedIndexQuery:
         return PreparedIndexQuery(self.data[rows], self.scales[rows])
+
+
+@dataclass(frozen=True)
+class PreparedRoPEPositions:
+    """Contiguous int32 positions in query order, with padding mapped to row zero."""
+
+    values: torch.Tensor
+
+
+@dataclass(frozen=True)
+class DecodeAddressOutputs:
+    """SWA window and ratio-2 compressor addresses derived from decode rows.
+
+    Tables are two-dimensional integer page maps. Outputs are caller-owned
+    contiguous token vectors, except for the [tokens, 128] SWA read slots.
+    Compressor outputs follow the order of compressor_metadata().
+    """
+
+    swa_table: torch.Tensor
+    swa_pages: int
+    swa_write: torch.Tensor
+    swa_read: torch.Tensor
+    swa_lens: torch.Tensor
+    rope_positions: torch.Tensor
+    tail_table: torch.Tensor
+    tail_pages: int
+    compressor: tuple[torch.Tensor, ...]

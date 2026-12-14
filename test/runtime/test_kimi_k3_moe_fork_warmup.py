@@ -39,6 +39,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
+from tokenspeed.runtime.models import kimi_k3
 from tokenspeed.runtime.models.kimi_k3 import KimiLinearMoE
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
@@ -52,6 +53,7 @@ class _SpyFork:
         self.events: list[str] = []
         self.inside_scope = False
         self.inside_branch = False
+        self.router_at: list[tuple[bool, bool]] = []
         self._active = False
 
     @contextmanager
@@ -72,6 +74,14 @@ class _SpyFork:
             yield
         finally:
             self.inside_branch = False
+
+    def record_checkpoint(self):
+        assert self.inside_scope and self.inside_branch
+        self.events.append("routes")
+
+    def join_checkpoint(self):
+        assert self.inside_scope and not self.inside_branch
+        self.events.append("join_routes")
 
 
 def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
@@ -101,13 +111,19 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         assert num_tokens > 32 and prefix_sum is not None
         fork.events.append("inject_residual")
 
-    def up_proj_inject_ar(routed_latent, shared_partial, prefix_sum):
+    def up_proj_inject_ar(
+        routed_latent, shared_partial, prefix_sum, attention_mix, next_mix
+    ):
         assert not fork.inside_scope
         assert num_tokens > 32 and shared_partial.shape == hidden.shape
         # The residual is added exactly once: in the branch or here.
         assert (prefix_sum is None) == ("inject_residual" in fork.events)
         fork.events.append("up_proj_inject_ar")
         return hidden
+
+    def router(hs):
+        fork.router_at.append((fork.inside_scope, fork.inside_branch))
+        return torch.zeros(num_tokens, 2)
 
     comm = SimpleNamespace(
         defer_finalize=False,
@@ -134,8 +150,8 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         # Stand in for TopKOutputFormat so the fake does not have to track the
         # enum; only is_standard() is consulted on this path.
         _routing_output_format=lambda ctx: SimpleNamespace(is_standard=lambda: True),
-        gate=lambda hs: torch.zeros(num_tokens, 2),
-        topk=lambda hs, logits, output_format=None: (
+        gate=router,
+        topk=lambda hs, logits, output_format=None, num_token_non_padded=None: (
             torch.zeros(num_tokens, 1),
             torch.zeros(num_tokens, 1),
         ),
@@ -145,7 +161,9 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         _routed_latent_inputs=lambda *args, **kwargs: None,
         packed_input_projection_weight=None,
         shared_experts=lambda hs, down_out=None: hs,
-        routed_expert_down_proj=lambda hs: (hs, None),
+        routed_expert_down_proj=mock.Mock(
+            side_effect=lambda hs: (hs, None), gathers_columns=lambda num_tokens: False
+        ),
         experts=SimpleNamespace(supports_out=True, supports_defer_topk_reduce=True),
         _routed_experts=lambda *a, **k: hidden,
     )
@@ -173,10 +191,12 @@ def _run(*, graph_phase: bool, capture_mode: bool, num_tokens: int) -> dict[str,
             prefix_is_sharded=False,
         )
     assert len(fork.calls) == 1
+    # The router runs on main before the scope records its fork event.
+    assert fork.router_at == [(False, False)]
     assert fork.events == (
-        ["fork"]
+        ["fork", "routes"]
         + (["shared_rs"] if num_tokens <= 32 else ["inject_residual"])
-        + ["routed_ar_fusion", "join"]
+        + ["join_routes", "routed_ar_fusion", "join"]
         + (["up_proj_ag"] if num_tokens <= 32 else ["up_proj_inject_ar"])
     )
     return fork.calls[0]
@@ -186,13 +206,13 @@ def _run(*, graph_phase: bool, capture_mode: bool, num_tokens: int) -> dict[str,
 @pytest.mark.parametrize(
     "graph_phase,capture_mode", [(False, False), (True, False), (True, True)]
 )
-def test_moe_preserves_stream_scheduling_in_eager_warmup_and_capture(
+def test_moe_overlaps_the_shared_branch_in_eager_warmup_and_capture(
     graph_phase, capture_mode, num_tokens
 ):
     call = _run(
         graph_phase=graph_phase, capture_mode=capture_mode, num_tokens=num_tokens
     )
-    assert call == {"enable": graph_phase, "overlap": capture_mode}
+    assert call == {"enable": True, "overlap": True}
 
 
 def test_one_rank_moe_adds_the_residual_after_the_join():
@@ -216,7 +236,80 @@ def test_one_rank_moe_adds_the_residual_after_the_join():
             max_num_tokens_per_gpu=33,
             prefix_is_sharded=False,
         )
-    assert fork.events == ["fork", "routed_ar_fusion", "join", "up_proj_inject_ar"]
+    assert fork.events == [
+        "fork",
+        "routes",
+        "join_routes",
+        "routed_ar_fusion",
+        "join",
+        "up_proj_inject_ar",
+    ]
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_column_router_projects_on_main_and_gathers_on_the_branch(wide):
+    rows = kimi_k3._COLUMN_ROUTER_MIN_TOKENS - (0 if wide else 1)
+    fork = _SpyFork()
+    moe = _make_moe(fork, num_tokens=rows)
+    group = tuple(range(8))
+    block = torch.zeros(rows, 2)
+    used = []
+
+    def project_columns(hs, rank, ranks):
+        fork.router_at.append((fork.inside_scope, fork.inside_branch))
+        assert (rank, ranks) == (3, 8)
+        used.append("columns")
+        return block
+
+    def gather_columns(logits, column_group):
+        assert fork.inside_scope and fork.inside_branch
+        assert logits is block and column_group is group
+        fork.events.append("gather_logits")
+        return torch.zeros(rows, 16)
+
+    replicated = moe.gate
+    moe.gate = mock.Mock(
+        side_effect=lambda hs: used.append("replicated") or replicated(hs),
+        project_columns=project_columns,
+        gather_columns=gather_columns,
+    )
+    moe.routed_expert_down_proj = mock.Mock(
+        side_effect=lambda hs: (hs, None),
+        gathers_columns=lambda num_tokens: True,
+        column_group=group,
+        shard_rank=3,
+        shard_size=8,
+    )
+    with (
+        mock.patch(
+            "tokenspeed.runtime.models.kimi_k3.get_is_cuda_graph_phase",
+            return_value=True,
+        ),
+        mock.patch(
+            "tokenspeed.runtime.models.kimi_k3.get_is_capture_mode", return_value=True
+        ),
+    ):
+        KimiLinearMoE.forward(
+            moe,
+            torch.zeros(rows, 4),
+            torch.zeros(rows, 4),
+            num_global_tokens=rows,
+            max_num_tokens_per_gpu=rows,
+            prefix_is_sharded=False,
+        )
+    # Narrower chunks keep the replicated router; wide ones gather on the branch.
+    assert used == ["columns" if wide else "replicated"]
+    assert fork.router_at == [(False, False)]
+    assert fork.events == [
+        "fork",
+        *(["gather_logits"] if wide else []),
+        "routes",
+        "inject_residual",
+        "join_routes",
+        "routed_ar_fusion",
+        "join",
+        "up_proj_inject_ar",
+    ]
 
 
 @pytest.mark.parametrize("prequantized", [False, True])
@@ -227,7 +320,10 @@ def test_moe_passes_projection_payload_to_experts(prequantized):
         if prequantized
         else hidden
     )
-    projection = mock.Mock(spec=["__call__"], return_value=(payload, None))
+    projection = mock.Mock(
+        spec=["__call__", "gathers_columns"], return_value=(payload, None)
+    )
+    projection.gathers_columns.return_value = False
     moe = _make_moe(_SpyFork(), num_tokens=8)
     moe.routed_expert_down_proj = projection
     moe._routed_experts = mock.Mock(return_value=hidden)
@@ -310,7 +406,8 @@ def _make_amd_moe(fork, *, routed, shared, projection, norm, mapping):
         (512, True, 8, 1, False, "auto", True, True, 1),
         (848, True, 8, 1, False, "auto", True, True, 1),
         (8192, True, 8, 1, False, "auto", True, True, 1),
-        (8200, True, 8, 1, False, "auto", True, False, 1),
+        (16384, True, 8, 1, False, "auto", True, True, 1),
+        (16392, True, 8, 1, False, "auto", True, False, 1),
         (8192, False, 8, 1, False, "auto", True, False, 1),
         (8192, True, 1, 8, False, "auto", True, False, 1),
         (8192, True, 8, 1, True, "auto", True, False, 1),
@@ -579,6 +676,7 @@ def test_sharded_attention_residual_is_gathered_before_moe_fallback(
         assert fork.events == ["fork", "join", "gather", "reduce", "project"]
 
 
+@pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("gathering", [False, True])
 @pytest.mark.parametrize("publishes", [False, True])
 @pytest.mark.parametrize(
@@ -591,13 +689,15 @@ def test_sharded_attention_residual_is_gathered_before_moe_fallback(
     ],
 )
 def test_row_sharded_moe_inputs_feed_experts_and_tail(
-    monkeypatch, rows, declined, accepted, publishes, gathering
+    monkeypatch, rows, declined, accepted, publishes, gathering, deferred
 ):
     from tokenspeed.runtime.models import kimi_k3 as mod
 
     group = tuple(range(8))
     attempted = rows >= mod._IRIS_MOE_ROW_INPUT_MIN_TOKENS
-    row_inputs = attempted and not declined
+    # With the attention gather pending, the shared expert may wait for the experts' stages.
+    deferred_taken = attempted and gathering and deferred
+    row_inputs = attempted and (deferred_taken or not declined)
     routed = torch.empty((rows, 3584), dtype=torch.bfloat16, device="meta")
     shared = torch.empty((rows, 7168), dtype=torch.bfloat16, device="meta")
     shard = torch.empty((rows // 8, 7168), dtype=torch.bfloat16, device="meta")
@@ -674,6 +774,14 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
         return record
 
     record = object() if publishes else None
+    deferred_record = object()
+
+    @contextmanager
+    def routed_stages():
+        fork.events.append("stages")
+        yield
+        fork.events.append("shared")
+
     joined = mock.Mock(side_effect=reduce_moe)
     moe._routed_experts = mock.Mock(side_effect=experts)
     moe.iris_state = SimpleNamespace(
@@ -683,8 +791,19 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
             side_effect=lambda *args: fork.events.append("join_shared")
         ),
         join_gather=mock.Mock(),
+        moe_row_sharded_inputs_and_shared=mock.Mock(
+            return_value=(
+                (packed, weights, ids, deferred_record, routed_stages())
+                if deferred
+                else None
+            )
+        ),
         moe_row_sharded_inputs=mock.Mock(
-            return_value=(packed, weights, ids, shared_input) if row_inputs else None
+            return_value=(
+                (packed, weights, ids, shared_input)
+                if attempted and not declined
+                else None
+            )
         ),
         all_reduce=SimpleNamespace(owns_outputs=lambda tensors: True),
         reduce_moe=joined,
@@ -709,6 +828,7 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
     )
 
     if not attempted:
+        moe.iris_state.moe_row_sharded_inputs_and_shared.assert_not_called()
         moe.iris_state.moe_row_sharded_inputs.assert_not_called()
         # Every row is read below: the attention gather joins first.
         if gathering:
@@ -717,10 +837,24 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
             moe.iris_state.join_gather.assert_not_called()
         assert fork.events == ["fork", "experts", "join", "tail"]
         return
-    call = moe.iris_state.moe_row_sharded_inputs.call_args
-    assert call.args == (full, moe.packed_input_projection_weight)
-    # The row-sharded projection joins the gather itself after the owned rows.
-    assert call.kwargs["attention_gather"] is pending
+    if gathering:
+        call = moe.iris_state.moe_row_sharded_inputs_and_shared.call_args
+        assert call.args == (
+            full,
+            moe.packed_input_projection_weight,
+            moe.shared_experts.down_proj.weight,
+            (routed, shared),
+        )
+        assert call.kwargs["attention_gather"] is pending
+    else:
+        moe.iris_state.moe_row_sharded_inputs_and_shared.assert_not_called()
+    if deferred_taken:
+        moe.iris_state.moe_row_sharded_inputs.assert_not_called()
+    else:
+        call = moe.iris_state.moe_row_sharded_inputs.call_args
+        assert call.args == (full, moe.packed_input_projection_weight)
+        # The row-sharded projection joins the gather itself after the owned rows.
+        assert call.kwargs["attention_gather"] is pending
     moe.iris_state.join_gather.assert_not_called()
     assert call.kwargs["beta"] == 4.0 and call.kwargs["linear_beta"] == 25.0
     # The router allocates its outputs; the gather copies the (weights, ids) pair.
@@ -730,6 +864,26 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
     assert route(routed_rows, full) == (weights, ids)
     assert moe.topk.call_args.args == (routed_rows, full)
     assert "out" not in moe.topk.call_args.kwargs
+    if deferred_taken:
+        # The experts run inside the shared expert's context, whose record
+        # joins before the tail like a published reduce.
+        moe.iris_state.project_moe_shared.assert_not_called()
+        assert fork.events == ["stages", "experts", "shared", "tail"] + (
+            [] if accepted else ["join_shared", "reduce"]
+        )
+        assert candidate.call_args.kwargs["shared_reduced"] is deferred_record
+        if not accepted:
+            moe.iris_state.join_moe_shared.assert_called_once_with(
+                deferred_record, shared
+            )
+        assert candidate.call_args.kwargs["prefix_is_sharded"] is True
+        if accepted:
+            assert result is expected
+            joined.assert_not_called()
+        else:
+            joined.assert_called_once_with((routed, shared), shared_owned_columns=False)
+            assert result._base is expected
+        return
     declined_tail = [] if accepted else (["join_shared"] if publishes else [])
     declined_tail += [] if accepted else ["reduce"]
     if row_inputs:
@@ -922,6 +1076,8 @@ def test_non_iris_moe_tail_materializes_a_sharded_residual(monkeypatch, rows):
     monkeypatch.setattr(mod, "get_is_capture_mode", lambda: False)
     moe.comm.up_proj_ag = mock.Mock(side_effect=moe.comm.up_proj_ag)
     moe.comm.up_proj_inject_ar = mock.Mock(side_effect=moe.comm.up_proj_inject_ar)
+    # Without the row junction's columns, the shard is gathered after the join.
+    moe.comm.row_columns_ready = False
 
     result = KimiLinearMoE.forward(moe, full, shard, rows, rows, prefix_is_sharded=True)
 
@@ -929,6 +1085,59 @@ def test_non_iris_moe_tail_materializes_a_sharded_residual(monkeypatch, rows):
     gather.assert_called_once_with(shard, group, dim=0, backend=None)
     stage2 = moe.comm.up_proj_ag if rows <= 32 else moe.comm.up_proj_inject_ar
     assert stage2.call_count == 1 and stage2.call_args.args[2] is full
+
+
+def test_row_junction_residual_is_injected_in_the_shared_branch(monkeypatch):
+    from tokenspeed.runtime.models import kimi_k3 as mod
+
+    rows = 2047
+    group = tuple(range(8))
+    fork = _SpyFork()
+    moe = _make_moe(fork, num_tokens=rows)
+    moe.mapping = SimpleNamespace(
+        attn=SimpleNamespace(dp_size=1, tp_size=8, tp_group=group),
+        moe=SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=group),
+    )
+    shard = torch.empty((255, 4))
+    hidden = torch.empty((rows, 4))
+    next_mix, result = object(), object()
+
+    def inject_row_residual(shared_partial):
+        assert fork.inside_scope and fork.inside_branch
+        fork.events.append("inject_row_residual")
+
+    def up_proj_inject_ar(routed_latent, shared_partial, prefix_sum, **kwargs):
+        assert not fork.inside_scope and prefix_sum is None
+        assert kwargs == {"attention_mix": None, "next_mix": next_mix}
+        fork.events.append("up_proj_inject_ar")
+        return result
+
+    moe.comm.row_columns_ready = True
+    moe.comm.inject_row_residual = inject_row_residual
+    moe.comm.up_proj_inject_ar = up_proj_inject_ar
+    monkeypatch.setattr(mod, "all_gather", mock.Mock(side_effect=AssertionError))
+    monkeypatch.setattr(mod, "get_is_cuda_graph_phase", lambda: False)
+    monkeypatch.setattr(mod, "get_is_capture_mode", lambda: False)
+
+    output = KimiLinearMoE.forward(
+        moe, hidden, shard, rows, rows, prefix_is_sharded=True, next_mix=next_mix
+    )
+
+    assert output is result
+    assert fork.events == [
+        "fork",
+        "routes",
+        "inject_row_residual",
+        "join_routes",
+        "routed_ar_fusion",
+        "join",
+        "up_proj_inject_ar",
+    ]
+    # More than an eighth of the rows, rounded up, is not this rank's share.
+    with pytest.raises(ValueError, match="an eighth of the token rows"):
+        KimiLinearMoE.forward(
+            moe, hidden, torch.empty((257, 4)), rows, rows, prefix_is_sharded=True
+        )
 
 
 # The decode rows at which the gfx950 A8W4 MoE takes an upstream sort.

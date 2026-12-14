@@ -42,6 +42,7 @@ from transformers import PretrainedConfig
 from tokenspeed.runtime import plugins
 from tokenspeed.runtime.configs.model_config import (
     AttentionArch,
+    configure_mha_attention,
     configure_mla_attention,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
@@ -413,6 +414,42 @@ class _FixtureRecipe(CacheRecipe):
     @property
     def layer_types(self) -> tuple[str, ...]:
         return ()
+
+
+def test_qwen35_mha_plugin_keeps_plane_layout(tmp_path, monkeypatch, isolated):
+    from test.runtime.test_qwen_flat_kv import build_qwen_cache, qwen_gdn_config
+
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import FLAT_KV_PLANE
+
+    profile = _profile(
+        configure_attention=configure_mha_attention,
+        cache_family=None,
+        linear_attention=None,
+        default_attention_backend=None,
+        request_token_history=False,
+    )
+
+    def register():
+        registry.register_model(
+            FixtureForCausalLM,
+            architectures=("Qwen3_5ForConditionalGeneration",),
+            profile_factory=lambda _: profile,
+            override=True,
+        )
+
+    _install(monkeypatch, _EntryPoint("qwen35-mha-fixture", register))
+    monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "1")
+    built = build_qwen_cache(
+        tmp_path,
+        qwen_gdn_config(full_attention_interval=1),
+        device="cpu",
+        kv_dtype="bfloat16",
+        speculative_algorithm=None,
+        enable_memory_saver=False,
+    )
+    planes = {plane.plane_id for plane in built.token_to_kv_pool.arena.plan.planes}
+    assert len(planes) > 1
+    assert FLAT_KV_PLANE not in planes
 
 
 def test_cache_recipe_and_pool_registration(isolated) -> None:

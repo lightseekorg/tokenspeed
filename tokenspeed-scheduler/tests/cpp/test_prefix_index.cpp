@@ -145,6 +145,7 @@ TEST(PrefixCacheIndexInspectionTest, EvictionKeepsItsKeyAndMetadataAfterTheEntry
     ASSERT_TRUE(evictable);
     const PrefixCacheIndex::CachedBlockMetadata recorded = evictable.metadata();
     const CacheKey removed = index.Evict(std::move(evictable));
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_FALSE(evictable);
     EXPECT_EQ(removed, key);
     EXPECT_EQ(recorded.eviction.last_access_epoch, 17);
@@ -205,6 +206,7 @@ TEST(PrefixCacheIndexInspectionTest, AnEvictionHandleRefusesAnEntryItCanNoLonger
     PrefixCacheIndex fresh(kGroupId);
     PrefixCacheIndex::EvictableEntry once = fresh.FindEvictable(spare, Cache(fresh, spare, "once", 1));
     EXPECT_EQ(fresh.Evict(std::move(once)), KeyOf("once"));
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_FALSE(once);
     EXPECT_THROW(once.key(), std::runtime_error);
     ExpectEvictAborts(fresh, once, "an empty eviction handle has no entry");
@@ -675,7 +677,7 @@ TEST(PrefixCacheIndexInspectionTest, LongDigestsKeepNamespacesAndOffsetsDistinct
         CacheBlockRef block = pool.AcquireBlock(kGroupId);
         ASSERT_TRUE(block);
         locations.push_back(block->Location());
-        index.Register(pool, block, keys.back(), static_cast<std::uint64_t>(i + 1),
+        index.Register(pool, block, keys.back(), static_cast<std::uint64_t>(i) + 1,
                        /*logical_block_index=*/i, CacheBoundaryKind::kChunk, /*newly_cached=*/nullptr,
                        /*session=*/nullptr);
     }
@@ -965,7 +967,7 @@ TEST(PrefixCacheIndexEvictionOrderTest, AnEpochBatchRanksAMovedEntryAtItsNewLoca
     copy.reset();
     ASSERT_FALSE(pool.IsOccupied(from));
 
-    const long session_owners = session.use_count();
+    const auto session_owners = session.use_count();
     PrefixCacheIndex::EvictionCursor cursor;
     std::vector<PrefixCacheIndex::EvictionCandidate> batch;
     ASSERT_TRUE(index.NextEvictionEpoch(pool, cursor, std::numeric_limits<std::uint64_t>::max(), batch));
@@ -1330,9 +1332,10 @@ TEST(PrefixCacheIndexEvictionOrderTest, AcquiredOwnersRestoreOrderOnLastReleaseA
         auto match = index.AcquireMatched(pool, keys, 0, probe, 40, nullptr);
         retained = match.blocks.front();
         EXPECT_FALSE(index.Evict(pool, hit));
+        // NOLINTNEXTLINE(clang-analyzer-deadcode.DeadStores)
         auto older = index.AcquireMatched(pool, keys, 0, probe, 5, nullptr);
         throw 7;
-    } catch (int) {
+    } catch (int) {  // NOLINT(bugprone-empty-catch): the throw only unwinds the matches above.
     }
     EXPECT_EQ(DrainEvictionOrder(index, pool), (std::vector<CacheBlockLocation>{other}));
     retained.reset();

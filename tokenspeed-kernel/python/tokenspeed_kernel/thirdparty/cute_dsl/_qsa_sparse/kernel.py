@@ -30,7 +30,7 @@
 """One adaptive attention kernel with static head-geometry configurations."""
 
 import math
-from typing import Type
+from typing import Optional, Type
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -38,7 +38,9 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
+from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm as _llvm  # noqa: E402
+from cutlass._mlir.dialects import nvvm as _nvvm
 from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op, target_version  # noqa: E402
 from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.common import (
@@ -74,6 +76,22 @@ from tokenspeed_kernel.thirdparty.cute_dsl.conversion import convert_e4m3_bf16
 
 
 @dsl_user_op
+def _softmax_group_any(value, barrier, *, loc=None, ip=None):
+    """Agree across all four warps before changing the online softmax pivot."""
+    result = _nvvm.barrier_cta_red(
+        cutlass.Boolean(value).ir_value(loc=loc, ip=ip),
+        cutlass.Int32(barrier).ir_value(loc=loc, ip=ip),
+        _nvvm.BarrierReduxKind.OR,
+        thread_count=cutlass.Int32(128).ir_value(loc=loc, ip=ip),
+        aligned=False,
+        results=[ir.IntegerType.get_signless(32)],
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(result) != 0
+
+
+@dsl_user_op
 def _cp_async_16_addr(smem_addr, gmem_addr, *, loc=None, ip=None):
     """cp.async.cg 16 B from a 64-bit global address to a shared address."""
     _llvm.inline_asm(
@@ -94,6 +112,8 @@ def _cp_async_16_addr(smem_addr, gmem_addr, *, loc=None, ip=None):
 
 
 class MixedInputFusedMultiHeadAttentionDecode:
+    queries_per_input_row = 1
+
     def __init__(
         self,
         kv_splits,
@@ -135,7 +155,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
         self.head_tile = head_tile
         self.problem_shape = problem_shape
         self.query_group = query_group
-        self.original_heads_per_kv = original_heads_per_kv
+        # Native Q is indexed by original row. A byte-union input row carries
+        # all six queries, while its output and reader bits address individual queries.
+        self.heads_per_query = original_heads_per_kv
+        self.input_heads_per_kv = original_heads_per_kv * self.queries_per_input_row
+        self.byte_union = self.queries_per_input_row > 1
         self.caller_allocates_scratch = caller_allocates_scratch
         self.reuse_work = reuse_work
         self.device_sm_count = device_sm_count
@@ -157,7 +181,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         self.softmax_head_tile = head_tile // softmax_warpgroups
         self.softmax_head_tiles = (
             (32, 32, 8)
-            if head_tile == 72
+            if head_tile == 72 and not self.byte_union
             else (self.softmax_head_tile,) * softmax_warpgroups
         )
         assert sum(self.softmax_head_tiles) == head_tile
@@ -190,7 +214,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         self.prefetch_private_kv = False
         self.prefetch_private_kv_warp = self.mma_kq_warp_id + 2
         self.overlap_private_tail = False
-        if original_heads_per_kv == 12 and problem_shape[2] == 2:
+        if self.input_heads_per_kv == 12 and problem_shape[2] == 2:
             self.threads_per_cta = (
                 max(warpgroup_id, 4) * warpgroup_threads
                 if launch_threads_per_cta is None
@@ -215,7 +239,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 (query_group in (4, 6, 8) and head_tile == 12 * query_group)
                 or (query_group == 2 and head_tile == 32)
             )
-        elif original_heads_per_kv == 12:
+        elif self.input_heads_per_kv == 12:
             self.overlap_private_tail = (
                 kv_splits == 1
                 and bf16_async_ready
@@ -232,7 +256,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         else:
             self.overlap_private_tail = private_tail_workers > 0
             assert private_tail_workers in (0, 2, 6)
-        self.sp_stages = 1 if self.prefetch_private_kv else 2
+        self.sp_stages = 1 if self.prefetch_private_kv or self.byte_union else 2
         if prefetch_fp8_tail:
             assert original_heads_per_kv == 12 and problem_shape[2] == 2
             assert query_group == 1 and kv_splits == 1
@@ -294,7 +318,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         tid: cutlass.Int32,
     ):
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             warp = cute.arch.make_warp_uniform(tid // 32)
             mismatches = cute.make_tensor(
@@ -343,7 +367,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
             cute.arch.sync_threads()
             return shared_prefix
         else:
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 first = selected_slots[pair_row * self.query_group, 0]
                 first_different = cutlass.Boolean(False)
                 for other in cutlass.range_constexpr(1, self.query_group):
@@ -416,13 +440,13 @@ class MixedInputFusedMultiHeadAttentionDecode:
     def _sync_work_threads(self):
         if cutlass.const_expr(self.work_sync_threads != 0):
             if cutlass.const_expr(
-                self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
             ):
                 pipeline.NamedBarrier(
                     barrier_id=11, num_threads=self.work_sync_threads
                 ).arrive_and_wait()
             else:
-                if cutlass.const_expr(self.original_heads_per_kv == 12):
+                if cutlass.const_expr(self.input_heads_per_kv == 12):
                     pipeline.NamedBarrier(
                         barrier_id=11, num_threads=self.work_sync_threads
                     ).arrive_and_wait()
@@ -437,11 +461,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
     def _sync_cluster_work(self):
         if cutlass.const_expr(self.work_sync_threads != 0):
             if cutlass.const_expr(
-                self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
             ):
                 self._sync_work_threads()
             else:
-                if cutlass.const_expr(self.original_heads_per_kv == 12):
+                if cutlass.const_expr(self.input_heads_per_kv == 12):
                     self._sync_work_threads()
                 else:
                     pipeline.NamedBarrier(
@@ -471,11 +495,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
             if tid % 32 == 0:
                 scratch[tid // 32] = cutlass.Int32(warp_aligned)
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             self._sync_work_threads()
         else:
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 self._sync_work_threads()
             else:
                 cute.arch.sync_threads()
@@ -487,21 +511,21 @@ class MixedInputFusedMultiHeadAttentionDecode:
             if tid == 0:
                 scratch[576] = cutlass.Int32(all_aligned)
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             self._sync_work_threads()
         else:
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 self._sync_work_threads()
             else:
                 cute.arch.sync_threads()
         eligible = scratch[576] != 0
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             self._sync_work_threads()
         else:
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 self._sync_work_threads()
             else:
                 cute.arch.sync_threads()
@@ -511,11 +535,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 if tid < 64:
                     scratch[512 + tid] = cutlass.Int32(0)
             if cutlass.const_expr(
-                self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
             ):
                 self._sync_work_threads()
             else:
-                if cutlass.const_expr(self.original_heads_per_kv == 12):
+                if cutlass.const_expr(self.input_heads_per_kv == 12):
                     self._sync_work_threads()
                 else:
                     cute.arch.sync_threads()
@@ -534,11 +558,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         cute.arch.popc(matches)
                     )
             if cutlass.const_expr(
-                self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
             ):
                 self._sync_work_threads()
             else:
-                if cutlass.const_expr(self.original_heads_per_kv == 12):
+                if cutlass.const_expr(self.input_heads_per_kv == 12):
                     self._sync_work_threads()
                 else:
                     cute.arch.sync_threads()
@@ -558,11 +582,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 if scan_warp == 15:
                     scratch[544 + scan_bucket] = prefix
             if cutlass.const_expr(
-                self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
             ):
                 self._sync_work_threads()
             else:
-                if cutlass.const_expr(self.original_heads_per_kv == 12):
+                if cutlass.const_expr(self.input_heads_per_kv == 12):
                     self._sync_work_threads()
                 else:
                     cute.arch.sync_threads()
@@ -576,11 +600,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         prefix = prefix + peer
                 scratch[544 + tid] = prefix - count
             if cutlass.const_expr(
-                self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
             ):
                 self._sync_work_threads()
             else:
-                if cutlass.const_expr(self.original_heads_per_kv == 12):
+                if cutlass.const_expr(self.input_heads_per_kv == 12):
                     self._sync_work_threads()
                 else:
                     cute.arch.sync_threads()
@@ -590,11 +614,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 )
                 store_smem_prefix_block(ordered.iterator + position * 4, first_slot)
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             self._sync_work_threads()
         else:
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 self._sync_work_threads()
             else:
                 cute.arch.sync_threads()
@@ -683,8 +707,27 @@ class MixedInputFusedMultiHeadAttentionDecode:
             )
             logical_address = smem_base + row * 128 + col + smem_stage * 16384
             swizzled_address = logical_address ^ ((logical_address >> 3) & 0x70)
-            _cp_async_16_addr(cutlass.Int64(swizzled_address), source)
-            _cp_async_16_addr(cutlass.Int64(swizzled_address ^ 64), source + 64)
+            if cutlass.const_expr(self.byte_union):
+                # Zero-fill union padding so a value in an unused cache page
+                # (including NaN) cannot enter the probability-value MMA.
+                size = cutlass.Int32(16) if candidate > 0 else cutlass.Int32(0)
+                for half in cutlass.range_constexpr(2):
+                    dest = cute.make_ptr(
+                        cutlass.Uint8,
+                        swizzled_address ^ (half * 64),
+                        cute.AddressSpace.smem,
+                        assumed_align=16,
+                    )
+                    src = cute.make_ptr(
+                        cutlass.Uint8,
+                        source + half * 64,
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    copy_gmem_to_smem_u128_zfill(dest, src, size)
+            else:
+                _cp_async_16_addr(cutlass.Int64(swizzled_address), source)
+                _cp_async_16_addr(cutlass.Int64(swizzled_address ^ 64), source + 64)
         cute.arch.cp_async_commit_group()
 
     @cute.jit
@@ -750,7 +793,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         )
         swizzled_base = logical_base ^ ((logical_base >> 3) & 0x70)
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             for iteration in cutlass.range(
                 16, unroll=2 if self.head_tile in (72, 96) else 4
@@ -769,7 +812,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 )
                 self._gather_bf16_u128(destination, source, raw)
         else:
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 for iteration in cutlass.range(16, unroll=2):
                     raw = cute.arch.shuffle_sync(
                         raw_slot, iteration * 2 + lane_idx // 16
@@ -852,7 +895,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         kv_smem_dtype: Type[cutlass.Numeric],
     ):
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             """Copy both D128 halves using one cached slot and source address."""
             # Lanes exchange raw ids, so every copy can tell padding apart.
@@ -893,7 +936,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 self._gather_bf16_u128(second_destination, source + 128, raw)
             cute.arch.cp_async_commit_group()
         else:
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 """Copy both D128 halves using one cached slot and source address."""
                 # Lanes exchange raw ids, so every copy can tell padding apart.
                 base_row = warpgroup_tidx // 16
@@ -992,7 +1035,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         kv_smem_dtype: Type[cutlass.Numeric],
     ):
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             if cutlass.const_expr(
                 stream_item == 0
@@ -1013,7 +1056,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 kv_smem_dtype,
             )
         else:
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 if cutlass.const_expr(
                     stream_item == 0
                     or (stream_item % 2 == 1 and stream_item != stream_length - 1)
@@ -1048,21 +1091,21 @@ class MixedInputFusedMultiHeadAttentionDecode:
         scale_qs: cutlass.Float32,
     ):
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             if (
                 warp_idx >= self.private_tail_start_warp
                 and warp_idx < self.private_tail_start_warp + self.private_tail_warps
             ):
                 for head_round in cutlass.range_constexpr(
-                    cute.ceil_div(self.original_heads_per_kv, self.private_tail_warps)
+                    cute.ceil_div(self.input_heads_per_kv, self.private_tail_warps)
                 ):
                     head = (
                         warp_idx
                         - self.private_tail_start_warp
                         + head_round * self.private_tail_warps
                     )
-                    if head < self.original_heads_per_kv:
+                    if head < self.input_heads_per_kv:
                         q_head = q_head_offset + head
                         query_values = cute.make_rmem_tensor(8, cutlass.Float32)
                         numerator = cute.make_rmem_tensor(8, cutlass.Float32)
@@ -1117,7 +1160,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                             partial[head, 256] = maximum
                             partial[head, 257] = denominator
         else:
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 extra_warp_start = (
                     self.threads_per_cta // warp_threads - self.private_tail_extra_warps
                 )
@@ -1135,24 +1178,22 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         // self.query_group
                     )
                     kv_head = q_head_offset // (heads_per_query * self.query_group)
-                    original_q_heads = (
-                        self.original_heads_per_kv * self.problem_shape[2]
-                    )
+                    original_q_heads = self.input_heads_per_kv * self.problem_shape[2]
                     for head_round in cutlass.range(
                         cute.ceil_div(
-                            self.original_heads_per_kv * self.query_group,
+                            self.input_heads_per_kv * self.query_group,
                             self.private_tail_workers,
                         ),
                         unroll=1,
                     ):
                         head = worker + head_round * self.private_tail_workers
-                        if head < self.original_heads_per_kv * self.query_group:
+                        if head < self.input_heads_per_kv * self.query_group:
                             # Each grouped query retains its original Q row and private slots.
                             original_row = (
                                 row_idx * self.query_group + head // heads_per_query
                             )
                             original_head = (
-                                kv_head * self.original_heads_per_kv
+                                kv_head * self.input_heads_per_kv
                                 + head % heads_per_query
                             )
                             query_values = cute.make_rmem_tensor(8, cutlass.Float32)
@@ -1216,7 +1257,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     # Two available warps each own three heads; larger launches keep
                     # one head per warp. A head's arithmetic and private slots agree.
                     for head_round in cutlass.range(
-                        self.original_heads_per_kv // self.private_tail_workers,
+                        self.input_heads_per_kv // self.private_tail_workers,
                         unroll=1,
                     ):
                         head = worker + head_round * self.private_tail_workers
@@ -1397,18 +1438,18 @@ class MixedInputFusedMultiHeadAttentionDecode:
         )
         bucket_prefix = (
             eligible
-            and self.original_heads_per_kv == 12
+            and self.input_heads_per_kv == 12
             and (kv_heads == 1 or self.query_group != 2 or self.large_query_grid)
         )
         single_work512 = (
             eligible
-            and self.original_heads_per_kv == 6
+            and self.input_heads_per_kv == 6
             and kv_heads == 1
             and self.query_group in (3, 4)
             and self.threads_per_cta == 640
         )
         native_head_tile = self.head_tile in (48, 72, 96)
-        if self.original_heads_per_kv == 12 and kv_heads == 2:
+        if self.input_heads_per_kv == 12 and kv_heads == 2:
             register_budget = (
                 (128, 56, 80)
                 if bucket_prefix
@@ -1419,7 +1460,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 if bucket_prefix
                 else self.threads_per_cta if native_head_tile else None
             )
-        elif self.original_heads_per_kv == 12:
+        elif self.input_heads_per_kv == 12:
             register_budget = (
                 (128, 48, 72)
                 if self.head_tile == 48
@@ -1439,7 +1480,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
             self.query_rows_per_cta,
             self.distinct_bf16_smem_slots,
             self.bf16_async_ready,
-            _head_tile_for_geometry(self.original_heads_per_kv, bf16_kv, 1),
+            _head_tile_for_geometry(self.input_heads_per_kv, bf16_kv, 1),
             (
                 None,
                 original_query.shape[1],
@@ -1448,7 +1489,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 _HEAD_DIM,
             ),
             1,
-            self.original_heads_per_kv,
+            self.input_heads_per_kv,
             True,
             False,
             1,
@@ -1461,20 +1502,18 @@ class MixedInputFusedMultiHeadAttentionDecode:
             bucket_prefix=bucket_prefix,
             leader_first=False,
             producer_warpgroups=(
-                1
-                if eligible and self.original_heads_per_kv == 12
-                else _CONVERT_WARPGROUPS
+                1 if eligible and self.input_heads_per_kv == 12 else _CONVERT_WARPGROUPS
             ),
             private_tail_workers=(
                 (2 if single_work512 else 6 if self.threads_per_cta >= 640 else 2)
-                if eligible and self.original_heads_per_kv == 6 and kv_heads == 1
+                if eligible and self.input_heads_per_kv == 6 and kv_heads == 1
                 else 0
             ),
             cached_bf16_lookahead=(
                 eligible
                 and self.query_group == 4
                 and self.threads_per_cta >= 640
-                and self.original_heads_per_kv == 6
+                and self.input_heads_per_kv == 6
                 and kv_heads == 1
             ),
             work_sync_threads=(
@@ -1634,7 +1673,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
         tmem_capacity = 512
         cvt_stage_cols = mma_tile_k * mma_dtype.width // 32
         self.cvt_stages = (tmem_capacity - tmem_alloc_cols) // cvt_stage_cols
-        self.cvt_stages = min(self.cvt_stages, 8)
+        self.cvt_stages = min(self.cvt_stages, 4 if self.byte_union else 8)
+        if cutlass.const_expr(self.byte_union):
+            # K0/K1/V0/V1 consume four consecutive conversion stages. The last
+            # K and V retirements also signal S-ready and the single P stage free.
+            assert self.q_stages == 2 and self.cvt_stages == 4 and self.sp_stages == 1
         if cutlass.const_expr(not bf16_kv):
             tmem_alloc_cols += self.cvt_stages * cvt_stage_cols
         self.tmem_alloc_cols = 2 ** math.ceil(
@@ -1652,6 +1695,8 @@ class MixedInputFusedMultiHeadAttentionDecode:
         )  # P
         if cutlass.const_expr(not bf16_kv):
             smem_alloc_bits += (selected_slots.shape[1] // 128) * 128 * 32  # staged ids
+            if cutlass.const_expr(self.byte_union):
+                smem_alloc_bits += (selected_slots.shape[1] // 128) * 32 * 32
             # Per-warp prefix tile counts (16-byte aligned).
             smem_alloc_bits += 128 + (self.threads_per_cta // warp_threads) * 32
             if cutlass.const_expr(self.prefetch_fp8_tail):
@@ -1672,10 +1717,13 @@ class MixedInputFusedMultiHeadAttentionDecode:
             # stages now stay owned until the corresponding MMA completes.
             self.cvt_stages = self.kv_stages
         _, h_q, h_k, s_k, d = problem_shape
-        b = output_tensor.shape[0] // self.query_group
+        if cutlass.const_expr(self.byte_union):
+            b = q_tensor.shape[0]
+        else:
+            b = output_tensor.shape[0] // self.query_group
         h_r = h_q // h_k
         if cutlass.const_expr(self.direct_query):
-            original_hr = self.original_heads_per_kv
+            original_hr = self.input_heads_per_kv
             original_hq = original_hr * h_k
             # Keep head and query as separate TMA dimensions. Their source
             # strides select the original Q rows without a global packed copy.
@@ -1718,9 +1766,9 @@ class MixedInputFusedMultiHeadAttentionDecode:
         q_mma_tile_mnk = mma_tile_mnk
         if cutlass.const_expr(self.direct_query):
             query_head_tile = h_r // self.query_group
-            if cutlass.const_expr(query_head_tile != self.original_heads_per_kv):
+            if cutlass.const_expr(query_head_tile != self.input_heads_per_kv):
                 if cutlass.const_expr(
-                    self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                    self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
                 ):
                     q_mma_tile_mnk = (
                         mma_tile_mnk[0],
@@ -1728,7 +1776,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         mma_tile_mnk[2],
                     )
                 else:
-                    if cutlass.const_expr(self.original_heads_per_kv == 12):
+                    if cutlass.const_expr(self.input_heads_per_kv == 12):
                         q_mma_tile_mnk = (
                             mma_tile_mnk[0],
                             (query_head_tile, self.query_group),
@@ -1753,20 +1801,27 @@ class MixedInputFusedMultiHeadAttentionDecode:
         scale_qs_log2_e = scale_qs * log2_e
         n_tiles = cute.ceil_div(h_r, blk_tile_h)
         l_tiles = cute.ceil_div(b, self.query_rows_per_cta) * h_k
-        original_hr = self.original_heads_per_kv
+        original_hr = self.input_heads_per_kv
         original_hq = original_hr * h_k
         padded_hr = h_r // self.query_group
-        output_layout = cute.make_layout(
-            (d, ((padded_hr, self.query_group), h_k), b),
-            stride=(
-                1,
-                ((d, original_hq * d), original_hr * d),
-                self.query_group * original_hq * d,
-            ),
-        )
+        if cutlass.const_expr(self.byte_union):
+            output_heads = self.heads_per_query * h_k
+            output_layout = cute.make_layout(
+                (d, output_heads, output_tensor.shape[0]),
+                stride=(1, d, output_heads * d),
+            )
+        else:
+            output_layout = cute.make_layout(
+                (d, ((padded_hr, self.query_group), h_k), b),
+                stride=(
+                    1,
+                    ((d, original_hq * d), original_hr * d),
+                    self.query_group * original_hq * d,
+                ),
+            )
         o = cute.make_tensor(o_iter, output_layout)
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             self.scratch_arena_bytes = (
                 ((224 + 20 * mma_tile_n + 127) // 128) * 128
@@ -1838,6 +1893,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         scale_qs: cutlass.Float32,
         scale_qs_log2_e: cutlass.Float32,
         scale_o: cutlass.Float32,
+        union_meta: Optional[cute.Tensor] = None,
     ):
         self.decode_work(
             blk_tile_shd,
@@ -1866,6 +1922,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
             0,
             0,
             q_source,
+            union_meta,
         )
 
     @cute.kernel
@@ -1927,16 +1984,16 @@ class MixedInputFusedMultiHeadAttentionDecode:
         _, _, query_work = cute.arch.block_idx()
         _, _, kv_heads, _, _ = self.problem_shape
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             query_row = self._map_query_row(query_work, kv_heads, pair_prefix_shared)
         else:
-            if cutlass.const_expr(not (self.original_heads_per_kv == 12)):
+            if cutlass.const_expr(not (self.input_heads_per_kv == 12)):
                 smem = utils.SmemAllocator()
                 prefix_scratch = smem.allocate_array(
                     cutlass.Int32, self.threads_per_cta // 32 + 2, byte_alignment=16
                 )
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 query_row = query_work // kv_heads
             else:
                 query_row = self._map_query_row_in_cta(
@@ -1945,7 +2002,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
         kv_head = query_work % kv_heads
         pair_row = query_row // self.query_group
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             arena = utils.SmemAllocator().allocate_array(
                 cutlass.Int8, self.scratch_arena_bytes, byte_alignment=128
@@ -2053,11 +2110,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         cute.arch.relinquish_tmem_alloc_permit()
                         cute.arch.dealloc_tmem(tmem_ptr, self.tmem_alloc_cols)
         else:
-            if cutlass.const_expr(not (self.original_heads_per_kv == 12)):
+            if cutlass.const_expr(not (self.input_heads_per_kv == 12)):
                 shared_prefix = self._classify_prefix_in_cta(
                     pair_selected_slots, pair_row, prefix_scratch, tid
                 )
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 arena = utils.SmemAllocator().allocate_array(
                     cutlass.Int8,
                     self.scratch_arena_bytes,
@@ -2067,7 +2124,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 arena = smem.allocate_array(
                     cutlass.Int8, self.scratch_arena_bytes, byte_alignment=128
                 )
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 if cutlass.const_expr(self.prefix_in_cta):
                     shared_prefix = self._shared_prefix_in_cta(
                         pair_selected_slots,
@@ -2080,7 +2137,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     shared_prefix = pair_prefix_shared[pair_row] != 0
             if not shared_prefix or query_row % self.query_group == 0:
                 tmem_cell = cute.recast_ptr(arena, dtype=cutlass.Int32)
-                if cutlass.const_expr(self.original_heads_per_kv == 12):
+                if cutlass.const_expr(self.input_heads_per_kv == 12):
                     if cutlass.const_expr(single_config.work_sync_threads != 0):
                         if not shared_prefix and tid >= single_config.work_sync_threads:
                             # Idle warps release registers before the existing allocation join.
@@ -2126,7 +2183,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         cute.arch.relinquish_tmem_alloc_permit()
                         cute.arch.dealloc_tmem(tmem_ptr, self.tmem_alloc_cols)
                 else:
-                    if cutlass.const_expr(self.original_heads_per_kv == 12):
+                    if cutlass.const_expr(self.input_heads_per_kv == 12):
                         if cutlass.const_expr(single_config.work_sync_threads == 0):
                             active_work = cutlass.Boolean(True)
                         else:
@@ -2266,13 +2323,14 @@ class MixedInputFusedMultiHeadAttentionDecode:
         warpgroup_widx,
         staged_slots: cute.Tensor,
         use_staged_mask: cutlass.Constexpr[bool],
+        reader_words: cute.Tensor,
+        cvt_pipeline_ptr: cute.Pointer,
     ):
         if cutlass.const_expr(self.register_budget is not None):
-            # 128*208 + 384*80 = 57344 registers from the CTA pool.
             cute.arch.setmaxregister_increase(self.register_budget[0])
         # Pairwise softmax arithmetic needs an even bound; padded P stays zero.
         active_columns = (
-            min(softmax_head_tile, cute.ceil_div(self.original_heads_per_kv, 2) * 2)
+            min(softmax_head_tile, cute.ceil_div(self.input_heads_per_kv, 2) * 2)
             if self.query_group == 1
             and self.head_tile == softmax_head_tile
             and tAsK.element_type is not cutlass.BFloat16
@@ -2286,10 +2344,11 @@ class MixedInputFusedMultiHeadAttentionDecode:
         lane_store_max = lane_idx < softmax_head_tile
         softmax_dice = (None, None, None)
         # Construct tiled copies
-        tmem_op_width = 32
-        tmem_op_repeat = tcgen05.Repetition(
-            softmax_head_tile * acc_dtype.width // tmem_op_width
-        )
+        # The byte-union softmax uses eight-column TMEM stripes.
+        stripe_heads = 8 if self.byte_union else softmax_head_tile
+        stripes = softmax_head_tile // stripe_heads
+        first_stripe = softmax_copy_group * stripes
+        tmem_op_repeat = tcgen05.Repetition(stripe_heads * acc_dtype.width // 32)
         tmem_load_atom_s = cute.make_copy_atom(
             tcgen05.Ld32x32bOp(tmem_op_repeat), acc_dtype
         )
@@ -2308,30 +2367,35 @@ class MixedInputFusedMultiHeadAttentionDecode:
         tStS = thr_load_s.partition_S(
             tCtS
         )  # (CPY, #CPY_MMA, #CPY_M, #CPY_N, stages_sp)
-        tStS = tStS[None, softmax_copy_group, None, None, None]
+        tStS_all = tStS
+        tStS = tStS_all[None, first_stripe, None, None, None]
         cS = cute.make_identity_tensor((mma_tile_m, mma_tile_n))
         tOcS = thrblk_mma_kq.partition_C(cS)
         tScS = thr_load_s.partition_D(tOcS)
-        tScS = tScS[None, softmax_copy_group, None, None]
+        tScS = tScS[None, first_stripe, None, None]
         tSsP = thr_load_s.partition_D(
             tCsP
         )  # (CPY, #CPY_MMA, #CPY_M, #CPY_N, stages_sp)
-        tSsP = tSsP[None, softmax_copy_group, None, None, None]
+        tSsP_all = tSsP
+        tSsP = tSsP_all[None, first_stripe, None, None, None]
 
         # Partition O
         tStO = thr_load_s.partition_S(
             tCtO
         )  # (CPY, #CPY_MMA, #CPY_M, #CPY_N, #TILE_DM, #TILE_HN)
-        tStO = tStO[None, softmax_copy_group, None, None, None, None]
+        tStO_all = tStO
+        tStO = tStO_all[None, first_stripe, None, None, None, None]
         tSsO = thr_load_s.partition_D(
             tCsO
         )  # (CPY, #CPY_MMA, #CPY_M, #CPY_N, #TILE_DM, #TILE_HN)
-        tSsO = tSsO[None, softmax_copy_group, None, None, None, None]
+        tSsO_all = tSsO
+        tSsO = tSsO_all[None, first_stripe, None, None, None, None]
         tSrO = cute.make_rmem_tensor_like(tSsO)
         cO = cute.make_identity_tensor((blk_tile_d, blk_tile_h))
         tOcO = thrblk_mma_vp.partition_C(cO)
         tScO = thr_load_s.partition_D(tOcO)
-        tScO = tScO[None, softmax_copy_group, None, None]
+        tScO_all = tScO
+        tScO = tScO_all[None, first_stripe, None, None]
         if cutlass.const_expr(self.scalar_softmax_stats or skip_vector_correction):
             # Eight-head fragments permit a whole warp to skip
             # identity correction without masking TMEM instructions.
@@ -2352,9 +2416,18 @@ class MixedInputFusedMultiHeadAttentionDecode:
 
         # Partition colmax and initialize in RF
         tSsM = thr_load_s.partition_D(tCsM)  # (CPY, #CPY_MMA, #CPY_M, #CPY_N)
-        tSsM = tSsM[None, softmax_copy_group, None, None]
+        tSsM = tSsM[None, first_stripe, None, None]
+        if cutlass.const_expr(self.byte_union):
+            tSsM = cute.make_tensor(
+                sM.iterator + sM.layout((0, softmax_head_offset)),
+                cute.make_layout((softmax_head_tile,)),
+            )
         if cutlass.const_expr(self.scalar_softmax_stats):
-            previous_max_lane = cutlass.Float32(-cutlass.Float32.inf)
+            previous_max_lane = (
+                cutlass.Float32(-3.4028234663852886e38)
+                if cutlass.const_expr(self.byte_union)
+                else cutlass.Float32(-cutlass.Float32.inf)
+            )
         else:
             tSrM_prev = cute.make_rmem_tensor_like(tSsM)
             tSrM_prev.fill(-cutlass.Float32.inf)
@@ -2362,21 +2435,34 @@ class MixedInputFusedMultiHeadAttentionDecode:
         # Partition colsum and initialize in RF
         # Each thread maintains a local colsum in RF, smem reduction happens after loop
         tSsL = thr_load_s.partition_D(tCsL)  # (CPY, #CPY_MMA, #CPY_M, #CPY_N, WARPS)
-        tSsL = tSsL[None, softmax_copy_group, None, None, None]
+        tSsL = tSsL[None, first_stripe, None, None, None]
+        if cutlass.const_expr(self.byte_union):
+            tSsL = cute.make_tensor(
+                sL.iterator + sL.layout((0, softmax_head_offset, 0)),
+                cute.make_layout(
+                    (softmax_head_tile, 1, 1, warpgroup_warps),
+                    stride=(1, 0, 0, mma_tile_n),
+                ),
+            )
         tSrL = cute.make_rmem_tensor_like(tSsL[softmax_dice + (0,)])
         tSrL.fill(cutlass.Float32(0))
 
         assert warp_threads >= cute.size(tSsM)
 
-        # Initialize O
-        tSrO.fill(cutlass.Float32(0))
-        cute.copy(thr_store_o, tSrO, tStO)
-        # Initial O must be visible before the first P commit enables PV.
-        cute.arch.fence_view_async_tmem_store()
+        if cutlass.const_expr(not self.byte_union):
+            tSrO.fill(cutlass.Float32(0))
+            for sub in cutlass.range_constexpr(stripes):
+                initial_o = tStO_all[None, first_stripe + sub, None, None, None, None]
+                cute.copy(thr_store_o, tSrO, initial_o)
+            cute.arch.fence_view_async_tmem_store()
 
         # Initialize colsum and colmax in smem and wait
         if warpgroup_widx == 0 and lane_store_max:
-            tSsM[lane_idx] = -cutlass.Float32.inf
+            tSsM[lane_idx] = (
+                cutlass.Float32(-3.4028234663852886e38)
+                if cutlass.const_expr(self.byte_union)
+                else -cutlass.Float32.inf
+            )
         if warpgroup_widx == 1 and lane_store_max:
             tSsL[lane_idx] = cutlass.Float32(0)
         softmax_nbar.arrive_and_wait()
@@ -2384,19 +2470,46 @@ class MixedInputFusedMultiHeadAttentionDecode:
         #
         # Sequence loop
         #
+        # Within +/-64 in base-2 units, probabilities, up to one full union's
+        # denominator, and the numerator with E4M3FN values all fit FP32/BF16.
+        # Keep pivot zero until one participating warp observes a larger score.
+        use_online_max = cutlass.Boolean(not self.byte_union)
         for s in cutlass.range(iters_s):
+            if cutlass.const_expr(self.byte_union):
+                # Independent maximum chains shorten the dependency path across 32 heads.
+                raw_bounds = cute.make_rmem_tensor((4,), cutlass.Float32)
+                raw_bounds.fill(cutlass.Float32(0))
             selected_tile = kv_split_idx + s * kv_splits
             active_head_group = cutlass.Boolean(True)
             # Load S from tmem
-            s_handle = s_consumer.wait_and_advance()
-            tSrS = cute.make_rmem_tensor(tSsP.shape[:-1], acc_dtype)
-            if active_head_group:
+            if cutlass.const_expr(self.byte_union):
+                # K1 marks the last MMA writing this tile's S. QK still waits
+                # for every softmax reader to release S before writing it again.
+                last_k_empty = cvt_pipeline_ptr + self.cvt_stages + 1
+                cute.arch.mbarrier_wait(last_k_empty, s & 1)
+                s_handle = s_consumer.wait_and_advance(True)
+            else:
+                s_handle = s_consumer.wait_and_advance()
+            score_shape = (softmax_head_tile,) if self.byte_union else tSsP.shape[:-1]
+            tSrS = cute.make_rmem_tensor(score_shape, acc_dtype)
+            if cutlass.const_expr(self.byte_union):
+                for sub in cutlass.range_constexpr(stripes):
+                    score_source = tStS_all[
+                        None, first_stripe + sub, None, None, s_handle.index
+                    ]
+                    score_fragment = cute.make_rmem_tensor(tSsP.shape[:-1], acc_dtype)
+                    cute.copy(thr_load_s, score_source, score_fragment)
+                    cute.arch.fence_view_async_tmem_load()
+                    for j in cutlass.range_constexpr(stripe_heads):
+                        tSrS[sub * stripe_heads + j] = score_fragment[j]
+            elif active_head_group:
                 cute.copy(thr_load_s, tStS[softmax_dice + (s_handle.index,)], tSrS)
                 cute.arch.fence_view_async_tmem_load()
             s_handle.release()
 
-            tSrValid = cute.make_rmem_tensor(tSrS.shape, cutlass.Int32)
-            tSrP = cute.make_rmem_tensor(tSsP.shape[:-1], mma_dtype)
+            if cutlass.const_expr(not self.byte_union):
+                tSrValid = cute.make_rmem_tensor(tSrS.shape, cutlass.Int32)
+            tSrP = cute.make_rmem_tensor(score_shape, mma_dtype)
             tSrP.fill(cutlass.BFloat16(0))
             tSrP_f32 = cute.make_rmem_tensor(tSrS.shape, acc_dtype)
             tSrP_f32.fill(cutlass.Float32(0))
@@ -2411,16 +2524,28 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 # Invalid entries load slot 1, which the caller keeps finite.
                 # Mask their logits using the original selection so
                 # they never contribute to the softmax.
+                if cutlass.const_expr(self.byte_union):
+                    # This lane visits the same token for all of its head columns.
+                    token = tScS[0][0]
+                    readers = (
+                        reader_words[selected_tile * 32 + token // 4]
+                        >> (8 * (token % 4))
+                    ) & 255
                 for i in cutlass.range_constexpr(active_columns):
-                    score_coord = tScS[i]
-                    selected_idx = selected_tile * blk_tile_s + score_coord[0]
-                    valid = cutlass.Boolean(False)
-                    if (
+                    if cutlass.const_expr(not self.byte_union):
+                        score_coord = tScS[i]
+                        selected_idx = selected_tile * blk_tile_s + score_coord[0]
+                        valid = cutlass.Boolean(False)
+                    if cutlass.const_expr(self.byte_union):
+                        raw_bounds[i % 4] = cute.arch.fmax(
+                            raw_bounds[i % 4], abs(tSrS[i])
+                        )
+                    elif (
                         selected_idx < 2048
                         and head_offset + score_coord[1] < heads_per_kv
                         and (head_offset + score_coord[1])
                         % (heads_per_kv // self.query_group)
-                        < self.original_heads_per_kv
+                        < self.input_heads_per_kv
                     ):
                         source_row = row_idx
                         source_column = selected_idx
@@ -2430,69 +2555,150 @@ class MixedInputFusedMultiHeadAttentionDecode:
                             valid = staged_slots[s * blk_tile_s + score_coord[0]] > 0
                         else:
                             valid = selected_slots[source_row, source_column] > 0
-                    tSrValid[i] = cutlass.Int32(1) if valid else cutlass.Int32(0)
-                    if not valid:
-                        tSrS[i] = cutlass.Float32(-1.0e30)
+                    if cutlass.const_expr(not self.byte_union):
+                        tSrValid[i] = cutlass.Int32(1) if valid else cutlass.Int32(0)
+                        if not valid:
+                            tSrS[i] = cutlass.Float32(-1.0e30)
 
-                # Reduce colmax in warp RF
-                tSrM_lane = cutlass.Float32(0)  # Avoid dynamic register indexing
-                for i in cutlass.range_constexpr(active_columns):
-                    reduced_max = warp_fmax(tSrS[i])
-                    if cutlass.const_expr(not self.scalar_softmax_stats):
-                        tSrM[i] = reduced_max
-                    if i == lane_idx:
-                        tSrM_lane = reduced_max
-
-                # Reduce colmax in smem
-                if lane_store_max:
-                    smem_fmax(tSsM.iterator + tSsM.layout(lane_idx), tSrM_lane)
-
-                # Wait for colmax then load
-                softmax_nbar.arrive_and_wait()
-                # One lane owns each head statistic. Broadcast it
-                # where used instead of keeping per-head RF arrays.
-                if cutlass.const_expr(self.scalar_softmax_stats):
-                    if lane_store_max:
-                        max_lane = tSsM[lane_idx]
-                else:
-                    cute.autovec_copy(tSsM, tSrM)
-
-                if cutlass.const_expr(tAsK.element_type is not cutlass.BFloat16):
-                    # Capture this tile's maxima in every warp before a faster
-                    # warp can raise the shared maxima for the next tile.
-                    softmax_nbar.arrive_and_wait()
-
-                # Compute online softmax
-                for i in cutlass.range_constexpr(0, active_columns, 2):
-                    if cutlass.const_expr(self.scalar_softmax_stats):
-                        max_f32x2 = (
-                            cute.arch.shuffle_sync(max_lane, i),
-                            cute.arch.shuffle_sync(max_lane, i + 1),
+                if cutlass.const_expr(self.byte_union):
+                    if not use_online_max:
+                        tid, _, _ = cute.arch.thread_idx()
+                        largest_raw = cute.arch.fmax(
+                            cute.arch.fmax(raw_bounds[0], raw_bounds[1]),
+                            cute.arch.fmax(raw_bounds[2], raw_bounds[3]),
                         )
+                        refresh = _softmax_group_any(
+                            largest_raw * abs(scale_qs_log2_e) > 64.0, tid // 128 + 8
+                        )
+                        if refresh:
+                            # A head with previous probability mass used pivot zero.
+                            # Leave empty heads at the initial maximum, including
+                            # heads whose first valid score is very negative.
+                            for i in cutlass.range_constexpr(active_columns):
+                                seen = warp_fmax(tSrL[i]) > 0
+                                if seen and i == lane_idx:
+                                    smem_fmax(
+                                        tSsM.iterator + tSsM.layout(lane_idx),
+                                        cutlass.Float32(0),
+                                    )
+                            softmax_nbar.arrive_and_wait()
+                            if lane_store_max:
+                                previous_max_lane = tSsM[lane_idx]
+                            softmax_nbar.arrive_and_wait()
+                            use_online_max = cutlass.Boolean(True)
+                if use_online_max:
+                    if cutlass.const_expr(self.byte_union):
+                        for i in cutlass.range_constexpr(active_columns):
+                            member = (softmax_head_offset + i) // self.heads_per_query
+                            if ((readers >> member) & 1) == 0:
+                                tSrS[i] = -cutlass.Float32.inf
+                    # Reduce colmax in warp RF
+                    tSrM_lane = cutlass.Float32(0)  # Avoid dynamic register indexing
+                    for i in cutlass.range_constexpr(active_columns):
+                        reduced_max = warp_fmax(tSrS[i])
+                        if cutlass.const_expr(not self.scalar_softmax_stats):
+                            tSrM[i] = reduced_max
+                        if i == lane_idx:
+                            tSrM_lane = reduced_max
+
+                    # Reduce colmax in smem
+                    if lane_store_max:
+                        smem_fmax(tSsM.iterator + tSsM.layout(lane_idx), tSrM_lane)
+
+                    # Wait for colmax then load
+                    softmax_nbar.arrive_and_wait()
+                    # One lane owns each head statistic. Broadcast it
+                    # where used instead of keeping per-head RF arrays.
+                    if cutlass.const_expr(self.scalar_softmax_stats):
+                        if lane_store_max:
+                            max_lane = tSsM[lane_idx]
                     else:
-                        max_f32x2 = (tSrM[i], tSrM[i + 1])
-                    p_f32x2 = fadd2(
-                        (tSrS[i], tSrS[i + 1]),
-                        (-max_f32x2[0], -max_f32x2[1]),
-                    )
-                    p_f32x2 = fmul2(p_f32x2, (scale_qs_log2_e, scale_qs_log2_e))
-                    tSrP_f32[i] = (
-                        exp2(p_f32x2[0]) if tSrValid[i] != 0 else cutlass.Float32(0.0)
-                    )
-                    tSrP_f32[i + 1] = (
-                        exp2(p_f32x2[1])
-                        if tSrValid[i + 1] != 0
-                        else cutlass.Float32(0.0)
-                    )
+                        cute.autovec_copy(tSsM, tSrM)
+
+                    if cutlass.const_expr(tAsK.element_type is not cutlass.BFloat16):
+                        # Capture this tile's maxima in every warp before a faster
+                        # warp can raise the shared maxima for the next tile.
+                        softmax_nbar.arrive_and_wait()
+
+                    # Compute online softmax
+                    for i in cutlass.range_constexpr(0, active_columns, 2):
+                        if cutlass.const_expr(self.scalar_softmax_stats):
+                            max_f32x2 = (
+                                cute.arch.shuffle_sync(max_lane, i),
+                                cute.arch.shuffle_sync(max_lane, i + 1),
+                            )
+                        else:
+                            max_f32x2 = (tSrM[i], tSrM[i + 1])
+                        p_f32x2 = fadd2(
+                            (tSrS[i], tSrS[i + 1]),
+                            (-max_f32x2[0], -max_f32x2[1]),
+                        )
+                        p_f32x2 = fmul2(p_f32x2, (scale_qs_log2_e, scale_qs_log2_e))
+                        if cutlass.const_expr(self.byte_union):
+                            tSrP_f32[i] = exp2(p_f32x2[0])
+                            tSrP_f32[i + 1] = exp2(p_f32x2[1])
+                        else:
+                            tSrP_f32[i] = (
+                                exp2(p_f32x2[0])
+                                if tSrValid[i] != 0
+                                else cutlass.Float32(0.0)
+                            )
+                            tSrP_f32[i + 1] = (
+                                exp2(p_f32x2[1])
+                                if tSrValid[i + 1] != 0
+                                else cutlass.Float32(0.0)
+                            )
+                elif cutlass.const_expr(self.byte_union):
+                    # Each softmax warpgroup owns two queries. Each four-head slice
+                    # belongs to one query for both supported head counts. Unselected
+                    # slices retain the zeros written to P before this loop.
+                    for start in cutlass.range_constexpr(0, active_columns, 4):
+                        member = (softmax_head_offset + start) // self.heads_per_query
+                        if ((readers >> member) & 1) != 0:
+                            for offset in cutlass.range_constexpr(0, 4, 2):
+                                i = start + offset
+                                scaled = fmul2(
+                                    (tSrS[i], tSrS[i + 1]),
+                                    (scale_qs_log2_e, scale_qs_log2_e),
+                                )
+                                tSrP_f32[i] = exp2(scaled[0])
+                                tSrP_f32[i + 1] = exp2(scaled[1])
                 tSrP.store(tSrP_f32.load().to(mma_dtype))
 
             # Store P to smem
-            p_handle = p_producer.acquire_and_advance()
-            cute.autovec_copy(tSrP, tSsP[softmax_dice + (p_handle.index,)])
+            if cutlass.const_expr(self.byte_union):
+                # K0/K1/V0/V1 visit all four conversion stages once per tile.
+                # Retiring V1 completes the last PV reading this P. No later PV
+                # can overwrite that phase until this WG publishes its next P.
+                last_v_empty = cvt_pipeline_ptr + 2 * self.cvt_stages - 1
+                cute.arch.mbarrier_wait(last_v_empty, (s + 1) & 1)
+                p_handle = p_producer.acquire_and_advance(True)
+            else:
+                p_handle = p_producer.acquire_and_advance()
+            if cutlass.const_expr(self.byte_union):
+                for sub in cutlass.range_constexpr(stripes):
+                    probability_dest = tSsP_all[
+                        None, first_stripe + sub, None, None, p_handle.index
+                    ]
+                    probability_fragment = cute.make_rmem_tensor(
+                        probability_dest.shape, mma_dtype
+                    )
+                    for j in cutlass.range_constexpr(stripe_heads):
+                        probability_fragment[j] = tSrP[sub * stripe_heads + j]
+                    cute.autovec_copy(probability_fragment, probability_dest)
+            else:
+                cute.autovec_copy(tSrP, tSsP[softmax_dice + (p_handle.index,)])
             cute.arch.fence_view_async_shared()
-            p_handle.commit()
+            if cutlass.const_expr(self.byte_union):
+                # Reacquiring the sole P stage waits for the previous PV MMA.
+                # A zero-pivot group can publish P immediately. A group updating
+                # its pivot also publishes the corrected O through this barrier.
+                if not use_online_max:
+                    p_handle.commit()
+            else:
+                p_handle.commit()
 
-            if active_head_group:
+            if use_online_max:
                 if cutlass.const_expr(self.scalar_softmax_stats):
                     if lane_store_max:
                         correction_lane = exp2(
@@ -2524,12 +2730,20 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 if cutlass.const_expr(not self.scalar_softmax_stats):
                     tSrM_prev.store(tSrM.load())
 
+            else:
+                for i in cutlass.range_constexpr(0, active_columns, 2):
+                    sum_pair = fadd2(
+                        (tSrL[i], tSrL[i + 1]), (tSrP_f32[i], tSrP_f32[i + 1])
+                    )
+                    tSrL[i] = sum_pair[0]
+                    tSrL[i + 1] = sum_pair[1]
+
             # Correct O
             if s > 0:
-                # Wait for O
-                o_handle = o_consumer.wait_and_advance()
+                if cutlass.const_expr(not self.byte_union):
+                    o_handle = o_consumer.wait_and_advance()
 
-                if active_head_group:
+                if use_online_max:
                     # Apply correction
                     if cutlass.const_expr(
                         self.scalar_softmax_stats or skip_vector_correction
@@ -2620,9 +2834,15 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                 tStO[softmax_dice + (dm, 0)],
                             )
 
-                # Notify MMA
-                cute.arch.fence_view_async_tmem_store()
-                o_handle.release()
+                if cutlass.const_expr(self.byte_union):
+                    if use_online_max:
+                        cute.arch.fence_view_async_tmem_store()
+                else:
+                    cute.arch.fence_view_async_tmem_store()
+                    o_handle.release()
+            if cutlass.const_expr(self.byte_union):
+                if use_online_max:
+                    p_handle.commit()
 
         #
         # Softmax Epilogue
@@ -2639,6 +2859,9 @@ class MixedInputFusedMultiHeadAttentionDecode:
         if lane_store_max:
             tSsL[softmax_dice + (warpgroup_widx,)][lane_idx] = tSrL_lane
 
+        if cutlass.const_expr(self.byte_union):
+            if not use_online_max and warpgroup_widx == 0 and lane_store_max:
+                tSsM[lane_idx] = cutlass.Float32(0)
         # Wait for colsum
         softmax_nbar.arrive_and_wait()
 
@@ -2656,9 +2879,10 @@ class MixedInputFusedMultiHeadAttentionDecode:
             sM[0, head_in_tile] = sM_lane
 
         o_handle = o_consumer.wait_and_advance()
-        cute.copy(thr_load_s, tStO, tSrO)
-        cute.arch.fence_view_async_tmem_load()
-        o_handle.release()  # Final release signals tmem dealloc
+        if cutlass.const_expr(not self.byte_union):
+            cute.copy(thr_load_s, tStO, tSrO)
+            cute.arch.fence_view_async_tmem_load()
+            o_handle.release()
 
         # Persist this CTA's numerator directly in its own completed KV
         # staging allocation.  The coordinate partition is exactly the
@@ -2670,13 +2894,29 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 stride=(blk_tile_d + 2, 1),
             ),
         )
-        for i in cutlass.range_constexpr(cute.size(tSrO)):
-            coord = tScO[i]
-            dim = coord[0]
-            head = coord[1]
-            if head < reduction_heads:
-                local_partial[head, dim] = tSrO[i]
-        if warpgroup_widx == 0 and head_in_tile < reduction_heads:
+        if cutlass.const_expr(self.byte_union):
+            for sub in cutlass.range_constexpr(stripes):
+                stripe = first_stripe + sub
+                output_source = tStO_all[None, stripe, None, None, None, None]
+                coords = tScO_all[None, stripe, None, None]
+                cute.copy(thr_load_s, output_source, tSrO)
+                cute.arch.fence_view_async_tmem_load()
+                for i in cutlass.range_constexpr(cute.size(tSrO)):
+                    dim, head = coords[i]
+                    local_partial[head, dim] = tSrO[i]
+            o_handle.release()
+        else:
+            for i in cutlass.range_constexpr(cute.size(tSrO)):
+                coord = tScO[i]
+                dim = coord[0]
+                head = coord[1]
+                if head < reduction_heads:
+                    local_partial[head, dim] = tSrO[i]
+        if (
+            warpgroup_widx == 0
+            and head_in_tile < reduction_heads
+            and (not self.byte_union or lane_store_max)
+        ):
             local_partial[head_in_tile, blk_tile_d] = sM[0, head_in_tile]
             local_partial[head_in_tile, blk_tile_d + 1] = sL[0, head_in_tile, 0]
 
@@ -2709,12 +2949,20 @@ class MixedInputFusedMultiHeadAttentionDecode:
         work_row_base: cutlass.Int32,
         work_kv_head: cutlass.Int32,
         scratch_base: cute.Pointer,
+        union_meta: Optional[cute.Tensor] = None,
     ):
         if cutlass.const_expr(self.caller_allocates_scratch):
             kv_splits = self.kv_splits
             kv_split_idx = 0
             coord_hr = 0
             coord_hb = work_row_base * self.problem_shape[2] + work_kv_head
+        elif cutlass.const_expr(self.byte_union):
+            # Put the runtime-sized group axis in grid.x. grid.y has one CTA per KV head.
+            group_idx, kv_head, _ = cute.arch.block_idx()
+            kv_splits = 1
+            kv_split_idx = 0
+            coord_hr = 0
+            coord_hb = cutlass.Int64(group_idx) * self.problem_shape[2] + kv_head
         else:
             kv_splits, tiles_hr, tiles_hb = cute.arch.grid_dim()
             kv_split_idx, coord_hr, coord_hb = cute.arch.block_idx()
@@ -2780,7 +3028,9 @@ class MixedInputFusedMultiHeadAttentionDecode:
         o_pipeline_ptr = smem.allocate_array(cutlass.Int64, self.o_stages * 2)
         softmax_nbar = pipeline.NamedBarrier(
             barrier_id=(
-                (8 + warpgroup_idx) if cutlass.const_expr(self.query_group > 1) else 1
+                (8 + warpgroup_idx)
+                if cutlass.const_expr(self.query_group > 1 or self.byte_union)
+                else 1
             ),
             num_threads=warpgroup_threads,
         )
@@ -2831,9 +3081,9 @@ class MixedInputFusedMultiHeadAttentionDecode:
         sKV_vector_ptr = cute.recast_ptr(tAsK.iterator, dtype=kv_smem_dtype)
         sKV_vector_address = sKV_vector_ptr.toint()
         if cutlass.const_expr(
-            not (self.original_heads_per_kv == 12 and self.problem_shape[2] == 2)
+            not (self.input_heads_per_kv == 12 and self.problem_shape[2] == 2)
         ):
-            if cutlass.const_expr(not (self.original_heads_per_kv == 12)):
+            if cutlass.const_expr(not (self.input_heads_per_kv == 12)):
                 prefix_ptr = cute.make_ptr(
                     cutlass.Int32,
                     sKV_vector_address,
@@ -2845,7 +3095,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 if cutlass.const_expr(
                     self.caller_allocates_scratch
                     and self.query_group == 1
-                    and self.original_heads_per_kv == 6
+                    and self.input_heads_per_kv == 6
                     and self.problem_shape[2] == 1
                     and k_dtype is cutlass.BFloat16
                 ):
@@ -2890,6 +3140,12 @@ class MixedInputFusedMultiHeadAttentionDecode:
         )
         use_staged_mask = stage_fp8_slots
         staged_slots = selected_slots
+        reader_words = prefix_shared
+        if cutlass.const_expr(self.byte_union):
+            reader_word_count = static_iters_s * 32
+            reader_words = smem.allocate_tensor(
+                cutlass.Int32, cute.make_layout(reader_word_count), svector_align
+            )
         if cutlass.const_expr(stage_fp8_slots):
             # This CTA's ordered-prefix ids, read once after the PDL wait.
             staged_slots = smem.allocate_tensor(
@@ -2902,7 +3158,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 svector_align,
             )
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             if cutlass.const_expr(self.prefetch_private_kv):
                 private_kv = smem.allocate_tensor(
@@ -2945,7 +3201,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(
-            self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+            self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
         ):
             prefix_bucket_eligible = cutlass.Boolean(False)
             if cutlass.const_expr(self.bucket_prefix):
@@ -2971,7 +3227,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     tidx,
                 )
         else:
-            if cutlass.const_expr(self.original_heads_per_kv == 12):
+            if cutlass.const_expr(self.input_heads_per_kv == 12):
                 prefix_bucket_eligible = cutlass.Boolean(False)
                 if cutlass.const_expr(self.bucket_prefix):
                     # PDL publication is complete. The first KV stage is still unused;
@@ -3046,47 +3302,94 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     barrier_storage=o_pipeline_ptr,
                     defer_sync=True,
                 ).make_participants()
-                if cutlass.const_expr(stage_fp8_slots):
-                    prefix_tile_end = cutlass.Int32(0)
-                    for stage_iter in cutlass.range_constexpr(
-                        cute.ceil_div(static_iters_s * 128, self.threads_per_cta)
-                    ):
-                        stage_idx = tidx + stage_iter * self.threads_per_cta
-                        if stage_idx < static_iters_s * 128:
-                            staged_slots[stage_idx] = selected_slots[
-                                row_idx,
-                                (kv_split_idx + (stage_idx // 128) * kv_splits) * 128
-                                + stage_idx % 128,
-                            ]
-                            if staged_slots[stage_idx] > 0:
-                                tile_end = stage_idx // 128 + 1
-                                prefix_tile_end = (
-                                    tile_end
-                                    if tile_end > prefix_tile_end
-                                    else prefix_tile_end
-                                )
-                    prefix_tile_end = cute.arch.warp_redux_sync(
-                        prefix_tile_end, kind="max"
+                if cutlass.const_expr(self.byte_union):
+                    # The builder publishes the live extent. Stage only that many tokens;
+                    # the shared allocation covers every possible union at this top-k.
+                    live_tiles = union_meta[cutlass.Int64(row_idx), 3]
+                    prefix_iters = cute.arch.make_warp_uniform(
+                        live_tiles if live_tiles > 0 else cutlass.Int32(1)
                     )
-                    if lane_idx == 0:
-                        prefix_tile_ends[warp_idx] = prefix_tile_end
-                cute.arch.mbarrier_init_fence()
-                self._sync_work_threads()
-                prefix_iters = iters_s
-                if cutlass.const_expr(stage_fp8_slots):
-                    # Every role ends this row's prefix loop after its last
-                    # staged tile holding a positive id. Later tiles hold only
-                    # masked entries, which leave the softmax max, sum and O
-                    # unchanged, so this is exact for any id order. At least
-                    # one tile keeps an all-padding prefix on the full loop's
-                    # state (finite max, zero sum) for the tail and DSM merge.
-                    row_tiles = cutlass.Int32(1)
-                    for warp in cutlass.range_constexpr(
-                        self.threads_per_cta // warp_threads
-                    ):
-                        warp_tiles = prefix_tile_ends[warp]
-                        row_tiles = warp_tiles if warp_tiles > row_tiles else row_tiles
-                    prefix_iters = cute.arch.make_warp_uniform(row_tiles)
+                    mask_base = cutlass.Int64(row_idx) * (
+                        cutlass.Int64(selected_slots.layout.stride[0]) // 4
+                    )
+                    if live_tiles > 0:
+                        for chunk in cutlass.range_constexpr(
+                            cute.ceil_div(reader_word_count, self.threads_per_cta)
+                        ):
+                            mask_word = tidx + chunk * self.threads_per_cta
+                            if mask_word < live_tiles * 32:
+                                reader_words[mask_word] = prefix_shared[
+                                    mask_base + mask_word
+                                ]
+                        # Each lane copies four consecutive physical slot IDs.
+                        slot_base = (
+                            selected_slots.iterator
+                            + cutlass.Int64(row_idx) * selected_slots.layout.stride[0]
+                        )
+                        for chunk in cutlass.range_constexpr(
+                            cute.ceil_div(static_iters_s * 32, self.threads_per_cta)
+                        ):
+                            first_slot = 4 * (tidx + chunk * self.threads_per_cta)
+                            if first_slot < live_tiles * 128:
+                                copy_gmem_to_smem_u128(
+                                    staged_slots.iterator + first_slot,
+                                    slot_base + first_slot,
+                                )
+                        cute.arch.cp_async_commit_group()
+                        cute.arch.cp_async_wait_group(0)
+                    else:
+                        # One empty prefix tile drives the same pipeline retirement sequence.
+                        if tidx < 32:
+                            reader_words[tidx] = cutlass.Int32(0)
+                        if tidx < 128:
+                            staged_slots[tidx] = cutlass.Int32(0)
+                    cute.arch.mbarrier_init_fence()
+                    self._sync_work_threads()
+                else:
+                    if cutlass.const_expr(stage_fp8_slots):
+                        prefix_tile_end = cutlass.Int32(0)
+                        for stage_iter in cutlass.range_constexpr(
+                            cute.ceil_div(static_iters_s * 128, self.threads_per_cta)
+                        ):
+                            stage_idx = tidx + stage_iter * self.threads_per_cta
+                            if stage_idx < static_iters_s * 128:
+                                staged_slots[stage_idx] = selected_slots[
+                                    row_idx,
+                                    (kv_split_idx + (stage_idx // 128) * kv_splits)
+                                    * 128
+                                    + stage_idx % 128,
+                                ]
+                                if staged_slots[stage_idx] > 0:
+                                    tile_end = stage_idx // 128 + 1
+                                    prefix_tile_end = (
+                                        tile_end
+                                        if tile_end > prefix_tile_end
+                                        else prefix_tile_end
+                                    )
+                        prefix_tile_end = cute.arch.warp_redux_sync(
+                            prefix_tile_end, kind="max"
+                        )
+                        if lane_idx == 0:
+                            prefix_tile_ends[warp_idx] = prefix_tile_end
+                    cute.arch.mbarrier_init_fence()
+                    self._sync_work_threads()
+                    prefix_iters = iters_s
+                    if cutlass.const_expr(stage_fp8_slots):
+                        # Every role ends this row's prefix loop after its last
+                        # staged tile holding a positive id. Later tiles hold only
+                        # masked entries, which leave the softmax max, sum and O
+                        # unchanged, so this is exact for any id order. At least
+                        # one tile keeps an all-padding prefix on the full loop's
+                        # state (finite max, zero sum) for the tail and DSM merge.
+                        row_tiles = cutlass.Int32(1)
+                        for warp in cutlass.range_constexpr(
+                            self.threads_per_cta // warp_threads
+                        ):
+                            warp_tiles = prefix_tile_ends[warp]
+                            row_tiles = (
+                                warp_tiles if warp_tiles > row_tiles else row_tiles
+                            )
+                        prefix_iters = cute.arch.make_warp_uniform(row_tiles)
                 tmem_ptr = cute.arch.retrieve_tmem_ptr(
                     cutlass.Int32, 16, tmem_ptr_smem_ptr
                 )
@@ -3116,13 +3419,14 @@ class MixedInputFusedMultiHeadAttentionDecode:
                 tmem_offset += tcgen05.find_tmem_tensor_col_offset(tCtO)
                 assert tmem_offset <= self.tmem_alloc_cols
                 if cutlass.const_expr(
-                    self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                    self.byte_union
+                    or (self.input_heads_per_kv == 12 and self.problem_shape[2] == 2)
                 ):
                     if cutlass.const_expr(self.register_budget is not None):
                         if warpgroup_idx not in self.softmax_warpgroup_ids:
                             cute.arch.setmaxregister_decrease(self.register_budget[1])
                 else:
-                    if cutlass.const_expr(self.original_heads_per_kv == 12):
+                    if cutlass.const_expr(self.input_heads_per_kv == 12):
                         if cutlass.const_expr(self.register_budget is not None):
                             if warpgroup_idx not in self.softmax_warpgroup_ids:
                                 cute.arch.setmaxregister_decrease(
@@ -3136,16 +3440,16 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         if cutlass.const_expr(self.direct_query):
                             query_head_tile = heads_per_kv // self.query_group
                             if cutlass.const_expr(
-                                query_head_tile != self.original_heads_per_kv
+                                query_head_tile != self.input_heads_per_kv
                             ):
                                 if cutlass.const_expr(
-                                    self.original_heads_per_kv == 12
+                                    self.input_heads_per_kv == 12
                                     and self.problem_shape[2] == 2
                                 ):
                                     q_tile_h = (query_head_tile, self.query_group)
                                 else:
                                     if cutlass.const_expr(
-                                        self.original_heads_per_kv == 12
+                                        self.input_heads_per_kv == 12
                                     ):
                                         q_tile_h = (query_head_tile, self.query_group)
                                     else:
@@ -3179,7 +3483,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         if warpgroup_idx in self.cvt_warpgroup_ids:
                             if cutlass.const_expr(k_dtype is cutlass.BFloat16):
                                 if cutlass.const_expr(
-                                    self.original_heads_per_kv == 12
+                                    self.input_heads_per_kv == 12
                                     and self.problem_shape[2] == 2
                                 ):
                                     if cutlass.const_expr(
@@ -3460,7 +3764,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                 cvt_producer.advance()
                                 else:
                                     if cutlass.const_expr(
-                                        self.original_heads_per_kv == 12
+                                        self.input_heads_per_kv == 12
                                     ):
                                         if cutlass.const_expr(
                                             self.producer_warpgroups == 1
@@ -4060,7 +4364,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                 assert self.kv_stages >= ring * _CONVERT_WARPGROUPS
                                 assert 1 <= depth < ring
                                 # Two S/P stages let QK and PV advance independently.
-                                assert self.sp_stages == 2
+                                assert self.sp_stages == 2 or self.byte_union
                                 # Non-bulk cp.async and ldmatrix use the generic
                                 # proxy. The wait and warpgroup barrier publish
                                 # copies and protect ring reuse; no async-proxy
@@ -4276,10 +4580,14 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                         k_handle.release()
                                         if not is_last_iter:
                                             k_token = cvt_consumer.try_wait()
-                                    s_handle.commit()
+                                    if cutlass.const_expr(not self.byte_union):
+                                        s_handle.commit()
                                     if cutlass.const_expr(
-                                        self.original_heads_per_kv == 12
-                                        and self.problem_shape[2] == 2
+                                        self.byte_union
+                                        or (
+                                            self.input_heads_per_kv == 12
+                                            and self.problem_shape[2] == 2
+                                        )
                                     ):
                                         if cutlass.const_expr(self.sp_stages == 1):
                                             if s == 0:
@@ -4322,6 +4630,12 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                         mma_kq_even_nbar.arrive_and_wait()
                                     p_token = False
                                     o_token = True  # Producer always acquires first
+                                    if cutlass.const_expr(self.byte_union):
+                                        # The final O handoff covers epilogue reads and TMEM
+                                        # deallocation. P retirement orders intermediate PVs.
+                                        final_o = o_producer.acquire_and_advance(
+                                            o_token
+                                        )
                                     for s in cutlass.range(prefix_iters):
                                         # Advance and wait for BMM1
                                         skip_key_tile = (
@@ -4348,9 +4662,10 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                         # BMM2
                                         v_token = cvt_consumer.try_wait()
                                         p_handle = p_consumer.wait_and_advance(p_token)
-                                        o_handle = o_producer.acquire_and_advance(
-                                            o_token
-                                        )
+                                        if cutlass.const_expr(not self.byte_union):
+                                            o_handle = o_producer.acquire_and_advance(
+                                                o_token
+                                            )
                                         for sk in cutlass.range_constexpr(tiles_sk):
                                             for dm in cutlass.range_constexpr(tiles_dm):
                                                 is_last_iter = (
@@ -4379,6 +4694,22 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                 for mma_k in cutlass.range_constexpr(
                                                     cute.size(tAtV_cvt, mode=[2])
                                                 ):
+                                                    if cutlass.const_expr(
+                                                        self.byte_union
+                                                    ):
+                                                        # The first PV for each D tile initializes its numerator.
+                                                        if cutlass.const_expr(
+                                                            sk == 0 and mma_k == 0
+                                                        ):
+                                                            tiled_mma_vp.set(
+                                                                tcgen05.Field.ACCUMULATE,
+                                                                s != 0,
+                                                            )
+                                                        else:
+                                                            tiled_mma_vp.set(
+                                                                tcgen05.Field.ACCUMULATE,
+                                                                True,
+                                                            )
                                                     cute.gemm(
                                                         tiled_mma_vp,
                                                         tCtO[mma_dice + (dm, 0)],
@@ -4400,9 +4731,12 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                 v_handle.release()
                                                 if not is_last_iter:
                                                     v_token = cvt_consumer.try_wait()
-                                        p_handle.release()
-                                        o_handle.commit()
-                                        o_token = o_producer.try_acquire()
+                                        if cutlass.const_expr(not self.byte_union):
+                                            p_handle.release()
+                                            o_handle.commit()
+                                            o_token = o_producer.try_acquire()
+                                    if cutlass.const_expr(self.byte_union):
+                                        final_o.commit()
                                     o_producer.tail()
                                     if cutlass.const_expr(
                                         self.query_rows_per_cta == 1
@@ -4415,10 +4749,14 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                 else:
                                     if warpgroup_idx in self.softmax_warpgroup_ids:
                                         if cutlass.const_expr(
-                                            self.original_heads_per_kv == 12
+                                            self.byte_union
+                                            or self.input_heads_per_kv == 12
                                             and self.problem_shape[2] == 2
                                         ):
-                                            if cutlass.const_expr(self.head_tile == 72):
+                                            if cutlass.const_expr(
+                                                self.head_tile == 72
+                                                and not self.byte_union
+                                            ):
                                                 # N72 uses two32-column consumers and one8-column consumer.
                                                 if warpgroup_idx < 2:
                                                     self._softmax_work(
@@ -4465,6 +4803,8 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                         warpgroup_widx,
                                                         staged_slots,
                                                         use_staged_mask,
+                                                        reader_words,
+                                                        cvt_pipeline_ptr,
                                                     )
                                                 else:
                                                     self._softmax_work(
@@ -4511,6 +4851,8 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                         warpgroup_widx,
                                                         staged_slots,
                                                         use_staged_mask,
+                                                        reader_words,
+                                                        cvt_pipeline_ptr,
                                                     )
                                             else:
                                                 self._softmax_work(
@@ -4558,10 +4900,12 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                     warpgroup_widx,
                                                     staged_slots,
                                                     use_staged_mask,
+                                                    reader_words,
+                                                    cvt_pipeline_ptr,
                                                 )
                                         else:
                                             if cutlass.const_expr(
-                                                self.original_heads_per_kv == 12
+                                                self.input_heads_per_kv == 12
                                             ):
                                                 if cutlass.const_expr(
                                                     self.register_budget is not None
@@ -4759,7 +5103,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                                 heads_per_kv
                                                                 // self.query_group
                                                             )
-                                                            < self.original_heads_per_kv
+                                                            < self.input_heads_per_kv
                                                         ):
                                                             source_row = row_idx
                                                             source_column = selected_idx
@@ -4921,7 +5265,9 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                             for (
                                                                 i
                                                             ) in cutlass.range_constexpr(
-                                                                0, cute.size(tSrO_dm), 2
+                                                                0,
+                                                                cute.size(tSrO_dm),
+                                                                2,
                                                             ):
                                                                 o_f32x2 = fmul2(
                                                                     (
@@ -5016,7 +5362,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                 ] = sL[0, head_in_tile, 0]
                                     else:
                                         if cutlass.const_expr(
-                                            self.original_heads_per_kv == 12
+                                            self.input_heads_per_kv == 12
                                             and self.problem_shape[2] == 2
                                         ):
                                             if cutlass.const_expr(
@@ -5055,7 +5401,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                 )
                                         else:
                                             if cutlass.const_expr(
-                                                self.original_heads_per_kv == 12
+                                                self.input_heads_per_kv == 12
                                             ):
                                                 if cutlass.const_expr(
                                                     self.overlap_private_tail
@@ -5075,13 +5421,14 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                         scale_qs,
                                                     )
                 if cutlass.const_expr(
-                    self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                    self.byte_union
+                    or (self.input_heads_per_kv == 12 and self.problem_shape[2] == 2)
                 ):
                     if cutlass.const_expr(self.register_budget is not None):
                         if warpgroup_idx in self.softmax_warpgroup_ids:
                             cute.arch.setmaxregister_decrease(self.register_budget[1])
                 else:
-                    if cutlass.const_expr(self.original_heads_per_kv == 12):
+                    if cutlass.const_expr(self.input_heads_per_kv == 12):
                         if cutlass.const_expr(self.register_budget is not None):
                             if warpgroup_idx in self.softmax_warpgroup_ids:
                                 cute.arch.setmaxregister_decrease(
@@ -5106,12 +5453,13 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                 )
                 self._sync_work_threads()
                 if cutlass.const_expr(
-                    self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                    self.byte_union
+                    or (self.input_heads_per_kv == 12 and self.problem_shape[2] == 2)
                 ):
                     if cutlass.const_expr(self.register_budget is not None):
                         cute.arch.setmaxregister_increase(self.register_budget[2])
                 else:
-                    if cutlass.const_expr(self.original_heads_per_kv == 12):
+                    if cutlass.const_expr(self.input_heads_per_kv == 12):
                         if cutlass.const_expr(self.register_budget is not None):
                             cute.arch.setmaxregister_increase(self.register_budget[2])
                 # The local CTA join above is sufficient for unsplit FP8;
@@ -5170,16 +5518,32 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         head = warp_idx + head_round * (
                             self.threads_per_cta // warp_threads
                         )
-                        if (
+                        q_head = q_head_offset + head
+                        output_row = row_idx
+                        output_head = q_head
+                        valid_head = (
                             head < reduction_heads
                             and head_offset + head < heads_per_kv
                             and (
                                 (head_offset + head)
                                 % (heads_per_kv // self.query_group)
-                                < self.original_heads_per_kv
+                                < self.input_heads_per_kv
                             )
-                        ):
-                            q_head = q_head_offset + head
+                        )
+                        if cutlass.const_expr(self.byte_union):
+                            member = head // self.heads_per_query
+                            output_row = (
+                                cutlass.Int64(union_meta[cutlass.Int64(row_idx), 0])
+                                + member
+                            )
+                            output_head = (
+                                kv_head_idx * self.heads_per_query
+                                + head % self.heads_per_query
+                            )
+                            valid_head = (head < reduction_heads) & (
+                                member < union_meta[cutlass.Int64(row_idx), 1]
+                            )
+                        if valid_head:
                             numerator = cute.make_rmem_tensor(
                                 blk_tile_d // warp_threads, cutlass.Float32
                             )
@@ -5191,7 +5555,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                 numerator[part] = local_partial[head, dim]
                                 if cutlass.const_expr(not self.overlap_private_tail):
                                     if cutlass.const_expr(
-                                        self.original_heads_per_kv == 12
+                                        self.input_heads_per_kv == 12
                                         and self.problem_shape[2] == 2
                                     ):
                                         if cutlass.const_expr(
@@ -5246,7 +5610,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                             ]
                             else:
                                 if cutlass.const_expr(
-                                    self.original_heads_per_kv == 12
+                                    self.input_heads_per_kv == 12
                                     and self.problem_shape[2] == 2
                                 ):
                                     source_row = row_idx
@@ -5369,24 +5733,42 @@ class MixedInputFusedMultiHeadAttentionDecode:
                                                     mValue[dim, slot]
                                                 )
                                             maximum = new_maximum
+                            if cutlass.const_expr(self.byte_union):
+                                # This warp writes one head. Its eight dimensions per lane share a divisor.
+                                safe_sum = (
+                                    denominator
+                                    if denominator > 0
+                                    else cutlass.Float32(1)
+                                )
+                                output_scale = scale_o * cute.arch.rcp_approx(safe_sum)
                             for part in cutlass.range_constexpr(
                                 blk_tile_d // warp_threads
                             ):
                                 dim = lane_idx + part * warp_threads
-                                mOut[dim, q_head, row_idx] = mOut.element_type(
-                                    scale_o * numerator[part] / denominator
-                                    if denominator > 0.0
-                                    else 0.0
+                                if cutlass.const_expr(self.byte_union):
+                                    value = (
+                                        numerator[part] * output_scale
+                                        if denominator > 0
+                                        else cutlass.Float32(0)
+                                    )
+                                else:
+                                    value = (
+                                        scale_o * numerator[part] / denominator
+                                        if denominator > 0
+                                        else cutlass.Float32(0)
+                                    )
+                                mOut[dim, output_head, output_row] = mOut.element_type(
+                                    value
                                 )
                         if cutlass.const_expr(
                             not (
-                                self.original_heads_per_kv == 12
+                                self.input_heads_per_kv == 12
                                 and self.problem_shape[2] == 2
                             )
                         ):
                             self._sync_work_threads()
                     if cutlass.const_expr(
-                        self.original_heads_per_kv == 12 and self.problem_shape[2] == 2
+                        self.input_heads_per_kv == 12 and self.problem_shape[2] == 2
                     ):
                         self._sync_work_threads()
                 else:
@@ -5403,7 +5785,7 @@ class MixedInputFusedMultiHeadAttentionDecode:
                             and head_offset + head < heads_per_kv
                             and (head_offset + head)
                             % (heads_per_kv // self.query_group)
-                            < self.original_heads_per_kv
+                            < self.input_heads_per_kv
                         )
                         q_head = q_head_offset + head
                         numerator = cutlass.Float32(0.0)
@@ -5664,3 +6046,42 @@ class MixedInputFusedMultiHeadAttentionDecode:
                     query_work % leader_work
                 ) // kv_heads * self.query_group + query_work // leader_work
         return query_row
+
+
+class ByteUnionPrefill(MixedInputFusedMultiHeadAttentionDecode):
+    """Six physical-FP8 queries per group, with a reader byte per union token."""
+
+    queries_per_input_row = 6
+
+    @cute.jit
+    def __call__(
+        self,
+        q_tensor: cute.Tensor,
+        union_meta: cute.Tensor,
+        k_tensor: cute.Tensor,
+        v_tensor: cute.Tensor,
+        selected_slots: cute.Tensor,
+        prefix_shared: cute.Tensor,
+        output_tensor: cute.Tensor,
+        scale_qs: cutlass.Float32,
+        scale_o: cutlass.Float32,
+        stream: cuda.CUstream,
+    ):
+        work_args = self._work_arguments(
+            q_tensor,
+            k_tensor,
+            v_tensor,
+            selected_slots,
+            prefix_shared,
+            output_tensor,
+            scale_qs,
+            scale_o,
+        )
+        self.decode(*work_args, union_meta).launch(
+            grid=(q_tensor.shape[0], self.problem_shape[2], 1),
+            block=[self.threads_per_cta, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            min_blocks_per_mp=1,
+            use_pdl=self.enable_pdl,
+        )

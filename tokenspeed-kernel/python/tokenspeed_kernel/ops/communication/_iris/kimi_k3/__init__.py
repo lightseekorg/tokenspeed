@@ -382,7 +382,7 @@ class K3IrisState:
         )
         self.lamport = (
             ProducerLamport(
-                all_reduce.producer,
+                all_reduce.peers,
                 max_numel=_k3_lamport_numel(all_reduce.producer_direct_max_numel),
             )
             if self.lamport_max_rows
@@ -551,7 +551,7 @@ class K3IrisState:
                 device=self.all_reduce.device,
             )
             if routed_partials is None:
-                self.lamport.run(output)
+                self.lamport.run(self.all_reduce.producer.data, output)
             else:
                 self._run_lamport_topk(output, routed_partials, rows, width)
             return self.all_reduce.producer.views(output, shapes)
@@ -660,13 +660,13 @@ class K3IrisState:
             )
         iris_k3moe_lamport_allreduce_topk[(output.numel() // lamport.BLOCK_ELEMENTS,)](
             partials,
-            lamport.producer.data,
+            self.all_reduce.producer.data,
             lamport.mailbox,
             output,
             lamport.epochs,
             lamport.peer_mailboxes,
-            RANK=lamport.producer.peers.rank,
-            WORLD_SIZE=lamport.producer.peers.world_size,
+            RANK=lamport.peers.rank,
+            WORLD_SIZE=lamport.peers.world_size,
             TOTAL_ELEMENTS=output.numel(),
             ROUTED_ELEMENTS=rows * width,
             ROUTED_WIDTH=width,
@@ -1334,6 +1334,38 @@ class K3IrisState:
             attention_gather=attention_gather,
         )
 
+    def moe_row_sharded_inputs_and_shared(
+        self,
+        hidden_states: torch.Tensor,
+        packed_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        outputs: tuple[torch.Tensor, torch.Tensor],
+        *,
+        beta: float,
+        linear_beta: float | None,
+        route,
+        attention_gather,
+    ):
+        """Route owned rows; defer the shared expert, which waits for ``attention_gather``.
+
+        See ``IrisAllReduceShardedState.moe_row_sharded_inputs_and_shared``;
+        ``outputs`` are the borrowed ``(routed, shared)`` producer inputs.
+        ``None``, launching nothing, when the sharded state is absent or
+        declines.
+        """
+        if self.sharded is None or not self.all_reduce.owns_outputs(outputs):
+            return None
+        return self.sharded.moe_row_sharded_inputs_and_shared(
+            hidden_states,
+            packed_weight,
+            down_weight,
+            *outputs,
+            beta=beta,
+            linear_beta=linear_beta,
+            route=route,
+            attention_gather=attention_gather,
+        )
+
     def join_gather(self, pending) -> torch.Tensor:
         """Order the calling stream after ``attention_mix``'s deferred gather."""
         return self.sharded.join_gather(pending)
@@ -1627,8 +1659,8 @@ class K3IrisState:
             output,
             lamport.epochs,
             *lamport.peer_mailboxes,
-            RANK=lamport.producer.peers.rank,
-            WORLD_SIZE=lamport.producer.peers.world_size,
+            RANK=lamport.peers.rank,
+            WORLD_SIZE=lamport.peers.world_size,
             TOTAL_ELEMENTS=numel,
             MAX_ELEMENTS=lamport.max_numel,
             NUM_STAGES=lamport.NUM_STAGES,
@@ -1722,12 +1754,10 @@ def prepare_k3_communication(
         IrisAllReduceShardedState.validate_capacity(
             sharded_max_rows, world_size, dtype, producer_direct_max_numel
         )
-    total_bytes = (
-        IrisAllReduce.heap_bytes(
-            staged_max_numel, producer_direct_max_numel, world_size, dtype
-        )
-        if all_reduce is None
-        else 0
+    capacities = (staged_max_numel, producer_direct_max_numel, world_size, dtype)
+    total_bytes = IrisAllReduce.heap_bytes(*capacities) if all_reduce is None else 0
+    lamport_bytes = (
+        IrisAllReduce.lamport_heap_bytes(*capacities) if all_reduce is None else 0
     )
     attnres_lamport_rows = _k3_attnres_lamport_rows(world_size, enable_lamport)
     attnres_lamport_bytes = 0
@@ -1749,7 +1779,7 @@ def prepare_k3_communication(
     if enable_lamport and ProducerLamport.supported(world_size, dtype):
         lamport_numel = _k3_lamport_numel(producer_direct_max_numel)
         if lamport_numel:
-            total_bytes += ProducerLamport.heap_bytes(lamport_numel)
+            total_bytes += ProducerLamport.heap_bytes(lamport_numel, world_size)
             if world_size == 8:
                 total_bytes += _k3_two_shot_heap_bytes(producer_direct_max_numel)
     sharded_bytes = (
@@ -1775,6 +1805,7 @@ def prepare_k3_communication(
     # Preserve the base heap's headroom for other collective operations.
     ctx = get_or_create_context(
         heap_size=max(MIN_HEAP_BYTES, total_bytes + HEAP_HEADROOM_BYTES)
+        + lamport_bytes
         + sharded_bytes
         + pull_exchange_bytes
         + attnres_lamport_bytes

@@ -45,8 +45,11 @@ from tokenspeed_kernel.ops.attention.gdn import (
     GdnChainVerifyForm,
     GdnCheckpointLayout,
     GdnChunkPrefillResult,
+    GdnRetainedReplay,
     GdnStateCheckpoints,
+    _chain_rows_dense,
     gdn_chain_verify_form,
+    gdn_chain_verify_supported,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
     CAUSAL_CONV1D_BLOCK_M,
@@ -74,6 +77,11 @@ from tokenspeed_kernel.ops.attention.gdn._triton.prefill_state_inputs import (
 from tokenspeed_kernel.ops.attention.gdn._triton.qkv_split import (
     fused_qkv_split_gdn_prefill,
     pack_gdn_projection,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+    GDN_HISTORY_TILE,
+    gdn_retained_commit_kernel,
+    project_gdn_history,
 )
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
@@ -648,7 +656,15 @@ def triton_gdn_decode_step(
     )
 
 
-@triton.jit(do_not_specialize=["T", "h0_row_stride"])
+@triton.jit(
+    do_not_specialize=[
+        "T",
+        "h0_row_stride",
+        "record_slot_stride",
+        "record_slot_count",
+    ],
+    do_not_specialize_on_alignment=["a", "b"],
+)
 def _gdn_tree_verify_chunked_kernel(
     A_log,
     a,
@@ -665,6 +681,12 @@ def _gdn_tree_verify_chunked_kernel(
     h0_indices,
     tree_ancestors,
     replay,
+    records,
+    record_slots,
+    previous_rows,
+    previous_lengths,
+    record_slot_stride,
+    record_slot_count,
     scale,
     T,
     H: tl.constexpr,
@@ -675,6 +697,7 @@ def _gdn_tree_verify_chunked_kernel(
     BV: tl.constexpr,
     T_BLOCK: tl.constexpr,
     HAS_REPLAY: tl.constexpr,
+    HAS_RETAINED: tl.constexpr,
     LOG2_T_BLOCK: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
@@ -699,7 +722,7 @@ def _gdn_tree_verify_chunked_kernel(
     loaded, into its ``replay`` row ``[k | v | a | b]`` (the ReplaySSM payload).
     """
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
-    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_n, i_hv = (i_nh // HV).to(tl.int64), i_nh % HV
     i_h = i_hv // (HV // H)
     nodes = tl.arange(0, T_BLOCK)
     valid = nodes < T
@@ -718,6 +741,14 @@ def _gdn_tree_verify_chunked_kernel(
     p_k = k + i_n * K_STRIDES[0] + nodes[:, None] * K_STRIDES[1] + i_h * K_STRIDES[2]
     idx = tl.load(h0_indices + i_n).to(tl.int64)
     p_h0 = h0_source + idx * h0_row_stride + i_hv * V * K + o_v[:, None] * K
+    if HAS_RETAINED:
+        slot = tl.load(record_slots + i_n).to(tl.int64)
+        live_slot = (slot > 0) & (slot < record_slot_count - 1) & (idx >= 0)
+        previous = tl.load(previous_rows + i_n).to(tl.int64)
+        length = tl.load(previous_lengths + previous, live_slot & (previous >= 0), 0)
+        record_base = records + slot * record_slot_stride
+        RECORD_WIDTH: tl.constexpr = H * K + HV * (V + 1)
+        candidates = record_base + (length.to(tl.int64) + nodes) * RECORD_WIDTH
 
     b_v = tl.load(
         v
@@ -753,7 +784,6 @@ def _gdn_tree_verify_chunked_kernel(
     b_v = b_v.to(tl.float32)
     b_a = b_a.to(tl.float32)
     b_b = b_b.to(tl.float32)
-    bits = tl.load(tree_ancestors + i_n * T + nodes, mask=valid, other=0)
 
     r_q = tl.full([T_BLOCK], 1.0, tl.float32) * scale
     r_k = tl.full([T_BLOCK], 1.0, tl.float32)
@@ -793,10 +823,44 @@ def _gdn_tree_verify_chunked_kernel(
             mask=(idx >= 0) & mask_v[:, None] & (o_k < K)[None, :],
             other=0,
         ).to(tl.float32)
+        if HAS_RETAINED:
+            # Each key is shared by a group of value heads and all its tiles.
+            store_key = live_slot & (i_v == 0) & (i_hv % (HV // H) == 0)
+            tl.store(
+                candidates[:, None] + i_h * K + o_k[None, :],
+                c_k,
+                mask=mask_qk & store_key,
+            )
         kk += tl.dot(c_k, tl.trans(c_k), input_precision=DOT_PRECISION)
         qk += tl.dot(c_q, tl.trans(c_k), input_precision=DOT_PRECISION)
         kh += tl.dot(c_k, tl.trans(c_h), input_precision=DOT_PRECISION)
         qh += tl.dot(c_q, tl.trans(c_h), input_precision=DOT_PRECISION)
+
+    if HAS_RETAINED:
+        qhT, khT = project_gdn_history(
+            tl.trans(qh),
+            tl.trans(kh),
+            record_base,
+            length,
+            p_q,
+            p_k,
+            r_q,
+            r_k,
+            valid,
+            o_v,
+            i_h,
+            i_hv,
+            H,
+            HV,
+            K,
+            V,
+            BK,
+            Q_STRIDES[3],
+            K_STRIDES[3],
+            DOT_PRECISION,
+            0,
+        )
+        qh, kh = tl.trans(qhT), tl.trans(khT)
 
     x = b_a + b_dt_bias
     beta_x = softplus_beta * x
@@ -809,7 +873,13 @@ def _gdn_tree_verify_chunked_kernel(
     b_g = tl.maximum(-b_A * softplus_x, -1e30)
     b_beta = 1.0 / (1.0 + tl.exp(-b_b))
 
-    anc = ((bits[:, None] >> nodes[None, :].to(tl.int64)) & 1) != 0
+    if HAS_RETAINED:
+        b_g = tl.where(valid, b_g, 0.0)
+        b_beta = tl.where(valid, b_beta, 0.0)
+        anc = nodes[None, :] <= nodes[:, None]
+    else:
+        bits = tl.load(tree_ancestors + i_n * T + nodes, mask=valid, other=0)
+        anc = ((bits[:, None] >> nodes[None, :].to(tl.int64)) & 1) != 0
     path_gates = tl.where(anc, b_g[None, :], 0.0)
     gate = tl.sum(path_gates, 1)
     # Sum each segment's gates exactly: the gates on t's path off s's path.
@@ -836,7 +906,20 @@ def _gdn_tree_verify_chunked_kernel(
     kh = tl.where(decay_h0 > 0, decay_h0 * kh, 0.0)
     qh = tl.where(decay_h0 > 0, decay_h0 * qh, 0.0)
     u = tl.dot(inv, b_beta[:, None] * (b_v - kh), input_precision=DOT_PRECISION)
+    if HAS_RETAINED:
+        tl.store(
+            candidates[:, None] + H * K + i_hv * V + o_v[None, :],
+            u,
+            mask=live_slot & valid[:, None] & mask_v[None, :],
+        )
+        tl.store(
+            candidates + H * K + HV * V + i_hv,
+            b_g,
+            mask=live_slot & valid & (i_v == 0),
+        )
     b_o = qh + tl.dot(decay * qk, u, input_precision=DOT_PRECISION)
+    if HAS_RETAINED:
+        b_o = tl.where(idx >= 0, b_o, 0.0)
     tl.store(
         o + ((i_n * T + nodes[:, None]) * HV + i_hv) * V + o_v[None, :],
         b_o.to(o.dtype.element_ty),
@@ -857,8 +940,9 @@ def _launch_gdn_tree_verify_chunked(
     initial_state_indices: torch.Tensor,
     scale: float | None,
     use_qk_l2norm: bool,
-    tree_ancestors: torch.Tensor,
+    tree_ancestors: torch.Tensor | None,
     replay_payload: torch.Tensor | None,
+    retained: GdnRetainedReplay | None,
     compile_only: bool,
 ) -> torch.Tensor:
     enable_pdl = pdl_enabled()
@@ -878,11 +962,20 @@ def _launch_gdn_tree_verify_chunked(
     o = q.new_empty(B, T, HV, V)
     # Once the (request, head) programs outnumber the SMs, fewer and wider V tiles are faster.
     wide = B * HV > current_platform().sm_count
-    BV = min(triton.next_power_of_2(V), 128 if wide else 64)
+    value_tile = max(16, triton.next_power_of_2(V))
+    BV = min(value_tile, 128 if wide else 64)
     # Half-width V tiles (>= 16 for tl.dot) fill the SMs at a few requests, up to two programs per SM.
     if BV >= 32 and triton.cdiv(V, BV // 2) * B * HV <= 2 * current_platform().sm_count:
         BV //= 2
-    T_BLOCK = triton.next_power_of_2(GDN_TREE_VERIFY_CHUNKED_MAX_NODES)
+    if not 1 <= T <= GDN_TREE_VERIFY_CHUNKED_MAX_NODES:
+        raise ValueError(
+            f"the chunked tree verify holds 1 to {GDN_TREE_VERIFY_CHUNKED_MAX_NODES} "
+            f"nodes, got {T}"
+        )
+    # One tile of the tree's size: 16 rows (the smallest tl.dot operand) or 32.
+    T_BLOCK = max(16, triton.next_power_of_2(T))
+    # gfx950 tiles for 32-row trees; 16-row ones keep the tiles they had.
+    amd_32 = current_platform().is_cdna4 and T_BLOCK == 32
     arguments = dict(
         A_log=A_log,
         a=a,
@@ -899,16 +992,24 @@ def _launch_gdn_tree_verify_chunked(
         h0_indices=initial_state_indices,
         tree_ancestors=tree_ancestors,
         replay=o if replay_payload is None else replay_payload,
+        records=None if retained is None else retained.records,
+        record_slots=None if retained is None else retained.slots,
+        previous_rows=None if retained is None else retained.previous_rows,
+        previous_lengths=None if retained is None else retained.previous_lengths,
+        record_slot_stride=0 if retained is None else retained.records.stride(0),
+        record_slot_count=0 if retained is None else retained.records.shape[0],
         scale=scale,
         T=T,
         H=H,
         HV=HV,
         K=K,
         V=V,
-        BK=min(triton.next_power_of_2(K), 32),
+        # Half as many K steps, in the same K order for every V tile.
+        BK=max(16, min(triton.next_power_of_2(K), 64 if amd_32 else 32)),
         BV=BV,
         T_BLOCK=T_BLOCK,
         HAS_REPLAY=replay_payload is not None,
+        HAS_RETAINED=retained is not None,
         LOG2_T_BLOCK=T_BLOCK.bit_length() - 1,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm,
         # Three TF32 products per FP32 one keep FP32 accuracy on tensor cores.
@@ -920,6 +1021,8 @@ def _launch_gdn_tree_verify_chunked(
         B_STRIDES=b.stride(),
         ENABLE_PDL=enable_pdl,
         num_warps=4,
+        # 16x16 MFMA tiles: the 32x32 ones the compiler picks take 1.6x as long.
+        **({"matrix_instr_nonkdim": 16} if amd_32 else {}),
         **({"launch_pdl": True} if enable_pdl else {}),
         **(
             {"maxnreg": _TREE_VERIFY_REPLAY_MAX_REGISTERS}
@@ -929,7 +1032,7 @@ def _launch_gdn_tree_verify_chunked(
     )
     if compile_only or is_warming_up():
         # Include the wide and half-width tiles reachable at later batches.
-        tiles = {min(triton.next_power_of_2(V), width) for width in (64, 128)}
+        tiles = {min(value_tile, width) for width in (64, 128)}
         tiles |= {tile // 2 for tile in tiles if tile >= 32}
         for tile in sorted(tiles):
             _gdn_tree_verify_chunked_kernel.warmup(
@@ -1022,6 +1125,7 @@ def triton_gdn_decode_mtp(
                 # Compile-only warmup needs the mask's pointer type, not its data.
                 tree_ancestors=torch.empty(1, dtype=torch.int64, device=q.device),
                 replay_payload=replay_payload,
+                retained=None,
                 compile_only=True,
             )
         if form is GdnChainVerifyForm.TREE:
@@ -1067,6 +1171,7 @@ def triton_gdn_decode_mtp(
             use_qk_l2norm=use_qk_l2norm,
             tree_ancestors=tree_ancestors,
             replay_payload=replay_payload,
+            retained=None,
             compile_only=False,
         )
     if replay_payload is not None:
@@ -1089,6 +1194,79 @@ def triton_gdn_decode_mtp(
         intermediate_states_buffer=intermediate_states_buffer,
         per_token_output_state_indices=output_state_indices,
         tree_ancestors=tree_ancestors,
+        compile_only=False,
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_decode_mtp_retained",
+    name="triton_gdn_decode_mtp_retained",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(
+        ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
+    ),
+    priority=Priority.PORTABLE,
+    traits={
+        "state_dtype": frozenset({torch.bfloat16, torch.float16, torch.float32}),
+        # Retained chains verify in the chunked tree form off Blackwell, so to 32 tokens on
+        # gfx950, where 17 to 32 run 1.4x to 5x as fast as the step form.
+        "verify_tokens": frozenset(range(1, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1)),
+    },
+)
+def triton_gdn_decode_mtp_retained(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    b: torch.Tensor,
+    initial_state: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    scale: float | None,
+    use_qk_l2norm: bool,
+    pending_replay: GdnRetainedReplay,
+) -> torch.Tensor:
+    """Read the retained GDN history and record this chain's candidates."""
+    platform = current_platform()
+    if (
+        platform.is_nvidia
+        and platform.arch_version >= ArchVersion(10, 0)
+        and gdn_chain_verify_supported(q.shape[-1], v.shape[-1], initial_state.dtype)
+        and _chain_rows_dense(q, k, v, a, b)
+    ):
+        return launch_gdn_chain_verify(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm,
+            retained=pending_replay,
+        )
+    return _launch_gdn_tree_verify_chunked(
+        q,
+        k,
+        v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=initial_state,
+        initial_state_indices=initial_state_indices,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
+        tree_ancestors=None,
+        replay_payload=None,
+        retained=pending_replay,
         compile_only=False,
     )
 
@@ -1168,6 +1346,7 @@ def triton_gdn_decode_mtp_chain(
         initial_state_indices=initial_state_indices,
         scale=scale,
         use_qk_l2norm=use_qk_l2norm,
+        retained=None,
     )
 
 
@@ -1211,6 +1390,7 @@ def triton_gdn_chain_verify(
         initial_state_indices=initial_state_indices,
         scale=scale,
         use_qk_l2norm=use_qk_l2norm,
+        retained=None,
     )
 
 
@@ -1229,6 +1409,344 @@ def _gdn_selected_requests(mask, selected, B, BLOCK: tl.constexpr):
         tl.store(selected + (count + prefix - 1).to(tl.int64), row.to(tl.int32), keep)
         count += tl.sum(keep.to(tl.int32))
     tl.store(selected + B, count)
+
+
+def _retained_fold_tiles(geometry, state_dtype, capacity):
+    platform = current_platform()
+    heads, value_heads, key_dim, value_dim = geometry
+    use_bf16_dot = platform.is_nvidia and state_dtype != torch.float32
+    single_history_tile = capacity <= GDN_HISTORY_TILE.value
+    wide_values = use_bf16_dot and single_history_tile
+    key_tile_limit = 64 if use_bf16_dot else 32
+    value_tile_limit = 128 if wide_values else key_tile_limit
+    bk = max(16, min(triton.next_power_of_2(key_dim), key_tile_limit))
+    bv = max(16, min(triton.next_power_of_2(value_dim), value_tile_limit))
+    tiles = value_heads * triton.cdiv(key_dim, bk) * triton.cdiv(value_dim, bv)
+    cta_budget = 16 * platform.sm_count if wide_values else 1024
+    return (
+        tiles,
+        cta_budget,
+        dict(
+            H=heads,
+            HV=value_heads,
+            K=key_dim,
+            V=value_dim,
+            BK=bk,
+            BV=bv,
+            DOT_PRECISION=(
+                "bf16" if use_bf16_dot else "tf32x3" if platform.is_nvidia else "ieee"
+            ),
+            SINGLE_HISTORY_TILE=single_history_tile,
+        ),
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_retained_commit",
+    name="triton_gdn_retained_commit",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(("q", "k", "v"), "dense", {torch.float32}),
+    priority=Priority.PORTABLE,
+)
+def triton_gdn_retained_commit(
+    records: torch.Tensor,
+    *,
+    slots: torch.Tensor,
+    lengths: torch.Tensor,
+    state_addresses: torch.Tensor,
+    state_row_strides: torch.Tensor,
+    read_indices: torch.Tensor,
+    write_indices: torch.Tensor,
+    request_mask: torch.Tensor | None,
+    request_workspace: torch.Tensor,
+    geometry: tuple[int, int, int, int],
+    state_dtype: torch.dtype,
+    group_indices: torch.Tensor | None,
+) -> None:
+    """Fold selected accepted GDN records into their destination pages."""
+    batch = slots.numel()
+    layers = records.shape[0]
+    if layers == 0:
+        return
+    if request_mask is not None:
+        _gdn_selected_requests[(1,)](
+            request_mask, request_workspace, batch, BLOCK=128, num_warps=4
+        )
+    tiles, cta_budget, config = _retained_fold_tiles(
+        geometry, state_dtype, records.shape[2]
+    )
+    enable_pdl = pdl_enabled()
+    ctas_per_layer = min(batch * tiles, triton.cdiv(cta_budget, layers))
+    gdn_retained_commit_kernel[(ctas_per_layer, layers)](
+        records,
+        slots,
+        lengths,
+        state_addresses,
+        state_row_strides,
+        group_indices,
+        read_indices,
+        write_indices,
+        request_workspace,
+        batch,
+        records.stride(1),
+        records.stride(0),
+        read_indices.stride(0),
+        write_indices.stride(0),
+        STATE_DTYPE={
+            torch.float16: tl.float16,
+            torch.bfloat16: tl.bfloat16,
+            torch.float32: tl.float32,
+        }[state_dtype],
+        GROUPED=group_indices is not None,
+        ENABLE_PDL=enable_pdl,
+        **config,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_retained_conv_update",
+    name="triton_gdn_retained_conv_update",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(
+        ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_gdn_retained_conv_update(
+    qkv,
+    weights,
+    *,
+    conv_state,
+    ring,
+    heads,
+    slots,
+    read_indices,
+    write_indices,
+    query_start_loc,
+    verify_width,
+    activation,
+    bias,
+):
+    from tokenspeed_kernel.ops.conv._triton.ring import retained_conv1d_update
+
+    return retained_conv1d_update(
+        qkv,
+        weights,
+        read_indices,
+        live_indices=write_indices,
+        ring=ring,
+        ring_heads=heads,
+        record_slots=slots,
+        page_count=conv_state.shape[0],
+        conv_state=conv_state,
+        activation=activation,
+        draft_token_num=verify_width,
+        query_start_loc=query_start_loc,
+        bias=bias,
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_retained_round",
+    name="triton_gdn_retained_round",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(("q", "k", "v"), "dense", {torch.float32}),
+    priority=Priority.PORTABLE,
+)
+def triton_gdn_retained_round(
+    records,
+    ring,
+    *,
+    slot_state,
+    slots,
+    read_pages,
+    write_pages,
+    request_slots,
+    stopped,
+    accepted,
+    prepared_lengths,
+    prepared_heads,
+    state_addresses,
+    state_strides,
+    conv_addresses,
+    conv_strides,
+    group_indices,
+    geometry,
+    state_dtype,
+    verify_width,
+    taps,
+):
+    from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+        gdn_retained_round_kernel,
+    )
+
+    groups, batch = write_pages.shape
+    if batch == 0:
+        return
+    layers, slot_count, capacity, _ = records.shape
+    tiles, budget, config = _retained_fold_tiles(geometry, state_dtype, capacity)
+    splits = min(tiles, triton.cdiv(budget, layers * batch))
+    gdn_retained_round_kernel[(batch, layers, splits)](
+        records,
+        ring,
+        slot_state,
+        slots,
+        read_pages,
+        write_pages,
+        request_slots,
+        stopped,
+        accepted,
+        prepared_lengths,
+        prepared_heads,
+        state_addresses,
+        state_strides,
+        conv_addresses,
+        conv_strides,
+        group_indices,
+        slot_count,
+        0 if stopped is None else stopped.numel(),
+        read_pages.stride(0),
+        write_pages.stride(0),
+        records.stride(1),
+        records.stride(0),
+        ring.stride(1),
+        ring.stride(0),
+        GROUPS=groups,
+        GROUP_BLOCK=triton.next_power_of_2(groups),
+        WIDTH=verify_width,
+        CAPACITY=capacity,
+        CHANNELS=ring.shape[-1],
+        TAPS=taps,
+        CONV_BLOCK=256,
+        ACCEPT=accepted is not None,
+        STATE_DTYPE={
+            torch.float16: tl.float16,
+            torch.bfloat16: tl.bfloat16,
+            torch.float32: tl.float32,
+        }[state_dtype],
+        **config,
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_retained_prefill",
+    name="triton_gdn_retained_prefill",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(("q", "k", "v"), "dense", {torch.float32}),
+    priority=Priority.PORTABLE,
+)
+def triton_gdn_retained_prefill(
+    records,
+    ring,
+    *,
+    slot_state,
+    slots,
+    initial,
+    has_history,
+    conv,
+    live_pages,
+    geometry,
+):
+    from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+        gdn_retained_prefill_kernel,
+    )
+
+    batch = slots.numel()
+    if batch == 0:
+        return
+    slot_count, capacity, _ = records.shape
+    tiles, budget, config = _retained_fold_tiles(geometry, initial.dtype, capacity)
+    splits = min(tiles, triton.cdiv(budget, batch))
+    gdn_retained_prefill_kernel[(batch, splits)](
+        records,
+        ring,
+        slot_state,
+        slots,
+        initial,
+        has_history,
+        conv,
+        live_pages,
+        slot_count,
+        records.stride(0),
+        ring.stride(0),
+        initial.stride(0),
+        *conv.stride(),
+        CHANNELS=conv.shape[1],
+        TAPS=conv.shape[2],
+        RING_ROWS=ring.shape[1],
+        BLOCK=256,
+        **config,
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_retained_conv_writeback",
+    name="triton_gdn_retained_conv_writeback",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(
+        ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16, torch.float32}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_gdn_retained_conv_writeback(
+    ring,
+    *,
+    slots,
+    heads,
+    pages,
+    selected,
+    conv_addresses,
+    conv_strides,
+    group_indices,
+    taps,
+):
+    from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+        gdn_retained_conv_writeback_kernel,
+    )
+
+    layers, slot_count, rows, channels = ring.shape
+    batch = slots.numel()
+    if batch == 0 or taps == 0:
+        return
+    block = 256
+    ctas_per_layer = min(
+        batch * triton.cdiv(channels, block), triton.cdiv(1024, layers)
+    )
+    gdn_retained_conv_writeback_kernel[(ctas_per_layer, layers)](
+        ring,
+        slots,
+        heads,
+        pages,
+        selected,
+        conv_addresses,
+        conv_strides,
+        group_indices,
+        batch,
+        slot_count,
+        ring.stride(1),
+        ring.stride(0),
+        pages.stride(0),
+        CHANNELS=channels,
+        TAPS=taps,
+        RING_ROWS=rows,
+        CONV_DTYPE={
+            torch.float16: tl.float16,
+            torch.bfloat16: tl.bfloat16,
+            torch.float32: tl.float32,
+        }[ring.dtype],
+        BLOCK=block,
+    )
 
 
 @gluon.jit(do_not_specialize=["B", "T", "PAYLOAD_LAYER_STRIDE", "L"])
@@ -2011,7 +2529,9 @@ def triton_gdn_replay_commit(
     name="triton_gdn_pending_metadata",
     solution="triton",
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
-    signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+    signatures=format_signatures(
+        ("q", "k", "v"), "dense", {torch.bfloat16, torch.float16}
+    ),
     priority=Priority.PORTABLE,
 )
 def triton_gdn_pending_metadata(
@@ -2026,6 +2546,7 @@ def triton_gdn_pending_metadata(
     input_writes,
     batch,
     requested,
+    verify_width,
 ):
     """Refresh/complete GDN ownership using stable buffers; no state data is read."""
     from tokenspeed_kernel.ops.attention.gdn._triton.pending import pending_metadata
@@ -2080,6 +2601,7 @@ def triton_gdn_pending_metadata(
         batch,
         slot_count,
         requested,
+        verify_width,
         L=layers,
         LB=triton.next_power_of_2(layers),
         OP=op,

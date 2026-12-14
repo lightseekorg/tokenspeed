@@ -84,11 +84,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      # The tokenspeed-mooncake the runtime requires ships the store's C ABI
-      # (libmooncake_store.so) and mooncake_master.
+      # tokenspeed-mooncake ships the store's C ABI (libmooncake_store.so) and
+      # mooncake_master.
       - name: Install Mooncake master runtime
         run: |
-          mooncake=$(python -c 'import tomllib; print(next(r for r in tomllib.load(open("python/pyproject.toml", "rb"))["project"]["dependencies"] if r.startswith("tokenspeed-mooncake")))')
+          mooncake=$(grep -E '^tokenspeed-mooncake==' tokenspeed-kernel/python/requirements/cuda-thirdparty.txt)
           python -m pip install --retries 10 --timeout 60 \
             "$mooncake" 'nvidia-cuda-runtime==13.0.96' 'pytest>=9'
           # The wheel links CUDA 13 and libcuda even for Host-only TCP tests.

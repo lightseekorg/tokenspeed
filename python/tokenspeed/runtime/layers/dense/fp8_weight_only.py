@@ -140,8 +140,20 @@ class Fp8WeightOnlyLMHead(torch.nn.Module):
         q, scale = quantize_fp8_weight_rows(head.weight.data)
         self.weight = Parameter(q, requires_grad=False)
         self.weight_scale = Parameter(scale, requires_grad=False)
+        # The source rows a live target update rewrites in place (requantize).
+        self.source_weight: torch.Tensor = head.weight.data
         self.quant_method = Fp8WeightOnlyLinearMethod()
         # The shard geometry the logits processor reads, as the source has it.
         self.shard_indices = head.shard_indices
         self.num_embeddings_per_partition = head.num_embeddings_per_partition
         self.org_vocab_size = head.org_vocab_size
+
+    def requantize(self) -> None:
+        """Re-copy the source head after a live target weight update.
+
+        The FP8 rows and scales are written in place, so captured CUDA graphs
+        keep their addresses.
+        """
+        q, scale = quantize_fp8_weight_rows(self.source_weight)
+        self.weight.data.copy_(q)
+        self.weight_scale.data.copy_(scale)

@@ -1253,6 +1253,7 @@ TEST_F(AsyncStorageTransactionTest, MovingALeaseHandsTheOperationOn) {
     ASSERT_TRUE(query);
     const std::uint64_t query_id = query.OperationId();
     StorageLease held = std::move(query);
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_FALSE(query);
     EXPECT_EQ(held.OperationId(), query_id);
     EXPECT_EQ(storage.NumOperations(), 1u) << "the move detached nothing";
@@ -1448,7 +1449,7 @@ TEST_F(AsyncStorageTransactionTest, AOneCreditBudgetStillAllowsReads) {
 }
 
 TEST_F(AsyncStorageTransactionTest, EitherZeroWriteBudgetRejectsCandidatesImmediately) {
-    for (const auto [operations, blocks] : std::array{std::pair{1, 4}, std::pair{4, 1}}) {
+    for (const auto& [operations, blocks] : std::array{std::pair{1, 4}, std::pair{4, 1}}) {
         StorageTransferManager transfers{
             coordinator,
             StorageConfig{operations, 16, blocks, 3, 32, 2, 100, 100, {8, 1048576, 1000}, {4, 524288, 500}}};
@@ -1765,13 +1766,13 @@ TEST_F(AsyncStorageTransactionTest, MalformedObjectFactsCannotCompleteOrReleaseR
 TEST_F(AsyncStorageTransactionTest, RetainingClearRejectsUnindexedNonStorageHostAndDeviceOwners) {
     auto private_host = host.AcquireBlock(0);
     ASSERT_TRUE(private_host);
-    EXPECT_TRUE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs()));
+    EXPECT_TRUE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
     EXPECT_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
     EXPECT_EQ(host.NumOccupiedSlots(), 1);
     private_host.reset();
     auto private_device = device.AcquireBlock(0);
     ASSERT_TRUE(private_device);
-    EXPECT_TRUE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs()));
+    EXPECT_TRUE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
     EXPECT_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
     private_device.reset();
     EXPECT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
@@ -1793,11 +1794,11 @@ TEST_F(AsyncStorageTransactionTest, RetainingClearRejectsAPeerExportSharingAnUns
     ASSERT_EQ(peer.blocks.size(), 1u);
     EXPECT_EQ(peer.blocks.front().tier, CacheTier::kHost);
     EXPECT_EQ(peer.blocks.front().block.operator->(), storage.HeldBlockRefs().front()->operator->());
-    EXPECT_FALSE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs()));
+    EXPECT_FALSE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
     EXPECT_FALSE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
     EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(key("h0")));
     peer.blocks.clear();
-    EXPECT_TRUE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs()));
+    EXPECT_TRUE(coordinator.CacheIsClearableAfterStorageDrain(storage.HeldBlockRefs(), {}));
     EXPECT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
 }
 
@@ -2086,7 +2087,7 @@ TEST(CacheOperationTest, RetainingClearKeepsMixedPackingIoLocationsIdenticalAcro
             // A retained child keeps its mixed-packing parent bound, while the
             // unheld sibling slot becomes available to that same group.
             EXPECT_EQ(host.BoundGroup(put_location.lcm_block_id), std::optional<std::uint32_t>{0});
-            for (const auto [group, bucket] : std::array<std::pair<std::uint32_t, std::int32_t>, 4>{
+            for (const auto& [group, bucket] : std::array<std::pair<std::uint32_t, std::int32_t>, 4>{
                      std::pair{0u, 1}, std::pair{1u, 0}, std::pair{0u, 0}, std::pair{0u, 1}}) {
                 auto block = coordinator.Host().AcquireHostBlock(group, bucket);
                 ASSERT_TRUE(block);

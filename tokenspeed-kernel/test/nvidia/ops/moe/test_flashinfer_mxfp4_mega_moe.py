@@ -174,6 +174,7 @@ def _apply(plan, w, hidden_states, topk_ids, topk_weights, capacity):
         num_tokens_global=capacity * dist.get_world_size(),
         max_num_tokens_per_gpu=capacity,
         do_finalize=True,
+        routing_staged=False,
     )
 
 

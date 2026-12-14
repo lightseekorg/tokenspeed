@@ -20,7 +20,13 @@
 
 """Sparse storage policy and its runtime workspace geometry."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 
 def metadata_element_size(name: str) -> int:
@@ -131,12 +137,20 @@ class KVOffloadConfig(KVOffloadPolicy):
     def minimum_device_rows(self):
         return self.hot_rows
 
-    def metadata_counts(self) -> dict[str, int]:
+    def metadata_counts(
+        self, *, device: torch.device | str | None = None
+    ) -> dict[str, int]:
         """Named allocation counts, shared by the allocator and byte planner."""
         currents = self.request_slots * self.queries
         from tokenspeed_kernel.ops.kvcache.offload import hash_geometry
 
-        table_slots, shared = hash_geometry(self.queries, self.topk)
+        table_slots, shared = hash_geometry(
+            self.queries,
+            self.topk,
+            hot=self.hot_tokens,
+            reserved=self.reserved_tokens,
+            device=device,
+        )
         hash_entries = 0 if shared else self.request_slots * table_slots
         selected = self.request_slots * self.queries * self.topk
         return {

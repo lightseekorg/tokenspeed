@@ -95,6 +95,16 @@ class MLAConfig(SoftmaxAttnConfig):
             model_config.hf_config
         )
         spec = cls(**cls._spec_kwargs(server_args, model_config, is_draft))
+        draft_slides = False
+        if draft_block_decode and not spec.is_dsa:
+            from tokenspeed.runtime.models.dflash import get_dflash_window_tokens
+
+            draft_slides = (
+                get_dflash_window_tokens(
+                    model_config.hf_config, model_config.num_attention_layers
+                )
+                is not None
+            )
         return AttnConfig(
             components=(spec,),
             **model_wide_kwargs(
@@ -109,6 +119,10 @@ class MLAConfig(SoftmaxAttnConfig):
                 # history gather. Plain MLA cannot shard, and __post_init__
                 # refuses it as a target.
                 shards_query_context=spec.is_dsa,
+                # MLA DCP decode reads no sliding window. A block draft whose
+                # every layer slides keeps that window whole on each rank
+                # instead, in a group its recipe leaves unsharded.
+                shards_kv_history=not draft_slides,
             ),
         )
 

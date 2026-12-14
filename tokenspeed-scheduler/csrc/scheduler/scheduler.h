@@ -24,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -37,6 +38,7 @@
 
 #include "cache/coordinator/cache_coordinator.h"
 #include "cache/core/block_pool.h"
+#include "cache/prefix/flat_pointer_index.h"
 #include "cache/tier/transfer_manager.h"
 #include "cache/tier/disk_manager.h"
 #include "cache/tier/peer_exports.h"
@@ -117,6 +119,9 @@ class Scheduler {
 public:
     explicit Scheduler(SchedulerConfig config);
     Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy);
+    // Detaches the KV event sink first: members destroyed after the KV event
+    // index (in-flight transfers, pending Host stores) still release holds.
+    ~Scheduler();
 
     // The stall diagnostic (docs/design/scheduler.md §2): consecutive plans
     // built empty with nothing in flight before the first warning, which
@@ -214,7 +219,7 @@ public:
     // Explicit recovery. Old I/O blocks remain unavailable; new namespace
     // operations can use the remaining Host space and global I/O credits.
     bool CanClearCacheRetainingStorage() const;
-    bool StorageNonStorageClearable() const { return CanPrepareStorageClear(); }
+    bool StorageNonStorageClearable() const;
     bool ClearCacheRetainingStorage();
     bool StorageHasRetainedOperations() const {
         return storage_transfers_ && storage_transfers_->HasRetainedOperations();
@@ -227,7 +232,7 @@ public:
     }
     bool StorageCurrentPending() const {
         return (storage_transfers_ && storage_transfers_->HasCurrentPending()) ||
-               (disk_transfers_ && disk_transfers_->HasPending()) || peerHostLandingsPending();
+               (disk_transfers_ && disk_transfers_->HasCurrentPending()) || peerHostLandingsPending();
     }
     bool StorageProgressPending() const {
         return (storage_transfers_ && storage_transfers_->HasProgressPending()) ||
@@ -244,6 +249,9 @@ public:
     // The Disk tier's observations (docs/rfcs/0006-disk-tier.md); all zero
     // without one.
     DiskStats GetDiskStats() const;
+    void DisableDisk();
+    void QuarantineDiskOperation(std::uint64_t op_id);
+    bool DiskHasQuarantined() const { return disk_transfers_ && disk_transfers_->HasQuarantined(); }
     bool SharedPrefixStorageEnabled() const;
     struct SharedPrefixPublication {
         std::string status;
@@ -291,7 +299,6 @@ public:
     };
     PeerStats GetPeerStats() const;
     bool EnableAsyncHostPeer();
-    bool EnableAsyncDevicePeer(bool adaptive);
     std::optional<PeerFetchOperation> ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens, bool& retry);
     bool ApplyPeerExport(const cache::PeerLookup& event, std::int64_t now_us);
     void ApplyPeerExport(const cache::PeerPin& event, std::int64_t now_us, const cache::PeerLookup* checkpoint);
@@ -424,8 +431,10 @@ private:
     friend struct SchedulerTestAccess;
     bool clearCache(bool include_host);
     bool cacheIsClearable(bool include_host) const;
+    bool canPrepareStorageClear(bool allow_quarantined_disk) const;
     struct AdmissionMatch {
         PrefixProbe probe;
+        std::int32_t max_cacheable_tokens{0};
         bool waits_for_eviction_store{false};
         std::string prefix_diagnostic;
         // Views of the request's immutable prompt hashes. Only an admitted
@@ -492,8 +501,6 @@ private:
         // so the peer omits the state transfer (PrefillOperation::state_prefix_cached).
         bool state_prefix_cached{false};
         std::optional<fsm::SchedulePrefillFirstChunkEvent> event;
-        // A peer landing's destinations: every block it fills whole.
-        std::vector<PeerPage> peer_destinations;
     };
     // `yield_tokens`: what a chunk that cannot finish gives up for whole
     // prompts behind it (YieldingChunkBudget). `must_complete`: admit only a
@@ -501,14 +508,10 @@ private:
     // a chunk's forward; one that would not is skipped (no capacity failure),
     // and one whose in-forward checkpoint block does not fit fails for
     // capacity rather than ending at the checkpoint.
-    // peer_landing_tokens, when positive, is the end of a peer landing: the
-    // first chunk is [hit, end), filled from the holder instead of computed
-    // (fsm::PrefillSource::kPeer). Zero computes it, or on the D role lands
-    // the whole prompt from the PD peer.
     FirstChunkOutcome schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback, Request* request,
                                                 std::int32_t remaining, std::int32_t decode_input_tokens,
                                                 std::int64_t kv_token_limit, std::int32_t yield_tokens,
-                                                bool must_complete, std::int32_t peer_landing_tokens);
+                                                bool must_complete);
     std::optional<fsm::SchedulePrefillEvent> schedulePrefill(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                              Request* request, std::int32_t remaining,
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
@@ -544,14 +547,57 @@ private:
                                                             Request& request, std::span<const GroupDemand> demands,
                                                             const RequestProgress& progress,
                                                             std::optional<CopyInPoint> copy_in_point);
-    // A later chunk's or a decode's admission: admitWithKvEventTracking, and
-    // when that fails, lone_requests_.AdmitStep.
+    // A later chunk's or a decode's admission: admitWithKvEventTracking, then
+    // a scoped retry releasing peers' optional Device input-checkpoint holds,
+    // and when that fails, lone_requests_.AdmitStep.
     std::optional<AdmissionResult> admitStep(ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request,
                                              StagedCacheProgress& staged, std::span<const GroupDemand> demands,
                                              const RequestProgress& progress, std::optional<CopyInPoint> copy_in_point);
+    // An optional State rotation (chunk-end or fused prompt-end publication):
+    // tries ordinary admission and a scoped retry over peers' optional Device
+    // input-checkpoint holds before the caller degrades to in-place kRelease.
+    // Never invokes lone-request block-by-block eviction or compaction.
+    std::optional<AdmissionResult> admitOptionalRotation(ExecutionPlan& plan, Request& request,
+                                                         std::span<const GroupDemand> demands,
+                                                         const RequestProgress& progress,
+                                                         std::optional<CopyInPoint> copy_in_point);
+    // Rare recovery paths when a State group's optional publication or prefix
+    // hit does not fit a 1x-sized pool:
+    // - Lone first chunk whose prefix hit needs both slot 0 and slot 1 retries
+    //   as a cold start (evicting cached checkpoints so slot 1 fits).
+    struct ColdFirstChunkAdmission {
+        AdmissionResult admission;
+        std::int32_t tokens{0};
+    };
+    std::optional<ColdFirstChunkAdmission> tryAdmitLoneFirstChunkWithoutPrefixHit(
+        ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
+        std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
+        std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint);
+    // - Intermediate chunk whose junction/checkpoint rotation cannot fit
+    //   degrades to in-place evolution (kRelease, kChunk), skipping State
+    //   publication at that boundary.
+    struct InPlacePrefillAdmission {
+        AdmissionResult admission;
+        bool published_materialized_checkpoint{false};
+    };
+    std::optional<InPlacePrefillAdmission> tryAdmitPrefillWithoutStatePublication(
+        ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request, std::int32_t prefill_tokens,
+        std::int32_t unscheduled, std::int32_t first_pos, std::int32_t reserve_num_tokens_in_next_schedule_event,
+        std::optional<CopyInPoint> copy_in_point);
+    // - Fused first decode whose prompt-end rotation cannot fit degrades to
+    //   in-place decode (kRelease, kChunk), skipping prompt-end publication and
+    //   releasing any unused prompt-end copy-in blocks.
+    bool tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& plan, AdmissionFeedback& feedback,
+                                                        Request& request, std::int32_t num_computed_tokens,
+                                                        std::int32_t reserve_tokens);
     // Registers the descriptors of full pages [first_page, past_end_page).
     void registerKvEventPrefixPages(Request& request, std::span<const std::string> prefix_hashes,
                                     std::int32_t first_page, std::int32_t past_end_page);
+    // Registers descriptors for candidate prefix pages that are already
+    // resident on Host/Disk without a local descriptor (e.g., an L3 read into
+    // Host after local eviction when a partial State read prevented a Host
+    // admission extension), while still skipping genuinely absent cold pages.
+    void registerUndescribedLowerTierKvEventPages(Request& request, std::span<const std::string> prefix_hashes);
     // The descriptors a publication mutates: its full pages from the first it
     // registers an entry under (CacheCoordinator::FirstPublishedPage) and, at
     // a tail, the partial page under its tail hash (token_ids = the rows below
@@ -570,7 +616,25 @@ private:
                                 std::span<const std::int32_t> tails);
     // The descriptor of `tail` past the full pages `prefix_hashes`.
     void registerKvEventTail(Request& request, std::span<const std::string> prefix_hashes, const TailPublication& tail);
-    void markKvEventBoundaryForReconcile(const CacheKey& boundary);
+    struct KvEventBoundary {
+        ContentHash content_hash;
+        KvEventDescriptorRef stored;
+        // Position in the prefix chain (page index). Consumers resolve a
+        // Stored event's parent_block_hash on receipt, so DrainKvEvents
+        // orders each batch by depth rather than by mutation order.
+        std::int32_t depth{0};
+        // Out on each medium (KvEventMedium order).
+        std::array<bool, kNumKvEventMedia> published{};
+        bool needs_reconcile{false};
+        KvEventBoundary* next_free{nullptr};
+    };
+    struct KvEventBoundaryKey {
+        const ContentHash& operator()(const KvEventBoundary* boundary) const noexcept { return boundary->content_hash; }
+    };
+    KvEventBoundary* acquireBoundarySlot(const ContentHash& content_hash, KvEventDescriptorRef stored,
+                                         std::int32_t depth);
+    void releaseBoundarySlot(KvEventBoundary* boundary);
+    void markKvEventBoundaryForReconcile(KvEventBoundary* boundary);
     // Finished requests whose forwards have all landed: publish the frontier
     // (state and KV tail) and release the pages. Runs after every batch of
     // events, so a request that finished quiescent settles with its Finish
@@ -661,7 +725,6 @@ private:
     // Ends a request on an abort or a failed transfer, through PdTransferring
     // while a transfer may still touch its pages.
     void abortRequest(Request& request);
-    void retireStoppedTransfer(Request* request, fsm::PdTransferring::Owner owner);
 
     // A waiting prompt with a peer hint asks its holder, once; one past its
     // wait gives the holder up. With Host landings, a prompt the holder
@@ -671,46 +734,9 @@ private:
     // it waits in Prefetching, or is admitted from its local hit when the
     // Host cannot take the whole answered prefix.
     bool async_host_peer_{false};
-    bool async_device_peer_{false};
-    bool adaptive_device_peer_{false};
-    // Feedback by source tier/locality. Arrays have fixed cardinality even as holders churn.
-    struct LandingCost {
-        int samples{0};
-        double scale{1.0};
-        double success_rate{1.0};
-        std::int64_t last_attempt_us{0};
-        double failure_us{0.0};  // unconditional expected wasted wait per attempt
-    };
-    std::array<LandingCost, 16> device_landing_cost_{};
-    // Median of five complete admissions in the same local batch condition.
-    // A single unusually long forward must not set the next reader's local price.
-    struct DispatchWait {
-        std::array<std::int64_t, 5> recent{};
-        std::size_t next{};
-        bool ready{};
-        void Observe(std::int64_t us);
-        double Estimate() const;
-    };
-    std::array<DispatchWait, 3> device_dispatch_wait_{};
-    void recordPeerDispatch(Request& request);
-    struct DeviceAttempt {
-        std::size_t path;
-        double nominal_us;
-        std::size_t batch_class;
-        std::int32_t end_tokens;
-    };
-    std::unordered_map<std::string, DeviceAttempt> device_attempts_;
     std::optional<PeerHostLandings::Started> reservePeerHost(Request& request, const fsm::PeerHit& hit,
                                                              std::optional<TailPublication>& tail);
     void startPeerHostLanding(Request& request);
-    // The blocks a landing of [hit_tokens, end_tokens) fills whole in the
-    // request's tables: a token-spanned group's from the block holding
-    // hit_tokens through the one holding the end, a State group's live slot.
-    std::vector<PeerPage> peerLandingDestinations(std::span<const BlockTable> tables, std::int32_t hit_tokens,
-                                                  std::int32_t end_tokens) const;
-    // Takes a landing's destinations out of the admission's pages to zero;
-    // none may be a copy or load destination.
-    void excludeLandedPages(AdmissionResult& admission, std::span<const PeerPage> destinations) const;
     void handleEvent(const cache::PeerTick& event);
     void handleEvent(const cache::PeerLookup& event);
     void handleEvent(const cache::PeerPin& event);
@@ -808,16 +834,6 @@ private:
         // work (they ride plan.remote_prefill and never reach here), so its
         // decode steps run against no chunk budget.
         if constexpr (std::is_same_v<Operation, PrefillOperation>) {
-            if (const auto hit = std::exchange(request.pending_peer_hit, std::nullopt)) {
-                const auto used = std::min(operation.extend_prefix_len, hit->end);
-                const auto local = std::min(used, hit->local);
-                const auto device = std::min(local, hit->local - hit->host);
-                prefix_hit_stats_.prompt_tokens += request.PrefillSize();
-                prefix_hit_stats_.device_hit_tokens += device;
-                prefix_hit_stats_.host_hit_tokens += local - device;
-                prefix_hit_stats_.peer_hit_tokens += used - local;
-            }
-            if (request.peer_dispatch_sample) recordPeerDispatch(request);
             build.token_budget -= operation.input_length;
             if (config_.max_kv_page_num > 0) {
                 const std::int64_t end =
@@ -857,7 +873,6 @@ private:
         const SchedulerConfig& Config() const override;
         PrefillBudget Budget() const override;
         bool Eligible(const Request& request) const override;
-        bool TryPeerLanding(PrefillCandidate candidate) override;
         bool PrefillAllowed(const Request& request) const override;
         std::int32_t EstimateRemaining(Request& request) override;
         std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override;
@@ -977,13 +992,7 @@ private:
     bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
-    // Admits the waiting prompts whose holder answered with more than their
-    // local hit, each as a landing (fsm::PrefillSource::kPeer) that rides
-    // ExecutionPlan::peer_fetches beside the batch, taking no token budget
-    // and no batch row. One that did not fit keeps its hit, and no local
-    // admission takes it this round.
-    void schedulePeerLandings(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
-                              bool new_prompts_sealed);
+    void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
     void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                              bool new_prompts_sealed);
     void scheduleLocalPrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
@@ -1055,6 +1064,7 @@ private:
     std::uint32_t next_state_commit_fence_{0};
     std::vector<std::string> cache_group_ids_;
     std::int32_t max_single_request_tokens_{0};
+    std::int32_t max_unbudgeted_request_tokens_{0};
     // Accounting only (schedulePrefillFirstChunk); no decision reads it.
     PrefixHitStats prefix_hit_stats_;
 
@@ -1106,22 +1116,23 @@ private:
     // exactly for the boundaries with any Device cached child, including State
     // entries excluded from routing residency, or any Host entry or pending
     // Host store: their later mutations still need the descriptor.
-    struct KvEventBoundary {
-        KvEventDescriptorRef stored;
-        // Position in the prefix chain (page index). Consumers resolve a
-        // Stored event's parent_block_hash on receipt, so DrainKvEvents
-        // orders each batch by depth rather than by mutation order.
-        std::int32_t depth{0};
-        // Out on each medium (KvEventMedium order).
-        std::array<bool, kNumKvEventMedia> published{};
-        bool needs_reconcile{false};
-    };
-    std::unordered_map<CacheKey, KvEventBoundary, CacheKeyHash> kv_event_boundaries_;
+    // Declared before `kv_event_boundaries_` so the index is destroyed before its nodes.
+    std::deque<KvEventBoundary> kv_event_boundary_storage_;
+    KvEventBoundary* free_kv_event_boundaries_{nullptr};
+    FlatPointerIndex<KvEventBoundary*, ContentHash, KvEventBoundaryKey, std::hash<ContentHash>> kv_event_boundaries_{
+        nullptr};
     // The boundaries marked for reconcile. Mutations mark them in whatever
     // order the coordinator touches pages (evictions run suffix-first), so
     // this order carries no meaning; DrainKvEvents sorts the batch.
-    std::vector<CacheKey> kv_event_boundaries_to_reconcile_;
+    std::vector<KvEventBoundary*> kv_event_boundaries_to_reconcile_;
+    std::vector<KvEventMutation> kv_event_mutations_;
     KvEventPrefixView kv_event_prefix_view_;
+    // Tracks boundaries currently holding lower-tier (Host/Disk) residency with
+    // no local KV-event descriptor (such as an L3 read into Host after local
+    // eviction). Entries are added/removed by kLowerTierResidency notifications
+    // and erased once a prompt registers their descriptor, so unrelated cold
+    // admissions stay O(1) even while Host/Disk remain warm.
+    std::unordered_set<ContentHash> kv_event_undescribed_lower_tier_;
 
     // SchedulerConfig::demote_superseded_state_checkpoints where it takes
     // effect (a model with State groups, outside the D role): what finishes

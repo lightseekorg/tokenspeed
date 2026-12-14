@@ -658,8 +658,11 @@ private:
                 allocateWideOccupancy(parent, wide_occupancy_words_);
             }
         }
+        if (allocation_generation_ == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("cache allocation generation exhausted");
+        }
         void* storage = control_memory_.allocate(sizeof(Control), alignof(Control));
-        auto* control = new (storage) Control(*this, location);
+        auto* control = new (storage) Control(*this, location, ++allocation_generation_);
         // Allocate a wide parent's occupancy words and the control before
         // mutating the pool, then commit the location before publishing its
         // RAII owner: CacheBlock destruction releases this location and
@@ -685,6 +688,7 @@ private:
             FatalCheck(!free_parent_ids_.empty() && free_parent_ids_.front() == location.lcm_block_id,
                        "empty LCM placement must consume the next free parent");
             FatalCheck(parent.slots == 0 && parent.occupancy == 0, "empty LCM parent must not retain child slots");
+            FatalCheck(buckets > 0, "an LCM parent binds to a registered group");
             FatalCheck(slots_per_parent <= kInlineOccupancySlots || parent.wide_occupancy != nullptr,
                        "a wide LCM parent binds without its occupancy words");
             parent.slots = slots_per_parent;
@@ -742,6 +746,7 @@ private:
     // Stable slots allocated on demand, independent of physical page IDs.
     // Last-owner release recycles the control only after cancelling observers
     // and releasing its CacheBlock; no stale observer survives slot reuse.
+    std::uint64_t allocation_generation_{0};
     mutable FixedSlotResource control_memory_{SlotShape::Of<internal_cache_block_ref::CacheBlockControl>(), 256,
                                               std::pmr::new_delete_resource()};
     std::vector<LcmBlock> lcm_blocks_;

@@ -131,7 +131,32 @@ class DecodeLadderArgs:
     max_cudagraph_capture_size: int
 
 
-def get_batch_sizes_to_capture(config: ModelExecutorConfig | DecodeLadderArgs):
+@dataclasses.dataclass(frozen=True)
+class DecodeGraphCapturePlan:
+    """One physical target graph and the existing sampler route it reuses."""
+
+    bs: int
+    graph_variant: str
+    sampler_variant: str
+    query_tokens: int
+
+    @property
+    def graph_key(self) -> tuple[str, int]:
+        return self.graph_variant, self.bs
+
+
+def get_batch_sizes_to_capture(
+    config: ModelExecutorConfig | DecodeLadderArgs,
+) -> list[int]:
+    """Compute the sorted, unique decode CUDA-graph batch sizes to capture.
+
+    Args:
+        config: Executor or ladder configuration supplying explicit
+            ``cudagraph_capture_sizes`` (if set), padding mode, and batch caps.
+
+    Returns:
+        Ascending list of positive batch sizes up to the effective capture cap.
+    """
     capture_bs = config.cudagraph_capture_sizes
     max_bs = config.max_num_seqs // max(config.data_parallel_size, 1)
     effective_max = min(config.max_cudagraph_capture_size, max_bs)
@@ -142,8 +167,14 @@ def get_batch_sizes_to_capture(config: ModelExecutorConfig | DecodeLadderArgs):
             stride = 32
         else:
             capture_bs = [1, 2, 4] + [i * 8 for i in range(1, 21)]
+            # Keep stride 8 across common high-concurrency buckets up to 448,
+            # then step by 16 above that bound.
+            dense_cap = min(effective_max, 448)
+            if dense_cap > capture_bs[-1]:
+                capture_bs += list(range(capture_bs[-1] + 8, dense_cap, 8))
+                capture_bs.append(dense_cap)
             stride = 16
-        # The default ladder ends at 160; carry it up to a larger capture cap.
+        # The default ladder ends at 160 (448 when padded); extend to cap.
         if effective_max > capture_bs[-1]:
             capture_bs += list(range(capture_bs[-1] + stride, effective_max, stride))
             capture_bs.append(effective_max)
@@ -168,6 +199,7 @@ def prepare_capture_metadata(
     seq_lens: torch.Tensor,
     block_tables: dict[str, torch.Tensor],
     num_tokens: int,
+    cuda_graph_variant: str,
 ) -> None:
     """Initialize target and draft capture state in the restorable metadata pool."""
     backends = [attn_backend]
@@ -182,6 +214,7 @@ def prepare_capture_metadata(
                 ForwardMode.DECODE,
                 block_tables=block_tables,
                 num_tokens=num_tokens,
+                cuda_graph_variant=cuda_graph_variant,
             )
 
 
@@ -642,18 +675,21 @@ class ForwardStepRunner:
             observer: Measured around each capture, for the same caller.
         """
         rank = self.global_rank
-        # Capture backend-declared sampler variants explicitly.
-        ladders = self.capture_ladders(entries)
+        # Capture backend-declared variants with their original sampler routes.
+        capture_plans = self._capture_plans_by_variant()
+        ladders = self._capture_ladders(capture_plans, entries)
         capture_items = [
-            (variant, ladders[f"decode:{variant}"].widths[i])
-            for variant in self.capture_plan
+            plans[i]
+            for variant, plans in capture_plans.items()
             for i in ladders[f"decode:{variant}"].sampled
         ]
         capture_range = tqdm.tqdm(capture_items) if rank == 0 else capture_items
         if rank == 0:
-            batch_sizes = list(dict.fromkeys(bs for _variant, bs in capture_items))
+            batch_sizes = list(dict.fromkeys(plan.bs for plan in capture_items))
             logger.info(f"Capturing batches: {batch_sizes!s}")
-        for variant, bs in capture_range:
+        for plan in capture_range:
+            bs = plan.bs
+            variant = plan.graph_variant
             if rank == 0:
                 avail_mem = get_available_gpu_memory(
                     self.device, self.gpu_id, empty_cache=False
@@ -667,27 +703,25 @@ class ForwardStepRunner:
                     f"Capturing batches ({bs=}{variant_desc} {avail_mem=:.2f} GB)"
                 )
             graph, output_buffers = self._capture_one(
-                bs, variant=variant, observer=observer.measure(f"decode:{variant}")
+                plan, observer=observer.measure(f"decode:{variant}")
             )
-            self.graphs[(variant, bs)] = graph
-            self.output_buffers[(variant, bs)] = output_buffers
+            self.graphs[plan.graph_key] = graph
+            self.output_buffers[plan.graph_key] = output_buffers
 
-    @property
-    def capture_plan(self) -> dict[str, list[int]]:
-        """Batch sizes a full capture records, per sampler variant, in order.
-
-        The one channel: the capture loop iterates it and the projection counts
-        it. Keyed by variant rather than by series name -- the series name is
-        how the projection labels a ladder, not something the capture knows.
-        """
+    def _capture_plans_by_variant(self) -> dict[str, list[DecodeGraphCapturePlan]]:
         if self.disable:
             return {}
-        ladder = sorted(self.capture_bs, reverse=True)
-        plan: dict[str, list[int]] = {}
-        for bs in ladder:
-            for variant in self._cuda_graph_capture_variants(bs):
-                plan.setdefault(variant, []).append(bs)
-        return plan
+        plans: dict[str, list[DecodeGraphCapturePlan]] = {}
+        for bs in sorted(self.capture_bs, reverse=True):
+            for plan in self._cuda_graph_capture_plans(bs):
+                plans.setdefault(plan.graph_variant, []).append(plan)
+        return plans
+
+    def capture_query_sizes(self) -> Iterator[int]:
+        """Yield physical target row counts, including packed verify variants."""
+        for plans in self._capture_plans_by_variant().values():
+            for plan in plans:
+                yield plan.query_tokens
 
     def capture_ladders(self, entries: int | None) -> dict[str, CapturedLadder]:
         """Each variant's batch sizes off the plan, and the positions ``entries`` samples.
@@ -696,11 +730,17 @@ class ForwardStepRunner:
         first capture is a one-off that must not be extrapolated across the
         ladder entries the probe did not sample.
         """
+        return self._capture_ladders(self._capture_plans_by_variant(), entries)
+
+    @staticmethod
+    def _capture_ladders(
+        plans: dict[str, list[DecodeGraphCapturePlan]], entries: int | None
+    ) -> dict[str, CapturedLadder]:
         return {
             f"decode:{variant}": CapturedLadder(
-                ladder, probe_positions(len(ladder), entries)
+                [plan.bs for plan in items], probe_positions(len(items), entries)
             )
-            for variant, ladder in self.capture_plan.items()
+            for variant, items in plans.items()
         }
 
     def release_graphs(self) -> None:
@@ -722,10 +762,10 @@ class ForwardStepRunner:
         # The tables name no arena; only the graphs and their pool go.
         global_graph_memory_pool = None
 
-    def _cuda_graph_capture_variants(self, bs: int) -> tuple[str, ...]:
-        variants = (CUDA_GRAPH_VARIANT_DEFAULT,)
+    def _cuda_graph_capture_plans(self, bs: int) -> tuple[DecodeGraphCapturePlan, ...]:
+        sampler_variants = (CUDA_GRAPH_VARIANT_DEFAULT,)
         if self.sampling_backend is not None:
-            variants = tuple(
+            sampler_variants = tuple(
                 dict.fromkeys(
                     (
                         CUDA_GRAPH_VARIANT_DEFAULT,
@@ -736,16 +776,29 @@ class ForwardStepRunner:
                 )
             )
         drafter = self.drafter
-        capacities = (
+        query_capacities = (
             (bs * self.max_tokens_per_req,)
             if drafter is None
             else drafter.decode_graph_query_capacities(bs)
         )
-        return tuple(
-            self._query_variant(v, capacity, bs)
-            for capacity in reversed(capacities)
-            for v in variants
-        )
+        plans: list[DecodeGraphCapturePlan] = []
+        for query_tokens in reversed(query_capacities):
+            for sampler_variant in sampler_variants:
+                attention_variants = self.attn_backend.decode_graph_capture_variants(
+                    sampler_variant, bs, query_tokens
+                )
+                for attention_variant in attention_variants:
+                    plans.append(
+                        DecodeGraphCapturePlan(
+                            bs=bs,
+                            graph_variant=self._query_variant(
+                                attention_variant, query_tokens, bs
+                            ),
+                            sampler_variant=sampler_variant,
+                            query_tokens=query_tokens,
+                        )
+                    )
+        return tuple(plans)
 
     def _query_variant(self, variant: str, query_tokens: int, bs: int) -> str:
         return (
@@ -754,30 +807,29 @@ class ForwardStepRunner:
             else f"{variant}:query{query_tokens}"
         )
 
-    def _split_query_variant(self, variant: str, bs: int) -> tuple[str, int]:
-        base, sep, tokens = variant.rpartition(":query")
-        return (base, int(tokens)) if sep else (variant, bs * self.max_tokens_per_req)
-
     def _prepare_sampling_capture(self, bs: int, variant: str) -> None:
         if self.sampling_backend is None:
             return
         self.sampling_backend.prepare_capture_variant(
             bs=bs,
             num_tokens_per_req=self.max_tokens_per_req,
-            variant=self._split_query_variant(variant, bs)[0],
+            variant=variant,
         )
 
-    def _cuda_graph_replay_variant(self) -> str:
-        if self.sampling_backend is None:
-            return CUDA_GRAPH_VARIANT_DEFAULT
-        return self.sampling_backend.cuda_graph_replay_variant(self.max_tokens_per_req)
+    def _cuda_graph_replay_variant(self, bs: int) -> str:
+        variant = CUDA_GRAPH_VARIANT_DEFAULT
+        if self.sampling_backend is not None:
+            variant = self.sampling_backend.cuda_graph_replay_variant(
+                self.max_tokens_per_req
+            )
+        query_tokens = self._decode_query_tokens or bs * self.max_tokens_per_req
+        variant = self.attn_backend.decode_graph_replay_variant(
+            variant, bs, query_tokens
+        )
+        return self._query_variant(variant, query_tokens, bs)
 
     def _cuda_graph_key(self, bs: int) -> tuple[str, int]:
-        variant = self._query_variant(
-            self._cuda_graph_replay_variant(),
-            self._decode_query_tokens or bs * self.max_tokens_per_req,
-            bs,
-        )
+        variant = self._cuda_graph_replay_variant(bs)
         key = (variant, bs)
         if key in self.graphs:
             return key
@@ -788,7 +840,7 @@ class ForwardStepRunner:
                 if graph_bs == bs
             )
             raise RuntimeError(
-                "Sampling backend requested CUDA graph variant "
+                "Backend requested CUDA graph variant "
                 f"{variant!r} for batch size {bs}, but it was not captured. "
                 f"Captured variants for this batch size: {captured_variants}."
             )
@@ -875,11 +927,12 @@ class ForwardStepRunner:
 
     def _capture_one(
         self,
-        bs: int,
+        plan: DecodeGraphCapturePlan,
         *,
         observer: AbstractContextManager[None],
-        variant: str = CUDA_GRAPH_VARIANT_DEFAULT,
     ):
+        bs = plan.bs
+        variant = plan.graph_variant
         graph_cls = (
             self.device_module.NPUGraph
             if self.device == "npu"
@@ -969,7 +1022,8 @@ class ForwardStepRunner:
             grammar_backend=self.grammar_backend,
         )
 
-        _, query_tokens = self._split_query_variant(variant, bs)
+        query_tokens = plan.query_tokens
+        sampler_variant = plan.sampler_variant
         adaptive_layout = (
             self.drafter is not None and query_tokens < bs * self.max_tokens_per_req
         )
@@ -996,11 +1050,13 @@ class ForwardStepRunner:
             for _ in range(4):
                 self.device_module.synchronize()
                 self._capture_barrier()
-                self._prepare_sampling_capture(bs=bs, variant=variant)
+                self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
                 # Keep warmup seq_lens >= q_len_per_req so no query row gets an
                 # empty causal span; a stale seq_len of 1 overflows to non-finite KV.
                 self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
-                self._init_capture_metadata(bs, query_tokens=query_tokens)
+                self._init_capture_metadata(
+                    bs, query_tokens=query_tokens, variant=variant
+                )
                 run_once()
             # Order the reset below after the last warmup's stateful kernels.
             self.device_module.synchronize()
@@ -1016,16 +1072,16 @@ class ForwardStepRunner:
         # Warmups can switch a backend back to eager metadata objects. Restore
         # the graph-backed metadata immediately before capture so replay-time
         # metadata refreshes update the same tensors recorded by the graph.
-        self._init_capture_metadata(bs, query_tokens=query_tokens)
+        self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
 
         # Fill sampler buffers OUTSIDE the capture so RNG ops aren't recorded.
-        self._prepare_sampling_capture(bs=bs, variant=variant)
+        self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
         # Warmup forwards can mutate aliased metadata buffers, so refresh
         # them again immediately before graph capture records the final views.
-        self._init_capture_metadata(bs, query_tokens=query_tokens)
+        self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
 
         if self._graph_debug and self.device == "npu":
-            self._snapshot_graph_metadata((variant, bs))
+            self._snapshot_graph_metadata(plan.graph_key)
 
         self.deepep_adapter.capture()
 
@@ -1070,8 +1126,11 @@ class ForwardStepRunner:
             )
             with overlap_capture, capture_session(graph), graph_capture:
                 out = run_once()
-            # The drafter's own graphs at this batch share the pool and the measure.
-            if self.drafter is not None and variant == CUDA_GRAPH_VARIANT_DEFAULT:
+            # Attention-only variants reuse the sampler and drafter's default graphs.
+            if (
+                self.drafter is not None
+                and variant == sampler_variant == CUDA_GRAPH_VARIANT_DEFAULT
+            ):
                 self.drafter.capture_round_graphs(
                     bs, stream=self.stream, pool=graph.pool()
                 )
@@ -1088,7 +1147,7 @@ class ForwardStepRunner:
         global_graph_memory_pool = graph.pool()
 
         if self._graph_debug and self.device != "npu":
-            self._snapshot_graph_metadata((variant, bs))
+            self._snapshot_graph_metadata(plan.graph_key)
 
         if self.drafter is not None:
             self.drafter.set_decode_graph_query_extent(None)
@@ -1179,7 +1238,7 @@ class ForwardStepRunner:
                     variant=CUDA_GRAPH_VARIANT_DEFAULT,
                 )
                 self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
-                self._init_capture_metadata(bs)
+                self._init_capture_metadata(bs, variant=CUDA_GRAPH_VARIANT_DEFAULT)
                 self._capture_forward(bs, ctx, sampling_info)
                 self.device_module.synchronize()
                 self._capture_barrier()
@@ -1242,9 +1301,11 @@ class ForwardStepRunner:
             yield prepare
         finally:
             torch.cuda.synchronize(self.device)
-            self._init_capture_metadata(bs)
+            self._init_capture_metadata(bs, variant=CUDA_GRAPH_VARIANT_DEFAULT)
 
-    def _init_capture_metadata(self, bs: int, *, query_tokens: int | None = None):
+    def _init_capture_metadata(
+        self, bs: int, *, variant: str, query_tokens: int | None = None
+    ):
         """Prepare address-stable decode metadata before entering graph capture."""
         tokens = bs * self.max_tokens_per_req
         for rows in self.moe_source_rows:
@@ -1260,6 +1321,7 @@ class ForwardStepRunner:
             seq_lens=self.input_buffers.seq_lens_buf[:bs],
             block_tables=tables,
             num_tokens=bs * self.max_tokens_per_req,
+            cuda_graph_variant=variant,
         )
         if self.draft_attn_backend is not None:
             # Draft metadata aliases the same arena tables and input buffers.
@@ -1277,7 +1339,6 @@ class ForwardStepRunner:
         use_graph: bool,
         settle: Callable[[], None],
         block_tables: dict | None = None,
-        **cache_kwargs,
     ):
         """The single decode metadata path — graph replay AND eager decode.
 
@@ -1290,7 +1351,6 @@ class ForwardStepRunner:
             block_tables = self.placeholder_block_tables(padded_bs)
         # Pure decode: ctx.input_num_tokens == bs * max_tokens_per_req
         # (backends that key off their own buffers ignore it).
-        cache_kwargs["num_tokens"] = padded_bs * self.max_tokens_per_req
         self.attn_backend.refresh_decode_metadata(
             padded_bs,
             actual_bs,
@@ -1299,7 +1359,7 @@ class ForwardStepRunner:
             forward_mode=forward_mode,
             block_tables=block_tables,
             for_graph_replay=use_graph,
-            **cache_kwargs,
+            num_tokens=padded_bs * self.max_tokens_per_req,
         )
         # A pending draft round drafts over the draft backend's metadata.
         settle()
@@ -1411,12 +1471,10 @@ class ForwardStepRunner:
         index = bisect.bisect_left(self.capture_bs, target_bs)
         return self.capture_bs[index]
 
-    def _pad_graph_req_pool_indices(
-        self, active_req_pool_indices: torch.Tensor, padded_bs: int
-    ) -> torch.Tensor:
-        pad = padded_bs - active_req_pool_indices.shape[0]
-        if pad <= 0:
-            return active_req_pool_indices
+    def _pad_graph_inputs(self, bs: int, padded_bs: int) -> None:
+        """Refresh only the padding rows of the graph's input buffers."""
+        self.input_buffers.seq_lens_buf[bs:padded_bs].fill_(1)
+        padding_slot = 0
         if self.config.spec_algo in ("DFLASH", "DSPARK"):
             # Route padding rows to the sentinel req-pool slot
             # (max_req_pool_size), not slot 0. The DFLASH draft derives each
@@ -1424,16 +1482,8 @@ class ForwardStepRunner:
             # padding rows pointing at slot 0 would grow unbounded with
             # request 0's context and hang the draft block-decode kernel.
             # The sentinel row stays zero-init (length 0, dummy page 0).
-            sentinel = int(self.config.max_req_pool_size)
-            return torch.cat(
-                [
-                    active_req_pool_indices,
-                    active_req_pool_indices.new_full((pad,), sentinel),
-                ]
-            )
-        return torch.cat(
-            [active_req_pool_indices, active_req_pool_indices.new_zeros(pad)]
-        )
+            padding_slot = int(self.config.max_req_pool_size)
+        self.input_buffers.req_pool_indices_buf[bs:padded_bs].fill_(padding_slot)
 
     def __call__(
         self,
@@ -1486,7 +1536,6 @@ class ForwardStepRunner:
         """
         use_graph = self._can_use_graph(bs, ctx)
         padded_bs = self._padded_bs(bs, ctx) if use_graph else bs
-        active_req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
 
         live_output_layout = ctx.output_layout
         if use_graph and padded_bs != bs:
@@ -1494,22 +1543,13 @@ class ForwardStepRunner:
             ctx.output_layout = ForwardOutputLayout(
                 0, 0, padded_bs, self.max_tokens_per_req
             )
-            pad = padded_bs - bs
-            seq_lens = torch.nn.functional.pad(
-                self.input_buffers.seq_lens_buf[:bs], (0, pad), value=1
-            )
-            req_pool_indices = self._pad_graph_req_pool_indices(
-                active_req_pool_indices, padded_bs
-            )
-            self.input_buffers.seq_lens_buf[:padded_bs].copy_(seq_lens)
-            self.input_buffers.req_pool_indices_buf[:padded_bs].copy_(req_pool_indices)
+            self._pad_graph_inputs(bs, padded_bs)
             # Execution slots take no padding pass: the fill uploads every row
             # past the batch as execution_slot_padding (max_bs + 1, never a
             # request-pool padding row) with the rows themselves, so the eager
             # and graph paths read one buffer and padding costs no launch.
-        else:
-            seq_lens = self.input_buffers.seq_lens_buf[:padded_bs]
-            req_pool_indices = self.input_buffers.req_pool_indices_buf[:padded_bs]
+        seq_lens = self.input_buffers.seq_lens_buf[:padded_bs]
+        req_pool_indices = self.input_buffers.req_pool_indices_buf[:padded_bs]
 
         if use_graph:
             self._prepare_request_token_history_graph_inputs(
@@ -1614,7 +1654,9 @@ class ForwardStepRunner:
                 )
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
-            if self.device == "npu":
+            if self.device == "npu" and getattr(
+                self.attn_backend, "requires_npu_graph_update", True
+            ):
                 _update_npu_graph_lengths(graph, seq_lens)
             query_tokens = (
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
@@ -1695,7 +1737,8 @@ class ForwardStepRunner:
                     allow_defer=(
                         ctx.forward_mode.is_decode()
                         and ctx.num_extends == 0
-                        and ctx.output_layout.decode_width == 4
+                        and ctx.output_layout.decode_width
+                        == self.config.spec_num_tokens
                     ),
                 )
             self.attn_backend.commit_state_after_acceptance(

@@ -187,6 +187,7 @@ def gqa_prologue(
         "kv_format": cache.format.value,
         "kv_convert": cache.format is KVCacheFormat.NATIVE
         and cache.k_cache.dtype is not q.dtype,
+        "fp8_query": query_dtype != q.dtype,
         "mrope": rotary is not None and rotary.positions.ndim == 2,
         "partial_rotary": rotary is not None and rotary.rotary_dim != head_dim,
         "return_kv": return_kv,
@@ -359,7 +360,10 @@ def mla_prologue(
         query: ``[num_tokens, num_heads, q_nope_dim + rope_dim]`` buffer whose
             leading channels already hold the query's non-RoPE part: the
             absorbed latent query (``q_nope_dim == kv_lora_rank``) or a
-            per-head query that attends expanded keys. For absorbed attention
+            per-head query that attends expanded keys. An FP8 query holds a
+            prepared absorbed NoPE prefix; its tail is filled in place from
+            activation-dtype ``q_pe`` while writing the FP8 latent cache.
+            For absorbed attention
             with a non-FP8 cache (not planes) its RoPE channels receive the
             rotated ``q_pe``; otherwise the returned query is a fresh tensor.
         q_pe: Unrotated query RoPE part ``[num_tokens, num_heads, rope_dim]``;
@@ -494,5 +498,6 @@ __all__ = [
 
 
 # Backend registration (side-effect imports)
+import tokenspeed_kernel.ops.attention.prologue.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.composite  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.triton  # noqa: E402,F401

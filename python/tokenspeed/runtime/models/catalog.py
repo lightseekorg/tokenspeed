@@ -54,6 +54,9 @@ BUILTIN_MODELS = {
     "DFlash2DraftModel": ImportRef(
         "tokenspeed.runtime.models.dflash2", "DFlash2DraftModel"
     ),
+    "DFlash2DominoDraftModel": ImportRef(
+        "tokenspeed.runtime.models.dflash2_domino", "DFlash2DominoDraftModel"
+    ),
     "Dots3NoteForCausalLM": ImportRef(
         "tokenspeed.runtime.models.dots3_note", "Dots3NoteForCausalLM"
     ),
@@ -63,6 +66,7 @@ BUILTIN_MODELS = {
     "DSparkDraftModel": ImportRef(
         "tokenspeed.runtime.models.dspark", "DSparkDraftModel"
     ),
+    "ErgoForCausalLM": ImportRef("tokenspeed.runtime.models.ergo", "ErgoForCausalLM"),
     "GlmMoeDsaForCausalLM": ImportRef(
         "tokenspeed.runtime.models.glm5", "GlmMoeDsaForCausalLM"
     ),

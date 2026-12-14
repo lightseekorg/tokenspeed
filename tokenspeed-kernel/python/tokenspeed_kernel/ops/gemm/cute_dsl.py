@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 
 import torch
 from tokenspeed_kernel.compile_monitor import is_serving
@@ -317,9 +318,12 @@ if _platform.is_nvidia and _platform.arch_version == _SM107:
         from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.projection import (
             project as _splitk_project,
         )
-    except ImportError:
+    except ImportError as error:
         # Older optional FlashInfer builds keep cuBLASLt.
-        pass
+        logging.getLogger(__name__).warning(
+            f"The SM107 cluster split-K projection is unavailable ({error}); "
+            "K3's latent and shared projections keep cuBLASLt"
+        )
 
 
 @functools.cache

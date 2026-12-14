@@ -36,7 +36,7 @@ sys.path.insert(0, str(_TEST_DIR))
 sys.path.insert(0, str(_TEST_DIR.parent))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=180, suite="runtime-2gpu")
+register_cuda_ci(est_time=180, suite="runtime-2gpu", exclusive_group="process-groups")
 
 
 def _forward(attention, comm, router, pool, hidden, prefix, counts, rank, decode):
@@ -184,6 +184,7 @@ def _worker(rank, size, rendezvous):
             index_topk=2048,
             kvp_size=1,
             kvp_rank=0,
+            dsa_kernel_solution=None,
         )
         qkv_parallel, output_parallel = validate_projection_settings(
             mapping, qkv_size, output_size

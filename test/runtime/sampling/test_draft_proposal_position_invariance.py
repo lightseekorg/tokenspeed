@@ -75,6 +75,7 @@ def test_recorded_draft_chain_follows_the_committed_frontier(monkeypatch):
         max_req_pool_size=pool_size,
         vocab_size=vocab_size,
         device=device,
+        enable_packed_verify=False,
     )
     backend = FlashInferSamplingBackend(config)
     states = RuntimeStates(pool_size, vocab_size, vocab_size, width, device)

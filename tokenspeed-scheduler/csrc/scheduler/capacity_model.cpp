@@ -40,9 +40,11 @@ std::int64_t ceilDiv(std::int64_t value, std::int64_t divisor) {
     return (value + divisor - 1) / divisor;
 }
 
-// A State group's table: the checkpoint the next forward reads and the
-// block it writes.
-constexpr std::int64_t kStateSlots = 2;
+// A State group's steady-state working set: one live block per request.
+// A transient input slot is used only when resuming a prefix hit or rotating
+// to publish a checkpoint, and degrades to in-place evolution when no spare
+// block is available.
+constexpr std::int64_t kStateLiveBlocksPerRequest = 1;
 
 }  // namespace
 
@@ -122,9 +124,15 @@ std::int64_t CapacityModel::copyInReserveBlocks(std::size_t group_index) const {
 }
 
 std::vector<std::int64_t> CapacityModel::SingleRequestGroupPages(std::int32_t token_limit) const {
+    return singleRequestGroupPages(token_limit, DraftWindowTokens(config_));
+}
+
+std::vector<std::int64_t> CapacityModel::singleRequestGroupPages(std::int32_t token_limit,
+                                                                 std::int64_t draft_window_tokens) const {
     _assert(token_limit >= 0, "single-request token limit must be non-negative");
     const std::int64_t decode_width = decodeWidth();
-    const std::int64_t protected_tokens = protectedTokens();
+    // Include the full final draft block, as in the concurrent bound.
+    const std::int64_t protected_tokens = protectedTokens() + (token_limit > 0 ? draft_window_tokens : 0);
     // The largest accepted prompt must still leave the first decode/MTP
     // reservation inside token_limit.
     const std::int64_t max_prompt_tokens =
@@ -135,9 +143,9 @@ std::vector<std::int64_t> CapacityModel::SingleRequestGroupPages(std::int32_t to
     for (std::size_t i = 0; i < groups_.size(); ++i) {
         const CacheGroupConfig& group = config_.cache_groups[i];
         if (group.attn_kind == AttnKind::kState) {
-            // Two slots on every role and in every phase: the checkpoint the
-            // next forward reads and the block it writes.
-            group_pages[i] = token_limit == 0 ? 0 : kStateSlots;
+            // One live block on every role; cold start leaves slot 0 null and
+            // checkpoint publication degrades to in-place when tight.
+            group_pages[i] = token_limit == 0 ? 0 : kStateLiveBlocksPerRequest;
             continue;
         }
         const std::int64_t block_granularity = groups_[i].block_granularity;
@@ -194,9 +202,9 @@ std::vector<std::int64_t> CapacityModel::ConcurrentGroupPages(std::int64_t max_t
     for (std::size_t i = 0; i < groups_.size(); ++i) {
         const CacheGroupConfig& group = config_.cache_groups[i];
         if (group.attn_kind == AttnKind::kState) {
-            // A State group's working set is two slots per live request,
-            // whatever history the request carries.
-            group_pages[i] = live_requests * kStateSlots;
+            // A State group's steady-state working set is one live block per
+            // live request, whatever history the request carries.
+            group_pages[i] = live_requests * kStateLiveBlocksPerRequest;
             continue;
         }
         const std::int64_t block_granularity = groups_[i].block_granularity;
@@ -268,11 +276,21 @@ std::int32_t CapacityModel::MaxRequestTokenLimit(const SchedulerConfig& config) 
 }
 
 std::int32_t CapacityModel::MaxSingleRequestTokens(std::int64_t usable_lcm_blocks) const {
+    return maxSingleRequestTokens(usable_lcm_blocks, DraftWindowTokens(config_));
+}
+
+std::int32_t CapacityModel::MaxUnbudgetedRequestTokens(std::int64_t usable_lcm_blocks) const {
+    return maxSingleRequestTokens(usable_lcm_blocks, 0);
+}
+
+std::int32_t CapacityModel::maxSingleRequestTokens(std::int64_t usable_lcm_blocks,
+                                                   std::int64_t draft_window_tokens) const {
     std::int64_t low = 0;
     std::int64_t high = MaxRequestTokenLimit(config_);
     while (low < high) {
         const std::int64_t candidate = low + (high - low + 1) / 2;
-        if (LcmBlocksNeededFor(SingleRequestGroupPages(static_cast<std::int32_t>(candidate))) <= usable_lcm_blocks) {
+        if (LcmBlocksNeededFor(singleRequestGroupPages(static_cast<std::int32_t>(candidate), draft_window_tokens)) <=
+            usable_lcm_blocks) {
             low = candidate;
         } else {
             high = candidate - 1;

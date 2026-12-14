@@ -53,7 +53,7 @@ import torch.multiprocessing as mp
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=45, suite="runtime-2gpu")
+register_cuda_ci(est_time=45, suite="runtime-2gpu", exclusive_group="process-groups")
 
 _HEADS, _DIM, _TOPK, _PAGE, _BLOCK, _Q_LEN = 32, 128, 2048, 64, 128, 4
 _COLUMNS = 512
@@ -510,9 +510,9 @@ def test_owned_decode_topk_is_each_ranks_share_of_the_merge(
         pytest.skip("Iris pull exchanges run on CDNA4")
     if not platform.is_cdna4 and not (
         platform.is_nvidia
-        and ArchVersion(10, 0) <= platform.arch_version <= ArchVersion(10, 3)
+        and ArchVersion(10, 0) <= platform.arch_version <= ArchVersion(10, 7)
     ):
-        pytest.skip("the owned selection runs on CDNA4, SM100, and SM103")
+        pytest.skip("the owned selection runs on CDNA4, SM100, SM103, and SM107")
     mp.spawn(
         _worker,
         args=(degree, f"file://{tmp_path / 'rendezvous'}", pull_exchange, topk_merge),

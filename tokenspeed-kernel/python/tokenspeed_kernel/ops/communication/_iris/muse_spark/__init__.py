@@ -438,6 +438,10 @@ class MuseIrisState:
             if int8_payloads and self.row_boundary_supported
             else (None, None, None)
         )
+        # The token owners' gate columns for the attention heads they gate
+        # themselves (owned_gate_columns); prepared on request because only
+        # --owned-attention-output all-to-all uses it (prepare_owned_gate).
+        self.owned_gate: torch.Tensor | None = None
         # Expert TP stages raw routes separately from the producer buffer.
         self.owned_route_max_rows = owned_route_max_rows
         # Expert TP8 completes routes on token owners, normalizes there and
@@ -702,13 +706,16 @@ class MuseIrisState:
         return self.all_reduce.producer.data[:elements].view(local_rows, 18432)
 
     def all_to_all_transpose_qkvg(
-        self, tensor: torch.Tensor, rows: int, *, payload: str
+        self, tensor: torch.Tensor, rows: int, *, payload: str, gate: bool
     ) -> torch.Tensor:
         """Turn owned token rows into this rank's Q/K/V/gate head shard for all tokens.
 
         The source must be the completed producer-direct QKVG projection. The
         result owns its storage; the transpose exit protects input reuse by O.
-        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull.
+        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull. ``gate``:
+        return [rows, 18432 / world_size] Q/K/V/gate; otherwise
+        [rows, 10240 / world_size] Q/K/V, the gate staying with the token
+        owners (``owned_gate_columns``).
         """
         expected = self.acquire_owned_qkvg_output(rows)
         assert (
@@ -719,10 +726,9 @@ class MuseIrisState:
         int8_block16 = self._int8_block16(payload)
         if int8_block16:
             self._encode_payload(tensor)
+        width = (18432 if gate else 10240) // self.world_size
         output = torch.empty(
-            (rows, 18432 // self.world_size),
-            dtype=tensor.dtype,
-            device=self.all_reduce.device,
+            (rows, width), dtype=tensor.dtype, device=self.all_reduce.device
         )
         iris_a2a_transpose_qkvg[(_MUSE_ROW_GATHER_PROGRAMS,)](
             self.payload_codes if int8_block16 else tensor,
@@ -732,6 +738,7 @@ class MuseIrisState:
             self.all_reduce.peers.addresses[: self.world_size],
             rows,
             RANK=self.all_reduce.rank_in_group,
+            WIDTH=width,
             FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
             BLOCK=2048,
             NUM_WARPS=4,
@@ -741,13 +748,62 @@ class MuseIrisState:
         )
         return output
 
+    def prepare_owned_gate(self) -> None:
+        """Allocate the token owners' gate buffer once, for every row count
+        the owned-row layout serves.
+
+        Called while the model prepares its collectives, before the KV cache
+        is sized, so each layer's gate reuses this storage instead of
+        allocating its own: [ceil(owned-row limit / world_size), 8192] BF16.
+        """
+        if self.owned_gate is not None:
+            return
+        max_rows = self.all_reduce.producer_direct_max_numel // _MUSE_BOUNDARY_WIDTH
+        self.owned_gate = torch.empty(
+            (triton.cdiv(max_rows, self.world_size), _MUSE_BOUNDARY_WIDTH),
+            dtype=torch.bfloat16,
+            device=self.all_reduce.device,
+        )
+
+    def acquire_owned_gate(self, rows: int) -> torch.Tensor:
+        """Borrow the token owners' gate rows, [ceil(rows / world_size), 8192].
+
+        A view of the buffer ``prepare_owned_gate`` allocated; every layer
+        reuses it, so consume it before the next layer's attention.
+        """
+        assert self.owned_gate is not None and self.can_use_owned_rows(rows)
+        return self.owned_gate[: triton.cdiv(rows, self.world_size)]
+
+    def owned_gate_columns(self, tensor: torch.Tensor, rows: int) -> torch.Tensor:
+        """Copy this rank's owned rows of every rank's gate out of the QKVG
+        projection, for the owner to gate the heads ``all_to_all_heads_to_owners``
+        returns.
+
+        tensor is the producer-direct QKVG projection the transposes read
+        (``acquire_owned_qkvg_output``); the copy outlives the producer's
+        reuse. Returns the ``acquire_owned_gate`` view [ceil(rows /
+        world_size), 8192], rank r's gate at columns r * 8192 / world_size
+        like the returned heads, zero padding rows (their heads are zero too).
+        """
+        local_rows = triton.cdiv(rows, self.world_size)
+        assert tensor.shape == (local_rows, 18432) and tensor.is_contiguous()
+        bundles = tensor.view(local_rows, self.world_size, 18432 // self.world_size)
+        gate = self.acquire_owned_gate(rows)
+        gate.view(local_rows, self.world_size, -1).copy_(
+            bundles[:, :, 10240 // self.world_size :]
+        )
+        valid = max(
+            0, min(local_rows, rows - self.all_reduce.rank_in_group * local_rows)
+        )
+        gate[valid:].zero_()
+        return gate
+
     def all_to_all_heads_to_owners(
         self, heads: torch.Tensor, rows: int
     ) -> torch.Tensor:
         """Turn this rank's attention heads of all rows into owned rows of all heads.
 
-        heads is BF16 [rows, 8192 / world_size], this rank's gated attention
-        output. Returns [ceil(rows / world_size), 8192] for this rank's token
+        heads is BF16 [rows, 8192 / world_size], this rank's attention output. Returns [ceil(rows / world_size), 8192] for this rank's token
         rows, rank r's heads at columns r * 8192 / world_size, zero padding
         rows: the input of the full output projection on the token owner.
         The heads pass through the producer prefix, which the exchange's exit
@@ -806,12 +862,15 @@ class MuseIrisState:
         q_scale: float,
         *,
         payload: str,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        gate: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Return owned QKVG as contiguous, normalized prefill Q/K and V/gate.
 
         PagedAttention stores these prepared K/V rows through its prologue.
         Peer reads finish before the output projection reuses the input.
-        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull.
+        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull. Without
+        ``gate`` the gate is not exchanged and comes back None; the token
+        owners keep it (``owned_gate_columns``).
         """
         expected = self.acquire_owned_qkvg_output(rows)
         assert (
@@ -836,8 +895,8 @@ class MuseIrisState:
                 dtype=tensor.dtype,
                 device=self.all_reduce.device,
             )
-            for width in (8192, 1024, 1024, 8192)
-        )
+            for width in ((8192, 1024, 1024, 8192) if gate else (8192, 1024, 1024))
+        ) + (() if gate else (None,))
         iris_fused_a2a_transpose_qkvg_norm_rope[(_MUSE_ROW_GATHER_PROGRAMS,)](
             self.payload_codes if int8_block16 else tensor,
             self.payload_scales if int8_block16 else None,
@@ -850,6 +909,7 @@ class MuseIrisState:
             RANK=self.all_reduce.rank_in_group,
             FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
             ROPE=cos_sin_cache.shape[1] == 64,
+            GATE=gate,
             EPS=eps,
             Q_SCALE=q_scale,
             NUM_WARPS=8,
@@ -2949,11 +3009,11 @@ def prepare_muse_communication(
         int8_payloads=int8_payloads,
     )
     if all_reduce is None:
-        size += IrisAllReduce.heap_bytes(
-            staged_max_numel, capacity, group.size(), torch.bfloat16
-        )
+        capacities = (staged_max_numel, capacity, group.size(), torch.bfloat16)
+        size += IrisAllReduce.heap_bytes(*capacities)
         ctx = get_or_create_context(
             heap_size=max(MIN_HEAP_BYTES, size + HEAP_HEADROOM_BYTES)
+            + IrisAllReduce.lamport_heap_bytes(*capacities)
         )
         peers = IrisGroup(ctx, group, rank_in_group, device)
         all_reduce = IrisAllReduce(peers, staged_max_numel, capacity, torch.bfloat16)

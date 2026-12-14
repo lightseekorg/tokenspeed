@@ -1387,7 +1387,7 @@ def launch_gluon_dsv41_selected_attention_gfx1250(
             raise ValueError("prefill_kv requires prefill_indices")
         if rope_positions is not None or rope_cos_sin is not None:
             raise ValueError("output RoPE needs paged decode inputs")
-        from tokenspeed_kernel.ops.attention.dsv4 import dsv4_prefill
+        from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
         out = _output(out, q.shape, q.dtype, q.device)
         lengths = torch.full(
@@ -1396,7 +1396,7 @@ def launch_gluon_dsv41_selected_attention_gfx1250(
             dtype=torch.int32,
             device=q.device,
         )
-        dsv4_prefill(
+        dense_prefill(
             q=q.contiguous(),
             kv=prefill_kv,
             indices=prefill_indices,
@@ -1404,6 +1404,7 @@ def launch_gluon_dsv41_selected_attention_gfx1250(
             attn_sink=attn_sink.contiguous(),
             softmax_scale=softmax_scale,
             out=out,
+            lse=None,
             override=None,
             solution=None,
         )

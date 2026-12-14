@@ -236,6 +236,7 @@ def test_a_backend_that_does_not_declare_aligned_logprobs_is_refused_at_startup(
             enable_output_cumulative_probs=enabled,
             max_draft_tokens_per_req=1,
             device="cpu",
+            enable_packed_verify=False,
         )
 
     ExtensionBackend(config(False))

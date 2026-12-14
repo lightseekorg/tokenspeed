@@ -425,9 +425,11 @@ class TestMLAPoolAllocationHookTest:
 
 class TestStateCacheGroupPageCountTest:
     """The scheduler's capacity model over a state + full-history pair: a
-    state group's demand is two blocks per live request (the input checkpoint
-    and the live block), independent of how much history the requests hold,
-    how the chunk is cut or how deep the overlap runs.
+    state group's steady-state demand is one live block per live request,
+    independent of how much history the requests hold, how the chunk is cut
+    or how deep the overlap runs. Input-checkpoint blocks are transient: they
+    exist only while a checkpoint is published or a prefix hit is resumed, and
+    degrade to in-place evolution when no spare block is available.
     Needs the real package and the scheduler extension.
     """
 
@@ -487,13 +489,13 @@ class TestStateCacheGroupPageCountTest:
         assert (pages["linear_attention"]) > (0)
         assert (pages["linear_attention"]) <= (pages["full_attention"])
 
-    def test_state_demand_is_two_blocks_per_live_request(self):
+    def test_state_demand_is_one_block_per_live_request(self):
         small = self._pages(max_total_tokens=128)
         large = self._pages(max_total_tokens=1 << 20)
         assert (small["linear_attention"]) == (large["linear_attention"])
-        assert (small["linear_attention"]) == (2 * 2)
-        assert (self._pages(max_scheduled_tokens=16)["linear_attention"]) == (2 * 2)
-        assert (self._pages(max_scheduled_tokens=37)["linear_attention"]) == (2 * 2)
+        assert (small["linear_attention"]) == 2
+        assert (self._pages(max_scheduled_tokens=16)["linear_attention"]) == 2
+        assert (self._pages(max_scheduled_tokens=37)["linear_attention"]) == 2
 
     def test_overlap_and_decode_width_change_nothing_for_state(self):
         for depth in (0, 1):
@@ -501,7 +503,7 @@ class TestStateCacheGroupPageCountTest:
                 _pytest_first_1 = self._pages(
                     overlap_schedule_depth=depth, decode_input_tokens=width
                 )["linear_attention"]
-                _pytest_second_2 = 2 * 2
+                _pytest_second_2 = 2
                 _pytest_msg_3 = (depth, width)
                 assert _pytest_first_1 == _pytest_second_2, _pytest_msg_3
 

@@ -70,22 +70,20 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
         ctx: ForwardContext,
         captured_hidden_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, None]:
-        hidden_states = self.embed_tokens(input_ids)
-        hidden_states = torch.where(positions.unsqueeze(-1) == 0, 0, hidden_states)
         if captured_hidden_states is None:
             if not ctx.forward_mode.is_idle():
                 raise ValueError("GLM-MoE-DSA NextN requires captured_hidden_states.")
-            captured_hidden_states = hidden_states
-
-        hidden_states = self.eh_proj(
-            torch.cat(
-                (
-                    self.enorm(hidden_states),
-                    self.hnorm(captured_hidden_states),
-                ),
-                dim=-1,
+            # An idle forward's rows carry no target state; they only join
+            # the decoder's collectives.
+            fused = self.eh_proj.weight.new_zeros(
+                (input_ids.shape[0], self.eh_proj.input_size_per_partition)
             )
-        )
+        else:
+            # The embedding is zeroed at position 0, where the sequence has
+            # no previous token.
+            fused = self.eh_proj_input(input_ids, positions, captured_hidden_states)
+
+        hidden_states, _ = self.eh_proj(fused)
 
         residual = None
         hidden_states, residual = self.decoder(

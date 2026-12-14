@@ -304,8 +304,13 @@ def test_draft_projects_through_the_fp8_copy_and_the_target_head_is_unchanged(
 # ---------------------------------------------------------------------------
 
 
-def test_draft_quantization_serves_only_qwen38_mtp_drafts():
-    for arch in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"):
+def test_draft_quantization_serves_only_qwen4_exp_mtp_drafts():
+    for arch in (
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+    ):
         assert draft_quantization_refusal([arch], "MTP") is None
     assert "MTP drafts of" in draft_quantization_refusal(
         ["Qwen4ExpForConditionalGeneration"], "EAGLE3"

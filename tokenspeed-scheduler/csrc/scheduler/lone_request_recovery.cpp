@@ -54,6 +54,11 @@ bool LoneRequestRecovery::hasPendingSharedL2Stores() const {
     return config_.shared_l2_config && coordinator_.Host().HasPendingStores();
 }
 
+bool LoneRequestRecovery::QuiescentForFirstChunk() const {
+    return !tier_transfers_.HasLoadBacksInFlight() && !tier_transfers_.HasPinnedStoresInFlight() &&
+           !hasPendingSharedL2Stores() && !acted_in_plan_;
+}
+
 std::optional<AdmissionResult> LoneRequestRecovery::record(ExecutionPlan& plan,
                                                            std::optional<AdmissionResult> admission) {
     if (admission) {
@@ -110,8 +115,7 @@ std::optional<AdmissionResult> LoneRequestRecovery::AdmitFirstChunk(ExecutionPla
     std::optional<AdmissionResult> admission = admit_alone(PrefixProbe{prefix});
     // A Submitted request holds no pages, so nothing of its own is in flight;
     // what may scatter is the hit pages, which move with their entries.
-    if (!admission && !tier_transfers_.HasLoadBacksInFlight() && !tier_transfers_.HasPinnedStoresInFlight() &&
-        !hasPendingSharedL2Stores() && !acted_in_plan_) {
+    if (!admission && QuiescentForFirstChunk()) {
         admission =
             compactAndRetry(plan, request, PrefixProbe{prefix}, demands, RequestProgress{},
                             /*copy_in_blocks=*/{}, copy_in_point, [&] { return admit_alone(std::move(prefix)); });

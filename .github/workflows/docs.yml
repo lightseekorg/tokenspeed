@@ -17,8 +17,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: docs-${{ github.ref }}
@@ -40,7 +38,7 @@ jobs:
         working-directory: docs
         run: bun install --frozen-lockfile
 
-      - name: Build docs
+      - name: Build docs and check internal links
         working-directory: docs
         run: bun run docs:build
 
@@ -54,6 +52,9 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'lightseekorg/tokenspeed'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

@@ -825,6 +825,26 @@ class Mailbox:
         )
 
     @gluon.jit
+    def raise_flags(self, region: gl.constexpr, indices, mask):
+        """:meth:`raise_flag` for several flags at once: the pairs
+        ``indices[i]`` (scalars) of ``region`` where ``mask[i]``."""
+        gl.static_assert(
+            not schedule.is_peer(self.plan, region),
+            "raise_flags is local: use raise_flag_peers",
+        )
+        _extern.release_wait_vmem()
+        gl.barrier()
+        lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
+        for i in gl.static_range(len(indices)):
+            _put(
+                self.scratch + self._base(region) + indices[i] + lanes * 0,
+                gl.full(lanes.shape, 1, gl.int32, lanes.type.layout),
+                self.tag,
+                (lanes == 0) & mask[i],
+                "gpu",
+            )
+
+    @gluon.jit
     def store_words_peer(self, region: gl.constexpr, peer, index, values, mask=None):
         """:meth:`store_words` into rank ``peer``'s copy of peer region
         ``region`` (``peer`` may be this rank), published with

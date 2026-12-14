@@ -925,13 +925,13 @@ TEST(ClosedLoopRandomTest, PrefillRoleNeverRaisesAndDrains) {
     EXPECT_GT(waiting_grants, 0u);
 }
 
-// 16 seeds, each driving two schedulers as the ranks of one replica. Seeds 16
-// to 31 draw write-back at every shard count.
+// 32 seeds, each driving two schedulers as the ranks of one replica. Seeds 16
+// to 47 draw write-back at every shard count.
 TEST(ClosedLoopRandomTest, MirroredPrefillSchedulersPlanAlike) {
     // Per write policy and shard count: the eviction write-backs and the
     // prefix loads the runs made.
     std::map<std::pair<bool, std::int32_t>, std::pair<std::uint64_t, std::uint64_t>> exercised;
-    for (unsigned seed = 16; seed < 32; ++seed) {
+    for (unsigned seed = 16; seed < 48; ++seed) {
         ClosedLoop loop(seed, Role::kP, /*mirrored_ranks=*/true, LoopKnobs{});
         SCOPED_TRACE(::testing::Message() << "seed " << seed << (loop.write_back ? " write-back" : " write-through")
                                           << " overlap " << loop.overlap_depth << " shards " << loop.kv_shards);

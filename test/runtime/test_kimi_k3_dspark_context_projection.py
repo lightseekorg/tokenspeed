@@ -38,7 +38,7 @@ import torch.multiprocessing as mp
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=120, suite="runtime-4gpu")
+register_cuda_ci(est_time=120, suite="runtime-4gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.configs.kimi_k3_dspark_config import (  # noqa: E402
     KimiK3DSparkConfig,

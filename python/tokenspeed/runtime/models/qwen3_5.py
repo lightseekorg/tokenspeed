@@ -30,7 +30,9 @@ import torch
 import torch.nn as nn
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
+from tokenspeed_kernel.ops.gemm.cublaslt import warmup_gdn_projection
 from tokenspeed_kernel.ops.quantization import try_output_fp8_quant_pack
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from typing_extensions import override
 
@@ -51,6 +53,7 @@ from tokenspeed.runtime.layers.attention.linear.layernorm_gated import (
     RMSNorm as RMSNormGated,
 )
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 
 # Layers - Others
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
@@ -87,9 +90,8 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     mamba_v2_sharded_weight_loader,
     sharded_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM
+from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
 from tokenspeed.runtime.models.base.decoder_layer import capture_layer_input
-from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.qwen3_5_moe import (
     Qwen3_5MoeMLP,
     Qwen3_5MoeSparseMoeBlock,
@@ -590,6 +592,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # BA is allocated on aux but consumed on main after the join.
             projected_states_ba.record_stream(main_stream)
             return projected_states_qkvz, projected_states_ba
+        if is_warming_up():
+            method = self.in_proj_qkvzba.quant_method
+            if (
+                isinstance(method, UnquantizedLinearMethod)
+                and not method.batch_invariant
+            ):
+                warmup_gdn_projection(projection_input, self.in_proj_qkvzba.weight)
         projected_all, _ = self.in_proj_qkvzba(projection_input)
         projected_states_qkvz, projected_states_ba = projected_all.split(
             [self._qkvz_dim, self._ba_dim], dim=-1
@@ -758,7 +767,7 @@ class Qwen3_5DecoderLayer(nn.Module):
 
     def attend(
         self,
-        positions: torch.Tensor | None,
+        positions: torch.Tensor,
         hidden_states: torch.Tensor,
         hidden_fp8: torch.Tensor | None,
         ctx: ForwardContext,
@@ -774,15 +783,14 @@ class Qwen3_5DecoderLayer(nn.Module):
         """Hook: subclasses narrow residual to match a sliced attn output."""
         return residual
 
-    def forward_layer(
+    def forward(
         self,
-        positions: torch.Tensor | None,
+        positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
         ctx: ForwardContext,
-        aux_hidden_states: list[torch.Tensor] | None,
+        residual: torch.Tensor | None,
+        aux_hidden_states: list[torch.Tensor] | None = None,
     ):
-        """The layer's forward; ``positions`` is None for a linear-attention layer."""
         num_global_tokens, max_num_tokens_per_gpu = self.comm_manager.get_num_tokens(
             ctx
         )
@@ -894,22 +902,12 @@ class Qwen3_5LinearDecoderLayer(Qwen3_5DecoderLayer):
         )
         self.comm_manager = self._build_comm_manager()
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
-        ctx: ForwardContext,
-        aux_hidden_states: list[torch.Tensor] | None = None,
-        **kwargs,
-    ):
-        return self.forward_layer(None, hidden_states, residual, ctx, aux_hidden_states)
-
     def attention_fp8_scale(self) -> torch.Tensor | None:
         return self.linear_attn.input_fp8_scale()
 
     def attend(
         self,
-        positions: torch.Tensor | None,
+        positions: torch.Tensor,
         hidden_states: torch.Tensor,
         hidden_fp8: torch.Tensor | None,
         ctx: ForwardContext,
@@ -1129,19 +1127,6 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
         output = self._project_output(attn_output, gate if fuse_output_quant else None)
         return output
 
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
-        ctx: ForwardContext,
-        aux_hidden_states: list[torch.Tensor] | None = None,
-        **kwargs,
-    ):
-        return self.forward_layer(
-            positions, hidden_states, residual, ctx, aux_hidden_states
-        )
-
     def attention_fp8_scale(self) -> torch.Tensor | None:
         return self.qkv_proj.quant_method.static_fp8_input_scale(self.qkv_proj)
 
@@ -1160,7 +1145,7 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
         )
 
 
-class Qwen3_5ForCausalLM(nn.Module):
+class Qwen3_5ForCausalLM(BaseTransformerModel):
     """Qwen3.5 Model with support for dense variant."""
 
     ATTENTION_LAYER_CLS: type = Qwen3_5AttentionDecoderLayer
@@ -1184,22 +1169,23 @@ class Qwen3_5ForCausalLM(nn.Module):
         *,
         enable_fp8_attn_proj: bool | None = None,
     ) -> None:
-        super().__init__()
-        self.config = config
-        self.mapping = mapping
-        self.hidden_size = config.hidden_size
-        if enable_fp8_attn_proj is None:
-            enable_fp8_attn_proj = global_server_args_dict["enable_fp8_attn_proj"]
-
+        # Set before the base constructor, whose resolve_layers() reads them.
+        self.enable_fp8_attn_proj = (
+            global_server_args_dict["enable_fp8_attn_proj"]
+            if enable_fp8_attn_proj is None
+            else enable_fp8_attn_proj
+        )
         # The shared expert overlaps the routed experts on this stream. In a
         # ROCm HIP graph, each cross-stream edge costs microseconds of queue
         # signaling; at decode the join alone idles the GPU for about 15 us
         # per MoE layer, longer than the shared expert takes, so it runs
         # inline there.
-        alt_stream = None if current_platform().is_amd else torch.cuda.Stream()
+        self.alt_stream = None if current_platform().is_amd else torch.cuda.Stream()
+        super().__init__(config, mapping, quant_config, prefix)
+        self.hidden_size = config.hidden_size
 
-        # Embedding layer
-        self.embed_tokens = VocabParallelEmbedding(
+    def resolve_embed(self, config: Qwen3_5TextConfig, prefix: str) -> nn.Module:
+        return VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             org_num_embeddings=config.vocab_size,
@@ -1208,6 +1194,12 @@ class Qwen3_5ForCausalLM(nn.Module):
             tp_group=self.mapping.attn.tp_group,
         )
 
+    def resolve_layers(
+        self,
+        config: Qwen3_5TextConfig,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> nn.ModuleList:
         def get_layer(idx: int, prefix: str):
             layer_type = config.layers_block_type[idx]
             layer_class = self.decoder_layer_cls(layer_type)
@@ -1221,95 +1213,19 @@ class Qwen3_5ForCausalLM(nn.Module):
                 layer_id=idx,
                 quant_config=quant_config,
                 prefix=prefix,
-                alt_stream=alt_stream,
-                enable_fp8_attn_proj=enable_fp8_attn_proj,
+                alt_stream=self.alt_stream,
+                enable_fp8_attn_proj=self.enable_fp8_attn_proj,
             )
 
-        self.layers = make_layers(
-            config.num_hidden_layers,
-            get_layer,
-            prefix=f"{prefix}.layers",
+        return make_layers(
+            config.num_hidden_layers, get_layer, prefix=add_prefix("layers", prefix)
         )
 
-        # Final normalization
-        self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-        # For DFLASH speculative decoding: set of layer indices whose
-        # *input* hidden states are captured. Populated by
-        # set_eagle3_layers_to_capture() / set_dflash_layers_to_capture().
-        self.layers_to_capture: set = set()
-        # DFLASH: each capture layer's positional tap index.
-        self._dflash_capture_idx_map: dict[int, int] = {}
+    def resolve_norm(self, config: Qwen3_5TextConfig) -> nn.Module:
+        return GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
-
-    @torch.no_grad()
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        ctx: ForwardContext,
-        input_embeds: torch.Tensor | None = None,
-        pp_proxy_tensors=None,
-        input_deepstack_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, None]:
-        # Initialize hidden states
-        if input_embeds is None:
-            # Only skip embedding allreduce when the first layer's fused
-            # allreduce+residual+norm will handle it
-            if self.embed_tokens.tp_size > 1 and self.layers[
-                0
-            ].comm_manager.should_fuse_input(input_ids.shape[0]):
-                hidden_states = self.embed_tokens(input_ids, reduce_results=False)
-                residual = torch.zeros_like(hidden_states)
-            else:
-                hidden_states = self.embed_tokens(input_ids)
-                residual = None
-        else:
-            hidden_states = input_embeds
-            residual = None
-
-        aux_hidden_states = [] if self.layers_to_capture else None
-
-        # Pass through decoder layers
-        for layer_idx in range(len(self.layers)):
-            layer = self.layers[layer_idx]
-            capture = layer_idx in self.layers_to_capture
-            hidden_states, residual = layer(
-                positions=positions,
-                hidden_states=hidden_states,
-                residual=residual,
-                ctx=ctx,
-                aux_hidden_states=aux_hidden_states if capture else None,
-            )
-            if capture and ctx.target_capture_sink is not None:
-                notify_target_capture(
-                    ctx.target_capture_sink,
-                    self._dflash_capture_idx_map,
-                    layer_idx,
-                    aux_hidden_states,
-                )
-
-            # Process deepstack embeddings if provided
-            if (
-                input_deepstack_embeds is not None
-                and input_deepstack_embeds.numel() > 0
-                and layer_idx < 3
-            ):
-                sep = self.hidden_size * layer_idx
-                # Add to the residual: under all-reduce fusion hidden_states is
-                # this rank's partial sum, which the next layer reduces.
-                residual = (
-                    residual + input_deepstack_embeds[:, sep : sep + self.hidden_size]
-                )
-
-        # Apply final normalization with optional allreduce fusion
-        hidden_states, _ = layer.comm_manager.final_norm(
-            hidden_states, residual, ctx, self.norm
-        )
-
-        return hidden_states, aux_hidden_states
 
 
 class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
@@ -1507,25 +1423,21 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
     def get_input_embeddings(self):
         return self.model.embed_tokens
 
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
-        self.require_aux_capture()
-        # DFLASH checkpoints name 0-indexed target layer outputs. A layer
-        # captures the residual entering it, so capture at i + 1 for layer i's output.
-        num_layers = len(self.model.layers)
-        if len(set(layer_ids)) != len(layer_ids):
-            raise ValueError("DFLASH target_layer_ids must be unique.")
-        invalid = [val for val in layer_ids if val < 0 or val + 1 >= num_layers]
-        if invalid:
-            raise ValueError(
-                "DFLASH target_layer_ids must map to capturable target layer "
-                f"outputs. Got invalid ids {invalid}; valid range is "
-                f"[0, {num_layers - 2}] for {num_layers} target layers."
-            )
-        self.model.layers_to_capture = {val + 1 for val in layer_ids}
-        sorted_capture_layers = sorted(self.model.layers_to_capture)
-        self.model._dflash_capture_idx_map = {
-            layer_idx: i for i, layer_idx in enumerate(sorted_capture_layers)
-        }
+    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
+        # Id i is tapped entering layer i + 1, and id num_layers at the final norm.
+        if layer_ids is not None:
+            num_layers = len(self.model.layers)
+            invalid = [
+                val
+                for val in layer_ids
+                if not (0 <= val < num_layers - 1 or val == num_layers)
+            ]
+            if invalid:
+                raise ValueError(
+                    f"Qwen3.5 EAGLE3 target layer ids must be in [0, {num_layers - 2}] "
+                    f"or {num_layers} (the final norm); got {invalid}."
+                )
+        super().set_eagle3_layers_to_capture(layer_ids)
 
     @override
     def prepare_model_kwargs(

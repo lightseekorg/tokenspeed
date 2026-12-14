@@ -31,7 +31,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
 )
 from tokenspeed_kernel.ops.attention.dsa._triton import index_candidates
 from tokenspeed_kernel.ops.attention.dsa.cuda import has_ragged_decode_topk
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
     combine_dcp_attention_partials,
     dispatch_dcp_attention_partials,
 )

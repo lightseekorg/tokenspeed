@@ -246,7 +246,7 @@ protected:
     SchedulerConfig MakeConfig() override {
         auto cfg = DeferredAllocationTest::MakeConfig();
         cfg.cache_groups.resize(GetParam() ? 2 : 1);
-        cfg.device_allocator.total_pages = GetParam() ? 11 : 7;
+        cfg.device_allocator.total_pages = GetParam() ? 9 : 7;
         for (auto& group : cfg.cache_groups) group.total_pages = cfg.device_allocator.total_pages;
         cfg.disable_prefix_cache = true;
         cfg.max_scheduled_tokens = 8;

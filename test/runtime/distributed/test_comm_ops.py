@@ -96,6 +96,58 @@ class TestAutoBackendTopology:
         backend._rsag.all_reduce.assert_not_called()
         backend._iris.all_reduce.assert_not_called()
 
+    class _IrisPost:
+        """A one-rank Iris stand-in: its fused result is the mHC post itself."""
+
+        def supports_all_reduce_mhc_post(self, x, group):
+            return x.shape[-1] % 128 == 0
+
+        def all_reduce_mhc_post(self, tensor, residual, post, comb, group, addend):
+            partial = tensor if addend is None else tensor + addend
+            mixed = torch.einsum("tij,tih->tjh", comb, residual)
+            return post.unsqueeze(-1) * partial.unsqueeze(-2) + mixed
+
+    @pytest.mark.parametrize("amd", [False, True])
+    @pytest.mark.parametrize("deterministic", [False, True])
+    def test_mhc_post_fusion_follows_the_iris_route(
+        self, backend, monkeypatch, amd, deterministic
+    ):
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        monkeypatch.setattr(
+            auto,
+            "current_platform",
+            lambda: SimpleNamespace(is_amd=amd, is_cdna5=False),
+        )
+        monkeypatch.setitem(
+            global_server_args_dict, "force_deterministic_rsag", deterministic
+        )
+        monkeypatch.setattr(backend, "route", lambda *args: auto.Route.TIERED)
+        monkeypatch.setattr(backend, "_iris_maps_world", lambda: True)
+        backend._iris = self._IrisPost()
+        group = (0, 1, 2, 3)
+        assert backend.defers_all_reduce_to_mhc_post() is amd
+        admitted = amd and not deterministic
+        assert backend.supports_all_reduce_mhc_post(torch.empty(3, 256), group) is (
+            admitted
+        )
+        # Iris's own answer stands where routing admits it.
+        assert backend.supports_all_reduce_mhc_post(torch.empty(3, 200), group) is False
+        generator = torch.Generator().manual_seed(0)
+        x, addend = torch.randn(2, 3, 256, generator=generator)
+        residual = torch.randn(3, 4, 256, generator=generator)
+        post = torch.rand(3, 4, generator=generator)
+        comb = torch.rand(3, 4, 4, generator=generator)
+        result = backend.all_reduce_mhc_post(x, residual, post, comb, group, addend)
+        if amd:
+            expected = post.unsqueeze(-1) * (x + addend).unsqueeze(-2) + (
+                comb.unsqueeze(-1) * residual.unsqueeze(-2)
+            ).sum(-3)
+            torch.testing.assert_close(result, expected)
+        else:
+            assert result is None
+
     def test_group_spans_nodes(self, backend):
         assert not backend._group_spans_nodes((0, 1, 2, 3))
         assert not backend._group_spans_nodes((4, 5, 6, 7))
@@ -299,21 +351,10 @@ class TestAutoBackendTopology:
         backend._iris.all_reduce.return_value = "iris"
         backend._nccl.all_reduce.return_value = "nccl"
 
-        backend._iris.can_acquire_outputs.return_value = True
-        backend._iris.acquire_all_reduce_outputs.return_value = "iris"
-
         assert backend.can_prepare_all_reduce_buffers(group, torch.bfloat16) is (
             expected == "iris"
         )
         assert backend.all_reduce(torch.empty(1), group) == expected
-        # Producer-direct outputs create the heap on first use, and stay
-        # node-local even where Iris reduces across nodes.
-        acquires = expected == "iris" and group == (0, 1, 2, 3)
-        like = torch.empty(1)
-        assert backend.can_acquire_all_reduce_outputs(((1,),), like, group) is acquires
-        assert (
-            backend.acquire_all_reduce_outputs(((1,),), like, group) == "iris"
-        ) is acquires
 
     def test_routing_off_amd_leaves_the_iris_module_unloaded(
         self, backend, monkeypatch
@@ -950,8 +991,22 @@ def _test_token_ops(rank, world_size, device, group, ref_group):
     tokens_per_rank = 64
     scattered = [tokens_per_rank] * world_size
     inp = torch.randn(tokens_per_rank, hidden_size, dtype=torch.bfloat16, device=device)
+    expected = torch.empty(
+        tokens_per_rank * world_size, hidden_size, dtype=inp.dtype, device=device
+    )
+    dist.all_gather_into_tensor(expected, inp, group=ref_group)
     result = token_all_gather(inp, group, scattered_num_tokens=scattered)
-    assert result.shape[0] == tokens_per_rank * world_size
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+    # The gathered rows own their storage after the caller reuses its input.
+    inp.zero_()
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = token_all_gather(inp, group, scattered_num_tokens=scattered)
+    inp.fill_(rank + 1)
+    dist.all_gather_into_tensor(expected, inp, group=ref_group)
+    graph.replay()
+    assert torch.equal(replayed.view(torch.int16), expected.view(torch.int16))
 
     # Even reduce_scatter
     total_tokens = tokens_per_rank * world_size
@@ -1048,7 +1103,8 @@ class _RowGatherBackend:
         self.world = world
         self.payloads: list[torch.Tensor] = []
 
-    def token_all_gather(self, tensor, group, scattered_num_tokens):
+    def token_all_gather(self, tensor, group, scattered_num_tokens, *, safe=True):
+        _ = safe
         assert tensor.dtype == torch.bfloat16
         assert tensor.numel() % 8 == 0, "payload is not 16-byte aligned"
         self.payloads.append(tensor)
@@ -1086,6 +1142,77 @@ def test_token_all_gather_rows_leaves_aligned_bf16_rows_alone():
     gathered = token_all_gather_rows(rows, (0,), [3], backend=backend)
     assert torch.equal(gathered, rows)
     assert backend.payloads[0].data_ptr() == rows.data_ptr()
+
+
+def test_all_to_all_transpose_return_untransposed_contracts(monkeypatch):
+    """Pin both return contracts of ``all_to_all_transpose(..., return_untransposed=True)``:
+
+    1. When ``backend.try_shard_exchange`` serves the collective (chosen from
+       group-wide facts only), its 2-D tensor is returned directly without
+       bypassing the collective.
+    2. When ``try_shard_exchange`` returns ``None``, ``all_to_all_single`` runs
+       and the returned ``[T_own, W, F_local]`` view aliases the receive buffer.
+    """
+    from tokenspeed.runtime.distributed import comm_ops
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    group = (0, 1)
+    x = torch.arange(24, dtype=torch.float32).view(6, 4)
+
+    # Contract 1: backend.try_shard_exchange returns a 2-D sentinel tensor.
+    sentinel_2d = torch.full((3, 8), 42.0, dtype=torch.float32)
+
+    class _ExchangeBackend:
+        def __init__(self):
+            self.called_exchange = False
+
+        def try_shard_exchange(self, tensor, grp, *, inverse):
+            self.called_exchange = True
+            assert grp == group and inverse is True
+            return sentinel_2d
+
+        def all_to_all_single(self, *args, **kwargs):
+            raise AssertionError("all_to_all_single must not run when exchanged")
+
+    ex_backend = _ExchangeBackend()
+    out_ex = comm_ops.all_to_all_transpose(
+        x,
+        group,
+        input_split_sizes=[3, 3],
+        backend=ex_backend,
+        return_untransposed=True,
+    )
+    assert ex_backend.called_exchange
+    assert out_ex is sentinel_2d
+    assert out_ex.ndim == 2
+
+    # Contract 2: try_shard_exchange returns None -> zero-copy 3-D view over received.
+    captured: dict[str, torch.Tensor] = {}
+
+    class _A2ABackend:
+        def try_shard_exchange(self, tensor, grp, *, inverse):
+            return None
+
+    def _fake_a2a(
+        received, send, grp, *, backend, output_split_sizes, input_split_sizes
+    ):
+        assert grp == group
+        assert output_split_sizes == [3, 3] and input_split_sizes == [3, 3]
+        received.copy_(send)
+        captured["received"] = received
+
+    monkeypatch.setattr(comm_ops, "all_to_all_single", _fake_a2a)
+    out_3d = comm_ops.all_to_all_transpose(
+        x,
+        group,
+        input_split_sizes=[3, 3],
+        backend=_A2ABackend(),
+        return_untransposed=True,
+    )
+    assert out_3d.shape == (3, 2, 4)
+    assert out_3d.data_ptr() == captured["received"].data_ptr()
+    expected = captured["received"].view(2, 3, 4).transpose(0, 1)
+    assert torch.equal(out_3d, expected)
 
 
 class TestFusionParams:

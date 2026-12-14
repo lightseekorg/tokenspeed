@@ -47,25 +47,27 @@ def _require_iris():
     pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
 
 
-def _records(tokens: int, rank: int, device: torch.device, seed: int) -> torch.Tensor:
-    """Rank ``rank``'s K3.1 KVP8 decode records for every rank: BF16 partials,
-    LSEs with empty (-inf, and +inf as the combine also reads it) and NaN
-    entries, and a head no rank attended."""
+def _records(
+    tokens: int, rank: int, device: torch.device, seed: int, world: int = 8
+) -> torch.Tensor:
+    """Rank ``rank``'s KVP decode records for every rank of ``world`` (K3.1's
+    KVP8 by default): BF16 partials, LSEs with empty (-inf, and +inf as the
+    combine also reads it) and NaN entries, and a head no rank attended."""
     gen = torch.Generator(device=device).manual_seed(8 * seed + rank)
-    values = torch.randn((8, tokens, HEADS, HEAD_DIM), device=device, generator=gen).to(
-        torch.bfloat16
-    )
-    lse = torch.randn((8, tokens, HEADS), device=device, generator=gen) * 4
+    values = torch.randn(
+        (world, tokens, HEADS, HEAD_DIM), device=device, generator=gen
+    ).to(torch.bfloat16)
+    lse = torch.randn((world, tokens, HEADS), device=device, generator=gen) * 4
     lse.view(-1)[::7] = -float("inf")
     lse.view(-1)[3::29] = float("inf")
     if tokens >= 4:
         lse[rank, 3, 5] = float("nan")
         lse[:, 2, 1] = -float("inf")
     records = torch.empty(
-        (8, tokens, HEADS, HEAD_DIM // 2 + 1), dtype=torch.int32, device=device
+        (world, tokens, HEADS, HEAD_DIM // 2 + 1), dtype=torch.int32, device=device
     )
     records[..., : HEAD_DIM // 2] = values.view(torch.int32).view(
-        8, tokens, HEADS, HEAD_DIM // 2
+        world, tokens, HEADS, HEAD_DIM // 2
     )
     records[..., HEAD_DIM // 2] = lse.view(torch.int32)
     return records
@@ -92,7 +94,7 @@ def _pull_worker(rank: int, port: int) -> None:
         timeout=timedelta(seconds=180),
     )
     group = dist.new_group(backend="nccl", timeout=timedelta(seconds=180))
-    from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+    from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         combine_dcp_attention_partials,
     )
     from tokenspeed_kernel.ops.communication._iris import (
@@ -356,3 +358,68 @@ def test_pull_exchange_refuses_buffers_past_its_32bit_offsets(world, largest):
     assert IrisPullExchange(peers, largest).max_bytes == largest
     with pytest.raises(ValueError, match="32-bit offsets"):
         IrisPullExchange(peers, largest + 16)
+
+
+def _small_group_combine_worker(rank: int, port: int, world: int) -> None:
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world,
+        timeout=timedelta(seconds=180),
+    )
+    group = dist.new_group(backend="nccl", timeout=timedelta(seconds=180))
+    from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
+        combine_dcp_attention_partials,
+    )
+    from tokenspeed_kernel.ops.communication._iris import (
+        IrisGroup,
+        get_or_create_context,
+    )
+    from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
+        IrisPullExchange,
+    )
+
+    ctx = get_or_create_context(heap_size=1 << 28)
+    exchange = IrisPullExchange(IrisGroup(ctx, group, rank, device), MAX_BYTES)
+    exchange.peers.finish_prepare()
+    dtypes = {"partial_dtype": torch.bfloat16, "output_dtype": torch.bfloat16}
+    # GLM-5.3's KVP4 / KVP2 decode rows (a verify window of 4 per request),
+    # through the one-subgroup and the wider programs.
+    for rows in (1, 4, 16, 96):
+        records = _records(rows, rank, device, rows, world)
+        received = torch.empty_like(records)
+        dist.all_to_all_single(received.view(-1), records.view(-1), group=group)
+        expected = combine_dcp_attention_partials(
+            received, head_dim=HEAD_DIM, sink=None, **dtypes
+        )
+        send = exchange.input(records.nbytes).view(torch.int32).view(records.shape)
+        send.copy_(records)
+        assert exchange.can_combine_records(send, head_dim=HEAD_DIM, **dtypes)
+        torch.cuda.synchronize()
+        dist.barrier()
+        if rank == world - 1:
+            torch.cuda._sleep(2_000_000)
+        assert _same_bits(exchange.combine_records(send, head_dim=HEAD_DIM), expected)
+        torch.cuda.synchronize()
+        dist.barrier()
+    # Another group's records count does not take this exchange's combine.
+    other = _records(4, rank, device, 0, 2 * world if world < 8 else 4)
+    send = exchange.input(other.nbytes).view(torch.int32).view(other.shape)
+    assert not exchange.can_combine_records(send, head_dim=HEAD_DIM, **dtypes)
+    torch.cuda.synchronize()
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_pull_combine_matches_triton_combine_on_smaller_groups(world):
+    if not current_platform().is_cdna4 or torch.cuda.device_count() < world:
+        pytest.skip(f"requires {world} CDNA4 GPUs")
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_small_group_combine_worker, args=(port, world), nprocs=world, join=True)

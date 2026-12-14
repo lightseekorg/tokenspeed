@@ -20,7 +20,8 @@
 
 """PyTorch references for ``tokenspeed_kernel.ops.attention.dsv41``
 (DeepSeek-V4.1): cache row quantization, the compressor metadata, index-key
-norm and rotation, and the indexer's scores and selection inputs."""
+norm and rotation, the indexer's scores and selection inputs, and sparse
+attention over selected latent rows with a per-head attention sink."""
 
 from __future__ import annotations
 
@@ -521,3 +522,70 @@ def dsv41_clean_logits_for_selection(
     )
     out[:, :capacity] = values[:, :capacity].masked_fill(~valid, -torch.inf)
     return out
+
+
+def dsv41_attend_rows(
+    q: torch.Tensor, keys: torch.Tensor, sink: torch.Tensor, scale: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One token's sink-softmax attention over latent rows that are also the
+    values.
+
+    Args:
+        q: ``[heads, dim]``.
+        keys: ``[rows, dim]`` selected latent rows.
+        sink: ``[heads]`` sink logits; they join the denominator only.
+        scale: Logit scale.
+
+    Returns:
+        FP32 ``(out [heads, dim], lse [heads])``; the LSE excludes the sink
+        and is ``-inf`` with no rows.
+    """
+    keys = keys.float()
+    logits = q.float() @ keys.T * scale
+    lse = torch.logsumexp(logits, dim=1)
+    logits = torch.cat((logits, sink.float()[:, None]), dim=1)
+    return logits.softmax(dim=1)[:, :-1] @ keys, lse
+
+
+@register_kernel(
+    "attention",
+    "dsv41_dense_attention",
+    name="torch_dsv41_dense_attention",
+    solution="torch",
+    signatures=format_signatures("q", "dense", {torch.bfloat16, torch.float32}),
+    priority=Priority.REFERENCE,
+)
+def torch_dsv41_dense_attention(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    slots: torch.Tensor,
+    lens: torch.Tensor,
+    sink: torch.Tensor,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`dsv41_attend_rows` of each token over its selected rows.
+
+    Token ``t`` reads ``kv`` rows ``slots[t, :lens[t]]``, skipping slots
+    outside ``kv``.
+
+    Args:
+        q: ``[tokens, heads, dim]``.
+        kv: ``[rows, dim]`` latent rows (any leading layout flattening to it).
+        slots: ``[tokens, topk]``.
+        lens: ``[tokens]``.
+        sink: ``[heads]``.
+        scale: Logit scale.
+
+    Returns:
+        A tuple (out, lse). out has shape [tokens, heads, dim] and the dtype of
+        q. lse has shape [tokens, heads] and dtype FP32.
+    """
+    rows = kv.reshape(-1, q.shape[-1])
+    out = torch.zeros_like(q)
+    lse = torch.empty(q.shape[:2], device=q.device)
+    for token in range(q.shape[0]):
+        selected = slots[token, : int(lens[token])].long()
+        selected = selected[(selected >= 0) & (selected < rows.shape[0])]
+        token_out, lse[token] = dsv41_attend_rows(q[token], rows[selected], sink, scale)
+        out[token] = token_out.to(q.dtype)
+    return out, lse

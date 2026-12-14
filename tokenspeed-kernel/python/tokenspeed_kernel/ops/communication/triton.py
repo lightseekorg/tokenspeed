@@ -930,13 +930,11 @@ def rsag_restore_hidden(
 # these constants so the two can never drift apart.
 _RSAG_BLOCK_THREADS = 1024
 _RSAG_NUMEL_PER_THREAD = 8
-# The multimem kernels grid-stride, so the CTA count is a free tuning knob, not
-# fixed by the data. Reduce-scatter scales it with the payload between these
-# bounds: _RSAG_MIN_BLOCKS is the smallest grid we ever launch (and the
-# all-gather fallback); _RSAG_MAX_BLOCKS caps it at a count that still saturates
-# NVLink while bounding the signal-pad slots nvidia_create_rsag_state reserves.
+# Reduce-scatter scales with the payload. The maximum grid also determines
+# how many barrier slots nvidia_create_rsag_state reserves for both collectives.
 _RSAG_MIN_BLOCKS = 4
 _RSAG_MAX_BLOCKS = 32
+_RSAG_TOKEN_ALL_GATHER_BLOCKS = 8
 
 
 def nvidia_rsag_get_launch_config(
@@ -951,8 +949,6 @@ def nvidia_rsag_get_launch_config(
     ), f"The number of elements must be {bytes_per_thread} bytes aligned"
     block_size = max_block_size
     num_warps = max_block_size // warp_size
-    # Reduce-scatter passes a payload-scaled count; the all-gather paths leave it
-    # None and fall back to the minimum grid.
     num_blocks = _RSAG_MIN_BLOCKS if num_blocks is None else num_blocks
     return num_blocks, block_size, num_warps, numel_per_thread
 
@@ -1004,22 +1000,21 @@ def nvidia_rsag_reduce_scatter_kernel(
     blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="relaxed")
     sync_threads()
 
-    numel = numel // NUMEL_PER_THREAD
+    numel_vec = numel // NUMEL_PER_THREAD
+    offset_vec = tl.cast(offset // NUMEL_PER_THREAD, tl.int64)
     pid = tl.program_id(axis=0)
     tid = get_flat_tid()
     block_start = pid * BLOCK_SIZE
 
-    while block_start < numel:
+    while block_start < numel_vec:
         thread_offset = block_start + tid
-        mask = thread_offset < numel
+        mask = thread_offset < numel_vec
+        thread_offset64 = tl.cast(thread_offset, tl.int64)
         in_ptr = (
             multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64))
-            + (offset // NUMEL_PER_THREAD + thread_offset) * 2
+            + (offset_vec + thread_offset64) * 2
         )
-        out_ptr = (
-            output_ptr.to(tl.pointer_type(tl.uint64))
-            + (offset // NUMEL_PER_THREAD + thread_offset) * 2
-        )
+        out_ptr = output_ptr.to(tl.pointer_type(tl.uint64)) + thread_offset64 * 2
         x, y, z, w = multimem_ld_reduce_128(in_ptr, mask)
         local_st_128(out_ptr, x, y, z, w, mask)
         block_start += tl.num_programs(axis=0) * BLOCK_SIZE
@@ -1043,21 +1038,20 @@ def nvidia_rsag_all_gather_kernel(
     blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="relaxed")
     sync_threads()
 
-    numel = numel // NUMEL_PER_THREAD
+    numel_vec = numel // NUMEL_PER_THREAD
+    offset_vec = tl.cast(offset // NUMEL_PER_THREAD, tl.int64)
     pid = tl.program_id(axis=0)
     tid = get_flat_tid()
     block_start = pid * BLOCK_SIZE
 
-    while block_start < numel:
+    while block_start < numel_vec:
         thread_offset = block_start + tid
-        mask = thread_offset < numel
-        in_ptr = (
-            input_ptr.to(tl.pointer_type(tl.uint64))
-            + (offset // NUMEL_PER_THREAD + thread_offset) * 2
-        )
+        mask = thread_offset < numel_vec
+        thread_offset64 = tl.cast(thread_offset, tl.int64)
+        in_ptr = input_ptr.to(tl.pointer_type(tl.uint64)) + thread_offset64 * 2
         out_ptr = (
             multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64))
-            + (offset // NUMEL_PER_THREAD + thread_offset) * 2
+            + (offset_vec + thread_offset64) * 2
         )
         x, y, z, w = local_ld_128(in_ptr, mask)
         multimem_st_128(out_ptr, x, y, z, w, mask)
@@ -1124,11 +1118,21 @@ def nvidia_create_rsag_state(
 
 def nvidia_rsag_multimem_reduce_scatter(
     state: TritonRSAGState,
+    output: torch.Tensor,
     local_num_tokens: int,
     local_token_offset: int,
-    num_blocks: int | None = None,
+    num_blocks: int | None,
 ) -> None:
     num_elts = local_num_tokens * state.hidden_dim
+    if local_num_tokens > 0:
+        assert (
+            output.is_contiguous()
+            and output.data_ptr() % 16 == 0
+            and output.numel() >= num_elts
+        ), (
+            f"output must be contiguous, 16B-aligned, and hold at least "
+            f"{num_elts} elements, got ptr={output.data_ptr()}, numel={output.numel()}"
+        )
     num_blocks, block_size, num_warps, numel_per_thread = nvidia_rsag_get_launch_config(
         num_elts, num_blocks=num_blocks
     )
@@ -1136,7 +1140,7 @@ def nvidia_rsag_multimem_reduce_scatter(
     assert state.rank_in_group == symm_mem_hdl.rank, "Mismatched rank id"
     grid = (num_blocks, 1, 1)
     nvidia_rsag_reduce_scatter_kernel[grid](
-        output_ptr=state.comm_buff,
+        output_ptr=output,
         multicast_ptr=symm_mem_hdl.multicast_ptr,
         signal_pad_ptr=symm_mem_hdl.signal_pad_ptrs_dev,
         numel=local_num_tokens * state.hidden_dim,
@@ -1150,17 +1154,29 @@ def nvidia_rsag_multimem_reduce_scatter(
 
 
 def nvidia_rsag_multimem_all_gather(
-    state: TritonRSAGState, local_num_tokens: int, local_token_offset: int
+    state: TritonRSAGState,
+    input_tensor: torch.Tensor,
+    local_num_tokens: int,
+    local_token_offset: int,
 ) -> None:
     num_elts = local_num_tokens * state.hidden_dim
+    if local_num_tokens > 0:
+        assert (
+            input_tensor.is_contiguous()
+            and input_tensor.data_ptr() % 16 == 0
+            and input_tensor.numel() >= num_elts
+        ), (
+            f"input_tensor must be contiguous, 16B-aligned, and hold at least "
+            f"{num_elts} elements, got ptr={input_tensor.data_ptr()}, numel={input_tensor.numel()}"
+        )
     num_blocks, block_size, num_warps, numel_per_thread = nvidia_rsag_get_launch_config(
-        num_elts
+        num_elts, num_blocks=_RSAG_TOKEN_ALL_GATHER_BLOCKS
     )
     symm_mem_hdl = symm_mem.rendezvous(state.comm_buff, group=state.group)
     assert state.rank_in_group == symm_mem_hdl.rank, "Mismatched rank id"
     grid = (num_blocks, 1, 1)
     nvidia_rsag_all_gather_kernel[grid](
-        input_ptr=state.comm_buff,
+        input_ptr=input_tensor,
         multicast_ptr=symm_mem_hdl.multicast_ptr,
         signal_pad_ptr=symm_mem_hdl.signal_pad_ptrs_dev,
         numel=local_num_tokens * state.hidden_dim,
@@ -1276,13 +1292,18 @@ def nvidia_rsag_reduce_scatter(
     num_blocks = nvidia_rsag_reduce_scatter_num_blocks(
         token_list_in_group, state.hidden_dim
     )
-    nvidia_rsag_multimem_reduce_scatter(
-        state, local_num_tokens, local_token_offset, num_blocks=num_blocks
+    # Always write directly into a fresh output tensor so the caller never
+    # aliases state.comm_buff (satisfies safe=True without an extra clone).
+    _ = safe
+    output = torch.empty(
+        (local_num_tokens, state.hidden_dim),
+        dtype=hidden_states.dtype,
+        device=hidden_states.device,
     )
-    output = state.comm_buff[
-        local_token_offset : (local_token_offset + local_num_tokens), :
-    ]
-    return output.clone() if safe else output
+    nvidia_rsag_multimem_reduce_scatter(
+        state, output, local_num_tokens, local_token_offset, num_blocks=num_blocks
+    )
+    return output
 
 
 def nvidia_rsag_all_gather(
@@ -1308,10 +1329,9 @@ def nvidia_rsag_all_gather(
         state, hidden_states.shape[-1]
     )
     try:
-        state.comm_buff[
-            local_token_offset : (local_token_offset + local_num_tokens), :
-        ].copy_(hidden_states)
-        nvidia_rsag_multimem_all_gather(state, local_num_tokens, local_token_offset)
+        nvidia_rsag_multimem_all_gather(
+            state, hidden_states, local_num_tokens, local_token_offset
+        )
         output = state.comm_buff[:total_num_tokens, :]
         return output.clone() if safe else output
     finally:
@@ -1874,6 +1894,10 @@ def amd_rsag_all_gather(
         assert (hidden_states.shape[0] == local_num_tokens) and (
             hidden_states.shape[-1] <= state.hidden_dim
         ), f"{hidden_states.shape=}|{local_num_tokens=}|{hidden_states.device=} Mismatched shape"
+        if local_num_tokens > 0:
+            assert (
+                hidden_states.is_contiguous()
+            ), "hidden_states must be contiguous for AMD RSAG all_gather"
         local_numel = local_num_tokens * state.hidden_dim
         global_offset = local_token_offset * state.hidden_dim
         grid = (amd_rsag_num_blocks(local_numel, state.device),)

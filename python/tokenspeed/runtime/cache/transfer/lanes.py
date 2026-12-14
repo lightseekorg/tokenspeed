@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -582,14 +582,18 @@ class CompletionQueue:
         with self._lock:
             self._pending.append((finish_event, payload))
 
-    def pop_ready(self) -> list:
-        """Release the payloads whose events completed, oldest first. Never blocks."""
+    def pop_ready(self, *, on_ready: Callable[[Any], Any] | None = None) -> list:
+        """Release ready payloads, oldest first; never wait for a device event.
+
+        An optional, CPU-only observer freezes metadata immediately after each
+        successful query, before later queries or the caller processes any ACKs.
+        """
         ready = []
         with self._lock:
             still = []
             for finish_event, payload in self._pending:
                 if finish_event.query():
-                    ready.append(payload)
+                    ready.append(payload if on_ready is None else on_ready(payload))
                 else:
                     still.append((finish_event, payload))
             self._pending = still

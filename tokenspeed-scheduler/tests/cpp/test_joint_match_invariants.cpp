@@ -530,7 +530,7 @@ TEST_P(SegmentEvictionInvariantsTest, DeviceCoverageStaysClosedFromTheRootUnderS
                 session.tail = TailPublication{
                     .tail_tokens = num_tokens % kP,
                     .hash = ContentHash{HashPrefixPage(std::span<const std::int32_t>(session.tokens)
-                                                           .subspan(static_cast<std::size_t>(full_pages * kP)),
+                                                           .subspan(static_cast<std::size_t>(full_pages) * kP),
                                                        session.hashes.back())}};
             }
 
@@ -880,6 +880,143 @@ TEST(JointMatchInvariantsTest, NodeEntriesTrackPartialCheckpointsOnEachTier) {
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, KeyFor("page", 2)));
     EXPECT_EQ(groups(host), (std::vector<std::uint32_t>{0}));
     EXPECT_EQ(groups(device), (std::vector<std::uint32_t>{1, 0}));
+}
+
+TEST(JointMatchInvariantsTest, HostSuffixWithMissingSlidingWindowAndLoweredSplit) {
+    // 2 closed full-history groups (one with 2 blocks/page), 1 sliding-window
+    // group (window=2 pages, sink=1 page), and 1 State group.
+    const std::vector<CacheGroupSpec> specs = {
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+        {.attn_kind = AttnKind::kSlidingWindow,
+         .sliding_window = 8,
+         .sink_tokens = 4,
+         .cache_blocks_per_lcm_block = 1,
+         .block_granularity = 4},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    BlockPool device(128, {1, 2, 1, 1});
+    BlockPool host(128, {1, 2, 1, 1});
+    auto coordinator = MakeCoordinator(specs, 4, device, /*enable_l3_storage=*/false, &host, /*disk_pool=*/nullptr,
+                                       /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                       /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+    const auto cache_block_offset = [&](BlockPool& pool, const std::string& hash, std::uint32_t group_id,
+                                        std::int32_t page_offset) {
+        CacheBlockRef block_ref = pool.AcquireBlock(group_id);
+        ASSERT_TRUE(static_cast<bool>(block_ref));
+        CacheKey key = KeyFor(hash, group_id);
+        key.page_offset = page_offset;
+        coordinator.GroupPrefixIndex(static_cast<std::int32_t>(group_id))
+            .Register(pool, block_ref, key, ++g_epoch, /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
+                      /*newly_cached=*/nullptr, /*session=*/nullptr);
+        block_ref.reset();
+    };
+
+    const std::int32_t num_pages = 10;
+    const auto hashes = MakeHashes(num_pages);
+    // Closed groups: Device holds [0, 6), Host holds [3, 10) (missing [0, 3) on Host,
+    // and missing page 4's second sub-block of group 1 on Host to test lowered-split rejection!).
+    for (std::int32_t p = 0; p < 6; ++p) {
+        cache_block_offset(device, hashes[static_cast<std::size_t>(p)], 0, 0);
+        cache_block_offset(device, hashes[static_cast<std::size_t>(p)], 1, 0);
+        cache_block_offset(device, hashes[static_cast<std::size_t>(p)], 1, 1);
+    }
+    for (std::int32_t p = 3; p < num_pages; ++p) {
+        cache_block_offset(host, hashes[static_cast<std::size_t>(p)], 0, 0);
+        cache_block_offset(host, hashes[static_cast<std::size_t>(p)], 1, 0);
+        if (p != 4) {
+            cache_block_offset(host, hashes[static_cast<std::size_t>(p)], 1, 1);
+        }
+    }
+    // Sliding window (group 2): sink at page 0 on Device.
+    // - Pages 8..9 missing on both Device & Host -> kv_settled stays false from page 10 down to 8.
+    // - Page 7: SWA window needs {5, 6}; Device lacks page 5, Host holds {4, 5, 6}.
+    //   Lowering split to 5 works because Host holds closed pages [5, 7) (page 4 is below split 5)!
+    // - State checkpoint at page 7 on Host -> must recover at boundary 28 with split = 20 (page 5).
+    cache_block_offset(device, hashes[0], 2, 0);
+    cache_block_offset(host, hashes[4], 2, 0);
+    cache_block_offset(host, hashes[5], 2, 0);
+    cache_block_offset(host, hashes[6], 2, 0);
+    cache_block_offset(host, hashes[6], 3, 0);  // State checkpoint at end of page 6 -> boundary 28
+
+    const PromptPrefix prompt{.prefix_hashes = hashes, .max_tokens = num_pages * 4};
+    const PrefixProbe probe = coordinator.Prober().ProbePromptPrefix(prompt);
+    EXPECT_EQ(probe.device.num_common_tokens, 20);
+    EXPECT_EQ(probe.device.full_page_tokens, 20);
+    EXPECT_EQ(probe.host.num_common_tokens, 28);
+    EXPECT_EQ(probe.host.full_page_tokens, 28);
+    EXPECT_EQ(probe.device.per_group[0].hits.size(), 5u);
+    EXPECT_EQ(probe.host.per_group[0].hits.size(), 2u);
+    EXPECT_EQ(probe.device.per_group[1].hits.size(), 10u);
+    EXPECT_EQ(probe.host.per_group[1].hits.size(), 4u);
+
+    // Now also put State at page 6 (boundary 24) and remove SWA page 6 from Host,
+    // while keeping SWA {3, 4} on Host and lacking Device SWA page 4.
+    // At boundary 24 (page 6), SWA needs {4, 5}: Device lacks 4 -> split drops to 16 (page 4),
+    // which requires Host closed group 1 at page 4 (missing sub-block 1) -> must reject boundary 24!
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, KeyFor(hashes[6], 2)));
+    cache_block_offset(host, hashes[3], 2, 0);
+    cache_block_offset(host, hashes[5], 3, 0);  // State at boundary 24
+    cache_block_offset(host, hashes[4], 3, 0);  // State at boundary 20
+    // At boundary 20 (page 5), SWA needs {3, 4}; Device lacks 3 -> split drops to 12 (page 3),
+    // Host still lacks group 1 sub-block 1 at page 4 -> also rejected!
+    // Put SWA {2, 3} on Device + State at boundary 16 (page 4): Device-only hit at 16.
+    cache_block_offset(device, hashes[2], 2, 0);
+    cache_block_offset(device, hashes[3], 2, 0);
+    cache_block_offset(host, hashes[3], 3, 0);  // State at boundary 16 on Host -> split=16, host=16!
+
+    const PrefixProbe after_evict = coordinator.Prober().ProbePromptPrefix(prompt);
+    EXPECT_EQ(after_evict.device.num_common_tokens, 16);
+    EXPECT_EQ(after_evict.host.num_common_tokens, 16);
+}
+
+TEST(JointMatchInvariantsTest, HostSuffixLongMissingSwaPrefixStaysLinear) {
+    // Mirrors the 144K LongCat Lite + DFlash topology: 4 full-history closed
+    // groups + 1 sliding-window group + 1 State group across 1,125 pages.
+    // When SWA is absent above an early boundary, ProbeHostSuffix walks ~1,115
+    // candidate boundaries with kv_settled == false and must remain O(P).
+    constexpr std::int32_t kPage = 128;
+    constexpr std::int32_t kTotalPages = 1125;
+    constexpr std::int32_t kDevicePages = 550;
+    constexpr std::int32_t kRecoverPage = 10;
+    const std::vector<CacheGroupSpec> specs = {
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage},
+        {.attn_kind = AttnKind::kSlidingWindow,
+         .sliding_window = 4 * kPage,
+         .cache_blocks_per_lcm_block = 1,
+         .block_granularity = kPage},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    BlockPool device(4 * kDevicePages + 32, {1, 1, 1, 1, 1, 1});
+    BlockPool host(4 * kTotalPages + 32, {1, 1, 1, 1, 1, 1});
+    auto coordinator = MakeCoordinator(specs, kPage, device, /*enable_l3_storage=*/false, &host, /*disk_pool=*/nullptr,
+                                       /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                       /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+    const auto hashes = MakeHashes(kTotalPages);
+    for (std::int32_t p = 0; p < kDevicePages; ++p) {
+        for (std::uint32_t g = 0; g < 4; ++g) {
+            CacheBlockFor(coordinator, device, hashes[static_cast<std::size_t>(p)], g);
+        }
+    }
+    for (std::int32_t p = 0; p < kTotalPages; ++p) {
+        for (std::uint32_t g = 0; g < 4; ++g) {
+            CacheBlockFor(coordinator, host, hashes[static_cast<std::size_t>(p)], g);
+        }
+    }
+    // Only pages [kRecoverPage - 4, kRecoverPage) have SWA blocks on Host, plus
+    // a State checkpoint at boundary kRecoverPage * kPage on Host.
+    for (std::int32_t p = kRecoverPage - 4; p < kRecoverPage; ++p) {
+        CacheBlockFor(coordinator, host, hashes[static_cast<std::size_t>(p)], 4);
+    }
+    CacheBlockFor(coordinator, host, hashes[kRecoverPage - 1], 5);
+
+    const PromptPrefix prompt{.prefix_hashes = hashes, .max_tokens = kTotalPages * kPage};
+    const PrefixProbe probe = coordinator.Prober().ProbePromptPrefix(prompt);
+    EXPECT_EQ(probe.device.num_common_tokens, (kRecoverPage - 4) * kPage);
+    EXPECT_EQ(probe.host.num_common_tokens, kRecoverPage * kPage);
 }
 
 }  // namespace

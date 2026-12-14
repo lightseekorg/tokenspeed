@@ -43,6 +43,7 @@ from tokenspeed_kernel.signature import (
     format_signature,
     format_signatures,
 )
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 try:
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.attn_res import (
@@ -79,7 +80,7 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
         priority=Priority.SPECIALIZED,
         traits={
             "delta_compatible": frozenset({True}),
-            "fused_output_norm": frozenset({True}),
+            "fused_output_norm": frozenset({False, True}),
             "has_delta": frozenset({False, True}),
             "hidden_dimension_contiguous": frozenset({True}),
             "inputs_on_same_gpu": frozenset({True}),
@@ -104,8 +105,6 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
         block_write_idx: int,
     ) -> torch.Tensor:
         """Adapt block-major runtime storage to the Gluon token-major kernel."""
-        if out_norm_weight is None:
-            raise ValueError("Gluon AttnRes forward requires an output RMSNorm")
         return _attn_res_rmsnorm_gfx950_impl(
             layer_residual=layer_residual,
             block_residual=block_residual.transpose(0, 1),
@@ -193,41 +192,50 @@ else:
 
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
-        gluon_mhc_pre_reduce_apply_gfx950 as _mhc_pre_reduce_apply_impl,
+        launch_gluon_mhc_pre_decode_gfx950 as _mhc_pre_decode_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
         launch_gluon_mhc_prefill_gfx950 as _mhc_prefill_impl,
     )
 
+    _MHC_PRE_SIGNATURES = frozenset(
+        {
+            format_signature(
+                residual=dense_tensor_format(torch.bfloat16),
+                fn=dense_tensor_format(torch.float32),
+                hc_scale=dense_tensor_format(torch.float32),
+                hc_base=dense_tensor_format(torch.float32),
+            )
+        }
+    )
+    # Decode-sized batches: one CTA per token mixes the streams after the
+    # split-K projection. Up to 256 rows it beats the separate projection,
+    # reduction and RMSNorm kernels; larger batches take the prefill kernel.
+    _MHC_PRE_DECODE_TRAITS = {
+        "num_tokens_max": frozenset({256}),
+        # The FP8 groups and the projection's K tiles; one CTA keeps a row
+        # of up to 8192 values in registers.
+        "hidden_size_align": frozenset({128}),
+        "hidden_size_max": frozenset({8192}),
+        "buffer_offsets_fit_int32": frozenset({True}),
+        "hc_mult": frozenset({4}),
+    }
+
     @register_kernel(
         "residual",
         "mhc_pre",
-        name="gluon_mhc_pre_gfx950",
+        name="gluon_mhc_pre_decode_gfx950",
         solution="gluon",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 5),
             max_arch_version=ArchVersion(9, 5),
             vendors=frozenset({"amd"}),
         ),
-        signatures=frozenset(
-            {
-                format_signature(
-                    residual=dense_tensor_format(torch.bfloat16),
-                    fn=dense_tensor_format(torch.float32),
-                    hc_scale=dense_tensor_format(torch.float32),
-                    hc_base=dense_tensor_format(torch.float32),
-                )
-            }
-        ),
-        traits={
-            "num_tokens": frozenset(range(1, 65)),
-            "hc_mult": frozenset({4}),
-            "hidden_size": frozenset({4096, 7168}),
-            "sinkhorn_iters": frozenset({20}),
-        },
+        signatures=_MHC_PRE_SIGNATURES,
+        traits=_MHC_PRE_DECODE_TRAITS,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_pre_gfx950(
+    def gluon_mhc_pre_decode_gfx950(
         residual: torch.Tensor,
         fn: torch.Tensor,
         hc_scale: torch.Tensor,
@@ -238,8 +246,9 @@ if current_platform().is_amd:
         norm_weight: torch.Tensor | None,
         norm_eps: float | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run split-K prenorm with a GFX950 Gluon reduction/Sinkhorn stage."""
-        return _mhc_pre_impl(
+        """Run the GFX950 split-K projection, then the per-token coefficients,
+        stream collapse and optional RMSNorm in a second launch."""
+        return _mhc_pre_decode_impl(
             residual,
             fn,
             hc_scale,
@@ -247,10 +256,49 @@ if current_platform().is_amd:
             rms_eps,
             hc_eps,
             sinkhorn_iters,
-            _mhc_prenorm_gemm_triton,
-            pre_reduce_apply_impl=_mhc_pre_reduce_apply_impl,
-            norm_weight=norm_weight,
-            norm_eps=norm_eps,
+            norm_weight,
+            norm_eps,
+            quantize=False,
+        )
+
+    @register_kernel(
+        "residual",
+        "mhc_pre_fp8_group128",
+        name="gluon_mhc_pre_decode_fp8_group128_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=_MHC_PRE_SIGNATURES,
+        traits=_MHC_PRE_DECODE_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_pre_decode_fp8_group128_gfx950(
+        residual: torch.Tensor,
+        fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        rms_eps: float,
+        hc_eps: float,
+        sinkhorn_iters: int,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``gluon_mhc_pre_decode_gfx950`` with RMSNorm whose second launch also
+        writes the layer input's group-128 E4M3 codes and FP32 scales."""
+        return _mhc_pre_decode_impl(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+            quantize=True,
         )
 
     @register_kernel(
@@ -316,10 +364,17 @@ if current_platform().is_amd:
         launch_gluon_hyperconnection_mix_up_prefill_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
+        SHIFTED_DECODE_MAX_TOKENS,
+        SHIFTED_MIN_TOKENS,
         launch_gluon_mhc_apply_pre_gfx950,
         launch_gluon_mhc_mixes_gfx950,
         launch_gluon_mhc_post_gfx950,
+        launch_gluon_mhc_shifted_post_pre_norm_gfx950,
+        prepare_gluon_mhc_shifted_weight_gfx950,
+        set_mega_mhc_counters_region,
     )
+
+    add_state_region_setter(set_mega_mhc_counters_region)
 
     _GFX950 = CapabilityRequirement(
         min_arch_version=ArchVersion(9, 5),
@@ -441,6 +496,232 @@ if current_platform().is_amd:
             residual, pre, norm_weight=norm_weight, norm_eps=norm_eps, quantize=True
         )
 
+    # The prepared BF16 weight terms select these kernels; the FP32 weight
+    # selects the CUDA ones.
+    _SHIFTED_SIGNATURE = format_signature(
+        residual=dense_tensor_format(torch.bfloat16),
+        weight=dense_tensor_format(torch.bfloat16),
+    )
+    _SHIFTED_TRAITS = {
+        "buffer_offsets_fit_int32": frozenset({True}),
+        "hc_mult": frozenset({4}),
+    }
+
+    def _shifted_post_pre_norm_gfx950(
+        hidden_states,
+        residual,
+        pre,
+        post,
+        comb,
+        weight_terms,
+        scale,
+        base,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        norm_weight,
+        norm_eps,
+        quantize,
+    ):
+        tokens, hidden = hidden_states.shape
+        # Declined batches and shapes fall back to the unfused path.
+        if (
+            SHIFTED_DECODE_MAX_TOKENS < tokens < SHIFTED_MIN_TOKENS
+            or hidden == 0
+            or hidden % 128
+            or weight_terms.shape != (4, 24, 4 * hidden)
+            or not weight_terms.is_contiguous()
+        ):
+            return None
+        return launch_gluon_mhc_shifted_post_pre_norm_gfx950(
+            hidden_states,
+            residual,
+            pre,
+            post,
+            comb,
+            weight_terms,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+            quantize,
+        )
+
+    @register_kernel(
+        "residual",
+        "mhc_shifted_post_pre_norm",
+        name="gluon_mhc_shifted_post_pre_norm_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=frozenset({_SHIFTED_SIGNATURE}),
+        traits=_SHIFTED_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_shifted_post_pre_norm_gfx950(
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        pre: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        weight_terms: torch.Tensor,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+        rms_eps: float,
+        hc_eps: float,
+        sinkhorn_iters: int,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Fuse the hc=4 post, shifted input RMSNorm and next mixes.
+
+        Returns None for more than SHIFTED_DECODE_MAX_TOKENS and fewer than
+        SHIFTED_MIN_TOKENS rows, where the unfused path is faster.
+
+        Args:
+            hidden_states: BF16 sublayer output ``[T, H]``.
+            residual: BF16 residual streams before that sublayer ``[T, 4, H]``.
+            pre: FP32 previous pre-mix ``[T, 4]``.
+            post: FP32 sublayer output mix ``[T, 4]``.
+            comb: FP32 residual mix ``[T, 4, 4]``.
+            weight_terms: BF16 weight terms ``[2, 24, 4 * H]`` from
+                ``prepare_mhc_shifted_weight``.
+            scale: FP32 next pre/post/combination scales ``[3]``.
+            base: FP32 next mixing biases ``[24]``.
+            rms_eps: Epsilon of the next mixes' RMS normalization.
+            hc_eps: Epsilon of the pre-mix and Sinkhorn normalization.
+            sinkhorn_iters: Positive number of Sinkhorn iterations.
+            norm_weight: BF16 input RMSNorm weight ``[H]``.
+            norm_eps: Input RMSNorm epsilon.
+
+        Returns:
+            The tuple of the new BF16 residual ``[T, 4, H]``, the BF16 normalized
+            input ``[T, H]``, and the FP32 next pre ``[T, 4]``, post ``[T, 4]``
+            and combination ``[T, 4, 4]``, or None as above.
+        """
+        return _shifted_post_pre_norm_gfx950(
+            hidden_states,
+            residual,
+            pre,
+            post,
+            comb,
+            weight_terms,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+            False,
+        )
+
+    @register_kernel(
+        "residual",
+        "mhc_shifted_post_pre_norm_quantize_fp8",
+        name="gluon_mhc_shifted_post_pre_norm_quantize_fp8_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=frozenset({_SHIFTED_SIGNATURE}),
+        traits=_SHIFTED_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_shifted_post_pre_norm_quantize_fp8_gfx950(
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        pre: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        weight_terms: torch.Tensor,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+        rms_eps: float,
+        hc_eps: float,
+        sinkhorn_iters: int,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """The shifted boundary, also returning group-32 E4M3 codes and scales.
+
+        Returns None for more than SHIFTED_DECODE_MAX_TOKENS and fewer than
+        SHIFTED_MIN_TOKENS rows.
+
+        Args:
+            hidden_states: BF16 sublayer output ``[T, H]``.
+            residual: BF16 residual streams before that sublayer ``[T, 4, H]``.
+            pre: FP32 previous pre-mix ``[T, 4]``.
+            post: FP32 sublayer output mix ``[T, 4]``.
+            comb: FP32 residual mix ``[T, 4, 4]``.
+            weight_terms: BF16 weight terms ``[2, 24, 4 * H]`` from
+                ``prepare_mhc_shifted_weight``.
+            scale: FP32 next pre/post/combination scales ``[3]``.
+            base: FP32 next mixing biases ``[24]``.
+            rms_eps: Epsilon of the next mixes' RMS normalization.
+            hc_eps: Epsilon of the pre-mix and Sinkhorn normalization.
+            sinkhorn_iters: Positive number of Sinkhorn iterations.
+            norm_weight: BF16 input RMSNorm weight ``[H]``.
+            norm_eps: Input RMSNorm epsilon.
+
+        Returns:
+            The seven-element tuple of the five outputs of
+            ``gluon_mhc_shifted_post_pre_norm_gfx950``, then the E4M3 codes
+            ``[T, H]`` and the uint8 UE8M0 scales ``[T, H // 32]``, or None as above.
+        """
+        return _shifted_post_pre_norm_gfx950(
+            hidden_states,
+            residual,
+            pre,
+            post,
+            comb,
+            weight_terms,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+            True,
+        )
+
+    @register_kernel(
+        "residual",
+        "mhc_shifted_weight",
+        name="gluon_mhc_shifted_weight_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=frozenset(
+            {format_signature(weight=dense_tensor_format(torch.float32))}
+        ),
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_shifted_weight_gfx950(
+        weight: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Split an FP32 mixer into the GFX950 shifted boundary's BF16 terms.
+
+        Args:
+            weight: Contiguous FP32 CUDA mixing projection ``[24, 4 * H]``,
+                with H a positive multiple of 128.
+
+        Returns:
+            The BF16 weight terms ``[4, 24, 4 * H]``, or None for mixers the
+            shifted kernels do not serve.
+        """
+        if not (
+            weight.is_cuda
+            and weight.dim() == 2
+            and weight.shape[0] == 24
+            and weight.shape[1] > 0
+            # 4 * H with H % 128 == 0.
+            and weight.shape[1] % 512 == 0
+            and weight.is_contiguous()
+        ):
+            return None
+        return prepare_gluon_mhc_shifted_weight_gfx950(weight)
+
     @register_kernel(
         "residual",
         "hyperconnection_mix",
@@ -454,8 +735,9 @@ if current_platform().is_amd:
         ),
         traits={
             "hc_count": frozenset({4}),
-            "hidden_size": frozenset({2560}),
-            "lowrank": frozenset({320}),
+            # Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+            "hidden_size": frozenset({2048, 2560}),
+            "lowrank": frozenset({256, 320}),
             "contiguous": frozenset({True}),
             "deterministic": frozenset({False, True}),
             "weights_independent": frozenset({False, True}),

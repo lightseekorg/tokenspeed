@@ -399,6 +399,7 @@ def test_router_to_mxfp4_experts(tokens: int) -> None:
             shared_input=None,
             shared_weight=None,
             shared_out=None,
+            routing_staged=False,
         )
 
     def reference() -> torch.Tensor:

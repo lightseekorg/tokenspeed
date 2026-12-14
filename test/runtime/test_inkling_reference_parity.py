@@ -41,6 +41,7 @@ register_cuda_ci(
     est_time=90,
     suite="runtime-1gpu",
     disabled_on_runners=["amd-*", "h100-*"],
+    exclusive_gpu="starts an engine, which sizes its cache from device free memory",
 )
 
 PROMPT_IDS = [11, 25, 3, 999, 42, 7, 128, 55, 1023, 64, 2, 300]

@@ -3,6 +3,7 @@
 </p>
 
 [![Publish nightly](https://github.com/lightseekorg/tokenspeed/actions/workflows/nightly-release.yml/badge.svg)](https://github.com/lightseekorg/tokenspeed/actions/workflows/nightly-release.yml)
+[![Documentation](assets/badges/documentation.svg)](https://lightseek.org/tokenspeed)
 
 TokenSpeed is a speed-of-light LLM inference engine designed for **agentic workloads**, with TensorRT-LLM-level performance and vLLM-level usability. The goal is to be the most performant inference engine for production agentic workloads.
 
@@ -66,34 +67,8 @@ LightSeek's work is advanced by the support of [sponsors and partners](https://l
 
 ## Installation
 
-Install the latest nightly with **pip** or **uv**:
-
-**pip**
-
-```bash
-pip install --upgrade tokenspeed --extra-index-url https://lightseek.org/whl/nightly
-```
-
-**uv**
-
-```bash
-uv pip install --upgrade tokenspeed --index https://lightseek.org/whl/nightly
-```
-
-## Documentation
-
-Start here:
-
-- [Docs Index](https://lightseek.org/tokenspeed/)
-- [Getting Started](https://lightseek.org/tokenspeed/guides/getting-started)
-- [Launching a Server](https://lightseek.org/tokenspeed/guides/launching)
-- [Model Recipes](https://lightseek.org/tokenspeed/recipes/models)
-- [Server Parameters](https://lightseek.org/tokenspeed/configuration/server)
-- [Compatible Parameters](https://lightseek.org/tokenspeed/configuration/compatible-parameters)
-- [Parallelism](https://lightseek.org/tokenspeed/serving/parallelism)
-
-For Ascend memory release and graph recovery, see the
-[ACL Graph Memory Saver guide](docs/serving/ascend-memory-saver.md).
+For hardware prerequisites, nightly wheels, source installation, and runtime
+verification, follow the [getting started guide](https://lightseek.org/tokenspeed/guides/getting-started).
 
 ## Citation
 

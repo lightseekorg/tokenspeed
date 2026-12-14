@@ -40,6 +40,10 @@ from tokenspeed_kernel.ops.communication.iris import (
     _use_two_stage_producer_direct,
     producer_direct_all_reduce_can_run,
 )
+from tokenspeed_kernel.ops.communication.iris_support import (
+    IRIS_ARCHES,
+    iris_kernels_supported,
+)
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 hip_utils = triton.language.extra.hip.utils
@@ -97,6 +101,9 @@ _IRIS_ARCH_POLICIES = {
         wait_stores=wait_stores,
     ),
 }
+
+
+assert set(_IRIS_ARCH_POLICIES) == IRIS_ARCHES, "update iris_support.IRIS_ARCHES"
 
 
 def iris_arch_policy(arch: ArchVersion | None = None) -> IrisArchPolicy:
@@ -372,7 +379,9 @@ class ProducerPull:
 
     def can_run(self, shapes: tuple[tuple[int, ...], ...]) -> bool:
         data = self.producer.data
-        return current_platform().is_cdna4 and producer_direct_all_reduce_can_run(
+        return iris_kernels_supported(
+            current_platform()
+        ) and producer_direct_all_reduce_can_run(
             self.producer.peers.world_size,
             sum(math.prod(shape) for shape in shapes),
             data.dtype,
@@ -432,9 +441,17 @@ class ProducerPull:
 
 
 class ProducerLamport:
-    """Own a TP8 BF16 Lamport mailbox for the shapes selected during preparation."""
+    """Own a BF16 Lamport mailbox into which every rank pushes its local tiles."""
 
     WORLD_SIZE = 8
+    ALL_REDUCE_WORLD_SIZES = (2, 4, 8)
+    # gfx1250 generic cap, a payload size measured on MI455X: up to 2688 KiB
+    # Lamport takes 0.5-0.9x RCCL's time at TP2, TP4 and TP8 (two trays); at
+    # TP4 it only ties RCCL from there to ~5.5 MiB and loses beyond, so the cap
+    # sits at the crossover. Whole-tile payloads of any shape qualify. The
+    # mailbox holds NUM_STAGES * world_size copies of the largest payload, so
+    # the full cap costs 63 MiB per rank at TP8.
+    ALL_REDUCE_MAX_NUMEL = (2688 << 10) // torch.bfloat16.itemsize
     BLOCK_ELEMENTS = 512
     NUM_STAGES = 3
     NUM_SUBGROUPS = 1
@@ -442,6 +459,11 @@ class ProducerLamport:
 
     @staticmethod
     def supported(world_size: int, dtype: torch.dtype) -> bool:
+        """Whether K3's CDNA4 TP8 MoE window can use Lamport.
+
+        This is K3's own six-row window; generic all-reduces size their
+        mailbox with ``all_reduce_numel`` instead.
+        """
         return (
             current_platform().is_cdna4
             and world_size == ProducerLamport.WORLD_SIZE
@@ -449,24 +471,45 @@ class ProducerLamport:
         )
 
     @staticmethod
-    def heap_bytes(max_numel: int) -> int:
+    def all_reduce_numel(
+        staged_max_numel: int,
+        producer_max_numel: int,
+        world_size: int,
+        dtype: torch.dtype,
+    ) -> int:
+        """Return the mailbox capacity generic all-reduces use, or 0 for none.
+
+        On CDNA5 (gfx1250), Lamport outruns every flag-synchronized protocol
+        at the measured TP2, TP4 and TP8 sizes, staged or producer-direct. A
+        tray holds four GPUs, so TP8 spans two trays in one fabric domain.
+
+        The capacity is the larger requested capacity, clamped to
+        ``ALL_REDUCE_MAX_NUMEL`` and rounded down to whole 512-element tiles.
+        Producer-direct payloads above it keep the pull protocol within a
+        host; for a group spanning trays AutoBackend keeps them ordinary.
+        """
+        if not (
+            current_platform().is_cdna5
+            and world_size in ProducerLamport.ALL_REDUCE_WORLD_SIZES
+            and dtype == torch.bfloat16
+        ):
+            return 0
+        numel = min(
+            max(staged_max_numel, producer_max_numel),
+            ProducerLamport.ALL_REDUCE_MAX_NUMEL,
+        )
+        return numel // ProducerLamport.BLOCK_ELEMENTS * ProducerLamport.BLOCK_ELEMENTS
+
+    @staticmethod
+    def heap_bytes(max_numel: int, world_size: int) -> int:
         return allocation_bytes(
-            (ProducerLamport.NUM_STAGES, ProducerLamport.WORLD_SIZE, max_numel),
-            torch.bfloat16,
+            (ProducerLamport.NUM_STAGES, world_size, max_numel), torch.bfloat16
         )
 
-    def __init__(
-        self,
-        producer: ProducerBuffer,
-        *,
-        max_numel: int,
-    ):
+    def __init__(self, peers: IrisGroup, *, max_numel: int):
+        assert 0 < max_numel and max_numel % self.BLOCK_ELEMENTS == 0
         self._arch = iris_arch_policy()
-        self.producer = producer
-        peers = producer.peers
-        assert self.supported(peers.world_size, producer.data.dtype)
-        assert 0 < max_numel <= producer.data.numel()
-        assert max_numel % self.BLOCK_ELEMENTS == 0
+        self.peers = peers
         self.max_numel = max_numel
         self.mailbox = peers.ctx.zeros(
             (self.NUM_STAGES, peers.world_size, self.max_numel), dtype=torch.bfloat16
@@ -484,19 +527,40 @@ class ProducerLamport:
             address % self.TRANSACTION_BYTES == 0 for address in self.peer_mailboxes
         )
 
-    def run(self, out: torch.Tensor) -> None:
-        if not 0 < out.numel() <= self.max_numel or out.numel() % self.BLOCK_ELEMENTS:
+    def can_run(self, numel: int) -> bool:
+        """Check whether numel is positive, fits the mailbox, and fills 512-element tiles."""
+        # Depends on the payload size alone, so every rank picks the same protocol.
+        return 0 < numel <= self.max_numel and numel % self.BLOCK_ELEMENTS == 0
+
+    def run(self, inputs: torch.Tensor, out: torch.Tensor) -> None:
+        """Reduce the first ``out.numel()`` elements of ``inputs`` into ``out``.
+
+        ``inputs`` is read only locally and may be ``out`` itself. Both must be
+        contiguous and 16-byte aligned.
+        """
+        if not self.can_run(out.numel()):
             raise ValueError(
-                "Lamport output must fit its mailbox in complete 512-element tiles"
+                "Lamport output must contain whole 512-element tiles within mailbox capacity"
             )
+        if not inputs.is_contiguous() or not out.is_contiguous():
+            raise ValueError("Lamport input and output must be contiguous")
+        if inputs.numel() < out.numel():
+            raise ValueError(
+                "Lamport input must contain at least as many elements as output"
+            )
+        if (
+            inputs.data_ptr() % self.TRANSACTION_BYTES
+            or out.data_ptr() % self.TRANSACTION_BYTES
+        ):
+            raise ValueError("Lamport input and output must be 16-byte aligned")
         iris_lamport_allreduce[(out.numel() // self.BLOCK_ELEMENTS,)](
-            self.producer.data,
+            inputs,
             self.mailbox,
             out,
             self.epochs,
             *self.peer_mailboxes,
-            RANK=self.producer.peers.rank,
-            WORLD_SIZE=self.producer.peers.world_size,
+            RANK=self.peers.rank,
+            WORLD_SIZE=self.peers.world_size,
             TOTAL_ELEMENTS=out.numel(),
             MAX_ELEMENTS=self.max_numel,
             NUM_STAGES=self.NUM_STAGES,
@@ -543,6 +607,24 @@ def all_reduce_heap_bytes(
     return size
 
 
+def all_reduce_lamport_heap_bytes(
+    staged_max_numel: int,
+    producer_max_numel: int,
+    world_size: int,
+    dtype: torch.dtype,
+) -> int:
+    """Return the generic Lamport mailbox bytes, which heap sizing adds on top.
+
+    The mailbox reaches 63 MiB per rank at TP8. Counting it inside the
+    ``MIN_HEAP_BYTES`` floor would leave the heap's other users only the
+    headroom, so callers add it after the floor, as they do sharded storage.
+    """
+    lamport_numel = ProducerLamport.all_reduce_numel(
+        staged_max_numel, producer_max_numel, world_size, dtype
+    )
+    return ProducerLamport.heap_bytes(lamport_numel, world_size) if lamport_numel else 0
+
+
 @gluon.jit
 def _iris_subgroup_any(flags):
     """Return whether any lane of this subgroup holds a nonzero int32 flag.
@@ -555,16 +637,36 @@ def _iris_subgroup_any(flags):
     compiler from hoisting polling loads out of the loop. The 64-bit result is
     the whole lane mask only on wave64 (CDNA4) targets.
 
+    Wave32 targets reduce the flags instead, since their lanes can hold
+    several. Only a single subgroup may participate on wave32, since the
+    reduction spans the workgroup. Without a clobber, LLVM hoisted
+    the peer reads out of the retry loop on wave32 (the gfx1250 Lamport codegen
+    test checks they stay in it), so a per-element v_mov copy, which does no
+    work, carries the memory clobber there.
+
     Args:
-        flags: Exactly one int32 per lane (the instruction takes one VGPR).
+        flags: On wave64, exactly one int32 per lane (the instruction takes one
+            VGPR).
     """
-    mask = gl.inline_asm(
-        "v_cmp_ne_u32_e64 $0, 0, $1",
-        "=s,v,~{memory}",
-        [flags],
-        gl.int64,
-        is_pure=False,
-    )
+    if hip_utils.num_threads() // hip_utils.num_warps() == 64:
+        mask = gl.inline_asm(
+            "v_cmp_ne_u32_e64 $0, 0, $1",
+            "=s,v,~{memory}",
+            [flags],
+            gl.int64,
+            is_pure=False,
+        )
+    else:
+        gl.static_assert(hip_utils.num_warps() == 1, "wave32 polling requires one wave")
+        flags = gl.inline_asm_elementwise(
+            "v_mov_b32 $0, $1",
+            "=v,v,~{memory}",
+            [flags],
+            dtype=gl.int32,
+            is_pure=False,
+            pack=1,
+        )
+        mask = gl.max(flags, 0)
     return mask != 0
 
 
@@ -912,19 +1014,23 @@ def iris_lamport_allreduce(
     NUM_STAGES: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
-    """All-reduce BF16 tiles across eight ranks using data as the ready signal.
+    """All-reduce BF16 tiles across 2, 4 or 8 ranks using data as the ready signal.
 
     Push input_sym_ptr into each peer's rotating mailbox and wait until the
     local mailbox contains every peer's contribution. Sum in FP32 rank order
     and write BF16 output_ptr. Clear consumed mailboxes and advance the tile's
     counter; negative zero is replaced with zero to preserve the empty marker.
     """
-    gl.static_assert(WORLD_SIZE == 8)
+    gl.static_assert(WORLD_SIZE == 2 or WORLD_SIZE == 4 or WORLD_SIZE == 8)
     # ProducerLamport.run validates the payload's tile alignment and bound.
     # Its size follows the batch and must not choose another binary.
     TOTAL_ELEMENTS = gl.multiple_of(TOTAL_ELEMENTS, 512)
     gl.static_assert(NUM_STAGES >= 3)
-    layout: gl.constexpr = gl.BlockedLayout([1, 8], [64, 1], [1, 1], [0, 1])
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // hip_utils.num_warps()
+    # Each lane owns 64 / SUBGROUP_SIZE consecutive 16-byte packs of the tile.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [64 // SUBGROUP_SIZE, 8], [SUBGROUP_SIZE, 1], [1, 1], [1, 0]
+    )
     pack = gl.program_id(0) * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
     element = gl.arange(0, 8, layout=gl.SliceLayout(0, layout))
     offsets = pack[:, None] * 8 + element[None, :]
@@ -1012,10 +1118,10 @@ def _iris_sync_rank_token(
     RANK: gl.constexpr,
     WORLD_SIZE: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
     WAIT_VMEM: gl.constexpr,
 ):
     """Publish a counter to peers and wait for their matching counters."""
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
     layout: gl.constexpr = gl.BlockedLayout([1], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     peers = gl.arange(0, WORLD_SIZE, layout=layout)
     peer_mask = peers != RANK
@@ -1085,7 +1191,6 @@ def _iris_sync_rank_epoch(
     RANK: gl.constexpr,
     WORLD_SIZE: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
     PUBLISH: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
@@ -1095,6 +1200,7 @@ def _iris_sync_rank_epoch(
     otherwise read each peer's counter directly. Counter comparisons allow
     wraparound and peers that have already advanced to the next epoch.
     """
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
     ready_layout: gl.constexpr = gl.BlockedLayout(
         [1], [SUBGROUP_SIZE], [NUM_WARPS], [0]
     )
@@ -1334,7 +1440,6 @@ def iris_pull_oneshot(
         RANK,
         WORLD_SIZE,
         NUM_WARPS,
-        SUBGROUP_SIZE,
         PUBLISH=PUBLISH_READY,
         PEER_SIGNAL_STORE_CACHE=PEER_SIGNAL_STORE_CACHE,
     )
@@ -1440,7 +1545,6 @@ def iris_pull_oneshot(
         RANK,
         WORLD_SIZE,
         NUM_WARPS,
-        SUBGROUP_SIZE,
         PUBLISH=PUBLISH_READY,
         PEER_SIGNAL_STORE_CACHE=PEER_SIGNAL_STORE_CACHE,
     )
@@ -1524,7 +1628,6 @@ def iris_pull_twoshot(
         RANK,
         WORLD_SIZE,
         NUM_WARPS,
-        SUBGROUP_SIZE,
         PUBLISH=True,
         PEER_SIGNAL_STORE_CACHE=PEER_SIGNAL_STORE_CACHE,
     )
@@ -1631,7 +1734,6 @@ def iris_pull_twoshot(
         RANK,
         WORLD_SIZE,
         NUM_WARPS,
-        SUBGROUP_SIZE,
         PUBLISH=True,
         PEER_SIGNAL_STORE_CACHE=PEER_SIGNAL_STORE_CACHE,
     )
@@ -1699,7 +1801,6 @@ def iris_pull_twoshot(
             RANK,
             WORLD_SIZE,
             NUM_WARPS,
-            SUBGROUP_SIZE,
             PUBLISH=True,
             PEER_SIGNAL_STORE_CACHE=PEER_SIGNAL_STORE_CACHE,
         )
@@ -2819,6 +2920,389 @@ def iris_lamport_twoshot_bf16_allreduce(
     )
 
 
+@gluon.jit
+def _iris_lamport_twoshot_mhc_post_load(
+    first,
+    offsets,
+    residual_ptr,
+    post_ptr,
+    comb_ptr,
+    HIDDEN: gl.constexpr,
+):
+    """Load the hc=4 mHC post operands of one tile of the flat [tokens, HIDDEN] payload.
+
+    The tile starts at element ``first`` and lies within one token's row;
+    ``offsets`` index its elements. Residual is [tokens, 4, HIDDEN] BF16,
+    ``post`` FP32 [tokens, 4] and ``comb`` FP32 [tokens, 4 input, 4 output].
+    Returns the four FP32 input streams, the four post weights and the
+    sixteen comb weights (input-major).
+    """
+    token = (first // HIDDEN).to(gl.int64)
+    column = first % HIDDEN + offsets
+    base = token * (4 * HIDDEN)
+    streams = ()
+    for i in gl.static_range(4):
+        streams += (
+            gl.amd.cdna4.buffer_load(residual_ptr + base + i * HIDDEN, column).to(
+                gl.float32
+            ),
+        )
+    weights = ()
+    for j in gl.static_range(4):
+        weights += (gl.load(post_ptr + token * 4 + j),)
+    combs = ()
+    for k in gl.static_range(16):
+        combs += (gl.load(comb_ptr + token * 16 + k),)
+    return streams, weights, combs
+
+
+@gluon.jit
+def _iris_lamport_twoshot_mhc_post_store(
+    values,
+    operands,
+    first,
+    offsets,
+    out_ptr,
+    HIDDEN: gl.constexpr,
+):
+    """Store the hc=4 mHC post of one reduced tile into the new residual.
+
+    ``operands`` come from _iris_lamport_twoshot_mhc_post_load for the same
+    tile. The arithmetic follows gluon_mhc_post_gfx950: post * x first, then
+    input streams 0..3.
+    """
+    streams, weights, combs = operands
+    token = (first // HIDDEN).to(gl.int64)
+    column = first % HIDDEN + offsets
+    base = token * (4 * HIDDEN)
+    x = values.to(gl.float32)
+    for j in gl.static_range(4):
+        value = weights[j] * x
+        for i in gl.static_range(4):
+            value = gl.fma(combs[i * 4 + j], streams[i], value)
+        gl.amd.cdna4.buffer_store(
+            value.to(gl.bfloat16), out_ptr + base + j * HIDDEN, column
+        )
+
+
+@gluon.jit(do_not_specialize=["total_elements"])
+def iris_lamport_twoshot_bf16_allreduce_fused(
+    input_ptr,
+    addend_ptr,
+    region_sym_ptr,
+    output_ptr,
+    residual_ptr,
+    post_ptr,
+    comb_ptr,
+    epochs,
+    regions,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    total_elements,
+    MAX_SHARD_ELEMENTS: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+    HAS_ADDEND: gl.constexpr,
+    MHC_POST: gl.constexpr,
+    HIDDEN: gl.constexpr,
+):
+    """iris_lamport_twoshot_bf16_allreduce with a fused producer sum and consumer.
+
+    With HAS_ADDEND, this rank's partial is input + addend, added in FP32 and
+    rounded once to BF16 as a separate BF16 add would. With MHC_POST, the
+    reduced [tokens, HIDDEN] payload is not stored: output_ptr receives the
+    hc=4 mHC post of it over residual_ptr, post_ptr and comb_ptr (see
+    _iris_lamport_twoshot_mhc_post_store). The exchange, mailboxes and stage
+    counters are the plain kernel's, so both kernels share one state.
+    """
+    gl.static_assert(WORLD_SIZE == 4 or WORLD_SIZE == 8)
+    VECTOR: gl.constexpr = 2
+    TILE: gl.constexpr = 64 * VECTOR
+    gl.static_assert(MAX_SHARD_ELEMENTS % TILE == 0)
+    gl.static_assert(NUM_STAGES >= 3)
+    gl.static_assert(not MHC_POST or HIDDEN % TILE == 0)
+    layout: gl.constexpr = gl.BlockedLayout([1, VECTOR], [64, 1], [1, 1], [0, 1])
+    pack = gl.program_id(0) * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
+    element = gl.arange(0, VECTOR, layout=gl.SliceLayout(0, layout))
+    offsets = pack[:, None] * VECTOR + element[None, :]
+    total_elements = gl.multiple_of(total_elements, WORLD_SIZE * TILE)
+    # ProducerLamportTwoShot keeps total_elements below 2**31, so payload
+    # offsets (owner * shard + tile) fit int32; the residual's are int64.
+    shard = gl.multiple_of(total_elements // WORLD_SIZE, TILE)
+    stage = gl.load(epochs + gl.program_id(0)).to(gl.uint32).to(gl.uint64) % NUM_STAGES
+    chunks = ()
+    for delta in gl.static_range(WORLD_SIZE):
+        owner = (RANK + delta) % WORLD_SIZE
+        local = gl.amd.cdna4.buffer_load(input_ptr + owner * shard, offsets)
+        if HAS_ADDEND:
+            local = (
+                local.to(gl.float32)
+                + gl.amd.cdna4.buffer_load(addend_ptr + owner * shard, offsets).to(
+                    gl.float32
+                )
+            ).to(gl.bfloat16)
+        chunks += (_iris_sanitize_lamport_bf16(local),)
+    # The tile's first element within each shard, and offsets within the tile.
+    first = gl.program_id(0) * TILE
+    tile_offsets = offsets - first
+    # Issue the mHC operand loads of every shard's tile before the exchange,
+    # so their latency overlaps the waits. operands[delta] is shard
+    # (RANK + delta) % WORLD_SIZE's.
+    operands = ()
+    if MHC_POST:
+        for delta in gl.static_range(WORLD_SIZE):
+            owner = (RANK + delta) % WORLD_SIZE
+            operands += (
+                _iris_lamport_twoshot_mhc_post_load(
+                    owner * shard + first,
+                    tile_offsets,
+                    residual_ptr,
+                    post_ptr,
+                    comb_ptr,
+                    HIDDEN,
+                ),
+            )
+    iris_lamport_twoshot_rs_push(
+        chunks[1:],
+        regions,
+        stage,
+        offsets,
+        None,
+        gl.program_id(0),
+        RANK,
+        WORLD_SIZE,
+        MAX_SHARD_ELEMENTS,
+        PEER_SIGNAL_STORE_CACHE,
+    )
+    valid = gl.full([64], True, gl.int1, gl.SliceLayout(1, layout))
+    reduced = iris_lamport_twoshot_rs_wait_reduce(
+        region_sym_ptr,
+        stage,
+        chunks[0],
+        offsets,
+        valid,
+        RANK,
+        WORLD_SIZE,
+        MAX_SHARD_ELEMENTS,
+        layout,
+    )
+    iris_lamport_twoshot_ag_push(
+        reduced,
+        regions,
+        stage,
+        offsets,
+        None,
+        gl.program_id(0),
+        RANK,
+        WORLD_SIZE,
+        MAX_SHARD_ELEMENTS,
+        PEER_SIGNAL_STORE_CACHE,
+    )
+    if MHC_POST:
+        _iris_lamport_twoshot_mhc_post_store(
+            reduced, operands[0], RANK * shard + first, tile_offsets, output_ptr, HIDDEN
+        )
+    else:
+        gl.amd.cdna4.buffer_store(reduced, output_ptr + RANK * shard, offsets)
+    gathered = iris_lamport_twoshot_ag_wait(
+        region_sym_ptr,
+        stage,
+        offsets,
+        valid,
+        RANK,
+        WORLD_SIZE,
+        MAX_SHARD_ELEMENTS,
+        layout,
+    )
+    for delta in gl.static_range(1, WORLD_SIZE):
+        owner = (RANK + delta) % WORLD_SIZE
+        if MHC_POST:
+            _iris_lamport_twoshot_mhc_post_store(
+                gathered[delta - 1],
+                operands[delta],
+                owner * shard + first,
+                tile_offsets,
+                output_ptr,
+                HIDDEN,
+            )
+        else:
+            gl.amd.cdna4.buffer_store(
+                gathered[delta - 1], output_ptr + owner * shard, offsets
+            )
+    iris_lamport_twoshot_clear(
+        region_sym_ptr, stage, offsets, RANK, WORLD_SIZE, MAX_SHARD_ELEMENTS
+    )
+    gl.barrier()
+    gl.store(epochs + gl.program_id(0), ((stage + 1) % NUM_STAGES).to(gl.int32))
+
+
+class ProducerLamportTwoShot:
+    """Own a CDNA4 BF16 Lamport two-shot over producer-direct payloads.
+
+    The region and stage counters follow ProducerAllReduce's two-shot:
+    [stage][reduce-scatter, all-gather][source rank][shard] mailboxes and one
+    counter per program. Program t serves tile t of every shard, so a payload
+    must split into whole TILE-element tiles per rank.
+    """
+
+    TILE = 128
+    NUM_STAGES = 3
+
+    @staticmethod
+    def capacity(max_numel: int, world_size: int) -> int:
+        """Return the largest payload the two-shot serves within ``max_numel``.
+
+        Args:
+            max_numel: Requested capacity in elements.
+            world_size: Ranks in the group.
+
+        Returns:
+            ``max_numel`` rounded down to whole TILE-element tiles per rank,
+            a multiple of ``world_size * TILE``; 0 if no tile fits.
+        """
+        alignment = world_size * ProducerLamportTwoShot.TILE
+        return max_numel // alignment * alignment
+
+    @staticmethod
+    def heap_bytes(max_numel: int, world_size: int) -> int:
+        """Return the symmetric heap bytes that the two-shot allocates.
+
+        Args:
+            max_numel: Requested capacity in elements (see capacity).
+            world_size: Ranks in the group.
+
+        Returns:
+            The allocation size, in bytes, of the BF16 mailboxes
+            [NUM_STAGES, 2, world_size, capacity / world_size].
+        """
+        capacity = ProducerLamportTwoShot.capacity(max_numel, world_size)
+        return allocation_bytes(
+            (ProducerLamportTwoShot.NUM_STAGES, 2, world_size, capacity // world_size),
+            torch.bfloat16,
+        )
+
+    def __init__(self, peers: IrisGroup, max_numel: int):
+        """Allocate the mailboxes and stage counters for payloads up to ``max_numel``.
+
+        Allocates the BF16 mailboxes [NUM_STAGES, 2, world_size, capacity /
+        world_size] in the symmetric heap (heap_bytes) and one local int32
+        stage counter per program. Both persist for the state's lifetime.
+
+        Args:
+            peers: The prepared Iris group, CDNA4 with 4 or 8 ranks.
+            max_numel: Largest payload in elements, rounded down to whole
+                TILE-element tiles per rank (capacity). The capacity must hold
+                one tile per rank and stay below 2**31 elements.
+
+        Raises:
+            RuntimeError: Off CDNA4 or outside 4 and 8 ranks.
+            ValueError: For a capacity outside that range.
+        """
+        if not current_platform().is_cdna4 or peers.world_size not in (4, 8):
+            raise RuntimeError(
+                "The Lamport two-shot requires CDNA4 and a group of 4 or 8 ranks"
+            )
+        capacity = self.capacity(max_numel, peers.world_size)
+        # The kernel's payload offsets are int32: total_elements < 2**31.
+        if not 0 < capacity < 2**31:
+            raise ValueError(
+                f"Lamport two-shot capacity {capacity} must hold one tile per rank "
+                "and stay below 2**31 elements"
+            )
+        self._arch = iris_arch_policy()
+        self.peers = peers
+        self.world_size = peers.world_size
+        self.max_numel = capacity
+        shard = self.max_numel // self.world_size
+        self.region = peers.ctx.empty(
+            (self.NUM_STAGES, 2, self.world_size, shard), dtype=torch.bfloat16
+        )
+        self.region.view(torch.int32).fill_(-2147483648)
+        self.epochs = torch.zeros(
+            shard // self.TILE, dtype=torch.int32, device=peers.device
+        )
+        offset = self.region.data_ptr() - peers.addresses[peers.rank]
+        self.peer_addresses = tuple(base + offset for base in peers.addresses)
+
+    def can_run(self, numel: int) -> bool:
+        """Whether ``numel`` splits into whole tiles within the capacity.
+
+        Depends on the payload size alone, so every rank picks the same protocol.
+        """
+        return (
+            0 < numel <= self.max_numel and numel % (self.world_size * self.TILE) == 0
+        )
+
+    def run(
+        self,
+        input: torch.Tensor,
+        output: torch.Tensor,
+        numel: int,
+        addend: torch.Tensor | None,
+        mhc: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    ) -> None:
+        """Reduce ``numel`` elements of ``input`` (plus ``addend``) into ``output``.
+
+        Collective: every rank calls it with the same ``numel`` and operand
+        shapes.
+
+        Args:
+            input: Contiguous BF16 partial of at least ``numel`` elements, in
+                ordinary or producer-direct memory; read locally.
+            output: Contiguous BF16 result: ``numel`` elements of the sum, or
+                with ``mhc`` the new residual streams [T, 4, H].
+            numel: Payload elements, T x H with ``mhc``. Must satisfy can_run:
+                whole TILE-element tiles per rank within the capacity.
+            addend: Optional contiguous BF16 second term with ``input``'s
+                layout; the partial is input + addend, rounded as a BF16 add.
+            mhc: Optional (residual, post, comb): contiguous BF16 residual
+                [T, 4, H] with H a multiple of TILE, FP32 post [T, 4] and FP32
+                comb [T, 4 input, 4 output]. ``output`` then receives the hc=4
+                mHC post of the sum (gluon_mhc_post_gfx950's arithmetic)
+                instead of the sum.
+
+        Raises:
+            ValueError: When can_run refuses ``numel``.
+        """
+        if not self.can_run(numel):
+            raise ValueError(
+                f"Lamport two-shot cannot reduce {numel} elements: it takes whole "
+                f"{self.TILE}-element tiles per rank up to {self.max_numel}"
+            )
+        grid = (numel // (self.world_size * self.TILE),)
+        common = dict(
+            RANK=self.peers.rank,
+            WORLD_SIZE=self.world_size,
+            total_elements=numel,
+            MAX_SHARD_ELEMENTS=self.max_numel // self.world_size,
+            NUM_STAGES=self.NUM_STAGES,
+            PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
+            num_warps=1,
+        )
+        regions = self.peer_addresses[: self.world_size]
+        if addend is None and mhc is None:
+            iris_lamport_twoshot_bf16_allreduce[grid](
+                input, self.region, output, self.epochs, regions, **common
+            )
+            return
+        residual, post, comb = mhc if mhc is not None else (output, output, output)
+        iris_lamport_twoshot_bf16_allreduce_fused[grid](
+            input,
+            input if addend is None else addend,
+            self.region,
+            output,
+            residual,
+            post,
+            comb,
+            self.epochs,
+            regions,
+            HAS_ADDEND=addend is not None,
+            MHC_POST=mhc is not None,
+            HIDDEN=residual.shape[-1] if mhc is not None else self.TILE,
+            **common,
+        )
+
+
 @gluon.jit(do_not_specialize=["numel"])
 def iris_push_twoshot_allreduce(
     input_ptr,
@@ -2946,12 +3430,20 @@ def iris_pull_twoshot_allreduce(
     for tile in range(block, gl.cdiv(part, BLOCK), gl.num_programs(0)):
         index = tile * BLOCK + offsets
         mask = index < part
+        # Issue every peer load before the first store: the stores may alias the
+        # loads, so a load-store pair per peer would serialize the remote reads.
+        loaded = ()
+        for step in gl.static_range(WORLD_SIZE):
+            loaded += (
+                gl.amd.cdna4.buffer_load(
+                    scratch[(RANK + step) % WORLD_SIZE], index, mask, 0, cache=".cg"
+                ),
+            )
         for step in gl.static_range(WORLD_SIZE):
             peer = (RANK + step) % WORLD_SIZE
-            values = gl.amd.cdna4.buffer_load(
-                scratch[(RANK + step) % WORLD_SIZE], index, mask, 0, cache=".cg"
+            gl.amd.cdna4.buffer_store(
+                loaded[step], output_ptr, peer * part + index, mask
             )
-            gl.amd.cdna4.buffer_store(values, output_ptr, peer * part + index, mask)
     # Phase two proves every peer consumed the old input. The next scratch
     # writer must enter an all-peer rendezvous after these gathers complete.
     gl.store(epochs + block, epoch)

@@ -192,8 +192,8 @@ def compute_host_group_packing(
 def host_block_capacity(storage: HostCacheStorage, shard_counts: Sequence[int]) -> int:
     """The Host pool's blocks in its densest group, as the scheduler counts
     them: its parents times the largest packing times owners
-    (``SchedulerConfig::HostBlockCapacity``). The Host credits of L3, the Disk
-    tier and peer Host landings are shares of it, counted in blocks of any
+    (``SchedulerConfig::HostBlockCapacity``). The Host credits of L3 and the Disk
+    tier are shares of it, counted in blocks of any
     group: a hybrid model's read holds every KV page under the State
     checkpoint it reaches.
 

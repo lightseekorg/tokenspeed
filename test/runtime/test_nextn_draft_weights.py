@@ -51,7 +51,7 @@ def make_draft(monkeypatch):
     monkeypatch.setitem(global_server_args_dict, "tp_batch_invariant", "none")
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
 
-    def make(kind: str, quant_config=None):
+    def make(kind: str, quant_config=None, mapping=None):
         shape = dict(
             vocab_size=512,
             hidden_size=HIDDEN,
@@ -90,8 +90,10 @@ def make_draft(monkeypatch):
         config.scoring_func = "sigmoid"
         config.rope_scaling = None
         config.moe_layer_freq = 1
+        if mapping is None:
+            mapping = Mapping(rank=0, world_size=1)
         with torch.device("cuda"):
-            return cls(config, Mapping(rank=0, world_size=1), quant_config)
+            return cls(config, mapping, quant_config)
 
     return make
 
@@ -226,6 +228,80 @@ def test_glm_loads_quark_block_fp8_attention(make_draft, kind, layer):
     )
     assert torch.equal(attn.o_proj.weight.view(torch.uint8), codes.view(torch.uint8))
     assert torch.equal(attn.o_proj.weight_scale_inv, block_scales)
+
+
+def _eager_eh_proj(draft, table, ids, positions, hidden, weight):
+    """The statements the row-parallel projection replaces: the lookup, the
+    position-0 mask, both norms, their concatenation and the whole weight."""
+    model = draft.model
+    embeds = table[ids]
+    if positions is not None:
+        embeds = torch.where(positions.unsqueeze(-1) == 0, 0, embeds)
+    fused = torch.cat((model.enorm(embeds), model.hnorm(hidden)), dim=-1)
+    return fused @ weight.T
+
+
+@pytest.mark.parametrize("kind", ["deepseek_v3", "glm_moe_dsa"])
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_eh_proj_shards_its_input_columns_over_attention_tp(make_draft, kind, tp_size):
+    """Each attention-TP rank loads its slice of eh_proj's input columns and
+    builds only that window of the input; the ranks' partial products sum
+    (the all-reduce) to the replicated projection."""
+    from tokenspeed.runtime.distributed import Mapping
+
+    table, eh_proj = _weight(512, HIDDEN, seed=9), _weight(HIDDEN, 2 * HIDDEN, seed=10)
+    hidden = _weight(6, HIDDEN, seed=11)
+    ids = torch.tensor([3, 0, 511, 260, 77, 128], device="cuda")
+    # GLM zeroes the embedding at position 0; DeepSeek feeds it as is.
+    positions = (
+        torch.tensor([0, 5, 1, 0, 9, 2], device="cuda")
+        if kind == "glm_moe_dsa"
+        else None
+    )
+    width = 2 * HIDDEN // tp_size
+    total = None
+    for rank in range(tp_size):
+        draft = make_draft(
+            kind, mapping=Mapping(rank=rank, world_size=tp_size, attn_tp_size=tp_size)
+        )
+        draft.load_weights([(f"{PREFIX}.eh_proj.weight", eh_proj)])
+        shard = eh_proj[:, rank * width : (rank + 1) * width]
+        assert torch.equal(draft.model.eh_proj.weight, shard)
+        draft.model.embed_tokens.alias_weight(table)
+        window = draft.model.eh_proj_input(ids, positions, hidden)
+        partial = window @ draft.model.eh_proj.weight.T
+        total = partial if total is None else total + partial
+    expected = _eager_eh_proj(draft, table, ids, positions, hidden, eh_proj)
+    torch.testing.assert_close(total, expected, atol=1e-4, rtol=1e-5)
+
+
+@pytest.mark.parametrize("kind", ["deepseek_v3", "glm_moe_dsa"])
+def test_draft_embeds_through_the_whole_target_table(make_draft, kind):
+    """Under attention TP the draft aliases the target's whole embedding
+    table and looks every token up in it, without a collective."""
+    from tokenspeed.runtime.distributed import Mapping
+
+    draft = make_draft(kind, mapping=Mapping(rank=2, world_size=4, attn_tp_size=4))
+    table = _weight(512, HIDDEN, seed=12)
+    head = draft.lm_head.weight.detach().clone()
+    draft.set_embed_and_head(table, head)
+    ids = torch.tensor([0, 130, 300, 511], device="cuda")
+    assert draft.model.embed_tokens.weight is table
+    assert torch.equal(draft.model.embed_tokens(ids), table[ids])
+
+
+@pytest.mark.parametrize("kind", ["deepseek_v3", "glm_moe_dsa"])
+def test_draft_refuses_a_vocab_sharded_target_table(make_draft, kind):
+    """The draft's whole-vocab lookup would read another token's row from one
+    rank's vocab shard, so sharing a sharded target table fails at startup."""
+    from tokenspeed.runtime.distributed import Mapping
+
+    draft = make_draft(kind, mapping=Mapping(rank=2, world_size=4, attn_tp_size=4))
+    shard = _weight(512 // 4, HIDDEN, seed=13)
+    head = draft.lm_head.weight.detach().clone()
+    with pytest.raises(ValueError, match="other tokens' rows"):
+        draft.set_embed_and_head(shard, head)
+    assert draft.model.embed_tokens.weight is not shard
 
 
 if __name__ == "__main__":

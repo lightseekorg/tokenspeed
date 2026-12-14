@@ -65,6 +65,7 @@ def _scheduler(
         prefix_cache_evict_policy=eviction_policy,
         prefix_cache_gds_prefill_cost=prefill_cost,
         prefix_cache_gds_disk_block_costs=(),
+        evict_host_tail_checkpoints_first=False,
         num_device_pages=64,
         max_scheduled_tokens=token_budget,
         max_batch_size=1,
@@ -152,17 +153,16 @@ def test_chunks_follow_the_budget_alone(
 
 
 @pytest.mark.parametrize("disable_prefix_cache", [False, True])
-def test_state_rows_rotate_between_chunks_and_into_the_first_decode(
+def test_state_rows_evolve_in_place_across_chunks_and_rotate_into_the_first_decode(
     disable_prefix_cache: bool,
 ) -> None:
-    """A state group's row is two slots: the first chunk reads the zero state
-    from a fresh zeroed block in slot 0 (zeroed by the plan like any fresh
-    page) and writes slot 1; each later chunk reads the previous live block,
-    rotated into slot 0, and writes a fresh slot 1. With the prefix cache on,
-    the prompt-end block is published, so the first decode reads it from slot
-    0 and writes a fresh live block; without it nothing is published and
-    decode evolves the live block in place from the first step. Every later
-    decode evolves the live block in place with slot 0 null."""
+    """A state group's row is two slots: a cold-start first chunk leaves slot 0
+    null (zero state) and writes slot 1; each non-publishing later chunk
+    evolves slot 1 in place with slot 0 null. With the prefix cache on, the
+    prompt-end block is published, so the first decode reads it from slot 0
+    and writes a fresh live block; without it nothing is published and decode
+    evolves the live block in place from the first step. Every later decode
+    evolves the live block in place with slot 0 null."""
     scheduler = _scheduler(
         eviction_policy="lru",
         prefill_cost=None,
@@ -182,7 +182,9 @@ def test_state_rows_rotate_between_chunks_and_into_the_first_decode(
         (batch,) = [op for op in plan.forward if op.request_ids]
         rows.append(_state_row(batch))
         if computed == 300:
-            assert all(block in plan.pages_to_zero["state"] for block in rows[0])
+            assert plan.pages_to_zero["state"] == [rows[0][1]]
+        else:
+            assert plan.pages_to_zero["state"] == []
         result = ts.ForwardEvent.ExtendResult()
         result.request_id = "r"
         result.tokens = [900] if computed == 700 else []
@@ -190,9 +192,9 @@ def test_state_rows_rotate_between_chunks_and_into_the_first_decode(
         event.add_event(result)
         scheduler.advance(event)
     first, second, third = rows
-    assert first[0] > 0 and first[1] > 0 and first[0] != first[1]
-    assert second[0] == first[1] and second[1] > 0 and second[1] != second[0]
-    assert third[0] == second[1] and third[1] > 0 and third[1] != third[0]
+    assert first[0] == 0 and first[1] > 0
+    assert second == [0, first[1]]
+    assert third == [0, first[1]]
 
     plan = scheduler.next_execution_plan()
     (decode,) = [op for op in plan.forward if op.request_ids]
@@ -235,4 +237,4 @@ def test_gds_cost_sequence_reaches_a_real_hybrid_scheduler(prefill_cost):
     assert list(batch.input_lengths) == [129]
     assert list(batch.extend_prefix_lens) == [0]
     state = _state_row(batch)
-    assert state[0] > 0 and state[1] > 0 and state[0] != state[1]
+    assert state[0] == 0 and state[1] > 0

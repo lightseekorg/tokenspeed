@@ -159,22 +159,27 @@ struct SparseSuffix {
 };
 
 // A State group's table is two slots with fixed roles: slot 0 the checkpoint
-// the next forward reads, slot 1 the block it writes. A prefill chunk reads
-// slot 0 and writes slot 1; a decode step reads slot 0 when it holds a block
-// and slot 1 otherwise, and writes slot 1. A request holds at most these two
-// blocks: a prompt that starts from the zero state gets a fresh zeroed block
-// as slot 0, so the rotation at its next step swaps the released input for
-// the fresh live slot instead of growing the request's holding -- what keeps
-// a pool sized at two blocks per live request from wedging at the first
-// decode. Each admission names the step the table takes.
+// the next forward reads (null when starting from the zero state or evolving
+// slot 1 in place), slot 1 the live block it writes. A forward reads slot 0
+// when it holds a block and slot 1 otherwise (or the zero state when the
+// request has no history), and always writes slot 1. Steady-state execution
+// (cold-start prefill, non-publishing intermediate prefill chunks, and
+// decode) holds only one block (slot 1); slot 0 is populated transiently when
+// resuming a prefix hit or rotating to publish a checkpoint, and a rotation
+// degrades to kRelease (skipping State publication) when the pool has no
+// spare block. Each admission names the step the table takes.
 struct StateStep {
     enum class Kind {
-        // A prefill chunk, or the fused role's first decode: slot 0 is
-        // released (the index keeps it when published), slot 1 moves to slot
-        // 0, a fresh block becomes slot 1. On an empty table slot 0 is the
-        // claimed checkpoint or a fresh zeroed block and slot 1 is fresh.
+        // A first local/peer prefill chunk, a chunk end publishing a State
+        // checkpoint, or the fused role's first decode publishing its prompt
+        // end: slot 0 is released (the index keeps it when published), slot 1
+        // moves to slot 0, and a fresh block becomes slot 1. On an empty table
+        // slot 0 is the claimed/loaded checkpoint or null (cold start from the
+        // zero state) and slot 1 is fresh.
         kRotate,
-        // A later decode step: slot 0 is released; slot 1 is written in place.
+        // A non-publishing intermediate prefill chunk, a later decode step, or
+        // a step whose optional State publication was skipped for capacity:
+        // slot 0 is released and slot 1 is written in place.
         kRelease,
         // Nothing moves: the D role's first decode reads what landed or was
         // claimed; a restore rebuilt the shape already.
@@ -186,10 +191,11 @@ struct StateStep {
         kLand,
     };
     Kind kind{Kind::kKeep};
-    // A rotating prefill chunk that also writes the state at a page boundary
-    // inside it (SchedulerConfig::state_checkpoint_in_forward): one more
-    // fresh block, held outside the two-slot table until the request's next
-    // publication point publishes it (AdmissionResult::state_checkpoint_blocks).
+    // A prefill chunk (kRotate or kRelease) that also writes the state at a
+    // page boundary inside it (SchedulerConfig::state_checkpoint_in_forward):
+    // one more fresh block, held outside the two-slot table until the
+    // request's next publication point publishes it
+    // (AdmissionResult::state_checkpoint_blocks).
     bool checkpoint{false};
 
     bool operator==(const StateStep&) const noexcept = default;

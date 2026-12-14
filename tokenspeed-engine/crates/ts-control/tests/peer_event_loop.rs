@@ -44,9 +44,9 @@ use ts_control::{
         LoopError, Ranks, Subsystems,
     },
     ingress::{Admission, IngressLimits, LogprobServability},
-    output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput},
+    output::{ForwardResult, OutputProcessor, RequestLogConfig, Role, StreamedOutput},
     peer::{
-        geometry::{DeviceField, RankGeometry},
+        geometry::{DeviceField, HostGroup, HostPool, RankGeometry},
         landing::Timeouts,
         push::{PagePusher, PushItem},
         read::Arena,
@@ -55,7 +55,7 @@ use ts_control::{
     },
 };
 use ts_pd::{BootstrapInfo, LandedItems, PdError, PdEvent, TransferPeer};
-use ts_scheduler::{CacheEvent, ExecutionPlan, Scheduler};
+use ts_scheduler::{CacheEvent, CacheEventKind, CacheOpKind, ExecutionPlan, Scheduler};
 use ts_wire::{
     control::{
         FlushCacheReqInput, IsSchedulerPausedReqInput, ProfileReq, ReleaseMemoryOccupationReqInput,
@@ -106,13 +106,13 @@ fn configured_peer_scheduler(
              cfg.role = ts.SchedulerConfig.Role.{role}\n\
              cfg.prefix_granularity = {PAGE}; cfg.max_scheduled_tokens = 256\n\
              cfg.max_batch_size = 8; cfg.max_resident_requests = 8\n\
-             cfg.num_device_pages = {PAGES}; cfg.num_snapshot_pages = 1; cfg.disable_l2_cache = True\n\
+             cfg.num_device_pages = {PAGES}; cfg.num_snapshot_pages = 1; cfg.disable_l2_cache = False; cfg.num_host_pages = {PAGES}; cfg.host_group_packing = [1]; cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
              cfg.cache_groups = [ts.CacheGroupConfig(group_id='full_attention', block_granularity={PAGE}, \
                total_pages={PAGES}, attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\n\
              cfg.peer_config = ts.PeerConfig(name='{name}', incarnation={incarnation}, max_leases=16, \
                soft_pin_us={soft_pin_us}, hard_pin_us=5_000_000, lookup_timeout_us=2_000_000, \
-               min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Device, \
-               max_host_landing_blocks=0, host_ready_timeout_us=0, versioned_shards=True)\n\
+               min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Host, \
+               max_host_landing_bytes=64 * {PAGE_BYTES}, host_block_bytes=[{PAGE_BYTES}], host_rank_count=1, host_ready_timeout_us=1_000_000, versioned_shards=True)\n\
              result = ts.Scheduler(cfg)\n"
         );
         let g = PyDict::new(py);
@@ -126,7 +126,7 @@ struct NoPushes;
 impl PagePusher for NoPushes {
     fn push(
         &self,
-        _: (u64, u64),
+        _: (u64, u64, u64),
         _: &str,
         _: &str,
         _: Duration,
@@ -146,7 +146,15 @@ fn rank_geometry(base: u64) -> RankGeometry {
             page_stride: PAGE_BYTES,
             bytes: PAGE_BYTES,
         }],
-        host: None,
+        host: Some(HostPool {
+            address: base + PAGES as u64 * PAGE_BYTES,
+            groups: vec![HostGroup {
+                parent_bytes: PAGE_BYTES,
+                packing: 1,
+                block_bytes: PAGE_BYTES,
+                field_offsets: vec![("layer.0.kv".into(), 0)],
+            }],
+        }),
         push: None,
     }
 }
@@ -227,7 +235,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
 #[derive(Default)]
 struct FrontendState {
     inbox: StdMutex<VecDeque<EngineRequest>>,
-    finished: StdMutex<HashMap<String, &'static str>>,
+    finished: StdMutex<HashMap<String, StreamedOutput>>,
     replies: StdMutex<Vec<ControlOutput>>,
 }
 impl FrontendState {
@@ -237,8 +245,8 @@ impl FrontendState {
     fn wait_finished(&self, rid: &str) -> &'static str {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(5) {
-            if let Some(&reason) = self.finished.lock().unwrap().get(rid) {
-                return reason;
+            if let Some(output) = self.finished.lock().unwrap().get(rid) {
+                return output.finish_reason.unwrap();
             }
             thread::sleep(Duration::from_millis(2));
         }
@@ -278,8 +286,8 @@ impl Frontend for ChannelFrontend {
     fn send(&mut self, outputs: Vec<StreamedOutput>, _: Load) {
         let mut fin = self.state.finished.lock().unwrap();
         for o in outputs {
-            if let Some(reason) = o.finish_reason {
-                fin.insert(o.rid, reason);
+            if o.finish_reason.is_some() {
+                fin.insert(o.rid.clone(), o);
             }
         }
     }
@@ -384,6 +392,7 @@ struct DeviceHooks {
 }
 struct HookedDevice {
     gen: HashMap<String, i32>,
+    acks: Vec<CacheEvent>,
     hooks: Arc<DeviceHooks>,
 }
 impl DataPlane for HookedDevice {
@@ -404,6 +413,17 @@ impl DataPlane for HookedDevice {
                 fence.ready();
             }
         }
+        self.acks
+            .extend(plan.cache_ops().into_iter().map(|op| CacheEvent {
+                kind: match op.kind {
+                    CacheOpKind::WriteBack => CacheEventKind::WriteBackDone,
+                    CacheOpKind::LoadBack => CacheEventKind::LoadBackDone,
+                    CacheOpKind::SnapshotStore => CacheEventKind::SnapshotDone,
+                    CacheOpKind::SnapshotRestore => CacheEventKind::RestoreDone,
+                    _ => unreachable!(),
+                },
+                op_id: op.op_id,
+            }));
         let Some(b) = d.forward else {
             return Ok(None);
         };
@@ -421,7 +441,7 @@ impl DataPlane for HookedDevice {
         Ok(p)
     }
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
-        Ok(Vec::new())
+        Ok(std::mem::take(&mut self.acks))
     }
     fn replay_retirement_enabled(&self) -> bool {
         false
@@ -570,9 +590,9 @@ fn spawn_rank(
                 Role::Plain
             },
             false,
-            FinishLog {
-                enabled: false,
-                request_stats: false,
+            RequestLogConfig {
+                is_reporting_rank: false,
+                include_finish_stats: false,
             },
             false,
             None,
@@ -589,6 +609,7 @@ fn spawn_rank(
             sched,
             HookedDevice {
                 gen: HashMap::new(),
+                acks: Vec::new(),
                 hooks,
             },
             fe.map(|state| ChannelFrontend { state }),
@@ -638,9 +659,9 @@ fn test_layout(base: u64, session: &str) -> Arc<Replica> {
             session: session.into(),
             ..rank_geometry(base)
         },
-        bounds: vec![1],
+        bounds: vec![PAGES as i64],
         disk_bounds: vec![],
-        regions: vec![(base, PAGES as u64 * PAGE_BYTES)],
+        regions: vec![(base, 2 * PAGES as u64 * PAGE_BYTES)],
     };
     let layout = Replica::register(
         [9; 32],
@@ -894,11 +915,14 @@ fn blocked_peer_read_case(remappable: bool) {
     assert!(
         matches!(&reader_fe.wait_replies(1)[0], ControlOutput::FlushCache(reply) if !reply.success)
     );
-    assert!(reader.lock().active_lcm_blocks() > 0);
+    assert_eq!(reader.lock().active_lcm_blocks(), 0);
+    assert!(reader.lock().peer_stats().landing_requests > 0);
     resume.send(()).unwrap();
 
     let until = Instant::now() + Duration::from_secs(5);
-    while reader.lock().active_lcm_blocks() != 0 || holder.lock().peer_stats().pinned_blocks != 0 {
+    while reader.lock().peer_stats().landing_requests != 0
+        || holder.lock().peer_stats().pinned_blocks != 0
+    {
         assert!(
             Instant::now() < until,
             "reader or holder did not retire the read"
@@ -1137,6 +1161,7 @@ fn peer_registration_case(registration_fails: bool) {
             id: 7,
             end: PAGE,
             manifest: [0; 32],
+            submit_ms: Offer::window_ms(0),
         };
         probe
             .versioned(&rank.endpoint, &Message::Pin(key.clone(), offer.clone()))
@@ -1377,7 +1402,7 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         );
     };
     let mut flush_count = 0;
-    let mut read = |holder: &MemoryRank, rid| {
+    let mut read = |endpoint: &str, rid, expected_hits: usize| {
         reader.frontend.push(EngineRequest::Control(Box::new(
             ControlRequest::FlushCache(FlushCacheReqInput {
                 rid: None,
@@ -1394,10 +1419,21 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         let EngineRequest::Add(mut request) = add_req(rid, tokens, 1) else {
             unreachable!()
         };
-        request.peer_holder = Some(holder.endpoint.clone());
+        request.peer_holder = Some(endpoint.to_owned());
         request.peer_expected_tokens = Some(prefix.len() as u64);
+        let before = scheduler.lock().peer_stats().landed_tokens;
         reader.frontend.push(EngineRequest::Add(request));
         assert_eq!(reader.frontend.wait_finished(rid), "length");
+        let landed = scheduler.lock().peer_stats().landed_tokens - before;
+        let outputs = reader.frontend.finished.lock().unwrap();
+        let output = &outputs[rid];
+        assert_eq!(landed, expected_hits as u64, "{rid}");
+        assert_eq!(output.cached_tokens, landed as i64, "{rid}");
+        assert_eq!(output.output_ids.len(), 1, "{rid}");
+        eprintln!(
+            "{rid}: peer={landed} cached={} output={:?}",
+            output.cached_tokens, output.output_ids
+        );
         reads.try_iter().collect::<Vec<_>>()
     };
     let check_bytes = |reports: Vec<(String, Vec<u8>)>, session, value| {
@@ -1409,22 +1445,49 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         }
     };
 
+    assert!(read(&holder_a.endpoint, "cold", 0).is_empty());
     seed(&holder_a, "seed-a");
-    check_bytes(read(&holder_a, "read-a"), "reused", 11);
+    check_bytes(
+        read(&holder_a.endpoint, "read-a", prefix.len()),
+        "reused",
+        11,
+    );
     cycle(&holder_a, 0);
     seed(&holder_a, "seed-a-recovered");
-    assert!(read(&holder_a, "stale-layout").is_empty());
-    check_bytes(read(&holder_a, "rediscovered-layout"), "a-new", 22);
+    check_bytes(
+        read(&holder_a.endpoint, "first-after-resume", prefix.len()),
+        "a-new",
+        22,
+    );
+
+    {
+        let outputs = reader.frontend.finished.lock().unwrap();
+        assert_eq!(
+            outputs["first-after-resume"].output_ids,
+            outputs["read-a"].output_ids
+        );
+    }
 
     cycle(&holder_b, 0);
     seed(&holder_b, "seed-b-reused");
     let failed = scheduler.lock().peer_stats().failed_landings;
-    assert!(read(&holder_b, "reused-address").is_empty());
+    assert!(read(&holder_b.endpoint, "reused-address", 0).is_empty());
     assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
     cycle(&holder_b, 3);
     seed(&holder_b, "seed-b-fresh");
-    assert!(read(&holder_b, "stale-b-layout").is_empty());
-    check_bytes(read(&holder_b, "read-b-fresh"), "b-new", 33);
+    check_bytes(
+        read(&holder_b.endpoint, "first-b-fresh", prefix.len()),
+        "b-new",
+        33,
+    );
+    // A listener which never serves discovery must fall back under the lookup budget.
+    let unavailable = PeerListener::bind("127.0.0.1", 0).unwrap();
+    assert!(read(
+        &format!("127.0.0.1:{}", unavailable.port()),
+        "unavailable",
+        0
+    )
+    .is_empty());
     assert!(reader.probe.events().is_empty());
 
     stop.store(true, Ordering::Relaxed);

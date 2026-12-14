@@ -1121,7 +1121,9 @@ TEST(BlockTablePageIdsExport, AStateTableExportsTheBlocksOfEachStep) {
     BlockTable table;
     allocator.ShapeStateTable(table, CacheBlockRef{});
     EXPECT_EQ(allocator.BlockTablePageIds(table), (std::vector<std::int32_t>{0, 0}));
-    ASSERT_TRUE(allocator.AcquireStateInput(pool, table));
+    CacheBlockRef input = pool.AcquireBlock(0);
+    ASSERT_TRUE(static_cast<bool>(input));
+    allocator.InstallStateInput(table, std::move(input));
     ASSERT_TRUE(allocator.AcquireStateLive(pool, table));
     const std::vector<std::int32_t> first = allocator.BlockTablePageIds(table);
     EXPECT_EQ(first, (std::vector<std::int32_t>{allocator.ResolveCacheBlockId(*table.Blocks()[0]),

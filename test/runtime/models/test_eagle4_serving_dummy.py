@@ -59,7 +59,11 @@ from ci_system.ci_register import register_cuda_ci
 from tokenspeed.runtime.entrypoints.wire_driver import WireDriver, generate_request
 from tokenspeed.runtime.utils.network import get_free_port
 
-register_cuda_ci(est_time=180, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=180,
+    suite="runtime-1gpu",
+    exclusive_gpu="starts an engine, which sizes its cache from device free memory",
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 

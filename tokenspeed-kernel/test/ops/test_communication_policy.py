@@ -127,6 +127,11 @@ def test_unicast_comm_factories_gate_on_symm_mem_reachability(
             torch.distributed, "get_process_group_ranks", lambda _g: [0, 2]
         )
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _d: mock.Mock(multi_processor_count=148),
+        )
         monkeypatch.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
         monkeypatch.setattr(comm_cute_dsl, "multimem_available", lambda: False)
 

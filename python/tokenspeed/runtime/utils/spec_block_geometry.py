@@ -20,9 +20,10 @@
 
 """Block geometry shared by the DSpark and DFlash speculative families.
 
-A block drafter's width is fixed by the checkpoint it was trained at. DSpark
+A block drafter's width defaults to the one its checkpoint was trained at. DSpark
 stores the drafted-token count; DFlash/DFlash2 store the verify width, which is
-the drafts plus the anchor row.
+the drafts plus the anchor row. A launch may draft fewer tokens, and a DFlash
+launch also more.
 """
 
 from __future__ import annotations
@@ -63,6 +64,10 @@ _NESTED_CONFIG_KEYS = ("dflash_config", "dspark_config")
 #: Rows the checkpoint's block_size counts beyond the drafted tokens.
 _STEP_OFFSET = {"DSPARK": 0, "DFLASH": 1}
 _SAMPLE_FROM_ANCHOR = {"DSPARK": True, "DFLASH": False}
+#: Whether a launch may draft past the checkpoint's block. A DFlash forward
+#: drafts every row of its block at once, so the block can run wider than it
+#: was trained at.
+_DRAFTS_PAST_BLOCK = {"DSPARK": False, "DFLASH": True}
 
 
 def resolve_block_sample_from_anchor(algorithm: str, *configs: Any) -> bool:
@@ -220,11 +225,13 @@ def validate_block_widths(
         num_steps: The requested ``speculative_num_steps``.
         num_draft_tokens: The requested ``speculative_num_draft_tokens``.
         allow_shorter: Also accept fewer steps than the checkpoint drafts, for
-            drafters that size their block from the launch width.
+            drafters that size their block from the launch width. Families
+            that ``_DRAFTS_PAST_BLOCK`` marks True then accept more steps too.
 
     Raises:
         ValueError: The requested widths are not the ones the checkpoint was
-            trained at, or with ``allow_shorter`` draft more than it does.
+            trained at, or with ``allow_shorter`` draft more than it does in a
+            family that cannot.
     """
     expected_steps, expected_draft_tokens = resolve_block_widths(algorithm, block_size)
     if (
@@ -232,12 +239,22 @@ def validate_block_widths(
         and int(num_draft_tokens) == expected_draft_tokens
     ):
         return
+    past_block = _DRAFTS_PAST_BLOCK[algorithm]
     if (
         allow_shorter
-        and 1 <= int(num_steps) < expected_steps
+        and 1 <= int(num_steps)
+        and (past_block or int(num_steps) < expected_steps)
         and int(num_draft_tokens) == int(num_steps) + 1
     ):
         return
+    if allow_shorter and past_block:
+        raise ValueError(
+            f"{algorithm} drafts at least one token, with "
+            "--speculative-num-draft-tokens one more than the steps; got "
+            f"--speculative-num-steps {int(num_steps)} and "
+            f"--speculative-num-draft-tokens {int(num_draft_tokens)}. "
+            f"{BLOCK_SPEC_RULES}"
+        )
     if allow_shorter:
         raise ValueError(
             f"{algorithm} checkpoint block_size={int(block_size)} drafts at most "

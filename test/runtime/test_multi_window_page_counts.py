@@ -131,7 +131,7 @@ class TestMultiWindowPageCountsTest:
     each, so a window of one charges neither).
     """
 
-    def test_decode_extra_residents_each_hold_two_state_slots(self):
+    def test_decode_extra_residents_each_hold_one_state_slot(self):
         specs = (
             CacheGroupSpec(
                 group_id="history",
@@ -164,7 +164,7 @@ class TestMultiWindowPageCountsTest:
             ),
         )
         pages = model.concurrent_group_pages(max_total_tokens=512, max_context_len=4096)
-        assert pages[1] == 10
+        assert pages[1] == 5
 
     def test_each_window_budgets_independently(self):
         pages = _pages(

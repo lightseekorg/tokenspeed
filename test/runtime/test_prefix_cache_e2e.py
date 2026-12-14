@@ -37,7 +37,11 @@ from test.runners import get_dtype_str  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=300, suite="runtime-prefix-cache-e2e")
+register_cuda_ci(
+    est_time=300,
+    suite="runtime-prefix-cache-e2e",
+    exclusive_gpu="starts an engine, which sizes its cache from device free memory",
+)
 
 from tokenspeed.runtime.entrypoints.wire_driver import (  # noqa: E402
     Completion,

@@ -236,7 +236,8 @@ class CopyBoundary:
             restore_sequence=6, committed_tokens=100, computed_tokens=99, prompt_tokens=60,
             l2_rows=0 if self.zero else 2, l2_bytes=0 if self.zero else 128,
             pool_rows=0 if self.zero else 3, pool_bytes=0 if self.zero else 192,
-            slot_state_image_bytes=0 if self.zero else 16)], self.loss)
+            slot_state_image_bytes=0 if self.zero else 16,
+            copy_batch_id=None, h2d_batch_timing=None)], self.loss)
 plane = CopyBoundary()
 "#;
 
@@ -301,6 +302,8 @@ fn actual_host_preserves_ack_and_labels_completed_physical_copy() {
         assert_eq!(event["l2_rows"], if zero { 0 } else { 2 });
         assert_eq!(event["pool_bytes"], if zero { 0 } else { 192 });
         assert_eq!(event["slot_state_image_bytes"], if zero { 0 } else { 16 });
+        assert_eq!(event.get("copy_batch_id"), Some(&Value::Null));
+        assert_eq!(event.get("h2d_batch_timing"), Some(&Value::Null));
         assert_eq!(records.last().unwrap()["evidence_valid"], true);
     }
 }
@@ -337,18 +340,83 @@ fn malformed_or_lost_observation_invalidates_evidence_without_changing_ack() {
     }
 }
 
+fn prefix_payload(py: Python<'_>) -> Bound<'_, PyDict> {
+    py.eval(
+        c"dict(kind='prefix_load', op_id=0, request_id='prefix', admission_id=7,
+               request_pool_index=2, slot_generation=3, op_generation=1,
+               l2_rows=4, l2_bytes=256, pool_rows=0, pool_bytes=0,
+               slot_state_image_bytes=0, copy_batch_id=None, h2d_batch_timing=None)",
+        None,
+        None,
+    )
+    .unwrap()
+    .cast_into()
+    .unwrap()
+}
+
 #[test]
 fn prefix_completion_has_same_context_without_restore_frontier() {
     interpreter();
     Python::attach(|py| {
-        let globals = PyDict::new(py);
-        py.run(c"record = dict(kind='prefix_load', op_id=0, request_id='prefix', admission_id=7, request_pool_index=2, slot_generation=3, op_generation=1, l2_rows=4, l2_bytes=256, pool_rows=0, pool_bytes=0, slot_state_image_bytes=0)", Some(&globals), None).unwrap();
-        let record = completion(&globals.get_item("record").unwrap().unwrap()).unwrap();
+        let record = completion(&prefix_payload(py)).unwrap();
         assert_eq!(record["event"], "prefix_load_completed");
         assert_eq!(record["scope"], "local_physical");
         assert_eq!(record["slot"], 2);
         assert_eq!(record["l2_bytes"], 256);
+        assert_eq!(record.get("copy_batch_id"), Some(&Value::Null));
+        assert_eq!(record.get("h2d_batch_timing"), Some(&Value::Null));
         assert!(record.get("committed_tokens").is_none());
+    });
+}
+
+#[test]
+fn completion_rejects_missing_batch_fields() {
+    interpreter();
+    Python::attach(|py| {
+        for missing in [
+            &["copy_batch_id", "h2d_batch_timing"][..],
+            &["copy_batch_id"],
+            &["h2d_batch_timing"],
+        ] {
+            let payload = prefix_payload(py);
+            for key in missing {
+                payload.del_item(*key).unwrap();
+            }
+            assert!(
+                completion(&payload).is_err(),
+                "accepted missing {missing:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn batch_timing_is_exported_once_without_losing_physical_completions() {
+    interpreter();
+    Python::attach(|py| {
+        let payload = prefix_payload(py);
+        let timing = py
+            .eval(
+                c"dict(batch_id=9, backend='kernel', group_ids=('kv', 'state'),
+                   rows_by_group=(4, 0), bytes=256, elapsed_ms=1.25, status='measured')",
+                None,
+                None,
+            )
+            .unwrap();
+        payload.set_item("copy_batch_id", 9).unwrap();
+        payload.set_item("h2d_batch_timing", &timing).unwrap();
+        let record = completion(&payload).unwrap();
+        assert_eq!(record["event"], "prefix_load_completed");
+        assert_eq!(record["copy_batch_id"], 9);
+        assert_eq!(record["h2d_batch_timing"]["rows_by_group"], json!([4, 0]));
+        assert_eq!(record["h2d_batch_timing"]["elapsed_ms"], 1.25);
+        timing.set_item("batch_id", 8).unwrap();
+        assert!(completion(&payload).is_err());
+        payload.set_item("h2d_batch_timing", py.None()).unwrap();
+        let next = completion(&payload).unwrap();
+        assert_eq!(next["copy_batch_id"], 9);
+        assert_eq!(next["h2d_batch_timing"], Value::Null);
+        assert_eq!(next["l2_bytes"], 256);
     });
 }
 
@@ -539,4 +607,37 @@ fn a_contended_publication_handoff_is_bounded_and_reports_overflow() {
     assert_eq!(records.last().unwrap()["event"], "trace_finished");
     assert_eq!(records.last().unwrap()["lost_observations"], 3);
     assert_eq!(records.last().unwrap()["evidence_valid"], false);
+}
+
+#[test]
+fn host_transfer_completion_keeps_batch_scope_and_rejects_unknown_fields() {
+    interpreter();
+    Python::attach(|py| {
+        let record = PyDict::new(py);
+        record.set_item("kind", "host_transfer").unwrap();
+        record.set_item("phase", "write_back").unwrap();
+        for (key, value) in [
+            ("operation_count", 2_u64),
+            ("elapsed_ns", 1500),
+            ("l2_rows", 3),
+            ("l2_bytes", 5_000_000_000),
+            ("pool_rows", 0),
+            ("pool_bytes", 0),
+        ] {
+            record.set_item(key, value).unwrap();
+        }
+        let result = completion(record.as_any()).unwrap();
+        assert_eq!(result["event"], "host_transfer_completed");
+        assert_eq!(result["scope"], "local_physical_batch");
+        assert_eq!(result["direction"], "d2h");
+        assert_eq!(result["elapsed_ns"], 1500);
+        assert_eq!(result["l2_bytes"], 5_000_000_000_u64);
+        record.set_item("phase", "snapshot_restore").unwrap();
+        assert_eq!(completion(record.as_any()).unwrap()["direction"], "h2d");
+        record.set_item("elapsed_ns", -1).unwrap();
+        assert!(completion(record.as_any()).is_err());
+        record.set_item("elapsed_ns", 1500).unwrap();
+        record.set_item("request_id", "not-one-request").unwrap();
+        assert!(completion(record.as_any()).is_err());
+    });
 }

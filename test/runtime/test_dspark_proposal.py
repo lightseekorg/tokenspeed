@@ -525,10 +525,19 @@ class _RecordingSampler:
     def __init__(self) -> None:
         self.steps: list[tuple[int, torch.Tensor]] = []
 
-    def propose(self, logits: torch.Tensor, *, step: int) -> torch.Tensor:
-        assert logits.is_contiguous()
+    def propose(
+        self,
+        logits: torch.Tensor,
+        *,
+        step: int,
+        bias: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if bias is not None:
+            logits = logits + bias.to(logits.dtype)
         self.steps.append((step, logits.clone()))
-        return torch.argmax(logits, dim=-1).to(torch.int32)
+        result = torch.argmax(logits, dim=-1).to(torch.int32)
+        return result if out is None else out.copy_(result)
 
 
 def test_the_sampled_step_reads_the_hoisted_projection() -> None:

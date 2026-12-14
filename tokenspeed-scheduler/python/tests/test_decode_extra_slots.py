@@ -412,7 +412,7 @@ def test_capacity_model_prices_state_using_resident_requests():
         ),
     ]
     model = ts.CapacityModel(cfg)
-    assert model.concurrent_group_pages(32, 16)[1] == 8
+    assert model.concurrent_group_pages(32, 16)[1] == 4
 
 
 @pytest.mark.parametrize("residents", [-1, 2**31 - 1])

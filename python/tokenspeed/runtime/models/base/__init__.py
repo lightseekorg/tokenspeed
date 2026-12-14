@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM, RoutedExpertShape
 from tokenspeed.runtime.models.base.decoder_layer import (
     BaseDecoderLayer,
     BaseMoEDecoderLayer,
@@ -30,4 +30,5 @@ __all__ = [
     "BaseDecoderLayer",
     "BaseMoEDecoderLayer",
     "BaseTransformerModel",
+    "RoutedExpertShape",
 ]

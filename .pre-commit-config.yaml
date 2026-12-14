@@ -29,6 +29,28 @@ repos:
     hooks:
       - id: clang-format
         files: ^tokenspeed-scheduler/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$
+  - repo: local
+    hooks:
+      # CI checks the same formatting with `cargo fmt --all --check`. Run from
+      # tokenspeed-engine/ so rustup resolves rust-toolchain.toml and rustfmt
+      # resolves rustfmt.toml. When pre-commit provisioned its own rustenv (no
+      # system cargo), keep RUSTUP_HOME inside that env instead of ~/.rustup.
+      - id: rustfmt
+        name: rustfmt
+        language: rust
+        entry: >-
+          bash -c 'set -euo pipefail;
+          [ "$#" -gt 0 ] || exit 0;
+          bin=$(command -v rustfmt) || { echo "rustfmt not found on PATH" >&2; exit 1; };
+          case "$bin" in */rustenv-*/bin/rustfmt)
+            export CARGO_HOME="${bin%/bin/rustfmt}";
+            export RUSTUP_HOME="$CARGO_HOME/rustup";
+            unset RUSTUP_TOOLCHAIN ;;
+          esac;
+          cd tokenspeed-engine && exec rustfmt "${@#tokenspeed-engine/}"' --
+        files: ^tokenspeed-engine/.*\.rs$
+        # rustfmt also formats the modules a file declares.
+        require_serial: true
   - repo: https://github.com/PyCQA/isort
     rev: 8.0.1
     hooks:
@@ -61,3 +83,24 @@ repos:
         language: pygrep
         entry: '^\s*(from|import)\s+tokenspeed(\.|\s|$)'
         files: ^tokenspeed-kernel/test/.*\.py$
+      # Runtime test files share a GPU in CI unless they register exclusive_gpu.
+      - id: runtime-tests-device-memory-exclusive
+        name: runtime tests reading device memory or starting an engine register exclusive_gpu
+        language: pygrep
+        entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_gpu=).*\b(mem_get_info\(|RTRunner\()'
+        args: [--multiline]
+        files: ^test/runtime/.*\.py$
+      # A file that patches wire_driver.subprocess starts no engine through WireDriver.
+      - id: runtime-tests-wire-driver-exclusive
+        name: runtime tests starting a WireDriver engine register exclusive_gpu
+        language: pygrep
+        entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_gpu=)(?!.*\bwire_driver\.subprocess\b).*\bWireDriver\('
+        args: [--multiline]
+        files: ^test/runtime/.*\.py$
+      # Tests that start multi-process groups run one at a time (exclusive_group).
+      - id: runtime-tests-process-groups-exclusive
+        name: runtime tests starting multi-process groups register exclusive_group
+        language: pygrep
+        entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_(gpu|group)=).*\b(init_process_group\(|RankWorkers\(|mp\.spawn\(|multiprocessing\.spawn\(|start_processes\(|torch\.distributed\.run\b|torchrun\b)'
+        args: [--multiline]
+        files: ^test/runtime/.*\.py$

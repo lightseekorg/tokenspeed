@@ -56,6 +56,7 @@ def test_verify_refreshes_complete_accepted_path(device, bs, width):
             max_req_pool_size=bs + 1,
             vocab_size=64,
             device=device,
+            enable_packed_verify=False,
         )
     )
     target = (

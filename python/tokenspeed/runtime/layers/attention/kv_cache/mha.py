@@ -20,8 +20,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import ClassVar
 
+import numpy as np
 import torch
 from tokenspeed_kernel.ops.attention.prologue import (
     FP4BlockScales,
@@ -61,6 +63,26 @@ def _head_rows_are_never_masked(write_mask: torch.Tensor | None) -> None:
 
 
 class MHATokenToKVPool(CachePool):
+    # A reused page keeps its previous owner's bytes past the new owner's
+    # length. Attention masks those keys (P = 0), but 0 x NaN is NaN, so a
+    # page freed by a request that produced NaN would poison its next owner.
+    # Zeroing every newly granted page that is not filled whole keeps those
+    # tails finite.
+    requires_page_zeroing = True
+
+    def zero_new_blocks(self, new_page_ids: Mapping[str, np.ndarray]) -> None:
+        """Zero every arena field of newly granted pages.
+
+        Args:
+            new_page_ids: Cache group id to this rank's local page ids. An
+                empty mapping does nothing.
+
+        The arena is shared by every view over it, so this also clears those
+        pages for a draft view of the same arena.
+        """
+        if new_page_ids:
+            self.arena.zero_blocks(new_page_ids)
+
     def __init__(
         self,
         arena: CacheArena,
@@ -133,22 +155,27 @@ class MHATokenToKVPool(CachePool):
             group_id, kernel_page_size, write_slot_dtype=write_slot_dtype
         )
 
-    def get_kv_size_bytes(self):
-        # Count planned payload, not the atom view's span across neighboring
-        # fields. Aliased layer views still count once by their base address.
-        def planned_size(buffers, plane):
-            sizes = {}
-            for layer, buf in enumerate(buffers):
-                if buf is None:
-                    continue
-                field = self.arena.plan.field(self.layer_fields[(layer, plane)])
-                group = self.arena.plan.group(field.group_id)
-                sizes[buf.data_ptr()] = group.page_count * field.payload_bytes
-            return sum(sizes.values())
+    def _planned_field_bytes(self, buffers, field_name: str) -> int:
+        """Return planned payload bytes across layer-ordered cache buffers.
 
+        ``field_name`` names one field per layer, such as ``k`` or ``v``.
+        Multiply its payload bytes by the group's planned page count. Views
+        sharing a base address count once, and gaps spanned by atom views
+        are excluded.
+        """
+        sizes = {}
+        for layer_id, buf in enumerate(buffers):
+            if buf is None:
+                continue
+            field = self.arena.plan.field(self.layer_fields[(layer_id, field_name)])
+            group = self.arena.plan.group(field.group_id)
+            sizes[buf.data_ptr()] = group.page_count * field.payload_bytes
+        return sum(sizes.values())
+
+    def get_kv_size_bytes(self):
         return (
-            planned_size(self.k_buffer, "k"),
-            planned_size(self.v_buffer, "v"),
+            self._planned_field_bytes(self.k_buffer, "k"),
+            self._planned_field_bytes(self.v_buffer, "v"),
         )
 
     def _layer_row_view(self, buf: torch.Tensor, layer_id: int) -> torch.Tensor:
@@ -446,15 +473,10 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
 
     def get_kv_size_bytes(self):
         k_size, v_size = super().get_kv_size_bytes()
-        for sf in {
-            buffer.data_ptr(): buffer for buffer in self.k_scale_buffer
-        }.values():
-            k_size += sf.numel() * sf.element_size()
-        for sf in {
-            buffer.data_ptr(): buffer for buffer in self.v_scale_buffer
-        }.values():
-            v_size += sf.numel() * sf.element_size()
-        return k_size, v_size
+        return (
+            k_size + self._planned_field_bytes(self.k_scale_buffer, "k_scale"),
+            v_size + self._planned_field_bytes(self.v_scale_buffer, "v_scale"),
+        )
 
 
 class MHATokenToKVPoolFP4(MHATokenToKVPool):

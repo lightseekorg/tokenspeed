@@ -58,19 +58,11 @@ class TestAttentionBackendChoices:
                 return action
         raise AssertionError(f"no action with dest={dest!r}")
 
-    @pytest.mark.parametrize(
-        ("flags", "enabled"),
-        [
-            ([], True),
-            (["--qwen4-exp-flat-kv"], True),
-            (["--no-qwen4-exp-flat-kv"], False),
-            (["--qwen4-exp-flat-kv", "--no-qwen4-exp-flat-kv"], False),
-            (["--no-qwen4-exp-flat-kv", "--qwen4-exp-flat-kv"], True),
-        ],
-    )
-    def test_qwen4_exp_flat_kv_default_and_overrides(self, flags, enabled):
-        args = prepare_server_args(["--model", "x", *flags])
-        assert args.qwen4_exp_flat_kv is enabled
+    @pytest.mark.parametrize("flag", ["--qwen4-exp-flat-kv", "--no-qwen4-exp-flat-kv"])
+    def test_qwen4_exp_flat_kv_cli_flags_are_rejected(self, flag, capsys):
+        with pytest.raises(SystemExit):
+            prepare_server_args(["--model", "x", flag])
+        assert f"unrecognized arguments: {flag}" in capsys.readouterr().err
 
     def test_nvfp4_kv_cache_dtype_selects_packed_fp4(self):
         args = prepare_server_args(["--model", "x", "--kv-cache-dtype", "nvfp4"])

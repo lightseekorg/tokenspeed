@@ -187,6 +187,26 @@ class SparseTopKShare:
 class CachePoolBinding:
     """A node's bound cache pool."""
 
+    def warmup_prefill_kernels(self) -> None:
+        """Compile prefill kernels the startup's dummy extends never reach.
+
+        Runs inside ``kernel_warmup`` after those extends, so it must leave
+        the cache and every request's state unchanged. Default: warm the
+        composed nodes; a leaf has none."""
+        for child in self.child_backends():
+            child.warmup_prefill_kernels()
+
+    def warmup_decode_kernels(self) -> None:
+        """Compile decode kernels only a round with live requests runs.
+
+        Capture and the dummy decodes run padding rows alone, so a node's
+        per-round work on live rows (paging, commits) first runs on a served
+        batch. Runs inside ``kernel_warmup``; it must leave the cache and
+        every request's state unchanged. Default: warm the composed nodes;
+        a leaf has none."""
+        for child in self.child_backends():
+            child.warmup_decode_kernels()
+
     def preallocate_prefill_workspace(self, pool_options: object | None = None) -> int:
         """Allocate recipe-budgeted Prefill storage; options belong to its owner."""
         return sum(
@@ -212,6 +232,12 @@ class CachePoolBinding:
         """The nodes this one composes (graph support, pointer walk, binding); leaves: ()."""
         return ()
 
+    def replay_retirement_enabled(self) -> bool:
+        """Whether the host must order request-exit replay before cache reuse."""
+        return any(
+            backend.replay_retirement_enabled() for backend in self.child_backends()
+        )
+
     def prepare_pending_recurrent_state(
         self, slots: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool
     ) -> None:
@@ -234,11 +260,6 @@ class CachePoolBinding:
         """Replay unique device slots, or all rows when slots is None."""
         for backend in self.child_backends():
             backend.materialize_recurrent_state(slots)
-
-    def discard_recurrent_state(self, slots: torch.Tensor) -> None:
-        """Retire pending replay for unique device slots without writing state."""
-        for backend in self.child_backends():
-            backend.discard_recurrent_state(slots)
 
     def fixed_workspace_bytes(self) -> int:
         """Return recipe-reserved workspace bytes, excluding the shared arena.
@@ -691,6 +712,18 @@ class AttentionBackend(CachePoolBinding, ABC):
     # Metadata (docs/design/unified_path.md)
     # ------------------------------------------------------------------
 
+    def decode_graph_capture_variants(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> tuple[str, ...]:
+        """Declare graph names, excluding query packing."""
+        return (variant,)
+
+    def decode_graph_replay_variant(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> str:
+        """Select a captured graph after refreshing this step's host metadata."""
+        return variant
+
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
         """Allocate the persistent decode buffers, sized by ``max_bs`` (the
         max decode bs, never the capture ladder). Runs unconditionally at
@@ -983,6 +1016,22 @@ class AttentionBackend(CachePoolBinding, ABC):
         Wrappers route by layer and preserve the returned tensor.
         """
         return self.write_locations(layer, forward_mode)
+
+    def offloads_sparse_kv(self, layer: PagedAttention) -> bool:
+        """Whether this layer reads and writes through sparse KV offloading."""
+        del layer
+        return False
+
+    def sparse_kv_read_indices(
+        self, layer: PagedAttention, selection: torch.Tensor
+    ) -> torch.Tensor:
+        """Return prepared hot-buffer read slots for an offloaded layer.
+
+        Non-offloaded layers return ``selection`` unchanged. Offloaded layers
+        require a matching :meth:`prepare_sparse_kv_access` for the current step.
+        """
+        del layer
+        return selection
 
     # ------------------------------------------------------------------
     # PD / speculative side state

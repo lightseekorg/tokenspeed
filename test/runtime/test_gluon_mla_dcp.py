@@ -142,7 +142,7 @@ def _torch_reference(q, source, page_table, endpoints, width):
 def test_gluon_mla_shards_merge_to_full_attention(
     dtype, max_seqlen_k, degree, query_width, causal
 ):
-    from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+    from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         normalize_dcp_partials,
     )
 

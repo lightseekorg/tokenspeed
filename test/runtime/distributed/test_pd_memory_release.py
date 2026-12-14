@@ -39,7 +39,9 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=5, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 
 @pytest.mark.parametrize(
@@ -249,7 +251,7 @@ def _projection_sleep_worker(rank, rendezvous, row_parallel):
         epd_publisher=None,
         starting=False,
         defer_recurrent_state=False,
-        replica_memory_transitions=False,
+        replica_memory_transitions=saver.requires_replica_memory_transitions,
     )
     executor.capture_graphs(entries=None, observer=None)
     torch.testing.assert_close(executor.replay(), expected, rtol=0, atol=0)

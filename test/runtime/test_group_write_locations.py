@@ -341,9 +341,12 @@ class TestHostPageSizeMirror:
         tables = torch.tensor([3, 0, -1], dtype=torch.int32).expand(2, 3, 3).clone()
         stacks.tables.copy_(tables.to(device))
         lengths = torch.tensor([3, 7, 2**31 - 2], dtype=torch.int32, device=device)
-        # Prove the guard detects the old device-scalar fallback.
-        with pytest.raises(AssertionError, match="page-size scalar"):
-            with NoScalarReads():
+        # Only the Torch fallback reads a scalar when the mirror is absent.
+        if device == "cpu":
+            with (
+                pytest.raises(AssertionError, match="page-size scalar"),
+                NoScalarReads(),
+            ):
                 decode_write_locations(
                     stacks.tables,
                     stacks.page_sizes,
@@ -397,6 +400,26 @@ class TestHostPageSizeMirror:
                 1,
                 page_sizes_cpu=mirror,
             )
+
+
+@pytest.mark.parametrize(
+    ("num_pages", "expected"),
+    [(0, [[0, 0, 0], [0, 0, 0]]), (4, [[7, 0, 0], [21, 22, 23]])],
+)
+def test_npu_extend_write_locations_at_page_table_end(num_pages, expected):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU unavailable")
+    device = torch.device("npu:0")
+    tables = torch.full((2, 1, num_pages), 7, dtype=torch.int32, device=device)
+    page_sizes = torch.tensor([1, 3], dtype=torch.int32, device=device)
+    prefix = torch.tensor([3], dtype=torch.int32, device=device)
+    extent = torch.tensor([3], dtype=torch.int32, device=device)
+    out = torch.full((2, 3), -7, dtype=torch.int64, device=device)
+
+    extend_write_locations(tables, page_sizes, prefix, extent, 3, out)
+
+    assert out.tolist() == expected
 
 
 def test_extend_write_locations_matches_cpu_across_page_sizes_and_edge_cases():

@@ -222,8 +222,6 @@ def eagle_harness_sample_children(
     tokens: torch.Tensor,
     scores: torch.Tensor,
     temperatures: torch.Tensor,
-    top_ks: torch.Tensor,
-    top_ps: torch.Tensor,
     q_store: torch.Tensor,
     qid_store: torch.Tensor,
     node_slot: torch.Tensor,
@@ -244,8 +242,6 @@ def eagle_harness_sample_children(
         tokens,
         scores,
         temperatures,
-        top_ks,
-        top_ps,
         q_store,
         qid_store,
         node_slot,
@@ -278,7 +274,10 @@ def eagle_harness_tree_reject_sample(
     last_row: torch.Tensor,
 ) -> None:
     """Accepts each request's draft tree against the target by rejection
-    sampling (sampled trees only)."""
+    sampling (sampled trees only). ``q_rows`` is int64: the CUDA kernel
+    reads it through an int64 pointer."""
+    if q_rows is not None and q_rows.dtype != torch.int64:
+        raise ValueError("eagle_harness_tree_reject_sample: q_rows must be int64")
     return _kernel("eagle_harness_tree_reject_sample")(
         probas,
         tokens,

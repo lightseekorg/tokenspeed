@@ -67,6 +67,7 @@ def test_verify_scores_the_final_tp_token_once(monkeypatch):
             max_req_pool_size=2,
             vocab_size=16,
             device="npu",
+            enable_packed_verify=False,
         )
     )
     backend.prepare_step(
@@ -138,6 +139,7 @@ def test_chain_scores_after_early_rejection():
             max_req_pool_size=1,
             vocab_size=vocab,
             device="npu",
+            enable_packed_verify=False,
         )
     )
     info = SamplingBatchInfo(req_pool_indices=torch.tensor([1], device="npu"))

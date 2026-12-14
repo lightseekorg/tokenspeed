@@ -42,8 +42,9 @@ from cutlass import Uint32
 from cutlass import Uint32 as U32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
-
-from . import gvr_topk_decode_self_sampling as gvr
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+    gvr_topk_decode_self_sampling as gvr,
+)
 
 # ---- near-K complement repair ----
 
@@ -803,7 +804,7 @@ class GvrCodeRadixCounterKernel:
 
     Args:
         register_kernel: The ``GvrTopkRegKernel`` this kernel replaces. It must be FP16 with
-            ``code_radix``, without ``det`` or ``pdl``, with ``parts`` == 1, ``blk`` in
+            ``code_radix``, without ``det``, with ``parts`` == 1, ``blk`` in
             {256, 512, 1024} and 1 <= ``vpt`` <= 8. Its ``blk``, ``vpt``, ``minb``,
             ``varlen``, ``next_n``, ``cr_shift`` and ``stage_output`` are copied.
     """
@@ -811,9 +812,10 @@ class GvrCodeRadixCounterKernel:
     def __init__(self, register_kernel):
         assert register_kernel.dtype == cutlass.Float16
         assert register_kernel.code_radix and (not register_kernel.det)
-        assert not register_kernel.pdl and register_kernel.parts == 1
+        assert register_kernel.parts == 1
         assert register_kernel.blk in (256, 512, 1024)
         assert 1 <= register_kernel.vpt <= 8
+        self.pdl = register_kernel.pdl
         self.dtype = cutlass.Float16
         self.blk = register_kernel.blk
         self.vpt = register_kernel.vpt
@@ -853,6 +855,8 @@ class GvrCodeRadixCounterKernel:
         the envelope length in elements. ``cmp_``, ``qc`` and ``smem_bytes`` are unused and keep
         the ``GvrTopkRegKernel`` launch signature.
         """
+        if cutlass.const_expr(self.pdl):
+            gvr._pdl_wait_and_release()
         block = cutlass.const_expr(self.blk)
         slots = cutlass.const_expr(self.vpt)
         clear_n = cutlass.const_expr(800)
@@ -1095,6 +1099,7 @@ class GvrCodeRadixCounterKernel:
             stream=stream,
             smem=smem,
             min_blocks_per_mp=self.minb,
+            use_pdl=self.pdl,
         )
 
 

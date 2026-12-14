@@ -20,11 +20,11 @@
 
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
 #include <functional>
-#include <tuple>
-#include <unordered_set>
+#include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "cache/coordinator/cache_store.h"
@@ -48,43 +48,31 @@ struct HostKvDuplicateCandidate {
 void VisitHostKvDuplicateCandidates(const CacheStore& store,
                                     const std::function<bool(const HostKvDuplicateCandidate&)>& visit);
 
+// Demand-bounded streaming cursor for Disk-enabled Host block placement:
+// yields dead entries, usable Device State copies, Device-backed Host KV
+// duplicates, then Disk-clean Host copies in identical order to
+// HostCopiesBeforeDirty without materializing the full Host pool.
+class HostCopyCursor {
+public:
+    explicit HostCopyCursor(const CacheStore& store, bool disk_clean_only = false);
+    ~HostCopyCursor();
+    HostCopyCursor(const HostCopyCursor&) = delete;
+    HostCopyCursor& operator=(const HostCopyCursor&) = delete;
+    HostCopyCursor(HostCopyCursor&&) noexcept;
+    HostCopyCursor& operator=(HostCopyCursor&&) noexcept;
+
+    std::optional<HostCopyVictim> Next();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
 // Disk-enabled block placement: dead entries, usable Device copies, then
 // Disk-clean copies, before the ordinary dirty candidate traversal.
 std::vector<HostCopyVictim> HostCopiesBeforeDirty(const CacheStore& store);
 
 // Every removed key, including an implicit State cascade, already has a
 // published Disk copy. No new write or capacity promise makes a copy clean.
-inline std::vector<HostCopyVictim> DiskCleanHostCopies(const CacheStore& store) {
-    std::vector<HostCopyVictim> result;
-    if (!store.DiskPool() || !store.HostPool()) return result;
-    std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> seen;
-    for (const auto& group : store.Groups()) {
-        group.Index().ForEachEntry(*store.HostPool(), [&](const CacheKey& key, const auto& entry) {
-            if (entry.pinned || seen.contains(entry.location) || !group.Index().Contains(*store.DiskPool(), key))
-                return;
-            HostCopyVictim copy{entry.metadata.eviction.last_access_epoch, {{group.Id(), entry.location}}};
-            bool clean = true;
-            if (store.GroupIsState(group.Id())) {
-                store.ForEachBoundaryKey(key, 0, [&](std::size_t g, const CacheKey& sibling) {
-                    if (g == group.Id() || !store.GroupIsState(g)) return;
-                    const auto host = store.Groups()[g].Index().Inspect(*store.HostPool(), sibling);
-                    if (!host || host->pinned) return;
-                    if (!store.Groups()[g].Index().Contains(*store.DiskPool(), sibling)) clean = false;
-                    copy.members.emplace_back(static_cast<std::uint32_t>(g), host->location);
-                    copy.epoch = std::max(copy.epoch, host->metadata.eviction.last_access_epoch);
-                });
-            }
-            if (!clean) return;
-            for (const auto& [g, location] : copy.members) seen.insert(location);
-            result.push_back(std::move(copy));
-        });
-    }
-    std::ranges::sort(result, [](const auto& a, const auto& b) {
-        return std::tuple{a.epoch, a.members.front().first, a.members.front().second.lcm_block_id,
-                          a.members.front().second.slot_index} < std::tuple{b.epoch, b.members.front().first,
-                                                                            b.members.front().second.lcm_block_id,
-                                                                            b.members.front().second.slot_index};
-    });
-    return result;
-}
+std::vector<HostCopyVictim> DiskCleanHostCopies(const CacheStore& store);
 }  // namespace tokenspeed

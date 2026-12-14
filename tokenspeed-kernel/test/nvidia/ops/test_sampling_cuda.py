@@ -39,7 +39,10 @@ pytestmark = pytest.mark.skipif(
 _TOP_K_DISABLED = 1 << 30
 
 
-@pytest.mark.parametrize("rows,vocab", [(4, 8191), (128, 248320), (192, 248320)])
+@pytest.mark.parametrize(
+    "rows,vocab",
+    [(4, 8191), (32, 163840), (4, 4092), (4, 4100), (128, 248320), (192, 248320)],
+)
 @pytest.mark.parametrize("enable_pdl", [False, True])
 def test_uncut_rows_still_renormalize(rows: int, vocab: int, enable_pdl: bool) -> None:
     # This small FP32 mass error must be removed even when no tokens are cut.

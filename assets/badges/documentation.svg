@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="112" height="20" viewBox="0 0 112 20" role="img" aria-label="Documentation">
+  <title>Documentation</title>
+  <defs>
+    <linearGradient id="background" x2="0" y2="100%">
+      <stop offset="0" stop-color="#444d56"/>
+      <stop offset="1" stop-color="#24292e"/>
+    </linearGradient>
+  </defs>
+  <rect width="112" height="20" rx="3" fill="url(#background)"/>
+  <g transform="translate(4 3)" fill="none" stroke="#c9d1d9" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7 3C5.4 2 3.6 1.7 1.5 2v9.5c2.1-.3 3.9 0 5.5 1 1.6-1 3.4-1.3 5.5-1V2C10.4 1.7 8.6 2 7 3Z"/>
+    <path d="M7 3v9.5"/>
+  </g>
+  <g font-family="DejaVu Sans,Verdana,Geneva,sans-serif" font-size="11" text-anchor="start">
+    <text x="23" y="15" textLength="83" lengthAdjust="spacingAndGlyphs" fill="#010101" fill-opacity=".3" aria-hidden="true">Documentation</text>
+    <text x="23" y="14" textLength="83" lengthAdjust="spacingAndGlyphs" fill="#fff">Documentation</text>
+  </g>
+</svg>

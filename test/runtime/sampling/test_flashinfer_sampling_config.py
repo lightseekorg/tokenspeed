@@ -64,6 +64,7 @@ def _config(
         max_req_pool_size=2,
         vocab_size=8,
         device="cpu",
+        enable_packed_verify=False,
     )
 
 

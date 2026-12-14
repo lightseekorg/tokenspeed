@@ -175,8 +175,12 @@ class DSpark(DFlash):
             bias_fn = self._make_step_bias_fn(next_tokens[:, k - 1])
             if sampled:
                 logits = block_logits[k - 1]
-                logits = logits + bias_fn(0, logits.shape[-1]).to(logits.dtype)
-                next_tokens[:, k].copy_(self.draft_sampler.propose(logits, step=k - 1))
+                self.draft_sampler.propose(
+                    logits,
+                    step=k - 1,
+                    bias=bias_fn(0, logits.shape[-1]),
+                    out=next_tokens[:, k],
+                )
             else:
                 self._greedy_argmax_vocab_parallel(
                     draft_hidden[:, k - 1, :],

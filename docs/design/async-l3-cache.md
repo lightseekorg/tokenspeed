@@ -2,18 +2,20 @@
 
 L3 extends the existing Device → Host cache hierarchy with shared Mooncake
 objects. The scheduler prepares Host data before ordinary Device admission.
-All requests still use the same matcher, admission planner, H2D operations and
+All requests still use the same matcher, admission planner, H2D operations, and
 forward path. Selecting `--kvstore-storage-backend mooncake` selects this
 asynchronous implementation; there is no second synchronous scheduling mode.
 
 ## Ownership
 
+The following table assigns each L3 responsibility to its owning component:
+
 | Owner | Responsibilities |
 | --- | --- |
-| C++ scheduler and `StorageTransferManager` | Request preparation, prefix boundaries, pressure admission, soft deadlines, operation IDs, credits, Host references, publication, cancellation and quarantine |
-| `CacheCoordinator` | Group matching, allocation and pinning; ordinary probes see published Device/Host data only |
+| C++ scheduler and `StorageTransferManager` | Request preparation, prefix boundaries, pressure admission, soft deadlines, operation IDs, credits, Host references, publication, cancellation, and quarantine |
+| `CacheCoordinator` | Group matching, allocation, and pinning; ordinary probes see published Device/Host data only |
 | The engine host's L3 executor (`ts-l3`) | Immutable Host jobs, the store client and its registration of the Host buffer, bounded query/read/write queues, completion/pressure facts, and backend health monitoring |
-| The control plane's `l3` module (`ts-control`) | Submission of the plans' storage operations; replica agreement on time, permissions and completion facts; feedback to the existing event-loop head |
+| The control plane's `l3` module (`ts-control`) | Submission of the plans' storage operations; replica agreement on time, permissions, and completion facts; feedback to the existing event-loop head |
 | `cache/l3/factory.py` (startup) | The deployment identity and the executor's `L3Settings` |
 | `HostCacheStorage` | Shared pinned Host allocation and CPU-only block geometry; holds no device buffers or transfer layout |
 | `DeviceHandle` / `HostCacheExecutor` | Ordered D2H/H2D and device completion fences |
@@ -61,8 +63,9 @@ for settings and defaults.
 
 A request waiting for QUERY/GET is in the main FSM's `Prefetching` state,
 not in `Submitted` with a second readiness flag. The Disk tier's prefetch
-(`docs/rfcs/0006-disk-tier.md`) waits in the same state with a lease its own
-transfer manager issues; L3 and the Disk tier never run together. It owns no Device pages or
+(see [RFC 0006: A local SSD tier below the Host cache](../rfcs/0006-disk-tier.md))
+waits in the same state with a lease its own transfer manager issues; L3 and
+the Disk tier never run together. It owns no Device pages or
 request slot and never enters forward candidates, prefill token reservation
 or capacity-retraction demand. A one-shot preparation bit prevents repeated
 storage attempts after a miss, pressure bypass or soft timeout; ordinary
@@ -220,8 +223,10 @@ A complete batch containing only success, duplicate/allocation rejection and
 `ILLEGAL_CLIENT` therefore retires its sources; the rejected write still fails
 and cannot add a publication receipt. Any transfer/RPC/unknown error in the
 same batch keeps whole-batch retirement unknown. This contract applies to the
-default memory-only Host path documented below; it does not establish retirement
-for flexible memory/NoF policies, custom backends or arbitrary SDK revisions.
+default memory-only Host path described in
+[Retirement and maintenance](#retirement-and-maintenance) on this page; it does
+not establish retirement for flexible memory/NoF policies, custom backends or
+arbitrary SDK revisions.
 
 An explicit full-clear first checks that no unrelated resources prevent it.
 Only an accepted clear detaches request storage leases and cancels backups.
@@ -236,7 +241,7 @@ cancellations, so the backups are lost, detached prefetches recompute, and a
 retried flush cancels again. Ordinary keep pauses and frozen storage rounds only
 drop backup candidates; they do not cancel dispatched PUTs.
 
-## Controller queues, monitor and bounds
+## Controller queues, monitor, and bounds
 
 Host allocation uses the ordinary per-node rank share and actual rounded
 pinned sizes for L2, retraction snapshots and slot-state arenas. Ratio-based

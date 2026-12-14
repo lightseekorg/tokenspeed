@@ -181,16 +181,22 @@ def torch_weightless_rmsnorm_gated_sigmoid(
     head_dim: int,
     eps: float,
     enable_pdl: bool,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Weight-free per-head RMSNorm times ``sigmoid(gate)``.
 
-    ``enable_pdl`` is a launch hint and has no effect here.
+    ``enable_pdl`` is a launch hint and has no effect here. ``out``, when
+    given, receives the result (it may alias ``x`` or ``gate``).
     """
     del enable_pdl
     tokens = x.shape[0]
     normalized = _rms_normalize(x.reshape(tokens, num_heads, head_dim), eps)
     gated = normalized * gate.float().reshape(tokens, num_heads, head_dim).sigmoid()
-    return gated.to(x.dtype).view(x.shape)
+    result = gated.to(x.dtype).view(x.shape)
+    if out is None:
+        return result
+    return out.copy_(result)
 
 
 @register_kernel(

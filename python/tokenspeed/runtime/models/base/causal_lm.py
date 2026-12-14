@@ -25,6 +25,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -66,8 +67,11 @@ def _record_loaded_names(load_weights: Callable) -> Callable:
             if depth == 0:
                 rejected = self._weight_update_non_unit_kv_scales
                 complete = self._weight_update_required_names is not None
-                if rejected is not None or complete:
+                normalize = self.canonical_checkpoint_items
+                if rejected is not None or complete or normalize is not None:
                     weights = args[0] if args else kwargs["weights"]
+                    if normalize is not None:
+                        weights = normalize(weights)
                     if complete:
                         weights = self._record_weight_update_sources(weights)
                     if rejected is not None:
@@ -151,6 +155,25 @@ def tied_lm_head_logits_processor(
         attn_tp_size=attn.tp_size,
         dp_lm_head_tp=False,
     )
+
+
+@dataclass(frozen=True)
+class RoutedExpertShape:
+    """The routed-expert shape a model passes to MoELayer, reported before the
+    model is built by its ``get_routed_expert_shape(config)`` classmethod.
+
+    Attributes:
+        num_experts: Routed experts per MoE layer, across all EP ranks.
+        top_k: Routed experts each token is sent to.
+        hidden_size: Width of the routed experts' input and output rows; a
+            latent MoE's routed width, not the model's hidden size.
+        intermediate_size: Each routed expert's intermediate width.
+    """
+
+    num_experts: int
+    top_k: int
+    hidden_size: int
+    intermediate_size: int
 
 
 class BaseCausalLM(nn.Module):
@@ -493,6 +516,12 @@ class BaseCausalLM(nn.Module):
 
     # Weight loading.
 
+    # Models with alternate checkpoint namespaces use the same names for
+    # tensor writes, complete-update accounting and safetensors shape checks.
+    canonical_checkpoint_items: ClassVar[
+        Callable[[Iterable[tuple[str, Any]]], Iterable[tuple[str, Any]]] | None
+    ] = None
+
     def get_stacked_params_mapping(self) -> list[tuple[str, str, int | str]]:
 
         return []
@@ -763,10 +792,8 @@ class BaseCausalLM(nn.Module):
                 f"{type(self).__name__} shares the target embedding and cannot "
                 "keep its own; it is not a pipeline-capable draft."
             )
-        del self.model.embed_tokens.weight
         del self.lm_head.weight
-
-        self.model.embed_tokens.weight = embed
+        self.model.embed_tokens.alias_weight(embed)
         self.lm_head.weight = head
 
         if embed.device.type == "npu":

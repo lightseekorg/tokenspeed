@@ -40,7 +40,7 @@ optional LSE is FP32 in natural-log units. Empty selections produce zero
 output and negative-infinite LSE. Negative slots inside a visible prefix are
 masked. Omitting lengths inspects the full selected-slot width.
 
-The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. It has
+The pinned FlashInfer 0.7.7 provides the Prims-TS sparse MLA wrapper. It has
 priority over TRTLLM for supported FP8 prefill and decode, with or without
 KVP. Explicit solution pins and kernel plans are preserved; use
 `solution="flashinfer_trtllm"` to select TRTLLM. The indexer is unchanged.
@@ -66,6 +66,41 @@ repo root:
 
 ```bash
 python -m pytest tokenspeed-kernel/test/nvidia/ops/test_dsa_flashinfer_prims.py
+```
+
+## FlashInfer batch-invariant sparse MLA decode
+
+`flashinfer_batch_invariant_dsa_decode` (solution `flashinfer_batch_invariant`)
+runs a KVP decode's sparse core through FlashInfer's public batch-invariant
+sparse MLA plan API, `flashinfer.batch_invariant.mla.plan(...).run`, from the
+pinned FlashInfer 0.7.7. It registers on SM107 only, at `SPECIALIZED + 2`, for
+`dsa_decode` calls that return an LSE with at least 96 query heads
+(`num_heads_min`; the DSA backend's probes pass the KVP group's gathered
+heads), 2048-slot lists, page size 64, latent dimension 512 with a 64-channel
+rope tail, and 1–8 query tokens. Query and cache are BF16 or FP8 of one dtype.
+A core-only microbench found it slower than trtllm-gen at fewer heads, without
+an LSE, and on shorter lists, so those decodes keep their selection.
+
+One launch per call writes the BF16 output and the natural-log LSE. It takes
+the query's heads as they are, so a 96-head KVP decode query is not padded to
+128 heads; the padded-query probe (see FlashInfer sparse query head counts)
+names only the trtllm-gen cores. Rows without selected slots get an LSE of
+−inf. A supplied `out` must be BF16 on the query device: the leaf runs the
+plan without FlashInfer's own validation. A row's output does not depend on
+the other rows of the call, but it is not bitwise equal to trtllm-gen's.
+
+The plan API takes no caller-owned buffers. One plan per device, head count,
+query dtype, and rope width allocates each row count's list, length, and LSE
+scratch on that count's first call and keeps them. The leaf builds the plan
+and makes each first call inside `persistent_workspace_region()`, so these
+buffers are released and restored with the runtime's persistent state; it
+then repeats the call and raises if FlashInfer allocated again. A plan or row
+count first met under CUDA graph capture raises: warm every captured row count
+before capture, as the runtime's warmup does.
+
+```bash
+python -m pytest tokenspeed-kernel/test/nvidia/ops/test_dsa_batch_invariant_decode.py \
+    tokenspeed-kernel/test/nvidia/thirdparty/test_flashinfer_batch_invariant_mla.py
 ```
 
 ## Speculative verify width
@@ -116,10 +151,11 @@ Scoring and logits capacity follow the compact page table's width. Decode
 keeps the global column count on purpose: page ownership is balanced on a
 best-effort basis only, and decode graphs need a static width. That width
 still costs more than the DeepGEMM logits allocation. `compact_index_pages`
-runs one program per row over a `next_power_of_2(columns)`-lane block with a
-full-width cumsum (32768 lanes at the 16386-column 1M decode table), and it
 zero-fills `[rows, columns]` int32 pages and positions, which the scorer and
-the gather then read. DCP decode plans them once per forward.
+the gather then read, and runs one program per row that walks the table
+1,024 columns at a time up to the row's causal length, so a 6,000-token row
+reads 94 columns of the 16,386-column 1M decode table. DCP decode plans them
+once per forward.
 
 A prefill runs eagerly, so it can plan narrower pages instead:
 `plan_dsa_index_candidates(columns=)` compacts each row into its first
@@ -176,7 +212,7 @@ position % page_size` in candidate order, padded with -1, with the count per
 row. That is bit for bit the `dsa_merge_candidates` selection compacted to
 the rank's slots, without exchanging positions. A score plane reads an invalid
 candidate off its score, so `scores_out` holds -inf for every -1 offset.
-gfx950 and SM100/SM103 register it for a topk of 512, 1024, or 2048, each as
+gfx950 and SM100-SM107 register it for a topk of 512, 1024, or 2048, each as
 one launch over the gathered planes. gfx950's leaf accepts a power-of-two rank
 count, at most 16384 gathered scores per row, and rank chunks within 32-bit
 offsets. `cute_dsl_dsa_select_owned_candidates` runs one 1024-thread CTA per
@@ -251,25 +287,27 @@ leaves keep `persistent_topk` (decode, KVP candidates), DeepSelect (KVP
 candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
 prefill scorer, which never materializes logits, is unchanged.
 
+Decode, prefill, KVP candidate selection and the decode fallback use the
+process PDL setting. With PDL enabled, each CTA waits before reading scores
+or row bounds and signals the next grid, including on empty and short rows.
+Warmup caches plans for the selected setting, which CUDA graphs retain on replay.
+
 GVR samples each row to place a threshold bracket, counts the whole row into
 256 bins in one pass and refines only the bin that crosses rank K, so most rows
-take one or two reads. A launch plan compiles in about a second, and kernel
-warmup compiles every plan the server can later pick:
+take one or two reads. A launch plan compiles in about a second. Which plans
+are ready for serving depends on the leaves reached during startup:
 
 - A decode plan is fixed by the row count, the row stride, K and the envelope
   (`max_seq_len`, the block-table capacity, which stays fixed while the server
-  runs). A warmup decode forward at the largest batch therefore first runs
-  every smaller multiple of `q_len_per_req` rows. Roles whose warmup runs no
-  decode (an aggregated server without a drafter) compile each batch size on
-  its first decode before serving, which CUDA graph capture's eager runs make
-  for the capture sizes. Serving never compiles: a batch without a decode plan
-  then (an eager batch above the largest CUDA graph, or a mixed batch) selects
-  each row's causal window through the prefill plans below, which the first
-  decode plan's compile also compiles; that costs a few microseconds per layer
-  over a decode plan. A server that runs no decode before serving (aggregated,
-  `--disable-cuda-graph` and no drafter) compiles the KPool decode's K = 512
-  prefill plans on its first decode; the DSA decode leaves use the plans the
-  prefill leaf's warmup compiled.
+  runs). A warmup decode forward at the largest batch first runs every smaller
+  multiple of `q_len_per_req` rows. CUDA graph capture also runs eager decode
+  for each capture size. A serving batch without a decode plan uses the
+  prefill plans below; an eager decode that compiles a plan also warms them.
+  When startup runs only prefill (aggregated, `--disable-cuda-graph`, no
+  drafter), KPool prefill warms its FP32 fallback for the configured pool count.
+  DSA warms the fallback only if startup reaches GVR: a short prefill that
+  selects all candidates without scoring bypasses it. In that case the first
+  eager serving call that needs an unwarmed prefill plan can compile it.
 - A prefill plan is fixed by the row count's tier (up to one wave of CTAs,
   148 on B200, up to two waves, more), K and a power-of-two bucket of the
   longest row; the bucket stops at 32K. BF16 rows strided past 64K take a
@@ -438,6 +476,12 @@ batch-invariant. With ascending positions, a request's verify rows gather the
 keys they share at about the same time, which the 64-key-tile decode core
 turns into L2 hits.
 
+The top-k leaves establish the order: besides the CuTe DSL decode leaf, the
+gfx950 standard-cache leaves (`gluon_dsa_decode_topk_standard_gfx950`,
+`gluon_dsa_prefill_topk_standard_gfx950`) declare `{"selection", "sorted"}`
+and order a row's selection by position in one extra launch (see the
+tokenspeed-kernel-amd ops README).
+
 ## Hopper BF16 paged scoring
 
 `dsa_paged_score` takes consecutive `q_len_per_req` query rows per request and
@@ -461,7 +505,7 @@ policy.
 
 ## Fused decode top-k (`cute_dsl_dsa_decode_topk`)
 
-On SM100-SM103 the `cute_dsl` leaf runs a decode step's indexer tail in two
+On SM100-SM107 the `cute_dsl` leaf runs a decode step's indexer tail in two
 PDL-chained launches (`thirdparty/cute_dsl/k3_decode/dsa/indexer.py`) after the
 shared query quantization: a persistent tcgen05 scorer and a one-CTA-per-row
 select. It replaces the DeepGEMM leaf's block-table expansion, paged MQA logits,
@@ -502,6 +546,27 @@ the query and weights are bit-identical to the two separate launches. Mixed
 rounds and prefill keep the separate write; decode rounds of the K3 decode
 chain, KV-parallel or not, run the fused decode front below instead.
 
+A GLM-DSA indexer layer (`GlmDsaIndexer.forward_unrotated`) leaves its key
+LayerNorm and its key and query RoPE to the write:
+`index_k_layernorm_rope_fp8_scatter` (`kvcache/triton.py`) runs, per row,
+`index_k_layernorm_fp8_scatter`'s LayerNorm (one warp), then `apply_rope`'s
+rotation of the leading `rotary_dim` lanes of the key (rounded to the key
+dtype) and of every query head, then the same quantization and scatter. One
+launch replaces the LayerNorm, the dtype casts, the RoPE launch and the
+quantize and scatter launches, in decode and prefill rounds alike. A token's
+key runs in one program and its query heads in others beside it (blocks of
+four heads), so the query adds no latency to the key's chain.
+
+Where the platform registers both paged top-k scorers for E4M3 queries (AMD),
+GLM-DSA hands them FP8 index queries (`index_query_fp8`), as DeepSeek-V3.2's
+indexer quantizes its query: one FP32 scale `max(amax, 1e-10) / 448` per
+(token, head), codes `RNE(x / scale)`. A decode round quantizes them in the
+same launch, `index_k_layernorm_rope_fp8_scatter_and_quantize_query`, from the
+rotated BF16 values (bit-identical to `quantize_fp8`'s token-group-128
+division path); prefill and mixed rounds quantize the rotated query with
+`quantize_fp8`. On NVIDIA the BF16 query goes to the top-k leaf, which
+quantizes it itself.
+
 ## KVP decode candidates (`cute_dsl_dsa_decode_index_candidates`)
 
 `dsa_decode_index_candidates` scores and selects a KVP decode's local index
@@ -514,7 +579,7 @@ each request's `query_group_size` rows consecutive;
 count among them, and the owned decode top-k (`select_owned_dsa_topk`) falls
 back to `dsa_index_candidates` where it refuses.
 
-On SM100-SM103 the `cute_dsl` leaf runs the fused decode top-k's kernels in a
+On SM100-SM107 the `cute_dsl` leaf runs the fused decode top-k's kernels in a
 KVP mode after the shared query quantization (`compile_candidates`):
 
 - The scorer scores every request whose last row sees more than `topk` keys
@@ -541,15 +606,16 @@ over 16K tokens, and 27.8 against 31.8 us for 128 rows over 64K tokens.
 
 ## Fused decode front (`cute_dsl_dsa_decode_front`)
 
-On SM100-SM103 a Kimi-K3.1 TP8 decode round of the K3 decode chain runs, after
+On SM100-SM107 a Kimi-K3.1 TP8 decode round of the K3 decode chain runs, after
 its packed input projection, one cluster launch
 (`thirdparty/cute_dsl/k3_decode/dsa/front.py`) in place of three:
 `rmsnorm_fused_parallel` (q_a into `q_norm`, kv_a in place), the stacked
-[q_b; wq_b] GEMM over `q_norm`, and
-`index_k_layernorm_fp8_scatter_and_quantize_query`. It is the
-`dsa_decode_front` operator (`solution="cute_dsl"`; traits q_lora_rank 1536,
+[q_b; wq_b] GEMM over `q_norm`, and the fused index-K write with query
+quantization (`index_k_layernorm_fp8_scatter_and_quantize_query` for
+`fp8_scaled`, or `index_k_layernorm_scatter_and_pack_query` for `mxfp4`). It is
+the `dsa_decode_front` operator (`solution="cute_dsl"`; traits q_lora_rank 1536,
 kv_lora_rank 512, 2304 q_b rows, 32 index heads of 128, 64-slot packed
-`fp8_scaled` planes) and serves 1-64 rows (`decode_front_rows_supported`).
+`fp8_scaled` or `mxfp4` planes) and serves 1-64 rows (`decode_front_rows_supported`).
 Kimi-K3.1 takes it up to 32 rows: on GB300 it saves about 2 us per DSA layer
 at 8-32 rows, while at 64 rows the stacked GEMM path is faster.
 
@@ -567,10 +633,12 @@ at 8-32 rows, while at 64 rows the stacked GEMM path is faster.
   arithmetic), normalizes its quarter in place and runs BF16 `mma.sync` with FP32
   accumulators. The FP32 partials overwrite the weight buffer; after a cluster
   barrier the owner of a row adds the four K quarters in rank order, rounds to
-  BF16, writes the projection and quantizes the head as
-  `quantize_index_query_weights` does.
+  BF16, writes the projection and quantizes the head (`quantize_index_query_weights`
+  for `fp8_scaled`, or per-32 E2M1 + UE8M0 matching `dsa_quantize_index_query_mxfp4`
+  plus `head_weights * softmax_scale` in `weights_dtype` for `mxfp4`).
 - A ninth warp writes token `4 h + p`'s index key with the Triton write's
-  instruction sequence and normalizes its kv_a row in place.
+  instruction sequence (132 B/slot for `fp8_scaled`, 68 B/slot for `mxfp4`) and
+  normalizes its kv_a row in place.
 
 Numerics: `q_norm`, the normalized latent, the plane bytes and the quantized
 query (of the front's own BF16 projection) are bit-identical to the separate
@@ -579,10 +647,11 @@ library's, so a projected value may differ from the unfused GEMM's by one BF16
 step, and its FP8 query and scale follow it. Rows are a runtime value: one
 compile per 16-row tile and slot / LayerNorm dtype.
 
-Kimi-K3.1 selects the front at construction only with the fused decode top-k
-(`index_k_write_quantizes_query`) and takes it for decode rounds of the decode
-chain without a breakable capture; the front runs inside the layer's eager
-break, and `forward_dsa_core` takes its outputs as `written_index_query`. Under
+Kimi-K3.1 selects the front at construction with the fused decode top-k
+(`index_k_write_quantizes_query`) or MXFP4 index queries (`index_query_mxfp4`)
+and takes it for decode rounds of the decode chain without a breakable capture;
+the front runs inside the layer's eager break, and `forward_dsa_core` takes its
+outputs as `written_index_query`. Under
 a KVP placement the round's slots are virtual: `slot_owner` hands the front
 `virtual_slots_to_local`'s geometry, and the front writes only this rank's
 index keys, at their local slots. Prefill and mixed rounds, the non-chain
@@ -720,8 +789,7 @@ and cache only supply the selection signature and traits. The result is a
 `dsa_index_candidates(..., pages=...)` hands them only to declaring leaves.
 It refuses pages planned for another leaf or for a different row or column
 count. Planned pages are fixed-shape device tensors derived from the table
-and causal lengths, so a captured plan refreshes them on replay. The
-DeepGEMM scoring schedule is still built per call.
+and causal lengths, so a captured plan refreshes them on replay.
 
 The portable selected-slot kernel groups query heads into tensor-core tiles
 and gathers each latent KV tile for both scoring and value accumulation.
@@ -836,7 +904,7 @@ The head-sharded KVP prefill gathers every rank's query heads, attends the
 rank's pages with all of them, and sends each head's output and LSE to the
 rank owning the head. Through `dsa_prefill` that takes a relayout of the
 gathered heads to `[tokens, ranks * heads]` and a repack of the partials by
-`dispatch_dcp_attention_partials` (`dsv4/_triton/dcp.py`).
+`dispatch_dcp_attention_partials` (`mla/_triton/dcp.py`).
 `dsa_prefill_dcp_records` skips both. It reads the query rank-major,
 `[ranks, tokens, heads, dim]`, as an all-gather lands it, and returns the
 int32 records `[ranks, tokens, heads, kv_lora_rank / 2 + 1]` that the
@@ -902,9 +970,15 @@ heads; this changes neither arithmetic nor the supported numerics envelopes.
 ### FlashInfer sparse query head counts
 
 TRTLLM-GEN does not accept 65–127 query heads. The FlashInfer sparse adapter
-pads these queries to 128 heads and returns only the original heads. The
-selected KV slots, scales, and FP8/BF16 input values stay unchanged. Supplied
-output buffers retain their identity and shape. Padding tensors are call-local
+pads these queries to 128 heads and returns only the original heads; the
+selected KV slots, scales, and FP8/BF16 input values stay unchanged. The DSA
+backend's startup probe enables padded KVP queries per mode when the cache is
+FP8, no kernel plan is set, and every LSE selection of the mode is
+`flashinfer_trtllm_dsa_prefill` or `flashinfer_trtllm_dsa_decode`. When this
+optimization is enabled, a KVP prefill or decode that gathers 65–127 heads
+lands them in a zero-padded 128-head query itself, which the adapter runs
+without a copy, and keeps the live heads' partials. Supplied output buffers
+retain their identity and shape. Padding tensors are call-local
 and follow the same stream and graph lifetime rules described above.
 An output buffer must use BF16 and reside on the query device, as required by
 the underlying FlashInfer operation.

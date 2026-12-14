@@ -21,8 +21,8 @@
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.ops.attention.dsv41 import triton as portable
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.platform import current_platform
 
 

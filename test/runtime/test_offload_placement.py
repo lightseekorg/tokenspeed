@@ -177,3 +177,28 @@ def test_probe_release_discards_offload_storage_with_retained_views(warmed):
         torch.cuda.synchronize()
         assert serving.field(names[1]).eq(7).all()
         assert all(serving.compute_field(name).eq(3).all() for name in names)
+
+
+def test_hybrid_kda_pool_kv_size_uses_allocated_device_bytes():
+    from tokenspeed.runtime.layers.attention.kv_cache.hybrid_kda import (
+        HybridKDATokenToKVPool,
+    )
+
+    arena, _ = _mixed_arena(8)
+    pool = HybridKDATokenToKVPool(
+        arena=arena,
+        dtype=torch.bfloat16,
+        model_dtype=torch.bfloat16,
+        quant_method=None,
+        kv_lora_rank=24,
+        qk_rope_head_dim=8,
+        layer_num=2,
+        rank=0,
+        layer_types=("full_attention", "full_attention"),
+    )
+    assert pool.get_kv_size_bytes() == arena.allocated_device_bytes
+    assert pool.get_key_buffer(1).is_cuda
+    assert (
+        pool.get_key_buffer(1).data_ptr()
+        == arena.compute_field("layer.1.latent_kv").data_ptr()
+    )

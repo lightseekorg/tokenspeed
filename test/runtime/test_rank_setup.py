@@ -56,6 +56,7 @@ import tokenspeed.runtime.engine.scheduler_utils as scheduler_utils  # noqa: E40
 from tokenspeed.runtime.cache.l3.config import StorageRuntimeConfig  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.engine.rank_setup import (  # noqa: E402
+    DEFAULT_CHUNKED_PREFILL_SIZE,
     load_model_config,
     rank_process_title,
     scheduler_config_from_args,
@@ -82,6 +83,14 @@ def _specs(*, num_host_pages: int, num_snapshot_pages: int, max_retracted: int):
     )
 
 
+def _rank_chunk(args: ServerArgs) -> int:
+    """The chunk the rank resolves for a model without Gluon Petit: an explicit
+    --chunked-prefill-size, else the default."""
+    if args.chunked_prefill_size is None:
+        return DEFAULT_CHUNKED_PREFILL_SIZE
+    return args.chunked_prefill_size
+
+
 def _config(args: ServerArgs, specs):
     storage_config = None
     if args.kvstore_storage_backend is not None:
@@ -92,7 +101,7 @@ def _config(args: ServerArgs, specs):
         args,
         specs,
         storage_config=storage_config,
-        max_scheduled_tokens=args.chunked_prefill_size,
+        max_scheduled_tokens=_rank_chunk(args),
         max_batch_size=args.retraction_snapshot_max_requests or 8,
         max_resident_requests=args.retraction_snapshot_max_requests or 8,
         decode_input_tokens=1,
@@ -144,7 +153,7 @@ def test_a_shared_l2_pools_write_limits_reach_the_scheduler_config():
         storage_config=None,
         num_disk_pages=0,
         disk_config=None,
-        max_scheduled_tokens=args.chunked_prefill_size,
+        max_scheduled_tokens=_rank_chunk(args),
         max_batch_size=8,
         max_resident_requests=8,
         decode_input_tokens=1,
@@ -233,6 +242,32 @@ def test_short_prefill_flag_controls_real_scheduler_order(enabled, role, interva
     assert plan.forward[0].input_lengths == ([1, 63] if enabled else [64])
 
 
+@pytest.mark.parametrize(
+    "aging,expected",
+    [
+        (None, "Bypass"),
+        ("bypass", "Bypass"),
+        ("wait-rounds", "WaitRounds"),
+        ("none", "Disabled"),
+    ],
+)
+def test_short_prefill_aging_reaches_the_scheduler(aging, expected):
+    flags = [] if aging is None else ["--short-prefill-aging", aging]
+    args = prepare_server_args(
+        ["--model", "x", "--prefill-scheduling-policy", "short-prefill-first", *flags]
+    )
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    assert cfg.short_prefill_aging == ts.SchedulerConfig.ShortPrefillAging[expected]
+
+
+@pytest.mark.parametrize("aging", ["wait-rounds", "none"])
+def test_nondefault_aging_requires_short_prefill_ordering(aging):
+    with pytest.raises(
+        ValueError, match=f"{aging} requires short-prefill-first scheduling"
+    ):
+        prepare_server_args(["--model", "x", "--short-prefill-aging", aging])
+
+
 @pytest.mark.parametrize("role", ["null", "prefill"])
 @pytest.mark.parametrize(
     "policy,request_ids,input_lengths",
@@ -307,6 +342,7 @@ def test_make_config_requires_and_maps_the_host_write_policy():
         prefix_cache_evict_policy="lru",
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
+        evict_host_tail_checkpoints_first=False,
         num_device_pages=32,
         max_scheduled_tokens=64,
         max_batch_size=8,
@@ -1166,6 +1202,23 @@ def test_every_kv_group_lies_in_its_attention_tp_group(world, attn_tp, attn_dp, 
         assert set(mapping.attn.kvp_group) <= set(mapping.attn.tp_group)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_host_tail_checkpoint_eviction_starts_hybrid_scheduler(enabled):
+    flags = ["--kvstore-evict-tail-checkpoints-first"] if enabled else []
+    args = prepare_server_args(
+        ["--model", "x", "--kvstore-write-policy", "write_back", *flags]
+    )
+    specs = _specs(num_host_pages=17, num_snapshot_pages=1, max_retracted=0)
+    specs.cache_groups = [
+        ts.CacheGroupConfig("full", 16, 64, ts.AttnKind.Full),
+        ts.CacheGroupConfig("state", 0, 64, ts.AttnKind.State),
+    ]
+    specs.host_group_packing = (1, 1)
+    cfg = _config(args, specs)
+    assert cfg.evict_host_tail_checkpoints_first is enabled
+    ts.Scheduler(cfg)
+
+
 def test_an_unknown_host_write_policy_is_refused():
     # The command line offers the two policies; the dataclass checks the same.
     with pytest.raises(ValueError, match="--kvstore-write-policy must be one of"):
@@ -1280,6 +1333,7 @@ def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
         prefix_cache_evict_policy="lru",
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
+        evict_host_tail_checkpoints_first=False,
         num_device_pages=32,
         max_scheduled_tokens=64,
         max_batch_size=8,

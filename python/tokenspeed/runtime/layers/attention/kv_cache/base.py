@@ -32,6 +32,8 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     cache_field_layer_id,
     cache_field_plane,
     is_flat_kv_plane,
+    is_mxfp8_scale_field,
+    uses_atom_pages,
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -205,9 +207,11 @@ class CachePool(ABC):
     arena -- and may read it as different dtypes.
     """
 
-    # Pools that alias recurrent-state bytes and KV in one buffer must
-    # zero physical pages on reuse to avoid poisoned tails. Pure-attention
-    # pools do not alias state, so reused pages need no sanitization.
+    # Whether the pool zeroes newly granted pages that no write fills whole
+    # (the scheduler's ``pages_to_zero``). A reused page otherwise keeps its
+    # previous owner's bytes, which a state-aliasing pool would read as state
+    # and which attention multiplies by P = 0 past the new owner's length:
+    # finite bytes are harmless there, NaN ones are not.
     requires_page_zeroing: bool = False
 
     # Whether every access a prefill graph replay makes to this view's layer
@@ -269,8 +273,8 @@ class CachePool(ABC):
     ) -> int:
         """Return atom pages per scheduler block for a kernel page table.
 
-        Full-history fields on the shared plane fold their physical stride
-        into atom IDs. State and sliding-window groups retain scheduler IDs.
+        FlatKV history and MHA window fields fold their stride into atom IDs.
+        State and QSA recent windows retain scheduler IDs.
         The plan checks flattened rows against ``write_slot_dtype``. The
         router stores int64 slots; a narrow reader can use the same geometry
         to validate its own address limit.
@@ -285,8 +289,7 @@ class CachePool(ABC):
             )
         ratio = granularity // kernel_page_size
         multipliers = set()
-        fields = self.arena.plan.fields if spec.attn_kind == "full_history" else ()
-        for field in fields:
+        for field in self.arena.plan.fields:
             if (
                 field.group_id != group_id
                 or _layer_plane(
@@ -295,21 +298,25 @@ class CachePool(ABC):
                 is None
             ):
                 continue
-            if not is_flat_kv_plane(field.plane_id):
+            if not is_flat_kv_plane(field.plane_id) or not uses_atom_pages(
+                spec, field.field_id
+            ):
                 multipliers.add(ratio)
                 continue
-            if field.shape[0] != spec.rows_per_page or field.shape[0] % ratio:
+            if not is_mxfp8_scale_field(field) and (
+                field.shape[0] != spec.rows_per_page or field.shape[0] % ratio
+            ):
                 raise ValueError(
                     f"cache field {field.field_id!r} has incompatible atom rows"
                 )
-            atom_bytes = field.payload_bytes // ratio
-            if field.page_stride_bytes % atom_bytes:
+            atom_count, remainder = divmod(field.page_stride_bytes, field.payload_bytes)
+            if remainder:
                 raise ValueError(
                     f"cache field {field.field_id!r}: page stride "
-                    f"{field.page_stride_bytes} is not divisible by atom-page "
-                    f"payload {atom_bytes}"
+                    f"{field.page_stride_bytes} is not divisible by page "
+                    f"payload {field.payload_bytes}"
                 )
-            multipliers.add(field.page_stride_bytes // atom_bytes)
+            multipliers.add(atom_count * ratio)
         if not multipliers:
             multipliers.add(ratio)
         if len(multipliers) != 1:

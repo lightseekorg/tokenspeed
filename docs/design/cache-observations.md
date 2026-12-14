@@ -50,6 +50,8 @@ The handoff adds no exporter thread. Identity is never truncated.
 Every record carries `protocol`, `instance_id`, `role`, `dp_rank`,
 `physical_rank`, `scope`, `record_sequence`, and `log_dropped_lines`.
 
+The following table summarizes the event kinds, scopes, and meanings:
+
 | Event | Kind | Scope | Meaning |
 | --- | --- | --- | --- |
 | `slot_assigned`, `slot_released` | `slot` | `scheduler_replica` | Actual native slot ownership and RAII release |
@@ -93,6 +95,13 @@ They are not planned counts or prefix-hit token metrics. `slot_state_image_bytes
 is the declared import image span, not a claim that every byte was copied by
 prepared state exporters. Empty local ACKs have zero local copy counts and
 cannot prove positive copy activity.
+
+Every completion includes `copy_batch_id` and `h2d_batch_timing`. Both are
+null for an operation without a copy batch. Operations retired by the same
+local copy batch share its ID. The first completion carries the batch's group
+IDs, row counts, payload bytes, backend, and elapsed milliseconds. Subsequent
+completions carry null timing. An unsupported timer reports a null duration.
+Each operation reports its own `l2_bytes` and `pool_bytes`.
 
 The host polls completed CPU dictionaries immediately after the ordinary cache
 ACK poll. Observation polling performs no device queries. Pending or failed

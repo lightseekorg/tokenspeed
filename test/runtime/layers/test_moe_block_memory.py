@@ -28,8 +28,15 @@ allocator segment (``segment_pool_id == (0, 0)``). ``torch_memory_saver`` has
 no ROCm build, so the check stands two private memory pools in for its
 ``weights`` region and its CPU-backed ``workspace`` region and asserts the
 placement the release relies on, over repeated eager and graph runs.
+
+The block's deferred-combine entry, whose deferred routes the next fused
+all-reduce + RMSNorm finalizes, is checked against its ordinary output here
+too, as it feeds a single-rank communication manager. So is the shared
+expert the routed launch takes: the block holds its weights once, as many
+bytes as the block that runs it separately.
 """
 
+import gc
 import os
 import subprocess
 import sys
@@ -92,7 +99,7 @@ def _pools(tensors) -> set[tuple[int, int]]:
 
 def _fused_a4w4_block(fusions):
     """A GLM-5-like MXFP4 (W4A4) block whose routed launch runs the shared
-    expert, loaded with random weights and post-processed as the loader does."""
+    expert, loaded with random weights and post-processed by the loader."""
     from torch import nn
 
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -102,6 +109,7 @@ def _fused_a4w4_block(fusions):
     from tokenspeed.runtime.layers.moe.expert import MoELayer
     from tokenspeed.runtime.layers.moe.topk import TopK
     from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
+    from tokenspeed.runtime.model_loader.loader import run_post_load_hooks
     from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 
     quant = Mxfp4Config.from_config(_QUARK_DYNAMIC_MXFP4)
@@ -170,14 +178,7 @@ def _fused_a4w4_block(fusions):
         output_format=experts.topk_output_format,
     )
     block = MoEBlock(gate, topk, experts, shared, None, fusions)
-    # The loader's order: the block's hook first, then its children's.
-    for _, module in block.named_modules():
-        quant_method = getattr(module, "quant_method", None)
-        if quant_method is not None:
-            quant_method.process_weights_after_loading(module)
-        hook = getattr(module, "process_weights_after_loading", None)
-        if hook is not None:
-            hook(module)
+    run_post_load_hooks(block, torch.device("cuda"))
     return block
 
 
@@ -200,6 +201,7 @@ def _check_fused_block_placement() -> None:
             (
                 MoEBlockFusion.ROUTER_TOPK,
                 MoEBlockFusion.SHARED_EXPERT_IN_ROUTED,
+                MoEBlockFusion.COMBINE_IN_ALLREDUCE,
             )
         )
     assert block.shared_expert_fused and block.router_topk_fused
@@ -225,6 +227,10 @@ def _check_fused_block_placement() -> None:
     def eager() -> dict[int, torch.Tensor]:
         # Up to 32 rows the router is fused too, so no BLAS workspace appears.
         outputs = {m: block(x, m, m).cpu() for m, x in inputs.items()}
+        # The deferred-combine entry allocates nothing persistent either.
+        for m, x in inputs.items():
+            deferred = block.forward_deferred_combine(x, m, m).finalize()
+            torch.testing.assert_close(deferred.cpu(), outputs[m], rtol=0, atol=0)
         return outputs
 
     expected = eager()
@@ -251,6 +257,114 @@ def _check_fused_block_placement() -> None:
         static.copy_(inputs[4])
         graph.replay()
         torch.testing.assert_close(captured.cpu(), expected[4], rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_deferred_combine_feeds_the_next_norm_bitwise() -> None:
+    from tokenspeed_kernel.platform import current_platform
+
+    if not torch.cuda.is_available() or not current_platform().is_cdna4:
+        pytest.skip("the A4W4 route outputs come from the gfx950 MoE")
+    from tokenspeed.runtime.distributed.comm_manager import CommManager
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
+    from tokenspeed.runtime.layers.layernorm import RMSNorm
+    from tokenspeed.runtime.layers.moe.block import MoEBlockFusion
+
+    fused = (MoEBlockFusion.ROUTER_TOPK, MoEBlockFusion.SHARED_EXPERT_IN_ROUTED)
+    block = _fused_a4w4_block((*fused, MoEBlockFusion.COMBINE_IN_ALLREDUCE))
+    assert block.defers_combine(4) and not block.defers_combine(0)
+    # Without the fusion, or with the shared expert outside the routed
+    # launch, the block keeps its combine.
+    assert not _fused_a4w4_block(fused).defers_combine(4)
+    assert not _fused_a4w4_block((MoEBlockFusion.COMBINE_IN_ALLREDUCE,)).defers_combine(
+        4
+    )
+
+    norm = RMSNorm(_HIDDEN).cuda()
+    norm.weight.data.copy_(torch.linspace(0.5, 1.5, _HIDDEN, device="cuda"))
+    # One rank: no all-reduce to fold the finalize into, so the manager
+    # finalizes first and the add + norm follow as for a combined output.
+    manager = CommManager(
+        mapping=Mapping(rank=0, world_size=1),
+        layer_id=1,
+        is_moe=True,
+        prev_is_moe=True,
+        dense_batch_invariant=False,
+        input_layernorm=norm,
+        post_attn_layernorm=norm,
+        query_sharded=False,
+    )
+    generator = torch.Generator(device="cuda").manual_seed(2)
+    # A partial token tile, a full one, and the fused router's largest batch.
+    for m in (1, 4, 32):
+        x = torch.randn(m, _HIDDEN, device="cuda", generator=generator).bfloat16()
+        residual = torch.randn(
+            m, _HIDDEN, device="cuda", generator=generator
+        ).bfloat16()
+        deferred = block.forward_deferred_combine(x, m, m)
+        assert isinstance(deferred, DeferredMoECombine) and deferred.num_tokens == m
+        # The shared expert's rows come from the routed launch.
+        assert deferred.shared_outputs is not None
+        combined = block(x, m, m)
+        torch.testing.assert_close(deferred.finalize(), combined, rtol=0, atol=0)
+        got = manager.input_reduce_norm(deferred, residual.clone())
+        want = manager.input_reduce_norm(combined, residual.clone())
+        for a, b in zip(got, want, strict=True):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+def _loaded_block_bytes(fusions):
+    """``_fused_a4w4_block(fusions)`` and the device bytes it holds once the
+    loader post-processed it.
+
+    Counts the bytes its tensors requested: an allocator block can be larger
+    than its tensor when the cache had no closer fit.
+    """
+
+    def requested_bytes() -> int:
+        return torch.cuda.memory_stats()["requested_bytes.all.current"]
+
+    gc.collect()
+    torch.cuda.synchronize()
+    before = requested_bytes()
+    block = _fused_a4w4_block(fusions)
+    # A shared expert the block dropped is freed with its reference cycles.
+    gc.collect()
+    torch.cuda.synchronize()
+    return block, requested_bytes() - before
+
+
+@torch.no_grad()
+def test_fused_shared_expert_weights_are_held_once() -> None:
+    """The routed launch that takes the shared expert holds its weights and
+    scales once: the loaded block holds as many bytes as the block that runs
+    the shared expert separately, not a second, prepared copy as well, and
+    computes that block's output."""
+    from tokenspeed_kernel.platform import current_platform
+
+    if not torch.cuda.is_available() or not current_platform().is_cdna4:
+        pytest.skip("the A4W4 routed launch runs the shared expert on gfx950")
+    from tokenspeed.runtime.layers.moe.block import MoEBlockFusion
+
+    fused_in_routed = (MoEBlockFusion.SHARED_EXPERT_IN_ROUTED,)
+    # The first block also builds process-wide state, such as kernel caches.
+    _loaded_block_bytes(fused_in_routed)
+    separate, separate_bytes = _loaded_block_bytes(())
+    fused, fused_bytes = _loaded_block_bytes(fused_in_routed)
+    assert fused.shared_expert_fused and not separate.shared_expert_fused
+    assert fused_bytes == separate_bytes, (fused_bytes, separate_bytes)
+
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    # Decode and block stages of the routed launch.
+    for m in (1, 4, 77):
+        x = torch.randn(m, _HIDDEN, device="cuda", generator=generator).bfloat16()
+        expected = separate(x, m, m)
+        actual = fused(x, m, m)
+        # Only the separate shared expert's BF16 rounding of its SwiGLU
+        # differs.
+        torch.testing.assert_close(actual, expected, atol=3e-2, rtol=2e-2)
+        assert (actual == expected).float().mean().item() > 0.99, m
 
 
 def test_fused_a4w4_block_keeps_no_ordinary_segments() -> None:

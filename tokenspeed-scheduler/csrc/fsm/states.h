@@ -32,8 +32,8 @@
 namespace tokenspeed::fsm {
 
 using State = std::variant<Bootstrapping, Submitted, Prefetching, PeerLooking, Prefilling, RemotePrefilling,
-                           PeerLanding, PrefillAwaitingResult, PrefillAwaitingDestination, PrefillDone, Decoding,
-                           PdTransferring, Retracted, Restoring, Finishing, Finished>;
+                           PrefillAwaitingResult, PrefillAwaitingDestination, PrefillDone, Decoding, PdTransferring,
+                           Retracted, Restoring, Finishing, Finished>;
 
 inline State ToState(State state) {
     return state;
@@ -41,7 +41,8 @@ inline State ToState(State state) {
 
 template <typename... StateTs>
 State ToState(std::variant<StateTs...>&& state) {
-    return std::visit([](auto&& inner) -> State { return State{std::move(inner)}; }, std::move(state));
+    return std::visit([](auto&& inner) -> State { return State{std::forward<decltype(inner)>(inner)}; },
+                      std::move(state));
 }
 
 }  // namespace tokenspeed::fsm

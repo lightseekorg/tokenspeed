@@ -73,6 +73,42 @@ _SPARSE_ATTENTION_MODEL_PROFILES = _KPOOL_MODEL_PROFILES | frozenset(
 )
 _POOL_PERMUTATION_STRIDE = 1_000_003
 _TOKEN_PERMUTATION_STRIDE = 7_919
+# How a prefill case fills each row's top-k (``selection``):
+# - ``overlapping``: GLM-5.3's indexer as served (``_overlapping_positions``);
+#   neighbouring rows share most of their keys, which sit on shuffled pages.
+# - ``strided``: an arithmetic progression over the causal history whose
+#   phase moves with the row, with slot = position. Adjacent rows share 1-2%
+#   of their keys, the worst case for a core that shares keys between rows.
+_PREFILL_SELECTIONS = frozenset({"overlapping", "strided"})
+# The overlapping model. Each row takes the top-k of its causal history by
+#   relevance[key] + recency(distance) + drift[row, key] + flicker[row, key].
+# Relevance is fixed per request; half of its variance is shared by the keys
+# of each aligned span, so rows pick runs of nearby keys.
+_OVERLAP_SPAN_TOKENS = 32
+_OVERLAP_SPAN_SHARE = 0.5
+# The first keys always make a row's top-k (attention sinks).
+_OVERLAP_SINK_TOKENS = 16
+# A key `distance` tokens before the row gains bonus * exp(-distance / scale);
+# keys past 8 scales gain under 0.01.
+_OVERLAP_RECENCY_BONUS = 6.0
+_OVERLAP_RECENCY_TOKENS = 128
+_OVERLAP_RECENCY_HORIZON = 8 * _OVERLAP_RECENCY_TOKENS
+# Drift moves each key's score smoothly along the rows, through independent
+# anchors every `_OVERLAP_DRIFT_ROWS` rows, so distant rows drift apart;
+# flicker is fresh per row and trades keys near the threshold between
+# neighbours. Fitted to GLM-5.3's indexer on real text, whose consecutive
+# rows' top-2048 unions are 1.09-1.14 times one row for 2 rows, 1.18-1.29 for
+# 4 and 1.27-1.45 for 8: these give about 1.10, 1.20 and 1.30 over a
+# 131K-token prefix, and 2 for 64 rows.
+_OVERLAP_DRIFT = 0.5
+_OVERLAP_DRIFT_ROWS = 64
+_OVERLAP_FLICKER = 0.1
+# Rows score every key after the shortest row's recency horizon but, before
+# it, only the most relevant few top-k widths of keys; the rest rarely make
+# a top-k, and leaving them out bounds the score matrix.
+_OVERLAP_CANDIDATES_PER_TOPK = 4
+# Scores held at once (64 MB of float32).
+_OVERLAP_SCORE_ELEMENTS = 1 << 24
 
 
 @dataclass(frozen=True)
@@ -422,7 +458,184 @@ def _prefill_metadata(
     }
 
 
-def _selected_slots(
+@dataclass(frozen=True)
+class _SparseSelection:
+    """The cores' selection inputs and the KV pool they index."""
+
+    slots: torch.Tensor
+    lens: torch.Tensor
+    kv_pool_slots: int
+
+
+def _sparse_selection(
+    selection: str,
+    causal_lens: torch.Tensor,
+    req_ids: torch.Tensor,
+    *,
+    batch: int,
+    sequence_length: int,
+    config: _DSAConfig,
+    generator: torch.Generator,
+) -> _SparseSelection:
+    if selection == "strided":
+        # Request r owns slots [r * sequence_length, (r + 1) * sequence_length).
+        slots, lens = _strided_selected_slots(
+            causal_lens,
+            req_ids,
+            config=config,
+            region_slots=sequence_length,
+            device=causal_lens.device,
+        )
+        return _SparseSelection(slots, lens, batch * sequence_length)
+    page_table = _shuffled_page_table(
+        batch, sequence_length, config=config, generator=generator
+    )
+    slots, lens = _overlapping_selected_slots(
+        causal_lens, req_ids, page_table, config=config, generator=generator
+    )
+    return _SparseSelection(slots, lens, page_table.numel() * config.kv_page_size)
+
+
+def _shuffled_page_table(
+    batch: int,
+    sequence_length: int,
+    *,
+    config: _DSAConfig,
+    generator: torch.Generator,
+) -> torch.Tensor:
+    """``[batch, pages]`` int64 page ids: every request's pages scattered over
+    one pool of all of them, as a long-running server's allocator leaves
+    them."""
+    pages_per_request = max(1, math.ceil(sequence_length / config.kv_page_size))
+    return torch.randperm(
+        batch * pages_per_request,
+        generator=generator,
+        device=generator.device,
+    ).view(batch, pages_per_request)
+
+
+def _overlapping_selected_slots(
+    causal_lens: torch.Tensor,
+    req_ids: torch.Tensor,
+    page_table: torch.Tensor,
+    *,
+    config: _DSAConfig,
+    generator: torch.Generator,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each row's ``_overlapping_positions`` through its request's page table:
+    int32 ``[rows, topk]`` slots, -1 after the row's live ones, and int32
+    live counts. Single-token selections (``pool_size`` 1) only."""
+    page_size = config.kv_page_size
+    slots = torch.empty(
+        (causal_lens.numel(), config.topk_tokens),
+        dtype=torch.int32,
+        device=causal_lens.device,
+    )
+    for request in range(page_table.shape[0]):
+        rows = torch.nonzero(req_ids == request).squeeze(1)
+        positions = _overlapping_positions(
+            causal_lens[rows], topk=config.topk_tokens, generator=generator
+        )
+        pages = page_table[request][positions.clamp_min(0) // page_size]
+        slots[rows] = torch.where(
+            positions >= 0, pages * page_size + positions % page_size, -1
+        ).to(torch.int32)
+    lens = causal_lens.clamp(max=config.topk_tokens).to(torch.int32)
+    return slots, lens.contiguous()
+
+
+def _overlapping_positions(
+    causal_lens: torch.Tensor,
+    *,
+    topk: int,
+    generator: torch.Generator,
+) -> torch.Tensor:
+    """One request's rows' selected key positions, as GLM-5.3's indexer
+    selects them (see ``_OVERLAP_*``): int64 ``[rows, topk]``, each row's
+    distinct positions ascending (the order the indexer's top-k emits them,
+    roughly) and -1 after its live ones.
+
+    A row that sees at most ``topk`` keys selects its whole history.
+    """
+    device = causal_lens.device
+    lens = causal_lens.to(torch.int64)
+    columns = torch.arange(topk, dtype=torch.int64, device=device)
+    positions = torch.where(columns < lens.unsqueeze(1), columns, -1)
+    sparse_rows = torch.nonzero(lens > topk).squeeze(1)
+    if sparse_rows.numel() == 0:
+        return positions
+    sparse_lens = lens[sparse_rows]
+    shortest = int(sparse_lens.min())
+    longest = int(sparse_lens.max())
+
+    span_relevance = torch.randn(
+        math.ceil(longest / _OVERLAP_SPAN_TOKENS), generator=generator, device=device
+    )
+    key_relevance = torch.randn(longest, generator=generator, device=device)
+    relevance = (
+        math.sqrt(_OVERLAP_SPAN_SHARE)
+        * span_relevance.repeat_interleave(_OVERLAP_SPAN_TOKENS)[:longest]
+        + math.sqrt(1.0 - _OVERLAP_SPAN_SHARE) * key_relevance
+    )
+
+    horizon = max(_OVERLAP_SINK_TOKENS, shortest - _OVERLAP_RECENCY_HORIZON)
+    distant = torch.arange(_OVERLAP_SINK_TOKENS, horizon, device=device)
+    max_distant = _OVERLAP_CANDIDATES_PER_TOPK * topk
+    if distant.numel() > max_distant:
+        most_relevant = torch.topk(relevance[distant], max_distant).indices
+        distant = torch.sort(distant[most_relevant]).values
+    candidates = torch.cat(
+        (
+            torch.arange(_OVERLAP_SINK_TOKENS, device=device),
+            distant,
+            torch.arange(horizon, longest, device=device),
+        )
+    )
+    candidate_relevance = relevance[candidates]
+    is_sink = candidates < _OVERLAP_SINK_TOKENS
+
+    # Rows sit at their causal lengths. A row between two drift anchors
+    # weighs them by the cosine and sine of pi / 2 times its progress from
+    # one to the next, which keeps the drift's variance at 1.
+    anchors = torch.randn(
+        ((longest - shortest) // _OVERLAP_DRIFT_ROWS + 2, candidates.numel()),
+        generator=generator,
+        device=device,
+    )
+    chunk_rows = max(1, _OVERLAP_SCORE_ELEMENTS // candidates.numel())
+    for start in range(0, sparse_rows.numel(), chunk_rows):
+        rows = sparse_rows[start : start + chunk_rows]
+        row_lens = lens[rows]
+        offsets = row_lens - shortest
+        anchor = offsets // _OVERLAP_DRIFT_ROWS
+        angle = (offsets % _OVERLAP_DRIFT_ROWS).float() * (
+            math.pi / 2 / _OVERLAP_DRIFT_ROWS
+        )
+        drift = (
+            angle.cos().unsqueeze(1) * anchors[anchor]
+            + angle.sin().unsqueeze(1) * anchors[anchor + 1]
+        )
+        flicker = torch.randn(
+            (rows.numel(), candidates.numel()), generator=generator, device=device
+        )
+        distance = row_lens.unsqueeze(1) - 1 - candidates.unsqueeze(0)
+        recency = _OVERLAP_RECENCY_BONUS * torch.exp(
+            -distance.clamp_min(0).float() / _OVERLAP_RECENCY_TOKENS
+        )
+        score = (
+            candidate_relevance
+            + recency
+            + _OVERLAP_DRIFT * drift
+            + _OVERLAP_FLICKER * flicker
+        )
+        score.masked_fill_(is_sink, math.inf)
+        score.masked_fill_(distance < 0, -math.inf)
+        selected = candidates[torch.topk(score, topk, dim=1).indices]
+        positions[rows] = torch.sort(selected, dim=1).values
+    return positions
+
+
+def _strided_selected_slots(
     causal_lens: torch.Tensor,
     req_ids: torch.Tensor,
     *,
@@ -858,6 +1071,14 @@ def _prepare_dsa_attention(
         prefix_tokens = request.parameters["prefix_tokens"]
         query_tokens_per_sequence = request.parameters["query_tokens_per_sequence"]
         sequence_length = prefix_tokens + query_tokens_per_sequence
+        selection = _implemented_value(
+            "selection", request.parameters["selection"], _PREFILL_SELECTIONS
+        )
+        if selection == "overlapping" and config.pool_size != 1:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "DSA overlapping selections model single-token top-k (pool_size 1)",
+            )
         q_len_per_req = 1
         metadata = _prefill_metadata(
             batch,
@@ -873,6 +1094,9 @@ def _prepare_dsa_attention(
         batch = request.parameters["batch"]
         q_len_per_req = request.parameters["q_len_per_req"]
         sequence_length = request.parameters["sequence_length"]
+        # Decode cases do not take a selection parameter: their rows keep
+        # the strided selections.
+        selection = "strided"
         query_tokens_per_sequence = q_len_per_req
         offsets = torch.arange(
             1 - q_len_per_req,
@@ -916,18 +1140,20 @@ def _prepare_dsa_attention(
         generator=generator,
         dtype=config.dtype,
     ).to(config.kv_cache_dtype)
+    selected = _sparse_selection(
+        selection,
+        causal_lens,
+        req_ids,
+        batch=batch,
+        sequence_length=sequence_length,
+        config=config,
+        generator=generator,
+    )
     kv_cache = _randn(
-        (batch * sequence_length, 1, config.qk_head_dim),
+        (selected.kv_pool_slots, 1, config.qk_head_dim),
         generator=generator,
         dtype=config.dtype,
     ).to(config.kv_cache_dtype)
-    topk_slots, topk_lens = _selected_slots(
-        causal_lens,
-        req_ids,
-        config=config,
-        region_slots=sequence_length,
-        device="cuda",
-    )
     out = torch.empty(
         (tokens, config.local_attention_heads, config.kv_lora_rank),
         dtype=config.dtype,
@@ -940,8 +1166,8 @@ def _prepare_dsa_attention(
         "q": q,
         "kv_cache": kv_cache,
         "sparse_kv_cache": None,
-        "topk_slots": topk_slots,
-        "topk_lens": topk_lens,
+        "topk_slots": selected.slots,
+        "topk_lens": selected.lens,
         "max_seqlen_k": sequence_length if prefill else config.max_context,
         "qk_nope_head_dim": config.qk_nope_head_dim,
         "kv_lora_rank": config.kv_lora_rank,
@@ -953,6 +1179,9 @@ def _prepare_dsa_attention(
         # The benchmark times the tuned cores, which reduce the slots as
         # selected.
         "slot_order": "selection",
+        # Time the registration the case names, as the report states.
+        "override": request.registration,
+        "solution": request.solution,
     }
     if prefill:
 
@@ -973,7 +1202,8 @@ def _prepare_dsa_attention(
         "query_tokens_per_sequence": query_tokens_per_sequence,
         "sequence_length": sequence_length,
         "selected_width": config.selected_width,
-        "kv_region_slots_per_request": sequence_length,
+        "selection": selection,
+        "kv_pool_slots": selected.kv_pool_slots,
     }
     if prefill:
         parameters["prefix_tokens"] = prefix_tokens

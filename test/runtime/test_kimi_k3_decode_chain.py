@@ -77,7 +77,7 @@ def _moe(batches=(1, 8)):
     )
 
 
-def _forward(moe, mode, rows, *, sharded=False, ctx=True):
+def _forward(moe, mode, rows, *, sharded=False, ctx=True, live_rows=None):
     hidden = torch.zeros(rows, HIDDEN)
     prefix = torch.zeros(rows // 8 if sharded else rows, HIDDEN)
     return KimiLinearMoE.forward(
@@ -88,14 +88,37 @@ def _forward(moe, mode, rows, *, sharded=False, ctx=True):
         rows,
         SimpleNamespace(forward_mode=mode) if ctx else None,
         prefix_is_sharded=sharded,
+        live_rows=live_rows,
     )
+
+
+def _decode_ctx(live):
+    """A decode context whose KDA metadata counts ``live`` rows last."""
+    metadata = SimpleNamespace(query_start_loc=torch.tensor([0, 8, live]))
+    linear = SimpleNamespace(forward_metadata=metadata)
+    return SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        attn_backend=SimpleNamespace(linear_attn_backend=linear),
+        dspark_context_producer=None,
+    )
+
+
+def test_decode_live_rows_are_the_kda_metadata_last_query_offset():
+    ctx = _decode_ctx(13)
+    live = kimi_k3._decode_live_rows(ctx)
+    assert live.tolist() == [13]
+    metadata = ctx.attn_backend.linear_attn_backend.forward_metadata
+    assert live.data_ptr() == metadata.query_start_loc[2:].data_ptr()
+    ctx.forward_mode = ForwardMode.MIXED
+    assert kimi_k3._decode_live_rows(ctx) is None
 
 
 def test_decode_rows_of_a_compiled_batch_take_the_chain():
     moe = _moe()
-    assert _forward(moe, ForwardMode.DECODE, 8) == "chain"
-    hidden, prefix = moe.decode_moe.run.call_args.args
-    assert hidden.shape == prefix.shape == (8, HIDDEN)
+    live = torch.tensor([5], dtype=torch.int32)
+    assert _forward(moe, ForwardMode.DECODE, 8, live_rows=live) == "chain"
+    hidden, prefix, rows = moe.decode_moe.run.call_args.args
+    assert hidden.shape == prefix.shape == (8, HIDDEN) and rows is live
 
 
 @pytest.mark.parametrize(
@@ -366,7 +389,7 @@ def test_binding_hands_each_moe_layer_its_own_weights(monkeypatch):
     (owner,) = _Owner.built
     assert owner.kwargs == dict(
         group=("device", model.mapping.moe.tp_ep_group),
-        batches=(1, 8),
+        batches=(1, 8, 12),
         verify_width=1,
         moe_layers=2,
         beta=4.0,
@@ -476,6 +499,21 @@ def test_speculative_decoding_hands_the_chain_its_verify_width(monkeypatch):
     # Verify graphs of 1 and 8 requests run 8 and 64 rows.
     assert owner.kwargs["verify_width"] == 8
     assert owner.kwargs["batches"] == (8, 64)
+
+
+def test_a_five_token_verify_binds_every_graph_up_to_64_rows(monkeypatch):
+    layers = [_decoder(i, moe=True) for i in range(2)]
+    model = _bindable(
+        monkeypatch,
+        layers,
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=5,
+        cudagraph_capture_sizes=[1, 2, 4, 8, 16],
+    )
+    assert KimiLinearForCausalLM._prepare_decode_chain(model) is True
+    (owner,) = _Owner.built
+    # The 16-request graph's 80 rows exceed the chain's mailboxes.
+    assert owner.kwargs["batches"] == (5, 10, 20, 40)
 
 
 def test_a_layer_whose_plan_excludes_the_chain_keeps_every_layer_unbound(
@@ -601,7 +639,7 @@ def _chain_model(log, **overrides):
         if moe:
             decoder.block_sparse_moe = SimpleNamespace(
                 decode_moe=SimpleNamespace(
-                    publish=lambda x: log.append((name, "publish", x))
+                    publish=lambda x, live: log.append((name, "publish", x, live))
                 )
             )
         else:
@@ -640,18 +678,20 @@ def test_layer_chain_feeds_each_layer_from_the_previous_feed_forward():
     log = []
     model = _chain_model(log)
     hidden = torch.zeros(2, HIDDEN)
-    ctx = SimpleNamespace(dspark_context_producer=None)
+    ctx = _decode_ctx(1)
     out, aux = KimiLinearModel._forward_decode_chain(model, None, hidden, ctx)
     assert out.shape == hidden.shape and aux is None
     assert log[0][:2] == ("dense", "enter") and log[0][2] is hidden
+    live = log[4][3]
+    assert live.tolist() == [1]
     assert log[1:] == [
         ("dense", "leave", "dense.attn"),
         ("moe0", "enter", "dense.mlp"),
         ("moe0", "leave", "moe0.attn"),
-        ("moe0", "publish", "moe0.x"),
+        ("moe0", "publish", "moe0.x", live),
         ("moe1", "enter", "ring"),
         ("moe1", "leave", "moe1.attn"),
-        ("moe1", "publish", "moe1.x"),
+        ("moe1", "publish", "moe1.x", live),
         ("final", "ring"),
         ("join",),
     ]
@@ -785,7 +825,7 @@ def test_binding_gives_every_layer_its_entry_and_exit(monkeypatch):
     (attention,) = _Attention.built
     assert attention.kwargs == dict(
         group=("device", model.mapping.attn.tp_group),
-        batches=(1, 8),
+        batches=(1, 8, 12),
         moe=_Owner.built[0],
     )
     for i, (decoder, kwargs) in enumerate(attention.layers):
@@ -812,7 +852,7 @@ def test_binding_gives_every_layer_its_entry_and_exit(monkeypatch):
         num_blocks=2,
     )
     assert model.model.decode_final == "closing"
-    assert model.model.decode_batches == (1, 8)
+    assert model.model.decode_batches == (1, 8, 12)
 
 
 @pytest.mark.parametrize(
@@ -946,16 +986,12 @@ def _capturing_model(log, stream):
 
 
 def _dspark_ctx(rows):
-    return SimpleNamespace(
-        dspark_context_producer=_Producer(),
-        target_capture_sink=None,
-        num_extends=0,
-        bs=rows,
-        input_num_tokens=rows,
-        attn_backend=SimpleNamespace(
-            decode_window_locations=lambda: torch.arange(rows + 5)
-        ),
-    )
+    ctx = _decode_ctx(rows)
+    ctx.attn_backend.decode_window_locations = lambda: torch.arange(rows + 5)
+    ctx.dspark_context_producer = _Producer()
+    ctx.target_capture_sink, ctx.num_extends = None, 0
+    ctx.bs = ctx.input_num_tokens = rows
+    return ctx
 
 
 def test_layer_chain_captures_each_output_once_the_next_entry_formed_it():
@@ -1007,7 +1043,7 @@ def test_layer_chain_collects_eagle3_outputs_after_the_next_entry():
     left; each is a copy the later prefix updates do not change."""
     log = []
     model = _chain_model(log, eagle3_layers_to_capture=(1, 3))
-    ctx = SimpleNamespace(dspark_context_producer=None)
+    ctx = _decode_ctx(2)
     hidden = torch.zeros(2, HIDDEN)
     _, aux = KimiLinearModel._forward_decode_chain(model, None, hidden, ctx)
     assert [a.shape for a in aux] == [hidden.shape] * 2

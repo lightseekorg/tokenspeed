@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GPU release/resume checks for the DSA top-k's persistent workspace."""
+"""GPU release/resume checks for the DSA top-k persistent buffers."""
 
 import subprocess
 import sys
@@ -43,10 +43,14 @@ def _ordinary_bytes() -> int:
 
 
 def _check_workspace_survives_release() -> None:
-    """Release and resume the GVR workspace the runtime's region allocates."""
+    """Release and resume the GVR workspace and DeepGEMM cached constant buffers
+    allocated under the memory saver."""
     import tokenspeed_kernel.workspace as workspace
-    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.sampling import vocab_shard_topk
     from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
+    from tokenspeed_kernel.selection import select_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
@@ -55,6 +59,8 @@ def _check_workspace_survives_release() -> None:
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     # What ModelExecutor registers before warmup and capture.
     workspace.set_zeroed_state_region(partial(saver.named_region, "workspace"))
+    workspace.register_workspace_region(partial(saver.named_region, "workspace"))
+    device = torch.device("cuda", torch.cuda.current_device())
     width, q_len_per_req, topk = 1 << 17, 1, 2048
     with saver.named_region("executor_inputs"):
         generator = torch.Generator(device="cuda").manual_seed(5)
@@ -66,8 +72,69 @@ def _check_workspace_survives_release() -> None:
         out = torch.empty(len(lengths), topk, dtype=torch.int32, device="cuda")
         row_starts = torch.zeros_like(seq_lens)
         prefill_out = torch.empty_like(out)
+        # Exercises GVR's shared workspace through the vocabulary selection path.
+        shard = torch.randn(
+            64, 25256, dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        pairs = torch.empty((64, 32), device="cuda")
+        expected_ids = shard.argsort(dim=1, descending=True, stable=True)[:, :16].cpu()
+
+    if current_platform().arch_version in (
+        ArchVersion(10, 0),
+        ArchVersion(10, 3),
+        ArchVersion(10, 7),
+    ):
+        selected = select_kernel(
+            "sampling",
+            "vocab_shard_topk",
+            format_signature(logits=dense_tensor_format(shard.dtype)),
+            traits={
+                "n": shard.shape[1],
+                "k": 16,
+                "softcap": False,
+                "softcap_form": None,
+                "vocab_mask": False,
+                "values_out": False,
+                "halo_out": False,
+            },
+        )
+        assert selected.name == "cute_dsl_gvr_vocab_shard_topk"
+
+    def select_vocab() -> None:
+        vocab_shard_topk(
+            shard,
+            16,
+            None,
+            0,
+            pairs,
+            softcap=None,
+            softcap_form=None,
+            vocab_mask=None,
+            values_out=None,
+            halo_out=None,
+        )
+        assert torch.equal(pairs[:, 16:].long().cpu(), expected_ids)
+
+    # First touch comes from vocabulary selection before DSA is imported, so
+    # lazy workspace registration via add_state_region_setter is exercised too.
+    with kernel_warmup(enabled=True):
+        select_vocab()
+
+    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa_deep_gemm
+
+    # Exercise lazy allocation + growth of DeepGEMM persistent constant buffers.
+    req_rows = dsa_deep_gemm._request_rows(16, device, 4)
+    if req_rows is not None:
+        req_rows = dsa_deep_gemm._request_rows(64, device, 4)
+        req_rows_ptr = req_rows.data_ptr()
+        want_req_rows = req_rows.cpu()
+    else:
+        req_rows_ptr = None
+        want_req_rows = None
 
     def select() -> torch.Tensor:
+        select_vocab()
         # Rows [0, length) select the same keys as the decode rows.
         cute_dsl.gvr_prefill_topk(
             logits, row_starts, seq_lens, max_row_keys=width, out=prefill_out
@@ -77,25 +144,36 @@ def _check_workspace_survives_release() -> None:
         )
         return torch.stack((prefill_out, out)).sort(dim=2).values.cpu()
 
-    # The first call allocates the workspace; the prefill warmup's own launches
-    # then take it as GVR's default instead of allocating another.
+    # Warmup has no explicit CUDA ordinal; selection gets one from the logits.
+    # Both must use the same workspace in the memory saver's region.
     with kernel_warmup(enabled=True):
+        cute_dsl.warmup_gvr_prefill_topk(
+            topk, logits.dtype, torch.device("cuda"), pdl=pdl_enabled()
+        )
         expected = select()
     for row, length in enumerate(lengths):
         want = logits[row, :length].topk(topk).indices.sort().values.cpu()
         assert torch.equal(expected[0, row], want.to(torch.int32)), row
         assert torch.equal(expected[1, row], want.to(torch.int32)), row
-    for _ in range(3):
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        saver.pause()
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        ordinary_bytes = _ordinary_bytes()
-        assert ordinary_bytes == 0, ordinary_bytes
-        saver.resume()
-        # A workspace that lost its zeros miscounts the multi-CTA rows.
-        assert torch.equal(select(), expected)
+    try:
+        for _ in range(3):
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            saver.pause()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary_bytes = _ordinary_bytes()
+            assert ordinary_bytes == 0, ordinary_bytes
+            saver.resume()
+            # A workspace that lost its zeros miscounts the multi-CTA rows.
+            assert torch.equal(select(), expected)
+            if req_rows_ptr is not None:
+                resumed_rows = dsa_deep_gemm._request_rows(64, device, 4)
+                assert resumed_rows is not None
+                assert resumed_rows.data_ptr() == req_rows_ptr
+                assert torch.equal(resumed_rows.cpu(), want_req_rows)
+    finally:
+        workspace.register_workspace_region(None)
 
 
 @pytest.mark.skipif(

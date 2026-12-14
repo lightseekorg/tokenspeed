@@ -12,8 +12,7 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
-
-from .primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.primitives import (
     NEG_ZERO_F32_BITS,
     VEC_BF16,
     bf16x8_to_packed_u32x4,

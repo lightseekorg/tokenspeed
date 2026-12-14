@@ -218,3 +218,44 @@ def test_completion_preserves_many_binary_chunks():
         completion.add(chunk)
     completion.add(_chunk([], [], [], "length"))
     assert completion.output_full_vocab_topk == row * 4096
+
+
+def _launch(monkeypatch, server_args: list[str]) -> tuple[WireDriver, list[str]]:
+    """A real driver over a stand-in engine, and the command it started."""
+    listener = MagicMock()
+    listener.handshake_address = "tcp://127.0.0.1:12345"
+    monkeypatch.setattr(
+        wire_driver, "FrontendListener", MagicMock(bind=lambda **kwargs: listener)
+    )
+    process = MagicMock()
+    process.poll.return_value = None
+    commands = []
+
+    def popen(command, **kwargs):
+        commands.append(command)
+        return process
+
+    monkeypatch.setattr(wire_driver.subprocess, "Popen", popen)
+    driver = WireDriver(
+        server_args, num_engines=1, routing="round_robin", startup_timeout_s=5
+    )
+    return driver, commands[0]
+
+
+def test_driver_gives_an_engine_without_a_port_a_free_one(monkeypatch):
+    driver, command = _launch(monkeypatch, ["--model", "m"])
+
+    assert command.count("--port") == 1
+    port = int(command[command.index("--port") + 1])
+    assert 0 < port < 65536
+    assert driver.server_args == ["--model", "m"]
+
+
+@pytest.mark.parametrize("port", [["--port", "4321"], ["--port=4321"]])
+def test_driver_keeps_an_explicit_port(monkeypatch, port):
+    server_args = ["--model", "m", *port]
+    driver, command = _launch(monkeypatch, server_args)
+
+    assert [a for a in command if a.startswith("--port")] == port[:1]
+    assert command[3 : 3 + len(server_args)] == server_args
+    assert driver.server_args == server_args

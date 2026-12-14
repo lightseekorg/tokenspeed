@@ -50,6 +50,7 @@ from tokenspeed.runtime.engine.io_struct import (
 )
 from tokenspeed.runtime.engine.request_timing import RequestTiming
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+from tokenspeed.runtime.utils.network import get_free_port
 
 # How long one message may wait for an engine's socket.
 _SEND_TIMEOUT_S = 60.0
@@ -159,7 +160,9 @@ class WireDriver:
 
         Args:
             server_args: The engine's command line (``ServerArgs``), without
-                the frontend address, which the driver adds.
+                the frontend address, which the driver adds. Without
+                ``--port``, the engine gets a free one, since it derives its
+                internal ports from it and engines on one host must differ.
             num_engines: The engine's attention-DP ranks.
             routing: How requests are placed on them: ``"round_robin"``,
                 ``"least_in_flight"`` or ``"minimum_cache_usage"``, or
@@ -189,12 +192,15 @@ class WireDriver:
         self.routing = routing
         self.startup_timeout_s = startup_timeout_s
         self._encoder = MsgpackEncoder()
+        has_port = any(a == "--port" or a.startswith("--port=") for a in server_args)
+        port_args = [] if has_port else ["--port", str(get_free_port())]
         self.process = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
                 "tokenspeed.runtime.entrypoints.engine",
                 *server_args,
+                *port_args,
                 "--data-parallel-address",
                 "127.0.0.1",
                 "--data-parallel-rpc-port",
@@ -278,12 +284,19 @@ class WireDriver:
                     )
         return [completions[request.rid] for request in requests]
 
-    def control(self, operation) -> list:
+    def control(self, operation, *, timeout_s: float | None = None) -> list:
         """Run a control operation (``zmq_wire.CONTROL_REQUESTS``) on every
-        engine; each engine's reply."""
+        engine; each engine's reply.
+
+        ``timeout_s`` optionally bounds the owned operation, including queued
+        time. Expiry after dispatch closes the frontend; rebuild the engine
+        group before attaching a new one. None preserves unbounded operations.
+        """
 
         async def run():
-            replies = await self.frontend.control([zmq_wire.encode_control(operation)])
+            replies = await self.frontend.control(
+                [zmq_wire.encode_control(operation)], timeout_s=timeout_s
+            )
             return [zmq_wire.decode_control_output(frames[0]) for frames in replies]
 
         return asyncio.run(run())

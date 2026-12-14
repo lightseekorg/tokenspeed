@@ -50,6 +50,7 @@ from test.runtime.conftest import (  # noqa: E402
     KIMI_STATE_GROUPS,
     requires_cuda,
 )
+from test.runtime.kda_torch_reference import kda_logical_conv
 from test.runtime.scheduler_driver import make_extend_result_event  # noqa: E402
 from test.runtime.test_kimi_k3_kda import (  # noqa: E402
     _LOWER_BOUND,
@@ -187,8 +188,6 @@ class _ScheduledKDA:
         self.tokens: dict[str, list[int]] = {}
         self.computed: dict[str, int] = {}
         self.previous_tables: dict[str, list[int]] = {}
-        self.released = {group: set() for group in KIMI_STATE_GROUPS}
-        self.reused_outputs = {group: set() for group in KIMI_STATE_GROUPS}
 
     def submit(self, request_id: str, tokens: list[int], prompt_tokens: int):
         self.tokens[request_id] = tokens
@@ -310,7 +309,12 @@ class _ScheduledKDA:
                         batch.execution_slots[0],
                     )
                     if component == "recurrent_state"
-                    else self.pool.get_component(layer, component)[state_block].clone()
+                    else kda_logical_conv(
+                        self.kernel.backend,
+                        layer,
+                        state_block,
+                        batch.execution_slots[0],
+                    )
                 )
             # Convolution stores raw projections, not the post-convolution
             # values. This independent check also detects a wrong read/write id.
@@ -324,13 +328,12 @@ class _ScheduledKDA:
             if request_id == "source" and is_prefill:
                 row = tables[group][0]
                 previous = self.previous_tables.get(group, [])
-                # Each chunk reads the previous chunk's block from slot 0 and
-                # writes a fresh slot 1; the block that left the row was the
-                # zeroed block the first chunk read or an interior chunk end
-                # nobody published.
-                self.released[group] |= set(previous) - set(row) - {0}
-                if state_block in self.released[group]:
-                    self.reused_outputs[group].add(state_block)
+                # Cold start leaves slot 0 null and allocates only slot 1;
+                # non-publishing intermediate chunks evolve slot 1 in place
+                # with slot 0 null.
+                assert row[STATE_INPUT_SLOT] == 0
+                if previous:
+                    assert row == previous
                 self.previous_tables[group] = row
 
         # Feedback follows actual GPU completion, as the execution-result
@@ -397,10 +400,9 @@ def test_scheduler_recycles_unpublished_state_without_changing_kda_or_resume():
         steps += 1
         assert active.scheduler.empty_lcm_blocks() > 0
         if steps == 3:
-            # Packing is one block per parent. An interior chunk end is not a
-            # publication point, so the zeroed block the first chunk read and
-            # the first chunk's own block are back in the pool once the chunk
-            # after each has read what it needed.
+            # Packing is one block per parent. Cold-start prefill allocates
+            # only slot 1 and intermediate chunks evolve it in place, holding
+            # one State block per group throughout prefill.
             materialized = sum(
                 block > 0
                 for rows in actual.tables.values()
@@ -413,12 +415,13 @@ def test_scheduler_recycles_unpublished_state_without_changing_kda_or_resume():
             assert active.scheduler.empty_lcm_blocks() == (
                 _USABLE_BLOCKS - materialized - prompt_tail_copy_in
             )
-            assert all(len(active.released[group]) == 2 for group in KIMI_STATE_GROUPS)
 
-    # The released parents cycle through the allocator and become real GPU
-    # output destinations again. Unpublished working state returns directly
-    # to the pool, keeping the entire prefill below capacity.
-    assert all(active.reused_outputs[group] for group in KIMI_STATE_GROUPS)
+    # Every prefill chunk evolved the single live block in place with slot 0 null.
+    assert all(
+        active.previous_tables[group][STATE_INPUT_SLOT] == 0
+        and active.previous_tables[group][STATE_LIVE_SLOT] > 0
+        for group in KIMI_STATE_GROUPS
+    )
 
     # The prompt-end state is the live block of the final chunk; the first
     # decode reads it from slot 0 and writes a fresh live block, so it stays

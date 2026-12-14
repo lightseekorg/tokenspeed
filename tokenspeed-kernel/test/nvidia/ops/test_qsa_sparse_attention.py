@@ -29,6 +29,7 @@ import pytest
 import tokenspeed_kernel.ops.attention.qsa as qsa_module
 import torch
 from tokenspeed_kernel.numerics.torch.attention.qsa import (
+    torch_qsa_fp8_single_tile,
     torch_qsa_selected_attention,
 )
 from tokenspeed_kernel.ops.attention.qsa import (
@@ -141,6 +142,56 @@ def _prims_case(*, lengths, prefixes, kv_heads, shared_candidates, block_size, d
         enable_pdl=False,
     )
     return q, k, v, selected, metadata
+
+
+def test_prims_qsa_fp8_queries_match_reference_and_replay(device):
+    if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
+        pytest.skip("PrimTS QSA requires SM100 or SM103")
+    q, k, v, slots, metadata = _prims_case(
+        lengths=(4, 4),
+        prefixes=(65, 17),
+        kv_heads=2,
+        shared_candidates=False,
+        block_size=4,
+        device=device,
+    )
+    fp8 = torch.float8_e4m3fn
+    q, k, v = q.to(fp8), k.to(fp8), v.to(fp8)
+    kwargs = dict(
+        max_seqlen_q=4,
+        k_scale=0.5,
+        v_scale=0.75,
+        sparse_metadata=metadata,
+        override=None,
+        solution=None,
+    )
+    kernel = select_qsa_sparse_attention_kernel(q, k, v, slots, **kwargs)
+    assert kernel.name == "flashinfer_prims_qsa_sparse_attention"
+
+    def run(q_scale):
+        return qsa_sparse_attention(
+            q,
+            k,
+            v,
+            slots,
+            scale=1 / 16,
+            metadata_capacity_rows=None,
+            q_scale=q_scale,
+            **kwargs,
+        )
+
+    k_ref, v_ref = k.bfloat16(), v.bfloat16()
+
+    expected = torch_qsa_fp8_single_tile(q, k_ref, v_ref, slots, 0.25 / 32, 0.75)
+    torch.testing.assert_close(run(0.25), expected, atol=5e-3, rtol=1e-2)
+    with pytest.raises(TypeError, match="Python scalar"):
+        run(torch.tensor(0.25, dtype=torch.float32, device=device))
+    graph = torch.cuda.CUDAGraph()
+    with capture_session(graph), torch.cuda.graph(graph):
+        output = run(0.25)
+    output.zero_()
+    graph.replay()
+    torch.testing.assert_close(output, expected, atol=5e-3, rtol=1e-2)
 
 
 @pytest.mark.parametrize("shared_candidates", [False, True])
@@ -408,7 +459,7 @@ def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
         )
 
     # Clear the compiler lookup cache; live plans retain their own binaries.
-    decode._get_compiled_decode.cache_clear()
+    decode.get_compiled_decode.cache_clear()
     original_k, original_v = k.clone(), v.clone()
     with (
         kernel_warmup(enabled=False),
@@ -417,7 +468,7 @@ def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
         forward(*case((1,)))
     torch.testing.assert_close(k, original_k, atol=0, rtol=0)
     torch.testing.assert_close(v, original_v, atol=0, rtol=0)
-    misses = decode._get_compiled_decode.cache_info().misses
+    misses = decode.get_compiled_decode.cache_info().misses
     # Check every native-legal group independently of the adapter's candidates,
     # including short routes and both native scheduler choices.
     max_rows = get_autotune_max_num_tokens()
@@ -449,12 +500,12 @@ def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
                 kv_scale_factors=None,
                 split_kv=False,
             )
-            assert decode._get_compiled_decode.cache_info().misses == misses
+            assert decode.get_compiled_decode.cache_info().misses == misses
             torch.testing.assert_close(output[row_ids], expected, atol=4e-3, rtol=1e-2)
     for lengths in ((7,), (128,), (1024,), (5, 3), (511, 513), (8,) + (1,) * 120):
         q, selected, metadata = case(lengths)
         eager = forward(q, selected, metadata)
-        assert decode._get_compiled_decode.cache_info().misses == misses
+        assert decode.get_compiled_decode.cache_info().misses == misses
         row_ids = [0, q.shape[0] - 1]
         torch.testing.assert_close(
             eager[row_ids],
@@ -469,7 +520,7 @@ def test_prims_qsa_startup_warms_query_groups_and_schedulers(device):
         graph.replay()
         expected = _reference(q[row_ids], k, v, selected[row_ids], 1 / 16)
         torch.testing.assert_close(captured[row_ids], expected, atol=4e-3, rtol=1e-2)
-        assert decode._get_compiled_decode.cache_info().misses == misses
+        assert decode.get_compiled_decode.cache_info().misses == misses
 
 
 def test_prims_qsa_kernel_warmup_does_not_enable_extra_compilation(device):
@@ -505,15 +556,15 @@ def test_prims_qsa_kernel_warmup_does_not_enable_extra_compilation(device):
             sparse_metadata=metadata,
         )
 
-    decode._get_compiled_decode.cache_clear()
+    decode.get_compiled_decode.cache_clear()
     with autotune(tune_mode=False, tuning_buckets=None, round_up=None):
         with kernel_warmup(enabled=False):
             forward()
-        misses = decode._get_compiled_decode.cache_info().misses
+        misses = decode.get_compiled_decode.cache_info().misses
         assert misses > 0
         with kernel_warmup(enabled=True):
             actual = forward()
-    assert decode._get_compiled_decode.cache_info().misses == misses
+    assert decode.get_compiled_decode.cache_info().misses == misses
     torch.testing.assert_close(
         actual, _reference(q, k, v, slots, 1 / 16), atol=4e-3, rtol=1e-2
     )

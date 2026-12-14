@@ -74,7 +74,9 @@ def test_local_tail_matches_projection_and_add_without_process_group(rows):
     actual = (
         comm.up_proj_ag(latent, comm.shared_rs(shared), prefix)
         if rows <= 32
-        else comm.up_proj_inject_ar(latent, shared, prefix)
+        else comm.up_proj_inject_ar(
+            latent, shared, prefix, attention_mix=None, next_mix=None
+        )
     )
     expected = (
         routed.float() @ projection.weight.float().T + prefix.float() + shared.float()

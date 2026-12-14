@@ -74,11 +74,29 @@ class CommBackend(ABC):
         """Broadcast in place when prepared; otherwise let the caller fall back."""
         return False
 
+    def prepare_broadcast(self, group: Group, cap_bytes: int, timeout_ns: int) -> bool:
+        """Collectively prepare a one-hop ``broadcast_from_first_rank``.
+
+        Payloads of up to ``cap_bytes`` take it; False keeps the generic
+        broadcast.
+        """
+        return False
+
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         """Reduce 1-D int64 ``words`` with MAX over ``group`` in place when a
         model prepared the group's word MAX; False lets the caller run
         ``all_reduce`` MAX. Only group-wide facts decide, so every rank takes
         the same path."""
+        return False
+
+    def prepare_word_max(self, group: Group, max_rows: int) -> bool:
+        """Prepare ``group``'s word MAX (``try_word_max``) for calls of up to
+        ``max_rows`` words, unless one is prepared already.
+
+        Collective: every rank of the group calls it in the same order,
+        before graph capture. Returns whether the group's word MAX takes
+        ``max_rows`` words; False keeps ``all_reduce`` MAX.
+        """
         return False
 
     def prepare_shard_exchange(
@@ -99,6 +117,36 @@ class CommBackend(ABC):
         ``all_gather_float_words_single`` calls of up to ``float_cap_bytes``
         (0 for none); False keeps the generic collectives.
         """
+        return False
+
+    def reserve_pull_exchange(self, group: Group, max_bytes: int) -> None:
+        """Reserve the memory :meth:`prepare_pull_exchange` takes for
+        ``group``, before the backend's shared buffers exist. Nothing where
+        the backend prepares none."""
+
+    def prepare_pull_exchange(self, group: Group, max_bytes: int) -> bool:
+        """Collectively prepare an exchange that pulls lent inputs in place.
+
+        Inputs of up to ``max_bytes`` per rank from
+        :meth:`acquire_exchange_input` are then storage the exchange lends,
+        which an ``all_gather_single`` or even ``all_to_all_single`` over
+        ``group`` pulls from every rank in one hop
+        (:meth:`lends_exchange_input`). A group that has one already keeps
+        it. Every rank of ``group`` calls this in the same order, before
+        graph capture, after :meth:`reserve_pull_exchange`.
+
+        Returns:
+            Whether the group's lent inputs hold ``max_bytes``; False keeps
+            the generic collectives for inputs past the lent capacity.
+        """
+        return False
+
+    def lends_exchange_input(self, nbytes: int, group: Group) -> bool:
+        """Whether :meth:`acquire_exchange_input` of ``nbytes`` lends storage
+        the group's exchanges pull in place, so that a producer that would
+        otherwise write elsewhere pays a copy into it only where the copy
+        buys the one-hop exchange. Host values only: every rank of ``group``
+        decides alike."""
         return False
 
     def all_gather_float_words_single(
@@ -360,6 +408,27 @@ class CommBackend(ABC):
 
         return False
 
+    def defers_all_reduce_to_mhc_post(self) -> bool:
+        """Whether a deferred producer all-reduce completes in all_reduce_mhc_post.
+
+        Such a backend fuses the reduction with the mHC post alone, and the
+        consumer computes its own input; otherwise all_reduce_mhc_norm fuses
+        the post and the consumer's input norm.
+        """
+        return False
+
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Whether ``all_reduce_mhc_post`` fuses a producer output shaped like ``x``.
+
+        Selects fusion before the producer runs: ``x`` describes the
+        anticipated [T, H] BF16 output, in producer-direct or ordinary memory.
+        The answer depends on that spec, the group, the backend configuration
+        (platform, routing, deterministic and batch-invariant collectives) and
+        the prepared state. The configuration must stay fixed and alike on
+        every rank until the fused operation runs, so every rank agrees.
+        """
+        return False
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,
@@ -367,6 +436,7 @@ class CommBackend(ABC):
         post: torch.Tensor,
         comb: torch.Tensor,
         group: Group,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Sum ``tensor`` over ``group`` and apply the hc=4 mHC post in one step.
 
@@ -377,6 +447,8 @@ class CommBackend(ABC):
             post: FP32 post coefficients [T, 4].
             comb: FP32 combination [T, 4 input, 4 output].
             group: Global ranks participating in the reduction.
+            addend: Optional BF16 [T, H] second term of this rank's partial
+                (tensor + addend, rounded as a BF16 add).
 
         Returns:
             The new BF16 residual streams [T, 4, H], or None when the backend
@@ -554,6 +626,8 @@ class CommBackend(ABC):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor: ...
 
     @abstractmethod

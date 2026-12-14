@@ -83,6 +83,7 @@ def backend_pair(request):
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
+            enable_packed_verify=False,
         )
         return implementation(config), implementation(
             replace(config, enable_output_cumulative_probs=True)

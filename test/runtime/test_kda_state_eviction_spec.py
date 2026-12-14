@@ -35,6 +35,7 @@ _TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.dirname(_TEST_DIR))
 from test.runtime.conftest import KIMI_STATE_GROUPS, requires_cuda
+from test.runtime.kda_torch_reference import kda_logical_conv
 from test.runtime.test_kimi_k3_kda import (
     _assert_close,
     _backend,
@@ -241,9 +242,18 @@ class _KDA:
                     self.backend, layer, tables[group][0][STATE_LIVE_SLOT], request_slot
                 )
                 if component == "recurrent_state" and request_slot is not None
-                else self.pool.get_component(layer, component)[
-                    tables[group][0][STATE_LIVE_SLOT]
-                ].clone()
+                else (
+                    kda_logical_conv(
+                        self.backend,
+                        layer,
+                        tables[group][0][STATE_LIVE_SLOT],
+                        request_slot,
+                    )
+                    if request_slot is not None
+                    else self.pool.get_component(layer, component)[
+                        tables[group][0][STATE_LIVE_SLOT]
+                    ].clone()
+                )
             )
             for layer, group in zip(_LAYERS, KIMI_STATE_GROUPS, strict=True)
             for component in _COMPONENTS

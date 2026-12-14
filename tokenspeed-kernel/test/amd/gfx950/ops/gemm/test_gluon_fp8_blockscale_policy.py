@@ -69,12 +69,53 @@ def test_public_fp32_requires_canonical_scales():
         ((1616, 1024, 4096), (128, 128, 8, 2), 2),
         ((1616, 2048, 4096), (128, 128, 8, 1), 2),
         ((3536, 4096, 512), (256, 256, 8, 1), 2),
+        # Measured overrides end at their last row bound.
+        ((256, 2688, 6144), (128, 128, 8, 6), 2),
+        ((257, 2688, 6144), (128, 128, 8, 4), 2),
+        # o_proj's override starts at 64 rows: fewer keep the derived split.
+        ((63, 6144, 4096), (64, 64, 4, 8), 0),
+        ((64, 6144, 4096), (64, 64, 4, 4), 2),
+        # Large-M overrides past the moderate-M kernel's buckets.
+        ((1537, 2688, 6144), (256, 256, 8, 3), 2),
+        ((1793, 2688, 6144), (256, 256, 8, 2), 2),
+        ((2816, 2688, 6144), (256, 256, 8, 2), 2),
+        ((2817, 2688, 6144), (128, 128, 8, 1), 2),
+        ((3073, 2688, 6144), (256, 256, 8, 1), 2),
+        ((1025, 2048, 2048), (128, 128, 8, 1), 2),
+        ((4096, 2048, 2048), (128, 128, 8, 1), 2),
+        ((4097, 2048, 2048), (256, 256, 8, 1), 2),
     ],
 )
 def test_fp32_shape_policy_boundaries(shape, expected, hint):
     config = mm._fp32_launch_config(*shape)
     assert tuple(config) == expected
     assert mm._fp32_pipeline_waves_per_eu(*shape, config) == hint
+
+
+@pytest.mark.parametrize(
+    "shape,rows",
+    [
+        # 352 large tiles: one wave of 23 tile rows, then 99 tiles.
+        ((8192, 2688, 6144), 5888),
+        ((5888, 2688, 6144), 0),
+        ((3072, 6144, 4096), 2560),
+        ((6144, 6144, 4096), 5120),
+        # The remainder needs more than half a wave of tiles.
+        ((4096, 6144, 4096), 0),
+        ((7168, 4096, 2048), 0),
+        # The single launch's last wave still holds the remainder.
+        ((7712, 6144, 4096), 0),
+        ((8192, 6144, 4096), 0),
+        ((5120, 4096, 2048), 4096),
+        # Below one wave, or a split-K configuration.
+        ((2000, 2688, 6144), 0),
+        ((2304, 2688, 6144), 0),
+        # Wider than one wave of tile columns.
+        ((4096, 256 * 257, 512), 0),
+    ],
+)
+def test_fp32_whole_wave_row_bands(shape, rows):
+    assert mm._fp32_full_wave_rows(*shape) == rows
 
 
 @pytest.mark.parametrize(
@@ -85,6 +126,10 @@ def test_fp32_shape_policy_boundaries(shape, expected, hint):
         (129, 144, 1056),
         (641, 1152, 576),
         (641, 1152, 5120),
+        (37, 2688, 6144),
+        (200, 2688, 6144),
+        (100, 6144, 4096),
+        (300, 4096, 2048),
     ],
 )
 def test_fp32_ragged_partitions_have_work_and_legal_wave_tiles(m, n, k):

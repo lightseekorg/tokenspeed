@@ -41,7 +41,7 @@ def _owned_replay(records, row_slots, generations, valid, slot, C, S):
 
 
 @triton.jit(
-    do_not_specialize=["C", "B", "S", "N"],
+    do_not_specialize=["C", "B", "S", "N", "T"],
     do_not_specialize_on_alignment=["input_slots"],
 )
 def pending_metadata(
@@ -72,6 +72,7 @@ def pending_metadata(
     B,
     S,
     N,
+    T,
     L: tl.constexpr,
     LB: tl.constexpr,
     OP: tl.constexpr,
@@ -101,6 +102,9 @@ def pending_metadata(
         usable &= tl.load(valid + tl.maximum(code, 0))
         usable &= tl.load(generations + tl.maximum(code, 0)) == tl.load(record)
         usable &= tl.load(record + 2) == tl.load(input_frontier + slot)
+        # At verify time each layer can use the same matched prefix.
+        length = tl.load(steps + tl.maximum(code, 0), usable, 0)
+        tl.store(current_steps + row, length)
         tl.store(slots + row, slot)
         tl.store(rows + row, tl.where(usable, code, -1).to(tl.int32))
         if live:
@@ -134,7 +138,7 @@ def pending_metadata(
         layer = tl.arange(0, LB)
         slot = tl.load(slots + row).to(tl.int64)
         live = (row < B) & (slot > 0) & (slot < S - 1)
-        count = tl.minimum(4, tl.maximum(0, tl.load(input_accepted + row, row < B, 0)))
+        count = tl.minimum(T, tl.maximum(0, tl.load(input_accepted + row, row < B, 0)))
         page_offset = layer.to(tl.int64) * B + row
         live_layer = (layer < L) & (row < B)
         source = tl.load(input_reads + page_offset, live_layer, -1)
@@ -148,10 +152,10 @@ def pending_metadata(
             == 0
         )
         needs_copy = tl.sum(((source != destination) & (layer < L)).to(tl.int32), 0) > 0
-        defer = live & (count > 0) & ~tl.load(current_stopped + row) & same_pages
         current_bank = tl.load(bank).to(tl.int64)
         new_code = current_bank * C + row
         old_code = tl.load(rows + row).to(tl.int64)
+        defer = live & (count > 0) & ~tl.load(current_stopped + row) & same_pages
         if old_code >= 0:
             if tl.load(consumed + old_code):
                 tl.store(valid + old_code, False)

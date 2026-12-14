@@ -22,13 +22,22 @@ KiB-page aarch64 kernels, where a 100 GB table spans 1.5 M GPU pages), against
 can also share.
 
 `mxfp8_row_gather` reads `[D E4M3 codes | D/32 UE8M0 scales]` rows and writes
-them as a GEMM's group-32 MXFP8 activation: the codes and canonical scales that
+them as a GEMM's group-32 MXFP8 activation: the codes and UE8M0 scales that
 quantizing the dequantized BF16 rows (1e-4 amax floor) would produce, without
 materializing BF16. When a host table is consumed exclusively through MXFP8
 gathers, `canonicalize_mxfp8_table` rewrites its rows in place once after load
 (zero extra persistent host memory) so `canonical_mxfp8_row_gather` can copy
 the pre-canonicalized bytes and scales directly on every forward without
 repeating the FP8->FP32->amax->FP8 round trip.
+
+Both gathers write the scales in the layout their GEMM reads, which the caller
+names explicitly (`scale_layout`): `"canonical"` is contiguous uint8
+`[tokens, columns * D / 32]`, which every MXFP8 GEMM path takes. `"packed"` is
+int32 `[tokens, columns * D / 128]` words, four group exponents per
+little-endian word, MN-major with strides `(1, pad4(tokens))`: the layout the
+group-32 quantizers write for `fp8_projection`, which reads it without a
+scale-repack pass. Packed scales need `columns * D` divisible by 128; a word
+may hold the exponents of several lookups, so the gather writes them bytewise.
 
 Large `mxfp8_row_gather` lookups (at least `_SORT_MIN_ROWS` rows) sort the ids
 first, so neighbouring rows share GPU page walks, and read each distinct row
@@ -37,3 +46,23 @@ copy fills the rest of the run. Sorting stays on the device, so the launch
 grids do not depend on the ids. Each program of the sorted path reads several
 rows at once to keep more host reads in flight. Smaller lookups keep one
 unsorted row per program, where sorting would cost more than it saves.
+
+## Ascend peer Engram tables
+
+On Ascend 950, `--engram-group-size` selects HBM row sharding with
+DeepEP-Ascend across one engine in a single scale-up domain. Each worker
+loads only its local E4M3 and UE8M0 checkpoint rows. Once all workers publish
+the immutable tables, TokenSpeed releases their CPU staging storage. Each
+Engram layer fetches its global hash IDs from the owning NPUs. The native
+FP8 projection consumes the retrieved E4M3 codes and packed UE8M0 scales.
+Invalid IDs yield zero codes and unit scales. BF16 consumers expand the
+same retrieved rows. Each chunk owns its result before the next fetch
+reuses the receive buffer, whose capacity is bounded at startup.
+
+For host offload on Ascend 950, the writer fills a shared packed table and
+each worker registers its mapping with CANN before the first gather.
+`host_uint8_row_gather` reads the registered address directly. Small batches
+read one host row per ID. At 32,768 IDs the Ascend implementation switches
+to sorting on the NPU and reads each distinct valid row once. A second
+kernel fills duplicates from device memory in their original positions.
+Negative and out-of-range IDs return zero rows.

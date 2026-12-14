@@ -1027,6 +1027,7 @@ class InklingSparseMoeBlock(nn.Module):
                     num_global_tokens=num_global_tokens,
                     max_num_tokens_per_gpu=max_tokens_per_gpu,
                     do_finalize=False,
+                    routing_staged=False,
                 )
             # One fused epilogue applies routed weights + shared sink gammas (full [T, k+S]) and sums.
             out = moe_finalize_fuse_shared(
@@ -1061,6 +1062,7 @@ class InklingSparseMoeBlock(nn.Module):
                         topk_output=topk_output,
                         num_global_tokens=num_global_tokens,
                         max_num_tokens_per_gpu=max_tokens_per_gpu,
+                        routing_staged=False,
                     )
                     with fork.branch():
                         shared_out = self.shared_experts(x, shared_gammas)

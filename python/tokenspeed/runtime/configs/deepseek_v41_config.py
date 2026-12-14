@@ -42,6 +42,8 @@ class DeepseekV41TextConfig(PretrainedConfig):
         self.rope_parameters = kwargs.get("rope_scaling", {})
         super().__init__(**kwargs)
         self.expert_dtype: str | None = kwargs.get("expert_dtype")
+        # --decode-monokernel (ModelConfig sets it for a target, never a draft).
+        self.decode_monokernel = bool(kwargs.get("decode_monokernel", False))
         # These are architectural facts, not V4 defaults: V4.1 has learned,
         # ungrouped routing in every layer and no hash-routed MoE layers.
         self.num_hash_layers = 0

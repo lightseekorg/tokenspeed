@@ -719,6 +719,7 @@ class NemotronHMoE(nn.Module):
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            routing_staged=False,
         )
         return (
             routed if self.fc2_latent_proj is None else self._latent_to_hidden(routed)

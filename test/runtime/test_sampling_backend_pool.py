@@ -43,6 +43,9 @@ import tokenspeed.runtime.sampling.backends.triton as triton_backend_module  # n
 from tokenspeed.runtime.execution.forward_step import (  # noqa: E402
     ForwardStepRunner,
 )
+from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
+    AttentionBackend,
+)
 from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
     LogitsProcessorOutput,
 )
@@ -97,6 +100,7 @@ def _make_config() -> SamplingBackendConfig:
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device="cuda",
+        enable_packed_verify=False,
     )
 
 
@@ -569,6 +573,7 @@ class TestTritonRouteSelection:
                 max_req_pool_size=POOL + bs,
                 vocab_size=vocab,
                 device="cuda",
+                enable_packed_verify=False,
             )
         )
         backend.prepare_step(
@@ -656,6 +661,7 @@ class TestTritonRouteSelection:
                 max_req_pool_size=POOL + bs,
                 vocab_size=vocab,
                 device="cuda",
+                enable_packed_verify=False,
             )
         )
         backend.prepare_step(
@@ -854,6 +860,7 @@ class TestCudaGraphSamplingVariants:
         wrapper = object.__new__(ForwardStepRunner)
         wrapper.dp_local_graph = False
         wrapper.drafter = None
+        wrapper.attn_backend = object.__new__(AttentionBackend)
         wrapper._decode_query_tokens = None
         wrapper.sampling_backend = backend
         wrapper.max_tokens_per_req = 4
@@ -862,11 +869,11 @@ class TestCudaGraphSamplingVariants:
             (CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER, 8): object(),
         }
 
-        assert (wrapper._cuda_graph_capture_variants(bs=1)) == (
-            (
-                CUDA_GRAPH_VARIANT_DEFAULT,
-                CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER,
-            )
+        assert tuple(
+            plan.graph_variant for plan in wrapper._cuda_graph_capture_plans(bs=1)
+        ) == (
+            CUDA_GRAPH_VARIANT_DEFAULT,
+            CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER,
         )
         assert (backend.capture_num_tokens_per_req) == (4)
         assert (wrapper._cuda_graph_key(8)) == (

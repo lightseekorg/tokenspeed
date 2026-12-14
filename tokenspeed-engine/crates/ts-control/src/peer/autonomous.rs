@@ -37,8 +37,12 @@ pub struct Peer {
     origin: Instant,
     member: usize,
     metrics: Option<Arc<ts_metrics::PeerMetrics>>,
+    physical_metrics: Option<Arc<ts_metrics::PeerMetrics>>,
+    pusher: Arc<dyn super::push::PagePusher>,
+    push_disk_read_bytes: u64,
+    next_push_sample_us: i64,
     next_sample_us: i64,
-    previous_totals: [u64; 4],
+    previous_totals: [u64; 2],
 }
 
 impl Peer {
@@ -82,18 +86,21 @@ impl Peer {
             settings.timeouts.quarantine_us.max(0),
             Duration::from_micros(settings.timeouts.push_us.max(0) as u64),
         );
-        if control.reader() {
+        if control.reader() && control.layout.members.len() == 1 {
             let mut sched = scheduler.lock();
-            if !sched.enable_async_device_peer(false) && control.layout.members.len() == 1 {
-                if !sched.enable_async_host_peer() {
-                    return Err(PeerError::Configuration(
-                        "a registered reader requires peer exports",
-                    ));
-                }
-                control.async_host = true;
+            if !sched.enable_async_host_peer() {
+                return Err(PeerError::Configuration(
+                    "a registered reader requires peer exports",
+                ));
             }
+            control.async_host = true;
         }
-        let reads = read::Reads::start(transfers.reader, transfers.pusher, READ_CONCURRENCY)?;
+        let reads = read::Reads::start(
+            transfers.reader,
+            transfers.pusher.clone(),
+            READ_CONCURRENCY,
+            Duration::from_millis(retirement_bound_ms.into()),
+        )?;
         Ok(Self {
             reads: Arc::new(Mutex::new(reads)),
             control: Arc::new(Mutex::new(control)),
@@ -109,8 +116,12 @@ impl Peer {
             origin,
             member,
             metrics: None,
+            physical_metrics: None,
+            pusher: transfers.pusher,
+            push_disk_read_bytes: 0,
+            next_push_sample_us: 0,
             next_sample_us: 0,
-            previous_totals: [0; 4],
+            previous_totals: [0; 2],
         })
     }
 
@@ -201,6 +212,7 @@ impl Peer {
     /// Supply native registration ownership for coordinated KV memory transitions.
     pub fn enable_memory_transitions(&mut self, registration: Box<dyn Registration>) {
         self.control.lock().require_retirement = true;
+        self.reads.lock().require_retirement();
         self.registration = Some(registration);
     }
 
@@ -265,6 +277,7 @@ impl Peer {
         physical: Option<Arc<ts_metrics::PeerMetrics>>,
     ) {
         self.metrics = logical.clone();
+        self.physical_metrics = physical.clone();
         let mut control = self.control.lock();
         control.logical_meter = logical;
         control.meter = physical;
@@ -279,6 +292,19 @@ impl Peer {
     }
     /// The native counters survive gaps between scrapes; gauges are sampled once per second.
     pub fn sample_scheduler(&mut self, scheduler: &mut Scheduler, now_us: i64) {
+        if let Some(metrics) = &self.physical_metrics {
+            if now_us >= self.next_push_sample_us {
+                self.next_push_sample_us = now_us.saturating_add(1_000_000);
+                let stats = self.pusher.push_stats();
+                metrics.increment(
+                    "push_disk_read_bytes",
+                    stats
+                        .physical_disk_read_bytes
+                        .saturating_sub(self.push_disk_read_bytes),
+                );
+                self.push_disk_read_bytes = stats.physical_disk_read_bytes;
+            }
+        }
         let Some(metrics) = self.metrics.as_ref().filter(|_| self.member == 0) else {
             return;
         };
@@ -295,26 +321,12 @@ impl Peer {
             ("pinned_blocks", stats.pinned_blocks),
             ("looking_requests", stats.looking_requests),
             ("landing_requests", stats.landing_requests),
-            ("frozen_targets", stats.frozen_targets),
             ("frozen_blocks", stats.frozen_blocks),
         ] {
             metrics.snapshot(name, n);
         }
-        let totals = [
-            stats.landed_tokens,
-            stats.failed_landings,
-            stats.unused_host_landings,
-            stats.frozen_landings,
-        ];
-        for (i, name) in [
-            "landed_tokens",
-            "failed_landings",
-            "unused_host_landings",
-            "frozen_landings",
-        ]
-        .iter()
-        .enumerate()
-        {
+        let totals = [stats.landed_tokens, stats.failed_landings];
+        for (i, name) in ["landed_tokens", "failed_landings"].iter().enumerate() {
             metrics.increment(name, totals[i].saturating_sub(self.previous_totals[i]));
         }
         self.previous_totals = totals;

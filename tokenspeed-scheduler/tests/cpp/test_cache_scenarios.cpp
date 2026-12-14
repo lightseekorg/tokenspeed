@@ -48,8 +48,7 @@ namespace {
 
 static_assert(
     std::is_same_v<decltype(std::declval<fsm::SchedulePrefillFirstChunkEvent&>()(std::declval<fsm::Submitted&&>())),
-                   std::variant<fsm::PrefillDone, fsm::PrefillAwaitingResult, fsm::Prefilling, fsm::RemotePrefilling,
-                                fsm::PeerLanding>>);
+                   std::variant<fsm::PrefillDone, fsm::PrefillAwaitingResult, fsm::Prefilling, fsm::RemotePrefilling>>);
 static_assert(std::is_same_v<decltype(std::declval<fsm::SchedulePrefillEvent&>()(std::declval<fsm::Prefilling&&>())),
                              std::variant<fsm::PrefillDone, fsm::PrefillAwaitingResult, fsm::Prefilling>>);
 
@@ -112,25 +111,6 @@ std::vector<std::int32_t> RealPages(const std::vector<std::vector<std::int32_t>>
         }
     }
     return out;
-}
-
-void ExpectDecodeWorkingState(const Scheduler& scheduler, const ForwardBatch& batch, std::int32_t computed_tokens,
-                              std::int32_t prefix_granularity, std::int32_t usable_blocks) {
-    ASSERT_EQ(batch.request_ids, std::vector<std::string>{"parent"});
-    const auto state = batch.BlockTables().at("state").at(0);
-    const std::int32_t input_slot = (computed_tokens - 1) / prefix_granularity;
-    ASSERT_GT(state.size(), static_cast<std::size_t>(input_slot));
-    for (std::int32_t slot = 0; slot < input_slot; ++slot) {
-        EXPECT_EQ(state[slot], 0) << "expired state at the exact accepted frontier: " << slot;
-    }
-    EXPECT_GT(state[input_slot], 0) << "the next forward still needs its input state";
-    const auto full_row = batch.BlockTables().at("full").at(0);
-    for (const std::int32_t page : full_row) {
-        EXPECT_GT(page, 0) << "full-history pages never expire";
-    }
-    // These prompts are shorter than P, so there is no retained prefill
-    // state. Once its table reference expires, a working state frees outright.
-    EXPECT_EQ(usable_blocks - scheduler.EmptyLcmBlocks(), scheduler.ActiveLcmBlocks());
 }
 
 }  // namespace
@@ -5391,9 +5371,9 @@ TEST_F(JunctionCutSuite, CutsTheFirstChunkAtTheJunctionAndPublishesTheCheckpoint
     EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{6}) << "the chunk ends at the junction";
     const std::vector<std::int32_t> state_row = batch->BlockTables().at("state").at(0);
     ASSERT_EQ(state_row.size(), 2u);
-    EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("state"), state_row[0]), 1)
-        << "no checkpoint: the chunk starts from a zeroed block";
+    EXPECT_EQ(state_row[0], 0) << "no checkpoint: a cold-start chunk leaves slot 0 null";
     EXPECT_NE(state_row[1], 0);
+    EXPECT_EQ(plan.pages_to_zero.at("state"), std::vector<std::int32_t>{state_row[1]});
     SendForwardDone("first");
     const PrefixHitStats at_first = scheduler_->GetHostCacheStats().prefix_hits;
     EXPECT_EQ(at_first.unresumable_kv_tokens, 6u) << "first's six cached KV tokens are recomputed";

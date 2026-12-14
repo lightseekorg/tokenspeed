@@ -22,52 +22,19 @@
 """Muse Spark protocol selection, ownership, and changed-input graph replay."""
 
 import re
-import socket
 import traceback
 from functools import partial
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
+from iris_dist_utils import get_open_port, skip_if_unsupported, spawn_and_collect
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import polling_cycles, votes_with_subgroup_mask
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_cdna4, reason="Muse Iris fusions require gfx950"
 )
-
-
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip(f"CUDA/ROCm is required for {reason_prefix}")
-    if world_size > torch.cuda.device_count():
-        pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    if not current_platform().is_amd:
-        pytest.skip(f"{reason_prefix} only targets AMD ROCm")
-    try:
-        import iris  # noqa: F401
-    except ImportError:
-        pytest.skip("iris is not installed")
-
-
-def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
-    error_dict = mp.Manager().dict()
-    mp.spawn(
-        worker_fn,
-        args=args + (error_dict,),
-        nprocs=world_size,
-        join=True,
-    )
-
-    if error_dict:
-        raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
 
 
 def _communication_worker(rank, world_size, port, check, backend, error_dict):
@@ -294,9 +261,9 @@ def _check_all_reduce_routed_rmsnorm_sum(state, rank, world_size, device):
 @pytest.mark.parametrize("world_size", [4, 8])
 def test_iris_column_all_gather(world_size):
     """Concatenate model-shaped TP4/TP8 hidden shards with the Gluon transport."""
-    _skip_if_unsupported(world_size, "Iris inner all-gather tests")
-    port = _get_open_port()
-    _spawn_and_collect(
+    skip_if_unsupported(world_size, "Iris inner all-gather tests")
+    port = get_open_port()
+    spawn_and_collect(
         _communication_worker,
         (world_size, port, _column_all_gather_worker, "gloo"),
         world_size,
@@ -353,9 +320,9 @@ def _lamport_gather_rmsnorm_worker(rank, world_size, device):
 @pytest.mark.parametrize("world_size", [4, 8])
 def test_iris_lamport_gather_rmsnorm_matches_affine_rmsnorm(world_size):
     """The fused gather + RMSNorm is affine_rmsnorm of the gathered rows."""
-    _skip_if_unsupported(world_size, "Iris gather + RMSNorm tests")
-    port = _get_open_port()
-    _spawn_and_collect(
+    skip_if_unsupported(world_size, "Iris gather + RMSNorm tests")
+    port = get_open_port()
+    spawn_and_collect(
         _communication_worker,
         (world_size, port, _lamport_gather_rmsnorm_worker, "gloo"),
         world_size,
@@ -819,10 +786,10 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
 
 
 def test_muse_twoshot_boundary_matches_unfused():
-    _skip_if_unsupported(4, "Muse fused two-shot boundary")
-    _spawn_and_collect(
+    skip_if_unsupported(4, "Muse fused two-shot boundary")
+    spawn_and_collect(
         _communication_worker,
-        (4, _get_open_port(), _muse_twoshot_boundary_worker, "nccl"),
+        (4, get_open_port(), _muse_twoshot_boundary_worker, "nccl"),
         4,
     )
 
@@ -1245,6 +1212,133 @@ def test_routed_pull_stores_reach_l2_before_release():
     assert len(releases) == 2, releases
     assert releases[0][1], releases
     assert releases[1][2], releases
+
+
+def _row_copy_kernels(world_size):
+    """Yield each row-copy kernel with its signature types and launch constexprs
+    for world_size."""
+    from tokenspeed_kernel.ops.communication._iris.all_gather import (
+        iris_pull_allgather_rows,
+    )
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
+        iris_pull_allgather_moe_inputs,
+    )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.all_to_all import (
+        iris_a2a_transpose_qkvg,
+    )
+
+    heaps = ("i64",) * world_size
+    launch = {
+        "RANK": 1,
+        "FLAG_ROWS": 128,
+        "BLOCK": 2048,
+        "NUM_WARPS": 4,
+        "WAIT_VMEM": iris_arch_policy(ArchVersion(9, 5)).wait_vmem,
+    }
+    yield iris_pull_allgather_rows, {
+        "source": "*bf16",
+        "output": "*bf16",
+        "ready_flags": "*i32",
+        "heaps": heaps,
+        "rows": "i32",
+    }, {**launch, "WIDTH": 8192, "PRODUCER_WRITES_THROUGH": False}
+    yield iris_pull_allgather_moe_inputs, {
+        "packet": "*u8",
+        "data": "*u8",
+        "scales": "*u8",
+        "ids": "*u8",
+        "weights": "*u8",
+        "ready_flags": "*i32",
+        "heaps": heaps,
+        "rows": "i32",
+    }, {**launch, "QUANTIZED": True}
+    for int8_block16 in (False, True):
+        yield iris_a2a_transpose_qkvg, {
+            "source": "*i8" if int8_block16 else "*bf16",
+            "source_scales": "*bf16",
+            "output": "*bf16",
+            "ready_flags": "*i32",
+            "heaps": heaps,
+            "rows": "i32",
+        }, {
+            **launch,
+            "WIDTH": 18432 // world_size,
+            "INT8_BLOCK16": int8_block16,
+        }
+
+
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_row_copies_issue_every_peer_load_before_a_store(world_size):
+    """Each row copy has all peer reads in flight before it stores any.
+
+    Storing to the output right after each peer read would serialize the
+    remote reads: the compiler must assume a store may alias a later peer's
+    buffer, so a load-store pair per peer waits for every remote read in turn.
+    Issuing the WORLD_SIZE loads first keeps them in flight together: no store
+    comes before the last peer load of a tile.
+    """
+    for fn, types, constexprs in _row_copy_kernels(world_size):
+        kernel = _compile_gfx950(
+            fn, types, constexprs, num_warps=4, unspecialized=("rows",)
+        )
+        lines = [line.strip() for line in kernel.asm["amdgcn"].splitlines()]
+        first_store = next(
+            index for index, line in enumerate(lines) if line.startswith("buffer_store")
+        )
+        loads = [line for line in lines[:first_store] if line.startswith("buffer_load")]
+        assert len(loads) >= world_size, (fn.fn.__name__, constexprs, loads)
+
+
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_pull_twoshot_gather_issues_every_peer_load_before_a_store(world_size):
+    """The two-shot pull reads every peer's reduced partition before storing.
+
+    Its gather copies each peer's partition to the output. The compiler must
+    assume a store may alias a later peer's buffer, so a load-store pair per
+    peer waits for every remote read in turn. Each run of buffer loads that a
+    store follows (the reduction's input loads, then the gather's) must hold
+    a load from every peer.
+    """
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_arch_policy,
+    )
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_pull_twoshot_allreduce as fn,
+    )
+
+    kernel = _compile_gfx950(
+        fn,
+        {
+            "input_ptr": "*bf16",
+            "scratch_ptr": "*bf16",
+            "output_ptr": "*bf16",
+            "flags": "*i32",
+            "epochs": "*i32",
+            "heaps": ("i64",) * world_size,
+            "numel": "i32",
+        },
+        {
+            "RANK": 1,
+            "BLOCK": 2048,
+            "NUM_SUBGROUPS": 4,
+            "WAIT_VMEM": iris_arch_policy(ArchVersion(9, 5)).wait_vmem,
+        },
+        num_warps=4,
+        unspecialized=("numel",),
+    )
+    loads_before_stores = []
+    loads = 0
+    for line in kernel.asm["amdgcn"].splitlines():
+        line = line.strip()
+        if line.startswith("buffer_load"):
+            loads += 1
+        elif line.startswith("buffer_store"):
+            if loads:
+                loads_before_stores.append(loads)
+            loads = 0
+    assert len(loads_before_stores) >= 2, loads_before_stores
+    assert min(loads_before_stores) >= world_size, loads_before_stores
 
 
 def test_route_sum_gather_lamport_polling_codegen():
@@ -2916,32 +3010,52 @@ def _muse_int8_block16_payload_worker(rank, world_size, device):
             )
         source = state.acquire_owned_qkvg_output(rows)
         x = payload(source.shape[0], 18432)
-        source.copy_(x)
-        got = state.all_to_all_transpose_qkvg(source, rows, payload="int8-block16")
-        source.copy_(_int8_block16_round_trip(x))
-        want = state.all_to_all_transpose_qkvg(source, rows, payload="bf16")
-        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (
-            "all-to-all",
-            rows,
-            int((got.view(torch.int16) != want.view(torch.int16)).sum()),
-        )
         positions = torch.arange(rows, device=device)
         cache = torch.randn(rows, 64, device=device, generator=generator)
-        source.copy_(x)
-        got = state.all_to_all_transpose_qkvg_norm_rope(
-            source, rows, positions, cache, 1e-6, 0.125, payload="int8-block16"
-        )
-        source.copy_(_int8_block16_round_trip(x))
-        want = state.all_to_all_transpose_qkvg_norm_rope(
-            source, rows, positions, cache, 1e-6, 0.125, payload="bf16"
-        )
-        for part, actual, expected in zip("qkvg", got, want):
-            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), (
-                "fused all-to-all",
-                part,
-                rows,
-                int((actual.view(torch.int16) != expected.view(torch.int16)).sum()),
+        # Without the gate the exchanges read only each bundle's Q/K/V.
+        for gate in (True, False):
+            source.copy_(x)
+            got = state.all_to_all_transpose_qkvg(
+                source, rows, payload="int8-block16", gate=gate
             )
+            source.copy_(_int8_block16_round_trip(x))
+            want = state.all_to_all_transpose_qkvg(
+                source, rows, payload="bf16", gate=gate
+            )
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (
+                "all-to-all",
+                rows,
+                gate,
+                int((got.view(torch.int16) != want.view(torch.int16)).sum()),
+            )
+            source.copy_(x)
+            got = state.all_to_all_transpose_qkvg_norm_rope(
+                source,
+                rows,
+                positions,
+                cache,
+                1e-6,
+                0.125,
+                payload="int8-block16",
+                gate=gate,
+            )
+            source.copy_(_int8_block16_round_trip(x))
+            want = state.all_to_all_transpose_qkvg_norm_rope(
+                source, rows, positions, cache, 1e-6, 0.125, payload="bf16", gate=gate
+            )
+            assert (got[3] is None) == (want[3] is None) == (not gate)
+            for part, actual, expected in zip("qkv", got, want):
+                assert torch.equal(
+                    actual.view(torch.int16), expected.view(torch.int16)
+                ), (
+                    "fused all-to-all",
+                    part,
+                    rows,
+                    gate,
+                    int((actual.view(torch.int16) != expected.view(torch.int16)).sum()),
+                )
+            if gate:
+                assert torch.equal(got[3].view(torch.int16), want[3].view(torch.int16))
 
     # Owned rows from the smallest owned-row round, with ragged last owners.
     check(193)
@@ -3542,6 +3656,7 @@ def _muse_intermediate_exchange_worker(rank, world_size, device):
             use_minimum_route_chunks=False,
             runtime_rows=False,
             deterministic_order=True,
+            single_chunk=False,
         )
         routes = MXFP4SortedRoutes(
             sorted_ids,
@@ -3834,12 +3949,12 @@ _MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"
     ],
 )
 def test_muse_collective_replay(check, backend, world_size):
-    _skip_if_unsupported(world_size, "Muse collective replay")
+    skip_if_unsupported(world_size, "Muse collective replay")
     if not current_platform().is_cdna4:
         pytest.skip("Muse collectives require CDNA4")
-    _spawn_and_collect(
+    spawn_and_collect(
         _communication_worker,
-        (world_size, _get_open_port(), check, backend),
+        (world_size, get_open_port(), check, backend),
         world_size,
     )
 

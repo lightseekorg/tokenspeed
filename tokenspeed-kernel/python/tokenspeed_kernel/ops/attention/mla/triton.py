@@ -20,6 +20,11 @@
 
 
 import torch
+from tokenspeed_kernel.ops.attention.mla._triton.absorb_prologue import (
+    ABSORB_PROLOGUE_BLOCK_N,
+    ABSORB_PROLOGUE_MAX_TOKENS,
+    launch_triton_mla_absorb_prologue,
+)
 from tokenspeed_kernel.ops.attention.mla._triton.decode import (
     _triton_mla_decode_with_kvcache_impl,
 )
@@ -27,9 +32,17 @@ from tokenspeed_kernel.ops.attention.mla._triton.page_table import *  # noqa: F4
 from tokenspeed_kernel.ops.attention.mla._triton.prefill import (
     _triton_mla_prefill_impl,
 )
-from tokenspeed_kernel.platform import CapabilityRequirement
+from tokenspeed_kernel.ops.attention.mla._triton.window_decode import (
+    _triton_mla_window_decode_with_kvcache_impl,
+)
+from tokenspeed_kernel.ops.embedding.triton import MLARopeSetKVBufferLaunch
+from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
-from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.signature import (
+    dense_tensor_format,
+    format_signature,
+    format_signatures,
+)
 
 _FP8_DTYPES = frozenset({torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz})
 _PORTABLE_DTYPES = frozenset({torch.float16, torch.bfloat16}) | _FP8_DTYPES
@@ -136,3 +149,103 @@ def triton_mla_decode_with_kvcache(
         window_left=window_left,
         noncausal_block_size=noncausal_block_size,
     )
+
+
+# The Gluon MLA decode kernels take no window, so on CDNA4 a windowed decode
+# (a DFlash draft's attention) falls to here rather than the portable kernel.
+@register_kernel(
+    "attention",
+    "mla_decode_with_kvcache",
+    name="triton_mla_window_decode_with_kvcache",
+    solution="triton",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=format_signatures(("q", "kv_cache"), "dense", _PORTABLE_DTYPES),
+    priority=Priority.PERFORMANT,
+    traits={
+        "q_len": frozenset({1}),
+        "kv_lora_rank": frozenset({512}),
+        "qk_rope_head_dim": frozenset({64}),
+        "logit_cap": frozenset({False}),
+        "return_lse": frozenset({False, True}),
+        "sliding_window": frozenset({True}),
+    },
+)
+def triton_mla_window_decode_with_kvcache(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    max_seqlen_k: int,
+    qk_nope_head_dim: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    softmax_scale: float,
+    *,
+    logit_cap: float = 0.0,
+    return_lse: bool = False,
+    out: torch.Tensor | None = None,
+    window_left: int = -1,
+    noncausal_block_size: int = 1,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    return _triton_mla_window_decode_with_kvcache_impl(
+        q=q,
+        kv_cache=kv_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        max_seqlen_k=max_seqlen_k,
+        qk_nope_head_dim=qk_nope_head_dim,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        softmax_scale=softmax_scale,
+        logit_cap=logit_cap,
+        return_lse=return_lse,
+        out=out,
+        window_left=window_left,
+        noncausal_block_size=noncausal_block_size,
+    )
+
+
+@register_kernel(
+    "attention",
+    "mla_absorb_prologue",
+    name="triton_mla_absorb_prologue",
+    solution="triton",
+    # Measured on gfx950 only, where it also compiles with MFMA and LLVM
+    # options of that target.
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=frozenset(
+        {
+            format_signature(
+                query=dense_tensor_format(torch.bfloat16),
+                weight=dense_tensor_format(torch.bfloat16),
+            )
+        }
+    ),
+    priority=Priority.SPECIALIZED,
+    traits={
+        "num_tokens_min": frozenset({1}),
+        "num_tokens_max": frozenset({ABSORB_PROLOGUE_MAX_TOKENS}),
+        # K as one MFMA chain of one or two powers of two; N in whole tiles.
+        "qk_nope_head_dim": frozenset({64, 128, 192, 256}),
+        "kv_lora_rank_align": frozenset({ABSORB_PROLOGUE_BLOCK_N}),
+        "rotary": frozenset({False, True}),
+    },
+)
+def triton_mla_absorb_prologue(
+    *,
+    launch: MLARopeSetKVBufferLaunch,
+    q_nope: torch.Tensor,
+    w_kc: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """The absorption tiles and ``launch``'s per-token write in one launch,
+    ``w_kc`` of any strides."""
+    launch_triton_mla_absorb_prologue(launch, q_nope, w_kc, out)

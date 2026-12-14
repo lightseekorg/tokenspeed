@@ -1,141 +1,270 @@
-# Reloading the forward pass (development)
+# Reload the forward pass during development
 
-Iterating on a kernel or a model's forward usually costs a server restart per
-edit: process start, weight loading, kernel warmup and CUDA graph capture. With
-`--allow-reload-forward`, a running server instead re-executes the edited
-Python modules in place, warms their kernels and recaptures its CUDA graphs,
-keeping the weights, the KV cache, the communicators and the autotuned
-tactics.
+<a id="reloading-the-forward-pass-development"></a>
 
-The flag only permits the reload; nothing happens until you call
-`ts reload-forward` (or the `reload_forward` control call).
+Use forward reload to iterate on a model's Python forward code or its Triton,
+Gluon, and CuTe DSL kernels without restarting the server after every edit. The
+running server re-executes the edited modules in place, warms their kernels, and
+recaptures its CUDA graphs. It retains the loaded weights, KV cache pools,
+communicators, and autotuned tactics.
+
+The `--allow-reload-forward` flag only permits the operation. Trigger each
+reload with `ts reload-forward` or the `reload_forward` control call.
 
 ::: danger Development only
-Never enable it in production. Without the flag the engine refuses the
-`reload_forward` call on arrival, before it drains anything.
+Never enable `--allow-reload-forward` in production. Without this flag, the
+engine refuses the `reload_forward` call on arrival, before it drains anything.
 :::
 
-## The loop
+## Prerequisites
+
+- Set up a [TokenSpeed development environment](getting-started.md#from-source)
+  and obtain access to the model checkpoint and serving options you plan to use.
+- Identify the gateway URL. The examples use `http://127.0.0.1:8000`.
+- To call the control endpoint directly, make sure `curl` and `uuidgen` are
+  available.
+- To profile across reloads, install Nsight Systems and make sure `nsys` is
+  available.
+
+## Start the development server
+
+From your source checkout, start the server once with reload support. Replace
+`MODEL` with the model path or Hugging Face repo ID, and append the serving
+options your model requires:
 
 ```bash
-ts serve <model> --allow-reload-forward ...   # 1. start once; the gateway serves /v1/rl
-ts bench ... / nsys ...                        # 2. benchmark and profile
-$EDITOR tokenspeed-kernel/python/tokenspeed_kernel/ops/...   # 3. edit
-ts reload-forward --url http://127.0.0.1:8000  # 4. reload, warm, recapture
-                                               # 5. benchmark again, repeat
+ts serve MODEL --allow-reload-forward
 ```
 
-`ts reload-forward` prints, per worker, what it reloaded and how long each
-step took, for example:
+The flag also enables the gateway's `/v1/rl` routes. No code reloads until you
+send a reload request.
+
+Graph recapture takes most of a reload. To shorten each iteration, capture only
+the batch sizes and prefill buckets under study. For example, the following
+command captures decode batch sizes `1`, `16`, and `64`, and limits the largest
+prefill token bucket to `2048`. Replace `MODEL` and adjust the capture values
+for your workload:
+
+```bash
+ts serve MODEL --allow-reload-forward \
+  --cudagraph-capture-sizes 1 16 64 \
+  --prefill-graph-max-tokens 2048
+```
+
+<a id="the-loop"></a>
+
+## Reload the forward pass
+
+After the server is ready, use this edit-and-measure workflow:
+
+1. Benchmark or profile the unedited code to establish a baseline. Keep the
+   model, hardware, parallelism, serving options, and workload fixed for later
+   comparisons.
+2. Edit the forward modules or kernels in your source checkout.
+3. Reload every changed forward module. Replace the gateway URL if yours is
+   different:
+
+   ```bash
+   ts reload-forward --url http://127.0.0.1:8000
+   ```
+
+   The command re-executes the changed modules and their dependents, warms the
+   kernels, and recaptures the graphs. By default, it uses `--mode wait` and a
+   `--timeout` of `3600` seconds. Use `--modules MODULE [MODULE ...]` to
+   re-execute selected modules instead, or `--mode abort` to end running
+   requests. The timeout covers draining and attention-DP coordination, not
+   kernel warmup or graph recapture.
+4. [Verify the reload](#verify-a-reload), and then repeat your generation or
+   benchmark workload to confirm the edited behavior.
+5. Repeat the edit, reload, and measurement steps for each iteration.
+6. Before relying on final performance results, start a fresh server with the
+   same configuration and repeat the benchmark. A reload retains state that a
+   fresh start rebuilds.
+
+## Verify a reload
+
+`ts reload-forward` prints one result per worker. A successful command exits
+with status `0` only when every worker returns HTTP `200` and its reply contains
+`body.success: true`. A refused or undone reload on any worker produces exit
+status `1`.
+
+Each successful reply describes the reloaded modules and the time spent on each
+phase. The message is similar to the following:
 
 ```text
 reloaded tokenspeed.runtime.models.qwen3 and 0 dependent module(s), 31 object(s) patched in 0.05 s;
 warmed in 1.2 s; recaptured in 7.9 s; JIT-compiled 3 kernel(s) in 0.4 s
 ```
 
-The same operation is the `reload_forward` control call on the gateway's RL
-routes, which `--allow-reload-forward` turns on; `curl` skips the CLI's
-Python start-up:
+Inspect the full message even when the reload succeeds. It can also contain the
+following diagnostics:
+
+- `NOT reloaded, outside the forward code (restart to apply)` identifies edits
+  that require a server restart.
+- `left stale where referenced before the reload` identifies definitions that
+  the reload could not patch or redirect.
+- `module state returned to its import-time value` identifies module state that
+  re-execution reset.
+
+Repeat the baseline workload and check that the output or profile reflects your
+edit. If your changed module appears in a restart or stale diagnostic, address
+that diagnostic before comparing performance.
+
+## Optional: Call the reload endpoint directly
+
+Call the gateway's fan-out route to run the same operation without the CLI's
+Python startup time. The route sends the request to every engine. Set
+`GATEWAY_URL` to your gateway URL. This example uses `uuidgen` to create the
+required request ID and sets a `600`-second coordination timeout:
 
 ```bash
-curl -X POST "http://127.0.0.1:8000/v1/rl/engine/reload_forward?selector=engine=tokenspeed" \
-  -H 'Content-Type: application/json' -d "{\"mode\": \"wait\", \"id\": \"$(uuidgen)\", \"timeout_s\": 600}"
+GATEWAY_URL=http://127.0.0.1:8000
+curl -X POST \
+  "$GATEWAY_URL/v1/rl/engine/reload_forward?selector=engine=tokenspeed" \
+  -H 'Content-Type: application/json' \
+  -d "{\"mode\": \"wait\", \"id\": \"$(uuidgen)\", \"timeout_s\": 600}"
 ```
 
-The body takes `id`, required and the same on every engine (`ts reload-forward`
-sends a fresh one), `mode` (`wait`, the default, or `abort`), `modules`, a list
-of modules to re-execute instead of every changed one, and `timeout_s`, after
-which a reload that has not drained or reached every engine gives up. Under attention data
-parallelism the reload runs once every engine holds the same one; until then,
-`continue_generation` cancels it.
+Inspect the response's success fields and messages; HTTP `200` alone does not
+establish that every engine reloaded successfully.
 
-Recapturing the graphs takes most of a reload. A development server that
-captures only the batch sizes and prefill buckets under study reloads faster,
-for example `--cudagraph-capture-sizes 1 16 64 --prefill-graph-max-tokens 2048`.
+The JSON body accepts the following fields:
 
-## What a reload does
+| Field | Behavior |
+| --- | --- |
+| `id` | Required. Use the same ID on every engine for one reload. `ts reload-forward` generates a fresh ID for each invocation. |
+| `mode` | `wait` (the default) lets running requests finish. `abort` ends them. |
+| `modules` | Optional list of modules to re-execute instead of every changed module. Naming a module outside the default forward packages forces its re-execution. |
+| `timeout_s` | Optional coordination timeout. The reload gives up if it has not drained or reached every engine before this timeout. It does not bound kernel warmup or graph recapture. |
 
-1. **Drain.** New requests are held (not rejected) and running ones finish
-   (`mode: wait`, the default) or are aborted (`mode: abort`). With attention
-   data parallelism every DP rank drains, and the reload runs once all of them
-   hold it, as weight updates do; send it to every DP engine, as the CLI and
-   the gateway's fan-out route do. It keeps its place among weight updates
-   from the moment it arrives, and until it runs `continue_generation`
-   cancels it.
-2. **Flush** the prefix caches: KV computed by the old code is not reused.
-3. **Reload.** Every module under the forward packages whose source changed
-   since it last ran is re-executed, together with the modules that import or
-   use it, providers before their users. The first rank reads the sources and
-   sends the same bytes to every rank.
-   Functions, classes, cached functions and Triton kernels are updated *in
-   place*, so imports, kernel plans, registry entries and live layers run the
-   new code without being rebuilt; module-level caches (compiled CuTe DSL
-   kernels, `functools` caches) start empty. Other data a module or class
-   body binds returns to its source value too, so state prepared at run time
-   (a collective workspace, say) survives only where the module keeps it with
-   `globals().setdefault` or the class body takes it from the live class.
-4. **Warm** the kernels with the same dummy prefill startup runs, from the
-   dummy inputs startup had, while the old graphs still serve as a fallback. Startup kernel choices apply again for
-   the warmup and the capture, as they do at startup; the tuned tactics,
-   constructed modules, processed weights and objects' own caches are kept.
-5. **Recapture** the decode and prefill graphs on the existing KV pools.
-6. **Resume**: held requests run on the new code. A reload that follows a
-   `pause_generation` leaves the scheduler paused.
+<a id="what-a-reload-does"></a>
 
-If the reloaded code fails to compile, import, warm or capture on every rank,
-each rank undoes the in-place changes it made and the server keeps serving the
-old code; the reply carries the error. Effects a failed module's top-level code
-had on other objects are not undone. Only a failure to recapture with the old
-code is fatal, and a failure on some ranks inside a collective (an edit that
-raises on one tensor-parallel rank only) hangs the engine until the NCCL
-watchdog stops it.
+## Reload lifecycle and failure behavior
 
-## What is reloaded
+Each reload performs the following phases in order:
 
-Modules under `tokenspeed.runtime.models`, `tokenspeed.runtime.layers`,
-`tokenspeed.runtime.moe`, `tokenspeed.runtime.sampling`,
-`tokenspeed_kernel.ops` and `tokenspeed_kernel.thirdparty` (Python only).
-An edited module elsewhere under `tokenspeed.runtime` or `tokenspeed_kernel`
-is reported as needing a restart and left as it runs; naming it in
-`modules` forces it.
+1. **Drain.** The engine holds new requests instead of rejecting them. Running
+   requests finish with `mode: wait` (the default) or end with `mode: abort`.
+   The reload joins the weight-operation queue when it arrives, preserving its
+   order relative to weight updates. With attention data parallelism, every DP
+   rank must drain and hold the same reload ID before any rank runs it. Send
+   the request to every DP engine, as the CLI and gateway fan-out route do.
+   Before the reload runs, `continue_generation` cancels it.
+2. **Flush.** The engine flushes the prefix caches so it does not reuse KV
+   computed by the old code.
+3. **Reload.** The engine re-executes every changed module under the forward
+   packages, together with modules that import or use it, providers before
+   their users. The first rank reads the sources and sends the same bytes to
+   every rank.
 
-Kernels written in Triton, Gluon or CuTe DSL reload; these need a restart:
+   The reload patches functions, classes, cached functions, and Triton kernels
+   in place. Existing imports, kernel plans, registry entries, and live layers
+   therefore run the new code without being rebuilt. Module-level caches,
+   including compiled CuTe DSL kernels and `functools` caches, start empty.
+   Other data bound by a module or class body returns to its source value.
+   State prepared at run time, such as a collective workspace, survives only
+   when the module retains it with `globals().setdefault` or the class body
+   takes it from the live class.
+4. **Warm.** The engine warms the kernels with the same dummy prefill runs and
+   startup dummy inputs used at startup. The old graphs remain available as a
+   fallback during warmup. Startup kernel choices apply again to warmup and
+   capture. The engine retains tuned tactics, constructed modules, processed
+   weights, and objects' own caches.
+5. **Recapture.** The engine recaptures the decode and prefill graphs on the
+   existing KV pools.
+6. **Resume.** Held requests run on the new code. If a `pause_generation`
+   preceded the reload, the scheduler remains paused.
 
-- CUDA C++ kernels (the prebuilt `thirdparty/cuda` libraries) and vendor
-  libraries such as FlashInfer, TRT-LLM and DeepGEMM;
-- changes to a module's `__init__`, parameters, buffers or weight layout
-  (the weights were loaded and processed once);
-- a different attention or MoE backend, which sets the KV cache or weight
-  layout;
-- the vision encoder's graphs of a multimodal model.
+If compilation, import, warmup, or capture fails on any rank, every rank undoes
+its in-place changes and the server continues serving the old code. The reply
+carries the error. Top-level effects that a failed module had on other objects
+are not undone. A failure to recapture the old code is fatal. If only some ranks
+fail inside a collective—for example, an edit raises on one tensor-parallel
+rank—the engine stops responding until the NCCL watchdog stops it.
 
-A function whose closure changed shape is redirected to its new definition, a
-method an edit deleted is removed, and a changed base class is set on the live
-class. Definitions that can be neither patched nor redirected, such as a
-function that became a different kind of object, are listed in the reply as
-stale where referenced before the reload. A kernel compiled once and stored on
-a long-lived object (not in a module cache) keeps its old binary.
+<a id="what-is-reloaded"></a>
 
-## Profiling across reloads
+## Reloadable code and restart requirements
 
-Start the server under Nsight Systems once and open a capture range per
-profile; each range becomes its own report:
+By default, a reload re-executes changed Python modules under the following
+packages:
 
-```bash
-nsys profile --capture-range=cudaProfilerApi --capture-range-end=repeat -o run_%n \
-  ts serve <model> --allow-reload-forward ...
-curl -X POST http://127.0.0.1:8000/start_profile \
-  -d '{"activities": ["CUDA_PROFILER"], "num_steps": 20}'
-```
+- `tokenspeed.runtime.models`
+- `tokenspeed.runtime.layers`
+- `tokenspeed.runtime.moe`
+- `tokenspeed.runtime.sampling`
+- `tokenspeed_kernel.ops`
+- `tokenspeed_kernel.thirdparty`
+
+An edited module elsewhere under `tokenspeed.runtime` or `tokenspeed_kernel` is
+reported as requiring a restart and continues running unchanged. Naming that
+module in `modules` forces its re-execution.
+
+Kernels written in Triton, Gluon, and CuTe DSL reload. Restart the server for
+the following changes:
+
+- CUDA C++ kernels in the prebuilt `thirdparty/cuda` libraries, and vendor
+  libraries such as FlashInfer, TRT-LLM, and DeepGEMM.
+- A module's `__init__` method, parameters, buffers, or weight layout. The
+  server loaded and processed the weights once at startup.
+- A different attention or MoE backend, which determines the KV cache or weight
+  layout.
+- A multimodal model's vision encoder graphs.
+
+The definition patcher has the following behavior and limits:
+
+- A function whose closure changed shape is redirected to its new definition.
+- A method deleted by an edit is removed, and a changed base class is set on the
+  live class.
+- A definition that can be neither patched nor redirected, such as a function
+  that became a different kind of object, is reported as stale where it was
+  referenced before the reload.
+- A kernel compiled once and stored on a long-lived object rather than in a
+  module cache keeps its old binary.
+
+<a id="profiling-across-reloads"></a>
+
+## Profile across reloads
+
+Use one Nsight Systems session for all iterations so each profile window becomes
+a separate report without restarting the profiler:
+
+1. Start the development server under Nsight Systems. Replace `MODEL` and append
+   your serving options. The `run_%n` output pattern numbers the reports:
+
+   ```bash
+   nsys profile \
+     --capture-range=cudaProfilerApi \
+     --capture-range-end=repeat \
+     -o run_%n \
+     ts serve MODEL --allow-reload-forward
+   ```
+
+2. After the server is ready, open a CUDA profiler capture range that ends after
+   20 forward steps. Replace the gateway URL if yours is different, and adjust
+   `num_steps` for your workload:
+
+   ```bash
+   curl -X POST http://127.0.0.1:8000/start_profile \
+     -H 'Content-Type: application/json' \
+     -d '{"activities": ["CUDA_PROFILER"], "num_steps": 20}'
+   ```
+
+3. Run a workload that produces at least the configured number of forward
+   steps. Nsight Systems closes the capture range and writes a report. After
+   you edit and reload the code, repeat the profiling request and workload to
+   write another report for comparison.
 
 ## Limits
 
-`--allow-reload-forward` cannot be combined with `--enable-memory-saver`,
-whose tagged graph pool cannot be discarded and captured again, nor with
-prefill/decode disaggregation, whose roles would reload and resume
-independently. The KV cache keeps the size startup planned and the workspace
-stays frozen while the old graphs live, so code that needs more graph memory or
-workspace than startup did fails its warmup or recapture (and is reverted).
-While a reload runs, the engine answers no other control call, including a
-stop. Benchmark a final change on a freshly started server: a reload keeps
-state a fresh start rebuilds.
+Forward reload has the following configuration and runtime limits:
+
+- `--allow-reload-forward` cannot be combined with `--enable-memory-saver`.
+  The memory saver's tagged graph pool cannot be discarded and captured again.
+- Prefill/decode disaggregation is incompatible with forward reload because its
+  roles would reload and resume independently.
+- The KV cache retains the size planned at startup, and the workspace stays
+  frozen while the old graphs exist. Code that needs more graph memory or
+  workspace than startup provided fails warmup or recapture and is reverted.
+- While a reload runs, the engine answers no other control call, including a
+  stop.

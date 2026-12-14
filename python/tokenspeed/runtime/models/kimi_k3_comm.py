@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -41,6 +42,7 @@ from tokenspeed_kernel.ops.communication import (
 )
 from tokenspeed_kernel.ops.communication.multimem import (
     multimem_all_reduce_staged,
+    multimem_multicast_address,
     multimem_prealloc,
     multimem_view,
 )
@@ -53,25 +55,39 @@ from tokenspeed_kernel.ops.moe._cute_dsl.latent_tail import (
     multicast_backend_available,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.thirdparty.cuda.attn_res import (
+    AttnResJunction,
+    AttnResRowJunction,
+    RowWindowRound,
+)
 
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_all_reduce_outputs,
+    all_gather,
     all_reduce,
     can_acquire_all_reduce_outputs,
     prepare_all_reduce_fusion,
     prepare_all_reduce_lane,
 )
+from tokenspeed.runtime.distributed.utils import in_kernel_wait_timeout_ns
 from tokenspeed.runtime.layers.layernorm import RMSNorm, _get_process_group
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.kimi_k3 import K3IrisState
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.kimi_k3 import (
+        _AttentionBankPremix,
+        _AttnResMixSpec,
+    )
 
 logger = logging.getLogger(__name__)
 
 _MULTIMEM_AR_MIN_TOKENS = 1024
 
-_IRIS_MAX_TOKENS = 8192
+_IRIS_MAX_TOKENS = 16384
 _IRIS_ATTN_PRODUCER_DIRECT_MIN_TOKENS = 16
 # Stays above the Iris K3 fused decode rows: a sharded prefix turns off the
 # replicated mix and gather tail.
@@ -79,6 +95,10 @@ _IRIS_ATTN_SHARDED_PREFIX_MIN_TOKENS = 200
 
 # Widest reduce this instance is built for; it becomes the collective's max_m.
 ATTN_AR_MAX_TOKENS = 8
+
+# AttnRes junction parities: attention and MoE junctions alternate, so another collective separates each parity's uses.
+_ATTENTION_JUNCTION = 0
+_MOE_JUNCTION = 1
 
 
 def attn_ar_eligible(
@@ -124,14 +144,133 @@ def _kept(owner: str, name: str, initial: Any) -> Any:
     return initial if live is None else vars(live).get(name, initial)
 
 
+def moe_takes_owned_rows(mapping: Mapping) -> bool:
+    """Whether a MoE layer accepts a residual of only this rank's rows."""
+    return (
+        mapping.attn.dp_size == 1
+        and mapping.attn.tp_size == 8
+        and mapping.moe.tp_size == 8
+        and mapping.moe.ep_size == 1
+        and mapping.attn.tp_group == mapping.moe.tp_ep_group
+    )
+
+
+def _share_windows(
+    tensor: torch.Tensor, rows: int, begin: int, end: int
+) -> list[torch.Tensor]:
+    """Batched views of a row range from every rank's share.
+
+    The range is rows ``[begin, end)`` of each share of ``tensor``'s first
+    ``rows`` rows.
+    Shares are the row junction's: ``ceil(rows / 8)`` rows each, the last one
+    shorter, so the views are an ``[8, n, C]`` view of the rows every share
+    holds and, where the range passes the last share's end, a ``[7, n, C]`` view
+    of the rest.
+    """
+    share = -(-rows // AttnResRowJunction.RANKS)
+    last = rows - (AttnResRowJunction.RANKS - 1) * share
+    views = []
+    for ranks, start, stop in (
+        (AttnResRowJunction.RANKS, begin, min(end, last)),
+        (AttnResRowJunction.RANKS - 1, max(begin, last), min(end, share)),
+    ):
+        if start < stop:
+            views.append(
+                tensor.as_strided(
+                    (ranks, stop - start, tensor.shape[1]),
+                    (share * tensor.stride(0), tensor.stride(0), tensor.stride(1)),
+                    tensor.storage_offset() + start * tensor.stride(0),
+                )
+            )
+    return views
+
+
+@dataclass(frozen=True)
+class RowWindows:
+    """A staged partial that ``K3AttnComm.mix_rows`` mixes window by window.
+
+    Window ``w`` is rows ``[w * window_rows, (w + 1) * window_rows)`` of every
+    rank's row-junction share. ``project`` opens a round of ``junction``'s
+    windows, stores each window and signals it on the same stream, and returns
+    the round, which ``mix_rows`` hands to the junction's launch.
+
+    Attributes:
+        partial: The staged symmetric partial the junction reads.
+        window_rows: Rows in each window of a rank's share.
+        windows: Number of windows in a rank's share.
+        junction: The row junction whose rounds and signals the windows use.
+    """
+
+    partial: torch.Tensor
+    window_rows: int
+    windows: int
+    junction: AttnResRowJunction
+
+    def project(
+        self,
+        activation: torch.Tensor,
+        weight: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        accumulate: bool,
+    ) -> RowWindowRound:
+        """Store ``activation @ weight.T`` into ``out``, signalling each window.
+
+        Args:
+            activation: ``[rows, K]`` GEMM input.
+            weight: ``[N, K]`` weight.
+            out: ``[rows, N]`` view of ``partial`` with contiguous rows.
+            accumulate: Add the product into ``out`` instead of storing it.
+
+        Returns:
+            The round of the windows, for the junction launch that takes them.
+        """
+        rows = self.partial.shape[0]
+        window_round = self.junction.window_open(self.window_rows)
+        for window in range(self.windows):
+            begin = window * self.window_rows
+            end = begin + self.window_rows
+            for activation_batch, output_batch in zip(
+                _share_windows(activation, rows, begin, end),
+                _share_windows(out, rows, begin, end),
+            ):
+                batched_weight = weight.t().expand(activation_batch.shape[0], -1, -1)
+                # Bypasses the registry for one batched GEMM per view; its bits are the registry mm's where neither splits K.
+                if accumulate:
+                    output_batch.baddbmm_(activation_batch, batched_weight)
+                else:
+                    torch.bmm(activation_batch, batched_weight, out=output_batch)
+            self.junction.window_ready(window_round, window)
+        return window_round
+
+
+@dataclass(frozen=True)
+class ProjectedWindows:
+    """A partial ``RowWindows.project`` stored, and the round it opened.
+
+    Attributes:
+        partial: The staged partial holding the projection.
+        window_round: The round the projection opened, which the junction launch consumes.
+    """
+
+    partial: torch.Tensor
+    window_round: RowWindowRound
+
+
 def project_attention_partial(
-    activation: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
-) -> torch.Tensor:
+    activation: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | RowWindows
+) -> torch.Tensor | ProjectedWindows:
     """``o_proj`` into storage from ``K3AttnComm.acquire_projection_output``.
 
     At prefill widths an Iris state publishes the finished row tiles for
-    ``K3AttnComm.take_published``; either GEMM gives ``mm``'s bits.
+    ``K3AttnComm.take_published``; either GEMM gives ``mm``'s bits. A
+    ``RowWindows`` from ``K3AttnComm.row_windows`` takes the partial window by
+    window, and the result then carries the round ``mix_rows`` takes.
     """
+    if isinstance(out, RowWindows):
+        return ProjectedWindows(
+            out.partial, out.project(activation, weight, out.partial, accumulate=False)
+        )
     for state in K3AttnComm.iris_states.values():
         if state.project_attention(activation, weight, out):
             return out
@@ -161,6 +300,14 @@ class K3AttnComm:
     # Target and draft execute sequentially and share each group's fixed buffers.
     iris_states: ClassVar[dict[tuple[int, ...], K3IrisState]] = _kept(
         "K3AttnComm", "iris_states", {}
+    )
+    # Mailboxes fusing each decode all-reduce with the AttnRes mix after it (NVIDIA), or None.
+    attnres_junction: ClassVar[AttnResJunction | None] = _kept(
+        "K3AttnComm", "attnres_junction", None
+    )
+    # Buffers of the staged all-reduces whose rows their owners mix (NVIDIA), or None.
+    row_junction: ClassVar[AttnResRowJunction | None] = _kept(
+        "K3AttnComm", "row_junction", None
     )
 
     def __init__(self, *, mapping, hidden_size: int) -> None:
@@ -245,6 +392,303 @@ class K3AttnComm:
             f"K3 o-projection multimem staging prepared through M={max_num_tokens}"
         )
         return True
+
+    def prepare_row_junction(self) -> bool:
+        """Reserve the buffers of the staged all-reduces whose rows their owners mix.
+
+        Collective over the attention group, after ``prepare_staged_projection``,
+        whose buffer stages the partials these junctions sum. Only a MoE that
+        takes this rank's rows uses them.
+
+        Returns:
+            Whether the row junctions serve this group.
+        """
+        staged = self.staged_projection
+        if staged is None or not moe_takes_owned_rows(self.mapping):
+            return False
+        if self.row_junction is not None:
+            if staged[1] > self.row_junction.max_rows:
+                raise RuntimeError("Cannot grow prepared AttnRes row junction buffers")
+            return True
+        group = _get_process_group(self.mapping.attn.tp_group)
+        saver = TorchMemorySaverAdapter.create(
+            enable=global_server_args_dict["enable_memory_saver"],
+            device=global_server_args_dict["device"],
+        )
+        # Its peer tables survive a memory release; the symmetric buffers keep the communication lifecycle.
+        with saver.named_region("runtime_states"):
+            K3AttnComm.row_junction = AttnResRowJunction(
+                group,
+                staged[1],
+                self.hidden_size,
+                timeout_ns=in_kernel_wait_timeout_ns(
+                    global_server_args_dict["distributed_timeout_seconds"]
+                ),
+            )
+        logger.info(f"K3 AttnRes row junctions prepared through M={staged[1]}")
+        return True
+
+    @classmethod
+    def row_windows(
+        cls,
+        partial: torch.Tensor,
+        num_sources: int,
+        *,
+        eps: float,
+        out_norm_eps: float,
+    ) -> RowWindows | None:
+        """Windows in which ``mix_rows`` takes a staged ``partial``.
+
+        Args:
+            partial: A staged partial, before its GEMM.
+            num_sources: Snapshots ``mix_rows`` will mix, plus the residual.
+            eps: Epsilon of the score RMS normalization.
+            out_norm_eps: Epsilon of the output RMS normalization.
+
+        Returns:
+            The windows for the GEMM to store, which ``mix_rows`` then takes;
+            None where the row junction takes the partial whole or not at all.
+        """
+        junction = cls.row_junction
+        rows = partial.shape[0]
+        if (
+            junction is None
+            or not _MULTIMEM_AR_MIN_TOKENS < rows
+            or eps != out_norm_eps
+            or not junction.serves(partial, num_sources)
+        ):
+            return None
+        window_rows = junction.window_rows(rows)
+        if window_rows is None:
+            return None
+        return RowWindows(
+            partial,
+            window_rows,
+            -(-rows // AttnResRowJunction.RANKS // window_rows),
+            junction,
+        )
+
+    @classmethod
+    def keeps_rows_sharded(cls, rows: int) -> bool:
+        """Whether every ``mix_for_moe`` of ``rows`` rows can leave each rank its own rows.
+
+        Args:
+            rows: Token rows of the forward.
+
+        Returns:
+            Whether the Iris sharded mix (gfx950) or the row junction serves
+            this width.
+        """
+        if current_platform().is_cdna4:
+            return rows <= _IRIS_MAX_TOKENS and rows % 8 == 0
+        junction = cls.row_junction
+        return (
+            junction is not None and _MULTIMEM_AR_MIN_TOKENS < rows <= junction.max_rows
+        )
+
+    @classmethod
+    def gather_rows(cls, owned: torch.Tensor, rows: int, group) -> torch.Tensor:
+        """Every row of a tensor of which each rank of ``group`` holds its own rows.
+
+        Args:
+            owned: This rank's rows, as ``mix_for_moe`` leaves the residual.
+            rows: Rows of the whole tensor.
+            group: The attention group.
+
+        Returns:
+            A new ``[rows, hidden]`` tensor, from the row junction's gather
+            where it keeps the rows, else from the group's all-gather of equal
+            shares.
+        """
+        junction = cls.row_junction
+        if junction is None:
+            return all_gather(owned.contiguous(), group, dim=0, backend=None)
+        return junction.gather(owned, rows).clone()
+
+    @classmethod
+    def mix_rows(
+        cls,
+        partial: torch.Tensor,
+        prefix: torch.Tensor | None,
+        block_residual: torch.Tensor,
+        num_valid_blocks: int,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        eps: float,
+        out_norm_eps: float,
+        block_write_idx: int,
+        residual_is_sharded: bool,
+        scatter_columns: bool,
+        window_round: RowWindowRound | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Reduce a staged partial, keeping this rank's residual rows, and mix every row.
+
+        Args:
+            partial: This rank's partial in the multimem staging buffer.
+            prefix: Residual the sum is added to in place, or None to use the
+                sum itself as the residual.
+            block_residual: Block-major ``[blocks, rows, hidden]`` snapshots;
+                the owned rows of the mixed ones are read.
+            num_valid_blocks: Number of leading snapshots to mix.
+            weights: Score, score-normalization and output-normalization weights.
+            eps: Epsilon of the score RMS normalization.
+            out_norm_eps: Epsilon of the output RMS normalization.
+            block_write_idx: Snapshot that keeps the residual rows, or -1.
+            residual_is_sharded: ``prefix`` holds only this rank's rows.
+            scatter_columns: Also store the residual's column blocks into the
+                row junction's ``columns`` of the ranks that inject them.
+            window_round: The round ``RowWindows.project`` returned after
+                storing ``partial`` in ``row_windows``' windows, whose rows the
+                junction takes as they land beside the later windows' GEMMs;
+                None when ``partial`` is complete.
+
+        Returns:
+            ``(residual rows, hidden)``, the hidden rows all of the normed mix,
+            bit for bit the staged all-reduce followed by ``attn_res_fwd``, or
+            None where the row junction does not serve.
+        """
+        junction = cls.row_junction
+        if (
+            junction is None
+            or eps != out_norm_eps
+            or not junction.serves(partial, num_valid_blocks + 1)
+        ):
+            if window_round is not None:
+                raise ValueError(
+                    "The row junction must take the windows it was signalled"
+                )
+            return None
+        first_row, count = junction.owned_rows(partial.shape[0], junction.rank)
+        if block_write_idx >= 0:
+            residual = block_residual[block_write_idx, first_row : first_row + count]
+        elif prefix is None:
+            residual = partial.new_empty((count, partial.shape[1]))
+        elif residual_is_sharded:
+            residual = prefix
+        else:
+            residual = prefix[first_row : first_row + count]
+        hidden = junction(
+            partial,
+            multimem_multicast_address(partial, cls.staged_projection[0]),
+            residual,
+            prefix is not None,
+            block_residual,
+            num_valid_blocks,
+            *weights,
+            eps,
+            scatter_columns=scatter_columns,
+            window_round=window_round,
+        )
+        return residual, hidden
+
+    def prepare_attnres_junction(self, max_rows: int) -> bool:
+        """Reserve the mailboxes that fuse each decode all-reduce with its AttnRes mix.
+
+        Collective over the attention group, before graph capture. The junction
+        replaces FlashInfer's BT all-reduce, so it takes the same support probe.
+
+        Args:
+            max_rows: Most rows a junction reduces.
+
+        Returns:
+            Whether the mailboxes serve this group.
+        """
+        from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
+            plain_all_reduce_support_error,
+        )
+
+        if not self._attnres_junction_eligible():
+            return False
+        if self.attnres_junction is not None:
+            if max_rows > self.attnres_junction.max_rows:
+                raise RuntimeError("Cannot grow prepared AttnRes junction mailboxes")
+            return True
+        group = _get_process_group(self.mapping.attn.tp_group)
+        error = plain_all_reduce_support_error(
+            group, self.hidden_size, max_rows, torch.bfloat16
+        )
+        supported = torch.tensor(
+            [int(error is None)],
+            dtype=torch.int32,
+            device=torch.device("cuda", torch.cuda.current_device()),
+        )
+        dist.all_reduce(supported, op=dist.ReduceOp.MIN, group=group)
+        if supported.item() == 0:
+            logger.info(f"K3 AttnRes junctions not armed: {error}")
+            return False
+        K3AttnComm.attnres_junction = AttnResJunction(group, max_rows, self.hidden_size)
+        logger.info(f"K3 AttnRes junctions prepared through M={max_rows}")
+        return True
+
+    def _attnres_junction_eligible(self) -> bool:
+        """Whether this group's decode all-reduces may take the AttnRes junction."""
+        deterministic = global_server_args_dict.get(
+            "force_deterministic_rsag", False
+        ) or global_server_args_dict.get("batch_invariant_collectives", False)
+        # The MoE output all-reduce uses the attention group's mailboxes too.
+        same_group = self.mapping.attn.tp_group == self.mapping.moe.tp_ep_group
+        return current_platform().is_nvidia and not deterministic and same_group
+
+    @classmethod
+    def junction_mix(
+        cls,
+        partial: torch.Tensor,
+        parity: int,
+        prefix: torch.Tensor | None,
+        block_residual: torch.Tensor,
+        num_valid_blocks: int,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        eps: float,
+        out_norm_eps: float,
+        block_write_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Reduce ``partial`` and mix it in one launch where BT would reduce it.
+
+        Args:
+            partial: This rank's contiguous BF16 ``[T, H]`` partial.
+            parity: ``_ATTENTION_JUNCTION`` or ``_MOE_JUNCTION``.
+            prefix: Residual the sum is added to in place, or None to use the
+                sum itself as the residual.
+            block_residual: Block-major ``[blocks, T, H]`` snapshots.
+            num_valid_blocks: Number of leading snapshots to mix.
+            weights: Score, score-normalization and output-normalization weights.
+            eps: Epsilon of the score RMS normalization.
+            out_norm_eps: Epsilon of the output RMS normalization.
+            block_write_idx: Snapshot that keeps the residual, or -1.
+
+        Returns:
+            ``(residual, hidden)``, bit for bit the BT all-reduce followed by
+            ``attn_res_fwd``, or None where the junction does not serve.
+        """
+        junction = cls.attnres_junction
+        if (
+            junction is None
+            or eps != out_norm_eps
+            or not junction.serves(partial, num_valid_blocks + 1)
+        ):
+            return None
+        if block_write_idx >= 0:
+            if prefix is not None:
+                raise ValueError(
+                    "A block-write junction takes the sum itself as the residual"
+                )
+            residual = block_residual[block_write_idx]
+        elif prefix is None:
+            residual = torch.empty_like(partial)
+        else:
+            residual = prefix
+        hidden = junction(
+            partial,
+            parity,
+            residual,
+            prefix is not None,
+            block_residual[:num_valid_blocks],
+            num_valid_blocks,
+            *weights,
+            eps,
+        )
+        return residual, hidden
 
     def acquire_projection_output(
         self,
@@ -375,9 +819,20 @@ class K3AttnComm:
             ``(residual, hidden)``, or None where the separate reduce and mix
             are faster.
         """
+        if self.iris_state is None:
+            return self.junction_mix(
+                partial,
+                _ATTENTION_JUNCTION,
+                prefix,
+                block_residual,
+                num_valid_blocks,
+                weights,
+                eps=eps,
+                out_norm_eps=out_norm_eps,
+                block_write_idx=-1,
+            )
         if (
-            self.iris_state is None
-            or self.iris_state.attnres is None
+            self.iris_state.attnres is None
             or global_server_args_dict.get("force_deterministic_rsag", False)
             or global_server_args_dict.get("batch_invariant_collectives", False)
         ):
@@ -414,6 +869,7 @@ class K3AttnComm:
         num_valid_blocks: int,
         residual_is_sharded: bool,
         published,
+        window_round: RowWindowRound | None,
         defer_gather: bool,
     ) -> tuple | None:
         """Mix a prepared projection, retaining the MoE's local residual rows.
@@ -422,10 +878,29 @@ class K3AttnComm:
         ``published`` is ``take_published``'s record of ``partial``, or None.
         With ``defer_gather`` the activation still gathers on a side stream and
         a third value is the pending gather, for the MoE to join.
+        Off gfx950 the row junction mixes the staged ``partial`` and stores the
+        residual's column blocks for the MoE's ``inject_row_residual``;
+        ``window_round`` is the round of the windows ``partial`` was stored in,
+        or None.
         """
+        if not current_platform().is_cdna4:
+            return self.mix_rows(
+                partial,
+                prefix,
+                block_residual,
+                num_valid_blocks,
+                (res_weight, rms_weight, out_norm_weight),
+                eps=eps,
+                out_norm_eps=out_norm_eps,
+                block_write_idx=-1,
+                residual_is_sharded=residual_is_sharded,
+                scatter_columns=True,
+                window_round=window_round,
+            )
+        if window_round is not None:
+            raise ValueError("Only the row junction takes a windowed projection")
         if (
-            not current_platform().is_cdna4
-            or partial.ndim != 2
+            partial.ndim != 2
             or not _IRIS_ATTN_SHARDED_PREFIX_MIN_TOKENS
             <= partial.shape[0]
             <= _IRIS_MAX_TOKENS
@@ -676,6 +1151,11 @@ class K3MoeTailComm:
         accumulate this rank's up-projection block into it, then all-reduce
         the combined output.
 
+    Past 1024 tokens a residual that the attention's row junction left
+    row-sharded is injected from the column block that junction stored
+    (``inject_row_residual``), and the all-reduce may be a row junction that
+    keeps each rank's rows and applies the next layer's input mix.
+
     Both stage-2 patterns add the attention residual exactly once. Token count
     selects the pattern; the model controls stream scheduling independently.
     Workspaces are prepared once and reused by sequential layers, while each
@@ -850,7 +1330,13 @@ class K3MoeTailComm:
             for M1..5 and TensorCore for M6..32.
         """
         if self.mapping.moe.tp_ep_size == 1:
-            return self.up_proj_inject_ar(routed_latent, shared_shard, prefix_sum)
+            return self.up_proj_inject_ar(
+                routed_latent,
+                shared_shard,
+                prefix_sum,
+                attention_mix=None,
+                next_mix=None,
+            )
         capacity = self._stage2_capacity
         if capacity is None:
             raise RuntimeError("K3 MoE tail must be prepared before forward")
@@ -878,6 +1364,29 @@ class K3MoeTailComm:
         target[:, start : start + width] += prefix_sum.view(
             num_tokens, self.hidden_size
         )[:, start : start + width]
+
+    @property
+    def row_columns_ready(self) -> bool:
+        """Whether a row-sharded residual's columns wait in the row junction (NVIDIA)."""
+        return K3AttnComm.row_junction is not None
+
+    def inject_row_residual(self, shared_partial: torch.Tensor) -> None:
+        """Add the residual columns the attention's row junction left this rank, in the shared branch.
+
+        Args:
+            shared_partial: Unreduced rank-local BF16 [M,H] shared-expert
+                output, updated in place, after ``K3AttnComm.mix_for_moe``
+                kept only this rank's residual rows.
+        """
+        num_tokens = shared_partial.shape[0]
+        start, width = self.up_proj.shard_slice
+        junction = K3AttnComm.row_junction
+        if (start, width) != (junction.rank * width, junction.columns.shape[1]):
+            raise ValueError(
+                "The row junction scatters other columns than this rank's block"
+            )
+        target = shared_partial.view(num_tokens, self.hidden_size)
+        target[:, start : start + width] += junction.columns[:num_tokens]
 
     def acquire_shared_output(self, num_tokens: int) -> torch.Tensor | None:
         """Return the staging view the shared experts write their partial into.
@@ -908,7 +1417,9 @@ class K3MoeTailComm:
         routed_latent: torch.Tensor,
         shared_partial: torch.Tensor,
         prefix_sum: torch.Tensor | None,
-    ) -> torch.Tensor:
+        attention_mix: _AttentionBankPremix | None,
+        next_mix: _AttnResMixSpec | None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
         """Inject the projection block and residual, then all-reduce after the join.
 
         Args:
@@ -917,10 +1428,16 @@ class K3MoeTailComm:
                 output, in the ``acquire_shared_output`` view for M>1024.
             prefix_sum: Replicated BF16 [M,H] attention residual, or None
                 when inject_residual already added it to ``shared_partial``.
+            attention_mix: The next layer's input mix, whose ``out`` receives
+                the mixed input where the reduce applies it, or None.
+            next_mix: The next layer's input mix for a row junction to apply
+                past M=1024, or None.
 
         Returns:
             BF16 [M,H] combined output on every rank. M33..1024 uses ordinary
-            AR; M>1024 uses Multimem AR.
+            AR; M>1024 uses Multimem AR. Where ``next_mix``'s row junction
+            serves, ``(rows, hidden, None)`` instead: this rank's rows of the
+            output and every row of ``next_mix``'s normed mix.
         """
         num_tokens = routed_latent.shape[0]
         if self.mapping.moe.tp_ep_size == 1:
@@ -937,13 +1454,70 @@ class K3MoeTailComm:
             self.inject_residual(shared_partial, prefix_sum)
         start, width = self.up_proj.shard_slice
         target = shared_partial[:, start : start + width]
-        target.addmm_(routed_latent, self.up_proj.weight.t())
+        if num_tokens > _MULTIMEM_AR_MIN_TOKENS and next_mix is not None:
+            windows = K3AttnComm.row_windows(
+                shared_partial,
+                next_mix.num_valid_blocks + 1,
+                eps=next_mix.eps,
+                out_norm_eps=next_mix.out_norm_eps,
+            )
+        else:
+            windows = None
+        if windows is None:
+            target.addmm_(routed_latent, self.up_proj.weight.t())
+            window_round = None
+        else:
+            window_round = windows.project(
+                routed_latent, self.up_proj.weight, target, accumulate=True
+            )
         if num_tokens > _MULTIMEM_AR_MIN_TOKENS:
+            mixed = (
+                None
+                if next_mix is None
+                else K3AttnComm.mix_rows(
+                    shared_partial,
+                    None,
+                    next_mix.block_residual,
+                    next_mix.num_valid_blocks,
+                    (
+                        next_mix.res_weight,
+                        next_mix.rms_weight,
+                        next_mix.out_norm_weight,
+                    ),
+                    eps=next_mix.eps,
+                    out_norm_eps=next_mix.out_norm_eps,
+                    block_write_idx=next_mix.block_write_idx,
+                    residual_is_sharded=False,
+                    scatter_columns=False,
+                    window_round=window_round,
+                )
+            )
+            if mixed is not None:
+                return (*mixed, None)
             # The next layer reuses the symmetric staging buffer.
             return multimem_all_reduce_staged(
                 shared_partial, self._multimem_group_name
             ).clone()
-        return all_reduce(shared_partial, self.mapping.moe.tp_ep_group)
+        spec = None if attention_mix is None else attention_mix.mix
+        mixed = (
+            None
+            if spec is None
+            else K3AttnComm.junction_mix(
+                shared_partial,
+                _MOE_JUNCTION,
+                None,
+                spec.block_residual,
+                spec.num_valid_blocks,
+                (spec.res_weight, spec.rms_weight, spec.out_norm_weight),
+                eps=spec.eps,
+                out_norm_eps=spec.out_norm_eps,
+                block_write_idx=spec.block_write_idx,
+            )
+        )
+        if mixed is None:
+            return all_reduce(shared_partial, self.mapping.moe.tp_ep_group)
+        output, attention_mix.out = mixed
+        return output
 
 
 def draft_all_reduce(hidden_states: torch.Tensor, tp_group) -> torch.Tensor:

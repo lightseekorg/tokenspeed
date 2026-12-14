@@ -175,7 +175,7 @@ def _capture_without_a_gpu(monkeypatch, drafter, capture, observer):
     monkeypatch.setattr(
         Eagle,
         "_run_first_step_eager",
-        lambda self, bs, stream: events.append(("eager step 0", bs)),
+        lambda self, bs, capture: events.append(("eager step 0", bs)),
     )
     drafter.capture_extend_graphs(capture, observer=observer)
     return events
@@ -347,7 +347,6 @@ def _target_prefill_graph() -> prefill_graph_module.PrefillGraph:
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
         full_vocab_top_k=0,
-        full_vocab_top_k_solution=None,
         input_logprob_chunk_tokens=1024,
         enable_speculative_sampling=False,
         enable_dp_local_cuda_graph=False,

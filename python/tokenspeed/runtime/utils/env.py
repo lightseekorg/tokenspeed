@@ -30,6 +30,7 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 global_server_args_dict: dict = {
     "model": None,
     "enable_memory_saver": ServerArgs.enable_memory_saver,
+    "distributed_timeout_seconds": ServerArgs.distributed_timeout_seconds,
     "revision": None,
     "disaggregation_mode": ServerArgs.disaggregation_mode,
     "disaggregation_layerwise_interval": ServerArgs.disaggregation_layerwise_interval,
@@ -96,6 +97,7 @@ global_server_args_dict: dict = {
     "mm_attention_backend": ServerArgs.mm_attention_backend,
     "comm_fusion_max_num_tokens": ServerArgs.comm_fusion_max_num_tokens,
     "enable_allreduce_fusion": ServerArgs.enable_allreduce_fusion,
+    "allreduce_quantization": ServerArgs.allreduce_quantization,
     "max_prefill_tokens": ServerArgs.max_prefill_tokens,
     "max_model_len": ServerArgs.max_model_len,
     "max_num_seqs": ServerArgs.max_num_seqs,
@@ -122,6 +124,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
         {
             "model": server_args.model,
             "enable_memory_saver": server_args.enable_memory_saver,
+            "distributed_timeout_seconds": server_args.distributed_timeout_seconds,
             "revision": server_args.revision,
             "disaggregation_mode": server_args.disaggregation_mode,
             "disaggregation_layerwise_interval": server_args.disaggregation_layerwise_interval,
@@ -189,6 +192,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "mm_attention_backend": server_args.mm_attention_backend,
             "comm_fusion_max_num_tokens": server_args.comm_fusion_max_num_tokens,
             "enable_allreduce_fusion": server_args.enable_allreduce_fusion,
+            "allreduce_quantization": server_args.allreduce_quantization,
             "max_prefill_tokens": server_args.max_prefill_tokens,
             "max_model_len": server_args.max_model_len,
             "max_num_seqs": server_args.max_num_seqs,
@@ -370,11 +374,11 @@ class Envs:
     TOKENSPEED_HOST_BINARY = EnvStr(None)
     # The Mooncake library the Rust host's PD peer loads
     # (libtokenspeed_transfer_engine.so); by default the one installed with
-    # the tokenspeed-mooncake wheel.
+    # the Mooncake wheel.
     TOKENSPEED_MOONCAKE_LIBRARY = EnvStr(None)
     # The Mooncake store library the Rust host's L3 executor loads
-    # (libmooncake_store.so); by default the one installed with the
-    # tokenspeed-mooncake wheel.
+    # (libmooncake_store.so); by default the one installed with the Mooncake
+    # wheel.
     TOKENSPEED_MOONCAKE_STORE_LIBRARY = EnvStr(None)
 
     # Mooncake
@@ -387,6 +391,7 @@ class Envs:
     MOONCAKE_DEVICE = EnvStr("")
     MOONCAKE_MASTER_METRICS_PORT = EnvInt(9003)
     MOONCAKE_CHECK_SERVER = EnvBool(False)
+    # Deprecated. Transfer failures close only the affected PD request.
     TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL = EnvInt(30)
     TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
@@ -395,6 +400,7 @@ class Envs:
     TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(120)
     TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
     TOKENSPEED_EPD_ENCODE_RING_SLOTS = EnvInt(64)
+    TOKENSPEED_EPD_RVQ_TRANSPORT = EnvStr(None)
     TOKENSPEED_EPD_ENCODE_RING_SLOT_MB = EnvInt(None)
     TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB = EnvInt(4096)
     TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB = EnvInt(0)
@@ -428,6 +434,10 @@ class Envs:
     # "uniform" routes each token to a fixed random set of experts, so dummy
     # weights spread MoE traffic like a trained router does.
     TOKENSPEED_MOE_ROUTING_SIMULATION = EnvStr("")
+    TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT = EnvBool(False)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.
@@ -438,9 +448,11 @@ class Envs:
     TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
-    # Qwen4-Exp QSA
+    # Qwen cache
+    TOKENSPEED_QWEN_FLAT_KV = EnvBool(True)
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")
     TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB = EnvInt(256)
+    TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY = EnvBool(False)
 
     # Multimodal / VLM
     TOKENSPEED_LOG_MM_TIMING = EnvBool(False)

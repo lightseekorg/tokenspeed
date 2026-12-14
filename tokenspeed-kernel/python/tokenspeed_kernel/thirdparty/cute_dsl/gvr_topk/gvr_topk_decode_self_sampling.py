@@ -66,9 +66,12 @@ from cutlass._mlir.dialects import nvvm
 from cutlass.cute import runtime as _crt
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
-
-from . import gvr_topk_decode_self_sampling_bf16 as _bf16
-from . import gvr_topk_decode_self_sampling_fp16 as _fp16
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+    gvr_topk_decode_self_sampling_bf16 as _bf16,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+    gvr_topk_decode_self_sampling_fp16 as _fp16,
+)
 
 
 def KernelCache(name: str, path: str) -> dict:  # noqa: N802
@@ -84,26 +87,12 @@ C = sys.modules[__name__]
 
 
 @dsl_user_op
-def _pdl_wait(*, loc=None, ip=None):
-    """``griddepcontrol.wait`` as a memory barrier for the compiler (no load moves above it)."""
+def _pdl_wait_and_release(*, loc=None, ip=None):
+    """Wait before any global read, then allow dependent grids to start their prologue."""
     llvm.inline_asm(
         None,
         [],
-        "griddepcontrol.wait;",
-        "~{memory}",
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _pdl_release(*, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [],
-        "griddepcontrol.launch_dependents;",
+        "griddepcontrol.wait; griddepcontrol.launch_dependents;",
         "~{memory}",
         has_side_effects=True,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -3626,8 +3615,7 @@ class GvrMainKernel:
             0
         )  # DET: typed predeclaration (det branch assigns it; the DSL hoists to None otherwise)
         if cutlass.const_expr(self.pdl):
-            _pdl_wait()
-            _pdl_release()
+            _pdl_wait_and_release()
         if cutlass.const_expr(self.staged_k > 0):
             k = cutlass.Int32(self.staged_k)
         BLK = self.blk
@@ -9338,7 +9326,9 @@ def run(logits, pre_idx, n: int, out, ws):
     ws: zero-initialised >=20,973,568-B CUDA buffer (reused across launches;
     the kernel restores the zeros it consumes)."""
     try:
-        from . import gvr_topk_decode_self_sampling_host as ct_dispatch
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+            gvr_topk_decode_self_sampling_host as ct_dispatch,
+        )
     except ImportError:
         import gvr_topk_decode_self_sampling_host as ct_dispatch
     b, npad = logits.shape
@@ -11493,7 +11483,7 @@ class GvrTopkRegKernel:
         NW = cutlass.const_expr(self.blk // 32)
 
         if cutlass.const_expr(self.pdl):
-            cute.arch.griddepcontrol_wait()  # knob default off
+            _pdl_wait_and_release()
 
         tid, _, _ = cute.arch.thread_idx()
         if cutlass.const_expr(self.parts > 1):
@@ -15982,7 +15972,7 @@ class GvrTopkRegKernel:
         CLEAR_WORDS = cutlass.const_expr(544 if LANE_HASH32 else 768)
 
         if cutlass.const_expr(self.pdl):
-            cute.arch.griddepcontrol_wait()  # knob default off
+            _pdl_wait_and_release()
 
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
@@ -16532,8 +16522,10 @@ class GvrTopkRegKernel:
         scalar tail. Each pass's 256-bin histogram and each rank's count above the crossing block
         go to every peer by st.async, so all ranks agree on the crossing and take disjoint output
         slots; each CTA writes its indices to ``out`` directly. Rank 0 writes short rows
-        (n <= K). ``stage_output`` is ignored and ``pdl`` is unsupported (no grid-dependency wait).
+        (n <= K). ``stage_output`` is ignored.
         """
+        if cutlass.const_expr(self.pdl):
+            _pdl_wait_and_release()
         BLK = cutlass.const_expr(self.blk)
         VPT = cutlass.const_expr(self.vpt)
         CS = cutlass.const_expr(self.clus)
@@ -16910,6 +16902,8 @@ class GvrTopkRegKernel:
         crossing block in shared memory as key << 16 | local index; pass 2 and the emit walk only
         that list.
         """
+        if cutlass.const_expr(self.pdl):
+            _pdl_wait_and_release()
         BLK = cutlass.const_expr(self.blk)
         VPT = cutlass.const_expr(self.vpt)
         CS = cutlass.const_expr(self.clus)
@@ -17269,6 +17263,8 @@ class GvrTopkRegKernel:
         atomic order (with K <= 1024 and exactly K keys at or above the K-th, no cut is needed).
         The row is staged in shared memory and copied to ``out`` with 16-byte stores (K % 4 == 0).
         """
+        if cutlass.const_expr(self.pdl):
+            _pdl_wait_and_release()
         BLK = cutlass.const_expr(self.blk)
         VPT = cutlass.const_expr(self.vpt)
         LOAD8 = cutlass.const_expr(self.vpt % 2 == 0)
@@ -17826,6 +17822,7 @@ def get_compiled__reg(
                 packed_sample_bf16=static_k == 1024 and static_npad in (2112, 4160),
                 dtype=cutlass.BFloat16,
                 cluster=pcw_cluster,
+                pdl=pdl,
             )
         else:
             kernel = GvrTopkRegKernel(
@@ -17919,7 +17916,9 @@ def reg_topk(logits, pre_idx, n, out, rd=None):
     """
     if rd is None:
         try:
-            from .gvr_topk_decode_self_sampling_host import route
+            from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
+                route,
+            )
         except ImportError:
             from gvr_topk_decode_self_sampling_host import route
         rd = route(logits.shape[0], int(n), logits.shape[1], pre_idx.shape[1])
@@ -17930,7 +17929,9 @@ def reg_topk(logits, pre_idx, n, out, rd=None):
     compiled = get_compiled__reg(tpl)
     smem = STATIC_BYTES + rd["smem"]
     try:
-        from .gvr_topk_decode_self_sampling_host import _dummy_kv
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
+            _dummy_kv,
+        )
     except ImportError:
         from gvr_topk_decode_self_sampling_host import _dummy_kv
     kv = _dummy_kv(logits.get_device(), logits.device)  # dead varlen ABI slot
@@ -18701,8 +18702,7 @@ class GvrClusKernel:
         NW = BLK // 32
 
         if cutlass.const_expr(self.pdl):
-            _pdl_wait()
-            _pdl_release()
+            _pdl_wait_and_release()
         tidx, _, _ = cute.arch.thread_idx()
         bx, by, _ = cute.arch.block_idx()  # (rank, row)
         rank = bx
@@ -21471,7 +21471,9 @@ def run__clus(logits, pre_idx, n: int, out):
     import torch  # debug-entry only: module stays torch-free at import
 
     try:
-        from . import gvr_topk_decode_self_sampling_host as ct_dispatch
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+            gvr_topk_decode_self_sampling_host as ct_dispatch,
+        )
     except ImportError:
         import gvr_topk_decode_self_sampling_host as ct_dispatch
     b, npad = logits.shape
@@ -22046,7 +22048,7 @@ class GvrRegClusKernel:
             SERIAL_MAX = cutlass.const_expr(8192)
 
             if cutlass.const_expr(self.pdl):
-                cute.arch.griddepcontrol_wait()  # knob default off
+                _pdl_wait_and_release()
 
             tid, _, _ = cute.arch.thread_idx()
             rank, row, _ = cute.arch.block_idx()  # bx=rank
@@ -23914,7 +23916,7 @@ class GvrRegClusKernel:
                 self.nbh == 512 and self.vpt == 1 and (self.cs == 4)
             )
             if cutlass.const_expr(self.pdl):
-                cute.arch.griddepcontrol_wait()
+                _pdl_wait_and_release()
             tid, _, _ = cute.arch.thread_idx()
             rank, row, _ = cute.arch.block_idx()
             lane = tid & cutlass.Int32(31)
@@ -26518,7 +26520,9 @@ def regclus_topk(logits, pre_idx, n, out, rd=None):
     """
     if rd is None:
         try:
-            from .gvr_topk_decode_self_sampling_host import route
+            from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
+                route,
+            )
         except ImportError:
             from gvr_topk_decode_self_sampling_host import route
         rd = route(logits.shape[0], int(n), logits.shape[1], pre_idx.shape[1])
@@ -26662,9 +26666,12 @@ class ComplementKernel:
         dtype=cutlass.BFloat16,
         packed_bf16_keys: bool = False,
         block_threads: int = 256,
+        *,
+        pdl: bool,
     ) -> None:
         assert dtype in (cutlass.BFloat16, cutlass.Float16), dtype
         self.dtype = dtype
+        self.pdl = pdl
         self.packed_bf16_keys = bool(packed_bf16_keys) and dtype is cutlass.BFloat16
         self.local_top3 = dtype == cutlass.Float16 and k == 1024 and envelope == 1027
         self.k = k
@@ -26698,6 +26705,8 @@ class ComplementKernel:
         ``[K, len)`` into the dropped slots (``_fp16.repair_complement``). Under ``local_top3``
         each thread first keeps only its three smallest keys (``_compl16_top3``).
         """
+        if cutlass.const_expr(self.pdl):
+            _pdl_wait_and_release()
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
         lane = tid & cutlass.Int32(31)
@@ -26895,6 +26904,8 @@ class ComplementKernel:
         ``packed_bf16_keys`` one ``_bf16_composite_order_pair`` keys both values of a packed
         pair. Kept indices are written in ascending order, four slots per 16-byte store.
         """
+        if cutlass.const_expr(self.pdl):
+            _pdl_wait_and_release()
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
         lane = tid & cutlass.Int32(31)
@@ -27049,6 +27060,7 @@ class ComplementKernel:
                 block=(256, 1, 1),
                 stream=stream,
                 smem=128,
+                use_pdl=self.pdl,
                 min_blocks_per_mp=4,
             )
         else:
@@ -27057,6 +27069,7 @@ class ComplementKernel:
                 block=(self.blk, 1, 1),
                 stream=stream,
                 smem=128,
+                use_pdl=self.pdl,
                 min_blocks_per_mp=4,
             )
 
@@ -27075,6 +27088,8 @@ def get_compiled_complement(
     options_extra: str = "",
     packed_bf16_keys: bool = False,
     block_threads: int = 256,
+    *,
+    pdl: bool,
 ) -> Any:
     """Compile (or fetch) ``ComplementKernel`` for a 16-bit envelope of K+1 to K+3 values.
 
@@ -27086,7 +27101,7 @@ def get_compiled_complement(
     if dtype not in ("bf16", "f16"):
         raise ValueError("The complement specialization requires BF16 or FP16 logits")
     packed_bf16_keys = bool(packed_bf16_keys) and dtype == "bf16"
-    key = (k, envelope, next_n, cr_shift, dtype, options_extra)
+    key = (k, envelope, next_n, cr_shift, dtype, options_extra, pdl)
     if packed_bf16_keys:
         key += ("packed_bf16_keys",)
     if dtype == "f16":
@@ -27101,6 +27116,7 @@ def get_compiled_complement(
             _dtype_of(dtype),
             packed_bf16_keys=packed_bf16_keys,
             block_threads=block_threads,
+            pdl=pdl,
         )
         logits = _crt.make_fake_compact_tensor(
             _dtype_of(dtype),

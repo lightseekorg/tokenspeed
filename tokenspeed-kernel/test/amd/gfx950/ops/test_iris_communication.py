@@ -21,7 +21,6 @@
 
 import math
 import os
-import socket
 import time
 import traceback
 from typing import List, Tuple
@@ -31,6 +30,12 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from iris_dist_utils import (
+    get_open_port,
+    require_iris,
+    skip_if_unsupported,
+    spawn_and_collect,
+)
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -41,46 +46,12 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _require_iris():
-    pytest.importorskip(
-        "tokenspeed_kernel.ops.communication._iris", exc_type=ImportError
-    )
+    require_iris()
 
 
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
-
-
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip(f"CUDA/ROCm is required for {reason_prefix}")
-    if world_size > torch.cuda.device_count():
-        pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    if not current_platform().is_amd:
-        pytest.skip(f"{reason_prefix} only targets AMD ROCm")
-    try:
-        import tokenspeed_kernel.ops.communication._iris  # noqa: F401
-    except ImportError:
-        pytest.skip("iris is not installed")
-
-
-def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
-    error_dict = mp.Manager().dict()
-    mp.spawn(
-        worker_fn,
-        args=args + (error_dict,),
-        nprocs=world_size,
-        join=True,
-    )
-
-    if error_dict:
-        raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
 
 
 @pytest.mark.parametrize(
@@ -91,12 +62,9 @@ def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
     ],
 )
 def test_producer_direct_two_stage_threshold(world_size, dtype, min_bytes):
-    try:
-        from tokenspeed_kernel.ops.communication.iris import (
-            _use_two_stage_producer_direct,
-        )
-    except ImportError:
-        pytest.skip("iris is not installed")
+    from tokenspeed_kernel.ops.communication.iris import (
+        _use_two_stage_producer_direct,
+    )
 
     alignment = world_size * (8 // dtype.itemsize)
     min_numel = min_bytes // dtype.itemsize
@@ -108,10 +76,7 @@ def test_producer_direct_two_stage_threshold(world_size, dtype, min_bytes):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_plain_two_stage_admits_partitionable_shapes(dtype):
-    try:
-        from tokenspeed_kernel.ops.communication.iris import _use_two_stage_plain
-    except ImportError:
-        pytest.skip("iris is not installed")
+    from tokenspeed_kernel.ops.communication.iris import _use_two_stage_plain
 
     elements_per_word = 8 // dtype.itemsize
     # The plain path carries no minimum size -- two-stage measured faster than
@@ -130,10 +95,7 @@ def test_plain_two_stage_admits_partitionable_shapes(dtype):
 
 
 def test_plain_two_stage_is_independent_of_producer_thresholds(monkeypatch):
-    try:
-        from tokenspeed_kernel.ops.communication import iris as iris_ops
-    except ImportError:
-        pytest.skip("iris is not installed")
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
 
     monkeypatch.setattr(iris_ops, "_PRODUCER_TWO_SHOT_MIN_BYTES", {})
     assert iris_ops._use_two_stage_plain(8, 8 * 7168, torch.bfloat16)
@@ -222,7 +184,7 @@ def test_discover_world_tells_hosts_apart_as_iris_does(hosts, spans_hosts, reaso
     results = mp.Manager().dict()
     mp.spawn(
         _discover_world_worker_fn,
-        args=(2, _get_open_port(), hosts, results),
+        args=(2, get_open_port(), hosts, results),
         nprocs=2,
         join=True,
     )
@@ -296,6 +258,9 @@ def _ar_worker_main(
     try:
         # Importing inside the worker avoids pulling iris into the parent
         # process (which has no distributed context).
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            ProducerLamport,
+        )
         from tokenspeed_kernel.ops.communication.iris import (
             configure_iris,
             create_iris_state,
@@ -329,6 +294,11 @@ def _ar_worker_main(
                 state.tuned_staged.ready_flags.data_ptr()
                 != state.staged.ready_flags.data_ptr()
             )
+        if (
+            current_platform().is_cdna5
+            and world_size in ProducerLamport.ALL_REDUCE_WORLD_SIZES
+        ):
+            _check_lamport_dispatch(state, rank, world_size, device)
         k3 = None
         if attnres_max_numel:
             from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
@@ -494,6 +464,55 @@ def _ar_worker_main(
         dist.destroy_process_group()
 
 
+def _check_lamport_dispatch(state, rank: int, world_size: int, device) -> None:
+    """CDNA5 reduces staged and producer payloads of whole tiles with Lamport.
+
+    Payload sizes follow the batch, so after one warm-up every size reuses the
+    same Lamport binary.
+    """
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_lamport_allreduce,
+    )
+    from tokenspeed_kernel.ops.communication.iris import (
+        iris_acquire_outputs,
+        iris_all_reduce,
+        iris_all_reduce_symmetric,
+    )
+    from utils import assert_no_triton_compile
+
+    lamport = state.lamport
+    assert lamport is not None
+    expected = world_size * (world_size + 1) // 2
+
+    def reduce_and_check_epochs(reduce, numel):
+        before = lamport.epochs.clone()
+        results = reduce()
+        tiles = numel // lamport.BLOCK_ELEMENTS
+        advanced = before.clone()
+        advanced[:tiles] = (advanced[:tiles] + 1) % lamport.NUM_STAGES
+        torch.testing.assert_close(lamport.epochs, advanced, atol=0, rtol=0)
+        for result in results:
+            torch.testing.assert_close(
+                result, torch.full_like(result, expected), atol=0, rtol=0
+            )
+
+    local = torch.full((16, 7168), rank + 1, dtype=torch.bfloat16, device=device)
+    reduce_and_check_epochs(
+        lambda: (iris_all_reduce(state, local, safe=False),), local.numel()
+    )
+    with assert_no_triton_compile(iris_lamport_allreduce):
+        local = torch.full((3, 7168), rank + 1, dtype=torch.bfloat16, device=device)
+        reduce_and_check_epochs(
+            lambda: (iris_all_reduce(state, local, safe=False),), local.numel()
+        )
+        outputs = iris_acquire_outputs(state, ((4, 7168), (4, 3584)))
+        for output in outputs:
+            output.fill_(rank + 1)
+        reduce_and_check_epochs(
+            lambda: iris_all_reduce_symmetric(state, outputs), 4 * (7168 + 3584)
+        )
+
+
 def _check_all_reduce(state, rank: int, world_size: int, shape, device) -> None:
     from tokenspeed_kernel.ops.communication.iris import iris_all_reduce
 
@@ -625,7 +644,7 @@ def _check_all_reduce_symmetric_outputs(
     shapes,
     device,
 ) -> None:
-    if not current_platform().is_cdna4:
+    if not (current_platform().is_cdna4 or current_platform().is_cdna5):
         return
 
     from tokenspeed_kernel.ops.communication.iris import (
@@ -1084,9 +1103,9 @@ def _check_gated_projection_attnres(k3_state, rank: int, device) -> None:
 
 
 def _run_ar_test(world_size: int, allocator_type: str | None) -> None:
-    _skip_if_unsupported(world_size, "Iris all-reduce tests")
-    port = _get_open_port()
-    _spawn_and_collect(_ar_worker_fn, (world_size, port, allocator_type), world_size)
+    skip_if_unsupported(world_size, "Iris all-reduce tests")
+    port = get_open_port()
+    spawn_and_collect(_ar_worker_fn, (world_size, port, allocator_type), world_size)
 
 
 @pytest.mark.parametrize("allocator_type", ["torch", "vmem"])
@@ -1135,6 +1154,9 @@ def _ar_epoch_worker_main(rank, world_size, port, path, rows):
             heap_size=None,
             device=device,
         )
+        # CDNA5 reduces whole-tile BF16 payloads with Lamport; sizes and
+        # dtypes it cannot take still use the staged paths tested here.
+        state.lamport = None
         producer_direct = path == "producer_direct"
         if producer_direct:
             local = iris_acquire_outputs(state, ((rows, 7168),))[0]
@@ -1218,12 +1240,12 @@ def _ar_epoch_worker_main(rank, world_size, port, path, rows):
     ],
 )
 def test_iris_all_reduce_epoch_rollover(world_size, path, rows):
-    _skip_if_unsupported(world_size, "Iris epoch rollover tests")
+    skip_if_unsupported(world_size, "Iris epoch rollover tests")
     if path != "staged_one_shot" and not current_platform().is_cdna4:
         pytest.skip("Producer-direct Iris reductions require CDNA4")
-    _spawn_and_collect(
+    spawn_and_collect(
         _ar_epoch_worker_fn,
-        (world_size, _get_open_port(), path, rows),
+        (world_size, get_open_port(), path, rows),
         world_size,
     )
 
@@ -1288,9 +1310,9 @@ def _ar_subgroup_worker_fn(rank, world_size, port, error_dict):
 
 def test_iris_all_reduce_noncontiguous_subgroups():
     world_size = 8
-    _skip_if_unsupported(world_size, "Iris subgroup all-reduce tests")
-    port = _get_open_port()
-    _spawn_and_collect(_ar_subgroup_worker_fn, (world_size, port), world_size)
+    skip_if_unsupported(world_size, "Iris subgroup all-reduce tests")
+    port = get_open_port()
+    spawn_and_collect(_ar_subgroup_worker_fn, (world_size, port), world_size)
 
 
 def _check_placed_all_reduce(rank: int, world_size: int, gpu: int) -> None:
@@ -1338,10 +1360,10 @@ def _partial_placement_worker_fn(
 @pytest.mark.parametrize("allocator_type", ["torch", "vmem", "vmem_chunked"])
 def test_iris_all_reduce_on_gpus_past_the_rank_index(allocator_type):
     """Two ranks on GPUs 2-3 of four, as with a base GPU offset of 2."""
-    _skip_if_unsupported(4, "Iris partial-placement tests")
-    _spawn_and_collect(
+    skip_if_unsupported(4, "Iris partial-placement tests")
+    spawn_and_collect(
         _partial_placement_worker_fn,
-        (2, _get_open_port(), 2, allocator_type),
+        (2, get_open_port(), 2, allocator_type),
         2,
     )
 
@@ -1568,9 +1590,9 @@ def _check_arrms_one(state, rank, world_size, tokens, weight, device) -> None:
 
 
 def _run_arrms_test(world_size: int, persistent: bool) -> None:
-    _skip_if_unsupported(world_size, "Iris fused tests")
-    port = _get_open_port()
-    _spawn_and_collect(_arrms_worker_fn, (world_size, port, persistent), world_size)
+    skip_if_unsupported(world_size, "Iris fused tests")
+    port = get_open_port()
+    spawn_and_collect(_arrms_worker_fn, (world_size, port, persistent), world_size)
 
 
 @pytest.mark.parametrize("persistent", [False, True], ids=["per_row", "persistent"])
@@ -1683,6 +1705,6 @@ def _arrms_hint_worker_main(rank: int, world_size: int, port: int) -> None:
 
 @pytest.mark.parametrize("world_size", [2, 8])
 def test_iris_ar_rmsnorm_aligned_peer_loads_match_unhinted(world_size: int):
-    _skip_if_unsupported(world_size, "Iris fused tests")
-    port = _get_open_port()
-    _spawn_and_collect(_arrms_hint_worker_fn, (world_size, port), world_size)
+    skip_if_unsupported(world_size, "Iris fused tests")
+    port = get_open_port()
+    spawn_and_collect(_arrms_hint_worker_fn, (world_size, port), world_size)

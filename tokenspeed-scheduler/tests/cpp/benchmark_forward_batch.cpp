@@ -167,7 +167,9 @@ void Run(int batch_size, int released_prefix_slots, int repeats) {
         if (i % 16 != 14) {
             state.ShapeStateTable(state_tables[i], {});
             if (i % 2 != 0) {
-                Require(state.AcquireStateInput(pool, state_tables[i]), "state input setup failed");
+                CacheBlockRef input = pool.AcquireBlock(kState);
+                Require(static_cast<bool>(input), "state input setup failed");
+                state.InstallStateInput(state_tables[i], std::move(input));
             }
             Require(state.AcquireStateLive(pool, state_tables[i]), "live state setup failed");
             std::int32_t checkpoint_page_id = 0;

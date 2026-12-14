@@ -24,7 +24,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.ops.attention.mla import (
     mla_decode_query_rows,
     mla_decode_with_kvcache,
@@ -34,6 +33,7 @@ from tokenspeed_kernel.ops.attention.mla import (
     supports_mla_decode_query_blocks,
     supports_mla_decode_query_rows,
 )
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     kvp_decode_visible_lengths,
 )
@@ -462,6 +462,20 @@ class MLAMetadataBackend(PagedMLABackend):
     # ------------------------------------------------------------------
     # Metadata
     # ------------------------------------------------------------------
+
+    def warmup_prefill_kernels(self) -> None:
+        """Compile the cached-prefix chunk planning an extend over a prefix
+        runs (``build_chunked_prefill_metadata_arrays``); the startup's
+        extends carry no prefix. One request's one-token prefix resolves the
+        null page's slot into a scratch index list."""
+        super().warmup_prefill_kernels()
+        prefix_lens = torch.ones(1, dtype=torch.int32, device=self.device)
+        build_chunked_prefill_metadata_arrays(
+            prefix_lens,
+            prefix_lens.cpu(),
+            torch.zeros((1, 1), dtype=torch.int32, device=self.device),
+            self.kernel_page_size,
+        )
 
     def _init_prefill_metadata(
         self,

@@ -1,0 +1,169 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The batch-invariant sparse MLA decode leaf's FlashInfer plan and per-row-count
+buffers live in the persistent workspace region: after a memory release no
+ordinary allocator segment holds them, and eager and captured decodes give the
+same bits after every resume, including row counts first met between cycles.
+"""
+
+from __future__ import annotations
+
+import gc
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path
+from test.ci_system.ci_register import register_cuda_ci
+
+import pytest
+import torch
+
+register_cuda_ci(
+    est_time=30, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
+
+
+@torch.inference_mode()
+def _check_batch_invariant_release() -> None:
+    from tokenspeed_kernel.ops.attention.dsa import dsa_decode
+    from tokenspeed_kernel.platform import pdl_enabled
+    from tokenspeed_kernel.workspace import capture_session, register_workspace_region
+
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    pdl_enabled(True)
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    register_workspace_region(partial(saver.named_region, "workspace"))
+    with saver.named_region("executor_inputs"):
+        generator = torch.Generator(device="cuda").manual_seed(1912)
+        q = (torch.randn(64, 96, 576, device="cuda", generator=generator) * 0.2).to(
+            torch.float8_e4m3fn
+        )
+        kv = (torch.randn(4096, 576, device="cuda", generator=generator) * 0.2).to(
+            q.dtype
+        )
+        slots = torch.randint(
+            0, 4096, (64, 2048), device="cuda", dtype=torch.int32, generator=generator
+        )
+        lengths = torch.randint(
+            0, 300, (64,), device="cuda", dtype=torch.int32, generator=generator
+        )
+        lengths[3] = 0
+        output = torch.empty(64, 96, 512, device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    def launch(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return dsa_decode(
+            q=q[:rows].view(-1, 8, 96, 576),
+            kv_cache=kv,
+            sparse_kv_cache=None,
+            topk_slots=slots[:rows],
+            topk_lens=lengths[:rows],
+            max_seqlen_k=4096,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            softmax_scale=192**-0.5,
+            page_size=64,
+            q_len_per_req=8,
+            return_lse=True,
+            out=output[:rows],
+            solution="flashinfer_batch_invariant",
+            slot_order="selection",
+        )
+
+    def eager(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.cuda.stream(stream):
+            out, lse = launch(rows)
+            return out.cpu(), lse.cpu()
+
+    expected = {rows: eager(rows) for rows in (16, 32)}
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        with capture_session(graph), saver.cuda_graph(
+            graph, pool=None, stream=stream, tag="cuda_graph"
+        ):
+            _, graph_lse = launch(32)
+        graph.replay()
+        expected_graph = (output[:32].cpu(), graph_lse.cpu())
+
+    for cycle in range(2):
+        torch.cuda.synchronize()
+        retained = [
+            (tensor, tensor.data_ptr(), tensor.view(torch.uint8).cpu())
+            for tensor in (q, kv, slots, lengths, output)
+        ]
+        gc.collect()
+        torch.cuda.empty_cache()
+        saver.pause()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        ordinary = sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary == 0, ordinary
+        saver.resume()
+        for tensor, pointer, value in retained:
+            assert tensor.data_ptr() == pointer
+            assert torch.equal(tensor.view(torch.uint8).cpu(), value)
+        for rows, (out, lse) in expected.items():
+            got_out, got_lse = eager(rows)
+            assert torch.equal(got_out, out) and torch.equal(got_lse, lse)
+        with torch.cuda.stream(stream):
+            graph.replay()
+            assert torch.equal(output[:32].cpu(), expected_graph[0])
+            assert torch.equal(graph_lse.cpu(), expected_graph[1])
+        if cycle == 0:
+            # Row counts first met after a resume grow the plan's buffers.
+            for rows in (8, 64):
+                expected[rows] = eager(rows)
+        print(
+            f"cycle {cycle + 1}: ordinary={ordinary}, pointers/data preserved, eager and graph correct",
+            flush=True,
+        )
+    register_workspace_region(None)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_batch_invariant_plans_survive_release_and_row_count_growth() -> None:
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("the batch-invariant DSA decode registers on SM107")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_dsa_batch_invariant_memory_saver import _check_batch_invariant_release; _check_batch_invariant_release()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=180,
+        )

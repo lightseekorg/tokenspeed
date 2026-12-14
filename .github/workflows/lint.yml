@@ -10,16 +10,19 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: lint-${{ github.ref }}
-  cancel-in-progress: true
+  group: lint-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  lint:
+  changes:
     runs-on: ubuntu-latest
+    outputs:
+      scheduler_cpp: ${{ steps.scheduler_cpp_changes.outputs.changed }}
+      pre_commit_skip: ${{ steps.scheduler_cpp_changes.outputs.pre_commit_skip }}
     steps:
       - uses: actions/checkout@v2
 
-      - name: Detect scheduler C++ changes
+      - name: Classify changed files
         id: scheduler_cpp_changes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -28,7 +31,8 @@ jobs:
           set -euo pipefail
           changed_files="$RUNNER_TEMP/tokenspeed-lint-changed-files.txt"
           scheduler_cpp_files='^tokenspeed-scheduler/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$'
-          scheduler_cpp_config='^tokenspeed-scheduler/(\.clang-(format|tidy)|(.*/)?CMakeLists\.txt|.*\.cmake)$'
+          scheduler_cpp_config='^(tokenspeed-scheduler/(\.clang-(format|tidy)|(.*/)?CMakeLists\.txt|.*\.cmake)|\.pre-commit-config\.yaml|\.github/workflows/lint\.yml)$'
+          engine_files='^(tokenspeed-engine/|\.pre-commit-config\.yaml$|\.github/workflows/lint\.yml$)'
 
           list_changed_files() {
             if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
@@ -43,27 +47,41 @@ jobs:
           }
 
           if ! list_changed_files > "$changed_files" || [[ ! -s "$changed_files" ]]; then
-            echo "::warning::Unable to classify changed files; running scheduler C++ lint"
+            echo "::warning::Unable to classify changed files; running scheduler C++ lint and rustfmt"
             changed=true
-          elif grep -Eq \
-            -e "$scheduler_cpp_files" \
-            -e "$scheduler_cpp_config" \
-            "$changed_files"; then
-            changed=true
+            engine_changed=true
           else
             changed=false
+            engine_changed=false
+            if grep -Eq \
+              -e "$scheduler_cpp_files" \
+              -e "$scheduler_cpp_config" \
+              "$changed_files"; then
+              changed=true
+            fi
+            if grep -Eq "$engine_files" "$changed_files"; then
+              engine_changed=true
+            fi
           fi
 
           # CI validates merged code; branch protection is a local commit guard.
-          if [[ "$changed" == "true" ]]; then
-            pre_commit_skip=no-commit-to-branch
-          else
-            pre_commit_skip=no-commit-to-branch,clang-format
+          pre_commit_skip=no-commit-to-branch
+          if [[ "$changed" != "true" ]]; then
+            pre_commit_skip+=,clang-format
+          fi
+          if [[ "$engine_changed" != "true" ]]; then
+            pre_commit_skip+=,rustfmt
           fi
           {
             echo "changed=$changed"
             echo "pre_commit_skip=$pre_commit_skip"
           } >> "$GITHUB_OUTPUT"
+
+  lint:
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v2
 
       - name: Set up Python
         uses: actions/setup-python@v4
@@ -77,7 +95,7 @@ jobs:
 
       - name: Linting
         env:
-          SKIP: ${{ steps.scheduler_cpp_changes.outputs.pre_commit_skip }}
+          SKIP: ${{ needs.changes.outputs.pre_commit_skip }}
         run: pre-commit run --all-files
 
       - name: Lint runtime Python with ruff
@@ -93,38 +111,6 @@ jobs:
 
       - name: Check CI path filter and MI450 report digest
         run: python -m pytest -q test/ci_system/test_ci_path_filter.py test/ci_system/test_mi450_sim_report_digest.py
-
-      - name: Install scheduler C++ lint tools
-        if: steps.scheduler_cpp_changes.outputs.changed == 'true'
-        run: |
-          # Use the same formatter as local pre-commit, regardless of runner image.
-          python - <<'PY'
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          import yaml
-
-          config = yaml.safe_load(Path(".pre-commit-config.yaml").read_text())
-          formatter = next(
-              repo for repo in config["repos"]
-              if repo["repo"] == "https://github.com/pre-commit/mirrors-clang-format"
-          )
-          version = formatter["rev"].removeprefix("v")
-          subprocess.run([sys.executable, "-m", "pip", "install", f"clang-format=={version}"], check=True)
-          PY
-          sudo apt-get update
-          sudo apt-get install -y clang-tidy cmake ninja-build
-          clang-format --version
-
-      - name: Configure scheduler compile database
-        if: steps.scheduler_cpp_changes.outputs.changed == 'true'
-        run: |
-          cmake -S tokenspeed-scheduler -B tokenspeed-scheduler/build \
-            -G Ninja \
-            -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON \
-            -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=ON \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Lint scheduler Python and file starts
         run: |
@@ -155,12 +141,60 @@ jobs:
               raise SystemExit("\n\n".join(errors))
           PY
 
+  scheduler-cpp:
+    needs: changes
+    if: needs.changes.outputs.scheduler_cpp == 'true'
+    # clang-tidy takes about 50 minutes on the four CPUs of ubuntu-latest.
+    runs-on: ubuntu-latest-16-cores-hosted
+    steps:
+      - uses: actions/checkout@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.12'
+
+      - name: Install scheduler C++ lint tools
+        run: |
+          python -m pip install pyyaml "nanobind>=2.13.0" tokenspeed-spdlog==1.15.1
+          # Use the same formatter as local pre-commit, regardless of runner image.
+          python - <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          config = yaml.safe_load(Path(".pre-commit-config.yaml").read_text())
+          formatter = next(
+              repo for repo in config["repos"]
+              if repo["repo"] == "https://github.com/pre-commit/mirrors-clang-format"
+          )
+          version = formatter["rev"].removeprefix("v")
+          subprocess.run([sys.executable, "-m", "pip", "install", f"clang-format=={version}"], check=True)
+          PY
+          sudo apt-get update
+          sudo apt-get install -y clang-tidy cmake g++ libssl-dev ninja-build
+          clang-format --version
+
+      - name: Configure scheduler compile database
+        run: |
+          cmake -S tokenspeed-scheduler -B tokenspeed-scheduler/build \
+            -G Ninja \
+            -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON \
+            -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
       - name: Lint scheduler C++
-        if: steps.scheduler_cpp_changes.outputs.changed == 'true'
         run: |
           cpp_files="$(git ls-files tokenspeed-scheduler | grep -E '\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$')"
           jobs="$(nproc)"
-          tidy_files="$(printf '%s\n' "$cpp_files" | grep -E '\.(c|cc|cpp|cxx)$' || true)"
+          # A container's CPU limit is a quota, which nproc does not report.
+          if read -r quota period < /sys/fs/cgroup/cpu.max 2>/dev/null && [[ "$quota" != max ]]; then
+            jobs="$(((quota + period - 1) / period))"
+          fi
+          # Largest first, so that the slowest translation units do not run alone at the end.
+          tidy_files="$(printf '%s\n' "$cpp_files" | grep -E '\.(c|cc|cpp|cxx)$' | xargs -r ls -S || true)"
           format_count="$(printf '%s\n' "$cpp_files" | sed '/^$/d' | wc -l)"
           tidy_count="$(printf '%s\n' "$tidy_files" | sed '/^$/d' | wc -l)"
 

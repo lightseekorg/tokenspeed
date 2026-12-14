@@ -63,6 +63,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     bits_float,
     float_bits,
     fma,
+    gate_bf16_bits,
     launch,
     load_bf16x8,
     load_words,
@@ -91,6 +92,11 @@ PAGE = 64  # index-K slots per page
 ROW_BYTES = (
     DIM + 4
 )  # a slot's FP8 key bytes, then (in the page tail) its UE8M0 scale word
+MXFP4_CODE_BYTES = DIM // 2  # packed E2M1 code bytes per 128-channel row
+MXFP4_ROW_BYTES = (
+    MXFP4_CODE_BYTES + 4
+)  # 64 code bytes, then 4 UE8M0 scale bytes in page tail
+MXFP4_AMAX_FLOOR = 6.0 * (2.0**-126)  # 0x01c00000: _mxfp4_index_rows floor
 MAIN_WARPS = 8
 MAIN_THREADS = 32 * MAIN_WARPS
 THREADS = MAIN_THREADS + 32
@@ -201,6 +207,73 @@ def abs_f32(a):
 @asm(Float32)
 def redux_max(value):
     return "redux.sync.max.f32 $0,$1,0xffffffff;", "=f,f", (value,)
+
+
+@asm(Int32, pure=True)
+def e2m1_nibble(value):
+    """Nearest E2M1 code (ties to even code, signed zero), matching _e2m1_encode."""
+    code = (
+        "{ .reg .f32 a; .reg .b32 b, s, c, t; .reg .pred p; "
+        "abs.f32 a,$1; min.f32 a,a,0f40C00000; mov.b32 c,0; "
+        "setp.gt.f32 p,a,0f3E800000; selp.b32 t,1,0,p; add.u32 c,c,t; "
+        "setp.ge.f32 p,a,0f3F400000; selp.b32 t,1,0,p; add.u32 c,c,t; "
+        "setp.gt.f32 p,a,0f3FA00000; selp.b32 t,1,0,p; add.u32 c,c,t; "
+        "setp.ge.f32 p,a,0f3FE00000; selp.b32 t,1,0,p; add.u32 c,c,t; "
+        "setp.gt.f32 p,a,0f40200000; selp.b32 t,1,0,p; add.u32 c,c,t; "
+        "setp.ge.f32 p,a,0f40600000; selp.b32 t,1,0,p; add.u32 c,c,t; "
+        "setp.gt.f32 p,a,0f40A00000; selp.b32 t,1,0,p; add.u32 c,c,t; "
+        "mov.b32 b,$1; shr.u32 s,b,28; and.b32 s,s,8; or.b32 $0,c,s; }"
+    )
+    return code, "=r,f", (value,)
+
+
+@asm()
+def store_u16(pointer, value):
+    """Store the low 16 bits of ``value`` at global ``pointer``."""
+    return "st.global.b16 [$0],$1;", "l,h,~{memory}", (pointer, cutlass.Uint16(value))
+
+
+def pack_e2m1x4(values):
+    """Encode 4 FP32 values into 2 packed E2M1 bytes (low nibble = even element)."""
+    nibbles = [e2m1_nibble(v) for v in values]
+    return (
+        nibbles[0]
+        | (nibbles[1] << Int32(4))
+        | (nibbles[2] << Int32(8))
+        | (nibbles[3] << Int32(12))
+    )
+
+
+def group32_max(value):
+    """Max over each 8-lane sub-warp (32 elements at 4 elements per lane)."""
+    for shift in (4, 2, 1):
+        value = max_f32(value, cute.arch.shuffle_sync_bfly(value, shift))
+    return value
+
+
+def pack_group32_ue8m0(exponent):
+    """Pack the four 8-lane sub-warps' UE8M0 bytes (lanes 0, 8, 16, 24) into one int32."""
+    e0 = cute.arch.shuffle_sync(exponent, Int32(0))
+    e1 = cute.arch.shuffle_sync(exponent, Int32(8))
+    e2 = cute.arch.shuffle_sync(exponent, Int32(16))
+    e3 = cute.arch.shuffle_sync(exponent, Int32(24))
+    return e0 | (e1 << Int32(8)) | (e2 << Int32(16)) | (e3 << Int32(24))
+
+
+def quantize_mxfp4_lane(values):
+    """Quantize one lane's 4 FP32 elements in a 32-element MXFP4 group.
+
+    Returns ``(packed_u16, exponent_word)`` where ``packed_u16`` holds 2 E2M1
+    bytes for the lane and ``exponent_word`` holds all four groups' UE8M0
+    exponents on lane 0 (and every lane).
+    """
+    amax = max_f32(abs_f32(values[0]), abs_f32(values[1]))
+    amax = max3_f32(amax, abs_f32(values[2]), abs_f32(values[3]))
+    amax = max_f32(group32_max(amax), Float32(MXFP4_AMAX_FLOOR))
+    exponent = ue8m0_exponent(div_rn(amax, Float32(6.0)))
+    scale = bits_float(exponent << Int32(23))
+    packed = pack_e2m1x4(tuple(div_rn(v, scale) for v in values))
+    return packed, pack_group32_ue8m0(exponent)
 
 
 # Memory.
@@ -318,7 +391,8 @@ class DecodeFront:
     """The front of up to ``16 * tiles`` rows. ``query_rows``: the q_b rows ahead of
     the 4096 wq_b rows in the stacked weight; ``wide_slots``: int64 (else int32)
     slots; ``key_norm_fp32``: FP32 (else BF16) index-key LayerNorm parameters;
-    ``pdl``: launch with programmatic dependent launch."""
+    ``pdl``: launch with programmatic dependent launch; ``mxfp4``: quantize
+    index queries and keys to MXFP4 (packed E2M1 + per-32 UE8M0) instead of FP8."""
 
     def __init__(
         self,
@@ -327,17 +401,23 @@ class DecodeFront:
         wide_slots: bool,
         key_norm_fp32: bool,
         pdl: bool,
+        mxfp4: bool,
+        weights_bf16: bool,
     ):
         if not 1 <= tiles <= MAX_ROWS // 16:
             raise ValueError(f"tiles must be 1-{MAX_ROWS // 16}, got {tiles}")
         if query_rows <= 0 or query_rows % (8 * HEADS):
             raise ValueError(f"{query_rows} q_b rows do not split into 32 8-row shares")
+        if weights_bf16 and not mxfp4:
+            raise ValueError("weights_bf16 is supported only with mxfp4")
         self.tiles, self.rows = tiles, 16 * tiles
         self.query_rows, self.share = query_rows, query_rows // HEADS
         self.n = DIM + self.share  # weight rows per CTA
         self.blocks = self.n // 8  # n8 MMA blocks per CTA
         self.slots = -(-self.blocks // MAIN_WARPS)  # n8 blocks per warp, at most
         self.wide_slots, self.key_norm_fp32, self.pdl = wide_slots, key_norm_fp32, pdl
+        self.mxfp4 = mxfp4
+        self.weights_bf16 = weights_bf16
         self.w_bytes = KBLOCKS * self.n * KBLOCK * 2
         self.x_bytes = self.rows * KQ * 2
         self.ss_bytes = CLUSTER * self.rows * SS_ROW
@@ -357,9 +437,9 @@ class DecodeFront:
     @cute.kernel
     def kernel(self, args):
         q_a, kv_a, key, head_w, q_gamma, kv_gamma, weight, k_gamma, k_beta = args[:9]
-        cache, slots, q_norm, projected, q_fp8, w_out = args[9:15]
-        d_q, d_kv, eps, key_eps, fp8_max, amax_floor, softmax_scale = args[15:22]
-        owner = args[22:]
+        cache, slots, q_norm, projected, q_quant, q_scales_out, w_out = args[9:16]
+        d_q, d_kv, eps, key_eps, fp8_max, amax_floor, softmax_scale = args[16:23]
+        owner = args[23:]
         tid, _, _ = cute.arch.thread_idx()
         part, head, _ = cute.arch.block_idx()
         warp, lane = tid // 32, tid % 32
@@ -548,18 +628,33 @@ class DecodeFront:
                     q_column = self.query_rows + DIM * head + 4 * lane
                     store_words(at(projected, b, q_column), q_words)
                     values = (*unpack_bf16(q_words[0]), *unpack_bf16(q_words[1]))
-                    amax = max_f32(abs_f32(values[0]), abs_f32(values[1]))
-                    amax = max3_f32(amax, abs_f32(values[2]), abs_f32(values[3]))
-                    amax = max_f32(butterfly_max(amax), amax_floor)
-                    inverse = div_rn(fp8_max, amax)
-                    scale = rcp_rn(inverse)
-                    codes = tuple(
-                        clamp_fp8(mul_rn(v, inverse), fp8_max) for v in values
-                    )
-                    store_words(at(q_fp8, b, DIM * head + 4 * lane), (pack_fp8(codes),))
-                    if lane == 0:
-                        fold = mul_rn(mul_rn(head_weights[i], scale), softmax_scale)
-                        store_words(at(w_out, b, head), (float_bits(fold),))
+                    if cutlass.const_expr(self.mxfp4):
+                        packed, exp_word = quantize_mxfp4_lane(values)
+                        store_u16(
+                            at(q_quant, b, MXFP4_CODE_BYTES * head + 2 * lane), packed
+                        )
+                        if lane == 0:
+                            store_words(at(q_scales_out, b, head), (exp_word,))
+                            fold = mul_rn(head_weights[i], softmax_scale)
+                            if cutlass.const_expr(self.weights_bf16):
+                                store_u16(at(w_out, b, head), gate_bf16_bits(fold))
+                            else:
+                                store_words(at(w_out, b, head), (float_bits(fold),))
+                    else:
+                        amax = max_f32(abs_f32(values[0]), abs_f32(values[1]))
+                        amax = max3_f32(amax, abs_f32(values[2]), abs_f32(values[3]))
+                        amax = max_f32(butterfly_max(amax), amax_floor)
+                        inverse = div_rn(fp8_max, amax)
+                        scale = rcp_rn(inverse)
+                        codes = tuple(
+                            clamp_fp8(mul_rn(v, inverse), fp8_max) for v in values
+                        )
+                        store_words(
+                            at(q_quant, b, DIM * head + 4 * lane), (pack_fp8(codes),)
+                        )
+                        if lane == 0:
+                            fold = mul_rn(mul_rn(head_weights[i], scale), softmax_scale)
+                            store_words(at(w_out, b, head), (float_bits(fold),))
                     if lane < self.share // 4:
                         b_sums = self.reduce4(w_s + (b * N + DIM + 4 * lane) * 4)
                         b_words = (
@@ -632,14 +727,6 @@ class DecodeFront:
         y = [fma(mul_rn(c[e], rstd), k_w[e], k_b[e]) for e in range(4)]
         words = (bf16x2(y[0], y[1]), bf16x2(y[2], y[3]))
         y = [*unpack_bf16(words[0]), *unpack_bf16(words[1])]
-        amax = max3_f32(
-            max_f32(abs_f32(y[0]), abs_f32(y[1])), abs_f32(y[2]), abs_f32(y[3])
-        )
-        # Blackwell planes store the scale rounded up to a power of two as four
-        # UE8M0 bytes (kvcache/index_k_scale.py); the keys quantize with it.
-        exponent = ue8m0_exponent(key_scale(redux_max(amax)))
-        scale = bits_float(exponent << 23)
-        codes = pack_fp8(tuple(clamp_fp8(div_full(v, scale), Float32(448)) for v in y))
         slot = load_slot(at(slots, token), wide=self.wide_slots)
         rows, blocks, degree, rank = (Int64(v) for v in owner)
         owned = Int32(1)
@@ -650,12 +737,31 @@ class DecodeFront:
                 if (block - 1) % degree == rank:
                     owned = Int32(1)
             slot = ((block - 1) // degree + 1) * rows + slot % rows
+        if cutlass.const_expr(self.mxfp4):
+            packed, scale_word = quantize_mxfp4_lane(y)
+            row_bytes, code_bytes = MXFP4_ROW_BYTES, MXFP4_CODE_BYTES
+        else:
+            amax = max3_f32(
+                max_f32(abs_f32(y[0]), abs_f32(y[1])), abs_f32(y[2]), abs_f32(y[3])
+            )
+            # Blackwell planes store the scale rounded up to a power of two as four
+            # UE8M0 bytes (kvcache/index_k_scale.py); the keys quantize with it.
+            exponent = ue8m0_exponent(key_scale(redux_max(amax)))
+            scale = bits_float(exponent << 23)
+            packed = pack_fp8(
+                tuple(clamp_fp8(div_full(v, scale), Float32(448)) for v in y)
+            )
+            scale_word = exponent * 0x01010101
+            row_bytes, code_bytes = ROW_BYTES, DIM
         if owned != Int32(0):
             page, offset = slot >> 6, slot & (PAGE - 1)
-            base = cache.iterator + page * (PAGE * ROW_BYTES)
-            store_words(base + offset * DIM + 4 * lane, (codes,))
+            base = cache.iterator + page * (PAGE * row_bytes)
+            if cutlass.const_expr(self.mxfp4):
+                store_u16(base + offset * code_bytes + 2 * lane, packed)
+            else:
+                store_words(base + offset * code_bytes + 4 * lane, (packed,))
             if lane == 0:
-                store_words(base + PAGE * DIM + offset * 4, (exponent * 0x01010101,))
+                store_words(base + PAGE * code_bytes + offset * 4, (scale_word,))
 
     @cute.jit
     def kv_norm(self, kv_a, kv_lo, kv_hi, d_kv, eps, token, lane):
@@ -679,7 +785,13 @@ def _fake(dtype, shape, stride, align):
 
 @functools.cache
 def compile_front(
-    tiles: int, query_rows: int, wide_slots: bool, key_norm_fp32: bool, pdl: bool
+    tiles: int,
+    query_rows: int,
+    wide_slots: bool,
+    key_norm_fp32: bool,
+    pdl: bool,
+    mxfp4: bool,
+    weights_bf16: bool,
 ):
     """The front of up to ``16 * tiles`` rows (``DecodeFront``'s arguments). Rows,
     input row strides and the plane's slot count are runtime values."""
@@ -687,6 +799,9 @@ def compile_front(
     rows = sym()
     width = query_rows + INDEX_ROWS
     norm = Float32 if key_norm_fp32 else BFloat16
+    row_bytes = MXFP4_ROW_BYTES if mxfp4 else ROW_BYTES
+    q_cols = HEADS * MXFP4_CODE_BYTES if mxfp4 else INDEX_ROWS
+    w_dtype = BFloat16 if weights_bf16 else Float32
     args = (
         _fake(BFloat16, (rows, K), (sym64(), 1), 16),  # q_a
         _fake(BFloat16, (rows, LATENT), (sym64(), 1), 16),  # kv_a
@@ -697,17 +812,28 @@ def compile_front(
         _fake(BFloat16, (width, K), (K, 1), 16),  # [q_b; wq_b]
         _fake(norm, (DIM,), (1,), 16),  # index-key LayerNorm weight
         _fake(norm, (DIM,), (1,), 16),  # index-key LayerNorm bias
-        _fake(Uint8, (sym(), ROW_BYTES), (ROW_BYTES, 1), 16),  # index-K plane
+        _fake(Uint8, (sym(), row_bytes), (row_bytes, 1), 16),  # index-K plane
         _fake(Int64 if wide_slots else Int32, (rows,), (1,), 8 if wide_slots else 4),
         _fake(BFloat16, (rows, K), (K, 1), 16),  # q_norm
         _fake(BFloat16, (rows, width), (width, 1), 16),  # projected
-        _fake(Uint8, (rows, INDEX_ROWS), (INDEX_ROWS, 1), 16),  # FP8 index query
-        _fake(Float32, (rows, HEADS), (HEADS, 1), 16),  # folded head weights
+        _fake(Uint8, (rows, q_cols), (q_cols, 1), 16),  # quantized index query
+        _fake(
+            Int32 if mxfp4 else Float32, (rows, HEADS), (HEADS, 1), 16
+        ),  # UE8M0 scales (unused on FP8)
+        _fake(w_dtype, (rows, HEADS), (HEADS, 1), 16),  # folded head weights
         Int32(K),
         Int32(LATENT),
         *(Float32(0) for _ in range(5)),
         *(Int32(1) for _ in range(4)),  # the slots' owner
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
     )
-    front = DecodeFront(tiles, query_rows, wide_slots, key_norm_fp32, pdl)
+    front = DecodeFront(
+        tiles,
+        query_rows,
+        wide_slots,
+        key_norm_fp32,
+        pdl,
+        mxfp4=mxfp4,
+        weights_bf16=weights_bf16,
+    )
     return cute.compile(front, *args, options="--enable-tvm-ffi")

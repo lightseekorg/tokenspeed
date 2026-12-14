@@ -90,6 +90,7 @@ PACKAGE_LIST = [
     "tokenspeed-kernel-npu",
     "tokenspeed-mla",
     "tokenspeed-mooncake",
+    "tokenspeed-mooncake-rocm",
     "tokenspeed-proton",
     "tokenspeed-quack",
     "tokenspeed-scheduler",

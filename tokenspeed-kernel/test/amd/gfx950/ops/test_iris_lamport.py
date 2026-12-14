@@ -21,11 +21,13 @@
 import re
 import socket
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from iris_dist_utils import require_iris
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import polling_cycles, votes_with_subgroup_mask
 
@@ -36,7 +38,48 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _require_iris():
-    pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
+    require_iris()
+
+
+@pytest.fixture
+def lamport_on_cpu():
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import ProducerLamport
+
+    # A CPU allocator suffices to check validation before any kernel launch.
+    peers = SimpleNamespace(
+        ctx=torch, world_size=2, device=torch.device("cpu"), rank=0, addresses=(0, 0)
+    )
+    return ProducerLamport(peers, max_numel=512)
+
+
+@pytest.mark.parametrize(
+    ("numel", "input_offset", "output_offset", "message"),
+    [
+        (0, 0, 0, "whole 512-element tiles"),
+        (516, 0, 0, "whole 512-element tiles"),
+        (1024, 0, 0, "mailbox capacity"),
+        (512, 1, 0, "16-byte aligned"),
+        (512, 0, 1, "16-byte aligned"),
+    ],
+)
+def test_lamport_rejects_invalid_payloads(
+    lamport_on_cpu, numel, input_offset, output_offset, message
+):
+    inputs = torch.empty(numel + input_offset, dtype=torch.bfloat16)[input_offset:]
+    out = torch.empty(numel + output_offset, dtype=torch.bfloat16)[output_offset:]
+    with pytest.raises(ValueError, match=message):
+        lamport_on_cpu.run(inputs, out)
+
+
+def test_lamport_rejects_strided_views_and_short_input(lamport_on_cpu):
+    storage = torch.empty((2, 1024), dtype=torch.bfloat16)
+    inputs, out = storage.unbind()
+    with pytest.raises(ValueError, match="must be contiguous"):
+        lamport_on_cpu.run(inputs[::2], out[:512])
+    with pytest.raises(ValueError, match="must be contiguous"):
+        lamport_on_cpu.run(inputs[:512], out[::2])
+    with pytest.raises(ValueError, match="at least as many elements"):
+        lamport_on_cpu.run(inputs[:511], out[:512])
 
 
 # Every rank's binary once, and both kernels on the first and last rank, whose
@@ -137,13 +180,23 @@ def test_lamport_buffer_polling_codegen(rank, fused_moe, tmp_path):
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
 
 
+@pytest.mark.parametrize(
+    "fused",
+    (None, (False, True), (True, False), (True, True)),
+    ids=("plain", "mhc", "addend", "addend-mhc"),
+)
 @pytest.mark.parametrize("world_size", (4, 8))
-def test_lamport_two_shot_polling_codegen(world_size, tmp_path):
-    """Both two-shot exchanges must reread every peer mailbox per retry."""
+def test_lamport_two_shot_polling_codegen(world_size, fused, tmp_path):
+    """Both two-shot exchanges must reread every peer mailbox per retry.
+
+    The fused variants keep their prefetched mHC operands live across the
+    waits, so each compiled variant is checked.
+    """
     from tokenspeed_kernel._triton import gluon, triton
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         iris_arch_policy,
         iris_lamport_twoshot_bf16_allreduce,
+        iris_lamport_twoshot_bf16_allreduce_fused,
     )
 
     fn = iris_lamport_twoshot_bf16_allreduce
@@ -155,6 +208,18 @@ def test_lamport_two_shot_polling_codegen(world_size, tmp_path):
         "regions": ("i64",) * world_size,
         "total_elements": "i32",
     }
+    constexprs = {}
+    if fused is not None:
+        fn = iris_lamport_twoshot_bf16_allreduce_fused
+        signature.update(
+            addend_ptr="*bf16", residual_ptr="*bf16", post_ptr="*fp32", comb_ptr="*fp32"
+        )
+        has_addend, mhc_post = fused
+        constexprs = {
+            "HAS_ADDEND": has_addend,
+            "MHC_POST": mhc_post,
+            "HIDDEN": 5120 if mhc_post else 128,
+        }
     attrs = {}
     for index, name in enumerate(fn.arg_names):
         if name == "regions":
@@ -174,6 +239,7 @@ def test_lamport_two_shot_polling_codegen(world_size, tmp_path):
             "PEER_SIGNAL_STORE_CACHE": iris_arch_policy(
                 ArchVersion(9, 5)
             ).peer_signal_store,
+            **constexprs,
         },
         attrs=attrs,
     )
@@ -299,6 +365,30 @@ def _new_state(rank, device, capacity, dtype):
         all_reduce=None,
         device=device,
     )
+
+
+def _check_lamport_compiles_once(rank, device):
+    """Every row count reuses the binary the first reduction compiled."""
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_lamport_allreduce,
+    )
+    from utils import assert_no_triton_compile
+
+    state = _new_state(rank, device, 6 * 10752, torch.bfloat16)
+
+    def reduce(rows):
+        inputs = state.all_reduce.acquire_outputs(((rows, 7168), (rows, 3584)))
+        for tensor in inputs:
+            tensor.fill_(rank + 1)
+        for output in state.reduce_moe(inputs):
+            torch.testing.assert_close(
+                output, torch.full_like(output, 36), atol=0, rtol=0
+            )
+
+    reduce(1)
+    with assert_no_triton_compile(iris_lamport_allreduce):
+        reduce(2)
+        reduce(6)
 
 
 def _check_lamport_state(rank, device):
@@ -478,6 +568,7 @@ def _lamport_worker(rank, port):
         timeout=timedelta(seconds=180),
     )
     try:
+        _check_lamport_compiles_once(rank, torch.device(f"cuda:{rank}"))
         _check_lamport_state(rank, torch.device(f"cuda:{rank}"))
     finally:
         dist.destroy_process_group()
@@ -490,3 +581,161 @@ def test_lamport_world8():
         sock.bind(("", 0))
         port = sock.getsockname()[1]
     mp.spawn(_lamport_worker, args=(port,), nprocs=8, join=True)
+
+
+def test_lamport_two_shot_capacity_and_admission():
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        ProducerLamportTwoShot,
+    )
+    from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
+
+    # Whole 128-element tiles per rank.
+    assert ProducerLamportTwoShot.capacity(1000, 4) == 512
+    assert ProducerLamportTwoShot.capacity(511, 4) == 0
+    assert ProducerLamportTwoShot.capacity(40 * 5120, 4) == 40 * 5120
+    state = IrisAllReduce.__new__(IrisAllReduce)
+    state.world_size, state.dtype = 2, torch.bfloat16
+    with pytest.raises(RuntimeError, match="group of 4 ranks"):
+        state.enable_lamport_two_shot(4096)
+    if current_platform().is_cdna4:
+        # Capacities are refused before any allocation.
+        peers = SimpleNamespace(world_size=4)
+        for max_numel in (511, 1 << 31):
+            with pytest.raises(ValueError, match="capacity"):
+                ProducerLamportTwoShot(peers, max_numel)
+
+
+def _check_lamport_two_shot(rank, device):
+    """The two-shot sums in FP32 as (r0 + r1) + (r2 + r3); fused = unfused."""
+    from tokenspeed_kernel.ops.communication._iris import (
+        HEAP_HEADROOM_BYTES,
+        MIN_HEAP_BYTES,
+        IrisGroup,
+        get_or_create_context,
+    )
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_lamport_twoshot_bf16_allreduce,
+        iris_lamport_twoshot_bf16_allreduce_fused,
+    )
+    from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
+    from tokenspeed_kernel.ops.residual import mhc_post
+    from utils import assert_no_triton_compile
+
+    width = 5120
+    capacity = 40 * width
+    caps = (capacity, capacity, 4, torch.bfloat16)
+    heap = (
+        max(MIN_HEAP_BYTES, IrisAllReduce.heap_bytes(*caps) + HEAP_HEADROOM_BYTES)
+        + IrisAllReduce.lamport_heap_bytes(*caps)
+        + IrisAllReduce.lamport_two_shot_heap_bytes(capacity, 4)
+    )
+    peers = IrisGroup(
+        get_or_create_context(heap_size=heap), dist.group.WORLD, rank, device
+    )
+    state = IrisAllReduce(peers, capacity, capacity, torch.bfloat16)
+    peers.finish_prepare()
+    state.enable_lamport_two_shot(capacity)
+    two_shot = state.lamport_two_shot
+    assert two_shot.max_numel == capacity
+    # A second call keeps the prepared state, but cannot grow it.
+    state.enable_lamport_two_shot(capacity)
+    assert state.lamport_two_shot is two_shot
+    with pytest.raises(RuntimeError, match="below this capacity"):
+        state.enable_lamport_two_shot(capacity + 4 * two_shot.TILE)
+    assert two_shot.can_run(4 * two_shot.TILE) and two_shot.can_run(capacity)
+    assert not two_shot.can_run(0)
+    assert not two_shot.can_run(capacity - 4 * two_shot.TILE + 1)
+    assert not two_shot.can_run(capacity + 4 * two_shot.TILE)
+
+    def check(rows):
+        generator = torch.Generator().manual_seed(100 + rows)
+        partials = torch.randn(4, 2, rows, width, generator=generator).bfloat16()
+        residual = torch.randn(rows, 4, width, generator=generator).bfloat16()
+        post = torch.rand(rows, 4, generator=generator)
+        comb = torch.rand(rows, 4, 4, generator=generator)
+        residual, post, comb = residual.to(device), post.to(device), comb.to(device)
+        routed, shared = partials[rank].to(device).unbind()
+        terms = partials[:, 0].float()
+        expected = (terms[0] + terms[1]) + (terms[2] + terms[3])
+        terms = (partials[:, 0] + partials[:, 1]).float()
+        expected_add = (terms[0] + terms[1]) + (terms[2] + terms[3])
+        (tensor,) = state.acquire_outputs(((rows, width),))
+        assert state.lamport_mhc_post_serves((rows, width))
+
+        def post_of(x):
+            # The fused epilogue follows this kernel's arithmetic.
+            return mhc_post(
+                x, residual, post.unsqueeze(-1), comb, "gluon_mhc_post_gfx950"
+            )
+
+        tensor.copy_(routed)
+        (reduced,) = state.all_reduce_symmetric((tensor,))
+        torch.testing.assert_close(reduced.cpu(), expected.bfloat16(), atol=0, rtol=0)
+        unfused = post_of(reduced)
+        tensor.copy_(routed)
+        fused = state.all_reduce_symmetric_mhc_post(tensor, residual, post, comb)
+        torch.testing.assert_close(fused, unfused, atol=0, rtol=0)
+        local = state.all_reduce_mhc_post_local(routed, None, residual, post, comb)
+        torch.testing.assert_close(local, unfused, atol=0, rtol=0)
+
+        # The MoE boundary adds the shared expert output inside the reduction.
+        tensor.copy_(routed + shared)
+        (reduced,) = state.all_reduce_symmetric((tensor,))
+        torch.testing.assert_close(
+            reduced.cpu(), expected_add.bfloat16(), atol=0, rtol=0
+        )
+        unfused = post_of(reduced)
+        local = state.all_reduce_mhc_post_local(routed, shared, residual, post, comb)
+        torch.testing.assert_close(local, unfused, atol=0, rtol=0)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+    check(1)
+    # Payload sizes reuse the binaries the first rows compiled.
+    with assert_no_triton_compile(
+        iris_lamport_twoshot_bf16_allreduce, iris_lamport_twoshot_bf16_allreduce_fused
+    ):
+        for rows in (3, 12, 40, 7):
+            check(rows)
+    assert not state.lamport_mhc_post_serves((41, width))
+    assert not state.lamport_mhc_post_serves((40, width + 64))
+    # Operands outside the fused layout are refused before any launch.
+    rows = 3
+    partial = torch.zeros(rows, width, dtype=torch.bfloat16, device=device)
+    residual = torch.zeros(rows, 4, width, dtype=torch.bfloat16, device=device)
+    post = torch.zeros(rows, 4, device=device)
+    comb = torch.zeros(rows, 4, 4, device=device)
+    for operands in (
+        (partial, None, residual, post.double(), comb),
+        (partial, partial[:, :128], residual, post, comb),
+        (partial, partial.float(), residual, post, comb),
+        (partial, None, residual[:, :2], post, comb),
+        (partial.float(), None, residual, post, comb),
+    ):
+        assert not state.can_reduce_mhc_post_local(*operands)
+        with pytest.raises(RuntimeError, match="cannot fuse"):
+            state.all_reduce_mhc_post_local(*operands)
+
+
+def _lamport_two_shot_worker(rank, port):
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=180),
+    )
+    try:
+        _check_lamport_two_shot(rank, torch.device(f"cuda:{rank}"))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_lamport_two_shot_world4():
+    if not current_platform().is_cdna4 or torch.cuda.device_count() < 4:
+        pytest.skip("requires four CDNA4 GPUs")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_lamport_two_shot_worker, args=(port,), nprocs=4, join=True)

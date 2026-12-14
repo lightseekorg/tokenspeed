@@ -61,6 +61,7 @@ def _config(sampling_stream: str, device: str) -> SamplingBackendConfig:
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device=device,
+        enable_packed_verify=False,
     )
 
 

@@ -999,7 +999,7 @@ TEST_F(CheckpointDemotionSuite, TheCheckpointTwoTurnsBackLeavesTheHostBeforeAnId
     }
 }
 
-// The same pressure on the Device alone: X and A's three turns leave four
+// The same pressure on the Device alone: X and A's three turns leave three
 // parents free, and a contender needs five. Without demotion its victims are
 // X's oldest entries, its checkpoint at 20 among them (its prompt end is dead,
 // never published), so a prompt extending X's resumes at nothing; with
@@ -1011,10 +1011,10 @@ TEST_F(CheckpointDemotionSuite, TheCheckpointTwoTurnsBackLeavesTheDeviceBeforeAn
             SCOPED_TRACE(testing::Message() << "demote=" << demote << " probe=" << probe);
             // Each probe runs on a fresh copy of the state: in a pool this
             // small a probe's own admission evicts.
-            Rebuild(demote, /*device_pages=*/21, /*host_pages=*/0);
+            Rebuild(demote, /*device_pages=*/20, /*host_pages=*/0);
             ASSERT_EQ(Turn("x", XTurnOne()), 0);
             ThreeTurns();
-            ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 4);
+            ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 3);
             Turn("contender", MakeTokens(8, 9000));
             EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, demote ? 1u : 2u);
             const std::string name{probe};
@@ -1041,10 +1041,10 @@ TEST_F(CheckpointDemotionSuite, UnderWriteBackTheDemotedCheckpointIsDroppedNotWr
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteBack;
     for (const bool demote : {false, true}) {
         SCOPED_TRACE(demote);
-        Rebuild(demote, /*device_pages=*/21, /*host_pages=*/65);
+        Rebuild(demote, /*device_pages=*/20, /*host_pages=*/65);
         ASSERT_EQ(Turn("x", XTurnOne()), 0);
         ThreeTurns();
-        ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 4);
+        ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 3);
         ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "write-back stores nothing at publication";
         EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), demote ? 1u : 0u);
         Turn("contender", MakeTokens(8, 9000));

@@ -219,6 +219,58 @@ def test_triton_rounds_once(
     )
 
 
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("dtype", [BF16, torch.float16])
+@pytest.mark.parametrize("return_kv", [False, True])
+def test_fused_norm_rope_is_batch_invariant(head_dim, dtype, return_kv):
+    """Q/K and cache bytes stay identical across both launch-tile boundaries."""
+    hq, hkv = 32, 8
+    inv_freq = 1.0 / (
+        1000000 ** (torch.arange(0, head_dim, 2, device="cuda").float() / head_dim)
+    )
+    angles = torch.arange(512, device="cuda").float()[:, None] * inv_freq[None, :]
+    table = torch.cat((angles.cos(), angles.sin()), dim=-1).contiguous()
+    positions = torch.arange(512, device="cuda") % 8 + 256
+    for seed in range(8):
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        inputs = torch.randn(
+            512,
+            (hq + 2 * hkv) * head_dim,
+            device="cuda",
+            dtype=dtype,
+            generator=generator,
+        )
+        weights = [
+            torch.randn(head_dim, device="cuda", dtype=dtype, generator=generator) * 0.1
+            + 1
+            for _ in range(2)
+        ]
+        norm = HeadNorm(
+            *weights, 0.0, 1e-6, round_before_rope=False, batch_invariant=True
+        )
+        reference = None
+        for tokens in (8, 64, 72, 256, 512):
+            actual = run_gqa(
+                "triton",
+                inputs[:tokens],
+                hq,
+                hkv,
+                head_dim,
+                norm=norm,
+                rotary=Rotary(table, positions[:tokens], RopeStyle.NEOX, None),
+                fmt=KVCacheFormat.NATIVE,
+                return_kv=return_kv,
+                slots=torch.arange(tokens, device="cuda"),
+                total=tokens,
+            )
+            leading = [value[:8].clone() for value in actual]
+            if reference is None:
+                reference = leading
+            else:
+                for produced, expected in zip(leading, reference):
+                    assert bytes_equal(produced, expected), (seed, tokens)
+
+
 @pytest.mark.parametrize("solution", [None, "composite", "triton"])
 @pytest.mark.parametrize("tokens", [1, 17])
 def test_required_norm_rounding_matches_bf16_norm_then_rope(solution, tokens):
@@ -374,7 +426,9 @@ def test_a_zero_offset_keeps_negative_zero_weights(solution):
         q.clone(),
         k.clone(),
         v,
-        norm=HeadNorm(weight, weight, 0.0, 1e-6, round_before_rope=False),
+        norm=HeadNorm(
+            weight, weight, 0.0, 1e-6, round_before_rope=False, batch_invariant=False
+        ),
         rotary=None,
         cache=HeadKVCache(k_cache, v_cache, None, slots(tokens, 8, seed=61)),
         query_dtype=q.dtype,
@@ -521,6 +575,42 @@ def test_amd_prefill_chunks_take_the_one_launch_mla_prologue():
     torch.testing.assert_close(
         rows.float(), composite_rows.float(), rtol=2**-3, atol=2**-9
     )
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_a_nope_prefill_chunk_is_the_store_conversion(owned):
+    """A GLM-5.3 TP4 prefill chunk (16 heads, ragged 8195 rows, NoPE) through
+    the one-launch MLA prologue: the FP8 query and latent rows are exactly the
+    BF16 inputs converted, every row in its own slot, and a row the write
+    mask does not own keeps the slot's poison."""
+    if not current_platform().is_amd:
+        pytest.skip("the uncapped one-launch MLA prologue is AMD's")
+    tokens, heads, rank, rope = 8195, 16, 512, 64
+    q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=148)
+    g = torch.Generator(device="cuda").manual_seed(149)
+    destination = torch.randperm(2 * tokens, device="cuda", generator=g)[:tokens]
+    mask = torch.rand(tokens, device="cuda", generator=g) < 0.75 if owned else None
+    cache = poisoned_latent(2 * tokens, rank + rope, FP8)
+    poison = cache.clone()
+    out = mla_prologue(
+        mla_query(q_nope, rope),
+        q_pe,
+        latent,
+        expanded=None,
+        rotary=None,
+        cache=latent_target(cache, destination, write_mask=mask),
+        solution=None,
+        override="triton_mla_prologue",
+    )
+    assert out.query.dtype == FP8
+    assert bytes_equal(out.query[..., :rank], q_nope.to(FP8))
+    assert bytes_equal(out.query[..., rank:], q_pe.to(FP8))
+    rows = cache[destination, 0]
+    if mask is None:
+        assert bytes_equal(rows, latent.to(FP8))
+    else:
+        assert bytes_equal(rows[mask], latent[mask].to(FP8))
+        assert bytes_equal(rows[~mask], poison[destination[~mask], 0])
 
 
 @pytest.mark.parametrize("override", ["composite_mla_prologue", "triton_mla_prologue"])
@@ -2393,16 +2483,19 @@ def _scale(dtype: torch.dtype, rows: int, width: int = 1):
     [
         # Query, q_pe and latent: shapes, one dtype, dense channels, RoPE width.
         (dict(query=lambda r: r["query"].flatten(1)), "tokens, heads"),
-        (dict(query=lambda r: r["query"].float()), "fp16 or bf16"),
-        (dict(query=lambda r: r["query"].double()), "fp16 or bf16"),
-        (dict(query=lambda r: r["query"].to(FP8)), "fp16 or bf16"),
-        (dict(query=lambda r: r["query"].to(torch.int16)), "fp16 or bf16"),
+        (dict(query=lambda r: r["query"].float()), "fp16, bf16"),
+        (dict(query=lambda r: r["query"].double()), "fp16, bf16"),
+        (
+            dict(query=lambda r: r["query"].to(FP8)),
+            "absorbed NoPE attention with an FP8 cache",
+        ),
+        (dict(query=lambda r: r["query"].to(torch.int16)), "fp16, bf16"),
         (
             dict(
                 query=lambda r: r["query"].float(),
                 override=lambda r: "triton_mla_prologue",
             ),
-            "fp16 or bf16",
+            "fp16, bf16",
         ),
         (dict(latent_cache=lambda r: r["latent_cache"][:, :64]), "latent_cache"),
         (dict(latent_cache=lambda r: r["latent_cache"].unsqueeze(1)), "latent_cache"),
@@ -3418,3 +3511,36 @@ def test_gqa_prologue_serves_a_large_arena_with_the_small_arenas_binary():
         large = write(ARENA_LARGE_SLOTS, ARENA_LARGE_SLOTS - ARENA_SMALL_SLOTS)
     torch.cuda.synchronize()
     assert bytes_equal(small[0], large[0]) and bytes_equal(small[1], large[1])
+
+
+@pytest.mark.parametrize("tokens", [1, 7])
+def test_native_fp16_context_rope_preserves_rounding_ties(tokens):
+    head_dim = 128
+    q = torch.empty(tokens, 0, dtype=torch.float16, device="cuda")
+    k = torch.ones(tokens, head_dim, dtype=torch.float16, device="cuda")
+    v = torch.zeros_like(k)
+    positions = torch.zeros(tokens, dtype=torch.int64, device="cuda")
+    # The exact positive rotation sits just above an FP16 midpoint; an
+    # intervening FP32 rounding drops the small sine term onto that midpoint.
+    table = torch.empty(1, head_dim, dtype=torch.float32, device="cuda")
+    table[:, : head_dim // 2] = 1 + 2**-11
+    table[:, head_dim // 2 :] = -(2**-26)
+    _, expected = apply_rope(
+        positions, q, k.clone(), head_dim, table, is_neox=True, override="triton"
+    )
+    key = torch.empty(tokens, 1, head_dim, dtype=k.dtype, device="cuda")
+    value = torch.empty_like(key)
+    gqa_prologue(
+        q,
+        k,
+        v,
+        norm=None,
+        rotary=Rotary(table, positions, RopeStyle.NEOX, None),
+        cache=HeadKVCache(key, value, None, torch.arange(tokens, device="cuda")),
+        query_dtype=torch.float16,
+        return_kv=False,
+        solution="triton",
+        override=None,
+    )
+    assert bytes_equal(key.flatten(1), expected)
+    assert bytes_equal(value.flatten(1), v)

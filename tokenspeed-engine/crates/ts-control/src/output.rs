@@ -30,11 +30,14 @@ use std::{
 use ts_metrics::PdPhase;
 use ts_scheduler::{profile, ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView};
 
-use ts_wire::output::FinishDetails;
+use ts_wire::{output::FinishDetails, SamplingParams};
 
 use crate::{
     codec::{Reader, Writer},
-    request::{AbortCode, FinishReason, InputLogprobs, RequestState},
+    request::{
+        AbortCode, FinishReason, InputLogprobs, PrefillExecutionTiming, RequestState,
+        FORCED_STREAM_INTERVAL,
+    },
     request_stats::{self, wall_seconds, PdMilestone, RequestTimings},
     request_timing::EventStamp,
 };
@@ -520,21 +523,32 @@ fn finish(rid: &str, publishable: bool) -> ForwardEvent {
     event(kind, rid, Vec::new(), 0)
 }
 
-/// Which finish lines a processor logs.
+/// Per-request logging at admission and completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FinishLog {
-    /// This rank logs them: the attention-TP group's first rank.
-    pub enabled: bool,
-    /// `--enable-log-request-stats`: the timing summary replaces the
-    /// accept-length line.
-    pub request_stats: bool,
+pub struct RequestLogConfig {
+    /// Attention-TP rank zero emits the lifecycle events for its group.
+    pub is_reporting_rank: bool,
+    /// `--enable-log-request-stats` includes detailed statistics in the finish event.
+    pub include_finish_stats: bool,
+}
+
+impl RequestLogConfig {
+    /// Select the reporting rank independently of the requested finish detail.
+    pub fn for_rank(attn_tp_rank: i64, include_finish_stats: bool) -> Self {
+        Self {
+            is_reporting_rank: attn_tp_rank == 0,
+            include_finish_stats,
+        }
+    }
 }
 
 /// Per-request latency samples and token totals since the last drain.
 #[derive(Debug, Default)]
 pub struct RequestMetrics {
-    /// Detail for admission/no-attempt terminal samples.
+    /// Detail for admission/no-attempt/post-landing reuse-miss terminal samples.
     pub peer_local_reasons: Vec<String>,
+    /// Landed remote tokens not reused at first prefill commit, keyed by reason.
+    pub peer_unreused_tokens: Vec<(String, u64)>,
     /// Completed PD phases and their durations, once per request and phase.
     pub pd_phase_seconds: Vec<(PdPhase, f64)>,
     /// Expected and actually consumed remote tokens per finished hinted request.
@@ -543,6 +557,8 @@ pub struct RequestMetrics {
     pub peer_stops: Vec<(String, Option<Instant>, Option<Instant>, bool)>,
     /// Time from request creation to its first output token.
     pub ttft_seconds: Vec<f64>,
+    /// Pure prefill execution time (seconds) and uncached prompt tokens per request.
+    pub prefill_execution_samples: Vec<(f64, u64)>,
     /// Classified observations: kind, value, and normalized request media type.
     pub classified_samples: Vec<ClassifiedRequestSample>,
     /// Time from request creation to its end (role-specific end boundary).
@@ -583,7 +599,7 @@ pub struct OutputProcessor {
     defers_decode_state: bool,
     /// Actual DP and attention-TP identity; unknown until supplied by the host.
     timing_ranks: Option<(i64, i64)>,
-    finish_log: FinishLog,
+    request_log: RequestLogConfig,
     /// When the last commit ran, for the request stats' decode steps.
     last_commit_at: f64,
     /// Identities allocated so far, before data-plane admission.
@@ -593,11 +609,13 @@ pub struct OutputProcessor {
     /// Metric deltas since the event loop last drained them.
     peer_stops: Vec<(String, Option<Instant>, Option<Instant>, bool)>,
     peer_local_reasons: Vec<String>,
+    peer_unreused_tokens: Vec<(String, u64)>,
     peer_samples: Vec<(Option<u64>, u64, &'static str)>,
     generated_tokens: u64,
     prompt_tokens: u64,
     cache_hit_tokens: u64,
     ttft_seconds: Vec<f64>,
+    prefill_execution_samples: Vec<(f64, u64)>,
     classified_samples: Vec<ClassifiedRequestSample>,
     request_seconds: Vec<f64>,
     decode_seconds: Vec<f64>,
@@ -614,8 +632,7 @@ pub struct OutputProcessor {
 impl OutputProcessor {
     /// A processor for `spec_num_tokens`-wide verify (or none), the
     /// server's `stream_interval` and the engine's `role`, whose cache
-    /// `defers_decode_state` or not, logging the finish lines `finish_log`
-    /// selects.
+    /// `defers_decode_state` or not. `request_log` controls lifecycle logging.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         spec_num_tokens: Option<usize>,
@@ -623,7 +640,7 @@ impl OutputProcessor {
         physical_context_len: Option<i64>,
         role: Role,
         defers_decode_state: bool,
-        finish_log: FinishLog,
+        request_log: RequestLogConfig,
         metrics_enabled: bool,
         trace: Option<Arc<crate::trace::TracePublisher>>,
     ) -> Self {
@@ -636,7 +653,7 @@ impl OutputProcessor {
             role,
             defers_decode_state,
             timing_ranks: None,
-            finish_log,
+            request_log,
             last_commit_at: 0.0,
             admissions: 0,
             metrics_enabled,
@@ -644,11 +661,13 @@ impl OutputProcessor {
             trace,
             peer_stops: Vec::new(),
             peer_local_reasons: Vec::new(),
+            peer_unreused_tokens: Vec::new(),
             peer_samples: Vec::new(),
             generated_tokens: 0,
             prompt_tokens: 0,
             cache_hit_tokens: 0,
             ttft_seconds: Vec::new(),
+            prefill_execution_samples: Vec::new(),
             classified_samples: Vec::new(),
             request_seconds: Vec::new(),
             decode_seconds: Vec::new(),
@@ -672,8 +691,10 @@ impl OutputProcessor {
             pd_phase_seconds: std::mem::take(&mut self.pd_phase_seconds),
             peer_stops: std::mem::take(&mut self.peer_stops),
             peer_local_reasons: std::mem::take(&mut self.peer_local_reasons),
+            peer_unreused_tokens: std::mem::take(&mut self.peer_unreused_tokens),
             peer_usage: std::mem::take(&mut self.peer_samples),
             ttft_seconds: std::mem::take(&mut self.ttft_seconds),
+            prefill_execution_samples: std::mem::take(&mut self.prefill_execution_samples),
             classified_samples: std::mem::take(&mut self.classified_samples),
             request_seconds: std::mem::take(&mut self.request_seconds),
             decode_seconds: std::mem::take(&mut self.decode_seconds),
@@ -708,25 +729,37 @@ impl OutputProcessor {
         }
     }
 
-    /// Stamp the first dispatch of `rids` for request stats and PD phases.
+    fn needs_request_timings(&self) -> bool {
+        self.request_log.include_finish_stats || self.trace.is_some()
+    }
+
+    /// Stamp the first dispatch of `rids` for request stats, prefill timing, and PD phases.
     pub fn mark_scheduled(&mut self, rids: &[String]) {
-        let stats = self.finish_log.request_stats || self.trace.is_some();
-        if !stats && self.role == Role::Plain {
+        let stats = self.needs_request_timings();
+        let track_prefill = self.metrics_enabled && self.role != Role::Decode;
+        if !stats && !track_prefill && self.role == Role::Plain {
             return;
         }
         let now = stats.then(wall_seconds);
         // One clock read per batch, and none once every row is stamped.
-        let mut pd_now = None;
+        let mut mono_now = None;
         for rid in rids {
             if let Some(state) = self.states.get_mut(rid) {
                 if let (Some(timings), Some(now)) = (state.timings.as_mut(), now) {
                     timings.mark_scheduled(now);
                 }
+                if track_prefill
+                    && !state.prefill_finished()
+                    && matches!(state.prefill_execution, PrefillExecutionTiming::Pending)
+                {
+                    state.prefill_execution =
+                        PrefillExecutionTiming::Started(*mono_now.get_or_insert_with(Instant::now));
+                }
                 if let Some(timings) = state.pd_timings.as_mut() {
                     self.pd_phase_seconds.extend(
                         timings
                             .mark_with(PdMilestone::Scheduled, || {
-                                *pd_now.get_or_insert_with(Instant::now)
+                                *mono_now.get_or_insert_with(Instant::now)
                             })
                             .filter(|_| self.metrics_enabled),
                     );
@@ -754,6 +787,9 @@ impl OutputProcessor {
                     ));
                 }
                 let actual = usage.actual.unwrap_or(0);
+                let landed = usage
+                    .window
+                    .map_or(0, |(begin, end)| end.saturating_sub(begin).max(0) as u64);
                 let outcome = if actual > 0 {
                     "used"
                 } else if state.to_abort {
@@ -761,15 +797,35 @@ impl OutputProcessor {
                 } else {
                     usage.disposition
                 };
-                if matches!(outcome, "admission" | "not_attempted") {
-                    self.peer_local_reasons.push(
-                        usage
-                            .local_reason
-                            .clone()
-                            .unwrap_or_else(|| format!("{outcome}_unknown")),
-                    );
+                if matches!(
+                    outcome,
+                    "admission" | "not_attempted" | "unused_after_landing"
+                ) {
+                    let default_reason = if outcome == "unused_after_landing" {
+                        "landing_unknown"
+                    } else {
+                        "unknown"
+                    };
+                    let reason = usage
+                        .local_reason
+                        .clone()
+                        .unwrap_or_else(|| default_reason.to_owned());
+                    if outcome == "unused_after_landing" && landed > 0 {
+                        self.peer_unreused_tokens.push((reason.clone(), landed));
+                    }
+                    self.peer_local_reasons.push(reason);
+                } else if outcome == "used" && landed > actual {
+                    let reason = usage
+                        .local_reason
+                        .clone()
+                        .unwrap_or_else(|| "landing_unknown".to_owned());
+                    self.peer_unreused_tokens
+                        .push((reason.clone(), landed - actual));
+                    self.peer_local_reasons.push(reason);
                 }
-                self.peer_samples.push((usage.expected, actual, outcome));
+                let estimation_outcome = if actual > 0 { "used" } else { "missed" };
+                self.peer_samples
+                    .push((usage.expected, actual, estimation_outcome));
             }
             // Cache and prompt totals feed the derived cache metrics.
             self.prompt_tokens += state.prompt_len.max(0) as u64;
@@ -823,11 +879,11 @@ impl OutputProcessor {
 
     /// Log the completion boundary already sampled by the response lifecycle.
     fn log_finished(&self, rid: &str, state: &RequestState, finished_at: f64) {
-        if self.finish_log.enabled && tracing::enabled!(tracing::Level::INFO) {
+        if self.request_log.is_reporting_rank && tracing::enabled!(tracing::Level::INFO) {
             let stats = state
                 .timings
                 .as_ref()
-                .filter(|_| self.finish_log.request_stats)
+                .filter(|_| self.request_log.include_finish_stats)
                 .map(|timings| {
                     request_stats::stats_line(
                         rid,
@@ -1045,7 +1101,12 @@ impl OutputProcessor {
 
     /// Register a request whose identity was assigned before data-plane admission.
     /// An abort that arrived before it applies now.
-    pub fn register(&mut self, rid: String, mut state: RequestState) {
+    pub fn register(
+        &mut self,
+        rid: String,
+        mut state: RequestState,
+        sampling_params: &SamplingParams,
+    ) {
         assert_ne!(state.admission, 0, "assign an identity before registration");
         state.request_timing.accepted = Some(EventStamp::now());
         if let Some(index) = self.pending_aborts.iter().position(|(id, _)| *id == rid) {
@@ -1056,16 +1117,38 @@ impl OutputProcessor {
             // The prompt was computed on the prefill node.
             state.computed_length = state.prompt_len;
         }
-        if self.finish_log.request_stats || self.trace.is_some() {
+        if self.needs_request_timings() {
             state.timings = Some(RequestTimings::default());
         }
-        if self.finish_log.enabled {
+        if self.request_log.is_reporting_rank {
             tracing::info!(
                 rid,
                 role = ?self.role,
                 session_id = state.session_id.as_deref(),
                 input_tokens = state.prompt_len,
                 max_new_tokens = state.max_new_tokens,
+                temperature = sampling_params.temperature,
+                top_p = sampling_params.top_p,
+                top_k = sampling_params.top_k,
+                min_p = sampling_params.min_p,
+                seed = sampling_params.seed,
+                frequency_penalty = sampling_params.frequency_penalty,
+                presence_penalty = sampling_params.presence_penalty,
+                repetition_penalty = sampling_params.repetition_penalty,
+                min_new_tokens = sampling_params.min_new_tokens,
+                ignore_eos = sampling_params.ignore_eos,
+                stop_token_ids = ?state.stop_token_ids,
+                thinking_budget = sampling_params.thinking_budget,
+                stream = state.stream,
+                stream_interval = state.streaming_interval(self.stream_interval).unwrap_or(FORCED_STREAM_INTERVAL),
+                return_logprob = state.return_logprob,
+                logprob_start_len = state.logprob_start_len,
+                top_logprobs_num = state.top_logprobs_num,
+                return_full_vocab_topk = state.full_vocab_top_k > 0,
+                json_schema = sampling_params.json_schema.as_deref(),
+                regex = sampling_params.regex.as_deref(),
+                ebnf = sampling_params.ebnf.as_deref(),
+                structural_tag = sampling_params.structural_tag.as_deref(),
                 "event=ts_request_accepted"
             );
         }
@@ -1685,19 +1768,18 @@ impl OutputProcessor {
 
         // The request stats' clock: a decode step lasts from the previous
         // commit, and a round with prefill rows interrupts the decodes in it.
-        let (stats_now, step, prefilling_others) =
-            if self.finish_log.request_stats || self.trace.is_some() {
-                let now = wall_seconds();
-                let step = if self.last_commit_at > 0.0 {
-                    now - self.last_commit_at
-                } else {
-                    0.0
-                };
-                self.last_commit_at = now;
-                (now, step, batch.num_extends > 0)
+        let (stats_now, step, prefilling_others) = if self.needs_request_timings() {
+            let now = wall_seconds();
+            let step = if self.last_commit_at > 0.0 {
+                now - self.last_commit_at
             } else {
-                (0.0, 0.0, false)
+                0.0
             };
+            self.last_commit_at = now;
+            (now, step, batch.num_extends > 0)
+        } else {
+            (0.0, 0.0, false)
+        };
 
         if let Some(plan) = input_logprobs {
             self.record_input_logprobs(batch, plan, result)?;
@@ -1822,6 +1904,16 @@ impl OutputProcessor {
                             .mark(PdMilestone::PromptDone, Instant::now())
                             .filter(|_| self.metrics_enabled),
                     );
+                }
+                if self.metrics_enabled {
+                    if let PrefillExecutionTiming::Started(started_at) = std::mem::replace(
+                        &mut state.prefill_execution,
+                        PrefillExecutionTiming::Recorded,
+                    ) {
+                        let seconds = started_at.elapsed().as_secs_f64();
+                        let new_tokens = (state.prompt_len - state.cached_tokens).max(0) as u64;
+                        self.prefill_execution_samples.push((seconds, new_tokens));
+                    }
                 }
             }
             if let Some(timings) = state.timings.as_mut() {
@@ -1989,7 +2081,8 @@ impl OutputProcessor {
                     } else {
                         0.0
                     });
-                    if self.finish_log.enabled && !self.finish_log.request_stats {
+                    if self.request_log.is_reporting_rank && !self.request_log.include_finish_stats
+                    {
                         tracing::info!("{}", request_stats::accept_length_line(rid, state));
                     }
                     break;
@@ -2360,7 +2453,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         );
@@ -2393,7 +2486,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -2433,7 +2526,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         );
@@ -2512,9 +2605,9 @@ mod tests {
         }
     }
 
-    const NO_FINISH_LOG: FinishLog = FinishLog {
-        enabled: false,
-        request_stats: false,
+    const NO_REQUEST_LOG: RequestLogConfig = RequestLogConfig {
+        is_reporting_rank: false,
+        include_finish_stats: false,
     };
 
     fn processor(spec_num_tokens: Option<usize>) -> OutputProcessor {
@@ -2524,7 +2617,7 @@ mod tests {
             Some(4096),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         )
@@ -2532,7 +2625,7 @@ mod tests {
 
     fn register_state(p: &mut OutputProcessor, rid: String, mut state: RequestState) {
         p.assign_admission(&mut state);
-        p.register(rid, state);
+        p.register(rid, state, &SamplingParams::default());
     }
 
     fn register(p: &mut OutputProcessor, rid: &str, prompt: i64, max_new: i64, stop: &[i32]) {
@@ -2892,7 +2985,7 @@ mod tests {
                             None,
                             role,
                             false,
-                            NO_FINISH_LOG,
+                            NO_REQUEST_LOG,
                             metrics_enabled,
                             None,
                         );
@@ -3052,7 +3145,7 @@ mod tests {
         for role in [Role::Prefill, Role::Decode] {
             for cancelled in [false, true] {
                 let mut p =
-                    OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, true, None);
+                    OutputProcessor::new(None, 1, None, role, false, NO_REQUEST_LOG, true, None);
                 let mut state =
                     RequestState::new(vec![8, 9], 4, BTreeSet::new(), true, None, false);
                 state.pd_timings = request_stats::PdTimings::new(role, Instant::now());
@@ -3115,7 +3208,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3177,9 +3270,9 @@ mod tests {
                     None,
                     role,
                     false,
-                    FinishLog {
-                        enabled: true,
-                        request_stats: false,
+                    RequestLogConfig {
+                        is_reporting_rank: true,
+                        include_finish_stats: false,
                     },
                     false,
                     None,
@@ -3281,7 +3374,7 @@ mod tests {
                     Some(4096),
                     role,
                     false,
-                    NO_FINISH_LOG,
+                    NO_REQUEST_LOG,
                     true,
                     None,
                 );
@@ -3314,7 +3407,7 @@ mod tests {
             Some(4096),
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3387,7 +3480,7 @@ mod tests {
             (Role::Prefill, true),
         ] {
             let mut p =
-                OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, enabled, None);
+                OutputProcessor::new(None, 1, None, role, false, NO_REQUEST_LOG, enabled, None);
             register(&mut p, "r", 4, 8, &[]);
             p.states.get_mut("r").unwrap().output_ids.push(10);
             stream_at(&mut p, "r", 100.0).unwrap();
@@ -3410,7 +3503,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3444,7 +3537,7 @@ mod tests {
                 None,
                 Role::Decode,
                 false,
-                NO_FINISH_LOG,
+                NO_REQUEST_LOG,
                 true,
                 None,
             );
@@ -3574,7 +3667,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3611,7 +3704,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3657,7 +3750,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         );
@@ -3674,7 +3767,7 @@ mod tests {
             Some(4096),
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -3709,9 +3802,9 @@ mod tests {
             None,
             Role::Decode,
             false,
-            FinishLog {
-                enabled: true,
-                request_stats: true,
+            RequestLogConfig {
+                is_reporting_rank: true,
+                include_finish_stats: true,
             },
             false,
             None,
@@ -3745,7 +3838,7 @@ mod tests {
             Some(4096),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         );
@@ -3786,28 +3879,79 @@ mod tests {
     fn a_hinted_request_reports_one_terminal_local_reason() {
         let mut p = processor(None);
         for (outcome, reason, expected) in [
+            ("admission", Some("lookup_miss"), Some("lookup_miss")),
+            ("not_attempted", None, Some("unknown")),
             (
-                "admission",
-                Some("adaptive_recompute"),
-                Some("adaptive_recompute"),
+                "unused_after_landing",
+                Some("landing_ready_hold_expired"),
+                Some("landing_ready_hold_expired"),
             ),
-            ("not_attempted", None, Some("not_attempted_unknown")),
-            ("pin", Some("adaptive_recompute"), None),
+            ("unused_after_landing", None, Some("landing_unknown")),
+            ("pin", Some("lookup_miss"), None),
         ] {
             register(&mut p, "r", 12, 1, &[]);
             let mut state = p.states.remove("r").unwrap();
             state.peer_usage = Some(crate::request::PeerUsage {
                 disposition: outcome,
                 local_reason: reason.map(str::to_owned),
+                window: (outcome == "unused_after_landing").then_some((4, 10)),
                 ..Default::default()
             });
             p.complete_request("r", &state, &mut []);
+            let drained = p.take_request_metrics();
             assert_eq!(
-                p.take_request_metrics().peer_local_reasons,
+                drained.peer_local_reasons,
                 expected.into_iter().collect::<Vec<_>>()
             );
+            if outcome == "unused_after_landing" {
+                assert_eq!(
+                    drained.peer_unreused_tokens,
+                    vec![(expected.unwrap().to_owned(), 6)]
+                );
+            } else {
+                assert!(drained.peer_unreused_tokens.is_empty());
+            }
+            assert_eq!(drained.peer_usage, vec![(None, 0, "missed")]);
             assert!(p.take_request_metrics().peer_local_reasons.is_empty());
         }
+    }
+
+    #[test]
+    fn partial_peer_reuse_reports_reason_and_unreused_tokens() {
+        let mut p = processor(None);
+        // Partial reuse with an attributed scheduler reason.
+        register(&mut p, "r1", 12, 1, &[]);
+        let mut s1 = p.states.remove("r1").unwrap();
+        s1.peer_usage = Some(crate::request::PeerUsage {
+            expected: Some(6),
+            window: Some((4, 10)),
+            actual: Some(4),
+            disposition: "unused_after_landing",
+            local_reason: Some("landing_evicted".to_owned()),
+            ..Default::default()
+        });
+        p.complete_request("r1", &s1, &mut []);
+        let drained = p.take_request_metrics();
+        assert_eq!(drained.peer_local_reasons, vec!["landing_evicted"]);
+        assert_eq!(
+            drained.peer_unreused_tokens,
+            vec![("landing_evicted".to_owned(), 2)]
+        );
+
+        // Full reuse reports neither reuse-miss reason nor unreused tokens.
+        register(&mut p, "r2", 12, 1, &[]);
+        let mut s2 = p.states.remove("r2").unwrap();
+        s2.peer_usage = Some(crate::request::PeerUsage {
+            expected: Some(6),
+            window: Some((4, 10)),
+            actual: Some(6),
+            disposition: "unused_after_landing",
+            ..Default::default()
+        });
+        p.complete_request("r2", &s2, &mut []);
+        let drained = p.take_request_metrics();
+        assert!(drained.peer_local_reasons.is_empty());
+        assert!(drained.peer_unreused_tokens.is_empty());
     }
 
     #[test]
@@ -4162,7 +4306,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4198,7 +4342,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4253,7 +4397,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4280,7 +4424,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4325,7 +4469,7 @@ mod tests {
                     None,
                     Role::Prefill,
                     false,
-                    NO_FINISH_LOG,
+                    NO_REQUEST_LOG,
                     true,
                     None,
                 );
@@ -4353,7 +4497,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4398,7 +4542,7 @@ mod tests {
             None,
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -4455,7 +4599,7 @@ mod tests {
                 None,
                 Role::Prefill,
                 false,
-                NO_FINISH_LOG,
+                NO_REQUEST_LOG,
                 true,
                 None,
             );
@@ -4486,8 +4630,16 @@ mod tests {
 
     #[test]
     fn ngram_windows_follow_the_committed_tokens() {
-        let mut p =
-            OutputProcessor::new(None, 1, None, Role::Plain, false, NO_FINISH_LOG, true, None);
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Plain,
+            false,
+            NO_REQUEST_LOG,
+            true,
+            None,
+        );
         register_state(
             &mut p,
             "r".to_owned(),
@@ -4548,7 +4700,7 @@ mod tests {
             Some(4096),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             Some(trace),
         );
@@ -4587,7 +4739,7 @@ mod tests {
             Some(4096),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             Some(trace),
         );
@@ -4609,7 +4761,7 @@ mod tests {
                 Some(4096),
                 Role::Decode,
                 false,
-                NO_FINISH_LOG,
+                NO_REQUEST_LOG,
                 metrics_enabled,
                 Some(trace),
             );
@@ -4678,7 +4830,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             Some(trace),
         );
@@ -4701,7 +4853,7 @@ mod tests {
             Some(4096),
             Role::Prefill,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             Some(trace),
         );
@@ -4873,7 +5025,7 @@ mod tests {
         for role in [Role::Plain, Role::Decode] {
             for has_row in [false, true] {
                 let mut p =
-                    OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, false, None);
+                    OutputProcessor::new(None, 1, None, role, false, NO_REQUEST_LOG, false, None);
                 register_full_vocab(&mut p, 0, &[]);
                 let done = if role == Role::Decode {
                     p.remote_prefill_done(
@@ -4937,7 +5089,7 @@ mod tests {
             None,
             Role::Decode,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         );
@@ -5081,7 +5233,7 @@ mod tests {
             Some(4096),
             Role::Plain,
             true,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         )
@@ -5226,7 +5378,7 @@ mod tests {
             Some(8),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             true,
             None,
         );
@@ -5388,5 +5540,96 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn prefill_execution_samples_record_uncached_tokens_once_on_final_chunk() {
+        for role in [Role::Plain, Role::Prefill] {
+            let mut p =
+                OutputProcessor::new(None, 1, None, role, false, NO_REQUEST_LOG, true, None);
+            register(&mut p, "r", 10, 4, &[]);
+            p.mark_scheduled(&["r".to_owned()]);
+            // Chunk 1: prefix hit 4, compute 3 (mid-chunk, 7 < 10).
+            p.commit(&batch(&[("r", 3, 4, 10)], 1), None, &result(&[99], &[1]))
+                .unwrap();
+            assert!(p
+                .take_request_metrics()
+                .prefill_execution_samples
+                .is_empty());
+
+            // Chunk 2: final chunk computes remaining 3 (7 + 3 == 10).
+            p.mark_scheduled(&["r".to_owned()]);
+            p.commit(&batch(&[("r", 3, 7, 10)], 1), None, &result(&[5], &[1]))
+                .unwrap();
+            let samples = p.take_request_metrics().prefill_execution_samples;
+            assert_eq!(samples.len(), 1);
+            assert!(samples[0].0 >= 0.0);
+            assert_eq!(samples[0].1, 6);
+
+            // Subsequent decode dispatches and a later retraction replay do not
+            // re-arm prefill timing or emit a second sample.
+            if role == Role::Plain {
+                p.mark_scheduled(&["r".to_owned()]);
+                p.commit(&batch(&[("r", 1, 0, 10)], 0), None, &result(&[6], &[1]))
+                    .unwrap();
+                assert!(p
+                    .take_request_metrics()
+                    .prefill_execution_samples
+                    .is_empty());
+
+                // Retraction replays the prompt through mark_scheduled + extend commit.
+                p.mark_scheduled(&["r".to_owned()]);
+                p.commit(&batch(&[("r", 10, 0, 10)], 1), None, &result(&[7], &[1]))
+                    .unwrap();
+                assert!(p
+                    .take_request_metrics()
+                    .prefill_execution_samples
+                    .is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn decode_role_and_aborted_mid_chunk_emit_no_prefill_execution_sample() {
+        let mut decode = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_REQUEST_LOG,
+            true,
+            None,
+        );
+        register(&mut decode, "d", 10, 4, &[]);
+        decode.mark_scheduled(&["d".to_owned()]);
+        decode
+            .commit(&batch(&[("d", 1, 0, 10)], 0), None, &result(&[5], &[1]))
+            .unwrap();
+        assert!(decode
+            .take_request_metrics()
+            .prefill_execution_samples
+            .is_empty());
+
+        let mut prefill = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Prefill,
+            false,
+            NO_REQUEST_LOG,
+            true,
+            None,
+        );
+        register(&mut prefill, "a", 10, 4, &[]);
+        prefill.mark_scheduled(&["a".to_owned()]);
+        prefill
+            .commit(&batch(&[("a", 3, 4, 10)], 1), None, &result(&[99], &[1]))
+            .unwrap();
+        prefill.mark_abort("a", false);
+        assert!(prefill
+            .take_request_metrics()
+            .prefill_execution_samples
+            .is_empty());
     }
 }

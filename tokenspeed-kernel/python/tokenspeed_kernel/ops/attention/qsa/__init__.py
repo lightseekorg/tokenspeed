@@ -21,13 +21,15 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
+from itertools import pairwise
 
 import torch
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import resolve_kernel_override, select_kernel
 from tokenspeed_kernel.signature import (
@@ -215,6 +217,7 @@ def select_qsa_sparse_attention_kernel(
         "attention",
         "qsa_sparse_attention",
         signature,
+        features=frozenset({"q_scale"}) if q.dtype == torch.float8_e4m3fn else None,
         traits=traits,
         solution=solution,
         override=override,
@@ -235,6 +238,7 @@ def qsa_sparse_attention(
     override: str | None,
     solution: str | None,
     sparse_metadata: QSASparseMetadata | None,
+    q_scale: float | None = None,
 ) -> torch.Tensor:
     """Attend to a per-query list of physical QSA KV-cache slots.
 
@@ -269,16 +273,19 @@ def qsa_sparse_attention(
             and shape filtering.
         sparse_metadata: Logical representation of the same slots, enabling
             grouped attention kernels. Pass ``None`` explicitly for direct-slot
-            kernels. Unsupported geometries use the physical slots.
+            kernels. FP8 queries require logical metadata for PrimTS.
+        q_scale: Positive Python scalar query descale required for E4M3 FP8 Q.
 
     Returns:
         Attention output shaped
-        ``[tokens, query_heads, value_head_dim]`` with the query dtype.
+        ``[tokens, query_heads, value_head_dim]`` with the query dtype, or BF16
+        for FP8 queries.
 
     The CuTe DSL implementation is preferred for supported uniform decode on
     SM100/SM103/SM107. SM107 BF16 prefill with compatible logical metadata uses
     TMA gather; SM100/SM103 use FlashInfer PrimTS QSA for supported BF16 inputs
-    with logical metadata. SM107 FP8 prefill uses native CuTe FP8 Q/P operands
+    with logical metadata and for E4M3 FP8 Q with E4M3 FP8 KV.
+    SM107 FP8 prefill uses native CuTe FP8 Q/P operands
     for its supported dense geometry; these extra roundings can change outputs.
     Other supported NVIDIA inputs retain FA2.
     GFX950 uses the Gluon kernel and other AMD GPUs the portable Triton kernel.
@@ -290,6 +297,18 @@ def qsa_sparse_attention(
 
     if q.ndim != 3 or k_cache.ndim != 3 or v_cache.ndim != 3:
         raise ValueError("QSA sparse attention expects rank-three Q/K/V tensors")
+    fp8_q = q.dtype == torch.float8_e4m3fn
+    if fp8_q != (q_scale is not None):
+        raise ValueError("QSA q_scale is required for FP8 queries only")
+    if isinstance(q_scale, torch.Tensor):
+        raise TypeError("QSA q_scale must be a Python scalar")
+    if q_scale is not None and (
+        isinstance(q_scale, bool)
+        or not isinstance(q_scale, (int, float))
+        or not math.isfinite(q_scale)
+        or q_scale <= 0
+    ):
+        raise ValueError("QSA q_scale must be finite and positive")
     if selected_slots.ndim != 2 or selected_slots.shape[0] != q.shape[0]:
         raise ValueError("QSA selected slots must have one row per query token")
     query_width = 1 if max_seqlen_q is None else max_seqlen_q
@@ -303,7 +322,10 @@ def qsa_sparse_attention(
         )
     if q.shape[0] == 0:
         value_dim = q.shape[-1] if k_cache.dtype == torch.uint8 else v_cache.shape[-1]
-        return q.new_empty((0, q.shape[1], value_dim))
+        return q.new_empty(
+            (0, q.shape[1], value_dim),
+            dtype=torch.bfloat16 if fp8_q else q.dtype,
+        )
     if k_cache.shape[0] < 2 or v_cache.shape[0] < 2:
         raise ValueError("QSA caches must include slot 1 for masked reads")
     if k_cache.dtype == torch.uint8:
@@ -316,7 +338,8 @@ def qsa_sparse_attention(
     elif isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
         raise ValueError("block-scale planes require an FP4 KV cache")
     if (
-        is_warming_up()
+        not fp8_q
+        and is_warming_up()
         and k_cache.dtype != torch.uint8
         and _warmup_uses_cute_dsl(
             "qsa_sparse_attention",
@@ -354,6 +377,8 @@ def qsa_sparse_attention(
         metadata_kwargs["sparse_metadata"] = sparse_metadata
         # Grouped attention reads request boundaries from its logical metadata.
         query_width = max_seqlen_q
+    if fp8_q:
+        metadata_kwargs["q_scale"] = q_scale
     return kernel(
         q,
         k_cache,
@@ -376,10 +401,8 @@ def qsa_sparse_attention(
 def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
     """Whether large QSA prefill calls attend an FP8 E4M3 cache directly.
 
-    On SM107 the direct-slot CuTe kernel's FP8 prefill tactic, which serves
-    twelve query heads per KV head over two KV heads, beats copying the call's
-    pages into the BF16 scratch. Other GPUs and head geometries keep the
-    scratch.
+    SM107 grouped prefill reads the original cache for eight or twelve
+    query heads per KV head over two KV heads.
 
     Args:
         q_heads: Query heads per rank.
@@ -393,8 +416,93 @@ def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
         platform.is_nvidia
         and platform.arch_version == ArchVersion(10, 7)
         and kv_heads == 2
-        and q_heads == 12 * kv_heads
+        and q_heads in (16, 24)
     )
+
+
+def qsa_block_prefill_if_supported(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    metadata: QSASparseMetadata,
+    *,
+    max_seq_len: int,
+    scale: float,
+    out: torch.Tensor,
+    host_seq_lens: tuple[int, ...] | None = None,
+) -> torch.Tensor | None:
+    """Attend to logical QSA blocks when the grouped FP8 prefill layout fits.
+
+    Args:
+        q: BF16 prefill queries in original row order.
+        k_cache: Physical E4M3FN keys at unit scale.
+        v_cache: Values in the same layout as the keys.
+        metadata: Logical selection and host/device cumulative query lengths.
+        max_seq_len: Maximum visible KV length from the host forward metadata.
+        scale: Softmax scale.
+        out: Contiguous BF16 destination matching q. Packed row-tile attention
+            requires disjoint storage from Q/K/V.
+        host_seq_lens: Visible KV lengths in request order, mirroring
+            ``metadata.seq_lens``. Optional for kernels reading the cache
+            directly. Packed row-tile attention requires exact lengths.
+
+    Returns:
+        The filled destination, or None when grouped prefill is unavailable.
+    """
+    from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+        can_use_cute_dsl_qsa_byte_union,
+        cute_dsl_qsa_byte_union_prefill,
+    )
+
+    if (
+        not qsa_prefill_reads_fp8_cache(q.shape[1], k_cache.shape[1])
+        or q.dtype != torch.bfloat16
+        or k_cache.dtype != torch.float8_e4m3fn
+        or v_cache.dtype != k_cache.dtype
+    ):
+        return None
+    kernel = select_kernel(
+        "attention",
+        "qsa_block_prefill",
+        _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache),
+    )
+    offsets = metadata.query_start_loc
+    pages = -(-max_seq_len // metadata.page_size)
+    args = (
+        q,
+        k_cache,
+        v_cache,
+        metadata.selected_blocks,
+        metadata.query_positions,
+        metadata.block_table[: len(offsets) - 1, :pages],
+        metadata.cu_query_lens,
+    )
+    kwargs = {
+        "extend_lens": tuple(end - begin for begin, end in pairwise(offsets)),
+        "page_size": metadata.page_size,
+        "scale": scale,
+        "out": out,
+    }
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    if "qsa_host_kv_lengths" in spec.features:
+        if metadata.block_size == 4 and host_seq_lens is not None:
+            if (
+                len(host_seq_lens) + 1 != len(offsets)
+                or max(host_seq_lens, default=0) != max_seq_len
+            ):
+                raise ValueError(
+                    "QSA host KV lengths must match the request count and maximum"
+                )
+            result = kernel(
+                *args, seq_lens=metadata.seq_lens, host_seq_lens=host_seq_lens, **kwargs
+            )
+            if result is not None:
+                return result
+        # This batch cannot be packed. The direct-cache provider needs no host lengths.
+        kernel = cute_dsl_qsa_byte_union_prefill
+    if not can_use_cute_dsl_qsa_byte_union(q, k_cache, v_cache, metadata, pages):
+        return None
+    return kernel(*args, enable_pdl=pdl_enabled(), **kwargs)
 
 
 def qsa_bf16_scratch_pages(seq_lens: Iterable[int], page_size: int) -> int:
@@ -723,6 +831,206 @@ def qsa_block_topk_stream(
     )
 
 
+def _qsa_four_query_live_path(
+    *,
+    num_requests: int,
+    num_blocks: int,
+    page_size: int,
+    supported_layout: bool,
+    fits_logits: bool,
+    live_page_counts: Sequence[int],
+    sm_count: int,
+    is_sm107: bool,
+) -> str:
+    if len(live_page_counts) != num_requests:
+        raise ValueError("QSA live page counts must have one entry per query run")
+    if any(
+        type(page_count) is not int
+        or page_count < 0
+        or page_count * page_size > num_blocks
+        for page_count in live_page_counts
+    ):
+        raise ValueError("QSA live page counts must fit the compressed-cache table")
+    # Four-query SM107 measurements favor materialized scores when a long
+    # table's live history is short or sparsely occupies the streaming grid.
+    maximum = max(live_page_counts)
+    total = sum(live_page_counts)
+    sparse = maximum > 2 and 3 * total <= sm_count * (maximum - 2)
+    short = maximum * page_size <= 8256 and total * page_size <= 4096 * sm_count
+    if (
+        fits_logits
+        and supported_layout
+        and is_sm107
+        and num_blocks >= 32768
+        and num_requests <= sm_count
+        and (sparse or short)
+    ):
+        return "logits"
+    return "stream"
+
+
+@dataclass(frozen=True)
+class QSATopKAutoPlan:
+    """The automatic path policy for one fixed query/table geometry."""
+
+    rows: int
+    num_blocks: int
+    page_size: int
+    queries_per_request: int | None
+    supported_layout: bool
+    fits_logits: bool
+    sm_count: int
+    is_sm107: bool
+
+    def path(self, live_page_counts: Sequence[int] | None) -> str:
+        min_stream_rows = 512 if self.num_blocks >= 16384 else 8192
+        # Odd request widths cannot share K in the power-of-two logits tile:
+        # gcd(width, tile width) is one. Streaming shares K across queries.
+        if (
+            self.queries_per_request is not None
+            and self.queries_per_request > 1
+            and self.queries_per_request % 2
+            and self.num_blocks >= 8192
+        ):
+            min_stream_rows = 192 if self.queries_per_request == 3 else 384
+        elif self.queries_per_request == 4 and self.num_blocks >= 32768:
+            min_stream_rows = 384
+        prefer_stream = self.supported_layout and self.rows >= min_stream_rows
+        shape_path = "stream" if prefer_stream or not self.fits_logits else "logits"
+        if (
+            shape_path != "stream"
+            or self.queries_per_request != 4
+            or not live_page_counts
+        ):
+            return shape_path
+        return _qsa_four_query_live_path(
+            num_requests=len(live_page_counts),
+            num_blocks=self.num_blocks,
+            page_size=self.page_size,
+            supported_layout=self.supported_layout,
+            fits_logits=self.fits_logits,
+            live_page_counts=live_page_counts,
+            sm_count=self.sm_count,
+            is_sm107=self.is_sm107,
+        )
+
+    def needs_dual_decode_graph(self) -> bool:
+        """Whether live page counts can choose either path at this graph width."""
+        if self.queries_per_request != 4 or not self.fits_logits:
+            return False
+        return (
+            self.path(None) == "stream"
+            and self.path((0,) * (self.rows // 4)) == "logits"
+        )
+
+
+def qwen4_exp_qsa_block_topk_auto_plan(
+    *,
+    rows: int,
+    num_q_heads: int,
+    head_dim: int,
+    key_slots: int,
+    num_blocks: int,
+    page_size: int,
+    block_topk: int,
+    queries_per_request: int | None,
+    max_partial_bytes: int,
+    max_logits_bytes: int,
+) -> QSATopKAutoPlan:
+    """Plan automatic routing from the fixed graph geometry, without tensors.
+
+    Args:
+        rows: Physical query rows, including graph padding.
+        num_q_heads: Query heads per row.
+        head_dim: Width of each query and key head.
+        key_slots: Allocated compressed-cache slots.
+        num_blocks: Logical compressed-block capacity of the page table.
+        page_size: Compressed blocks per cache page.
+        block_topk: Blocks selected per row.
+        queries_per_request: Uniform query-run width, or None for ragged rows.
+        max_partial_bytes: Global scratch budget for streaming selection.
+        max_logits_bytes: Score-matrix budget for automatic routing.
+
+    Returns:
+        The path policy and second-graph requirement for this geometry.
+    """
+    from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+        can_use_cute_dsl_qwen4_exp_qsa_block_topk_geometry,
+    )
+
+    supported_layout = can_use_cute_dsl_qwen4_exp_qsa_block_topk_geometry(
+        num_q_heads=num_q_heads,
+        head_dim=head_dim,
+        key_slots=key_slots,
+        num_blocks=num_blocks,
+        page_size=page_size,
+        block_topk=block_topk,
+        rows=rows,
+        queries_per_request=queries_per_request,
+        max_partial_bytes=max_partial_bytes,
+    )
+    platform = current_platform()
+    return QSATopKAutoPlan(
+        rows=rows,
+        num_blocks=num_blocks,
+        page_size=page_size,
+        queries_per_request=queries_per_request,
+        supported_layout=supported_layout,
+        fits_logits=rows * num_blocks * 4 <= max_logits_bytes,
+        sm_count=platform.sm_count,
+        is_sm107=platform.is_nvidia and platform.arch_version == ArchVersion(10, 7),
+    )
+
+
+def qwen4_exp_qsa_block_topk_check_plan(
+    plan: QSATopKAutoPlan,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    complete_blocks: torch.Tensor,
+    *,
+    page_size: int,
+    block_topk: int,
+    queries_per_request: int | None,
+    max_partial_bytes: int,
+) -> None:
+    """Check that actual tensors still satisfy a static capture plan's layout.
+
+    Args:
+        plan: Automatic-routing plan made before the tensors were available.
+        query: Queries shaped ``[rows, heads, head_dim]``.
+        key_cache: Compressed keys shaped ``[slots, 1, head_dim]``.
+        page_table: Physical compressed-cache page ids.
+        request_indices: Owning request per query row.
+        complete_blocks: Fully compressed block count per row.
+        page_size: Compressed blocks per cache page.
+        block_topk: Blocks selected per row.
+        queries_per_request: Uniform query-run width, or None for ragged rows.
+        max_partial_bytes: Global scratch budget for streaming selection.
+
+    Raises:
+        RuntimeError: The tensor layout differs from the planned layout.
+    """
+    from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+        can_use_cute_dsl_qwen4_exp_qsa_block_topk,
+    )
+
+    supported_layout = can_use_cute_dsl_qwen4_exp_qsa_block_topk(
+        query,
+        key_cache,
+        page_table,
+        request_indices,
+        complete_blocks,
+        page_size=page_size,
+        block_topk=block_topk,
+        queries_per_request=queries_per_request,
+        max_partial_bytes=max_partial_bytes,
+    )
+    if supported_layout != plan.supported_layout:
+        raise RuntimeError("QSA tensor layout differs from its automatic-routing plan")
+
+
 def qwen4_exp_qsa_block_topk(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -739,6 +1047,7 @@ def qwen4_exp_qsa_block_topk(
     enable_pdl: bool,
     solution: str | None,
     override: str | None,
+    live_page_counts: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Select the highest-scoring compressed blocks through kernel selection.
 
@@ -759,6 +1068,9 @@ def qwen4_exp_qsa_block_topk(
             excluding the output. Grouped CuTe streaming needs no scratch.
         max_logits_bytes: Score-matrix budget for ``auto``. Exceeding it
             selects streaming regardless of query size.
+        live_page_counts: Optional compressed-cache page count per live request,
+            excluding graph padding. Complete four-query SM107 verification can
+            use these for selector policy; other layouts retain shape routing.
         path: ``"logits"`` materializes FP32 scores then radix-selects;
             ``"stream"`` fuses scoring and selection. ``"auto"`` uses the
             query-row count, table capacity and supported layout, independently
@@ -807,38 +1119,35 @@ def qwen4_exp_qsa_block_topk(
             (rows, block_topk), -1, dtype=torch.int32, device=query.device
         )
 
-    supported_layout = can_use_cute_dsl_qwen4_exp_qsa_block_topk(
-        query,
-        key_cache,
-        page_table,
-        request_indices,
-        complete_blocks,
-        page_size=page_size,
-        block_topk=block_topk,
-        queries_per_request=queries_per_request,
-        max_partial_bytes=max_partial_bytes,
-    )
     if path == "auto":
-        # Keep shape routing independent of live device frontiers.
-        min_stream_rows = 512 if num_blocks >= 16384 else 8192
-        # Odd request widths cannot share K in the power-of-two logits tile:
-        # gcd(width, tile width) is one. Streaming shares K across queries.
-        # Smaller grids retain logits; widths above three need more rows to
-        # offset the partially filled streaming query tiles on SM107.
-        if (
-            queries_per_request is not None
-            and queries_per_request > 1
-            and queries_per_request % 2
-            and num_blocks >= 8192
-        ):
-            min_stream_rows = 192 if queries_per_request == 3 else 384
-        # Four-query requests keep logits for shorter contexts and small
-        # grids; past these bounds, avoiding the logits pass is faster.
-        elif queries_per_request == 4 and num_blocks >= 32768:
-            min_stream_rows = 384
-        prefer_stream = supported_layout and rows >= min_stream_rows
-        fits_logits = rows * num_blocks * 4 <= max_logits_bytes
-        path = "stream" if prefer_stream or not fits_logits else "logits"
+        plan = qwen4_exp_qsa_block_topk_auto_plan(
+            rows=rows,
+            num_q_heads=query.shape[1],
+            head_dim=query.shape[2],
+            key_slots=key_cache.shape[0],
+            num_blocks=num_blocks,
+            page_size=page_size,
+            block_topk=block_topk,
+            queries_per_request=queries_per_request,
+            max_partial_bytes=max_partial_bytes,
+            max_logits_bytes=max_logits_bytes,
+        )
+        # Ordinary auto follows actual tensor support; capture checks its
+        # static plan separately.
+        supported_layout = can_use_cute_dsl_qwen4_exp_qsa_block_topk(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            page_size=page_size,
+            block_topk=block_topk,
+            queries_per_request=queries_per_request,
+            max_partial_bytes=max_partial_bytes,
+        )
+        plan = replace(plan, supported_layout=supported_layout)
+        # Host spans complement shape routing without reading device frontiers.
+        path = plan.path(live_page_counts)
         # A logits startup must still prepare later stream calls. Stream calls
         # share the warmup in qsa_block_topk_stream below.
         if (
@@ -920,12 +1229,16 @@ import tokenspeed_kernel.ops.attention.qsa.gluon  # noqa: E402,F401
 __all__ = [
     "qsa_bf16_kv_scratch",
     "qsa_bf16_scratch_pages",
+    "qsa_block_prefill_if_supported",
     "qsa_block_scores",
     "qsa_block_topk_select",
     "qsa_block_topk_stream",
     "qsa_prefill_reads_fp8_cache",
     "qsa_sparse_attention",
     "QSASparseMetadata",
+    "QSATopKAutoPlan",
     "QSAWorkspace",
     "qwen4_exp_qsa_block_topk",
+    "qwen4_exp_qsa_block_topk_auto_plan",
+    "qwen4_exp_qsa_block_topk_check_plan",
 ]
