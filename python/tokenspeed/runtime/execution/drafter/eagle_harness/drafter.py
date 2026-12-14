@@ -291,8 +291,8 @@ class EagleHarness(Eagle4):
         self._skip_inputs = False
         # The graph the forward replays drafted K/V only: its round is W=0.
         self._kv_only_round = False
-        # The last decode forward's mean prompt length, whose batch a
-        # prefill's requests join.
+        # The mean prompt length of the batch a prefill's requests join (the
+        # last round's, joins included).
         self._decode_ctx = 0
 
     @override
@@ -919,12 +919,12 @@ class EagleHarness(Eagle4):
             # whose next verify reads this round's width: decide W=0 by both
             # (else a small prefill makes the whole batch verify full trees).
             ctx_len = self.input_buffers.mean_prompt_len
-            if num_extends == 0:
-                self._decode_ctx = ctx_len
             joined = self._cap_batch_size(bs, num_extends)
             if joined > bs:
-                # The joined requests' mean, the rest at the decode batch's.
+                # The joined requests' mean, the rest at the batch's before.
                 ctx_len = (bs * ctx_len + (joined - bs) * self._decode_ctx) // joined
+            # Every round leaves the batch the next prefill joins.
+            self._decode_ctx = ctx_len
             # An eager forward (no graph) verifies the full window whatever
             # its tree: a W=0 round there would only drop its drafts. A
             # prefill-only forward always runs eagerly; the joined batch's

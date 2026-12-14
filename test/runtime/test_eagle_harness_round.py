@@ -1108,6 +1108,58 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, monkeypatch) -> None:
 
 @needs_host_chain
 @torch.inference_mode()
+def test_prefill_rounds_join_the_batchs_running_mean_context(tmp_path) -> None:
+    """A prefill-only round decides W=0 by the joined batch's mean prompt
+    (W=0 from four requests below 1024 tokens of context): consecutive
+    prefill-only rounds each join the batch the last one left (its mean,
+    joins included), not the last decode round's alone; a mixed round
+    leaves its own batch's."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"4": [0, 8]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter, buffers = rounds.drafter, rounds.buffers
+    assert drafter._w0_from == 4
+    # W=0 rounds run on graph replays alone.
+    rounds.capture((MAX_BS,))
+    rng = random.Random(13)
+    slots = rng.sample(range(POOL), 6)
+
+    def prefill(slot: int, ctx_len: int) -> None:
+        rounds.draft(1, rng, [slot])
+        buffers.mean_prompt_len = ctx_len
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+        drafter.finish_round(replace(rounds.decode_ctx(1), num_extends=1), None)
+        drafter.complete_round()
+
+    rounds.draft(2, rng, slots[:2])
+    buffers.mean_prompt_len = 1500
+    rounds.finish_round(2)
+    drafter.complete_round()
+    assert drafter._decode_ctx == 1500
+    # Three requests at (1500 * 2 + 100) // 3: below the W=0 batch.
+    prefill(slots[2], 100)
+    assert drafter._decode_ctx == 1033 and not drafter._skip_inputs
+    # Four at a mean of 799 (1150 against the decode round's alone): W=0.
+    prefill(slots[3], 100)
+    assert drafter._decode_ctx == 799 and drafter._skip_inputs
+    # A mixed round leaves its own batch's mean.
+    rounds.draft(3, rng, slots[3:])
+    buffers.mean_prompt_len = 3000
+    drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * 3)
+    drafter.finish_round(replace(rounds.decode_ctx(3), num_extends=1), None)
+    drafter.complete_round()
+    assert drafter._decode_ctx == 3000 and not drafter._skip_inputs
+    # Four again at (3000 * 3 + 100) // 4: long, so it drafts.
+    prefill(slots[0], 100)
+    assert drafter._decode_ctx == 2275 and not drafter._skip_inputs
+
+
+@needs_host_chain
+@torch.inference_mode()
 def test_a_request_another_round_ran_after_verifies_the_full_window(tmp_path) -> None:
     """The host mirror holds the last round's ``verify_num`` alone: a request
     whose tree an earlier round drafted (another request's prefill ran the
