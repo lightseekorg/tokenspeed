@@ -61,7 +61,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     DevicePolicy,
 )
-from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
+    WTable,
+    parse_w_table,
+)
 
 register_cuda_ci(
     est_time=30,
@@ -174,6 +177,7 @@ def _policy(
     exec_mode: int = 0,
     config: str = "/nonexistent",
     table: ChainWidthTable = (),
+    w_table: WTable | None = None,
 ) -> DevicePolicy:
     return DevicePolicy(
         cost_data,
@@ -187,6 +191,7 @@ def _policy(
         file_group=None,
         chain_width_table=table,
         device=_DEVICE,
+        w_table=w_table,
     )
 
 
@@ -587,21 +592,25 @@ def test_triton_policy_kernels_do_not_recompile_across_rounds(tmp_path) -> None:
     reason="the verify cap bounds the verify floor in the Triton policy build (AMD)",
 )
 def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
-    """A batch size's verify cap bounds its rounds' verify floor, so a
-    capped round sizes its work deltas for the width it verifies; an
-    uncapped batch size keeps its floor. Device-chained rounds (CUDA) ignore
-    the cap (test_device_chained_rounds_ignore_the_verify_cap)."""
+    """A batch size's verify cap (its width table row's widest entry) bounds
+    its rounds' verify floor, so a capped round sizes its work deltas for the width it
+    verifies; an uncapped batch size keeps its floor. Device-chained rounds
+    (CUDA) ignore the table (test_device_chained_rounds_ignore_the_w_table)."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
     )
-    with envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.override("2:4"):
-        policy = _policy(
-            load_cost_data(str(tmp_path / "cost")),
-            topk=s.topk,
-            depth=s.depth,
-            verify=s.verify,
-        )
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
+    policy = _policy(
+        load_cost_data(str(tmp_path / "cost")),
+        topk=s.topk,
+        depth=s.depth,
+        verify=s.verify,
+        w_table=table,
+    )
+    assert policy.verify_cap[:5] == [s.verify, s.verify, 4, 4, 4]
+    # A table constant per batch size needs no per-interval entries.
+    assert policy.w_table_intervals == 0
     device = _DeviceDrafter(policy, 8)
     rounds = iter(_rounds(8, 8, s.topk, s.depth, s.verify, s.max_count))
 
@@ -623,28 +632,97 @@ def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
     assert step(1).past_verify_num == s.verify
 
 
-def test_device_chained_rounds_ignore_the_verify_cap(tmp_path, caplog) -> None:
+def test_device_chained_rounds_ignore_the_w_table(tmp_path, caplog) -> None:
     """Device-chained tree rounds (CUDA) never publish their verify_num, so
-    they verify the full window: ``TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP``
-    leaves their caps, batch table and verify history alone and warns."""
+    they verify the full window: a verify width table leaves their caps,
+    batch table and verify history alone and warns."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
     )
     cost_data = load_cost_data(str(tmp_path / "cost"))
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
     with (
-        envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.override("2:4"),
         patch.object(
             device_policy, "eagle_harness_device_chain_available", lambda: True
         ),
         caplog.at_level("WARNING"),
     ):
-        policy = _policy(cost_data, topk=s.topk, depth=s.depth, verify=s.verify)
+        policy = _policy(
+            cost_data, topk=s.topk, depth=s.depth, verify=s.verify, w_table=table
+        )
     assert not policy.publishes_verify_num
     assert policy.verify_cap == [s.verify] * (policy.max_bs + 1)
     assert (policy._hist == s.verify).all()
     assert (policy._tables.batch_table[:, device_policy._TABLE_WIDTH_COL] == 0).all()
-    assert "TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP=2:4 is ignored" in caplog.text
+    assert policy.w_table_intervals == 0
+    assert "the verify width table is ignored" in caplog.text
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="only a published verify_num (the Triton policy build, AMD) is capped",
+)
+def test_w_table_caps_per_context_interval(tmp_path) -> None:
+    """A table that varies with context keeps each batch size's widest entry
+    as its cap (its verify floor) and the per-interval entries: a round's
+    verify cap narrows to its (batch size, interval) entry, which bounds its
+    verify_num and the width its batch's history books."""
+    s = _HIGH
+    # Cost intervals of 512 tokens (3): middles 512, 1280, 1792.
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4, 8], "4": [8]}}')
+    policy = _policy(
+        load_cost_data(str(tmp_path / "cost")),
+        topk=s.topk,
+        depth=s.depth,
+        verify=s.verify,
+        w_table=table,
+    )
+    assert policy.verify_cap[:5] == [s.verify, s.verify, 8, 8, 8]
+    assert policy.w_table_intervals == 3
+    entries = policy._w_table.tolist()
+    assert entries[1] == [s.verify] * 3
+    assert entries[2] == entries[3] == [4, 8, 8]
+    assert entries[4] == [8] * 3
+
+    dp = device_policy
+    state = torch.zeros_like(policy._state)
+
+    def narrowed(bs: int, interval: int, cap: int) -> int:
+        state[dp._BATCH_SIZE] = bs
+        state[dp._INTERVAL] = interval
+        state[dp._VERIFY_CAP] = cap
+        policy._narrow_verify_cap(state)
+        return int(state[dp._VERIFY_CAP].item())
+
+    assert narrowed(2, 0, 8) == 4
+    assert narrowed(2, 1, 8) == 8
+    assert narrowed(2, 9, 8) == 8  # past the cost data: its last interval
+    assert narrowed(4, 0, 8) == 8
+    assert narrowed(1, 0, 0) == s.verify  # an uncapped batch size
+    assert narrowed(0, 0, 5) == 5  # no live request: untouched
+
+    device = _DeviceDrafter(policy, 8)
+    rounds = iter(_rounds(8, 8, s.topk, s.depth, s.verify, s.max_count))
+
+    def step(bs: int, cache_len: int) -> _Outcome:
+        _, deltas, _, scores = next(rounds)
+        top = torch.tensor([scores] * bs)
+        device.load(_Round(bs, cache_len * bs, False, torch.tensor(deltas), top))
+        device.step()
+        outcome = device.outcome()
+        _assert_round(policy, outcome)
+        assert int(policy._hist[bs - 1, -1]) == outcome.verify_num
+        return outcome
+
+    for _ in range(3):
+        short = step(2, 256)  # interval 0
+        assert short.past_verify_num <= 8 and short.verify_num <= 4
+        long = step(2, 1536)  # interval 2
+        assert long.verify_num <= 8
 
 
 @pytest.mark.parametrize("sampled", [False, True])

@@ -174,6 +174,76 @@ run on the draft-tree path and share its requirements, with these limits:
   cut that can never be accepted. Static `EAGLE4` drafts do not take it. The sampled-tree kernels
   have CUDA and Triton builds.
 
+### Verify width table (Verify CAP matrix)
+
+On ROCm a tree round verifies its requests at the narrowest captured verify
+width holding the round's `verify_num` nodes: 8, 16, 32, ... below the full
+window (a batch's start at 4), then the full window.
+A narrower verify runs faster but accepts fewer tokens, and which width wins
+depends on the target, the draft, the GPU, the batch size and the context.
+EAGLE-Harness caps each round's verify width with a verify width table (the
+Verify CAP matrix): caps per (live batch size, mean cached length bucket),
+`{"step": 1024, "caps": {"BS": [W_0, W_1, ...]}}`. A batch reads the row of
+the largest `BS` not above it (no cap below the first row) and the entry of
+its mean cached length `// step` (the last one for longer contexts). The
+table is built offline; there is no online tuning.
+
+Build it before serving, once per (target, draft, GPU, draft shape), into the
+run directory that serving reads (`--speculative-data-path RUN`):
+
+1. Measure the cost data (the verify and draft costs per batch size, width
+   and context), as above:
+
+   ```bash
+   python -m tokenspeed.runtime.execution.drafter.eagle_harness.measure_run \
+       --model TARGET --draft-model DRAFT --run-dir RUN --tp-size 1 \
+       --attention-backend mha --kv-cache-dtype auto \
+       --compute-intensity high_intensity --topk 4 --num-steps 12 \
+       --num-draft-tokens 16 --max-bs 256 --context-stop 16384 \
+       --mamba-ssm-dtype float32
+   ```
+
+2. Calibrate the acceptance: serve on `RUN` without a table
+   (`TOKENSPEED_EAGLE_HARNESS_W_TABLE=` empty: every round verifies its full
+   width) with the acceptance curves logged, and run a representative
+   benchmark at the concurrencies you serve; one log per run:
+
+   ```bash
+   TOKENSPEED_EAGLE_HARNESS_W_TABLE= TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 \
+   TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \
+       tokenspeed serve TARGET --speculative-algorithm EAGLE4 \
+       --speculative-draft-model-path DRAFT --speculative-exec-mode 0 \
+       --speculative-compute-intensity high_intensity \
+       --speculative-eagle-topk 4 --speculative-num-steps 12 \
+       --speculative-num-draft-tokens 16 --speculative-data-path RUN \
+       ... > acc_c64.log 2>&1
+   ```
+
+3. Build the table into `RUN/w_table.json`. It scores each width by the
+   accepted tokens per round millisecond (the logged acceptance curves and
+   round times, with measure_run's costs for widths and contexts the logs
+   miss) and prints the table:
+
+   ```bash
+   python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
+       build --run-dir RUN --accept-log acc_*.log
+   ```
+
+Serving then reads, the first that applies:
+
+- `TOKENSPEED_EAGLE_HARNESS_W_TABLE`, when set: inline JSON or a JSON file's
+  path (empty: no table);
+- `RUN/w_table.json`;
+- the table shipped for the (target, verify window, GPU) in
+  `eagle_harness/verify_caps.py` (`MEASURED_W_TABLES`; Qwen3.8-27B +
+  EAGLE-4 on MI355X: `{"step": 1024, "caps": {"24": [8]}}`);
+- none: tree rounds verify their full width, and the server warns that the
+  run directory has no table.
+
+The server logs the table it runs (`EAGLE-Harness verify width table`).
+Chains, and platforms whose rounds chain on the device (CUDA), always verify
+the full window.
+
 ## Draft-prob rejection sampling
 
 By default the chain drafters (`EAGLE3`, `MTP`) propose the argmax of their

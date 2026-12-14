@@ -98,6 +98,12 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
     RoundStats,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
+    RUN_DIR_W_TABLE,
+    VerifyCaps,
+    gpu_arch,
+    resolve_verify_caps,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
@@ -285,6 +291,8 @@ class EagleHarness(Eagle4):
         logits_processor.draft_top_k = topk
         # Children come from draft_topk; the head's argmax would go unread.
         logits_processor.do_argmax = False
+        # The device policy's verify caps (None: no device policy).
+        self._verify_caps: VerifyCaps | None = None
         self.policy = self._make_policy(config.num_nodes, topk, depth)
         if (
             envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get()
@@ -505,6 +513,29 @@ class EagleHarness(Eagle4):
                 harness.max_requests,
                 cost_dir,
             )
+        key = (harness.target, verify_num, gpu_arch(self.device), harness.data_path)
+        caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
+        self._verify_caps = caps
+        if caps.w_table is not None:
+            logger.info(
+                "EAGLE-Harness verify width table (%s): step %d: %s",
+                caps.source,
+                caps.w_table.step,
+                caps.w_table.summary(),
+            )
+        elif (
+            caps.source == "none"
+            and harness.compute_intensity != "chain_intensity"
+            and not eagle_harness_device_chain_available()
+        ):
+            logger.warning(
+                "EAGLE-Harness: no verify width table for this target (%s/%s "
+                "missing): tree rounds verify their full width. Build one with "
+                "python -m tokenspeed.runtime.execution.drafter.eagle_harness."
+                "offline_w build (docs/configuration/speculative-decoding.md).",
+                harness.data_path,
+                RUN_DIR_W_TABLE,
+            )
         return DevicePolicy(
             cost_data,
             verify_num=verify_num,
@@ -517,6 +548,7 @@ class EagleHarness(Eagle4):
             chain_width_table=harness.chain_width_table,
             device=self.device,
             file_group=file_group,
+            w_table=caps.w_table,
         )
 
     def _allocate(
