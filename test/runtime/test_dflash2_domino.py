@@ -741,6 +741,7 @@ def _block_drafter(device: torch.device) -> DFlash2Domino:
     num_slots, request_slots = 4, 3
     window = _CORRECTOR["context_window"]
     drafter = DFlash2Domino.__new__(DFlash2Domino)
+    drafter._adaptive_enabled = False
     drafter._adaptive_verify = None
     drafter._fused_kv_enabled = False
     drafter.corrector = corrector

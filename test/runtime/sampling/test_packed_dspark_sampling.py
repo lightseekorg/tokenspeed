@@ -929,13 +929,19 @@ def test_flashinfer_packed_filtered_mixed_requests_and_graph_replay(
                 assert native_probs[b * WIDTH + j, result[0][b * WIDTH + j].long()] > 0
 
     if sampled:
-        # Exercise the real uncompressed native verifier with the same laws.
-        _, native_lengths = backend.verify(
-            LogitsProcessorOutput(next_token_logits=native_logits),
-            info,
-            candidates,
-            tree=None,
-        )
+        # Native verify checks extension availability only. Use the same generic
+        # filters as packed verify below the fused radix kernel's minimum width.
+        with monkeypatch.context() as native:
+            native.setattr(
+                "tokenspeed.runtime.sampling.backends.flashinfer._FUSED_TOPK_TOPP_AVAILABLE",
+                backend._fused_verify_renorm_supported(VOCAB),
+            )
+            _, native_lengths = backend.verify(
+                LogitsProcessorOutput(next_token_logits=native_logits),
+                info,
+                candidates,
+                tree=None,
+            )
         assert native_lengths.tolist() == [WIDTH, 1, 1, WIDTH]
 
     counts = [3, 1, 2, 4]

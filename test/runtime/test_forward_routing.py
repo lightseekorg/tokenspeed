@@ -336,6 +336,9 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         def finish_round(self, ctx, graph_bs) -> None:
             trace.append("finish_round")
 
+        def observe_round_outcomes(self, *args, **kwargs) -> None:
+            pass
+
         def complete_round(self) -> None:
             trace.append("complete_round")
             future_input_map[slot] = torch.tensor([11, 22, 33], dtype=torch.int32)
@@ -426,7 +429,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         extend_replay_lens_cpu=torch.zeros(4, dtype=torch.int32),
         extend_prompt_lens_cpu=torch.tensor([4, 0, 0, 0], dtype=torch.int32),
         extend_state_checkpoint_lens_cpu=torch.zeros(4, dtype=torch.int32),
-        fill_input_buffers=lambda **k: None,
+        fill_input_buffers=lambda forward_op, runtime_states, total_tokens: None,
         fresh_execution_slots=lambda: torch.empty(0, dtype=torch.int64),
         load_round_inputs=lambda *a, **k: None,
     )
