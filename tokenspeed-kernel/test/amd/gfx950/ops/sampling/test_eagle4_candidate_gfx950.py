@@ -119,7 +119,7 @@ def test_shard_topk_writes_strided_rows_and_compiles_once(device: str) -> None:
     assert not packed[:, :16].any() and not packed[:, 144:].any()
     with assert_no_triton_compile(
         gluon_impl.gluon_eagle4_shard_topk_local_gfx950,
-        gluon_impl.gluon_eagle4_shard_topk_merge_gfx950,
+        gluon_impl.gluon_eagle4_shard_topk_gfx950,
     ):
         for rows in (1, 3, 17, 32, 64):
             eagle4_shard_topk(scores[:rows], 128, 62080, packed[:rows, 16:144])

@@ -159,7 +159,7 @@ def gluon_eagle4_shard_topk_local_gfx950(
     )
 
 
-def _shard_topk_merge_metadata(grid, kernel, args):
+def _shard_topk_metadata(grid, kernel, args):
     """Report the pool reads plus the id writes."""
     rows = grid[0]
     return {
@@ -169,10 +169,10 @@ def _shard_topk_merge_metadata(grid, kernel, args):
 
 
 @gluon.jit(
-    launch_metadata=_shard_topk_merge_metadata,
+    launch_metadata=_shard_topk_metadata,
     do_not_specialize=["stride_g", "vocab_start"],
 )
-def gluon_eagle4_shard_topk_merge_gfx950(
+def gluon_eagle4_shard_topk_gfx950(
     pool_key,
     pool_col,
     global_ids,  # [M, K] int64
@@ -258,7 +258,7 @@ def launch_gluon_eagle4_shard_topk_gfx950(
         CHUNK=_SHARD_CHUNK,
         num_warps=_SHARD_CHUNK_WARPS,
     )
-    gluon_eagle4_shard_topk_merge_gfx950[(rows,)](
+    gluon_eagle4_shard_topk_gfx950[(rows,)](
         pool_key,
         pool_col,
         global_ids,

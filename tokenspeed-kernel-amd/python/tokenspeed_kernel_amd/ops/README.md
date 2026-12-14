@@ -3363,20 +3363,22 @@ CUDA kernels serve SM90 onward. Both solutions return the same results.
 
 #### Algorithm
 
-The shard top-k selects on the order-preserving 16-bit key of each BF16
-score, in two launches. The first splits each row into 4096-column ranges,
-one workgroup each, and reads its range into registers once. A binary search
-over the key range, one count reduction a step, finds the range's k-th largest
-key; one packed prefix sum ranks the keys above it and its ties, and the
-workgroup writes its k largest to a per-row pool: keys above the k-th largest
-by column, then its first ties by column, padded with -1; a last range of
-fewer than k columns writes them all by column. The row's k largest are among
-the ranges' k largest, and the row's k-th largest is at least each full
-range's, so the pool's keys above the row's k-th largest, and its ties, are
-each already in column order. One workgroup per row then runs the same select
-over the pool in registers and writes the ids. No pass rereads the scores, and
-no atomics are needed. The search replaces byte-wise `gl.histogram` passes,
-which cost several count reductions per element on gfx950.
+The shard top-k selects on the order-preserving 16-bit key of each BF16 score,
+in two launches. The first, `gluon_eagle4_shard_topk_local_gfx950`, splits
+each row into 4096-column ranges, one workgroup each, and reads its range into
+registers once. A binary search over the key range, one count reduction a
+step, finds the range's k-th largest key; one packed prefix sum ranks the keys
+above it and its ties, and the workgroup writes its k largest to a per-row
+pool: keys above the k-th largest by column, then its first ties by column,
+padded with -1; a last range of fewer than k columns writes them all by
+column. The row's k largest are among the ranges' k largest, and the row's
+k-th largest is at least each full range's, so the pool's keys above the row's
+k-th largest, and its ties, are each already in column order. The second,
+`gluon_eagle4_shard_topk_gfx950`, runs the same select over the pool in
+registers, one workgroup per row, and writes the ids. No pass rereads the
+scores, and no atomics are needed. The search replaces byte-wise
+`gl.histogram` passes, which cost several count reductions per element on
+gfx950.
 
 The tail runs one workgroup per row, with one element per gathered candidate.
 For `R > 1` it runs a two-byte select in registers with `gl.histogram` and
