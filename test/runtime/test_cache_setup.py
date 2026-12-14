@@ -541,6 +541,53 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
     draft_tokens: int,
     expected_workspace_bytes: int,
 ) -> None:
+    setup, attn_config = _qwen_replay_verify_setup(
+        monkeypatch, replay_enabled, replay_supported, topk, draft_tokens, "float32"
+    )
+    if (
+        topk > 1
+        and replay_enabled
+        and replay_supported
+        and gdn_tree_verify_needs_node_states(
+            draft_tokens, state_dtype=torch.float32, q_dtype=attn_config.dtype
+        )
+    ):
+        expected_workspace_bytes += 2 * draft_tokens * 8
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+    linear_attn = attn_config.component(LinearAttnConfig)
+    assert linear_attn is not None
+    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
+    assert linear_attn.draft_tree is (topk > 1)
+
+
+@pytest.mark.parametrize(
+    ("mamba_ssm_dtype", "expected_workspace_bytes"),
+    # With gfx950's bounds, a 4-node tree verifies step by step over an fp32
+    # state, adding one 8-byte state per node (208 + 2 * 4 * 8), and chunked
+    # over a bf16 state with bf16 q/k, adding none.
+    (("float32", 272), ("bfloat16", 208)),
+)
+def test_qwen_recipe_sizes_tree_node_states_by_ssm_dtype(
+    monkeypatch, mamba_ssm_dtype: str, expected_workspace_bytes: int
+) -> None:
+    import tokenspeed_kernel.ops.attention.gdn as gdn
+
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES", 6)
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16", 3)
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MAX_NODES", 32)
+    setup, _ = _qwen_replay_verify_setup(monkeypatch, True, True, 2, 4, mamba_ssm_dtype)
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+
+
+def _qwen_replay_verify_setup(
+    monkeypatch,
+    replay_enabled: bool,
+    replay_supported: bool,
+    topk: int,
+    draft_tokens: int,
+    mamba_ssm_dtype: str,
+):
+    """Qwen GDN cache setup of a tiny target and MTP draft for verify workspace sizing."""
     from math import ceil
 
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -589,7 +636,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         ),
         enable_replay_ssm=replay_enabled,
         enable_deferred_gdn_state=False,
-        mamba_ssm_dtype="float32",
+        mamba_ssm_dtype=mamba_ssm_dtype,
     )
 
     setup = prepare_cache_setup(
@@ -604,21 +651,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
-
-    if (
-        topk > 1
-        and replay_enabled
-        and replay_supported
-        and gdn_tree_verify_needs_node_states(
-            draft_tokens, state_dtype=torch.float32, q_dtype=attn_config.dtype
-        )
-    ):
-        expected_workspace_bytes += 2 * draft_tokens * 8
-    assert setup.fixed_workspace_bytes == expected_workspace_bytes
-    linear_attn = attn_config.component(LinearAttnConfig)
-    assert linear_attn is not None
-    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
-    assert linear_attn.draft_tree is (topk > 1)
+    return setup, attn_config
 
 
 @pytest.mark.parametrize("speculative,width", [(False, 1), (True, 1), (True, 3)])
