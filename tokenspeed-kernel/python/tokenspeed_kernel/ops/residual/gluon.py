@@ -905,10 +905,16 @@ def _hyperconnection_finalize_combine_norm_kernel(
 
 def _finalize_combine_norm_groups(rows: int, hc_count: int) -> int:
     """Branches per program. Every program finalizes its token's row, so few
-    programs per token cut that repeated work once the rows fill the GPU
-    (MI350X, H2048 / HC4, cold-cache graph replay: one branch per program up
-    to 192 rows, two from 256 to 1024 rows, four from 4096)."""
-    groups = 1 if rows < 256 else (2 if rows < 2048 else 4)
+    programs per token cut that repeated work once the rows fill the GPU.
+    One branch per program up to 255 rows, two from 256 to 2,047 rows, four
+    from 2,048 rows (MI350X, H2048 / HC4, cold-cache graph replay: measured
+    at 192, 256, 1,024 and 4,096 rows)."""
+    if rows < 256:
+        groups = 1
+    elif rows < 2048:
+        groups = 2
+    else:
+        groups = 4
     while hc_count % groups:
         groups //= 2
     return groups

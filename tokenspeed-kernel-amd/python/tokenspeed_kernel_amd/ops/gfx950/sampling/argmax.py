@@ -336,24 +336,33 @@ _ROW_BLOCK = 8192
 _NUM_WARPS = 4
 
 
-def _select_config(M: int, N: int) -> tuple[int, int, bool, int | None]:
-    """Return Gluon launch config for ``M x N`` logits.
+class _ArgmaxConfig(NamedTuple):
+    """Gluon launch config of an argmax.
 
-    Returns ``(block_size, num_warps, use_split_atomic, fixed_split_count)``:
-    the physical tile width, wave grouping, whether to use a split-atomic
-    path, and an optional fixed split count. When ``fixed_split_count`` is
+    ``block`` is the physical tile width and ``num_warps`` the wave grouping.
+    ``use_split`` selects a split-atomic path. When ``fixed_split_count`` is
     set, ``block`` is the power-of-two tile width for each derived chunk.
     """
+
+    block: int
+    num_warps: int
+    use_split: bool
+    fixed_split_count: int | None
+
+
+def _select_config(M: int, N: int) -> _ArgmaxConfig:
+    """Return Gluon launch config for ``M x N`` logits."""
     if M <= _FIXED_SPLIT_MAX_ROWS and N >= _FIXED_SPLIT_MIN_VOCAB:
         num_splits = _FIXED_SPLITS_ONE_ROW if M == 1 else _FIXED_SPLITS
         block = triton.next_power_of_2(triton.cdiv(N, num_splits))
-        return block, _NUM_WARPS, True, num_splits
+        return _ArgmaxConfig(block, _NUM_WARPS, True, num_splits)
     if M <= _NARROW_SPLIT_MAX_ROWS:
-        return _SPLIT_BLOCK, _NUM_WARPS, True, None
+        return _ArgmaxConfig(_SPLIT_BLOCK, _NUM_WARPS, True, None)
     wide = N >= _WIDE_VOCAB
     if M <= _SPLIT_MAX_ROWS or (wide and M <= _WIDE_SPLIT_MAX_ROWS):
-        return (_WIDE_SPLIT_BLOCK if wide else _SPLIT_BLOCK), _NUM_WARPS, True, None
-    return _ROW_BLOCK, _NUM_WARPS, False, None
+        block = _WIDE_SPLIT_BLOCK if wide else _SPLIT_BLOCK
+        return _ArgmaxConfig(block, _NUM_WARPS, True, None)
+    return _ArgmaxConfig(_ROW_BLOCK, _NUM_WARPS, False, None)
 
 
 def _split_count(M: int, N: int) -> int | None:
@@ -361,10 +370,10 @@ def _split_count(M: int, N: int) -> int | None:
 
     ``None`` means one program reduces each row and needs no scratch.
     """
-    block, _, use_split, fixed_split_count = _select_config(M, N)
-    if fixed_split_count is not None:
-        return fixed_split_count
-    return triton.cdiv(N, block) if use_split else None
+    config = _select_config(M, N)
+    if config.fixed_split_count is not None:
+        return config.fixed_split_count
+    return triton.cdiv(N, config.block) if config.use_split else None
 
 
 # The first row count of each :func:`_select_config` tier: one row, then the
@@ -416,30 +425,30 @@ def _argmax_launch(
         keyword arguments.
     """
     N = logits.shape[1]
-    block, num_warps, use_split, fixed_split_count = _select_config(rows, N)
+    config = _select_config(rows, N)
     load_elems = _load_elements_per_thread(logits.dtype)
     common = dict(
         stride_m=logits.stride(0),
         out_stride=out.stride(0),
         N=N,
         LOAD_ELEMS=load_elems,
-        num_warps=num_warps,
+        num_warps=config.num_warps,
     )
-    if fixed_split_count is not None:
+    if config.fixed_split_count is not None:
         return _ArgmaxLaunch(
             kernel=gluon_argmax_split_fixed_count_gfx950,
-            grid=(rows, fixed_split_count),
+            grid=(rows, config.fixed_split_count),
             args=(logits, *scratch, out),
             kwargs=dict(
                 **common,
-                CHUNK_SIZE=triton.cdiv(N, fixed_split_count),
-                BLOCK=block,
-                NUM_SPLITS=fixed_split_count,
-                REDUCE_BLOCK=fixed_split_count,
+                CHUNK_SIZE=triton.cdiv(N, config.fixed_split_count),
+                BLOCK=config.block,
+                NUM_SPLITS=config.fixed_split_count,
+                REDUCE_BLOCK=config.fixed_split_count,
             ),
         )
-    if use_split:
-        num_splits = triton.cdiv(N, block)
+    if config.use_split:
+        num_splits = triton.cdiv(N, config.block)
         return _ArgmaxLaunch(
             kernel=gluon_argmax_split_fixed_block_gfx950,
             grid=(rows, num_splits),
@@ -447,7 +456,7 @@ def _argmax_launch(
             kwargs=dict(
                 **common,
                 NUM_SPLITS=num_splits,
-                BLOCK=block,
+                BLOCK=config.block,
                 REDUCE_BLOCK=triton.next_power_of_2(num_splits),
             ),
         )
@@ -455,7 +464,7 @@ def _argmax_launch(
         kernel=gluon_argmax_gfx950,
         grid=(rows,),
         args=(logits, out),
-        kwargs=dict(**common, BLOCK=block),
+        kwargs=dict(**common, BLOCK=config.block),
     )
 
 
