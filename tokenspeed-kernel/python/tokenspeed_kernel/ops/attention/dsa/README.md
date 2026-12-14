@@ -470,7 +470,7 @@ policy.
 
 ## Fused decode top-k (`cute_dsl_dsa_decode_topk`)
 
-On SM100-SM103 the `cute_dsl` leaf runs a decode step's indexer tail in two
+On SM100-SM107 the `cute_dsl` leaf runs a decode step's indexer tail in two
 PDL-chained launches (`thirdparty/cute_dsl/k3_decode/dsa/indexer.py`) after the
 shared query quantization: a persistent tcgen05 scorer and a one-CTA-per-row
 select. It replaces the DeepGEMM leaf's block-table expansion, paged MQA logits,
@@ -571,7 +571,7 @@ over 16K tokens, and 27.8 against 31.8 us for 128 rows over 64K tokens.
 
 ## Fused decode front (`cute_dsl_dsa_decode_front`)
 
-On SM100-SM103 a Kimi-K3.1 TP8 decode round of the K3 decode chain runs, after
+On SM100-SM107 a Kimi-K3.1 TP8 decode round of the K3 decode chain runs, after
 its packed input projection, one cluster launch
 (`thirdparty/cute_dsl/k3_decode/dsa/front.py`) in place of three:
 `rmsnorm_fused_parallel` (q_a into `q_norm`, kv_a in place), the stacked
