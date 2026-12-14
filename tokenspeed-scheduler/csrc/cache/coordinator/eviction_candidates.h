@@ -95,6 +95,16 @@ public:
         return makeCandidate(group.Id(), groupRanking(group), entry.location, &entry.metadata);
     }
 
+    // Start each group's index traversal strictly after `epoch` (in O(log N)
+    // per group). Must be called on a fresh unaged traversal before Next().
+    void SeekAfterEpoch(std::uint64_t epoch) {
+        _assert(!next_cached_ && aging_.tree == nullptr, "SeekAfterEpoch requires a fresh unaged traversal");
+        for (GroupCursor& group : cursors_) {
+            _assert(!group.started && group.snapshots.empty(), "SeekAfterEpoch precedes candidate selection");
+            groups_[group.group_id].Index().SeekAfterEvictionEpoch(pool_, group.index_cursor, epoch);
+        }
+    }
+
     // Merge the caller's sorted request releases with the cache traversal.
     // Filters and selected-block membership are read for this call only.
     template <typename IsSelected>
@@ -271,6 +281,10 @@ public:
             }
             if (any_cached) {
                 const std::int32_t num_parents = pool.NumLcmBlocks();
+                // A full cache makes nearly every parent emptiable. Reserving
+                // the bound up front replaces a chain of ever larger copies
+                // with one allocation whose untouched pages are never faulted in.
+                unread_.reserve(static_cast<std::size_t>(num_parents));
                 // Ids 1..NumLcmBlocks, counted so INT32_MAX ends the loop.
                 for (std::int32_t i = 0; i < num_parents; ++i) {
                     const std::int32_t lcm_block_id = i + 1;
@@ -286,19 +300,24 @@ public:
                     }
                     const auto& parent_entry = entries_by_group[group_id][static_cast<std::size_t>(lcm_block_id)];
                     if (parent_entry.count == occupied) {
-                        heap_.push_back(Parent{.newest_access_epoch = parent_entry.newest_access_epoch,
-                                               .lcm_block_id = lcm_block_id,
-                                               .group_id = group_id});
+                        unread_.push_back(Parent{.newest_access_epoch = parent_entry.newest_access_epoch,
+                                                 .lcm_block_id = lcm_block_id,
+                                                 .group_id = group_id});
                     }
                 }
-                std::ranges::make_heap(heap_, EmptiesLater{children_});
+                std::ranges::make_heap(unread_, EmptiesLater{});
             }
         }
 
         // Lower bound on the earliest parent's newest epoch without reading
         // parent slots; nullopt once no parent remains.
         std::optional<std::uint64_t> PeekEarliestEpoch() const {
-            return heap_.empty() ? std::nullopt : std::optional<std::uint64_t>{heap_.front().newest_access_epoch};
+            if (read_.empty()) {
+                return unread_.empty() ? std::nullopt
+                                       : std::optional<std::uint64_t>{unread_.front().newest_access_epoch};
+            }
+            const std::uint64_t read_epoch = read_.front().newest_access_epoch();
+            return unread_.empty() ? read_epoch : std::min(read_epoch, unread_.front().newest_access_epoch);
         }
 
         // The earliest parent's children in candidate order; empty once no
@@ -309,8 +328,12 @@ public:
         // later than `max_epoch`; empty when none does, leaving later parents
         // unread.
         std::span<const Candidate> EarliestUpTo(std::uint64_t max_epoch) {
-            while (!heap_.empty() && !heap_.front().read && heap_.front().newest_access_epoch <= max_epoch) {
-                Parent parent = pop();
+            // At one epoch an unread parent goes first, so that it is read.
+            while (!unread_.empty() && unread_.front().newest_access_epoch <= max_epoch &&
+                   (read_.empty() || unread_.front().newest_access_epoch <= read_.front().newest_access_epoch())) {
+                std::ranges::pop_heap(unread_, EmptiesLater{});
+                const Parent parent = unread_.back();
+                unread_.pop_back();
                 const CacheGroup& group = groups_[parent.group_id];
                 std::vector<Candidate> children;
                 bool offered = true;
@@ -337,22 +360,22 @@ public:
                 Sort(children);
                 _assert(children.back().rank_epoch == parent.newest_access_epoch,
                         "a parent's newest child ranks at the parent's newest epoch");
-                parent.read = true;
-                parent.children = children_.size();
+                read_.push_back(ReadParent{.parent = parent, .children = children_.size()});
                 children_.push_back(std::move(children));
-                heap_.push_back(parent);
-                std::ranges::push_heap(heap_, EmptiesLater{children_});
+                std::ranges::push_heap(read_, ReadEmptiesLater{children_});
             }
-            if (heap_.empty() || !heap_.front().read || heap_.front().newest_access_epoch > max_epoch) {
+            // An unread parent left at or before the read top is past max_epoch, so the read top is too.
+            if (read_.empty() || read_.front().newest_access_epoch() > max_epoch) {
                 return {};
             }
-            return children_[heap_.front().children];
+            return children_[read_.front().children];
         }
 
         // Takes the parent Earliest returned out of the order.
         void PopEarliest() {
-            _assert(!heap_.empty() && heap_.front().read, "Earliest read the parent it pops");
-            pop();
+            _assert(!read_.empty(), "Earliest read the parent it pops");
+            std::ranges::pop_heap(read_, ReadEmptiesLater{children_});
+            read_.pop_back();
         }
 
         std::size_t ScannedCandidates() const { return scanned_candidates_; }
@@ -368,41 +391,43 @@ public:
         }
 
     private:
+        // 16 bytes: the unread heap holds about every parent of a full
+        // cache, so its size bounds the cost of building it.
         struct Parent {
             std::uint64_t newest_access_epoch;
             std::int32_t lcm_block_id;
             std::uint32_t group_id;
-            // Its children in candidate order, once read (children_).
-            std::size_t children{0};
-            bool read{false};
         };
-        // The heap's order, earliest on top: by newest epoch, then, among
-        // parents at one epoch, an unread one first so that it is read, then
-        // by newest child.
+        static_assert(sizeof(Parent) == 16);
+        // A parent read, with its children in candidate order (children_).
+        struct ReadParent {
+            Parent parent;
+            std::size_t children;
+            std::uint64_t newest_access_epoch() const { return parent.newest_access_epoch; }
+        };
+        // Both heaps keep the earliest parent on top, by newest epoch; read
+        // parents at one epoch go by newest child. Across the heaps an unread
+        // parent goes before a read one at the same epoch, so that it is read.
         struct EmptiesLater {
-            const std::vector<std::vector<Candidate>>& children;
             bool operator()(const Parent& lhs, const Parent& rhs) const {
-                if (lhs.newest_access_epoch != rhs.newest_access_epoch) {
-                    return lhs.newest_access_epoch > rhs.newest_access_epoch;
-                }
-                if (lhs.read != rhs.read) {
-                    return lhs.read;
-                }
-                return lhs.read && Before(children[rhs.children].back(), children[lhs.children].back());
+                return lhs.newest_access_epoch > rhs.newest_access_epoch;
             }
         };
-
-        Parent pop() {
-            std::ranges::pop_heap(heap_, EmptiesLater{children_});
-            const Parent parent = heap_.back();
-            heap_.pop_back();
-            return parent;
-        }
+        struct ReadEmptiesLater {
+            const std::vector<std::vector<Candidate>>& children;
+            bool operator()(const ReadParent& lhs, const ReadParent& rhs) const {
+                if (lhs.newest_access_epoch() != rhs.newest_access_epoch()) {
+                    return lhs.newest_access_epoch() > rhs.newest_access_epoch();
+                }
+                return Before(children[rhs.children].back(), children[lhs.children].back());
+            }
+        };
 
         const std::vector<CacheGroup>& groups_;
         const BlockPool& pool_;
         const LocationSet& protected_locations_;
-        std::vector<Parent> heap_;
+        std::vector<Parent> unread_;
+        std::vector<ReadParent> read_;
         std::vector<std::vector<Candidate>> children_;
         std::vector<bool> scanned_groups_;
         std::size_t scanned_candidates_{0};

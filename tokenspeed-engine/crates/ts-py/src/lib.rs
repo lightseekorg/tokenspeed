@@ -75,6 +75,32 @@ create_exception!(
     "The client cancelled this stream; engine resource retirement may still be in progress."
 );
 
+create_exception!(
+    tokenspeed_engine._native,
+    ControlQueueTimeout,
+    EngineError,
+    "The control operation expired before dispatch; the client remains usable."
+);
+
+create_exception!(
+    tokenspeed_engine._native,
+    ControlTimeout,
+    EngineError,
+    "A dispatched control operation expired; the client is closed and requires recovery."
+);
+
+fn control_error(error: ts_client::Error) -> PyErr {
+    match error {
+        ts_client::Error::ControlQueueTimeout { .. } => {
+            ControlQueueTimeout::new_err(error.to_string())
+        }
+        ts_client::Error::Unavailable(StreamError::ControlTimeout { .. }) => {
+            ControlTimeout::new_err(error.to_string())
+        }
+        _ => engine_error(error),
+    }
+}
+
 fn engine_error(error: impl std::fmt::Display) -> PyErr {
     EngineError::new_err(error.to_string())
 }
@@ -141,7 +167,7 @@ impl FrontendListener {
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "unknown routing {other:?}"
-                )))
+                )));
             }
         };
         let config = ClientConfig {
@@ -396,7 +422,25 @@ impl Frontend {
     /// Run a control operation, given as its wire frames (`zmq_wire`'s
     /// control encoding, without the type frame), on every engine; resolves
     /// to each engine's reply frames, in arrival order.
-    fn control<'py>(&self, py: Python<'py>, frames: Vec<Vec<u8>>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (frames, *, timeout_s=None))]
+    fn control<'py>(
+        &self,
+        py: Python<'py>,
+        frames: Vec<Vec<u8>>,
+        timeout_s: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let timeout = timeout_s
+            .map(|seconds| {
+                Duration::try_from_secs_f64(seconds)
+                    .ok()
+                    .filter(|value| !value.is_zero())
+                    .ok_or_else(|| {
+                        pyo3::exceptions::PyValueError::new_err(
+                            "control timeout must be finite and positive",
+                        )
+                    })
+            })
+            .transpose()?;
         let request = match EngineRequest::from_frames(&request_frames(
             ts_wire::frames::REQ_TYPE_CONTROL,
             frames,
@@ -408,7 +452,11 @@ impl Frontend {
         };
         let client = self.client.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let replies = client.control(request).await.map_err(engine_error)?;
+            let replies = match timeout {
+                Some(timeout) => client.control_with_timeout(request, timeout).await,
+                None => client.control(request).await,
+            }
+            .map_err(control_error)?;
             Ok(replies
                 .into_iter()
                 .map(|reply| {
@@ -583,6 +631,11 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PendingFrontend>()?;
     module.add_class::<Frontend>()?;
     module.add("EngineError", module.py().get_type::<EngineError>())?;
+    module.add(
+        "ControlQueueTimeout",
+        module.py().get_type::<ControlQueueTimeout>(),
+    )?;
+    module.add("ControlTimeout", module.py().get_type::<ControlTimeout>())?;
     module.add(
         "RequestCancelled",
         module.py().get_type::<RequestCancelled>(),

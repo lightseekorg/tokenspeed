@@ -115,6 +115,7 @@ def test_attention_core_matches_regular_kernels(rows, world, glb_w):
         None,
         positions,
         cos_sin,
+        None,
     )
     dims = Dims(hidden=5120, inter=2304 // world, world=world)
     plan = layer.ffn_plan(dims, rows, 1, False, True, (128, glb_w), False).only(
@@ -164,6 +165,6 @@ def test_attention_core_matches_regular_kernels(rows, world, glb_w):
         [words(scratch, plan, "xo", heads * 256, row=r) for r in range(rows)]
     )
     got = xo.contiguous().view(torch.bfloat16).view(rows, heads, 512)
-    # The tiles' states merge in another order than the regular splits past
-    # one tile a split.
-    torch.testing.assert_close(got.float(), want.float(), rtol=0.008, atol=0.004)
+    # The tiles' states merge in another order than the regular splits, and
+    # the regular splits' partials are BF16.
+    torch.testing.assert_close(got.float(), want.float(), rtol=0.008, atol=0.008)

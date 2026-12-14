@@ -1334,6 +1334,38 @@ class K3IrisState:
             attention_gather=attention_gather,
         )
 
+    def moe_row_sharded_inputs_and_shared(
+        self,
+        hidden_states: torch.Tensor,
+        packed_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        outputs: tuple[torch.Tensor, torch.Tensor],
+        *,
+        beta: float,
+        linear_beta: float | None,
+        route,
+        attention_gather,
+    ):
+        """Route owned rows; defer the shared expert, which waits for ``attention_gather``.
+
+        See ``IrisAllReduceShardedState.moe_row_sharded_inputs_and_shared``;
+        ``outputs`` are the borrowed ``(routed, shared)`` producer inputs.
+        ``None``, launching nothing, when the sharded state is absent or
+        declines.
+        """
+        if self.sharded is None or not self.all_reduce.owns_outputs(outputs):
+            return None
+        return self.sharded.moe_row_sharded_inputs_and_shared(
+            hidden_states,
+            packed_weight,
+            down_weight,
+            *outputs,
+            beta=beta,
+            linear_beta=linear_beta,
+            route=route,
+            attention_gather=attention_gather,
+        )
+
     def join_gather(self, pending) -> torch.Tensor:
         """Order the calling stream after ``attention_mix``'s deferred gather."""
         return self.sharded.join_gather(pending)

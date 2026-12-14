@@ -24,8 +24,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.projection import (
     deepest_stages,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.splitk import CTA_K
-
-from .warp_splitk import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.warp_splitk import (
     _CTA_RESERVED_SMEM,
     _SM_SMEM_BYTES,
     PreparedWarpSplitK,

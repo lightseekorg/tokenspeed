@@ -579,7 +579,7 @@ def test_standard_decode_replay_workspace_matches_recipe(draft_tokens):
     )
     assert planned_bytes == allocated_bytes
     _prepare_fixed_workspaces(
-        server_args=recipe.server_args,
+        verify_width=harness.width,
         config=harness.config,
         backend=harness.backend,
         draft_backend=None,
@@ -604,7 +604,6 @@ def test_replay_planning_matches_allocation_and_rejects_drift():
         harness.backend.max_bs, T
     )
     assert planned_bytes == allocated_bytes
-    server_args = SimpleNamespace(speculative_num_draft_tokens=T)
     config = SimpleNamespace(max_bs=8, max_resident_requests=8, qcp_size=1, kvp_size=1)
     backend = HybridLinearAttnBackend(
         AttentionBackend(harness.config, harness.config.components[0]),
@@ -613,7 +612,7 @@ def test_replay_planning_matches_allocation_and_rejects_drift():
     )
 
     _prepare_fixed_workspaces(
-        server_args=server_args,
+        verify_width=T,
         config=config,
         backend=backend,
         draft_backend=None,
@@ -628,7 +627,7 @@ def test_replay_planning_matches_allocation_and_rejects_drift():
         match="planned fixed workspace does not match allocated tensors",
     ):
         _prepare_fixed_workspaces(
-            server_args=server_args,
+            verify_width=T,
             config=config,
             backend=backend,
             draft_backend=None,
@@ -1173,7 +1172,7 @@ def test_decode_records_commit_after_acceptance(draft_tokens, captured):
     )
     planned_bytes = recipe.workspace_bytes()
     _prepare_fixed_workspaces(
-        server_args=recipe.server_args,
+        verify_width=actual.width,
         config=actual.config,
         backend=actual.backend,
         draft_backend=None,

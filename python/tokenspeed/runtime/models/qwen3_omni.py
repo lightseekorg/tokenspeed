@@ -39,7 +39,7 @@ from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.models.qwen3_audio import Qwen3AudioEncoder
-from tokenspeed.runtime.models.qwen3_moe import Qwen3MoeForCausalLM, Qwen3MoeModel
+from tokenspeed.runtime.models.qwen3_moe import Qwen3MoeForCausalLM
 from tokenspeed.runtime.models.qwen3_vision import Qwen3VLMoeVisionModel
 from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
@@ -109,49 +109,8 @@ def _shared_vision_config(vision_config) -> Qwen3VLVisionConfig:
     return Qwen3VLVisionConfig(**values)
 
 
-class Qwen3OmniMoeTextModel(Qwen3MoeModel):
-    """Qwen3 MoE decoder with Omni visual deepstack injection."""
-
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        ctx: ForwardContext,
-        input_embeds: torch.Tensor | None = None,
-        input_deepstack_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, None]:
-        hidden_states = (
-            self.embed_tokens(input_ids) if input_embeds is None else input_embeds
-        )
-        residual = None
-        hidden_size = self.config.hidden_size
-        num_deepstack = (
-            input_deepstack_embeds.shape[-1] // hidden_size
-            if input_deepstack_embeds is not None
-            else 0
-        )
-
-        for layer_idx, layer in enumerate(self.layers):
-            hidden_states, residual = layer(positions, hidden_states, ctx, residual)
-            if layer_idx < num_deepstack and input_deepstack_embeds.numel() > 0:
-                start = layer_idx * hidden_size
-                # Add to the residual: under all-reduce fusion hidden_states is
-                # this rank's partial sum, which the next layer reduces.
-                residual = (
-                    residual + input_deepstack_embeds[:, start : start + hidden_size]
-                )
-
-        if not ctx.forward_mode.is_idle():
-            hidden_states, _ = layer.comm_manager.final_norm(
-                hidden_states, residual, ctx, self.norm
-            )
-        return hidden_states, None
-
-
 class Qwen3OmniMoeForConditionalGeneration(Qwen3MoeForCausalLM):
     """Qwen3-Omni thinker for text-only generation."""
-
-    model_cls = Qwen3OmniMoeTextModel
 
     def __init__(
         self,
