@@ -921,20 +921,17 @@ def ascend_triton_zero_page_groups(backing, groups):
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     priority=Priority.PORTABLE,
 )
-def triton_zero_page_groups(backing, groups):
+def triton_zero_page_groups(
+    backing: torch.Tensor, groups: Sequence[tuple[np.ndarray, torch.Tensor, int]]
+) -> None:
     """``ascend_triton_zero_page_groups`` on a GPU: one launch, a grid of a few
     programs per SM."""
     _launch_zero_page_groups(
         backing,
         groups,
         tile=1024,
-        programs=8 * _sm_count(backing.device.index or 0),
+        programs=8 * current_platform().sm_count,
     )
-
-
-@functools.lru_cache(maxsize=16)
-def _sm_count(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 def _launch_zero_page_groups(

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -453,9 +454,10 @@ class TestCacheContractMetadataTest:
         )
         live = backend.forward_metadata
         assert live.conv_prefill_metadata is None
-        replayed = SimpleNamespace(conv_prefill_metadata="captured")
+        replayed = replace(live)
         backend.forward_metadata = replayed
         assert backend._eager_prefill_metadata() is replayed
+        assert replayed.conv_prefill_metadata is None
         assert live.conv_prefill_metadata is None
 
         backend.forward_metadata = live

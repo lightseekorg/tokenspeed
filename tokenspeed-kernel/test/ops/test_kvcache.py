@@ -459,8 +459,7 @@ def test_zero_page_groups_clears_every_group_in_one_launch_without_recompiling(
     import numpy as np
     from tokenspeed_kernel.ops.kvcache import zero_page_groups
 
-    # Groups with different page strides and field counts, one field spanning
-    # several byte tiles; other pages, fields and gaps keep their bytes.
+    # Mixed page strides and field counts, one field spanning several tiles.
     layouts = [
         [(2500, 42_000, 193), (5000, 42_000, 17_287)],
         [(180_000, 36_000, 49)],

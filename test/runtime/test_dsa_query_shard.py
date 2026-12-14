@@ -1262,10 +1262,12 @@ def test_construction_refuses_mxfp4_under_query_context_parallelism():
 )
 def test_a_dsa_delegate_publishes_lengths_without_prefix_loops(monkeypatch):
     """The DSA leaf's delegate entry publishes the extend lengths and page
-    table, the prefix-chunk loops as not planned; the full entry plans them."""
+    table, the prefix-chunk loops as not planned, which the dense
+    chunked-prefix path refuses; the full entry plans them."""
     from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (
         TRTLLMMLABackend,
     )
+    from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3AttentionMLA
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     # The prefix-chunk capacity a server sets (chunked prefill size x multiplier).
@@ -1311,19 +1313,10 @@ def test_a_dsa_delegate_publishes_lengths_without_prefix_loops(monkeypatch):
     assert metadata.cum_extend_seq_lens.tolist() == [0, 3, 8]
     assert torch.equal(metadata.page_table, page_table)
 
-
-def test_the_dense_chunked_prefix_path_refuses_unplanned_loops():
-    """A delegate that planned no prefix loops (a DSA leaf's) cannot serve the
-    dense chunked-prefix path: it fails loud rather than drop the prefix."""
-    from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3AttentionMLA
-
+    # A real attention module needs weights; its core reads only the backend.
     attention = object.__new__(DeepseekV3AttentionMLA)
     torch.nn.Module.__init__(attention)
-    ctx = SimpleNamespace(
-        attn_backend=SimpleNamespace(
-            chunked_prefill_metadata=SimpleNamespace(chunk_kv_indices_list=None)
-        )
-    )
-    rows = torch.zeros((4, 2, KV_DIM), dtype=torch.bfloat16)
+    rows = torch.zeros((8, 2, KV_DIM), dtype=torch.bfloat16, device="cuda")
+    ctx = SimpleNamespace(attn_backend=delegate)
     with pytest.raises(RuntimeError, match="planned no prefix-chunk loops"):
         attention.forward_normal_chunked_kv_core(rows, rows, rows, ctx, rows)
