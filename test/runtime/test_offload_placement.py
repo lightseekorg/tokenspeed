@@ -734,7 +734,7 @@ def _check_offload_cudagraph_replay_across_sleep_wake(
         finally:
             if pause_graph_pool:
                 saver.resume(tag="cuda_graph")
-            arena.restore_host_storage()
+            restored_host = arena.restore_host_storage()
             saver.resume(tag="kv_cache")
 
         assert [t.data_ptr() for t in device_tensors] == device_addresses
@@ -742,7 +742,7 @@ def _check_offload_cudagraph_replay_across_sleep_wake(
         for buf in state.device_buffers:
             if buf.numel() > 0:
                 buf.fill_(7)
-        arena.clear()
+        arena.clear(freshly_restored_host_regions=restored_host)
         torch.cuda.synchronize()
         assert host.is_pinned()
         assert host.eq(0).all()

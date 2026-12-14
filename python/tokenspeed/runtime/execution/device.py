@@ -155,6 +155,7 @@ import json
 import os
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -1086,7 +1087,7 @@ class DeviceHandle:
         self.synchronize()
         return self._rebuild_peer_geometry(weight_version)
 
-    def before_kv_resume(self) -> None:
+    def before_kv_resume(self) -> set[str]:
         """Validate weight state and restore released Host KV before GPU remap."""
         if self._weight_memory is not None:
             self._weight_memory.before_kv_resume()
@@ -1094,7 +1095,8 @@ class DeviceHandle:
         arena = getattr(pool, "arena", None) if pool is not None else None
         restore_host = getattr(arena, "restore_host_storage", None)
         if restore_host is not None:
-            restore_host()
+            return set(restore_host() or ())
+        return set()
 
     def rollback_kv_resume_host(self) -> None:
         """Release Host KV restored in before_kv_resume if GPU remap fails."""
@@ -1155,17 +1157,33 @@ class DeviceHandle:
         else:
             self._weight_memory.resume(operation)
 
-    def _restore_kv_contents(self) -> None:
-        self._executor.token_to_kv_pool.clear_kv_buffers()
+    def _restore_kv_contents(
+        self,
+        *,
+        freshly_restored_host_regions: AbstractSet[str] = frozenset(),
+    ) -> None:
+        if freshly_restored_host_regions:
+            self._executor.token_to_kv_pool.clear_kv_buffers(
+                freshly_restored_host_regions=freshly_restored_host_regions
+            )
+        else:
+            self._executor.token_to_kv_pool.clear_kv_buffers()
 
-    def finish_kv_resume(self, *, synchronize_before_registration: bool) -> None:
+    def finish_kv_resume(
+        self,
+        *,
+        synchronize_before_registration: bool,
+        freshly_restored_host_regions: AbstractSet[str] = frozenset(),
+    ) -> None:
         """Repair the KV arena after a memory-saver wake re-maps its storage.
 
         The target and draft share an arena. Restore its contents before
         registering the new physical pages with the PD transfer engine.
         """
         self.settle()
-        self._restore_kv_contents()
+        self._restore_kv_contents(
+            freshly_restored_host_regions=freshly_restored_host_regions
+        )
         if self._kv_transfer is not None:
             if synchronize_before_registration:
                 # NPU transfer registration can expose pages without ordering

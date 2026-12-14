@@ -1544,5 +1544,81 @@ TEST(IndependentPoolTest, SegmentedLocationIndexForEachParentSliceHonorsFirstPar
     EXPECT_EQ(visited, (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 303}, {41, 410}}));
 }
 
+TEST(IndependentPoolTest, PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecycle) {
+    BlockPool pool{/*num_lcm_blocks=*/4, {1}};
+    pool.RegisterL1MappedHostGroup(kHostGroup, /*usable_blocks=*/8);
+    {
+        PrefixCacheIndex index(kHostGroup);
+        const auto make_key = [](std::string_view name) {
+            return CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{name}, .page_offset = 0};
+        };
+        // The O(1) tracked count must always equal the exact owner walk.
+        const auto pinned = [&] {
+            EXPECT_EQ(index.NumTrackedPinnedEntries(pool), index.NumPinnedEntries(pool));
+            return index.NumTrackedPinnedEntries(pool);
+        };
+
+        EXPECT_EQ(pinned(), 0);
+
+        // Registering keeps the entry pinned until the caller's ref drops.
+        CacheBlockRef a = pool.AcquireBlock(kHostGroup);
+        ASSERT_TRUE(a);
+        index.Register(pool, a, make_key("a"), /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
+                       /*newly_cached=*/nullptr, /*session=*/nullptr);
+        EXPECT_EQ(pinned(), 1);
+
+        // Deduplicating an already-pinned entry does not double count.
+        CacheBlockRef a_dup = pool.AcquireBlock(kHostGroup);
+        ASSERT_TRUE(a_dup);
+        index.Register(pool, a_dup, make_key("a"), /*access_epoch=*/2, /*logical_block_index=*/0,
+                       CacheBoundaryKind::kChunk,
+                       /*newly_cached=*/nullptr, /*session=*/nullptr);
+        EXPECT_EQ(pinned(), 1);
+
+        a.reset();
+        EXPECT_EQ(pinned(), 1);
+        a_dup.reset();
+        EXPECT_EQ(pinned(), 0);
+
+        // Find() pins an unpinned entry and decrements once released.
+        {
+            CacheBlockRef found = index.Find(pool, make_key("a"));
+            ASSERT_TRUE(found);
+            EXPECT_EQ(pinned(), 1);
+            CacheBlockRef found2 = index.Find(pool, make_key("a"));
+            ASSERT_TRUE(found2);
+            EXPECT_EQ(pinned(), 1);
+        }
+        EXPECT_EQ(pinned(), 0);
+
+        // Relocate preserves pinned accounting across the block swap.
+        CacheBlockRef b = pool.AcquireBlock(kHostGroup);
+        ASSERT_TRUE(b);
+        const CacheBlockLocation old_loc = b->Location();
+        index.Register(pool, b, make_key("b"), /*access_epoch=*/3, /*logical_block_index=*/1, CacheBoundaryKind::kChunk,
+                       /*newly_cached=*/nullptr, /*session=*/nullptr);
+        EXPECT_EQ(pinned(), 1);
+        {
+            CacheBlockRef moved = pool.AcquireBlock(kHostGroup);
+            ASSERT_TRUE(moved);
+            index.Relocate(pool, old_loc, moved);
+            EXPECT_EQ(pinned(), 1);
+            b.reset();
+            EXPECT_EQ(pinned(), 1);
+        }
+        EXPECT_EQ(pinned(), 0);
+
+        // Invalidate while pinned cleanly decrements the counter without underflow on later release.
+        CacheBlockRef held = index.Find(pool, make_key("b"));
+        ASSERT_TRUE(held);
+        EXPECT_EQ(pinned(), 1);
+        EXPECT_TRUE(index.Invalidate(pool, make_key("b")));
+        EXPECT_EQ(index.NumTrackedPinnedEntries(pool), 0);
+        held.reset();
+        EXPECT_EQ(pinned(), 0);
+        index.Invalidate(pool);
+    }
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
