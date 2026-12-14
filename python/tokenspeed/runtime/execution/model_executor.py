@@ -910,6 +910,26 @@ class ModelExecutor:
                 f"per request on average, of up to {config.output_length:d}"
             )
 
+        # Before the draft tree binds: a drafter's verify graphs read whether
+        # the target's logits come in the DP sampling layout.
+        self.dp_sampling_runtime_config = setup_dp_sampling(
+            model=self.model_runner.model,
+            sampling_backend=self.sampling_backend,
+            requested=self.config.dp_sampling,
+            drafter_available=self.drafter is not None,
+            limits=DpSamplingRuntimeLimits(
+                runtime_vocab_size=self.config.vocab_size,
+                max_num_seqs=config.max_num_seqs,
+                data_parallel_size=config.data_parallel_size,
+                num_tokens_per_req=spec_num_tokens,
+                configured_min_bs=self.config.dp_sampling_min_bs,
+                device=self.device,
+            ),
+        )
+        self._last_dp_sampling_route_log: (
+            tuple[str, int, bool, int, int, bool, int] | None
+        ) = None
+
         self.tree_spec: TreeSpec | None = None
         if config.spec_draft_tree:
             # The tree state, verify inputs and the drafter's policy persist
@@ -939,24 +959,6 @@ class ModelExecutor:
         # loop included). Startup-time and class-attribute-driven, so every
         # DP rank resolves the same answer.
         graph_support = resolve_cuda_graph_support(attn_backend, draft_attn_backend)
-
-        self.dp_sampling_runtime_config = setup_dp_sampling(
-            model=self.model_runner.model,
-            sampling_backend=self.sampling_backend,
-            requested=self.config.dp_sampling,
-            drafter_available=self.drafter is not None,
-            limits=DpSamplingRuntimeLimits(
-                runtime_vocab_size=self.config.vocab_size,
-                max_num_seqs=config.max_num_seqs,
-                data_parallel_size=config.data_parallel_size,
-                num_tokens_per_req=spec_num_tokens,
-                configured_min_bs=self.config.dp_sampling_min_bs,
-                device=self.device,
-            ),
-        )
-        self._last_dp_sampling_route_log: (
-            tuple[str, int, bool, int, int, bool, int] | None
-        ) = None
 
         self._active_multimodal_context = None
         self._active_positions_override = None

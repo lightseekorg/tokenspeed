@@ -91,6 +91,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (  # noqa
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (  # noqa: E402
     RoundStats,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
+    VerifyCaps,
+    parse_w_table,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (  # noqa: E402
     CaptureHiddenMode,
     ForwardMode,
@@ -1197,6 +1201,8 @@ def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) 
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
     drafter = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE).drafter
+    # bind_tree probed the platform (_make_policy): probe the patched one.
+    del drafter._device_chain_available
     monkeypatch.setattr(
         drafter_module, "eagle_harness_device_chain_available", lambda: True
     )
@@ -1219,6 +1225,7 @@ def test_device_chain_probe_runs_once(tmp_path, monkeypatch) -> None:
         probes.append(None)
         return False
 
+    del drafter._device_chain_available  # bind_tree's probe
     monkeypatch.setattr(drafter_module, "eagle_harness_device_chain_available", probe)
     for _ in range(3):
         assert drafter.decode_graph_query_capacities(1) == (8, 16, NODES)
@@ -1420,6 +1427,43 @@ def test_requests_verify_the_full_window_where_widths_cannot_narrow(
     assert drafter.decode_graph_query_capacities(2) == tuple(
         2 * c for c in ((4,) if narrows else ()) + capacities
     )
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("source", ["run_dir", "env", "none"])
+def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
+    tmp_path, monkeypatch, caplog, source
+) -> None:
+    """Rounds that verify the full window (here attention DP) gain nothing
+    from a verify width table, whose caps would only shrink their trees:
+    a run directory's (or a shipped) table resolves to none and the missing
+    table goes unwarned, while an explicit
+    ``TOKENSPEED_EAGLE_HARNESS_W_TABLE`` still applies, with a warning."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    drafter = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE).drafter
+    drafter.draft_model_runner.mapping = Mapping(rank=0, world_size=2, attn_dp_size=2)
+    assert drafter._verify_full_only()
+    spec = '{"step": 1024, "caps": {"2": [4]}}'
+    table = parse_w_table(spec)
+    if source != "env":
+        caps = VerifyCaps(table if source == "run_dir" else None, source)
+        monkeypatch.setattr(drafter_module, "resolve_verify_caps", lambda *key: caps)
+    with (
+        envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(spec)
+        if source == "env"
+        else nullcontext()
+    ), caplog.at_level(logging.INFO):
+        caplog.clear()
+        policy = drafter._make_policy(NODES, _TREE.k, _TREE.steps)
+    if source == "env":
+        assert drafter._verify_caps == VerifyCaps(table, "env")
+        assert "TOKENSPEED_EAGLE_HARNESS_W_TABLE caps the trees" in caplog.text
+    else:
+        assert drafter._verify_caps == VerifyCaps(None, source)
+        assert policy.verify_cap == [NODES] * (policy.max_bs + 1)
+    assert "no verify width table for this target" not in caplog.text
 
 
 @torch.inference_mode()
@@ -1896,7 +1940,6 @@ def test_rank_0_logs_its_round_counts(tmp_path, caplog) -> None:
     assert stats.record(5, None, False) == (
         "EAGLE-Harness rounds 2: bs<=8 rule 1r/5q; bs<=512 prefill 1r/300q w3 1r/300q"
     )
-
 
 
 @needs_host_chain
