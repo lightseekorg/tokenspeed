@@ -964,8 +964,10 @@ def _muse_owned_packet_worker(rank, world_size, device):
 
     def one(item):
         rows, _, valid_rows, local, ids, weights, branch = item
-        reduced = state.reduce_scatter_owned_rows(branch, payload="bf16")
-        retained = state.all_gather_owned_rows(reduced, rows, True)
+        reduced = state.reduce_scatter_owned_rows(
+            branch, payload="bf16", exit_wait=True
+        )
+        retained = state.all_gather_owned_rows(reduced, rows, True, exit_wait=True)
         quantized = rmsnorm_mxfp4_quant(local, norm_weight, 1e-8, 1.0)
         # Pull peers may still read scratch when this rank starts packet packing.
         generic = state.all_reduce.acquire_outputs(((129, 8192),))[0]
@@ -977,6 +979,7 @@ def _muse_owned_packet_worker(rank, world_size, device):
             weights,
             rows,
             valid_rows,
+            exit_wait=True,
         )
         bf16_result = state.gather_owned_moe_inputs(
             local,
@@ -984,10 +987,11 @@ def _muse_owned_packet_worker(rank, world_size, device):
             weights,
             rows,
             valid_rows,
+            exit_wait=True,
         )
         generic_snapshot = generic_output.clone()
         # The next scatter overwrites packet staging before outputs are checked.
-        state.reduce_scatter_owned_rows(branch, payload="bf16")
+        state.reduce_scatter_owned_rows(branch, payload="bf16", exit_wait=True)
         return retained, packed_result, bf16_result, generic_snapshot
 
     for item in inputs:
@@ -1242,7 +1246,12 @@ def _row_copy_kernels(world_size):
         "ready_flags": "*i32",
         "heaps": heaps,
         "rows": "i32",
-    }, {**launch, "WIDTH": 8192, "PRODUCER_WRITES_THROUGH": False}
+    }, {
+        **launch,
+        "WIDTH": 8192,
+        "PRODUCER_WRITES_THROUGH": False,
+        "EXIT_BARRIER": True,
+    }
     yield iris_pull_allgather_moe_inputs, {
         "packet": "*u8",
         "data": "*u8",
@@ -1252,7 +1261,7 @@ def _row_copy_kernels(world_size):
         "ready_flags": "*i32",
         "heaps": heaps,
         "rows": "i32",
-    }, {**launch, "QUANTIZED": True}
+    }, {**launch, "QUANTIZED": True, "EXIT_BARRIER": True}
     for int8_block16 in (False, True):
         yield iris_a2a_transpose_qkvg, {
             "source": "*i8" if int8_block16 else "*bf16",
@@ -2375,6 +2384,7 @@ def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
         None,
         1,
         return_pre_fp32=False,
+        pre_bf16_out=None,
     )
     return out_stream, pre_bf16
 
@@ -2998,9 +3008,11 @@ def _muse_int8_block16_payload_worker(rank, world_size, device):
     def check(rows):
         for width in (8192, 4096):
             x = payload(rows, width)
-            got = state.reduce_scatter_owned_rows(x, payload="int8-block16").clone()
+            got = state.reduce_scatter_owned_rows(
+                x, payload="int8-block16", exit_wait=True
+            ).clone()
             want = state.reduce_scatter_owned_rows(
-                _int8_block16_round_trip(x), payload="bf16"
+                _int8_block16_round_trip(x), payload="bf16", exit_wait=True
             )
             assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (
                 "reduce-scatter",
@@ -3350,7 +3362,9 @@ def _muse_tp_route_scatter_worker(rank, world_size, device):
                 )
             ]
             raw()
-            owned = state.reduce_scatter_owned_routes(prefill, None, prefill_rows)
+            owned = state.reduce_scatter_owned_routes(
+                prefill, None, prefill_rows, exit_wait=True
+            )
             # The next call restages over the owned result's source.
             owned_copy = owned.clone()
             outputs.append(
@@ -3778,7 +3792,9 @@ def _muse_intermediate_exchange_worker(rank, world_size, device):
             )
             outputs.append((full, full_scales, summed))
             if layer == 1:
-                reduced = state.reduce_scatter_owned_routes(staged, None, rows).clone()
+                reduced = state.reduce_scatter_owned_routes(
+                    staged, None, rows, exit_wait=True
+                ).clone()
     for replay in range(3):
         expected = []
         for layer, (source, source_scales, columns) in enumerate(sources):
@@ -3849,14 +3865,18 @@ def _muse_owned_stream_tap_worker(rank, world_size, device):
         rows, stream, branch = item
         # A reduce-scatter result occupies pull scratch first, as attention
         # output does.
-        reduced = state.reduce_scatter_owned_rows(branch, payload="bf16")
-        retained = state.all_gather_owned_rows(reduced, rows, True)
+        reduced = state.reduce_scatter_owned_rows(
+            branch, payload="bf16", exit_wait=True
+        )
+        retained = state.all_gather_owned_rows(reduced, rows, True, exit_wait=True)
         if rank == rows % world_size:
             torch.cuda._sleep(20000)
         tap = state.all_gather_owned_stream_bf16(stream, rows)
         # Staging different data right away fails the check below if a peer
         # is still reading the gathered rows.
-        staged = state.all_gather_owned_rows((-stream).bfloat16(), rows, False)
+        staged = state.all_gather_owned_rows(
+            (-stream).bfloat16(), rows, False, exit_wait=True
+        )
         return retained, tap, staged
 
     inputs = [make_inputs(rows) for rows in (192, 193, 8191)]
@@ -3888,6 +3908,239 @@ def _muse_owned_stream_tap_worker(rank, world_size, device):
                 atol=0,
                 rtol=0,
             )
+    torch.cuda.synchronize()
+    dist.barrier()
+
+
+def _muse_owned_exit_free_layer_worker(rank, world_size, device):
+    """Owned decode layers without exit waits, with the boundary writing the
+    row gather's source (write-through), give the waiting, staging layers'
+    bits at 192, 224, 256 and 320 rows: eagerly, across graph replays that
+    change the rows between launches, with delayed ranks and poisoned
+    regions, and over 200 back-to-back replays that must finish."""
+    import time
+
+    from tokenspeed_kernel.ops.residual import (
+        post_norm_residual_pre_norm_bf16,
+        residual_gate_coefficients,
+    )
+
+    # 1024 rows of producer buffer: up to 512 rows may skip the exit waits.
+    state = _muse_state(rank, device, 1024, False)
+    all_rows = (192, 224, 256, 320)
+    if not state.can_use_owned_rows(all_rows[-1]):
+        return
+    for rows in all_rows:
+        assert state.can_skip_owned_exit_waits(rows), rows
+    assert not state.can_skip_owned_exit_waits(640)
+    nan = float("nan")
+    generator = torch.Generator(device=device).manual_seed(11)
+    post_weight = torch.randn(8192, device=device, generator=generator).bfloat16() * 0.1
+    pre_weight = torch.randn(8192, device=device, generator=generator).bfloat16()
+    alpha, beta = residual_gate_coefficients(
+        torch.randn(8192, device=device, generator=generator).bfloat16(), 0.3, 1e-3
+    )
+
+    def make_inputs(rows):
+        local_rows = rows // world_size
+        return {
+            "rows": rows,
+            "attention": torch.empty(2, rows, 8192, device=device).bfloat16(),
+            "stream": torch.empty(local_rows, 8192, device=device),
+            "ids": torch.empty(local_rows, 8, dtype=torch.int32, device=device),
+            "weights": torch.empty(local_rows, 8, device=device),
+            "expert_scale": torch.empty(4096, device=device).bfloat16(),
+        }
+
+    def update(item, step):
+        rows = item["rows"]
+        # Each rank's own partials and owned rows, fresh every step.
+        values = torch.Generator(device=device).manual_seed(
+            (rows * 131 + step) * world_size + rank
+        )
+        item["attention"].copy_(
+            torch.randn(item["attention"].shape, device=device, generator=values)
+        )
+        item["stream"].copy_(
+            torch.randn(item["stream"].shape, device=device, generator=values)
+        )
+        item["ids"].copy_(
+            torch.randint(0, 256, item["ids"].shape, device=device, generator=values)
+        )
+        item["weights"].copy_(
+            torch.rand(item["weights"].shape, device=device, generator=values)
+        )
+        item["expert_scale"].copy_(
+            torch.randn(4096, device=device, generator=values) * 0.25
+        )
+
+    def boundary(stream, branch, pre, out):
+        args = (stream, branch, post_weight, 1e-6, 1.0, alpha, beta, pre,
+                1e-6, 1.0, False, None, 1)  # fmt: skip
+        if out is None:
+            return post_norm_residual_pre_norm_bf16(*args)
+        return post_norm_residual_pre_norm_bf16(*args, pre_bf16_out=out)
+
+    def delay(rows, point):
+        if rank == (rows // 32 + point) % world_size:
+            torch.cuda._sleep(20000)
+
+    def layers(item, exit_free):
+        """Two layers in MuseSparkDecoderLayer's owned decode order; exit_free
+        drops the waits and lets the boundary write the gather's source, as
+        the model does when can_skip_owned_exit_waits holds."""
+        rows = item["rows"]
+        exit_wait = not exit_free
+        local_rows = rows // world_size
+        producer = state.all_reduce.producer.data
+        stream = item["stream"]
+        gathered = None
+        outputs = []
+        for layer in range(2):
+            partial = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
+            if layer == 0:
+                partial.copy_(item["attention"][0])
+            else:
+                torch.mul(gathered, item["attention"][1], out=partial)
+            delay(rows, layer)
+            attention = state.reduce_scatter_owned_rows(
+                partial, payload="bf16", exit_wait=exit_wait
+            )
+            # Poison each region as early as the protocol lets this rank write
+            # it: a peer still reading it would gather NaN.
+            state.acquire_owned_post_expert_output(rows, 8192).fill_(nan)
+            moe_input = attention[:, :4096] * attention[:, 4096:]
+            moe_rows, ids, weights = state.gather_owned_moe_inputs(
+                moe_input,
+                item["ids"],
+                item["weights"],
+                rows,
+                local_rows,
+                exit_wait=exit_wait,
+            )
+            producer[: rows * 8192].fill_(nan)
+            expert = moe_rows * item["expert_scale"]
+            delay(rows, layer + 2)
+            routed = state.reduce_scatter_owned_rows(
+                expert, payload="bf16", exit_wait=exit_wait
+            )
+            branch = state.acquire_owned_post_expert_output(rows, 8192)
+            branch[:, :4096].copy_(routed)
+            branch[:, 4096:].copy_(routed * 0.5)
+            outputs += [moe_rows, ids, weights]
+            if layer == 1:
+                # The last layer has no next input; the forward's final gather
+                # waits at exit.
+                stream, _ = boundary(stream, branch, None, None)
+                break
+            delay(rows, layer + 1)
+            if exit_free:
+                stream, next_input = boundary(
+                    stream, branch, pre_weight, state.acquire_owned_gather_source(rows)
+                )
+                gathered = state.all_gather_owned_rows(
+                    next_input, rows, True, exit_wait=False
+                )
+            else:
+                stream, next_input = boundary(stream, branch, pre_weight, None)
+                gathered = state.all_gather_owned_rows(
+                    next_input, rows, False, exit_wait=True
+                )
+            producer.fill_(nan)
+            outputs.append(gathered)
+        outputs.append(
+            state.all_gather_owned_rows(stream.bfloat16(), rows, False, exit_wait=True)
+        )
+        outputs.append(stream)
+        return outputs
+
+    def bits(value):
+        return value.view({1: torch.uint8, 2: torch.int16, 4: torch.int32}[
+            value.element_size()
+        ])  # fmt: skip
+
+    def assert_same(actual, expected, context):
+        for index, (got, want) in enumerate(zip(actual, expected, strict=True)):
+            assert torch.equal(bits(got), bits(want)), (context, index)
+        # The waiting path never reads poison; neither may the other.
+        assert not expected[-2].isnan().any(), context
+
+    inputs = {rows: make_inputs(rows) for rows in all_rows}
+    # Eager: the exit-free layers match the waiting layers on the same state.
+    for rows in all_rows:
+        update(inputs[rows], 0)
+        expected = layers(inputs[rows], exit_free=False)
+        actual = layers(inputs[rows], exit_free=True)
+        assert_same(actual, expected, ("eager", rows))
+    state.row_gather_flags.fill_(2**32 - 2)
+    state.row_scatter_flags.fill_(2**32 - 2)
+    torch.cuda.synchronize()
+    dist.barrier()
+    graphs, captured = {}, {}
+    for rows in all_rows:
+        graphs[rows] = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graphs[rows]):
+            captured[rows] = layers(inputs[rows], exit_free=True)
+    # Replays change the rows from launch to launch with no host wait between.
+    orders = ((192, 224, 256, 320), (320, 192, 256, 224), (256, 320, 224, 192))
+    for step, order in enumerate(orders, start=1):
+        expected = {}
+        for rows in order:
+            update(inputs[rows], step)
+            expected[rows] = layers(inputs[rows], exit_free=False)
+        for rows in order:
+            graphs[rows].replay()
+        for rows in order:
+            assert_same(captured[rows], expected[rows], ("replay", step, rows))
+    # 200 back-to-back replays: no rank may wait forever on a peer.
+    for replay in range(200):
+        graphs[all_rows[(replay * 3) % len(all_rows)]].replay()
+    done = torch.cuda.Event()
+    done.record()
+    deadline = time.monotonic() + 300
+    while not done.query():
+        assert time.monotonic() < deadline, "owned-row replays deadlocked"
+        time.sleep(0.01)
+    for rows in all_rows:
+        assert_same(captured[rows], expected[rows], ("back-to-back", rows))
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    # The state refuses a sequence that writes an open source, before any
+    # launch, so every rank raises alike and stays in step.
+    item = inputs[192]
+    local_rows = 192 // world_size
+    state.gather_owned_moe_inputs(
+        item["stream"][:, :4096].bfloat16().contiguous(),
+        item["ids"],
+        item["weights"],
+        192,
+        local_rows,
+        exit_wait=False,
+    )
+    with pytest.raises(RuntimeError, match="skipped its exit wait"):
+        state.acquire_owned_post_expert_output(192, 8192)
+    with pytest.raises(RuntimeError, match="skipped its exit wait"):
+        state.gather_owned_moe_inputs(
+            item["stream"][:, :4096].bfloat16().contiguous(),
+            item["ids"],
+            item["weights"],
+            192,
+            local_rows,
+            exit_wait=True,
+        )
+    with pytest.raises(ValueError, match="without its exit wait"):
+        state.all_gather_owned_rows(
+            state.all_reduce.producer.data[: local_rows * 8192].view(local_rows, 8192),
+            192,
+            False,
+            exit_wait=False,
+        )
+    # A waiting collective closes the open source.
+    partial = state.all_reduce.acquire_outputs(((192, 8192),))[0]
+    partial.copy_(item["attention"][0])
+    state.reduce_scatter_owned_rows(partial, payload="bf16", exit_wait=True)
+    state.acquire_owned_post_expert_output(192, 8192).zero_()
     torch.cuda.synchronize()
     dist.barrier()
 
@@ -3927,6 +4180,9 @@ _MUSE_REPLAY_CHECKS = (
         _muse_lamport_two_shot_order_worker, "nccl", id="lamport_two_shot_order"
     ),
     pytest.param(_muse_owned_stream_tap_worker, "nccl", id="owned_stream_taps"),
+    pytest.param(
+        _muse_owned_exit_free_layer_worker, "nccl", id="owned_exit_free_layers"
+    ),
     pytest.param(_muse_tp_route_scatter_worker, "nccl", id="tp_route_scatter"),
     pytest.param(_muse_tp_column_routes_worker, "nccl", id="tp_column_routes"),
     pytest.param(

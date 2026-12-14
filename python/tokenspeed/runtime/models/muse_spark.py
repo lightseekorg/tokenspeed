@@ -1637,6 +1637,23 @@ def _collective_payload(forward_mode: ForwardMode) -> str:
     return "bf16"
 
 
+def _owned_exit_wait(
+    owned_global_rows: int, iris: MuseIrisState, forward_mode: ForwardMode
+) -> bool:
+    """Whether a layer's owned-row collectives wait at exit for peers' reads.
+
+    Decode (and verify) layers below the QKVG all-to-all's rows launch them
+    in the order "Owned-row exit waits" (MuseIrisState) covers, so they skip
+    the waits where the producer buffer allows; the forward's final row gather
+    and the draft taps keep theirs. Extend forwards keep every wait.
+    """
+    return not (
+        forward_mode.is_decode()
+        and owned_global_rows < MUSE_OWNED_QKVG_MIN_TOKENS
+        and iris.can_skip_owned_exit_waits(owned_global_rows)
+    )
+
+
 class PreparedFP32RouterGEMV(nn.Module):
     """Own the Muse router weight and its selected GEMV's persistent layout."""
 
@@ -1961,11 +1978,13 @@ class MuseSparkMoE(nn.Module):
         *,
         owned_rows: bool,
         payload: str,
+        exit_wait: bool,
     ) -> torch.Tensor:
         """Complete TP routes before normalization, or sum normalized EP routes.
 
         ``payload`` is the owned-row reduce-scatters' encoding
-        (``_collective_payload``)."""
+        (``_collective_payload``) and ``exit_wait`` whether they wait at exit
+        (``_owned_exit_wait``)."""
         norm = self.post_expert_norm
         iris = self.iris_state
         if self.tp_size > 1:
@@ -2006,7 +2025,9 @@ class MuseSparkMoE(nn.Module):
                 )
             if owned_rows:
                 assert iris is not None
-                routes = iris.reduce_scatter_owned_routes(routes, route_map, num_tokens)
+                routes = iris.reduce_scatter_owned_routes(
+                    routes, route_map, num_tokens, exit_wait=exit_wait
+                )
                 num_tokens = routes.shape[0]
                 first = iris.all_reduce.rank_in_group * num_tokens
                 route_weights = route_weights[first : first + num_tokens]
@@ -2062,6 +2083,7 @@ class MuseSparkMoE(nn.Module):
                     norm.eps,
                     norm.weight_offset,
                     payload=payload,
+                    exit_wait=exit_wait,
                 )
                 if reduced is not None:
                     return reduced
@@ -2143,7 +2165,9 @@ class MuseSparkMoE(nn.Module):
                 # The kernel already summed over the EP ranks.
                 return combined
             if owned_rows:
-                return iris.reduce_scatter_owned_rows(combined, payload=payload)
+                return iris.reduce_scatter_owned_rows(
+                    combined, payload=payload, exit_wait=exit_wait
+                )
         if not owned_rows and self.ep_size <= 1:
             return combined
         if not current_platform().is_cdna4:
@@ -2156,7 +2180,9 @@ class MuseSparkMoE(nn.Module):
                 output.copy_(combined)
             combined = output
         if owned_rows:
-            return iris.reduce_scatter_owned_rows(combined, payload=payload)
+            return iris.reduce_scatter_owned_rows(
+                combined, payload=payload, exit_wait=exit_wait
+            )
         return _muse_all_reduce(self.iris_state, (combined,), self.ep_group)[0]
 
     def _experts_combined(
@@ -2172,11 +2198,13 @@ class MuseSparkMoE(nn.Module):
         owned_rows: bool,
         *,
         payload: str,
+        exit_wait: bool,
     ) -> torch.Tensor:
         """Run the experts and complete sharded routes before normalization.
 
         ``payload`` is the owned-row reduce-scatters' encoding
-        (``_collective_payload``)."""
+        (``_collective_payload``) and ``exit_wait`` whether they wait at exit
+        (``_owned_exit_wait``)."""
         norm_weight = self.post_expert_norm.weight
         iris = self.iris_state
         if (
@@ -2239,6 +2267,7 @@ class MuseSparkMoE(nn.Module):
             route_weights=topk_weights,
             owned_rows=owned_rows,
             payload=payload,
+            exit_wait=exit_wait,
         )
 
     def _forward_owned_projections(
@@ -2291,8 +2320,10 @@ class MuseSparkMoE(nn.Module):
             max_num_tokens_per_gpu,
             None,
             False,
-            # Rank-local rows: no owned-row collective reads the payload.
+            # Rank-local rows: no owned-row collective reads the payload or
+            # waits at exit.
             payload="bf16",
+            exit_wait=True,
         )
         return (
             owned.matmul_to_owners(combined, rows, self.post_expert_proj.weight),
@@ -2500,13 +2531,16 @@ class MuseSparkMoE(nn.Module):
         project: bool,
         *,
         payload: str,
+        exit_wait: bool,
     ) -> tuple[torch.Tensor, int | None]:
         """Route BF16 ``hidden_states`` (router reads the FP32 ``router_input``) through the experts.
 
         The returned projection may defer its gather to the residual boundary.
         Without ``project`` the combined expert rows are returned unprojected
         for a boundary that applies ``post_expert_proj`` itself. ``payload``
-        is the owned-row reduce-scatters' encoding (``_collective_payload``).
+        is the owned-row reduce-scatters' encoding (``_collective_payload``)
+        and ``exit_wait`` whether the owned-row collectives wait at exit
+        (``_owned_exit_wait``).
         """
         if owned_global_rows is not None and self.iris_state is None:
             assert project
@@ -2622,6 +2656,7 @@ class MuseSparkMoE(nn.Module):
                         owned_global_rows - iris.all_reduce.rank_in_group * local_rows,
                     ),
                 ),
+                exit_wait=exit_wait,
             )
             compressed_quantized = None
             router_logits = None
@@ -2640,6 +2675,7 @@ class MuseSparkMoE(nn.Module):
             prepared,
             owned_global_rows is not None,
             payload=payload,
+            exit_wait=exit_wait,
         )
         if not project:
             assert owned_global_rows is None
@@ -3005,9 +3041,13 @@ class MuseSparkDecoderLayer(nn.Module):
         """
         iris = None
         owned_qkvg = False
+        # Whether this layer's owned-row collectives wait at exit.
+        exit_wait = True
         if owned_global_rows is not None:
             iris = self.iris_state
             assert iris is not None or self.self_attn.owned_projections is not None
+            if iris is not None:
+                exit_wait = _owned_exit_wait(owned_global_rows, iris, ctx.forward_mode)
             # NVIDIA projects owned rows from layer zero; Iris past it at large batches.
             owned_qkvg = iris is None or (
                 self.comm_manager.layer_id > 0
@@ -3071,6 +3111,7 @@ class MuseSparkDecoderLayer(nn.Module):
                     attention_output = iris.reduce_scatter_owned_rows(
                         attention_output,
                         payload=_collective_payload(ctx.forward_mode),
+                        exit_wait=exit_wait,
                     )
             elif (
                 self.self_attn.o_proj.tp_size > 1
@@ -3200,6 +3241,7 @@ class MuseSparkDecoderLayer(nn.Module):
                 owned_global_rows,
                 project=not project_in_boundary,
                 payload=_collective_payload(ctx.forward_mode),
+                exit_wait=exit_wait,
             )
         if project_in_boundary:
             hidden_states, next_attention_input = (
@@ -3238,6 +3280,13 @@ class MuseSparkDecoderLayer(nn.Module):
             if current_platform().is_cdna4
             else post_norm_residual_pre_norm
         )
+        # Owned rows below the QKVG all-to-all gather the next attention input.
+        gather_next = (
+            owned_global_rows is not None
+            and next_weight is not None
+            and iris is not None
+            and owned_global_rows < MUSE_OWNED_QKVG_MIN_TOKENS
+        )
         # The next layer's QKV, when it runs in FP8, reads the per-row FP8
         # copy the boundary writes alongside the BF16 rows. Every layer's QKV
         # takes the same rows, so this layer's answers for the next.
@@ -3255,6 +3304,15 @@ class MuseSparkDecoderLayer(nn.Module):
             hidden_states, next_attention_input, next_attention_input_fp8 = (
                 post_norm_residual_pre_norm_bf16_fp8(*boundary_args)
             )
+        elif gather_next:
+            next_attention_input_fp8 = None
+            # The boundary writes this rank's rows straight into the gather's
+            # source with write-through stores: the gather neither stages nor
+            # releases them. Same kernel and arithmetic, another address.
+            hidden_states, next_attention_input = post_norm_residual_pre_norm_bf16(
+                *boundary_args,
+                pre_bf16_out=iris.acquire_owned_gather_source(owned_global_rows),
+            )
         else:
             next_attention_input_fp8 = None
             boundary_outputs = boundary(*boundary_args)
@@ -3262,14 +3320,9 @@ class MuseSparkDecoderLayer(nn.Module):
                 boundary_outputs[0],
                 boundary_outputs[-1],
             )
-        if (
-            owned_global_rows is not None
-            and next_attention_input is not None
-            and iris is not None
-            and owned_global_rows < MUSE_OWNED_QKVG_MIN_TOKENS
-        ):
+        if gather_next:
             next_attention_input = iris.all_gather_owned_rows(
-                next_attention_input, owned_global_rows, False
+                next_attention_input, owned_global_rows, True, exit_wait=exit_wait
             )
         return hidden_states, next_attention_input, next_attention_input_fp8
 
@@ -3543,7 +3596,9 @@ class MuseSparkModel(BaseTransformerModel):
         if owned_global_rows is not None:
             iris = self.iris_state
             hidden_states = (
-                iris.all_gather_owned_rows(hidden_states, rows, False)
+                # The forward's last owned-row collective waits at exit: later
+                # ordinary reductions and forwards write its source.
+                iris.all_gather_owned_rows(hidden_states, rows, False, exit_wait=True)
                 if iris is not None
                 else self.owned_projections.gather_rows(hidden_states, rows)
             )

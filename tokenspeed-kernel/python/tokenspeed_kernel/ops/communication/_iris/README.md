@@ -202,8 +202,17 @@ normalize them there, and gather the 8x smaller sums through the Lamport
 one-shot mailbox. With Muse's output-column-split down copy, owned-row batches
 instead gather the sorted MXFP4 intermediate slices, and ranks add their FP32
 partial sums of squares in rank order for the routed RMSNorm. Per-program flags
-pair the same tokens on every rank in each phase; each kernel exits after
-peers finish reading its symmetric buffers.
+pair the same tokens on every rank in each phase. Each kernel's entry wait
+passes only after every peer launched it, and so finished its earlier launches
+and their reads. Owned-row decode layers use that as the reuse guard and skip
+the exit waits of the attention and expert reduce-scatters and the MoE-input
+and row gathers: no local write reaches the source a peer may still read
+before the group's next collective enters (`MuseIrisState`, "Owned-row exit
+waits", lists the regions; the state raises on a write that breaks it). The
+residual boundary writes the next layer's input rows straight into the row
+gather's pull scratch with write-through stores, so the gather skips its
+staging copy and release. Prefill, the QKVG all-to-all rows, INT8 payloads,
+draft taps and each forward's last gather keep their exit waits.
 
 Batches below the reduce-scatter range complete their routes column-owned in
 one launch, with its own mailboxes and per-(token, owner) stages: rank q sums
