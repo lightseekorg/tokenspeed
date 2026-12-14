@@ -2350,9 +2350,12 @@ Host shortfall must recover by aborting through `onImageDoesNotFit(...,
 ImageShortfall::kL1MappedHost)`:
 
 - *Active blocker (`chooseVictim`):* prefers aborting a `Retracted` request
-  holding in-place Host pages in exact reverse of `rankedReadmissions`
-  (non-streaming `!ResumesGeneration()` before streaming `ResumesGeneration()`,
-  then newest `RetractionEpoch()`) before aborting a live resident.
+  holding in-place Host pages before aborting a live resident, prioritizing
+  holders whose abort actually releases at least one Host block
+  (`owners - owned == cached`) and breaking ties in exact reverse of
+  `rankedReadmissions` (non-streaming `!ResumesGeneration()` before streaming
+  `ResumesGeneration()`, then newest `RetractionEpoch()`), falling back to that
+  reverse order if all holders are mutually shared.
 - *Idle readmission shortfall (`maybeRecoverReadmissionHostShortfall`, shared
   by D and fused):* if `scheduleReadmission` fails on an L1-mapped Host
   shortfall (for instance, needing a CoW Host page for a published partial

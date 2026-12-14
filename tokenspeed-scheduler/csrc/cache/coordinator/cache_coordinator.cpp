@@ -1106,6 +1106,44 @@ CacheCoordinator::ReleasableCapacity CacheCoordinator::EstimateReleasableCapacit
     return capacity;
 }
 
+std::int32_t CacheCoordinator::EstimateReleasableL1MappedHostBlocks(const RetractionImage& image) const {
+    const BlockPool& pool = store_.DevicePool();
+    if (!pool.HasL1MappedHostGroups()) {
+        return 0;
+    }
+    _assert(image.tables.size() == store_.Groups().size(),
+            "release estimate requires one image table per cache group");
+
+    std::int32_t releasable = 0;
+    for (std::uint32_t group_id = 0; group_id < image.tables.size(); ++group_id) {
+        if (!pool.IsL1MappedHostGroup(group_id)) {
+            continue;
+        }
+        std::unordered_map<CacheBlockLocation, std::pair<const CacheBlockRef*, std::uint32_t>, CacheBlockLocationHash>
+            released;
+        for (const ImageSlot& slot : image.tables[group_id].slots) {
+            if (!slot.RetainedInPlace() || !slot.block) {
+                continue;
+            }
+            auto& refs = released[slot.block->Location()];
+            refs.first = &slot.block;
+            ++refs.second;
+        }
+        const PrefixCacheIndex& index = store_.Groups()[group_id].Index();
+        for (const auto& [location, refs] : released) {
+            const std::uint32_t cached = index.Contains(pool, location) ? 1U : 0U;
+            const std::uint32_t owners = refs.first->use_count();
+            _assert(owners >= refs.second, "image-owned reference count exceeds total owners");
+            if (owners - refs.second == cached) {
+                _assert(releasable < std::numeric_limits<std::int32_t>::max(),
+                        "releasable L1 mapped host block count exceeds int32 range");
+                ++releasable;
+            }
+        }
+    }
+    return releasable;
+}
+
 void CacheCoordinator::CacheFullBlocks(std::span<BlockTable> tables, std::span<const std::string> content_hashes,
                                        std::uint64_t access_epoch, std::int32_t first_prefix_page,
                                        CacheBoundaryKind boundary_kind) {

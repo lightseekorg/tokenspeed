@@ -1503,18 +1503,24 @@ bool othersHoldRetainedInPlaceSlots(std::span<const std::unique_ptr<Request>> re
 }
 
 // Selects the lowest-priority Retracted holder pinning in-place L1-mapped Host
-// pages: exact reverse of rankedReadmissions (non-streaming mid-prefill before
-// streaming decode, newest retraction epoch first). Strictly deterministic
-// across ranks because RetractionEpoch() is strictly monotonic.
-Request* selectRetractedL1MappedHostVictim(std::span<Request* const> candidates) {
+// pages: prefers holders whose abort actually releases at least one Host block
+// (owners - owned == cached), breaking ties in exact reverse of
+// rankedReadmissions (non-streaming mid-prefill before streaming decode, newest
+// retraction epoch first). If every holder shares all its retained pages (e.g.
+// two Retracted images sharing a prefix), falls back to that reverse order so
+// progress is still guaranteed. Strictly deterministic across ranks because
+// RetractionEpoch() is strictly monotonic.
+Request* selectRetractedL1MappedHostVictim(std::span<Request* const> candidates, const CacheCoordinator& coordinator) {
     Request* victim = nullptr;
-    std::pair<bool, std::int64_t> worst_rank{false, std::numeric_limits<std::int64_t>::min()};
+    std::tuple<bool, bool, std::int64_t> worst_rank{false, false, std::numeric_limits<std::int64_t>::min()};
     for (Request* request : candidates) {
         if (!hasRetainedInPlaceSlots(*request)) {
             continue;
         }
         const fsm::Retracted& retracted = *request->GetIf<fsm::Retracted>();
-        const std::pair<bool, std::int64_t> rank{!retracted.ResumesGeneration(), retracted.RetractionEpoch()};
+        const bool releases_host = coordinator.EstimateReleasableL1MappedHostBlocks(retracted.image) > 0;
+        const std::tuple<bool, bool, std::int64_t> rank{releases_host, !retracted.ResumesGeneration(),
+                                                        retracted.RetractionEpoch()};
         if (victim == nullptr || rank > worst_rank) {
             victim = request;
             worst_rank = rank;
@@ -1534,7 +1540,7 @@ Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candid
     // readmission priority: non-streaming first, newest retracted first)
     // before aborting an active resident.
     if (config_.HasSnapshotPool() && shortfall.l1_mapped_host) {
-        if (Request* retracted_victim = selectRetractedL1MappedHostVictim(candidates)) {
+        if (Request* retracted_victim = selectRetractedL1MappedHostVictim(candidates, coordinator_)) {
             return VictimChoice{.victim = retracted_victim, .shortfall = ImageShortfall::kL1MappedHost};
         }
     }
@@ -2158,7 +2164,7 @@ void Scheduler::maybeRecoverReadmissionHostShortfall(AdmissionFeedback& feedback
     // lone-holder case) until a higher-priority readmission restores or no
     // Host-blocked readmission remains.
     while (true) {
-        Request* victim = selectRetractedL1MappedHostVictim(candidates);
+        Request* victim = selectRetractedL1MappedHostVictim(candidates, coordinator_);
         if (victim == nullptr) {
             return;
         }

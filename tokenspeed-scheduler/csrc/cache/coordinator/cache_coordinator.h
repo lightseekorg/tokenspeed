@@ -413,6 +413,9 @@ public:
         std::int32_t l1_mapped_host_blocks{0};
     };
     ReleasableCapacity EstimateReleasableCapacity(std::span<const BlockTable> tables) const;
+    // L1-mapped Host blocks retained in place by `image` that become free or
+    // cache-only if the retracted request is aborted.
+    std::int32_t EstimateReleasableL1MappedHostBlocks(const RetractionImage& image) const;
     // Empty parents plus parents whose every child is an unpinned cache entry.
     // Scans the pool and every group's index: a diagnostic, not a per-step
     // gauge. Per-step accounting composes NumEmptyLcmBlocks and

@@ -2605,5 +2605,276 @@ TEST(IndependentPoolTest, ReadmissionHostShortfallDoesNotAbortWhileLiveDecodeMak
     EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 7);
 }
 
+TEST(IndependentPoolTest, RetractedHostShortfallPrefersVictimThatReleasesHostPages) {
+    SchedulerConfig config;
+    config.role = Role::kFused;
+    config.prefix_granularity = 2;
+    config.max_scheduled_tokens = 32;
+    config.max_batch_size = 4;
+    config.max_resident_requests = 4;
+    config.device_allocator.total_pages = 33;
+    config.disable_l2_cache = true;
+    config.disable_prefix_cache = false;
+    config.debug_force_retraction_interval = 3;
+    config.debug_force_retraction_max_per_request = 1;
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "full_attention",
+        .block_granularity = 2,
+        .total_pages = 7,  // 6 usable L1 mapped host blocks
+        .attn_kind = AttnKind::kFull,
+        .l1_mapped_host_pool = true,
+    });
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "gpu_kv",
+        .block_granularity = 2,
+        .total_pages = 33,
+        .cache_blocks_per_lcm_block = 1,
+        .attn_kind = AttnKind::kFull,
+    });
+    SetTestSnapshotPool(config);
+    config.snapshot_allocator.total_pages = 16;
+    config = WithHostPackingFromDevice(config);
+    Scheduler scheduler{config};
+    const Scheduler::PlanOptions prefill_options{.allow_prefill = true, .apply_prefill_watermark = false};
+    const Scheduler::PlanOptions decode_options{.allow_prefill = false, .apply_prefill_watermark = false};
+
+    const auto find_store = [](const ExecutionPlan& p) -> const SnapshotStoreBatch* {
+        for (const auto& op : p.Operations()) {
+            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                if (const auto* batch = std::get_if<SnapshotStoreBatch>(cache_op)) {
+                    return batch;
+                }
+            }
+        }
+        return nullptr;
+    };
+    const auto find_restore = [](const ExecutionPlan& p) -> const SnapshotRestoreBatch* {
+        for (const auto& op : p.Operations()) {
+            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                if (const auto* batch = std::get_if<SnapshotRestoreBatch>(cache_op)) {
+                    return batch;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    std::vector<std::uint32_t> pending_stores;
+    // 1. Run r_private ({1,2,3} + decode 200 -> 4 computed tokens = 2 exact full pages), then force-retract (epoch 0).
+    scheduler.SubmitRequests({RequestSpec{.request_id = "r_private", .tokens = {1, 2, 3}, .max_new_tokens = 0}});
+    {
+        const auto plan = scheduler.NextExecutionPlan(prefill_options);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r_private", .tokens = {200}}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r_private", .tokens = {201}}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        const auto* store = find_store(plan);
+        ASSERT_NE(store, nullptr);
+        ASSERT_EQ(store->request_ids, std::vector<std::string>{"r_private"});
+        pending_stores.insert(pending_stores.end(), store->op_ids.begin(), store->op_ids.end());
+    }
+
+    // 2. Run r_shared ({101,102,103} + decode 300 -> 4 computed tokens = 2 exact full pages), then force-retract (epoch 1).
+    scheduler.SubmitRequests({RequestSpec{.request_id = "r_shared", .tokens = {101, 102, 103}, .max_new_tokens = 0}});
+    {
+        const auto plan = scheduler.NextExecutionPlan(prefill_options);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r_shared", .tokens = {300}}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r_shared", .tokens = {301}}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        const auto* store = find_store(plan);
+        ASSERT_NE(store, nullptr);
+        ASSERT_EQ(store->request_ids, std::vector<std::string>{"r_shared"});
+        pending_stores.insert(pending_stores.end(), store->op_ids.begin(), store->op_ids.end());
+    }
+
+    // 3. Advance one idle plan (plan 7) so r_active's prefill (plan 8) and decode #1 (plan 9, still PrefillDone)
+    // do not fall on a forced-retraction boundary at plan 10. Admit r_active sharing both of r_shared's published
+    // Host pages ({101,102},{103,300}) plus 2 new Host blocks (6/6 used, 0 free), advance decode #1, then land stores.
+    (void)scheduler.NextExecutionPlan(decode_options);
+    scheduler.SubmitRequests(
+        {RequestSpec{.request_id = "r_active", .tokens = {101, 102, 103, 300, 105, 106}, .max_new_tokens = 0}});
+    {
+        const auto plan = scheduler.NextExecutionPlan(prefill_options);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r_active"});
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r_active", .tokens = {400}}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r_active"});
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r_active", .tokens = {401}}));
+    }
+    for (std::uint32_t op_id : pending_stores) {
+        scheduler.Advance(ExecutionEvent{}.With(cache::SnapshotDone{.op_id = op_id}));
+    }
+    ASSERT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
+
+    // 4. r_active now demands +2 Host blocks (4-token reserve). Newer Retracted r_shared shares all its Host
+    // pages with r_active (0 releasable), whereas older Retracted r_private releases 2 Host pages.
+    // chooseVictim must abort r_private and spare r_shared.
+    scheduler.Advance(ExecutionEvent{}.With(
+        forward::UpdateReserveNumTokens{.request_id = "r_active", .reserve_num_tokens_in_next_schedule_event = 4}));
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        ASSERT_EQ(plan.aborts.size(), 1u);
+        EXPECT_EQ(plan.aborts.front().request_id, "r_private");
+        EXPECT_EQ(plan.aborts.front().reason, AbortReason::kImageDoesNotFit);
+        EXPECT_EQ(scheduler.RetractedSize(), 1u);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->request_ids, std::vector<std::string>{"r_active"});
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r_active", .tokens = {402}}));
+        scheduler.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "r_active"}));
+    }
+
+    // 5. Surviving r_shared restores cleanly and completes.
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        ASSERT_TRUE(plan.aborts.empty());
+        const auto* restore = find_restore(plan);
+        ASSERT_NE(restore, nullptr);
+        ASSERT_EQ(restore->request_ids, std::vector<std::string>{"r_shared"});
+        for (std::uint32_t op_id : restore->op_ids) {
+            scheduler.Advance(ExecutionEvent{}.With(cache::RestoreDone{.op_id = op_id}));
+        }
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->request_ids, std::vector<std::string>{"r_shared"});
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r_shared", .tokens = {302}}));
+        scheduler.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "r_shared"}));
+    }
+    (void)scheduler.NextExecutionPlan(decode_options);
+    EXPECT_TRUE(scheduler.ClearCache());
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 6);
+}
+
+TEST(IndependentPoolTest, RetractedHostShortfallBreaksMutualSharingTieWithoutDeadlock) {
+    SchedulerConfig config;
+    config.role = Role::kFused;
+    config.prefix_granularity = 2;
+    config.max_scheduled_tokens = 32;
+    config.max_batch_size = 4;
+    config.max_resident_requests = 4;
+    config.device_allocator.total_pages = 33;
+    config.disable_l2_cache = true;
+    config.disable_prefix_cache = false;
+    config.debug_force_retraction_interval = 3;
+    config.debug_force_retraction_max_per_request = 1;
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "full_attention",
+        .block_granularity = 2,
+        .total_pages = 6,  // 5 usable L1 mapped host blocks (capacity = 6 tokens)
+        .attn_kind = AttnKind::kFull,
+        .l1_mapped_host_pool = true,
+    });
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "gpu_kv",
+        .block_granularity = 2,
+        .total_pages = 33,
+        .cache_blocks_per_lcm_block = 1,
+        .attn_kind = AttnKind::kFull,
+    });
+    SetTestSnapshotPool(config);
+    config.snapshot_allocator.total_pages = 16;
+    config = WithHostPackingFromDevice(config);
+    Scheduler scheduler{config};
+    const Scheduler::PlanOptions prefill_options{.allow_prefill = true, .apply_prefill_watermark = false};
+    const Scheduler::PlanOptions decode_options{.allow_prefill = false, .apply_prefill_watermark = false};
+
+    const auto find_store = [](const ExecutionPlan& p) -> const SnapshotStoreBatch* {
+        for (const auto& op : p.Operations()) {
+            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                if (const auto* batch = std::get_if<SnapshotStoreBatch>(cache_op)) {
+                    return batch;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    std::vector<std::uint32_t> pending_stores;
+    // 1. Run r1 ({1,2,3} + decode 200 -> 4 computed tokens = 2 exact full pages), stamp 8-token reserve (4 blocks
+    // so restore needs 2 + 4 = 6 > 5 Host blocks), and force-retract (epoch 0).
+    scheduler.SubmitRequests({RequestSpec{.request_id = "r1", .tokens = {1, 2, 3}, .max_new_tokens = 0}});
+    {
+        const auto plan = scheduler.NextExecutionPlan(prefill_options);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r1", .tokens = {200}}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r1", .tokens = {201}}));
+        scheduler.Advance(ExecutionEvent{}.With(
+            forward::UpdateReserveNumTokens{.request_id = "r1", .reserve_num_tokens_in_next_schedule_event = 8}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        const auto* store = find_store(plan);
+        ASSERT_NE(store, nullptr);
+        ASSERT_EQ(store->request_ids, std::vector<std::string>{"r1"});
+        pending_stores.insert(pending_stores.end(), store->op_ids.begin(), store->op_ids.end());
+    }
+
+    // 2. Run r2 with identical tokens ({1,2,3} + decode 200); on retraction its published full pages canonicalize
+    // onto r1's exact 2 Host blocks so both r1 and r2 mutually share 100% of their retained Host blocks (0 releasable each).
+    scheduler.SubmitRequests({RequestSpec{.request_id = "r2", .tokens = {1, 2, 3}, .max_new_tokens = 0}});
+    {
+        const auto plan = scheduler.NextExecutionPlan(prefill_options);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r2", .tokens = {200}}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "r2", .tokens = {201}}));
+        scheduler.Advance(ExecutionEvent{}.With(
+            forward::UpdateReserveNumTokens{.request_id = "r2", .reserve_num_tokens_in_next_schedule_event = 8}));
+    }
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        const auto* store = find_store(plan);
+        ASSERT_NE(store, nullptr);
+        ASSERT_EQ(store->request_ids, std::vector<std::string>{"r2"});
+        pending_stores.insert(pending_stores.end(), store->op_ids.begin(), store->op_ids.end());
+    }
+    for (std::uint32_t op_id : pending_stores) {
+        scheduler.Advance(ExecutionEvent{}.With(cache::SnapshotDone{.op_id = op_id}));
+    }
+
+    // 3. Both r1 and r2 have EstimateReleasableL1MappedHostBlocks == 0 and neither fits on restore (6 > 5).
+    // Fallback tie-break must abort newer r2 first, then r1, with zero deadlock and clean pool drain.
+    {
+        const auto plan = scheduler.NextExecutionPlan(decode_options);
+        ASSERT_EQ(plan.aborts.size(), 2u);
+        EXPECT_EQ(plan.aborts[0].request_id, "r2");
+        EXPECT_EQ(plan.aborts[0].reason, AbortReason::kImageDoesNotFit);
+        EXPECT_EQ(plan.aborts[1].request_id, "r1");
+        EXPECT_EQ(plan.aborts[1].reason, AbortReason::kImageDoesNotFit);
+        EXPECT_EQ(scheduler.RetractedSize(), 0u);
+    }
+    EXPECT_TRUE(scheduler.ClearCache());
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 5);
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
