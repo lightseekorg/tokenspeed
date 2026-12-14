@@ -35,6 +35,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     max_batch_size,
     measured_batch_sizes,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import target_key
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -185,6 +186,8 @@ class EagleHarnessConfig:
     max_requests: int
     # (padded batch, floor) per decode graph: it serves floor + 1 to padded batch live requests.
     decode_graph_floors: tuple[tuple[int, int], ...]
+    # The target's (model_type, hidden size, layers), keying its default verify caps.
+    target: tuple = ()
 
     @classmethod
     def from_server_args(
@@ -204,6 +207,7 @@ class EagleHarnessConfig:
             chain_width_table=chain_width_table(server_args),
             max_requests=server_args.max_num_seqs,
             decode_graph_floors=decode_graph_floors(server_args),
+            target=target_key(model_config.hf_text_config),
         )
 
 

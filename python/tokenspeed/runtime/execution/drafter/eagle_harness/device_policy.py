@@ -100,7 +100,11 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     IntervalCost,
     max_batch_size,
 )
-from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
+    WTable,
+    w_table_caps,
+)
+from tokenspeed.runtime.utils.triton import tl, triton
 
 logger = logging.getLogger(__name__)
 
@@ -206,32 +210,28 @@ _MAX_WIDTHS = 32
 _VERIFY_TAG_SHIFT = 8
 
 
-def parse_verify_cap(spec: str, max_bs: int, verify_num: int) -> list[int]:
-    """``TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP`` (``"BS:WIDTH,..."``, e.g.
-    ``"16:4"``) as each live batch size's verify width cap, indexed by batch
-    size 0..max_bs: the entry with the largest ``BS`` not above the batch
-    applies, ``verify_num`` (no cap) below the first.
-
-    Raises:
-        ValueError: An entry is not ``BS:WIDTH`` with ``BS >= 1`` and
-            ``WIDTH >= 1``.
-    """
-    entries = {}
-    for part in spec.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        bs, sep, width = part.partition(":")
-        if not sep or not bs.strip().isdigit() or not width.strip().isdigit():
-            raise ValueError(f"verify cap {spec!r}: entries are BS:WIDTH")
-        if int(bs) < 1 or int(width) < 1:
-            raise ValueError(f"verify cap {spec!r}: BS and WIDTH are at least 1")
-        entries[int(bs)] = int(width)
-    caps, cap = [], verify_num
-    for bs in range(max_bs + 1):
-        cap = min(entries[bs], verify_num) if bs in entries else cap
-        caps.append(cap)
-    return caps
+@triton.jit
+def _w_table_cap_kernel(
+    state_ptr,
+    w_table_ptr,
+    w_table_intervals,
+    BATCH_SIZE: tl.constexpr,
+    INTERVAL: tl.constexpr,
+    VERIFY_CAP: tl.constexpr,
+):
+    """Narrows the round's verify cap (state ``VERIFY_CAP``, 0: none; its
+    batch size's widest table entry, which bounds the verify floor) to its
+    (batch size, context interval) entry of the verify width table
+    (``w_table_intervals`` columns per batch size), which ``select_verify``
+    then bounds ``verify_num`` (and the history it books) by."""
+    bs = tl.load(state_ptr + BATCH_SIZE)
+    if bs > 0:
+        interval = tl.maximum(tl.load(state_ptr + INTERVAL), 0)
+        column = tl.minimum(interval, w_table_intervals - 1)
+        entry = tl.load(w_table_ptr + bs.to(tl.int64) * w_table_intervals + column)
+        cap = tl.load(state_ptr + VERIFY_CAP)
+        cap = tl.where(cap > 0, tl.minimum(cap, entry), entry)
+        tl.store(state_ptr + VERIFY_CAP, cap)
 
 
 _INT32_MAX = 2**31 - 1
@@ -725,6 +725,7 @@ class DevicePolicy:
         file_group: dist.ProcessGroup | None,
         chain_width_table: ChainWidthTable,
         device: torch.device,
+        w_table: WTable | None = None,
     ) -> None:
         self.chain = compute_intensity == "chain_intensity"
         self.node_top_k = node_top_k
@@ -755,21 +756,37 @@ class DevicePolicy:
             min(cost_data, key=lambda m: (abs(m - bs), -m))
             for bs in range(1, max_bs + 1)
         ]
-        # Each live batch size's verify width cap
-        # (TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP); the tables hold a tree's.
-        # Only a published verify_num is capped: elsewhere a cap would only
+        # The verify width table's (``w_table``, None: no cap) caps per (live
+        # batch size, cost interval): each batch size's widest is its verify
+        # cap (the tables hold a tree's), which bounds its verify floor and
+        # history; select_verify's round reads its (batch size, interval)
+        # entry when some batch size's caps vary with the context.
+        # Only a published verify_num is capped: elsewhere a table would only
         # bound the history (and the verify floor) of full-window verifies.
-        cap_spec = envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get()
-        self.verify_cap = parse_verify_cap(cap_spec, max_bs, verify_num)
-        if not self.publishes_verify_num and self.verify_cap != [verify_num] * (
-            max_bs + 1
-        ):
+        if w_table is not None and not self.publishes_verify_num:
             rounds = "chains" if self.chain else "device-chained tree rounds"
             logger.warning(
-                f"EAGLE-Harness: TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP={cap_spec} is "
-                f"ignored: {rounds} verify the full window"
+                f"EAGLE-Harness: the verify width table is ignored: {rounds} "
+                f"verify the full window"
             )
-            self.verify_cap = [verify_num] * (max_bs + 1)
+            w_table = None
+        verify_cap = [verify_num] * (max_bs + 1)
+        w_caps = None
+        if w_table is not None:
+            batches = [cost_data[m] for m in self.cost_batch_size[1:]]
+            w_caps = w_table_caps(
+                w_table,
+                max_bs,
+                verify_num,
+                [c.cache_length_step for c in batches],
+                [len(c.intervals) for c in batches],
+            )
+            verify_cap = [max(row) for row in w_caps]
+            if all(min(row) == max(row) for row in w_caps):
+                w_caps = None
+        self.w_table_intervals = len(w_caps[0]) if w_caps else 0
+        # Each live batch size's verify width cap (index 0..max_bs).
+        self.verify_cap = verify_cap
         self._tables = _build_tables(self, cost_data, max_bs)
         # Loaded here: the first launch may be inside a graph capture.
         eagle_harness_policy_load()
@@ -788,10 +805,14 @@ class DevicePolicy:
             recent = torch.arange(-_RECENT_VERIFY_ROUNDS, 0)
         self._state = torch.tensor(state, dtype=torch.int32, device=device)
         self._hist = hist.to(device=device, dtype=torch.int32)
-        self._verify_cap = torch.tensor(
-            self.verify_cap, dtype=torch.int32, device=device
+        self._verify_cap = torch.tensor(verify_cap, dtype=torch.int32, device=device)
+        self._w_table = torch.tensor(
+            w_caps or [[verify_num]], dtype=torch.int32, device=device
         )
-        self._clamp_history()
+        # Drafting sizes its work to the history's widest verify: a capped
+        # batch size starts with its cap's.
+        if self._hist.numel():
+            torch.minimum(self._hist, self._verify_cap[1:, None], out=self._hist)
         self._recent = recent.to(device=device, dtype=torch.int32)
         # The ranked scores the next round sizes its verify on (none before the first).
         self._ranked = torch.zeros(
@@ -827,13 +848,6 @@ class DevicePolicy:
         # The last tree round's ranked score prefix sums and flat flag (acceptance curves).
         self.ranked = self._ranked
         self.flat = self._state[_FLAT : _FLAT + 1]
-
-    def _clamp_history(self) -> None:
-        """Bounds each batch size's verify history by its cap: drafting sizes
-        its work to the history's widest verify, which a cap rules out (else a
-        capped batch size drafts for the full width for a history's rounds)."""
-        if self._hist.numel():
-            torch.minimum(self._hist, self._verify_cap[1:, None], out=self._hist)
 
     def next_round(self, batch_size: int) -> None:
         """On the host before each round (its ``begin_round``) of
@@ -975,6 +989,8 @@ class DevicePolicy:
     def _select_verify(self, state: torch.Tensor, top_scores: torch.Tensor) -> None:
         t = self._tables
         publish = self.publishes_verify_num
+        if publish and self.w_table_intervals:
+            self._narrow_verify_cap(state)
         eagle_harness_policy_select_verify(
             state,
             self._recent,
@@ -989,6 +1005,18 @@ class DevicePolicy:
             self.exec_mode,
             seq=self._device_rounds if publish else None,
             verify_host=self.verify_host if publish else None,
+        )
+
+    def _narrow_verify_cap(self, state: torch.Tensor) -> None:
+        """Narrows the round's verify cap to its (batch size, context
+        interval) entry of a verify width table that varies with context."""
+        _w_table_cap_kernel[(1,)](
+            state,
+            self._w_table,
+            self.w_table_intervals,
+            BATCH_SIZE=_BATCH_SIZE,
+            INTERVAL=_INTERVAL,
+            VERIFY_CAP=_VERIFY_CAP,
         )
 
     def warm_up_verify_publish(self) -> None:

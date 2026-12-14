@@ -357,9 +357,13 @@ class Envs:
     TOKENSPEED_VALIDATE_PAGE_IDS = EnvBool(False)
     # Rank 0 logs EAGLE-Harness rounds per batch bucket and verify width every N rounds (0: off).
     TOKENSPEED_EAGLE_HARNESS_ROUND_STATS = EnvInt(0)
-    # EAGLE-Harness tree rounds' verify width cap by live batch size, "BS:WIDTH,..."
-    # (the entry with the largest BS <= the batch applies; "": EAGLE-4's width).
-    TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP = EnvStr("")
+    # EAGLE-Harness verify width table (the Verify CAP matrix): caps per (live batch
+    # size, mean cached length bucket), inline JSON or a JSON file's path ("": none,
+    # full-width verifies, as the acceptance calibration runs). Unset: the run
+    # directory's w_table.json (built offline by python -m
+    # tokenspeed.runtime.execution.drafter.eagle_harness.offline_w build), else the
+    # target's shipped table (eagle_harness/verify_caps.py), else none.
+    TOKENSPEED_EAGLE_HARNESS_W_TABLE = EnvStr("")
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")

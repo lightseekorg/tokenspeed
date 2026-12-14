@@ -80,7 +80,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (  # noqa: E
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (  # noqa: E402
     DevicePolicy,
-    parse_verify_cap,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (  # noqa: E402
     EagleHarness,
@@ -1063,28 +1062,19 @@ def test_a_prefill_joining_after_a_recapture_waits_for_no_old_round(
     assert _verify_width(rounds, 2) == next(c for c in capacities if c >= verify_num)
 
 
-def test_verify_cap_parses_per_batch_size() -> None:
-    """``BS:WIDTH`` entries cap each live batch size from ``BS`` on (the
-    largest ``BS`` not above it), never above the full window; no entry, no
-    cap; malformed entries are refused."""
-    assert parse_verify_cap("", 4, 32) == [32] * 5
-    assert parse_verify_cap("2:8, 4:4", 5, 32) == [32, 32, 8, 8, 4, 4]
-    assert parse_verify_cap("1:64", 2, 32) == [32, 32, 32]
-    for bad in ("4", "0:4", "4:0", "a:4", "4:-1"):
-        with pytest.raises(ValueError, match="verify cap"):
-            parse_verify_cap(bad, 4, 32)
-
-
 @needs_host_chain
 @torch.inference_mode()
 def test_a_capped_batch_verifies_at_most_its_cap(tmp_path) -> None:
-    """With ``TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP`` a batch of two verifies at
-    most its cap's nodes per request on the cap's width bucket, while one
-    request keeps EAGLE-4's width; the capped trees hold no node past it."""
+    """With a verify width table capping two requests at 4
+    (``TOKENSPEED_EAGLE_HARNESS_W_TABLE``) a batch of two verifies at most
+    its cap's nodes per request on the cap's width bucket, while one request
+    keeps EAGLE-4's width; the capped trees hold no node past it."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
     )
-    with envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.override("2:4"):
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"2": [4]}}'
+    ):
         rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
         drafter = rounds.drafter
         rng = random.Random(5)
@@ -1104,6 +1094,8 @@ def test_a_capped_batch_verifies_at_most_its_cap(tmp_path) -> None:
             assert rows == 2 * 4
             parents = rounds.verify_tree(slots)[:bs, NODES:]
             assert (parents[:, 4:] == -1).all()
+            # The batch's verify history (its drafting width) stays within the cap.
+            assert int(drafter.policy._hist[1].max()) <= 4
         assert max(uncapped) > 4
 
 

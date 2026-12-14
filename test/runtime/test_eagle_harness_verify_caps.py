@@ -1,0 +1,188 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""EAGLE-Harness default verify caps: verify width tables (parsing,
+lookup, per cost interval), the measured and run directory tables, the
+automatic fallback and the environment's override (host only)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pytest  # noqa: E402
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
+    MEASURED_W_TABLES,
+    RUN_DIR_W_TABLE,
+    VerifyCaps,
+    WTable,
+    gpu_arch,
+    parse_w_table,
+    resolve_verify_caps,
+    target_key,
+    w_table_caps,
+)
+
+QWEN = ("qwen3_5_text", 5120, 64)
+_ENV = ("TOKENSPEED_EAGLE_HARNESS_W_TABLE",)
+_TABLE = '{"step": 1024, "caps": {"16": [8, 16], "4": [16, 4]}}'
+
+
+@pytest.fixture(autouse=True)
+def _no_env(monkeypatch) -> None:
+    for name in _ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_w_table_parses_inline_and_file(tmp_path) -> None:
+    assert parse_w_table("") is None
+    assert parse_w_table("  ") is None
+    table = parse_w_table(_TABLE)
+    assert table == WTable(step=1024, rows=((4, (16, 4)), (16, (8, 16))))
+    assert WTable.from_json(table.to_json()) == table
+    path = tmp_path / "w.json"
+    path.write_text('{"step": 512, "caps": {"4": [4]}, "meta": {"by": "test"}}')
+    assert parse_w_table(str(path)) == WTable(step=512, rows=((4, (4,)),))
+    with pytest.raises(OSError):
+        parse_w_table(str(tmp_path / "missing.json"))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "{",  # not JSON
+        '{"step": 64, "caps": [[1, 8]]}',
+        '{"caps": {"1": [8]}}',  # no step
+        '{"step": 0, "caps": {"1": [8]}}',
+        '{"step": 1.5, "caps": {"1": [8]}}',
+        '{"step": 64, "caps": {}}',
+        '{"step": 64, "caps": {"0": [8]}}',
+        '{"step": 64, "caps": {"x": [8]}}',
+        '{"step": 64, "caps": {"1": []}}',
+        '{"step": 64, "caps": {"1": [0]}}',
+        '{"step": 64, "caps": {"1": [true]}}',
+        '{"step": 64, "caps": {"1": 8}}',
+        '{"step": 64, "caps": {"1": [8]}, "stpe": 1}',  # an unknown key
+    ],
+)
+def test_w_table_rejects_malformed(bad) -> None:
+    with pytest.raises(ValueError):
+        parse_w_table(bad)
+
+
+def test_w_table_reads_the_nearest_lower_batch_and_last_bucket() -> None:
+    table = parse_w_table(_TABLE)
+    # Below the first batch size: no cap.
+    assert table.widths(3) is None and table.cap(3, 0, 16) == 16
+    assert table.widths(4) == (16, 4) and table.widths(15) == (16, 4)
+    assert table.widths(16) == (8, 16) and table.widths(10_000) == (8, 16)
+    assert table.cap(8, 1023, 16) == 16
+    assert table.cap(8, 1024, 16) == 4
+    # Past the table's buckets: its last.
+    assert table.cap(8, 100_000, 16) == 4
+    assert table.cap(20, 0, 16) == 8 and table.cap(20, 5000, 16) == 16
+    # Never past the verify window.
+    assert table.cap(20, 5000, 12) == 12
+
+
+def test_w_table_caps_per_cost_interval() -> None:
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4, 8, 16]}}')
+    # Cost intervals of 512 tokens: interval 0 holds [0, 1024), i [(i+1)512,
+    # (i+2)512): middles 512, 1280, 1792, 2304, 2816 -> buckets 0, 1, 1, 2, 2.
+    caps = w_table_caps(table, 3, 16, [512, 512, 512], [5, 5, 5])
+    assert caps == [[16] * 5, [16] * 5, [4, 8, 8, 16, 16], [4, 8, 8, 16, 16]]
+    # Batch size bs reads cost_*[bs - 1]; with fewer intervals it repeats its
+    # last (begin_round clamps): step 256 middles 256, 640 -> buckets 0, 0.
+    caps = w_table_caps(table, 2, 16, [512, 256], [5, 2])
+    assert caps[1] == [16] * 5 and caps[2] == [4] * 5
+
+
+def test_measured_target_runs_its_table() -> None:
+    table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950")]
+    assert [table.cap(bs, 0, 16) for bs in (1, 16, 23, 24, 256)] == [16, 16, 16, 8, 8]
+    assert table.cap(24, 64 * 1024, 16) == 8
+    assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(table, "measured")
+
+
+def test_run_dir_table_overrides_the_measured(tmp_path) -> None:
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)).source == "measured"
+    (tmp_path / RUN_DIR_W_TABLE).write_text(_TABLE)
+    want = VerifyCaps(parse_w_table(_TABLE), "run_dir")
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == want
+    # Any target, measured or not.
+    assert resolve_verify_caps(("llama", 1, 1), 16, "", str(tmp_path)) == want
+    (tmp_path / RUN_DIR_W_TABLE).write_text('{"step": 0}')
+    with pytest.raises(ValueError):
+        resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "target, window, arch",
+    [
+        (("llama", 4096, 32), 16, "gfx950"),
+        (QWEN, 8, "gfx950"),  # another verify window
+        (QWEN, 16, "gfx942"),  # another GPU
+    ],
+)
+def test_unmeasured_target_runs_no_cap(target, window, arch) -> None:
+    assert resolve_verify_caps(target, window, arch) == VerifyCaps(None, "none")
+
+
+def test_unknown_target_runs_no_cap() -> None:
+    assert resolve_verify_caps((), 16, "gfx950") == VerifyCaps(None, "none")
+
+
+def test_environment_table(monkeypatch, tmp_path) -> None:
+    (tmp_path / RUN_DIR_W_TABLE).write_text('{"step": 64, "caps": {"1": [4]}}')
+    table = parse_w_table(_TABLE)
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", _TABLE)
+    # The environment's table beats the run directory's and the measured one.
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == VerifyCaps(
+        table, "env"
+    )
+    # A table file's path.
+    path = tmp_path / "other.json"
+    path.write_text(_TABLE)
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", str(path))
+    assert resolve_verify_caps(("llama", 1, 1), 16, "") == VerifyCaps(table, "env")
+    # W_TABLE="" (calibration): no table, not even the run directory's or the
+    # measured one.
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "")
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == VerifyCaps(
+        None, "env"
+    )
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "{bad")
+    with pytest.raises(ValueError):
+        resolve_verify_caps(QWEN, 16, "gfx950")
+
+
+def test_target_key_and_arch() -> None:
+    config = SimpleNamespace(
+        model_type="qwen3_5_text", hidden_size=5120, num_hidden_layers=64
+    )
+    assert target_key(config) == QWEN
+    assert target_key(SimpleNamespace()) == ("", 0, 0)
+    assert gpu_arch("cpu") == ""
