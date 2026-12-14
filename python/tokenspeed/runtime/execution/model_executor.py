@@ -3463,7 +3463,7 @@ class ModelExecutor:
                 and multimodal_context is None
                 and not self.input_buffers.mm_pad_substitute_ids
                 and grammar_inputs is None
-                and self.config.grammar_backend is None
+                and self.config.grammar_backend in (None, "none")
                 and not self._validate_page_ids
                 and self.sampling_backend.config.synthetic_acceptance_length is None
                 and self.config.query_shard_size <= 1

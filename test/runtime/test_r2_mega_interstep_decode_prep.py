@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 import importlib
 import importlib.util
 from pathlib import Path
@@ -473,6 +474,224 @@ class R2ContractAndUnitTests(unittest.TestCase):
             self.assertEqual(len(combined["table_entries"]), 2)
             combined["finalize"]()
             self.assertIs(drafter.round_block_tables, bt)
+
+    def test_execute_forward_op_accepts_grammar_backend_none_string(self):
+        if torch is None:
+            self.skipTest("torch not available on CPU host")
+        import tokenspeed.runtime.execution.model_executor as me_mod
+        from tokenspeed.runtime.execution.model_executor import ModelExecutor
+        import tokenspeed_kernel_npu.ops.metadata as npu_meta_mod
+
+        plan_calls = []
+        prep_calls = []
+        step_calls = []
+
+        def _fake_stage(**kwargs):
+            return (
+                SimpleNamespace(tables=lambda **kw: {}),
+                torch.zeros((1,), dtype=torch.int64),
+                torch.zeros((1,), dtype=torch.int64),
+                None,
+                0,
+                None,
+                [],
+            )
+
+        def _fake_plan(bs, ctx):
+            plan_calls.append((executor.config.grammar_backend, bs))
+            return {
+                "use_graph": True,
+                "padded_bs": bs,
+                "actual_bs": bs,
+                "uniform_input_length": 8,
+                "padding_slot": 0,
+                "decode_query_tokens": None,
+                "packed": False,
+                "moe_specs": [],
+                "mega_moe_live_requests": None,
+            }
+
+        def _fake_collect(*args, **kwargs):
+            return {
+                "table_entries": [],
+                "unpacked_tables": {},
+                "kda_op": None,
+                "kda_qsl_op": None,
+                "tls_op": None,
+                "tls_group_idx": -1,
+                "finalize": lambda: None,
+            }
+
+        def _fake_mega_prep(**kwargs):
+            prep_calls.append(kwargs["bs"])
+
+        def _fake_forward_step(*, bs, mega_prepared=False, **kwargs):
+            step_calls.append((executor.config.grammar_backend, bs, mega_prepared))
+            return (
+                torch.zeros((bs, 4), dtype=torch.int32),
+                torch.ones((bs,), dtype=torch.int32),
+                None,
+                None,
+                None,
+            )
+
+        class _ForwardStepStub:
+            draft_overlap = None
+            draft_attn_backend = None
+            last_graph_bs = 1
+
+            def plan_mega_interstep(self, bs, ctx):
+                return _fake_plan(bs, ctx)
+
+            def collect_mega_decode_ops(self, *args, **kwargs):
+                return _fake_collect(*args, **kwargs)
+
+            def can_run(self, bs, ctx):
+                return True
+
+            def padded_bs(self, bs, ctx):
+                return bs
+
+            def __call__(self, *args, **kwargs):
+                return _fake_forward_step(*args, **kwargs)
+
+        executor = object.__new__(ModelExecutor)
+        executor.device = "cpu"
+        executor.device_module = SimpleNamespace(
+            stream=lambda *args: nullcontext(),
+            Event=lambda: SimpleNamespace(record=lambda: None),
+        )
+        executor.execution_stream = SimpleNamespace(wait_stream=lambda s: None)
+        executor.default_stream = None
+        executor.log_step = 0
+        executor.config = SimpleNamespace(
+            grammar_backend="none",
+            output_length=4,
+            query_shard_size=1,
+            overlap_schedule_depth=0,
+            spec_algo=None,
+            spec_num_tokens=4,
+        )
+        executor.tree_spec = None
+        executor._validate_page_ids = False
+        executor.drafter = None
+        executor.dspark_context_producer = None
+        executor.sampling_backend = SimpleNamespace(
+            config=SimpleNamespace(synthetic_acceptance_length=None),
+            prepare_step=lambda **kwargs: None,
+            get_packed_output_d2h=lambda toks, lens: None,
+        )
+        executor.runtime_states = SimpleNamespace(
+            future_parent_map=None,
+            future_draft_q=None,
+            valid_cache_lengths=torch.zeros((4,), dtype=torch.int32),
+            future_input_map=torch.zeros((4, 4), dtype=torch.int32),
+            has_request_token_history=False,
+            input_vocab_size=32,
+            vocab_size=32,
+            stopped=torch.zeros((4,), dtype=torch.bool),
+            spec_candidates_ready=torch.zeros((4,), dtype=torch.bool),
+            bind_stop_criteria=lambda *args, **kwargs: None,
+        )
+        executor.input_buffers = SimpleNamespace(
+            ngram_previous_tokens_buf=None,
+            mm_pad_substitute_ids=False,
+            positions_buf=torch.zeros((8,), dtype=torch.int64),
+            seq_lens_buf=torch.zeros((4,), dtype=torch.int32),
+            req_pool_indices_buf=torch.zeros((4,), dtype=torch.int64),
+            input_ids_buf=torch.zeros((8,), dtype=torch.int32),
+            mrope_positions_buf=None,
+            execution_slots_buf=torch.zeros((4,), dtype=torch.int64),
+            state_write_req_pool_indices_buf=torch.zeros((4,), dtype=torch.int64),
+            input_lengths_buf=torch.ones((4,), dtype=torch.int32),
+            state_write_padding_pool_index=3,
+            max_bs=4,
+            max_num_tokens=32,
+            execution_slot_padding=3,
+            _row_slots=[torch.zeros((4,), dtype=torch.int64)],
+            input_start_offsets_buf=None,
+            active_request_mask_buf=None,
+            force_single_token_verify_buf=torch.zeros((4,), dtype=torch.bool),
+            set_fresh_execution_slots_count=lambda n: None,
+            fill_input_buffers=lambda *args, **kwargs: None,
+            fresh_execution_slots=lambda: torch.zeros((0,), dtype=torch.int64),
+            stage_input_buffers=lambda *args, **kwargs: (None, None),
+            extend_prefix_lens_buf=torch.zeros((0,), dtype=torch.int32),
+            extend_prefix_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+            extend_seq_lens_buf=torch.zeros((0,), dtype=torch.int32),
+            extend_seq_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+            extend_replay_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+            extend_prompt_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+            extend_state_checkpoint_lens_cpu=torch.zeros((0,), dtype=torch.int32),
+        )
+        executor.nan_guard = SimpleNamespace(
+            reset=lambda bs: None,
+            flags=torch.zeros((1,), dtype=torch.int32),
+            flags_cpu=torch.zeros((1,), dtype=torch.int32),
+        )
+        executor.attn_backend = SimpleNamespace(
+            reset_request_workspace=lambda *args, **kwargs: None,
+            reset_execution_workspace=lambda *args, **kwargs: None,
+        )
+        executor.token_to_kv_pool = SimpleNamespace()
+        executor.model_runner = SimpleNamespace(
+            mapping=SimpleNamespace(requires_forward_coordination=False)
+        )
+        executor.memory_saver_adapter = SimpleNamespace()
+        executor._cache_runtime_contract = SimpleNamespace()
+        executor.grammar_runtime = None
+        executor.mm_runtime = SimpleNamespace(
+            build_positions_override=lambda **kwargs: None
+        )
+        executor.request_ends = torch.zeros((4,), dtype=torch.bool)
+        executor.forward_step = _ForwardStepStub()
+        executor._reset_valid_cache_length = lambda forward_op: None
+        executor._stage_mega_interstep_h2d = lambda *args, **kwargs: _fake_stage(**kwargs)
+        executor._state_group_ids = lambda: ()
+        executor.complete_pending_drafting = lambda: None
+        executor._build_sampling_info = lambda bs, num_extends: SimpleNamespace()
+        executor._log_dp_sampling_route = lambda bs, ctx: None
+        executor._update_runtime_state = lambda **kwargs: None
+
+        forward_op = SimpleNamespace(
+            num_extends=lambda: 0,
+            input_lengths=[8],
+            request_ids=[1],
+            request_pool_indices=[0],
+            decode_input_ids=None,
+            extend_prefix_lens=[],
+            prefill_lengths=[],
+        )
+
+        with unittest.mock.patch.object(
+            npu_meta_mod, "mega_interstep_decode_prep", _fake_mega_prep
+        ), unittest.mock.patch.object(
+            me_mod,
+            "build_managed_cache_metadata",
+            lambda *args, **kwargs: SimpleNamespace(tables=lambda **kw: {}),
+        ), unittest.mock.patch.object(
+            me_mod, "setup_grammar_step", lambda **kwargs: None
+        ):
+            for backend, expected_mega in (("none", True), (None, True), ("xgrammar", False)):
+                executor.config.grammar_backend = backend
+                ModelExecutor.execute_forward_op(
+                    executor,
+                    forward_op,
+                    [],
+                    ngram_inputs=None,
+                    request_history_seeds=None,
+                    input_logprob_plan=None,
+                    sampled_top_k=0,
+                    stop_criteria=(),
+                    admission_ids=[1],
+                )
+
+        self.assertEqual(plan_calls, [("none", 1), (None, 1)])
+        self.assertEqual(prep_calls, [1, 1])
+        self.assertEqual(
+            step_calls,
+            [("none", 1, True), (None, 1, True), ("xgrammar", 1, False)],
+        )
 
 
 if __name__ == "__main__":
