@@ -183,26 +183,37 @@ class MuseIrisState:
 
         launch (source peers read)     local writes before the next launch
         attention RS  P[:rows * 8192]  MoE packet P[H:]  (rows * 8192 <= H)
-        MoE-input AG  P[H:]            routed sum P[:rows * 4096]
+        MoE-input AG  P[H:]            routed sum P[:rows * 4096], or route
+                                       staging, or the intermediate slice
         route RS      route staging    owner norms; route staging is next
                                        written by the next layer's experts
         routed-sum RS P[:rows * 4096]  post-expert P[H:], next input S
         row AG        S                o_proj P[:rows * 8192], tap P[H:]
 
+    The column-split expert exchange (``gather_expert_intermediate``, then
+    ``column_routed_rmsnorm_sum``) follows the MoE-input AG in place of the
+    route or routed-sum RS. Both wait at entry for every peer, so they close
+    the packet, and both keep their exit waits.
+
     The residual boundary writes the next layer's input rows straight into S
     (``acquire_owned_gather_source``) with write-through stores, so the row
     gather neither stages them nor releases them before publishing.
 
-    So the four may skip their exit waits where ``can_skip_owned_exit_waits``
-    holds; only the waits go, so the sums, their order and the bits do not
-    change. Rows may differ between launches: each launch's entry orders it
-    after every peer's previous one whatever the rows. The flags count one
-    epoch per launch on every rank alike, and epochs compare modulo 2**32. A
-    forward's last owned-row collective keeps its wait: ordinary reductions,
-    gathers and later forwards write both buffers before their own entry. The
-    state records the source a launch leaves open and raises if one of its own
-    writes overlaps it (``_check_local_write``), so a sequence that breaks the
-    table fails on its first run or capture instead of racing.
+    So these five launches may skip their exit waits where
+    ``can_skip_owned_exit_waits`` holds; only the waits go, so the sums, their
+    order and the bits do not change. Rows may differ between launches: each
+    launch's entry orders it after every peer's previous one whatever the
+    rows. Flag counters: each launch adds one to its per-program counter at
+    entry, and a reduce-scatter that waits at exit adds one more (the gathers
+    wait at exit on a second flag block with the entry's epoch). Every rank
+    makes the same ``exit_wait`` choice for a launch, so the counters stay
+    equal across ranks; waits compare epochs modulo 2**32 and pass on any
+    epoch at or past their own. A forward's last owned-row collective keeps
+    its wait: ordinary reductions, gathers and later forwards write both
+    buffers before their own entry. The state records the source a launch
+    leaves open and raises if one of its own writes overlaps it
+    (``_check_local_write``), so a sequence that breaks the table fails on
+    its first run or capture instead of racing.
     """
 
     @staticmethod
@@ -1291,6 +1302,8 @@ class MuseIrisState:
         Write them on the stream of the next ``gather_expert_intermediate``.
         """
         assert self.can_gather_expert_intermediate(rows)
+        self._check_local_write(self.intermediate_slice)
+        self._check_local_write(self.intermediate_slice_scales)
         return self.intermediate_slice, self.intermediate_slice_scales
 
     def gather_expert_intermediate(
@@ -1317,6 +1330,9 @@ class MuseIrisState:
             dtype=torch.uint8,
             device=device,
         )
+        # Its entry waits for every peer, which closes a source the previous
+        # owned-row launch left open (the MoE-input packet); it waits at exit.
+        self._record_peer_reads(self.intermediate_slice, True)
         self._launch_intermediate_gather(
             routes.sorted_ids,
             routes.num_valid_ids,
@@ -1363,6 +1379,8 @@ class MuseIrisState:
             dtype=torch.bfloat16,
             device=self.all_reduce.device,
         )
+        # Waits for every peer before and after its exchange, as above.
+        self._record_peer_reads(self.route_partial_squares, True)
         self._launch_column_norm(
             routes,
             route_weights,
@@ -1544,7 +1562,8 @@ class MuseIrisState:
         if within(self.all_reduce.producer.data):
             if not exit_wait:
                 raise ValueError(
-                    "an owned-row gather without its exit wait reads pull scratch"
+                    "an owned-row gather without its exit wait must read pull "
+                    "scratch, not the producer buffer"
                 )
         elif not within(scratch):
             staging = scratch[: tensor.numel()].view_as(tensor)

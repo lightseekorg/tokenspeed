@@ -3304,11 +3304,13 @@ class MuseSparkDecoderLayer(nn.Module):
             hidden_states, next_attention_input, next_attention_input_fp8 = (
                 post_norm_residual_pre_norm_bf16_fp8(*boundary_args)
             )
-        elif gather_next:
+        elif gather_next and not exit_wait:
             next_attention_input_fp8 = None
-            # The boundary writes this rank's rows straight into the gather's
-            # source with write-through stores: the gather neither stages nor
-            # releases them. Same kernel and arithmetic, another address.
+            # Exit-free decode only: the boundary writes this rank's rows
+            # straight into the gather's source with write-through stores, so
+            # the gather neither stages nor releases them. Same kernel and
+            # arithmetic, another address. Waiting layers (prefill) keep the
+            # staged gather and the kernel variant startup compiled for them.
             hidden_states, next_attention_input = post_norm_residual_pre_norm_bf16(
                 *boundary_args,
                 pre_bf16_out=iris.acquire_owned_gather_source(owned_global_rows),
@@ -3322,7 +3324,10 @@ class MuseSparkDecoderLayer(nn.Module):
             )
         if gather_next:
             next_attention_input = iris.all_gather_owned_rows(
-                next_attention_input, owned_global_rows, True, exit_wait=exit_wait
+                next_attention_input,
+                owned_global_rows,
+                not exit_wait,
+                exit_wait=exit_wait,
             )
         return hidden_states, next_attention_input, next_attention_input_fp8
 
@@ -3645,8 +3650,11 @@ class MuseSparkModel(BaseTransformerModel):
             )
         else:
             iris = self.iris_state
-            # Round FP32 to BF16 directly into the gather's pull scratch,
-            # saving the copy a separate BF16 tensor would need.
+            # Round FP32 to BF16 directly into the producer buffer's
+            # post-expert region (acquire_owned_post_expert_output), saving
+            # the copy a separate BF16 tensor would need. Not into pull
+            # scratch: peers may still read it after the previous layer's
+            # exit-free row gather.
             tap = iris.all_gather_owned_stream_bf16(hidden_states, owned_global_rows)
         aux_hidden_states.append(tap)
         if ctx.target_capture_sink is not None:

@@ -212,7 +212,8 @@ waits", lists the regions; the state raises on a write that breaks it). The
 residual boundary writes the next layer's input rows straight into the row
 gather's pull scratch with write-through stores, so the gather skips its
 staging copy and release. Prefill, the QKVG all-to-all rows, INT8 payloads,
-draft taps and each forward's last gather keep their exit waits.
+draft taps, the column-split intermediate exchange and each forward's last
+gather keep their exit waits.
 
 Batches below the reduce-scatter range complete their routes column-owned in
 one launch, with its own mailboxes and per-(token, owner) stages: rank q sums

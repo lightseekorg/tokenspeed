@@ -959,6 +959,23 @@ def _muse_tp_owned_forward_worker(
             )
             expected_rows = expected_rows.clone()
             expected = expected_rows[first : first + valid]
+            # Owned decode layers skip the exit waits: the MoE-input gather's
+            # and the route reduce-scatter's (or, with down_columns, the MoE
+            # input gather's ahead of the waiting column-split exchange).
+            assert state.can_skip_owned_exit_waits(rows)
+            exit_free, _ = moe(
+                local,
+                local.float(),
+                rows,
+                rows,
+                rows,
+                project=True,
+                payload="bf16",
+                exit_wait=False,
+            )
+            exit_free = exit_free.clone()
+            # The waiting run's first collective also closes whatever source
+            # the exit-free run left open.
             actual, _ = moe(
                 local,
                 local.float(),
@@ -970,6 +987,25 @@ def _muse_tp_owned_forward_worker(
                 exit_wait=True,
             )
             actual = actual.clone()
+            repeat, _ = moe(
+                local,
+                local.float(),
+                rows,
+                rows,
+                rows,
+                project=True,
+                payload="bf16",
+                exit_wait=True,
+            )
+            if torch.equal(repeat.view(torch.int16), actual.view(torch.int16)):
+                # Only waits differ, so a run that repeats its bits keeps them.
+                assert torch.equal(
+                    exit_free.view(torch.int16), actual.view(torch.int16)
+                )
+            else:
+                # Experts that do not repeat their bits: within a repeat's spread.
+                spread = (repeat.float() - actual.float()).abs().max().item()
+                torch.testing.assert_close(exit_free, actual, atol=2 * spread, rtol=0)
             # Post projection borrows the generic producer; retain it before reuse.
             state.all_reduce.producer.data.fill_(torch.nan)
             torch.testing.assert_close(actual[:valid], expected, atol=2**-7, rtol=2**-7)
@@ -1028,6 +1064,23 @@ def _muse_owned_rows_default_cap_worker(rank, world_size, device):
         == (8192 * 8192 + world_size - 1) // world_size
     )
     assert state.can_use_owned_rows(8192) and not state.can_use_owned_rows(8193)
+    # Owned rows skip their exit waits only in decode (and verify) forwards
+    # below the QKVG all-to-all's rows, where the attention source stays below
+    # the producer midpoint: up to 4096 rows here.
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.models.muse_spark import (
+        MUSE_OWNED_QKVG_MIN_TOKENS,
+        _owned_exit_wait,
+    )
+
+    assert state.can_skip_owned_exit_waits(4096)
+    assert not state.can_skip_owned_exit_waits(4097)
+    for mode in ForwardMode:
+        for rows in (192, 193, MUSE_OWNED_QKVG_MIN_TOKENS - 1):
+            assert _owned_exit_wait(rows, state, mode) == (
+                mode != ForwardMode.DECODE
+            ), (mode, rows)
+        assert _owned_exit_wait(MUSE_OWNED_QKVG_MIN_TOKENS, state, mode), mode
     torch.cuda.synchronize()
     dist.barrier()
 
