@@ -47,6 +47,7 @@ class ShadowOccupancy {
 public:
     ShadowOccupancy(const BlockPool& pool, std::span<const CacheGroup> groups)
         : pool_{pool}, groups_{groups}, holes_by_bucket_(groups.size()), empty_parent_count_{pool.NumEmptyLcmBlocks()} {
+        if (pool_.Tails()) free_tails_ = static_cast<std::int64_t>(pool_.Tails()->Available());
         for (std::size_t i = 0; i < groups_.size(); ++i) {
             const std::span<const std::int64_t> holes = pool_.FreeSlotsByBucket(static_cast<std::uint32_t>(i));
             holes_by_bucket_[i].assign(holes.begin(), holes.end());
@@ -66,6 +67,7 @@ public:
         std::int32_t& occupied =
             remaining_occupied_.GetOrInsert(location.lcm_block_id, pool_.OccupiedCount(location.lcm_block_id));
         _assert(occupied > 0, "the shadow released the same location twice");
+        free_tails_ += reclaimableTails(group_id, location);
         const GroupAllocator& allocator = groups_[group_id].Allocator();
         std::vector<std::int64_t>& holes = holes_by_bucket_[group_id];
         const auto bucket = static_cast<std::size_t>(allocator.BucketOf(location));
@@ -87,6 +89,7 @@ public:
         auto* count = remaining_occupied_.Find(location.lcm_block_id);
         _assert(count != nullptr, "a restored location has no shadow occupancy");
         std::int32_t& occupied = *count;
+        free_tails_ -= reclaimableTails(group_id, location);
         const GroupAllocator& allocator = groups_[group_id].Allocator();
         const std::int32_t slots = pool_.Packing(group_id);
         std::vector<std::int64_t>& holes = holes_by_bucket_[group_id];
@@ -109,10 +112,22 @@ public:
 
     // Each group's placement demand uses its holes and a share of the
     // pool's empty parents, respecting fixed buckets and same-bucket pairs.
-    bool Fits(std::span<const BlockPlacementDemand> block_demands) const { return ParentShortfall(block_demands) == 0; }
+    bool Fits(std::span<const BlockPlacementDemand> block_demands) const {
+        return RemovalShortfall(block_demands) == 0;
+    }
 
-    // The empty parents the demand needs beyond those the shadow has: zero
-    // exactly when it fits. A Remove lowers it by at most one. It either adds
+    // One victim block can free at most one block's worth of tails and
+    // at most one parent. The same victim can contribute to both.
+    std::int64_t RemovalShortfall(std::span<const BlockPlacementDemand> block_demands) const {
+        const auto parents = ParentShortfall(block_demands);
+        if (!pool_.Tails()) return parents;
+        const auto& config = pool_.Tails()->Config();
+        const auto blocks = block_demands[config.group].TotalBlocks();
+        return std::max(parents, blocks - free_tails_ / config.parts);
+    }
+
+    // The empty parents the demand needs beyond those the shadow has.
+    // A Remove lowers it by at most one. It either adds
     // one hole, which shortens any bucket's and the total shortfall by at
     // most one block, or it empties its parent: one more empty parent, and
     // only holes leave. With pairs too, as NextPairBucket's buckets need the
@@ -138,6 +153,12 @@ public:
     std::size_t TouchedParents() const { return remaining_occupied_.size(); }
 
 private:
+    std::int64_t reclaimableTails(std::uint32_t group_id, CacheBlockLocation location) const {
+        const auto& tails = pool_.Tails();
+        if (!tails || group_id != tails->Config().group) return 0;
+        return tails->Reclaimable(pool_.ResolveCacheBlockId(group_id, location));
+    }
+
     const BlockPool& pool_;
     std::span<const CacheGroup> groups_;
     // Holds remaining_occupied_'s slots until the shadow dies, first in the
@@ -151,6 +172,7 @@ private:
     ParentOccupancy remaining_occupied_{&scratch_};
     std::vector<std::vector<std::int64_t>> holes_by_bucket_;
     std::int64_t empty_parent_count_{0};
+    std::int64_t free_tails_{0};
     // The demand with a fit's pairs in place, as wide as the widest group's
     // buckets (ParentsNeededForBucketsAndPairs).
     mutable std::vector<std::int64_t> pair_scratch_;

@@ -275,14 +275,13 @@ std::size_t HostCache::NumHostBoundariesThatFit(std::span<const std::uint32_t> g
     return planHostBoundaries(group_ids, buckets, boundaries, write_back_evictions_).num_placed;
 }
 
-// A Device source may be reused by the same plan. Guarantee fallback space
-// before selecting victims, without assuming that any current tail will land
-// compressed or that a particular victim will free its tail.
+// Trim only segments that cannot fit even in an empty tail pool. The
+// shadow accounts for actual spills reclaimed by the chosen victims.
 void HostCache::limitByTailCapacity(std::span<const std::uint32_t>& group_ids, std::span<const std::int32_t>& buckets,
                                     std::span<const HostSegmentRows>& segments) const {
     const auto& tails = store_.HostPool()->Tails();
     if (!tails) return;
-    std::size_t remaining = tails->Available() / tails->Config().parts;
+    std::int32_t remaining = tails->Config().capacity / tails->Config().parts;
     for (std::size_t i = 0; i < segments.size(); ++i) {
         const auto& segment = segments[i];
         for (std::size_t j = segment.first_row; j < segment.past_end_row; ++j) {

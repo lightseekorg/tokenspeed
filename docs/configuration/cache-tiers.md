@@ -214,8 +214,9 @@ configuration is
 - `tail_count` is the number of overflow slots in the existing Host budget.
   Each KV block is split into equal pages of up to 64 tokens. The scheduler
   must be able to reserve one tail per page of a write before compression.
-  Unused slots are returned on completion. Too few slots can prevent a
-  write, and overly dense packing can leave many tails occupied by raw pages.
+  Unused slots are returned on completion. Slot pressure can evict cached
+  raw pages even with free Host parents. A whole segment can still be
+  refused if it exceeds capacity or the required slots are pinned.
   Check the worker's `Host Huffman L2` log for usable parents, packing and
   pages per block. State and retraction snapshots retain their raw layout.
 - Choose exactly one codebook source. `online` learns from the first

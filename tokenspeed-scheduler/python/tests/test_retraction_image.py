@@ -529,6 +529,49 @@ def test_eviction_reserves_a_whole_segment_before_device_reuse(capacity):
     assert tails.available == capacity
 
 
+def test_write_back_reclaims_raw_tails_when_host_parents_are_still_free():
+    cfg = _make_config()
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
+    cfg.host_group_packing = [4]
+    cfg.snapshot_group_packing = [1]
+    cfg.set_host_tails(0, 2, 10)
+    scheduler = ts.Scheduler(cfg)
+    tails = scheduler.host_tails
+
+    def run_request(i):
+        rid = f"r{i}"
+        scheduler.submit_requests([_spec(rid, list(range(i * 16, i * 16 + 9)))])
+        plan = scheduler.next_execution_plan()
+        assert tuple(_find_forward_op(plan).request_ids) == (rid,)
+        _advance(scheduler, rid, [1220])
+        _finish(scheduler, rid)
+        return plan
+
+    # Independent five-page prefixes. The first write fills every tail during
+    # calibration. The next request cannot reuse them until the write ACK.
+    for i in range(3):
+        assert not _ops(run_request(i), ts.Cache.WriteBackOp)
+    first = run_request(3)
+    [store] = _ops(first, ts.Cache.WriteBackOp)
+    write = tails.begin_write(list(store.dst_pages[0]))
+    tails.report(write, [1] * 10)
+    assert not _ops(run_request(4), ts.Cache.WriteBackOp)
+    _ack_write_backs(scheduler, first, {})
+    assert tails.available == 0
+    assert scheduler.host_pool_free_blocks() > 0
+
+    # Reclaim only the raw prefix. The next two compressed writes can coexist.
+    for i in (5, 6):
+        plan = run_request(i)
+        [store] = _ops(plan, ts.Cache.WriteBackOp)
+        write = tails.begin_write(list(store.dst_pages[0]))
+        assert len(set(write.ids)) == 10
+        tails.report(write, [0] * 10)
+        _ack_write_backs(scheduler, plan, {})
+        assert tails.available == 10
+    assert scheduler.host_pool_cached_blocks() == 10
+
+
 def test_tail_config_requires_local_write_back_and_raw_snapshot_geometry():
     cfg = _make_config()
     cfg.set_host_tails(0, 2, 3)

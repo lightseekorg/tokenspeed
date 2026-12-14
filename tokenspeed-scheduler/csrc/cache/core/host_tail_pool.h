@@ -75,6 +75,15 @@ public:
         return free_.size();
     }
 
+    // Only published rows can be eviction victims. Unused slots were
+    // returned at ACK and cannot be counted a second time.
+    std::int64_t Reclaimable(std::int32_t block) const {
+        std::lock_guard lock(mutex_);
+        const auto& row = *rows_.at(block);
+        if (row.state != State::Ready) return 0;
+        return std::ranges::count_if(row.ids, [](auto id) { return id >= 0; });
+    }
+
     // A write ticket observes a row but never owns its slots. Only the
     // block's reservation can retire the row, even if a ticket outlives it.
     class Reservation {

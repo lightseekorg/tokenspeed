@@ -263,8 +263,11 @@ For local, single-rank write-back with a compressed full-history group,
 each new Host block owns a reservation for one overflow slot per part.
 A write ticket identifies that reservation without extending its lifetime.
 Both eviction segments and retraction boundaries must fit whole, even
-when every part spills. Retraction can place the remainder in the raw
-snapshot pool. After the copy fence the worker reports which parts spilled.
+when every part spills. The placement shadow counts free slots plus the
+actual raw parts held by tentative victims. Restoring a victim removes
+that credit. A shortage can therefore trigger eviction even with empty
+Host parents. Retraction can place the remainder in the raw snapshot pool.
+After the copy fence the worker reports which parts spilled.
 The write ACK returns unused slots before publication. Each raw part keeps
 its slot until the last Host block reference drops, including image and
 load pins. This requires a single writer's feedback. Shared, sharded and

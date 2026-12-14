@@ -915,6 +915,35 @@ TEST(CacheEvictionPlan, SelectionStopsAtTheFirstSelectionAfterWhichTheDemandFits
     EXPECT_GT(stops.size(), 4u) << "the demands stop at many different selections";
 }
 
+TEST(ShadowOccupancy, OnlyRetainedTailsFundNewBlocksAndRestoringVictimsUndoesTheCredit) {
+    const CacheGroupSpec history{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
+    std::vector<CacheGroup> groups;
+    groups.emplace_back(history, std::make_unique<GroupAllocator>(1, 0, 1, 0), MakePrefixMatcher(history));
+    BlockPool host{2, {4}, HostTailConfig{.group = 0, .parts = 2, .capacity = 6}};
+    const auto blocks = host.AcquireBlocks(0, 3);
+    ASSERT_EQ(blocks.size(), 3);
+    std::vector<std::int32_t> ids;
+    for (const auto& block : blocks) ids.push_back(host.ResolveCacheBlockId(0, block->Location()));
+    const auto& tails = host.Tails();
+    tails->Report(tails->BeginWrite(ids), {0, 0, 1, 0, 0, 1});
+    tails->Commit(ids);
+    const std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {3}}};
+    CacheEvictionPlan plan{host, groups};
+    EXPECT_FALSE(plan.Fits(demand));
+    std::size_t next = 0;
+    ASSERT_TRUE(plan.SelectUntilFits(demand, [&] {
+        if (next == blocks.size()) return false;
+        plan.Remove(0, blocks[next++]->Location());
+        return true;
+    }));
+    EXPECT_EQ(next, 3);
+    plan.Restore(0, blocks[0]->Location());
+    EXPECT_TRUE(plan.Fits(demand));
+    plan.Restore(0, blocks[1]->Location());
+    EXPECT_FALSE(plan.Fits(demand));
+    EXPECT_EQ(tails->Available(), 4);
+}
+
 TEST(ShadowOccupancy, AReleasedHostParentCannotAlsoLeaveHistorySlotsBehind) {
     const CacheGroupSpec history{.cache_blocks_per_lcm_block = 6, .block_granularity = 4};
     const CacheGroupSpec state{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0};
