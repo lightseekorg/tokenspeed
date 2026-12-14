@@ -4238,10 +4238,10 @@ A launch does four things:
 2. **Gate/up GEMM** with fused SiLU-and-mul, requantizing the intermediate to
    MXFP4.
 3. **Down GEMM**, writing BF16 per-route rows.
-4. **Combine** in slot order, skipped with `do_finalize=False`. In Qwen4
-   hyper-connection models the deferred finalize runs inside the next
-   combine-norm launch (`triton_hyperconnection_finalize_combine_norm`,
-   bitwise the same), one launch shorter.
+4. **Combine** in slot order, skipped with `do_finalize=False`. When the next
+   operation is a hyper-connection combine-norm, the deferred finalize runs
+   inside that launch (`triton_hyperconnection_finalize_combine_norm`, bitwise
+   the same), one launch shorter.
 
 Both GEMMs are scaled `e2m1 x e2m1` MFMAs that load weights straight into
 registers. Every schedule computes each route row on its own and combines in
@@ -4903,8 +4903,8 @@ itself.
 ### gfx950 Qwen4 hyper-connection mix
 
 `gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for HC4
-Qwen4-style streams (registered for H2048 / H2560 and R256 / R320) at every
-row count. Decode batches run as two Gluon launches: a split-K down projection
+streams (registered for H2048 / H2560 and R256 / R320) at every row count.
+Decode batches run as two Gluon launches: a split-K down projection
 and an up projection whose epilogue applies the gate. A batch takes this path
 when it has at most 256 rows and its down launch has at most 640 workgroups.
 The row maximum is 256 rows at H2048 / R256 and 192 rows at H2560 / R320.
@@ -4948,7 +4948,7 @@ never reaches memory.
 #### Algorithm
 
 The down projection splits `K = 4 * H` into slices, one per workgroup, with
-16-wide weight tiles. At `4 * H <= 8192` (Qwen4, H2048 / R256) up to 128 rows
+16-wide weight tiles. At `4 * H <= 8192` (H2048 / R256) up to 128 rows
 use 512-deep slices of 16 rows, one wave each (`17 * 16` workgroups per 16
 rows; 192 rows use four-wave 64-row tiles, 256 rows two-wave 32-row tiles of
 1024-deep slices); at H2560 / R320 the 20 slices of 512 lose beyond 48 rows,
