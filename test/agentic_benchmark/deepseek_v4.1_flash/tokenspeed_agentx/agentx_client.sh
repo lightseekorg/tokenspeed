@@ -51,7 +51,6 @@ extra_inputs='{"chat_template_kwargs":{"reasoning_effort":"high","thinking":true
 
 export AIPERF_REQUIRED_SERVER_METRIC_PREFIX='tokenspeed:'
 export AIPERF_HTTP_KEEPALIVE_TIMEOUT=60
-export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true
 export AIPERF_DATASET_WEKA_LIVE_ASSISTANT_RESPONSES=0
 export ENABLE_AGENTX_POWER=0 REQUIRE_POWER=0 EVAL_ONLY=false
 export WEKA_LOADER_OVERRIDE=semianalysis_cc_traces_weka_062126

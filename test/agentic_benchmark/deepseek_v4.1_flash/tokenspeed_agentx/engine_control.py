@@ -169,23 +169,31 @@ def wait_ready(
                 timeout=120.0,
             )
             completion_tokens = reply["usage"]["completion_tokens"]
+            finish_reason = reply["choices"][0]["finish_reason"]
             if completion_tokens <= 0:
                 raise RuntimeError(f"smoke request returned empty completion: {reply}")
+        except (
+            OSError,
+            urllib.error.URLError,
+            RuntimeError,
+            KeyError,
+            IndexError,
+        ) as error:
+            if time.monotonic() > deadline:
+                raise TimeoutError(str(error)) from error
+            print(json.dumps({"pending": str(error)}), flush=True)
+        else:
             print(
                 json.dumps(
                     {
                         "ready": True,
                         "completion_tokens": completion_tokens,
-                        "finish": reply["choices"][0]["finish_reason"],
+                        "finish": finish_reason,
                     }
                 ),
                 flush=True,
             )
             return
-        except (OSError, urllib.error.URLError, RuntimeError, KeyError) as error:
-            if time.monotonic() > deadline:
-                raise TimeoutError(str(error)) from error
-            print(json.dumps({"pending": str(error)}), flush=True)
         time.sleep(15)
 
 

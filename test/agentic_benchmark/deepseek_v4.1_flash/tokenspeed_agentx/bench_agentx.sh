@@ -26,7 +26,7 @@ set -euo pipefail
 
 DURATION="${DURATION:-3600}"
 DRAIN_TIMEOUT=1800
-CLIENT_TIMEOUT=8400
+CLIENT_TIMEOUT="${CLIENT_TIMEOUT:-$((DURATION + 4800))}"
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 JOBID="${SLURM_JOB_ID:?use the Slurm allocation the server runs in}"

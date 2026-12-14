@@ -62,6 +62,23 @@ load_deployment_config() {
             KVSTORE_GB=185
             DEFAULT_CONCURRENCY=6800
             ;;
+        7p1d_dep4_dep32_ds3)
+            # 28P + 32D (60 GPUs, 15 nodes): mid-interactivity DEP32 knee point.
+            PREFILL_WORKERS=7
+            PREFILL_GPUS_PER_WORKER=4
+            PREFILL_NODES=7
+            DECODE_NODES=8
+            DECODE_GPUS=32
+            DSPARK_BLOCK_SIZE=3
+            SPEC_NUM_STEPS=3
+            SPEC_NUM_DRAFT_TOKENS=4
+            SYNTHETIC_AL=2.90
+            DECODE_MAX_NUM_SEQS=3072
+            DECODE_MAX_CG=96
+            DECODE_EXTRA_SLOTS=256
+            KVSTORE_GB=195
+            DEFAULT_CONCURRENCY=13200
+            ;;
         4p1d_dep4_dep32_ds5)
             # 16P + 32D (48 GPUs, 12 nodes): high-interactivity DEP32 point.
             PREFILL_WORKERS=4
@@ -98,7 +115,7 @@ load_deployment_config() {
             ;;
         *)
             echo "Unknown DEPLOYMENT: $deployment" >&2
-            echo "Valid deployments: 4p1d_dep4_dep16_ds3 7p1d_dep2_dep16_ds3 4p1d_dep4_dep32_ds5 3p1d_dep4_dep32_ds5" >&2
+            echo "Valid deployments: 4p1d_dep4_dep16_ds3 7p1d_dep2_dep16_ds3 7p1d_dep4_dep32_ds3 4p1d_dep4_dep32_ds5 3p1d_dep4_dep32_ds5" >&2
             return 2
             ;;
     esac

@@ -11,10 +11,11 @@ All deployments share one launcher (`serve_pd.sh`), one benchmark runner
 the target operating point with `DEPLOYMENT` and the speculative decoding mode
 with `SPEC_MODE`:
 
-| `DEPLOYMENT` | Topology | Serving GPUs / nodes | DSpark (`k` / golden AL) | Decode max batch / extra slots | Default concurrency |
+| `DEPLOYMENT` | Topology | Serving GPUs / nodes | DSpark (`k` / golden acceptance length) | Decode max batch / extra slots | Default concurrency |
 | --- | --- | --- | --- | --- | --- |
 | `4p1d_dep4_dep16_ds3` | 4x DEP4 prefill + DEP16 decode | 32 / 8 (+1 frontend) | `k=3` / 2.90 | 160 / 256 | 7600 |
 | `7p1d_dep2_dep16_ds3` | 7x DEP2 prefill + DEP16 decode | 30 / 8 (+1 frontend) | `k=3` / 2.90 | 128 / 256 | 6800 |
+| `7p1d_dep4_dep32_ds3` | 7x DEP4 prefill + DEP32 decode | 60 / 15 (+1 frontend) | `k=3` / 2.90 | 96 / 256 | 13200 |
 | `4p1d_dep4_dep32_ds5` | 4x DEP4 prefill + DEP32 decode | 48 / 12 (+1 frontend) | `k=5` / 3.51 | 38 / 192 | 7200 |
 | `3p1d_dep4_dep32_ds5` | 3x DEP4 prefill + DEP32 decode | 44 / 11 (+1 frontend) | `k=5` / 3.51 | 22 / 192 | 4600 |
 
@@ -24,6 +25,7 @@ with `SPEC_MODE`:
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `4p1d_dep4_dep16_ds3` | 1,254,275 | 9,078.8 | 18,157.6 | 125.69 | 1,028,697 / 0 |
 | `7p1d_dep2_dep16_ds3` | 1,221,307 | 8,822.4 | 16,541.9 | 146.27 | 933,782 / 0 |
+| `7p1d_dep4_dep32_ds3` | 1,175,289 | 8,508.6 | 15,953.6 | 176.53 | 1,789,998 / 425 |
 | `4p1d_dep4_dep32_ds5` | 876,949 | 6,286.3 | 9,429.5 | 265.54 | 1,050,025 / 0 |
 | `3p1d_dep4_dep32_ds5` | 661,133 | 4,659.2 | 6,406.4 | 316.40 | 714,989 / 2 |
 
@@ -77,6 +79,12 @@ srun --jobid=YOUR_HELD_JOB_ID --overlap --nodes=1 --ntasks=1 --pty \
   --container-workdir="$SOURCE_ROOT" --container-remap-root --no-container-mount-home \
   --container-writable --container-save="$SHARED/dsv41-agentx.sqsh" bash
 ```
+
+Replace the placeholders before running:
+
+* `/path/to/tokenspeed` (`SOURCE_ROOT`): absolute path to this TokenSpeed checkout on shared storage.
+* `/path/to/shared` (`SHARED`): absolute path to shared storage mounted identically on every node for the saved container image, Hugging Face caches, and client checkout.
+* `YOUR_HELD_JOB_ID`: Slurm job ID of an existing held multi-node GB300 allocation.
 
 Inside the container, build from the checkout and download the pinned model and
 trace snapshots:
