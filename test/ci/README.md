@@ -60,7 +60,7 @@ as satisfied.
 Pull requests and manual runs start each hardware workflow on its own. Pushes
 to `main` start the `Main Tests` workflow instead, which calls AMD MI350 Tests,
 AMD MI450 Tests, AMD Kernel Benchmark, NVIDIA B200 Tests, NVIDIA GB200 Tests,
-NVIDIA GB300 Tests and Ascend NPU Tests on the same commit. The next `main`
+NVIDIA GB300 Tests, and Ascend NPU Tests on the same commit. The next `main`
 commit waits until all of them finish, and only the newest waiting commit is
 kept, so every tested `main` commit has results from every hardware group.
 
