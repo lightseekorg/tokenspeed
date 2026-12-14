@@ -770,10 +770,12 @@ class EagleHarness(Eagle4):
             self._carried_verify_num = 0
             return
         self._round_slots |= slots
+        # A joined batch has two requests or more: whether its verify narrows
+        # (a batch's buckets hold a request's, so does any batch's).
         if (
             self.measurement is None
             and self._round_published
-            and len(self.decode_graph_query_capacities(1)) > 1
+            and len(self.decode_graph_query_capacities(2)) > 1
         ):
             self._carried_verify_num = max(
                 self._carried_verify_num, self._wait_verify_num()

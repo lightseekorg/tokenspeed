@@ -992,15 +992,23 @@ def test_the_last_round_slot_still_narrows(tmp_path) -> None:
 
 @needs_host_chain
 @torch.inference_mode()
-def test_a_batch_a_prefill_joined_verifies_at_both_rounds_widths(tmp_path) -> None:
+@pytest.mark.parametrize("nodes", [NODES, 8])
+def test_a_batch_a_prefill_joined_verifies_at_both_rounds_widths(
+    tmp_path, nodes
+) -> None:
     """A prefill-only round's request joins the decode batch whose trees the
     round before drafted, and its publish overwrites that round's
     ``verify_num``: the joined batch verifies at the wider of the two rounds'
-    widths (not the full window, nor the prefill round's alone)."""
+    widths (not the full window, nor the prefill round's alone). An 8-node
+    window narrows a batch's verify (width 4) but not one request's, so the
+    decode round's ``verify_num`` is carried too."""
     _write_cost_data(
-        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+        str(tmp_path),
+        verify_slope=0.06,
+        tree_verify_widths=(0, 5, 11, 31) if nodes == NODES else (0, 3, 7),
     )
-    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    shape = replace(_TREE, nodes=nodes)
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=shape)
     drafter = rounds.drafter
     rng = random.Random(3)
     verify_nums = []
@@ -1011,6 +1019,7 @@ def test_a_batch_a_prefill_joined_verifies_at_both_rounds_widths(tmp_path) -> No
         drafter.finish_round(ctx, rounds.graph_bs(1))
         drafter.complete_round()
         verify_nums.append(int(drafter.policy.verify_num.item()))
+    assert drafter._carried_verify_num == verify_nums[0]
     capacities = drafter.decode_graph_query_capacities(2)
     assert len(capacities) > 1
     rounds.buffers.req_pool_indices_host = (0, 1)
