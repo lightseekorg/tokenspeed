@@ -977,7 +977,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                         });
                 let peers = pd::start(
                     py,
-                    &bootstrap,
+                    bootstrap,
                     outbox.get(),
                     &mut pd_shutdown,
                     transfer_metrics,
