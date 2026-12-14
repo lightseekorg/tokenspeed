@@ -4,21 +4,7 @@ name: NVIDIA B200 Tests
 # without waiting for the other groups' jobs to finish. Pull requests always
 # start it, so it always reports `finish`; plan.py decides which tasks run.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "python/pyproject.toml"
-      - "python/tokenspeed/**"
-      - "tokenspeed-kernel/**"
-      - "tokenspeed-kernel-amd/**"
-      - "tokenspeed-mla/**"
-      - "tokenspeed-engine/**"
-      - "tokenspeed-scheduler/**"
-      - "test/**"
-      - ".github/workflows/nvidia-b200-tests.yml"
-      - ".github/actions/run-arc/**"
-      - ".github/workflows/nvidia-b200-tests-pack.yml"
-      - ".github/actions/run-slurm-pack/**"
+  workflow_call:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
