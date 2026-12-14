@@ -4481,6 +4481,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// per-step polling latency in `wait_for_head_forward()` and instead wake
     /// immediately on the blocking `commit_down_to` event wait.
     fn async_complete(&self) -> bool {
+        // Keep gated on peer prefix sharing for now: while non-peer prefill
+        // paths (e.g. PD transfer, disk/L3, shared L2) could also benefit from
+        // non-blocking completion, those scenarios have not been tested yet.
         self.peer.is_some()
             // Only P-role prefill enables async_complete; exclude Decode/Fused
             // to avoid adding up to 500 us per-step polling overhead to decode.
