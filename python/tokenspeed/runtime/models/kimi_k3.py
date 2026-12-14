@@ -118,6 +118,7 @@ from tokenspeed_kernel.ops.moe._cute_dsl.latent_tail import multicast_backend_av
 from tokenspeed_kernel.ops.quantization import quantize_fp8_with_gate
 from tokenspeed_kernel.ops.quantization.flashinfer import fp4_quantize
 from tokenspeed_kernel.ops.residual import attn_res_fwd, attn_res_fwd_available
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from torch import nn
 
@@ -2751,11 +2752,8 @@ class KimiLinearMoE(nn.Module):
                 layer_index,
                 peer_weights,
             )
-        # Router (gate+topk) and shared experts run on this stream,
-        # overlapped with the main-stream routed chain
-        # (down_proj -> fused SiTU MoE -> up_proj). Collectives stay on the default
-        # stream (aux-stream collectives can deadlock across ranks), except the
-        # <=32-row shared reduce-scatter, which stays in the branch.
+        # MegaMoE polls its peers and needs the full GPU. Shared-expert work
+        # can overlap the local projections on either side of it.
         self.stream_fork = StreamFork(alt_stream)
         self.num_experts = config.num_experts
         # Routed-expert slots: the router emits slot ids when a placement is set.
@@ -3856,6 +3854,8 @@ class KimiLinearMoE(nn.Module):
         (the whole replica at attention TP 1). The shared experts shard over the
         attention-TP group and read all of the replica's rows; their partial
         sums reduce-scatter onto the slices, and the outputs gather back.
+        In decode graphs, the shared reduction overlaps routed normalization
+        and up projection after EP combine.
         """
         counts = (
             ctx.collective_global_num_tokens
@@ -3926,8 +3926,9 @@ class KimiLinearMoE(nn.Module):
                 up_clamp=self.shared_experts.act_fn.linear_beta,
             )
 
+        graph_phase = get_is_cuda_graph_phase()
         with self.stream_fork.scope(
-            enable=get_is_cuda_graph_phase(),
+            enable=graph_phase,
             overlap=get_is_capture_mode(),
         ) as fork:
             shared_output = None
@@ -4091,31 +4092,43 @@ class KimiLinearMoE(nn.Module):
                     routed_output.contiguous(), group=self.mapping.moe.ep_group
                 )[:num_tokens]
 
+            # Idle replicas still join EP combine. A rank with no local rows
+            # in a busy replica must also join both TP collectives.
+            if replica_tokens == 0:
+                return prefix_sum
+            if self.mapping.attn.tp_size > 1:
+                with fork.branch_after_main():
+                    shared_output = token_reduce_scatter(
+                        shared_output, self.mapping.attn.tp_group, replica_slices
+                    )
+
             if num_tokens > 0 and self.routed_expert_norm is not None:
                 routed_output = self.routed_expert_norm(routed_output)
 
             projected = None
-            if (
-                shared_communication is not None
-                and self.execution_plan.owns_ep_communication
-                and num_tokens > 0
-                and not self.routed_expert_up_proj.narrowed
+            if num_tokens > 0 and (
+                (self.mapping.attn.tp_size > 1 and graph_phase)
+                or (
+                    shared_communication is not None
+                    and self.execution_plan.owns_ep_communication
+                    and not self.routed_expert_up_proj.narrowed
+                )
             ):
                 projected, _ = self.routed_expert_up_proj(routed_output)
 
-        # An idle replica still joined the expert-parallel exchange above; all
-        # of its attention-TP ranks skip the replica-local collectives together.
-        if replica_tokens == 0:
-            return prefix_sum
-        if self.mapping.attn.tp_size > 1:
-            shared_output = token_reduce_scatter(
-                shared_output, self.mapping.attn.tp_group, replica_slices
-            )
         if num_tokens == 0:
             output = local_prefix
         elif projected is not None:
             output = add3(local_prefix, projected, shared_output)
         else:
+            # Decode autotuning runs outside graph capture. Tune the graph's
+            # plain projection while still warming the fused eager path below.
+            if (
+                self.mapping.attn.tp_size > 1
+                and is_warming_up()
+                and ctx.forward_mode.is_decode()
+            ):
+                self.routed_expert_up_proj(routed_output)
             output = self.routed_expert_up_proj.forward_add3(
                 routed_output,
                 local_prefix,
@@ -4124,11 +4137,10 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
-            # Consumers (next layer's AttnRes mix + attn_reduce, capture taps,
-            # final output norm, or the per-stage clone at PPStageState handoff)
-            # finish before the next layer reuses comm_buff.
+            # The next layer can retain this residual through in-place AttnRes;
+            # its shared-expert reduce-scatter overwrites the same comm buffer.
             output = token_all_gather(
-                output, self.mapping.attn.tp_group, replica_slices, safe=False
+                output, self.mapping.attn.tp_group, replica_slices, safe=True
             )
         return output
 
@@ -5454,7 +5466,9 @@ class KimiLinearModel(nn.Module):
             group = process_group_manager.get_process_group(
                 "gloo", group_ranks, name="moe_weights"
             )
-            partition = ExpertPartition(config.num_experts, group.rank(), group.size())
+            # Equal physical shards keep peer descriptors identical on all ranks.
+            slots = ceil_div(config.num_experts, group.size()) * group.size()
+            partition = ExpertPartition(slots, group.rank(), group.size())
             store = create_peer_weight_store(
                 partition=partition,
                 group=group,
@@ -5466,7 +5480,9 @@ class KimiLinearModel(nn.Module):
                 handle_type="fabric",
                 solution="cuda",
             )
-            self.peer_weights = MoEPeerWeights(partition=partition, store=store)
+            self.peer_weights = MoEPeerWeights(
+                partition=partition, store=store, num_logical_experts=config.num_experts
+            )
 
         # Agree on parsed sizes before any shared-expert subgroup is created.
         shared_size = envs.TOKENSPEED_KIMI_K3_SHARED_EXPERT_TP_SIZE.get()
@@ -6744,6 +6760,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
         # Every placed slot is filled from the logical expert it holds,
         # replicas included.
         expert_placement = self.expert_placement
+        peers = self.model.peer_weights
         moe_loader = build_moe_checkpoint_loader(
             params_dict=params_dict,
             expert_schema=ExpertCheckpointSchema(
@@ -6754,16 +6771,9 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 if expert_placement is None
                 else expert_placement.num_physical_experts
             ),
-            ep_rank=(
-                self.mapping.moe_weight_group.index(self.mapping.rank)
-                if self.model.peer_weights is not None
-                else self.mapping.moe.ep_rank
-            ),
-            ep_size=(
-                len(self.mapping.moe_weight_group)
-                if self.model.peer_weights is not None
-                else self.mapping.moe.ep_size
-            ),
+            ep_rank=peers.partition.rank if peers else self.mapping.moe.ep_rank,
+            ep_size=peers.partition.size if peers else self.mapping.moe.ep_size,
+            num_storage_slots=peers.partition.num_experts if peers else None,
             expert_placement=expert_placement,
         )
 
