@@ -34,7 +34,9 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 from tokenspeed.runtime.models.qwen3_5 import Qwen3_5ForCausalLM  # noqa: E402
-from tokenspeed.runtime.models.qwen3_omni import Qwen3OmniMoeTextModel  # noqa: E402
+from tokenspeed.runtime.models.qwen3_omni import (  # noqa: E402
+    Qwen3OmniMoeForConditionalGeneration,
+)
 
 TP = 2
 HIDDEN = 8
@@ -53,12 +55,7 @@ class _DeferredReduceLayer:
         self.partial: torch.Tensor | None = None
         self.residual: torch.Tensor | None = None
 
-    def __call__(self, *args, **kwargs):
-        # Qwen3.5 passes keywords; Qwen3-Omni passes (positions, hidden, ctx, residual).
-        if args:
-            _, hidden_states, _, residual = args
-        else:
-            hidden_states, residual = kwargs["hidden_states"], kwargs["residual"]
+    def __call__(self, positions, hidden_states, ctx, residual, aux_hidden_states):
         stream = hidden_states * TP + (0 if residual is None else residual)
         self.input_stream = stream.clone()
         self.partial = stream * 0.5
@@ -66,7 +63,10 @@ class _DeferredReduceLayer:
         return self.partial.clone(), stream
 
 
-@pytest.mark.parametrize("model_cls", [Qwen3_5ForCausalLM, Qwen3OmniMoeTextModel])
+@pytest.mark.parametrize(
+    "model_cls",
+    [Qwen3_5ForCausalLM, Qwen3OmniMoeForConditionalGeneration.model_cls],
+)
 def test_deepstack_enters_the_reduced_stream_once(model_cls):
     layers = [_DeferredReduceLayer() for _ in range(NUM_DEEPSTACK + 1)]
     model = SimpleNamespace(
@@ -74,7 +74,6 @@ def test_deepstack_enters_the_reduced_stream_once(model_cls):
         layers_to_capture=set(),
         _dflash_capture_idx_map={},
         norm=None,
-        hidden_size=HIDDEN,
         config=SimpleNamespace(hidden_size=HIDDEN),
     )
     x = torch.randn(3, HIDDEN)

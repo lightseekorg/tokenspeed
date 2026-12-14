@@ -49,6 +49,10 @@ Query rows are tiled, in even tiles, under `max_logits_bytes`. The cap includes
 the persistent sort or selection buffers as well as the logits; one row
 remains legal when its workspace exceeds the cap.
 
+The startup's dummy extend has no prefix, so its rows sort at one window
+width. Under kernel warmup the selection also runs its first row tile, into
+scratch, through every sort width and the top-k path it did not take.
+
 ## Decode selection
 
 The dense decode scores each query row's visible pools into an FP32 row as wide

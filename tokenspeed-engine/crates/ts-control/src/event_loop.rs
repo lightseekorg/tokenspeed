@@ -1779,6 +1779,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             for reason in request.peer_local_reasons {
                 metrics.peer.decision(&reason);
             }
+            for (reason, tokens) in request.peer_unreused_tokens {
+                metrics.peer.unreused_tokens(&reason, tokens);
+            }
             for (expected, actual, outcome) in request.peer_usage {
                 metrics.peer.usage(expected, actual, outcome);
             }
@@ -4095,6 +4098,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 if let Some(usage) = self.outputs.peer_usage(&rid) {
                     usage.window = Some((begin, end));
                     usage.disposition = "unused_after_landing";
+                    if usage.actual.is_some() && usage.local_reason.is_none() {
+                        usage.local_reason = Some("landing_admission_fallback".to_owned());
+                    }
                     if let Some(start) = usage.lookup_at.take() {
                         metrics
                             .peer
