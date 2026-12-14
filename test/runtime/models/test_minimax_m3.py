@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -163,6 +164,10 @@ def test_minimax_m3_attention_family_selects_msa() -> None:
     assert model_config.attention_arch is AttentionArch.MSA
 
 
+# These fixtures isolate attention-config generation and CPU router/cache binding.
+# ModelConfig performs checkpoint discovery; ServerArgs also resolves launch
+# topology and hardware-dependent defaults. Keep those startup paths out of this
+# check. The attention specs, routers and cache pool constructed below are real.
 def _msa_model_config() -> SimpleNamespace:
     config = _tiny_config()
     return SimpleNamespace(
@@ -171,6 +176,7 @@ def _msa_model_config() -> SimpleNamespace:
         context_len=4096,
         num_attention_heads=8,
         num_key_value_heads=4,
+        num_attention_layers=config.text_config.num_hidden_layers,
         head_dim=16,
         dtype=torch.bfloat16,
     )
@@ -185,6 +191,7 @@ def _msa_server_args(**overrides) -> SimpleNamespace:
         speculative_num_draft_tokens=1,
         spec_context_pad=0,
         attention_backend="trtllm",
+        skip_softmax_threshold=0.0,
         drafter_attention_backend=None,
         max_num_seqs=16,
         disaggregation_decode_extra_slots=0,
@@ -215,6 +222,66 @@ def test_msa_config_kv_cache_dtype_guards() -> None:
         MSAConfig.generate(
             _msa_server_args(kv_cache_quant_method="per_token_head"), model_config
         )
+
+
+@pytest.mark.parametrize("dense_backend", [None, "triton"])
+@pytest.mark.parametrize("threshold", [0.0, 0.1])
+def test_msa_binds_real_dense_and_sparse_leaves(dense_backend, threshold) -> None:
+    from tokenspeed.runtime.layers.attention.backends.paged.msa import (
+        MSAHybridAttnBackend,
+    )
+    from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
+    from tokenspeed.runtime.layers.attention.kv_cache.factory import (
+        create_cache_arena,
+        create_cache_pool,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
+        prepare_cache_setup,
+    )
+
+    model_config = _msa_model_config()
+    args = _msa_server_args(
+        attention_backend=dense_backend,
+        skip_softmax_threshold=threshold,
+        kv_cache_dtype="bfloat16",
+        kv_offload_config=None,
+        max_total_tokens=256,
+        enable_prefix_caching=True,
+    )
+    config = replace(
+        MSAConfig.generate(args, model_config), device="cpu", context_len=256
+    )
+    spec = config.component(MSAConfig)
+    setup = prepare_cache_setup(
+        family="msa",
+        server_args=args,
+        model_config=model_config,
+        attn_config=config,
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=4 * 1024**2,
+        probe_batch_rows=None,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    pool = create_cache_pool(
+        setup.spec, config, arena, num_layers=model_config.num_attention_layers, rank=0
+    )
+    backend = MSAHybridAttnBackend(config, spec)
+    # Binding constructs the real leaves; model-only tests missed this startup
+    # boundary and allowed an MSAConfig to reach the MHA constructor.
+    backend.set_cache_pool(pool)
+    backend.init_cuda_graph_state(config.max_bs)
+    dense = backend.full_router.leaves["full_attention"]
+    sparse = backend.sparse_router.leaves["full_attention"]
+    assert dense.cache_pool is pool and sparse.cache_pool is pool
+    assert dense.kernel_solution == dense_backend
+    assert dense.skip_softmax_threshold == threshold
+    assert dense.tp_q_head_num == sparse.tp_q_head_num == 2
+    assert dense.tp_kv_head_num == sparse.tp_kv_head_num == 1
+    assert config.component(MSAConfig) is spec
+    assert spec.backend_name == "msa"
 
 
 @pytest.mark.skipif(

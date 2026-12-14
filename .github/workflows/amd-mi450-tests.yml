@@ -4,19 +4,7 @@ name: AMD MI450 Tests
 # without waiting for the other groups' jobs to finish. Pull requests always
 # start it, so it always reports `finish`; plan.py decides which tasks run.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "python/pyproject.toml"
-      - "python/tokenspeed/**"
-      - "tokenspeed-kernel/**"
-      - "tokenspeed-kernel-amd/**"
-      - "tokenspeed-mla/**"
-      - "tokenspeed-engine/**"
-      - "tokenspeed-scheduler/**"
-      - "test/**"
-      - ".github/workflows/amd-mi450-tests.yml"
-      - ".github/actions/run-arc/**"
+  workflow_call:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]

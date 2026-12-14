@@ -897,6 +897,71 @@ def _run_with_cuda_memory_saver(check, *, timeout=90):
         )
 
 
+@torch.inference_mode()
+def _check_native_tp_shared_tail_on_cuda():
+    from tokenspeed_kernel.ops.activation.triton import add3
+    from tokenspeed_kernel.ops.gemm import kimi3_latent_projection
+    from tokenspeed_kernel.ops.layernorm import rmsnorm
+
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.named_region("executor_inputs"):
+        weight = torch.randn(7168, 3584, device="cuda", dtype=torch.bfloat16) * 0.01
+        latent = torch.randn(59, 3584, device="cuda", dtype=torch.bfloat16)
+        norm_weight = torch.ones(3584, device="cuda", dtype=torch.bfloat16)
+        prefix = torch.randn(59, 7168, device="cuda", dtype=torch.bfloat16)
+        shared = torch.randn_like(prefix)
+    inputs = [
+        (value, value.data_ptr(), value.cpu())
+        for value in (weight, latent, norm_weight, prefix, shared)
+    ]
+    main, aux = torch.cuda.Stream(), torch.cuda.Stream()
+    fork = StreamFork(aux)
+
+    def tail(rows, *, overlap):
+        with fork.scope(enable=True, overlap=overlap):
+            with fork.branch_after_main():
+                # A one-device stand-in for RS's fresh output allocation.
+                reduced = shared[:rows].clone()
+            normalized = rmsnorm(latent[:rows], norm_weight, 1e-6)
+            projected = kimi3_latent_projection(normalized, weight)
+        return add3(prefix[:rows], projected, reduced)
+
+    main.wait_stream(torch.cuda.current_stream())
+
+    def capture_and_check():
+        with torch.cuda.stream(main):
+            for rows in (57, 59):
+                expected = tail(rows, overlap=False).cpu()
+                graph = torch.cuda.CUDAGraph()
+                with saver.cuda_graph(graph, pool=None, stream=main, tag="cuda_graph"):
+                    output = tail(rows, overlap=True)
+                graph.replay()
+                torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+                torch.cuda.synchronize()
+                graph.reset()
+
+    for _ in range(3):
+        capture_and_check()
+        # DeviceHandle retires graphs before releasing native TP communication.
+        torch._C._cuda_clearCublasWorkspaces()
+        saver.pause()
+        torch.cuda.empty_cache()
+        ordinary_bytes = _ordinary_cuda_bytes()
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume()
+        for value, pointer, reference in inputs:
+            assert value.data_ptr() == pointer
+            torch.testing.assert_close(value.cpu(), reference, rtol=0, atol=0)
+    capture_and_check()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA VMM")
+def test_native_tp_shared_tail_survives_repeated_memory_release():
+    _run_with_cuda_memory_saver(_check_native_tp_shared_tail_on_cuda, timeout=180)
+
+
 def _check_retained_gdn_on_cuda():
     from test.runtime.test_gdn_deferred_state import case, conv, fold, refresh, run
 
