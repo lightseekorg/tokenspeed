@@ -1695,7 +1695,7 @@ def test_the_fused_decode_topk_is_pinned_only_where_every_round_fits(
     cap = dsa_cute_dsl.FUSED_DECODE_TOPK_MAX_REQUESTS
     monkeypatch.setitem(global_server_args_dict, "max_num_seqs", cap)
     if _indexer_attention(index_topk=2048).decode_topk_solution is None:
-        pytest.skip("needs the fused decode top-k (SM100-SM103)")
+        pytest.skip("needs the fused decode top-k (SM100-SM107)")
     monkeypatch.setitem(global_server_args_dict, "max_num_seqs", cap + 1)
     attention = _indexer_attention(index_topk=2048)
     assert attention.decode_topk_solution is None
@@ -1722,7 +1722,7 @@ def test_decode_topk_scores_the_query_the_index_k_write_quantized(
     torch.manual_seed(2)
     attention = _indexer_attention(index_topk=2048)
     if not attention.index_k_write_quantizes_query:
-        pytest.skip("needs the fused decode top-k (SM100-SM103)")
+        pytest.skip("needs the fused decode top-k (SM100-SM107)")
     pool, _ = _k31_pool("cuda", num_lcm_blocks=2)
     block_ids = list(range(23, 5, -1))
     seq_len = 2200
@@ -3124,7 +3124,7 @@ def test_a_decode_round_quantizes_its_query_in_the_index_k_write(
         dsa_kernel_solution=None,
     )
     if not attention.index_k_write_quantizes_query:
-        pytest.skip("needs the fused decode top-k (SM100-SM103)")
+        pytest.skip("needs the fused decode top-k (SM100-SM107)")
     hidden = torch.randn(total, 256, device="cuda", dtype=torch.bfloat16)
     order = torch.randperm(num_blocks, generator=torch.Generator().manual_seed(3))
     blocks = (order + 1).tolist()
@@ -3347,7 +3347,7 @@ def test_a_decode_chain_round_runs_the_fused_front(
     )
     front = attention.decode_front
     if front is None:
-        pytest.skip("needs the fused decode front (SM100-SM103)")
+        pytest.skip("needs the fused decode front (SM100-SM107)")
     attention.indexer.fuse_key_weight_projections()
     attention.fuse_query_projections()
     weight = attention.pack_decode_projection()
