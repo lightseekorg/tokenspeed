@@ -43,7 +43,7 @@ namespace tokenspeed {
 // until its admission takes them as an ordinary Host hit. Anything else
 // returns the blocks unpublished, and the request is admitted from its local
 // hit. All methods run on the scheduler thread.
-class PeerHostLandings : public StorageLeaseIssuer {
+class PeerHostLandings final : public StorageLeaseIssuer {
 public:
     PeerHostLandings(CacheCoordinator& coordinator, const PeerConfig& config);
     PeerHostLandings(const PeerHostLandings&) = delete;

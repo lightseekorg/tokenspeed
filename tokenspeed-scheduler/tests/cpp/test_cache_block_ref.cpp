@@ -154,6 +154,7 @@ TEST(CacheBlockRefTest, MoveTransfersWithoutChangingCount) {
 
     CacheBlockRef target = std::move(source);
 
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_FALSE(source);
     EXPECT_EQ(target->Location().lcm_block_id, block_id);
     EXPECT_EQ(target.use_count(), 1);
@@ -169,6 +170,7 @@ TEST(CacheBlockRefTest, MoveAssignmentReleasesPreviousBlock) {
     holder = std::move(incoming);
 
     EXPECT_EQ(holder->Location().lcm_block_id, incoming_id);
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_FALSE(incoming);
     EXPECT_EQ(holder.use_count(), 1);
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), free_before - 1);
@@ -210,8 +212,15 @@ TEST(CacheBlockRefTest, SelfAssignmentKeepsOwnership) {
     CacheBlockRef ref = pool.AcquireBlock(/*group_id=*/0);
     const std::int32_t block_id = ref->Location().lcm_block_id;
 
+    // Self-assignment is the point of this test.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpragmas"
+#pragma GCC diagnostic ignored "-Wunknown-warning-option"
+#pragma GCC diagnostic ignored "-Wself-assign-overloaded"
+#pragma GCC diagnostic ignored "-Wself-move"
     ref = ref;
     ref = std::move(ref);
+#pragma GCC diagnostic pop
 
     EXPECT_EQ(ref->Location().lcm_block_id, block_id);
     EXPECT_EQ(ref.use_count(), 1);

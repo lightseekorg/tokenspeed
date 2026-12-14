@@ -280,7 +280,8 @@ def test_index_topk_gluon_tiles_share_one_buffer_and_resolve_slots(
     )
     assert (expected_slots >= 0).any()
 
-    # Seven-row tiles: every tile reuses the call's single logits buffer.
+    # A seven-row budget makes tiles of one whole 6-row group: every tile
+    # reuses the call's single logits buffer.
     tiles.clear()
     monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 7 * width * 4)
     slots = dsv41.SelectionSlots(
@@ -292,12 +293,103 @@ def test_index_topk_gluon_tiles_share_one_buffer_and_resolve_slots(
         cache.shape[0],
     )
     actual = run(slots)
-    assert len(tiles) == -(-queries // 7)
+    assert len(tiles) == -(-queries // 6)
     assert {ptr for ptr, _ in tiles} == {tiles[0][0]}
-    assert [shape[0] for _, shape in tiles] == [7] * (queries // 7) + [queries % 7]
+    assert [shape[0] for _, shape in tiles] == [6] * (queries // 6)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
     torch.testing.assert_close(slots.out, expected_slots, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("candidate_topk", [0, 128])
+def test_index_topk_gluon_packed_windows_match_tiles(
+    device, require, monkeypatch, candidate_topk
+):
+    require("attention", "dsv41_index_topk", "gluon", torch.bfloat16, "x")
+    if not current_platform().is_cdna4:
+        pytest.skip("packed logits windows are gfx950 only")
+    g = torch.Generator(device=device).manual_seed(5)
+    # Decode rows, one request each, over capacity-wide tables. Width 2048 and
+    # top-k 64 take the within-blocks select for both layer kinds.
+    queries, pages, topk = 48, 32, 64
+    width = pages * 64
+    cache = torch.zeros((2 * pages + 1, 64, 68), dtype=torch.uint8, device=device)
+    keys = torch.randn(
+        (2 * pages * 64, 128), dtype=torch.bfloat16, device=device, generator=g
+    )
+    dsv41.cache_scatter(
+        keys * 0.1, cache, torch.arange(64, 64 + keys.shape[0], device=device), "index"
+    )
+    table = torch.stack(
+        [
+            torch.randperm(2 * pages, device=device, generator=g)[:pages] + 1
+            for _ in range(queries)
+        ]
+    ).to(torch.int32)
+    visible = torch.randint(
+        1, width + 1, (queries,), device=device, generator=g, dtype=torch.int32
+    )
+    visible[7] = 0
+    request_ids = torch.arange(queries, dtype=torch.int32, device=device)
+    request_ids[7] = -1
+    q = torch.randn(
+        (queries, 32, 128), dtype=torch.bfloat16, device=device, generator=g
+    )
+    weights = torch.randn(
+        (queries, 32), dtype=torch.bfloat16, device=device, generator=g
+    )
+    score_select_packed = gluon_indexer._score_select_packed
+    windows = []
+
+    def record(*args, **kwargs):
+        windows.append(kwargs["visible_total"])
+        return score_select_packed(*args, **kwargs)
+
+    monkeypatch.setattr(gluon_indexer, "_score_select_packed", record)
+
+    def run(visible_total):
+        metadata = dsv41.new_index_metadata(
+            table,
+            visible,
+            request_ids,
+            history_rows=None,
+            visible_total=visible_total,
+        )
+        return dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            visible,
+            None,
+            topk,
+            candidate_topk,
+            8,
+            queries,
+            256,
+            None,
+            None,
+            "gluon",
+            metadata,
+        )
+
+    # One tile holds every row: no packed windows.
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 512 << 20)
+    expected = run(None)
+    assert windows == []
+    # 12-row tiles: the rows pack into several windows, sized by capacity-wide
+    # rows, then by the rows' exact summed spans.
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 12 * width * 4)
+    total = int(((visible.long().clamp(0, width) + 63) // 64 * 64).sum())
+    for visible_total in (None, total):
+        actual = run(visible_total)
+        assert windows[-1] == visible_total
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="visible_total"):
+        dsv41.new_index_metadata(
+            table, visible, request_ids, history_rows=None, visible_total=-1
+        )
 
 
 def test_index_topk_large_head_count_auto_fallback(device, require):
