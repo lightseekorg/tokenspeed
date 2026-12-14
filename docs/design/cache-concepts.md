@@ -1136,8 +1136,27 @@ transfer pool, codebooks and scratch use the memory saver's backed
 launch overhead. A group signals its consumers after its last chunk. Any other fields for
 that consumer must also be ready before compute starts.
 
-This component does not provision Host capacity, manage tail leases or
-enable compression in the serving executor.
+### Prefix capacity and raw tails
+
+`HuffmanPrefix` uses one existing pinned allocation. Deduct whole parents
+for aligned raw tails first. In the remaining parents, the compressed
+group packs as many fixed-size slots as fit. Other groups retain their raw
+geometry. Only advertise the reduced parent count. Snapshot storage is
+separate and keeps its raw packing, even for the same group.
+
+Pass the scheduler's `host_tails` handle to the rank-local transfer
+pool. Group order, parent count and packing must agree. The scheduler
+reserves the worst case before granting destinations and owns all tail
+IDs through the last Host reference (see [scheduler](scheduler.md)).
+A completed write fence protects Device source reuse. Poll it once to
+report which parts have a zero length word (raw), then send the normal
+write ACK. A failed submission drains the stream and propagates the error.
+It must never acknowledge a partial copy.
+
+Loads use only committed IDs. Ordinary fields run first on the same
+stream, then KV publishes in consumer order, including consumers with
+no KV fields. The caller holds all sources through load completion.
+This component does not enable compression in the serving executor.
 
 ### Retraction image: two Host tiers, one executor, one ownership translation
 
