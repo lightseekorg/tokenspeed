@@ -182,6 +182,7 @@ def test_chain_verifier_reuses_compile_for_mixed_batch_target_rows(
             candidates[first:],
             sampled[first:],
             write_rejected_targets=True,
+            count_bonus_token=False,
         )
         return lengths
 
