@@ -132,24 +132,39 @@ def test_build_takes_the_most_tokens_per_round_time() -> None:
         32: {16: {"rounds": 100, "ms": 30.0, "requests": 3200, "al": _AL}},
     }
     table, report = build_w_table(data, accept, verify_num=16, step=1024)
-    # The cost data tells 2 buckets apart: [0, 1k), [1k, 2k); begin_round
-    # puts both middles (512, 1536) in interval 0.
-    assert table == WTable(step=1024, rows=((4, (16, 16)), (16, (8, 8))))
+    # The cost data's last interval (1) starts at 2k: buckets [0, 1k),
+    # [1k, 2k), [2k, 3k); begin_round puts the middles 512, 1536 in interval
+    # 0 and 2560 in interval 1.
+    assert table == WTable(step=1024, rows=((4, (16, 16, 16)), (16, (8, 8, 8))))
     assert set(report[16][0]) == {4, 8, 16}
     a, ms, tps = report[16][0][8]
     assert (a, ms) == (3.6, 25.0) and tps == pytest.approx(1000 * 3.6 * 16 / 25.0, 0.01)
-    # Buckets past the cost data: middles 2560, 3584 read interval 1, where
-    # width 16 is 7 ms dearer.
+    # Interval 1, where width 16 is 7 ms dearer.
+    assert report[16][2][16][1] == 37.0
+    # Buckets past the cost data: middles 3584, 4608 read interval 1 too.
     table, _ = build_w_table(data, accept, verify_num=16, step=1024, max_context=4096)
-    assert table.rows[1] == (16, (8, 8, 8, 8))
+    assert table.rows[1] == (16, (8, 8, 8, 8, 8))
     # A narrower window: no wider candidates.
     table, _ = build_w_table(data, accept, verify_num=8, step=1024)
-    assert table.rows == ((4, (8, 8)), (16, (8, 8)))
+    assert table.rows == ((4, (8, 8, 8)), (16, (8, 8, 8)))
     # Its own well-measured time at a width beats the reference's.
     accept[16][8]["rounds"] = 100
     accept[16][8]["ms"] = 40.0
     table, _ = build_w_table(data, accept, verify_num=16, step=1024)
-    assert table.rows[1] == (16, (16, 16))
+    # In interval 1 width 4's 2.6 / 22 ms beats width 16's 4.0 / 37 ms.
+    assert table.rows[1] == (16, (16, 16, 4))
+
+
+def test_build_scores_the_cost_datas_last_interval_by_default() -> None:
+    # Width 8 is 12 ms dearer in the last interval (contexts 2k+) only.
+    flat = {1: 15.0, 4: 15.0, 8: 18.0, 16: 23.0}
+    data = {16: _cost([flat, {**flat, 8: 30.0}])}
+    accept = {16: {16: {"rounds": 100, "ms": 30.0, "requests": 1600, "al": _AL}}}
+    table, _ = build_w_table(data, accept, verify_num=16, step=1024)
+    # 3.6 / 25 ms at width 8 until 2k, then 4.0 / 30 ms at 16 beats 3.6 / 37.
+    assert table.rows == ((16, (8, 8, 16)),)
+    for cached, cap in ((0, 8), (2047, 8), (2048, 16), (100_000, 16)):
+        assert compact_w_table(table, 16).cap(16, cached, 16) == cap
 
 
 def test_build_needs_a_well_measured_curve() -> None:
@@ -158,7 +173,7 @@ def test_build_needs_a_well_measured_curve() -> None:
     with pytest.raises(ValueError):
         build_w_table(data, accept, verify_num=8)
     assert build_w_table(data, accept, verify_num=8, min_rounds=5)[0].rows == (
-        (4, (8,)),
+        (4, (8, 8)),
     )
 
 
