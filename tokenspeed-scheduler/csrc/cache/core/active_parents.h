@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -46,6 +47,8 @@ public:
     }
     ActiveParents(const ActiveParents&) = delete;
     ActiveParents& operator=(const ActiveParents&) = delete;
+    ActiveParents(ActiveParents&&) = delete;
+    ActiveParents& operator=(ActiveParents&&) = delete;
 
     // Sizes L1 mapped host refcount tables to match L1 mapped host groups
     // registered on `pool_`. Must be called before any table holds an
@@ -125,26 +128,25 @@ public:
     ParentRef(const ParentRef& other) noexcept : parents_{other.parents_}, location_{other.location_} { retain(); }
     ParentRef(ParentRef&& other) noexcept
         : parents_{std::exchange(other.parents_, nullptr)}, location_{std::exchange(other.location_, {})} {}
-    ParentRef& operator=(ParentRef other) noexcept {
-        std::swap(parents_, other.parents_);
-        std::swap(location_, other.location_);
+    ParentRef& operator=(const ParentRef& other) noexcept {
+        if (this == &other || (parents_ == other.parents_ && location_ == other.location_)) {
+            return *this;
+        }
+        release();
+        parents_ = other.parents_;
+        location_ = other.location_;
+        retain();
         return *this;
     }
-    ~ParentRef() {
-        if (parents_ == nullptr) {
-            return;
+    ParentRef& operator=(ParentRef&& other) noexcept {
+        if (this != &other) {
+            release();
+            parents_ = std::exchange(other.parents_, nullptr);
+            location_ = std::exchange(other.location_, {});
         }
-        if (location_.lcm_block_id > 0 && static_cast<std::size_t>(location_.lcm_block_id) < parents_->refs_.size())
-            [[likely]] {
-            std::uint32_t& count = parents_->refs_[static_cast<std::size_t>(location_.lcm_block_id)];
-            FatalCheck(count > 0, "a ParentRef outlived its parent's count");
-            if (--count == 0) {
-                --parents_->num_active_;
-            }
-            return;
-        }
-        releaseCold();
+        return *this;
     }
+    ~ParentRef() noexcept { release(); }
 
 private:
     void retain() noexcept {
@@ -159,6 +161,22 @@ private:
             return;
         }
         retainCold();
+    }
+
+    void release() noexcept {
+        if (parents_ == nullptr) {
+            return;
+        }
+        if (location_.lcm_block_id > 0 && static_cast<std::size_t>(location_.lcm_block_id) < parents_->refs_.size())
+            [[likely]] {
+            std::uint32_t& count = parents_->refs_[static_cast<std::size_t>(location_.lcm_block_id)];
+            FatalCheck(count > 0, "a ParentRef outlived its parent's count");
+            if (--count == 0) {
+                --parents_->num_active_;
+            }
+            return;
+        }
+        releaseCold();
     }
 
     [[gnu::cold, gnu::noinline]] void retainCold() noexcept {
@@ -184,5 +202,8 @@ private:
     ActiveParents* parents_{nullptr};
     CacheBlockLocation location_{};
 };
+
+static_assert(std::is_nothrow_move_constructible_v<ParentRef>);
+static_assert(std::is_nothrow_move_assignable_v<ParentRef>);
 
 }  // namespace tokenspeed

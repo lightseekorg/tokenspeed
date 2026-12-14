@@ -35,19 +35,6 @@ CacheBlock::~CacheBlock() noexcept {
 
 namespace internal_cache_block_ref {
 
-void CacheBlockControl::retain() noexcept {
-    // The caller already owns a live reference. Publication and final retirement
-    // synchronize separately, so incrementing requires only atomicity.
-    const auto count = strong_count_.fetch_add(1, std::memory_order_relaxed) & ~kPending;
-    FatalCheck(count != 0 && count < kPending - 1, "cannot retain a destroyed or saturated CacheBlockControl");
-}
-
-void CacheBlockControl::release() noexcept {
-    const auto prior = strong_count_.fetch_sub(1, std::memory_order_acq_rel);
-    FatalCheck((prior & ~kPending) != 0, "CacheBlockControl release requires a live reference");
-    finishRelease(prior - 1);
-}
-
 void CacheBlockControl::finishRelease(std::uint32_t state) noexcept {
     if (state == 0) {
         while (unique_observers_ != nullptr) {
@@ -73,50 +60,7 @@ void CacheBlockControl::finishRelease(std::uint32_t state) noexcept {
     }
 }
 
-bool CacheBlockControl::isOwnedBy(const BlockPool& pool) const noexcept {
-    return object_.IsOwnedBy(pool);
-}
-
 }  // namespace internal_cache_block_ref
-
-CacheBlockRef::CacheBlockRef(const CacheBlockRef& other) noexcept : control_{other.control_} {
-    if (control_ != nullptr) {
-        control_->retain();
-    }
-}
-
-CacheBlockRef& CacheBlockRef::operator=(const CacheBlockRef& other) noexcept {
-    if (this != &other) {
-        CacheBlockRef copy{other};
-        swap(copy);
-    }
-    return *this;
-}
-
-CacheBlockRef::CacheBlockRef(CacheBlockRef&& other) noexcept : control_{std::exchange(other.control_, nullptr)} {}
-
-CacheBlockRef& CacheBlockRef::operator=(CacheBlockRef&& other) noexcept {
-    if (this != &other) {
-        reset();
-        control_ = std::exchange(other.control_, nullptr);
-    }
-    return *this;
-}
-
-CacheBlockRef::~CacheBlockRef() noexcept {
-    reset();
-}
-
-bool CacheBlockRef::IsOwnedBy(const BlockPool& pool) const noexcept {
-    return control_ != nullptr && control_->isOwnedBy(pool);
-}
-
-void CacheBlockRef::reset() noexcept {
-    internal_cache_block_ref::CacheBlockControl* control = std::exchange(control_, nullptr);
-    if (control != nullptr) {
-        control->release();
-    }
-}
 
 // Only the peer holding this particular ref calls this. The one ref that
 // sets kPending retains the control address for the cache owner's callback.
@@ -139,10 +83,6 @@ void CacheBlockRef::finishPeerRelease() noexcept {
         FatalCheck((prior & pending) != 0, "peer release needs a pending callback");
         control->finishRelease(prior & ~pending);
     }
-}
-
-void CacheBlockRef::swap(CacheBlockRef& other) noexcept {
-    std::swap(control_, other.control_);
 }
 
 void CacheBlockUniqueObserver::Observe(const CacheBlockRef& block, Callback callback, void* context) noexcept {

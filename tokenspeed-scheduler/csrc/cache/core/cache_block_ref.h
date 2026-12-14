@@ -20,12 +20,15 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <atomic>
 #include <functional>
+#include <type_traits>
+#include <utility>
 
 #include "cache/core/prefetch.h"
+#include "utils.h"
 
 namespace tokenspeed {
 
@@ -145,7 +148,71 @@ private:
     internal_cache_block_ref::CacheBlockControl* control_{nullptr};
 };
 
-// Inline: index scans and evictions read these once per cache entry.
+// Inline: index scans, evictions, table mutations and vector relocations run
+// these per cache entry / block slot across translation units.
+namespace internal_cache_block_ref {
+
+inline void CacheBlockControl::retain() noexcept {
+    // The caller already owns a live reference. Publication and final retirement
+    // synchronize separately, so incrementing requires only atomicity.
+    const auto count = strong_count_.fetch_add(1, std::memory_order_relaxed) & ~kPending;
+    FatalCheck(count != 0 && count < kPending - 1, "cannot retain a destroyed or saturated CacheBlockControl");
+}
+
+inline void CacheBlockControl::release() noexcept {
+    const auto prior = strong_count_.fetch_sub(1, std::memory_order_acq_rel);
+    FatalCheck((prior & ~kPending) != 0, "CacheBlockControl release requires a live reference");
+    const std::uint32_t state = prior - 1;
+    if (state == 0 || (state == 1 && unique_observers_ != nullptr)) {
+        finishRelease(state);
+    }
+}
+
+inline bool CacheBlockControl::isOwnedBy(const BlockPool& pool) const noexcept {
+    return object_.IsOwnedBy(pool);
+}
+
+}  // namespace internal_cache_block_ref
+
+inline CacheBlockRef::CacheBlockRef(const CacheBlockRef& other) noexcept : control_{other.control_} {
+    if (control_ != nullptr) {
+        control_->retain();
+    }
+}
+
+inline CacheBlockRef& CacheBlockRef::operator=(const CacheBlockRef& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    auto* const next = other.control_;
+    if (control_ == next) {
+        return *this;
+    }
+    if (next != nullptr) {
+        next->retain();
+    }
+    if (auto* const prev = std::exchange(control_, next); prev != nullptr) {
+        prev->release();
+    }
+    return *this;
+}
+
+inline CacheBlockRef::CacheBlockRef(CacheBlockRef&& other) noexcept
+    : control_{std::exchange(other.control_, nullptr)} {}
+
+inline CacheBlockRef& CacheBlockRef::operator=(CacheBlockRef&& other) noexcept {
+    if (this != &other) {
+        if (auto* const prev = std::exchange(control_, std::exchange(other.control_, nullptr)); prev != nullptr) {
+            prev->release();
+        }
+    }
+    return *this;
+}
+
+inline CacheBlockRef::~CacheBlockRef() noexcept {
+    reset();
+}
+
 inline const CacheBlock* CacheBlockRef::operator->() const noexcept {
     return control_ == nullptr ? nullptr : &control_->object();
 }
@@ -158,9 +225,26 @@ inline std::uint32_t CacheBlockRef::use_count() const noexcept {
     return control_ == nullptr ? 0 : control_->useCount();
 }
 
+inline bool CacheBlockRef::IsOwnedBy(const BlockPool& pool) const noexcept {
+    return control_ != nullptr && control_->isOwnedBy(pool);
+}
+
+inline void CacheBlockRef::reset() noexcept {
+    if (auto* const control = std::exchange(control_, nullptr); control != nullptr) {
+        control->release();
+    }
+}
+
+inline void CacheBlockRef::swap(CacheBlockRef& other) noexcept {
+    std::swap(control_, other.control_);
+}
+
 inline void swap(CacheBlockRef& lhs, CacheBlockRef& rhs) noexcept {
     lhs.swap(rhs);
 }
+
+static_assert(std::is_nothrow_move_constructible_v<CacheBlockRef>);
+static_assert(std::is_nothrow_move_assignable_v<CacheBlockRef>);
 
 // One-shot, non-owning notification when a block has only one owner left.
 // Like CacheBlockRef, this is confined to the scheduler's control thread.

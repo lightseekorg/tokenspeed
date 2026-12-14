@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <iterator>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -70,9 +71,9 @@ public:
     std::span<const CacheBlockRef> Blocks() const noexcept { return blocks_; }
     // Each slot's kernel page id, parallel to Blocks(): 0 for a null slot.
     std::span<const std::int32_t> PageIds() const noexcept { return page_ids_; }
-    std::int32_t NumBlocks() const { return static_cast<std::int32_t>(blocks_.size()); }
-    std::int32_t AvailableTokens() const { return available_tokens_; }
-    std::int32_t ReclaimedPrefixBlocks() const { return reclaimed_prefix_blocks_; }
+    std::int32_t NumBlocks() const noexcept { return static_cast<std::int32_t>(blocks_.size()); }
+    std::int32_t AvailableTokens() const noexcept { return available_tokens_; }
+    std::int32_t ReclaimedPrefixBlocks() const noexcept { return reclaimed_prefix_blocks_; }
 
     // From now on this table's slots count their parents in `active_parents`.
     // The coordinator binds every table it admits or restores into before
@@ -191,8 +192,11 @@ private:
     }
     void refresh(std::uint32_t group_id, std::size_t first, std::size_t count) {
         for (std::size_t slot = first; slot < first + count; ++slot) {
-            page_ids_[slot] = ResolvedPageId(group_id, blocks_[slot]);
-            parents_[slot] = ParentRef{active_parents_, blocks_[slot]};
+            const std::int32_t page_id = ResolvedPageId(group_id, blocks_[slot]);
+            if (page_ids_[slot] != page_id) {
+                page_ids_[slot] = page_id;
+                parents_[slot] = ParentRef{active_parents_, blocks_[slot]};
+            }
         }
     }
 
@@ -215,6 +219,9 @@ private:
     // Where the slots count their parents; null until a coordinator binds it.
     ActiveParents* active_parents_{nullptr};
 };
+
+static_assert(std::is_nothrow_move_constructible_v<BlockTable>);
+static_assert(std::is_nothrow_move_assignable_v<BlockTable>);
 
 // LCM ownership ids for scheduler accounting/debugging. Kernel-facing page
 // tables must instead go through GroupAllocator::BlockTablePageIds().
