@@ -24,15 +24,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const workflows = [
-              "nvidia-b200-tests.yml",
-              "amd-mi350-tests.yml",
-              "amd-mi450-tests.yml",
-              "amd-kernel-benchmark.yml",
-              "nvidia-arm-tests.yml",
-              "nvidia-gb200-tests.yml",
-              "nvidia-gb300-tests.yml",
-            ];
+            const workflows = ["main-tests.yml", "nvidia-arm-tests.yml"];
             const maxAttempts = 3;
             const { owner, repo } = context.repo;
             const summaryRows = [];

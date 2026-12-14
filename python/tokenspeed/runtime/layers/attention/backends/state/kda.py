@@ -1093,6 +1093,29 @@ class KdaAttnBackend(CapacityPrefillBackend):
         return fused_out
 
     @override
+    def warmup_decode_kernels(self) -> None:
+        """Compile the post-verify commit (``commit_verified_state``) over one
+        padding row: an empty window over padding pages, the null record row
+        and no request slot, which publishes and materializes nothing."""
+        super().warmup_decode_kernels()
+        if not self.deferred_state_commit:
+            return
+        pages = torch.full(
+            (len(self._replay_group_ids), 1),
+            self.pad_slot_id,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self._launch_commit(
+            source_pages=pages,
+            live_pages=pages,
+            accepted_length=torch.zeros(1, dtype=torch.int32, device=self.device),
+            query_start_loc=torch.zeros(2, dtype=torch.int32, device=self.device),
+            request_slots=torch.full((1,), -1, dtype=torch.int64, device=self.device),
+            draft_token_num=int(self.speculative_num_draft_tokens),
+        )
+
+    @override
     def commit_verified_state(
         self, accepted_length: torch.Tensor, *, accepted_path: torch.Tensor | None
     ) -> None:
@@ -1112,6 +1135,33 @@ class KdaAttnBackend(CapacityPrefillBackend):
             if self._mixed_forward_metadata is not None
             else self.forward_metadata
         )
+        self._launch_commit(
+            source_pages=source_pages[:, :bs],
+            live_pages=live_pages[:, :bs],
+            accepted_length=accepted_length,
+            query_start_loc=metadata.query_start_loc[: bs + 1],
+            request_slots=self._decode_request_slots[:bs],
+            draft_token_num=draft_token_num,
+        )
+        self._verify_commit_ctx = None
+        self._decode_request_slots = None
+        self._verify_page_bank = None
+        return
+
+    def _launch_commit(
+        self,
+        *,
+        source_pages: torch.Tensor,
+        live_pages: torch.Tensor,
+        accepted_length: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        request_slots: torch.Tensor,
+        draft_token_num: int,
+    ) -> None:
+        """One launch that publishes each continuing request's accepted count
+        and next ring head without writing a block, and materializes both
+        states for requests that ended in this forward."""
+        bs = accepted_length.shape[0]
         first_layer = self._state_layer_ids()[0]
         conv, state = self._state_components(first_layer)
         if self._request_stopped is None:
@@ -1120,17 +1170,13 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 "(bind_request_stop_flags)"
             )
         correction, key, decay = self._retained_records.unbind(2)
-        # Reuse the refreshed [groups, padded_bs] page bank; one launch
-        # publishes each continuing request's accepted count and next ring
-        # head without writing a block, and materializes both states for
-        # requests that ended in this forward.
         self._batched_replay_kernel(
             descriptors=self._replay_descriptors,
             group_indices=self._replay_group_indices,
-            read_indices=source_pages[:, :bs],
-            write_indices=live_pages[:, :bs],
+            read_indices=source_pages,
+            write_indices=live_pages,
             accepted_length=accepted_length,
-            query_start_loc=metadata.query_start_loc[: bs + 1],
+            query_start_loc=query_start_loc,
             record_slots=self._decode_execution_slots[:bs],
             record_slot_count=self._record_slot_count,
             retained_correction=correction,
@@ -1138,7 +1184,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             retained_decay=decay,
             retained_slot_state=self._retained_slot_state,
             prepared_round_state=self._prepared_round_state[:bs],
-            request_slots=self._decode_request_slots[:bs],
+            request_slots=request_slots,
             request_stopped=self._request_stopped,
             draft_token_num=draft_token_num,
             history_capacity=self._retained_capacity,
@@ -1148,10 +1194,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             conv_state_dtype=conv.dtype,
             recurrent_state_dtype=state.dtype,
         )
-        self._verify_commit_ctx = None
-        self._decode_request_slots = None
-        self._verify_page_bank = None
-        return
 
     @override
     def _prefill_scan(

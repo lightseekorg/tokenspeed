@@ -163,7 +163,8 @@ retry path until `TargetRetired` and `RELEASE(Abort)` are emitted.
 
 A reader with frozen versioned Device targets pauses new peer reads across
 holders. The scheduler suppresses new lookups and discards answered but
-unreserved peer hits before admission, recording `reader_retirement_pending`.
+unreserved peer hits before admission, recording `local_blocked` (which
+consolidates reader-side capacity and retirement blocks).
 Requests continue through local cache matching and prefill with the remaining
 capacity. In-flight reads and holder serving keep their existing lifetimes.
 Only retirement of the last frozen target enables peer reads for new requests
@@ -2525,6 +2526,12 @@ draft backends/pools, cache storage, field placement, readiness, and optional
 `logical_plan`. The complete logical plan is retained when PP narrows the
 physical arena. The builder passes these values explicitly to PD; none are
 attached to the event loop or added to the allocation owner after construction.
+
+MSA's dense and sparse routers bind the same cache pool. The model's MSA
+component owns that cache description; the dense router receives an MHA
+compute configuration with the shared head geometry and its dense options.
+Changing that compute view never allocates a second cache or changes the
+model's storage family.
 
 `CacheRecipe` (`recipes/base.py`) is a template method: `setup_for_layers()` is
 the one place the four stages appear in order. `setup()` delegates to it with

@@ -229,7 +229,7 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
         .map(|port| BootstrapServer::start(port, Registry::Addresses))
         .transpose()?;
     let exporter = if settings.metrics_enabled {
-        Some(Exporter::new(&settings.outputs)?)
+        Some(Exporter::for_serving(&settings.outputs)?)
     } else {
         None
     };

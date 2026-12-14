@@ -499,12 +499,12 @@ protected:
     // Once the segment rules and their retries have nothing left to offer, a
     // subclass may go on with candidates of its own, expanded its own way
     // (LoneRequestPlanner, lone_request_admission.cpp). This planner stops there.
-    virtual std::optional<VictimCandidate> nextCandidatePastSegments(AdmissionSelectionState& selection) const {
+    virtual std::optional<VictimCandidate> nextCandidatePastSegments(AdmissionSelectionState& /*selection*/) const {
         return std::nullopt;
     }
     virtual std::optional<ExpandedVictimSet> expandCandidatePastSegments(
-        const VictimCandidate& candidate, const AdmissionCandidateConstraints& constraints,
-        AdmissionSelectionState& selection) const {
+        const VictimCandidate& /*candidate*/, const AdmissionCandidateConstraints& /*constraints*/,
+        AdmissionSelectionState& /*selection*/) const {
         _assert(false, "a planner that offers no candidates past the segment rules expands none");
         return std::nullopt;
     }

@@ -1573,6 +1573,11 @@ class ModelExecutor:
             self.attn_backend.warmup_prefill_kernels()
             if self.draft_attn_backend not in (None, self.attn_backend):
                 self.draft_attn_backend.warmup_prefill_kernels()
+        if not self.config.prefill_only:
+            # Prefill-only roles never run a decode round.
+            self.attn_backend.warmup_decode_kernels()
+            if self.draft_attn_backend not in (None, self.attn_backend):
+                self.draft_attn_backend.warmup_decode_kernels()
 
         seen_arenas: set[int] = set()
         for pool in (self.token_to_kv_pool, self.draft_token_to_kv_pool):
@@ -1639,6 +1644,7 @@ class ModelExecutor:
             self.runtime_states.valid_cache_lengths
         )
 
+        # The accepted-input commit of _update_runtime_state.
         tail = self.runtime_states.ngram_accepted_tokens
         if tail is not None:
             commit_ngram_inputs(
@@ -1651,6 +1657,15 @@ class ModelExecutor:
                 ib.ngram_prefix_buf[:1],
                 tail,
                 self.runtime_states.ngram_needs_seed,
+                self.runtime_states.valid_cache_lengths,
+                0,
+                padding_index,
+            )
+        else:
+            advance_accepted_frontier(
+                padding_slots,
+                ib.input_lengths_buf[:1],
+                ones_i32,
                 self.runtime_states.valid_cache_lengths,
                 0,
                 padding_index,

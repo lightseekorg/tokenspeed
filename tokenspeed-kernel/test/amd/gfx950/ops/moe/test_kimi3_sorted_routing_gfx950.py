@@ -91,6 +91,7 @@ def _reference(logits, bias, scale, normalize):
         use_minimum_route_chunks=True,
         runtime_rows=False,
         deterministic_order=True,
+        single_chunk=False,
     )
     return weights, ids, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids
 

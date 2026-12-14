@@ -104,6 +104,7 @@ __all__ = [
     "warm_ll_bf16_splitk",
     "grouped_bf16_projection",
     "grouped_bf16_projection_quantize_fp8",
+    "mm_mxfp8_swiglu_quantize_fp8",
     "plan_fp8_projection",
     "plan_grouped_fp8_output_projection",
     "fp8_projection",
@@ -160,6 +161,7 @@ __all__ = [
     "prepare_fp8_channel_weight",
     "mm_has_kernel_with_features",
     "prepare_mxfp8_weight_scales",
+    "prepare_shuffled_mxfp8_weight_scales",
     "prepare_nvfp4_a16_weights",
 ]
 
@@ -449,6 +451,20 @@ def _mxfp8_swizzled_scale_count(rows: int, k: int) -> int:
     return -(-rows // 128) * 128 * -(-k // 128) * 4
 
 
+def _check_mxfp8_weight_scales(
+    weight: torch.Tensor, weight_scales: torch.Tensor
+) -> None:
+    if (
+        weight.ndim != 2
+        or weight.dtype != _fp8_dtype
+        or weight.shape[1] % 32
+        or weight_scales.dtype != torch.uint8
+        or tuple(weight_scales.shape) != (weight.shape[0], weight.shape[1] // 32)
+        or weight_scales.device != weight.device
+    ):
+        raise ValueError("1x32 FP8 weights require canonical UE8M0 [N, K/32] scales")
+
+
 def prepare_mxfp8_weight_scales(
     weight: torch.Tensor, weight_scales: torch.Tensor
 ) -> torch.Tensor | None:
@@ -469,15 +485,7 @@ def prepare_mxfp8_weight_scales(
         New 1-D uint8 scales in FlashInfer's F8_128x4 layout, or None when
         the prepacked path does not apply.
     """
-    if (
-        weight.ndim != 2
-        or weight.dtype != _fp8_dtype
-        or weight.shape[1] % 32
-        or weight_scales.dtype != torch.uint8
-        or tuple(weight_scales.shape) != (weight.shape[0], weight.shape[1] // 32)
-        or weight_scales.device != weight.device
-    ):
-        raise ValueError("1x32 FP8 weights require canonical UE8M0 [N, K/32] scales")
+    _check_mxfp8_weight_scales(weight, weight_scales)
     if not (
         has_flashinfer_mxfp8()
         and weight.is_cuda
@@ -489,6 +497,32 @@ def prepare_mxfp8_weight_scales(
     ):
         return None
     return swizzle_mxfp8_scale(weight_scales, *weight.shape)
+
+
+def prepare_shuffled_mxfp8_weight_scales(
+    weight: torch.Tensor, weight_scales: torch.Tensor
+) -> torch.Tensor | None:
+    """Shuffle 1x32 UE8M0 weight scales once for ``mm(shuffled_B_scales=...)``.
+
+    The native gfx950 MXFP8 GEMM reads its weight scales one dword per row
+    from the shuffled copy; every other kernel keeps reading the canonical
+    scales, which callers still pass as B_scales.
+
+    Args:
+        weight: E4M3 weight ``[N, K]``.
+        weight_scales: Canonical uint8 UE8M0 scales ``[N, K // 32]``; left
+            unchanged.
+
+    Returns:
+        New uint8 ``[N, K // 32]`` scales, or None when no kernel reads them
+        (not CDNA4, or K not divisible by 256).
+    """
+    _check_mxfp8_weight_scales(weight, weight_scales)
+    if not (
+        _platform.is_cdna4 and supports_shuffled_mxfp8_weight_scales(weight_scales)
+    ):
+        return None
+    return shuffle_mxfp8_weight_scales(weight_scales)
 
 
 def _mm_mxfp8_prepacked(
@@ -899,6 +933,7 @@ def mm(
     override: str | None = None,
     solution: str | None = None,
     prepacked_scales: bool = False,
+    shuffled_B_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dense matrix multiply with automatic kernel selection.
 
@@ -945,6 +980,9 @@ def mm(
             also be E4M3 codes with UE8M0 ``A_scales``, canonical
             ``[M, K/32]`` or already in the 1-D F8_128x4 layout (such as
             ``rmsnorm_quantize_fp8_group32(scale_layout="swizzled")`` writes).
+        shuffled_B_scales: Optional ``prepare_shuffled_mxfp8_weight_scales``
+            copy of the canonical ``B_scales``. The native gfx950 MXFP8 GEMM
+            reads it instead; other kernels ignore it.
     """
     if plan is not None and prepacked_scales:
         raise ValueError("A GEMM plan cannot use prepacked online quantization")
@@ -1077,6 +1115,7 @@ def mm(
             warm_gluon_mm_a16w16_skinny(A, B)
             warm_gluon_mm_a16w16_pipelined(A, B)
             warm_gluon_mm_a16w16_decode(A, B)
+            warm_gluon_gemv_a16w16(A, B)
         # Let the registry check the small-N policy's layout/alignment traits.
         small_n = prefer_bf16_small_n_splitk(M, N, K, enable_pdl=enable_pdl)
         if (
@@ -1218,6 +1257,8 @@ def mm(
 
     if kernel.name in _KERNELS_WITH_PDL:
         kernel_kwargs["enable_pdl"] = enable_pdl
+    if shuffled_B_scales is not None and kernel.name == "gluon_mm_mxfp8_gfx950":
+        kernel_kwargs["shuffled_B_scales"] = shuffled_B_scales
 
     shape_params = {"M": M, "N": N, "K": K}
     ShapeCapture.get().record(
@@ -1681,6 +1722,39 @@ def grouped_bf16_projection_quantize_fp8(
             solution=None,
         )
     return kernel(x, weight)
+
+
+def mm_mxfp8_swiglu_quantize_fp8(
+    x: torch.Tensor,
+    x_scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    swiglu_limit: float | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """A gate/up MXFP8 GEMM followed by SwiGLU and group-32 FP8 quantization.
+
+    Args:
+        x: E4M3 ``[M, K]`` activation codes.
+        x_scales: uint8 UE8M0 ``[M, K / 32]`` scales.
+        weight: E4M3 ``[gate | up]`` weight ``[2 I, K]``.
+        weight_scales: uint8 UE8M0 ``[2 I, K / 32]`` scales.
+        swiglu_limit: Optional SwiGLU limit (gate at most it, up within it).
+
+    Returns:
+        E4M3 codes ``[M, I]`` and uint8 UE8M0 scales ``[M, I / 32]``, bit for
+        bit ``silu_and_mul_quantize_fp8_group32`` of the GEMM's BF16 output,
+        or None when no fused kernel serves the call (nothing has run then).
+    """
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "mxfp8_swiglu_fp8",
+            dense_format_signature(("x", "weight"), (_fp8_dtype, _fp8_dtype)),
+            traits={"n": weight.shape[0], "k": weight.shape[1]},
+        )
+    except NoKernelFoundError:
+        return None
+    return kernel(x, x_scales, weight, weight_scales, swiglu_limit)
 
 
 def _fp8_projection_signature():
@@ -3406,6 +3480,10 @@ if _platform.is_amd:
         supports_gluon_mm_a16w16_decode_add3_gfx950,
         supports_gluon_mm_a16w16_decode_gfx950,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        shuffle_mxfp8_weight_scales,
+        supports_shuffled_mxfp8_weight_scales,
+    )
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
         use_gluon_largem_gfx1250,
         use_gluon_wmma_dense_gfx1250,
@@ -3476,8 +3554,8 @@ def _use_gluon_largem(m: int, k: int, n: int) -> bool:
     return (k, n) in _KIMI3_SHAPES and supports_gluon_mm_a16w16_prefill_gfx950(m, n, k)
 
 
-# Above the K3 decode chain; in situ the split-K won at 128 rows and tied at 256.
-_KIMI3_SHARED_SPLITK_ROWS = range(65, 129)
+# Above the K3 decode chain; past 128 rows it leaves the MoE front half the SMs.
+_KIMI3_SHARED_SPLITK_ROWS = range(65, 513)
 
 
 def _try_cute_dsl_splitk_sm107(
@@ -5013,6 +5091,7 @@ if has_flashinfer_mxfp8():
 from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
     MXFP4_LINEAR_MFMA_LAYOUT,
     prepare_mxfp4_linear_mfma_weight,
+    warm_gluon_gemv_a16w16,
     warm_gluon_mm_a16w16_decode,
     warm_gluon_mm_a16w16_pipelined,
     warm_gluon_mm_a16w16_skinny,

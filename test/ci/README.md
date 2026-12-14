@@ -57,6 +57,13 @@ concurrently with unit tests. Matrix entries within
 each stage run in parallel. The workflow treats a stage with no matching tasks
 as satisfied.
 
+Pull requests and manual runs start each hardware workflow on its own. Pushes
+to `main` start the `Main Tests` workflow instead, which calls AMD MI350 Tests,
+AMD MI450 Tests, AMD Kernel Benchmark, NVIDIA B200 Tests, NVIDIA GB200 Tests,
+NVIDIA GB300 Tests, and Ascend NPU Tests on the same commit. The next `main`
+commit waits until all of them finish, and only the newest waiting commit is
+kept, so every tested `main` commit has results from every hardware group.
+
 NVIDIA kernel unit tests are split by path to keep individual jobs around
 30 minutes including setup; compilation caches and hardware affect actual time:
 
@@ -361,6 +368,12 @@ for more work. A required failure fails the pack after the other tasks
 finish. Missing results fail the task. The workflow retains changed-path
 selection and waits for both unit-test routes before model tests.
 
+The pack action uses `exec` so the Slurm dispatcher receives cancellation
+signals sent to the step PID. During admission or polling, the dispatcher
+requests cancellation of the pack's allocation. A separate step reports
+availability only after a successful dispatch step. Only `unavailable`
+allows the workflow to try another route.
+
 Tests using four or more GPUs, model tests, and other vendors retain their existing routes.
 Fork pull requests retain the B200 route. The GB200 route uses the existing
 Slurm dispatcher, independently of exclusions for legacy GB200 GitHub runners.
@@ -590,7 +603,7 @@ smoke test. For a meaningful manual comparison, use `K8s Dispatch`: selecting a
 pull request uses its target and head revisions, while selecting a commit
 compares it with the latest `main`. Both revisions always execute serially in one task allocation.
 
-The task requests the ci-infra-managed `amd-mi355-1gpu` runner pool and
+The task requests the `amd-mi355-1gpu` runner pool and
 exposes logical device 0. Each allocation must provide one `gfx950` GPU,
 working ROCm device permissions, Git, Bash, Python virtual-environment support,
 sufficient temporary storage, and access to the configured package indexes. The normal AMD
@@ -898,8 +911,8 @@ Pull-request runs execute the merge commit's dispatcher, so
 the run covers dispatcher changes before merge. The workflow skips fork pull
 requests until the coordinator pool uses ephemeral runners with a protected
 approval environment. Use the manual `Slurm Dispatch` workflow after review.
-New commits cancel the older run for the same pull request. A push to `main`
-does not cancel a running run; only the newest waiting run is kept.
+New commits cancel the older run for the same pull request. On `main`, the
+workflow runs inside `Main Tests`.
 
 Submission is fail-closed and requires the repository variable
 `TOKENSPEED_CI_GB300_SLURM_PER_COMMIT_ENABLED` to equal `true`. The dedicated
@@ -909,9 +922,9 @@ cannot filter the matrix here. During this workflow's
 bootstrap only, leave the switch unset. After dispatcher support reaches
 `main`, set it to `true` and re-run the merge commit's workflow.
 
-`Retry Failed Latest Main CI` also covers `NVIDIA GB300 Tests`. Its hourly
-or manual scan retries failed jobs from completed, failed push runs on the
-latest `main` commit, using the original run and commit. The retry workflow
+`Retry Failed Latest Main CI` also covers `NVIDIA GB300 Tests` through
+`Main Tests`. Its hourly or manual scan retries failed jobs from completed,
+failed `Main Tests` runs on the latest `main` commit, using the original run and commit. The retry workflow
 stops after three total attempts (the original plus two retries). The scan
 skips older commits.
 

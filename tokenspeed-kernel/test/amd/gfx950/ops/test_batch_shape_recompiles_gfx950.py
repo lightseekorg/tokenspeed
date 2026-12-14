@@ -620,6 +620,7 @@ def test_mxfp4_moe_sorting_route_count():
                 use_minimum_route_chunks=False,
                 runtime_rows=False,
                 deterministic_order=False,
+                single_chunk=False,
             )
         )
         assert int(valid[1]) == tokens

@@ -844,8 +844,9 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
     out.access_epoch = history_.IssueAccessEpoch();
     AcquiredPrefix acquired = acquirePrefix(std::move(probe), out.access_epoch);
     const auto exported = [&](std::size_t i, std::int32_t slot, CacheTier tier, CacheBlockRef block) {
-        const BlockPool& pool = tier == CacheTier::kDevice ? store_.DevicePool() : *store_.HostPool();
-        const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(pool, block);
+        const BlockPool* pool = tier == CacheTier::kDevice ? &store_.DevicePool() : store_.HostPool();
+        FatalCheck(pool != nullptr, "an exported Host block has no Host pool");
+        const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(*pool, block);
         FatalCheck(key.has_value(), "an exported block has no entry");
         return ExportedBlock{.key = *key, .slot = slot, .tier = tier, .block = std::move(block)};
     };
@@ -862,7 +863,8 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
             // One checkpoint, the Device's first.
             for (auto [blocks, tier] :
                  {std::pair{&device_blocks, CacheTier::kDevice}, std::pair{&host_blocks, CacheTier::kHost}}) {
-                const auto it = std::ranges::find_if(*blocks, [](const CacheBlockRef& block) { return bool(block); });
+                const auto it =
+                    std::ranges::find_if(*blocks, [](const CacheBlockRef& block) { return static_cast<bool>(block); });
                 if (it != blocks->end()) {
                     out.blocks.push_back(exported(i, kPeerStateSlot, tier, std::move(*it)));
                     break;
@@ -1137,7 +1139,8 @@ void CacheCoordinator::validateCopyInBlocks(const RequestProgress& progress,
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         const CacheStore::BlockRange slots = store_.CopyInSlots(i, *progress.num_computed_tokens);
         _assert(copy_in_blocks[i].size() == static_cast<std::size_t>(slots.past_end - slots.first) &&
-                    std::ranges::all_of(copy_in_blocks[i], [](const CacheBlockRef& block) { return bool(block); }),
+                    std::ranges::all_of(copy_in_blocks[i],
+                                        [](const CacheBlockRef& block) { return static_cast<bool>(block); }),
                 "the owner holds a copy-in block for every copy-in slot");
     }
 }
@@ -1707,9 +1710,9 @@ void CacheCoordinator::RefreshRetainedCheckpoint(std::span<CacheBlockRef> blocks
     const SessionCacheOwner session = SessionForAccess(request_access_epoch);
     const std::uint64_t access_epoch = history_.IssueAccessEpoch();
     for (CacheBlockRef& block : blocks) {
-        _assert(
-            block.IsOwnedBy(store_.DevicePool()) || store_.HostPool() != nullptr && block.IsOwnedBy(*store_.HostPool()),
-            "a retained checkpoint belongs to a cache tier");
+        _assert(block.IsOwnedBy(store_.DevicePool()) ||
+                    (store_.HostPool() != nullptr && block.IsOwnedBy(*store_.HostPool())),
+                "a retained checkpoint belongs to a cache tier");
         const BlockPool& pool = block.IsOwnedBy(store_.DevicePool()) ? store_.DevicePool() : *store_.HostPool();
         const auto group_id = pool.BoundGroup(block->Location().lcm_block_id);
         _assert(group_id.has_value(), "an occupied cache block belongs to a group");
