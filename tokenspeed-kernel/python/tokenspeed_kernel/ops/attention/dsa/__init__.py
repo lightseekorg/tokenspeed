@@ -627,6 +627,7 @@ def dsa_decode(
         batch_size = tokens // q_len
 
     traits = {
+        "num_heads": int(num_heads),
         "q_len": int(q_len_per_req),
         "qk_nope_head_dim": int(qk_nope_head_dim),
         "kv_lora_rank": int(kv_lora_rank),
