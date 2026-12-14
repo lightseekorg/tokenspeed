@@ -1122,6 +1122,7 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
                 ctx, query.shape[0], layout.queries_per_request
             ),
             backend=backend,
+            fp8_keys=None,
         ).selected_slots
 
     config = ModelExecutorConfig(

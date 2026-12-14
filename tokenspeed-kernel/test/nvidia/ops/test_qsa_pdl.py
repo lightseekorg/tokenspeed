@@ -199,6 +199,7 @@ def test_cute_grouped_topk_waits_for_query_and_ownership(
             enable_pdl=enable_pdl,
             solution="cute_dsl",
             override=None,
+            fp8_keys=None,
         )
         return (selected,)
 
@@ -262,6 +263,7 @@ def test_qsa_selection_waits_for_query_cache_and_metadata(
             solution=None,
             override=None,
             enable_pdl=enable_pdl,
+            fp8_keys=None,
         )
         slots = qwen4_exp_qsa_selected_slots(
             selected,
@@ -395,6 +397,7 @@ def test_cute_dsl_qsa_stream_waits_before_query_copy_and_frontiers(
             solution=None,
             override=None,
             enable_pdl=enable_pdl,
+            fp8_keys=None,
         )
         return (selected,)
 
@@ -494,6 +497,7 @@ def test_qsa_compression_orders_ring_reuse(enabled, write_rows, restore_pdl):
             num_query_heads=heads,
             stage_verify_buffers=None,
             stage_draft=False,
+            fp8_keys=None,
         )
         qwen4_exp_qsa_recent_write(
             key,
@@ -588,6 +592,7 @@ def test_qsa_selection_refreshes_block_frontiers(enabled, topk, restore_pdl):
             solution=None,
             override=None,
             enable_pdl=enable_pdl,
+            fp8_keys=None,
         )
 
     forward(enabled)

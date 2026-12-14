@@ -1143,6 +1143,7 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
                 256,
                 stage_verify_buffers=None,
                 stage_draft=False,
+                fp8_keys=None,
             )
             qwen4_exp_qsa_recent_write(
                 keys,
@@ -1189,6 +1190,7 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
         256,
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
     for layer in layers:
         compressed_id = qsa_compressed_field(layer)

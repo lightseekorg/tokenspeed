@@ -781,7 +781,7 @@ def qwen4_exp_qsa_compress_and_store(
     compress_ratio: int,
     compressed_token_page_size: int,
     *,
-    fp8_keys: torch.Tensor | None = None,
+    fp8_keys: torch.Tensor | None,
     sections: tuple[int, ...] | None = None,
     interleaved: bool = False,
     write_mask: torch.Tensor | None = None,

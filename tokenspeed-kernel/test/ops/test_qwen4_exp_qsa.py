@@ -199,6 +199,7 @@ def test_qwen4_exp_qsa_compress_writes_slots_past_int32(device: str) -> None:
             256,
             stage_verify_buffers=None,
             stage_draft=False,
+            fp8_keys=None,
         )
 
     near = torch.zeros(2, 64, 1, head_dim, device=device, dtype=torch.bfloat16)
@@ -295,6 +296,7 @@ def test_qwen4_exp_qsa_recent_write_slots_past_int32(
                     else None
                 ),
                 stage_draft=stage == "draft",
+                fp8_keys=None,
             )
             if stage == "recent":
                 qwen4_exp_qsa_recent_write(
@@ -451,6 +453,7 @@ def _check_compress_and_store(
         compressed_token_page_size,
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
 
     pooled, first_positions = _ref_compress_pool(
@@ -570,6 +573,7 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         sections=sections,
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
     staged = (
         token_k.new_empty((1, 4, 1, head_dim)),
@@ -601,6 +605,7 @@ def test_qwen4_exp_qsa_fused_query_and_verify_staging_matches_separate(
         num_query_heads=heads,
         stage_verify_buffers=staged,
         stage_draft=False,
+        fp8_keys=None,
     )
 
     torch.testing.assert_close(actual_query, expected_query, rtol=2e-2, atol=2e-2)
@@ -668,6 +673,7 @@ def test_qwen4_exp_qsa_fused_draft_staging_reads_old_ring_first(
         draft_logical_positions=expected_scratch[2],
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
     scratch_slots = torch.remainder(logical, ratio).long()
     request_rows = requests.long()
@@ -700,6 +706,7 @@ def test_qwen4_exp_qsa_fused_draft_staging_reads_old_ring_first(
         num_query_heads=1,
         stage_draft=True,
         stage_verify_buffers=None,
+        fp8_keys=None,
     )
 
     torch.testing.assert_close(actual_compressed, expected_compressed, rtol=0, atol=0)
@@ -759,6 +766,7 @@ def test_qwen4_exp_qsa_draft_group_start_cuda_graph(
                 enable_pdl=enable_pdl,
                 stage_verify_buffers=None,
                 stage_draft=True,
+                fp8_keys=None,
             )
 
     reset()
@@ -835,6 +843,7 @@ def test_qwen4_exp_qsa_ignores_negative_draft_scratch_tags(device: str) -> None:
         enable_pdl=True,
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
 
     torch.cuda.synchronize()
@@ -1032,6 +1041,7 @@ def test_qwen4_exp_qsa_block_topk_matches_torch(device: str) -> None:
         solution=None,
         override=None,
         enable_pdl=False,
+        fp8_keys=None,
     )
 
     block_ids = torch.arange(num_blocks, device=device)
@@ -1093,6 +1103,7 @@ def test_qwen4_exp_qsa_block_topk_long_stream_matches_torch(device: str) -> None
         solution=None,
         override=None,
         enable_pdl=False,
+        fp8_keys=None,
     )
 
     block_ids = torch.arange(num_blocks, device=device)
@@ -1361,6 +1372,7 @@ def test_qwen4_exp_qsa_grouped_scores_match_independent_queries(
                 solution=None,
                 override=None,
                 enable_pdl=False,
+                fp8_keys=None,
             )
         )
     expected = torch.stack(
@@ -1423,6 +1435,7 @@ def test_qwen4_exp_qsa_grouped_scores_refresh_during_graph_replay(
             solution=None,
             override=None,
             enable_pdl=False,
+            fp8_keys=None,
         )
 
     forward(width)
@@ -1500,6 +1513,7 @@ def test_qwen4_exp_qsa_long_query_groups_match_independent_rows(
                 solution=None,
                 override=None,
                 enable_pdl=False,
+                fp8_keys=None,
             )
         )
     expected = torch.stack(
@@ -1543,6 +1557,7 @@ def test_qwen4_exp_qsa_rejects_invalid_query_width(
             solution=None,
             override=None,
             enable_pdl=False,
+            fp8_keys=None,
         )
 
 
@@ -1585,6 +1600,7 @@ def test_qwen4_exp_qsa_block_topk_logits_matches_stream(device: str) -> None:
         max_logits_bytes=256 << 20,
         solution=None,
         override=None,
+        fp8_keys=None,
         **kwargs,
     )
     logits = qwen4_exp_qsa_block_topk(
@@ -1597,6 +1613,7 @@ def test_qwen4_exp_qsa_block_topk_logits_matches_stream(device: str) -> None:
         max_logits_bytes=256 << 20,
         solution=None,
         override=None,
+        fp8_keys=None,
         **kwargs,
     )
 
@@ -1723,6 +1740,7 @@ def test_qwen4_exp_qsa_compact_logits_shorter_than_topk(
         solution=None,
         override=None,
         enable_pdl=False,
+        fp8_keys=None,
     )
     for row, count in enumerate(complete.tolist()):
         ids = selected[row][selected[row] >= 0].sort().values
@@ -1773,6 +1791,7 @@ def test_qwen4_exp_qsa_block_topk_logits_long_rows_match_stream(
         max_logits_bytes=256 << 20,
         solution=None,
         override=None,
+        fp8_keys=None,
         **kwargs,
     )
     logits = qwen4_exp_qsa_block_topk(
@@ -1785,6 +1804,7 @@ def test_qwen4_exp_qsa_block_topk_logits_long_rows_match_stream(
         max_logits_bytes=256 << 20,
         solution=None,
         override=None,
+        fp8_keys=None,
         **kwargs,
     )
 
@@ -2063,6 +2083,7 @@ def test_qwen4_exp_qsa_block_topk_reads_strided_inputs(device: str) -> None:
             solution=None,
             override=None,
             enable_pdl=False,
+            fp8_keys=None,
         )
         packed = qwen4_exp_qsa_block_topk(
             query.contiguous(),
@@ -2079,6 +2100,7 @@ def test_qwen4_exp_qsa_block_topk_reads_strided_inputs(device: str) -> None:
             solution=None,
             override=None,
             enable_pdl=False,
+            fp8_keys=None,
         )
         torch.testing.assert_close(strided, packed)
 
@@ -2125,6 +2147,7 @@ def test_qwen4_exp_qsa_compress_and_store_reads_strided_token_k(device: str) -> 
             enable_pdl=pdl,
             stage_verify_buffers=None,
             stage_draft=False,
+            fp8_keys=None,
         )
         return compressed
 
@@ -2320,6 +2343,7 @@ def test_portable_stream_allocates_only_output_and_refreshes_graph(
             enable_pdl=False,
             solution="triton",
             override=None,
+            fp8_keys=None,
         )
 
     invoke()
@@ -2380,6 +2404,7 @@ def test_portable_stream_reuses_compile_across_rows_capacities_and_strides(
             enable_pdl=False,
             solution="triton",
             override=None,
+            fp8_keys=None,
         )
 
     # Triton distinguishes unit and non-unit runtime strides; warm each class.
@@ -2436,6 +2461,7 @@ def test_portable_stream_request_groups_and_frontiers(
         enable_pdl=False,
         solution="triton",
         override=None,
+        fp8_keys=None,
     )
     scores = _block_topk_reference_scores(
         query, keys, table, requests, complete, 64, blocks
@@ -2479,6 +2505,7 @@ def test_portable_stream_preserves_ties_and_ids_above_65535(device):
         enable_pdl=False,
         solution="triton",
         override=None,
+        fp8_keys=None,
     )
     for row, frontier in enumerate(frontiers):
         count = min(frontier, topk)
@@ -2515,6 +2542,7 @@ def test_portable_stream_keeps_fp32_boundary_precision(device):
         enable_pdl=False,
         solution="triton",
         override=None,
+        fp8_keys=None,
     )
     for row, frontier in enumerate(frontiers):
         expected = torch.arange(frontier - topk, frontier, device=device)

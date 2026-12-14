@@ -819,6 +819,7 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
         defer_slots=False,
         live_page_counts=None,
         backend=backend,
+        fp8_keys=None,
     )
     assert selection.selected_slots is output
     assert selection.selected_blocks.shape == (8, indexer.block_topk)
@@ -1217,6 +1218,7 @@ def test_qwen4_exp_qsa_pure_verify_skips_recent_write(monkeypatch) -> None:
         recent_request_limit=0,
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
 
     assert len(compression_calls) == 1
@@ -1401,6 +1403,7 @@ def test_qwen4_exp_qsa_compresses_across_chunks_with_recent_raw_keys() -> None:
         pool,
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
 
     second_positions = torch.arange(2, 8, dtype=torch.long, device=device)
@@ -1417,6 +1420,7 @@ def test_qwen4_exp_qsa_compresses_across_chunks_with_recent_raw_keys() -> None:
         pool,
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
 
     expected_recent = torch.tensor([[4.0, 8.0], [5.0, 10.0], [6.0, 12.0], [7.0, 14.0]])
@@ -1453,6 +1457,7 @@ def test_qwen4_exp_qsa_draft_scratch_spans_compression_boundaries() -> None:
         pool,
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
     raw[1, 3, 0] = -99
     scratch = indexer.draft_scratch(1, committed_keys.dtype, committed_keys.device)
@@ -1472,6 +1477,7 @@ def test_qwen4_exp_qsa_draft_scratch_spans_compression_boundaries() -> None:
             draft_scratch=scratch,
             stage_draft=True,
             stage_verify_buffers=None,
+            fp8_keys=None,
         )
 
     torch.testing.assert_close(
@@ -1510,6 +1516,7 @@ def test_qwen4_exp_qsa_draft_mask_blocks_rejected_cache_writes() -> None:
         pool,
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
     compressed[1, 1, 0] = -77
 
@@ -1530,6 +1537,7 @@ def test_qwen4_exp_qsa_draft_mask_blocks_rejected_cache_writes() -> None:
         write_mask=torch.tensor([True, False, False, False], device=device),
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
 
     torch.testing.assert_close(
@@ -1562,6 +1570,7 @@ def test_qwen4_exp_qsa_does_not_mix_adjacent_requests() -> None:
         pool,
         stage_verify_buffers=None,
         stage_draft=False,
+        fp8_keys=None,
     )
 
     torch.testing.assert_close(
@@ -1607,6 +1616,7 @@ def test_qwen4_exp_qsa_select_slots_matches_reference(defer_slots) -> None:
         backend=_qsa_root(
             kernel_page_size=64, max_bs=4, spec=4, is_draft=False
         ).indexer_backend,
+        fp8_keys=None,
     )
     selected = physical_slots(selection.selected_slots)
     for row in range(2):

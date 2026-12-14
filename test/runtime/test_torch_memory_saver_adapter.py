@@ -958,6 +958,12 @@ def test_retained_gdn_workspace_survives_weights_release():
 
 
 def _check_qsa_fp8_score_pages_on_cuda():
+    """Check restored BF16 and FP8 QSA page contents and addresses across releases.
+
+    Run in the memory-saver subprocess and check that ordinary CUDA allocator
+    occupancy reaches zero on each release. After the final CUDA sync, use
+    ``os._exit`` to avoid tearing down preload-backed memory pools.
+    """
     from test.runtime.test_flat_kv_cache import _qwen4_exp_recipe
 
     from tokenspeed.runtime.layers.attention.kv_cache.factory import create_cache_arena

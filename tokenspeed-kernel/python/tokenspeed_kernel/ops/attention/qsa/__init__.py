@@ -1048,7 +1048,7 @@ def qwen4_exp_qsa_block_topk(
     enable_pdl: bool,
     solution: str | None,
     override: str | None,
-    fp8_keys: torch.Tensor | None = None,
+    fp8_keys: torch.Tensor | None,
     live_page_counts: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Select the highest-scoring compressed blocks through kernel selection.

@@ -58,7 +58,8 @@ def qsa_compressed_field(layer_id: int) -> str:
 
 
 def qsa_fp8_score_field(layer_id: int) -> str:
-    """FP8 copy of the target index keys used by verify scoring."""
+    """Return the cache field id for the FP8 target-index-key copy used in verify."""
+
     return f"layer.{layer_id}.qsa.fp8_score_key"
 
 

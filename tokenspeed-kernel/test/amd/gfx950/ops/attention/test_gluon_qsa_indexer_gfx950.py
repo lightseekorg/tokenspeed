@@ -515,6 +515,7 @@ def test_qsa_stream_and_logits_paths_select_alike_on_gfx950() -> None:
             table,
             requests,
             complete,
+            fp8_keys=None,
             **common,
             max_logits_bytes=1 << 30,
             path=path,

@@ -131,6 +131,7 @@ def test_stream_topk_exact_fp32_bucket_boundaries(
             solution="cute_dsl",
             override=None,
             enable_pdl=False,
+            fp8_keys=None,
         )
 
     invoke()

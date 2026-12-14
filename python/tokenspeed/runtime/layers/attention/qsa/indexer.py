@@ -264,7 +264,7 @@ class QSAIndexer(nn.Module):
         recent_locs: torch.Tensor,
         pool,
         *,
-        fp8_keys: torch.Tensor | None = None,
+        fp8_keys: torch.Tensor | None,
         recent_request_limit: int | None = None,
         write_mask: torch.Tensor | None = None,
         draft_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
@@ -359,7 +359,7 @@ class QSAIndexer(nn.Module):
         defer_slots: bool,
         live_page_counts: tuple[int, ...] | None,
         backend,
-        fp8_keys: torch.Tensor | None = None,
+        fp8_keys: torch.Tensor | None,
     ) -> QSASelection:
         """Select logical QSA blocks and prepare their physical slots for attention."""
 
