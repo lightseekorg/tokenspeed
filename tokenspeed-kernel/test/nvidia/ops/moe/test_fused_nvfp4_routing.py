@@ -223,13 +223,13 @@ def test_dual_domain_routing_replay(rows, tile):
         logits.copy_(scores)
         with assert_no_cute_compile():
             graph.replay()
-        expected = (
-            scores.float().cpu().argsort(dim=1, descending=True, stable=True)[:, :10]
-        )
+        cpu_scores = scores.float().cpu()
+        expected = cpu_scores.argsort(dim=1, descending=True, stable=True)[:, :10]
         torch.testing.assert_close(ids.cpu(), expected.int(), atol=0, rtol=0)
+        expected_weights = cpu_scores.gather(1, expected).softmax(1).bfloat16()
         torch.testing.assert_close(
             weights.cpu(),
-            scores.float().cpu().gather(1, expected).softmax(1).bfloat16(),
+            expected_weights,
             atol=0,
             rtol=0.0078125,
         )

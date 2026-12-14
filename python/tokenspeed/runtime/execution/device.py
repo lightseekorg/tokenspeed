@@ -1098,12 +1098,12 @@ class DeviceHandle:
     def _external_weight_controllers(self) -> list:
         from tokenspeed.runtime.layers.moe.expert import MoELayer
 
-        return self._peer_weight_controllers() + [
-            layer.weight_storage
-            for model in self._weight_models()
-            for layer in model.modules()
-            if isinstance(layer, MoELayer) and layer.weight_storage is not None
-        ]
+        controllers = self._peer_weight_controllers()
+        for model in self._weight_models():
+            for layer in model.modules():
+                if isinstance(layer, MoELayer) and layer.weight_storage is not None:
+                    controllers.append(layer.weight_storage)
+        return controllers
 
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
