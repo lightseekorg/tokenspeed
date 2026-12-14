@@ -562,6 +562,7 @@ def _history_backend(
         0, workspace_rows=workspace_rows, qcp=False, index_k_format=index_k_format
     )
     backend._history_prefill = True
+    backend._history_rows_sharded = False
     return backend
 
 
@@ -631,6 +632,205 @@ def test_the_history_prefill_plans_every_extend_row_where_it_can():
     assert backend.history_prefill_plan() is not None
     with pytest.raises(RuntimeError, match="workspace"):
         _init_history(_history_backend(0))
+
+
+def test_a_row_sharded_history_plan_splits_each_groups_rows_over_the_ranks():
+    """Under the row-sharded arm (``dsa_kvp_history_rows_sharded``) every
+    rank of a three-rank KVP group plans the same groups, scores and attends
+    an even share of each group's rows in rank order, and lists them group
+    after group; the shares cover every row once, and every rank records the
+    widest share."""
+    shares = []
+    for rank in range(3):
+        backend = _history_backend(64)
+        backend._history_rows_sharded = True
+        backend.kvp_group = (0, 1, 2)
+        backend.kvp_rank = rank
+        backend.kvp_block_granularity = PAGE
+        backend.kvp_virtual_block_count = 64
+        _init_history(backend)
+        plan = backend.history_prefill_plan()
+        assert plan.rows_sharded
+        assert [(g.query, g.row_width) for g in plan.groups] == [(slice(0, 10), 4)]
+        shares.append([g.rows for g in plan.groups])
+        assert plan.rows.tolist() == [
+            row for g in plan.groups for row in range(g.rows.start, g.rows.stop)
+        ]
+    assert shares == [[slice(0, 4)], [slice(4, 7)], [slice(7, 10)]]
+
+
+def test_a_row_sharded_history_plan_splits_every_groups_rows_when_requests_need_several_gathers():
+    """A batch whose histories need more than one gather (a 6-page
+    workspace) plans the same groups on both ranks of a KVP pair, and each
+    group's rows split over the pair on their own; the shares of every group
+    cover its rows once."""
+    plans = []
+    for rank in range(2):
+        backend = _history_backend(12)
+        backend._history_rows_sharded = True
+        backend.kvp_group = (0, 1)
+        backend.kvp_rank = rank
+        backend.kvp_block_granularity = PAGE
+        backend.kvp_virtual_block_count = 64
+        _init_history(backend)
+        plans.append(backend.history_prefill_plan())
+    groups = [[(g.requests, g.query, g.row_width) for g in p.groups] for p in plans]
+    assert groups[0] == groups[1] and len(groups[0]) >= 2
+    for first, second in zip(plans[0].groups, plans[1].groups, strict=True):
+        assert first.rows.start == first.query.start
+        assert first.rows.stop == second.rows.start
+        assert second.rows.stop == first.query.stop
+        assert first.row_width == max(
+            first.rows.stop - first.rows.start, second.rows.stop - second.rows.start
+        )
+    for plan in plans:
+        assert plan.rows.tolist() == [
+            row for g in plan.groups for row in range(g.rows.start, g.rows.stop)
+        ]
+
+
+def _row_sharded_pair(rank: int, workspace_rows: int) -> dsa.DSABackend:
+    backend = _history_backend(workspace_rows)
+    backend._history_rows_sharded = True
+    backend.kvp_group = (0, 1)
+    backend.kvp_rank = rank
+    backend.kvp_block_granularity = PAGE
+    backend.kvp_virtual_block_count = 64
+    return backend
+
+
+def test_a_batch_whose_gathers_overflow_the_workspace_keeps_the_sharded_arm():
+    """With a one-page workspace no request's owner-padded gather fits, so on
+    every rank the extend plans no history prefill and tiles its KVP index at
+    the owned width, as the sharded arm does."""
+    for rank in range(2):
+        backend = _row_sharded_pair(rank, 2)
+        _init_history(backend)
+        assert backend.history_prefill_plan() is None
+        assert backend.prefill_index_columns() is not None
+
+
+def test_the_row_sharded_arm_keeps_its_rows_of_a_selection_over_every_row(
+    monkeypatch,
+):
+    """An indexer that reads no history plan selects for every row; the
+    row-sharded arm attends this rank's rows of each group with their
+    selections, and refuses a selection of any other size, or a query of
+    every head rather than the attention-TP slice, before any exchange."""
+    backend = _row_sharded_pair(1, 64)
+    _init_history(backend)
+    plan = backend.history_prefill_plan()
+    rows = sum(EXTEND)
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=1,
+        head_dim=KV_DIM,
+        v_head_dim=KV_DIM - 2,
+        scaling=0.5,
+        logit_cap=0.0,
+    )
+    pool = SimpleNamespace(quant_method=None)
+    topk = torch.arange(rows * 4, dtype=torch.int32).view(rows, 4)
+    lens = torch.arange(rows, dtype=torch.int32)
+    calls = []
+
+    def attend(self, groups, **kwargs):
+        calls.append(kwargs)
+        return torch.zeros(rows, 1, KV_DIM - 2, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(dsa.DSABackend, "_attend_history_rows", attend)
+    run = dict(
+        q=torch.randn(rows, KV_DIM, dtype=torch.bfloat16),
+        layer=layer,
+        token_to_kv_pool=pool,
+        kv_seq_lens=None,
+        max_seq_len=6,
+    )
+    backend.forward_sparse_prefill(**run, topk_slots=topk, topk_lens=lens)
+    (call,) = calls
+    assert torch.equal(call["topk_slots"], topk[plan.rows])
+    assert torch.equal(call["topk_lens"], lens[plan.rows])
+    with pytest.raises(RuntimeError, match="selected rows"):
+        backend.forward_sparse_prefill(**run, topk_slots=topk[:1], topk_lens=lens[:1])
+    every_head = {**run, "q": torch.randn(rows, 2 * KV_DIM, dtype=torch.bfloat16)}
+    with pytest.raises(RuntimeError, match="attention-TP head slice"):
+        backend.forward_sparse_prefill(**every_head, topk_slots=topk, topk_lens=lens)
+    assert len(calls) == 1
+
+
+def _owners(*counts: list[int]) -> dsa.HistoryPageOwners:
+    """Histories whose owners hold ``counts`` pages each (only the counts and
+    the group size matter to the fit)."""
+    return dsa.HistoryPageOwners(
+        extend_lens=[1] * len(counts),
+        history_lens=[1] * len(counts),
+        pages=[torch.zeros(0, dtype=torch.int64)] * len(counts),
+        owners=[torch.zeros(0, dtype=torch.int64)] * len(counts),
+        counts=[torch.tensor(c) for c in counts],
+        degree=len(counts[0]),
+    )
+
+
+def test_the_row_sharded_arm_takes_every_extend_whose_gathers_fit_the_workspace():
+    """However short the extend, the row-sharded arm takes it while every
+    request's gather fits the workspace, counted as the planner sizes it:
+    the group size times the busiest owner's pages. Without a workspace the
+    arm refuses to plan rather than fall back."""
+    backend = _history_backend(256)
+    backend._history_rows_sharded = True
+    backend.preallocate_history_gather_workspace(256)
+    capacity = backend.history_gather_workspace().rows // backend.kernel_page_size
+    assert backend._history_fits_workspace(_owners([capacity]))
+    assert backend._history_fits_workspace(_owners([capacity - 1], [capacity]))
+    assert not backend._history_fits_workspace(_owners([capacity + 1]))
+    assert not backend._history_fits_workspace(_owners([1], [capacity + 1]))
+    # Two owners: an even split of the capacity fits; one more page on the
+    # busiest owner pads every owner's share past it, though the history
+    # itself still holds only capacity pages.
+    half = capacity // 2
+    assert backend._history_fits_workspace(_owners([half, half]))
+    assert not backend._history_fits_workspace(_owners([half + 1, half - 1]))
+    backend._history_workspace = None
+    with pytest.raises(RuntimeError, match="workspace"):
+        backend._history_fits_workspace(_owners([1]))
+
+
+def test_a_short_extend_on_a_long_prefix_keeps_the_sharded_arm():
+    """The row-sharded arm takes an extend while its rows pay for gathering
+    the history: at most ``_ROW_SHARD_HISTORY_TOKENS_PER_ROW`` history tokens
+    per extend row, summed over the batch."""
+    backend = _history_backend(256)
+    backend._history_rows_sharded = True
+    per_row = dsa._ROW_SHARD_HISTORY_TOKENS_PER_ROW
+    assert backend._row_shards_kvp_extend(rows=10, history_tokens=10 * per_row)
+    assert backend._row_shards_kvp_extend(rows=10, history_tokens=10 * per_row - 1)
+    assert not backend._row_shards_kvp_extend(rows=10, history_tokens=10 * per_row + 1)
+
+
+def test_a_failing_rows_term_skips_the_page_owner_count(monkeypatch):
+    """A batch whose rows do not pay for its histories keeps the sharded arm
+    on the host sums alone: the page owners are never counted, and the
+    extend tiles its KVP index at the owned width as the sharded arm does.
+    When the rows term holds, the owners are counted and the plan made."""
+    counted = []
+    owners = dsa.DSABackend._history_page_owners
+
+    def count(self, **kwargs):
+        counted.append(kwargs["num_extends"])
+        return owners(self, **kwargs)
+
+    monkeypatch.setattr(dsa.DSABackend, "_history_page_owners", count)
+    # The batch has 10 rows over 16 history tokens.
+    monkeypatch.setattr(dsa, "_ROW_SHARD_HISTORY_TOKENS_PER_ROW", 1)
+    backend = _row_sharded_pair(0, 64)
+    _init_history(backend)
+    assert counted == []
+    assert backend.history_prefill_plan() is None
+    assert backend.prefill_index_columns() is not None
+    monkeypatch.setattr(dsa, "_ROW_SHARD_HISTORY_TOKENS_PER_ROW", 2)
+    _init_history(backend)
+    assert counted == [3]
+    assert backend.history_prefill_plan() is not None
 
 
 def test_the_history_arm_attends_gathered_groups_with_the_querys_heads(monkeypatch):
@@ -1123,7 +1323,9 @@ def test_the_registry_allocates_the_history_workspace_for_the_target(monkeypatch
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     monkeypatch.setattr(
-        dsa_configs, "current_platform", lambda: SimpleNamespace(is_amd=True)
+        dsa_configs,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=True, is_nvidia=False),
     )
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
     config = _attn_config("fp8_scaled", qcp=False, context_len=37)
@@ -1151,6 +1353,85 @@ def test_the_registry_allocates_the_history_workspace_for_the_target(monkeypatch
     )
     assert target.history_gather_workspace().nbytes == planned
     assert staged == [(4, 2)]
+
+
+# NVIDIA sparse prefill cores the registry stand-in selects, and the core its
+# row_shard query selects: a selected core without the feature beside a
+# lower-priority one declaring it (SM100-SM103), a core without it and none
+# declaring it (GLM-5.3-Flash's nope core, SM90), and a selected core
+# declaring it.
+_NVIDIA_PREFILL_CORES = {
+    "flashinfer_prims_dsa_prefill": "flashinfer_trtllm_dsa_prefill",
+    "flashinfer_trtllm_nope_dsa_prefill": None,
+    "flashinfer_trtllm_dsa_prefill": "flashinfer_trtllm_dsa_prefill",
+}
+
+
+@pytest.mark.parametrize("core", sorted(_NVIDIA_PREFILL_CORES))
+def test_an_nvidia_kvp_leaf_gathers_histories_only_where_its_core_shards_rows(
+    monkeypatch, core
+):
+    """On NVIDIA a KVP prefill over gathered histories needs the selected
+    sparse prefill core to declare ``row_shard``. Without it the leaf keeps
+    the sharded arm, as before the row-sharded arm: no gate, no history
+    workspace, and a pure KVP extend plans no history prefill but its
+    owned-width index tiles."""
+    from tokenspeed_kernel.selection import NoKernelFoundError
+
+    from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs
+    from tokenspeed.runtime.layers.attention.registry import _prepare_fixed_workspaces
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    def select(family, mode, signature, *, traits, features=None):
+        assert (family, mode, traits["return_lse"]) == (
+            "attention",
+            "dsa_prefill",
+            False,
+        )
+        if not features:
+            return SimpleNamespace(name=core)
+        if _NVIDIA_PREFILL_CORES[core] is None:
+            raise NoKernelFoundError("no core declares row_shard")
+        return SimpleNamespace(name=_NVIDIA_PREFILL_CORES[core])
+
+    monkeypatch.setattr(dsa_configs, "select_kernel", select)
+    monkeypatch.setattr(
+        dsa_configs,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=False, is_nvidia=True),
+    )
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    row_shard = _NVIDIA_PREFILL_CORES[core] == core
+    config = _attn_config("fp8_scaled", qcp=False, context_len=37)
+    assert dsa_configs.dsa_kvp_history_prefill(config) is row_shard
+    assert dsa_configs.dsa_kvp_history_rows_sharded(config) is row_shard
+
+    # As DSABackend.__init__ reads the gates.
+    backend = _backend(0, workspace_rows=0, qcp=False, index_k_format="fp8_scaled")
+    backend._history_prefill = dsa_configs.dsa_kvp_history_prefill(config)
+    backend._history_rows_sharded = dsa_configs.dsa_kvp_history_rows_sharded(config)
+    backend.kvp_group = config.kvp_group
+    backend.kvp_block_granularity = PAGE
+    backend.kvp_virtual_block_count = 64
+    planned = dsa_history_gather_workspace_bytes(config, max_model_len=37)
+    _prepare_fixed_workspaces(
+        verify_width=2,
+        config=config,
+        backend=_router(backend, is_draft=False),
+        draft_backend=None,
+        uses_paged_state_verify=False,
+        is_inkling=False,
+        qsa_bf16_scratch=None,
+        expected_bytes=planned if row_shard else 0,
+    )
+    workspace = backend.history_gather_workspace()
+    assert (workspace is not None) is row_shard
+    _init_history(backend)
+    plan = backend.history_prefill_plan()
+    assert (plan is not None) is row_shard
+    assert (backend.prefill_index_columns() is None) is row_shard
+    if row_shard:
+        assert plan.rows_sharded
 
 
 def test_the_draft_refuses_a_workspace_of_another_geometry():

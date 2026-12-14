@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
     dcp_apply_sink,
     dcp_weight_for_reduce_scatter,
     dispatch_dcp_attention_partials,
+    token_major_rows,
 )
 from tokenspeed_kernel.ops.attention.mla.cute_dsl import (
     DcpValueTail,
@@ -404,22 +405,18 @@ def token_major_query_heads(gathered: torch.Tensor, padded_heads: int) -> torch.
     Returns:
         ``[tokens, padded_heads, dim]`` in ``gathered``'s dtype: head ``h`` of
         rank ``r`` at ``[token, r * heads + h]`` as :func:`gather_query_heads`
-        places it, zeros after; one copy, and a fill only past the heads.
+        places it, zeros after; one launch.
     """
     ranks, tokens, heads, dim = gathered.shape
     if padded_heads < ranks * heads:
         raise ValueError("padded query heads must hold every gathered head")
-    padded = gathered.new_empty((tokens, padded_heads, dim))
-    rows = padded.view(torch.uint8).view(tokens, -1)
     src = gathered.view(torch.uint8).view(ranks, tokens, -1)
-    width = src.shape[-1]
-    if width % 8 == 0 and rows.shape[-1] % 8 == 0:
+    row = padded_heads * dim * gathered.element_size()
+    if src.shape[-1] % 8 == 0 and row % 8 == 0:
         # Copy whole 8-byte words: a strided byte copy of an FP8 query is far slower.
-        rows, src, width = rows.view(torch.int64), src.view(torch.int64), width // 8
-    if padded_heads > ranks * heads:
-        rows[:, ranks * width :].zero_()
-    rows[:, : ranks * width].view(tokens, ranks, width).copy_(src.transpose(0, 1))
-    return padded
+        src, row = src.view(torch.int64), row // 8
+    rows = token_major_rows(src, row)
+    return rows.view(torch.uint8).view(gathered.dtype).view(tokens, padded_heads, dim)
 
 
 def combine_attention_records(
