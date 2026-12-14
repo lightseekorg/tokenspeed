@@ -186,6 +186,11 @@ def build_w_table(
     takes its cost: the narrowest verify graph holding the widest, or the
     full window for a batch past ``max_graph_bs`` (the CUDA graph sizes
     measure_run's engine and serving keep by default), which runs eagerly.
+    Such a batch forwards the full window at every width, so it scores the
+    full window alone (its curve must reach ``verify_num``), and its row caps
+    nothing. (Under ``--disable-cuda-graph-padding`` the batch sizes between
+    capture sizes run eagerly too; their rows score as graphed, but serving
+    caps none of them.)
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's
@@ -232,7 +237,12 @@ def build_w_table(
         # The verify graphs measure_run measured, and the widest verify
         # forwarding its widest's rows (width 1 verifies the root alone, in
         # the narrowest graph: no speculation).
-        widths = [w for w in sorted({*base, top_graph}) if 1 < w <= verify_num]
+        # An eager batch forwards the full window at every width: only it
+        # scores (narrower widths would differ by timing noise alone).
+        if eager:
+            widths = [verify_num]
+        else:
+            widths = [w for w in sorted({*base, top_graph}) if 1 < w <= verify_num]
         row, scores = [], []
         for k in range(buckets):
             # begin_round's interval of the bucket's middle.

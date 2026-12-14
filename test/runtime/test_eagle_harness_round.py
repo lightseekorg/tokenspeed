@@ -99,7 +99,10 @@ from tokenspeed.runtime.execution.forward_batch_info import (  # noqa: E402
     CaptureHiddenMode,
     ForwardMode,
 )
-from tokenspeed.runtime.execution.forward_step import ForwardStepRunner  # noqa: E402
+from tokenspeed.runtime.execution.forward_step import (  # noqa: E402
+    ForwardStepRunner,
+    freeze_gc,
+)
 from tokenspeed.runtime.execution.input_buffer import InputBuffers  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
     ModelExecutor,
@@ -338,14 +341,17 @@ class _Rounds:
     def capture(self, ladder: tuple[int, ...]) -> None:
         """(Re)capture the round graphs at each padded batch of ``ladder``,
         largest first, as the executor does after each decode graph; later
-        rounds replay those of the smallest padded batch they fit."""
+        rounds replay those of the smallest padded batch they fit. The
+        garbage collector stays out of the captures, as the executor's
+        (``freeze_gc``): an earlier test's objects freed mid-capture abort it."""
         drafter = self.drafter
         drafter.release_round_graphs()
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         pool = torch.cuda.graph_pool_handle()
-        for graph_bs in sorted(ladder, reverse=True):
-            drafter.capture_round_graphs(graph_bs, stream=stream, pool=pool)
+        with freeze_gc(enable_cudagraph_gc=False):
+            for graph_bs in sorted(ladder, reverse=True):
+                drafter.capture_round_graphs(graph_bs, stream=stream, pool=pool)
         torch.cuda.current_stream().wait_stream(stream)
         self.ladder = tuple(sorted(ladder))
 
@@ -1472,6 +1478,40 @@ def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
     if source == "env_device_chained":
         assert "no verify width table (env)" in caplog.text
     assert "no verify width table for this target" not in caplog.text
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_eager_verifies_take_no_verify_width_cap(tmp_path, monkeypatch) -> None:
+    """An eager forward verifies the full window: batch sizes no decode graph
+    serves keep their verify uncapped, and under ``eager_decode`` (a server
+    without decode graphs) every round verifies the full window, whatever
+    the table's source."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    drafter = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE).drafter
+    assert not drafter._verify_full_only()
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
+    caps = VerifyCaps(table, "run_dir")
+    monkeypatch.setattr(drafter_module, "resolve_verify_caps", lambda *key: caps)
+    # Graphs serve batches 1 to 4 (padded to 2 and 4); 5 and up run none.
+    drafter.harness = replace(drafter.harness, decode_graph_floors=((2, 0), (4, 2)))
+    policy = drafter._make_policy(NODES, _TREE.k, _TREE.steps)
+    assert policy.verify_cap[1:6] == [NODES, 4, 4, 4, NODES]
+    assert set(policy.verify_cap[5:]) == {NODES}
+    # Without decode graphs every verify is eager: no table applies.
+    drafter.harness = replace(drafter.harness, eager_decode=True)
+    assert drafter._verify_full_only()
+    assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
+    policy = drafter._make_policy(NODES, _TREE.k, _TREE.steps)
+    assert drafter._verify_caps == VerifyCaps(None, "run_dir")
+    assert policy.verify_cap == [NODES] * (policy.max_bs + 1)
+    # Not even an explicit table.
+    caps = VerifyCaps(table, "env")
+    policy = drafter._make_policy(NODES, _TREE.k, _TREE.steps)
+    assert drafter._verify_caps == VerifyCaps(None, "env")
+    assert policy.verify_cap == [NODES] * (policy.max_bs + 1)
 
 
 @torch.inference_mode()

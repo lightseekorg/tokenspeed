@@ -197,9 +197,13 @@ def test_build_costs_an_eager_batchs_verifies_at_the_full_window() -> None:
     table, report = build_w_table(
         data, accept, verify_num=32, step=1024, max_graph_bs=8
     )
-    # Width 32 at width 16's cost: 4.2 / 40 ms beats 4.0 / 40 ms.
+    # Every width forwards the same 32 rows: only the full window scores,
+    # however the timings of the narrower widths jitter.
     assert table.rows == ((16, (32, 32)),)
-    assert report[16][0][32][1] == report[16][0][16][1] == 40.0
+    assert set(report[16][0]) == {32} and report[16][0][32][1] == 40.0
+    data = {16: _cost([{1: 30.0, 4: 30.0, 8: 20.0, 16: 30.4}])}
+    table, _ = build_w_table(data, accept, verify_num=32, step=1024, max_graph_bs=8)
+    assert table.rows == ((16, (32, 32)),)
 
 
 def test_build_needs_a_well_measured_curve() -> None:
