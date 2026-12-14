@@ -208,12 +208,15 @@ def _device_handle(runner, drafter=None) -> DeviceHandle:
     return handle
 
 
-def test_model_can_refuse_weight_load_before_cache_flush(tmp_path):
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
+def test_model_can_refuse_weight_load_before_cache_flush(tmp_path, wrapped):
     class FixedModel(Qwen3ForCausalLM):
         def weight_update_rejection(self, *, distributed):
             return "no broadcast" if distributed else "fixed weights"
 
     model = FixedModel(make_qwen3_config(tied=True), Mapping(rank=0))
+    if wrapped:
+        model = torch.nn.ModuleDict({"language_model": model})
     handle = _device_handle(_runner(model, tmp_path))
     disk = UpdateWeightFromDiskReqInput(model_path=str(tmp_path))
     broadcast = UpdateWeightsFromDistributedReqInput(

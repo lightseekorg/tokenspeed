@@ -1395,9 +1395,9 @@ class DeviceHandle:
             UpdateWeightsFromMooncakeReqInput,
         )
         from tokenspeed.runtime.execution.model_update import MODEL_UPDATER_REQUIRED
-        from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
         from tokenspeed.runtime.models.base.weight_update import (
             complete_weight_update_names,
+            weight_update_causal_lms,
         )
 
         if type(req) not in (
@@ -1432,8 +1432,8 @@ class DeviceHandle:
             else [self._executor.model_runner.model]
         )
         for model in models:
-            if isinstance(model, BaseCausalLM):
-                reason = model.weight_update_rejection(
+            for causal_lm in weight_update_causal_lms(model):
+                reason = causal_lm.weight_update_rejection(
                     distributed=type(req) is UpdateWeightsFromDistributedReqInput
                 )
                 if reason is not None:
