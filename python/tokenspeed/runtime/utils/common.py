@@ -131,6 +131,19 @@ def _numa_worker_cpus(device_id: int) -> tuple[int, ...]:
     return tuple(platform.numa_cpu_affinity[device_id])
 
 
+def _worker_memory_node(device_id: int) -> int | None:
+    """``device_id``'s host node when its worker may bind memory to it; warns
+    when the GPU reports a node this process may not bind to."""
+    numa_node = host_numa_node(device_id)
+    if numa_node is None or numa_binding_available():
+        return numa_node
+    logger.warning(
+        f"Device {device_id}'s worker cannot bind its memory to host node "
+        f"{numa_node}: libnuma is missing or memory-policy calls are not permitted."
+    )
+    return None
+
+
 @contextlib.contextmanager
 def numa_bound_worker_start(device_id: int) -> Iterator[None]:
     """Start ``device_id``'s worker process already pinned and bound.
@@ -146,9 +159,7 @@ def numa_bound_worker_start(device_id: int) -> Iterator[None]:
     if not cpu_affinity:
         yield
         return
-    numa_node = host_numa_node(device_id)
-    if numa_node is not None and not numa_binding_available():
-        numa_node = None
+    numa_node = _worker_memory_node(device_id)
     saved = os.sched_getaffinity(0)
     os.sched_setaffinity(0, cpu_affinity)
     try:
@@ -156,9 +167,12 @@ def numa_bound_worker_start(device_id: int) -> Iterator[None]:
             yield
     finally:
         os.sched_setaffinity(0, saved)
+    memory_bind = (
+        "" if numa_node is None else f" with its memory on host node {numa_node}"
+    )
     logger.info(
         f"Device {device_id!s}'s worker started on {len(cpu_affinity)!s} "
-        f"NUMA-local CPUs with its memory on host node {numa_node!s}."
+        f"NUMA-local CPUs{memory_bind}."
     )
 
 
@@ -179,16 +193,11 @@ def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
 
     proc = psutil.Process()
     proc.cpu_affinity(list(cpu_affinity))
-    numa_node = host_numa_node(device_id)
+    numa_node = _worker_memory_node(device_id)
     memory_bind = ""
-    if numa_node is not None and numa_binding_available():
+    if numa_node is not None:
         bind_pages_to_node(numa_node)
         memory_bind = f" and its memory to host node {numa_node}"
-    elif numa_node is not None:
-        logger.warning(
-            f"Device {device_id}'s worker cannot bind its memory to host node "
-            f"{numa_node}: libnuma is missing or memory-policy calls are not permitted."
-        )
     logger.info(
         f"Worker process {proc.pid!s} pinned to {len(cpu_affinity)!s} NUMA-local CPUs"
         f"{memory_bind} for device {device_id!s}.",

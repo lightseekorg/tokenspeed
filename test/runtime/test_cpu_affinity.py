@@ -213,13 +213,20 @@ def test_npu_spawn_policy_is_independent(
     assert observed == expected
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_a_cuda_worker_starts_on_its_numa_node(monkeypatch, worker, enabled):
+@pytest.mark.parametrize(
+    "enabled,missing",
+    [(True, None), (False, None), (True, "libnuma"), (True, "host node")],
+)
+def test_a_cuda_worker_starts_on_its_numa_node(monkeypatch, worker, enabled, missing):
     """The launcher creates each CUDA worker while this thread holds the
     device's NUMA-local CPUs and host-node memory policy, so the child
     inherits both; the thread gets its own back afterwards."""
     process, platform = worker
     monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", str(enabled).lower())
+    if missing == "libnuma":
+        monkeypatch.setattr(common, "numa_binding_available", lambda: False)
+    elif missing == "host node":
+        monkeypatch.setattr(common, "host_numa_node", lambda device_id: None)
     monkeypatch.setattr(common, "current_platform", lambda: platform)
     affinity = [set(range(8))]
     monkeypatch.setattr(common.os, "sched_getaffinity", lambda pid: affinity[-1])
@@ -245,8 +252,10 @@ def test_a_cuda_worker_starts_on_its_numa_node(monkeypatch, worker, enabled):
         with start_context(Mapping(rank=rank, world_size=2)):
             seen.append((affinity[-1], list(nodes)))
         assert affinity[-1] == set(range(8)) and not nodes
-    if enabled:
+    if enabled and missing is None:
         assert seen == [({2, 3, 6, 7}, [1]), ({0, 1, 4, 5}, [0])]
+    elif enabled:
+        assert seen == [({2, 3, 6, 7}, [None]), ({0, 1, 4, 5}, [None])]
     else:
         assert seen == [(set(range(8)), [])] * 2
     assert process.memory_nodes == []
