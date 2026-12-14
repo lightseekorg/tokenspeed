@@ -1732,6 +1732,10 @@ class HYV4FlashTextModel(nn.Module):
             raise NotImplementedError(
                 "Hy4-flash does not yet support attention data parallelism (dp_size > 1)"
             )
+        if mapping.pp_size != 1:
+            raise NotImplementedError(
+                "Hy4-flash does not yet support pipeline parallelism (pp_size > 1)"
+            )
         self.config = config
         self.mapping = mapping
         self.hc_mult = config.hc_mult
