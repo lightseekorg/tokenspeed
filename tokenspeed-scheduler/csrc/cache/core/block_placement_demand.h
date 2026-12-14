@@ -35,7 +35,7 @@ struct BlockPlacementDemand {
     // An admission pairs a growing tail block with its reserved copy-in block.
     std::int64_t same_bucket_pairs{0};
 
-    std::int64_t TotalBlocks() const {
+    std::int64_t TotalBlocks() const noexcept {
         std::int64_t blocks = any_bucket_blocks + 2 * same_bucket_pairs;
         for (const std::int64_t bucket_blocks : blocks_by_bucket) {
             blocks += bucket_blocks;

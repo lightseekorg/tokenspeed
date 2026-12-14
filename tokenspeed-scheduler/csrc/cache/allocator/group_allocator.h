@@ -64,6 +64,8 @@ public:
 
     GroupAllocator(const GroupAllocator&) = delete;
     GroupAllocator& operator=(const GroupAllocator&) = delete;
+    GroupAllocator(GroupAllocator&&) = delete;
+    GroupAllocator& operator=(GroupAllocator&&) = delete;
 
     std::int32_t CacheBlocksPerLcmBlock() const noexcept { return cache_blocks_per_lcm_block_; }
     std::uint32_t Id() const noexcept { return group_id_; }
@@ -176,16 +178,35 @@ public:
                                                                          plan.num_blocks),
                 "placed blocks fill slots of the appended run");
         const std::int32_t num_others = plan.num_blocks - static_cast<std::int32_t>(placed.size());
+        if (num_others == 1 && placed.empty()) {
+            CacheBlockRef block = withBucketLoads(
+                table, {}, [&](std::span<const std::int32_t> loads) { return pool.AcquireBlock(group_id_, loads); });
+            if (!block) {
+                return false;
+            }
+            if (plan.suffix_start < 0) {
+                table.append(group_id_, std::move(block));
+            } else {
+                _assert(table.NumBlocks() <= plan.suffix_start, "sparse suffix overlaps the existing block table");
+                _assert(plan.suffix_start + plan.num_blocks - plan.head_blocks <= plan.table_blocks_after,
+                        "sparse suffix exceeds the planned table size");
+                table.resize(static_cast<std::size_t>(plan.table_blocks_after));
+                if (old_num_blocks == 0) {
+                    table.reclaimed_prefix_blocks_ = plan.suffix_start;
+                }
+                const auto slot = plan.head_blocks > 0 ? static_cast<std::size_t>(old_num_blocks)
+                                                       : static_cast<std::size_t>(plan.suffix_start);
+                table.assign(group_id_, slot, std::move(block));
+            }
+            table.available_tokens_ = plan.available_tokens_after;
+            return true;
+        }
         std::vector<CacheBlockRef> block_refs;
         if (num_others > 0) {
             // The placed blocks count toward the request's bucket loads too.
-            std::vector<std::int32_t> loads = BucketLoads(table);
-            for (const CacheBlockRef& block : placed) {
-                if (!loads.empty()) {
-                    ++loads[static_cast<std::size_t>(block->Location().slot_index % shard_count_)];
-                }
-            }
-            block_refs = pool.AcquireBlocks(group_id_, num_others, loads);
+            block_refs = withBucketLoads(table, placed, [&](std::span<const std::int32_t> loads) {
+                return pool.AcquireBlocks(group_id_, num_others, loads);
+            });
             if (static_cast<std::int32_t>(block_refs.size()) < num_others) {
                 return false;
             }
@@ -276,17 +297,17 @@ public:
         _assert(0 <= slot && slot < table.NumBlocks(), "swapped slot lies inside the table");
         _assert(available_tokens >= 0, "tail capacity must be non-negative");
         const CacheBlockRef& current = table.blocks_[static_cast<std::size_t>(slot)];
-        std::vector<CacheBlockRef> fresh;
+        CacheBlockRef fresh;
         if (destination) {
-            fresh.push_back(pool.AcquireBlockAt(group_id_, *destination));
+            fresh = pool.AcquireBlockAt(group_id_, *destination);
         } else if (current) {
-            const std::array<std::int32_t, 1> bucket{BucketOf(current->Location())};
-            fresh = pool.AcquireBlocksInBuckets(group_id_, bucket);
+            fresh = pool.AcquireBlockInBucket(group_id_, BucketOf(current->Location()));
         } else {
-            fresh = pool.AcquireBlocks(group_id_, 1, BucketLoads(table));
+            fresh = withBucketLoads(
+                table, {}, [&](std::span<const std::int32_t> loads) { return pool.AcquireBlock(group_id_, loads); });
         }
-        FatalCheck(fresh.size() == 1, "admission plan no longer fits the block pool");
-        CacheBlockRef replaced = table.exchange(group_id_, static_cast<std::size_t>(slot), std::move(fresh.front()));
+        FatalCheck(static_cast<bool>(fresh), "admission plan no longer fits the block pool");
+        CacheBlockRef replaced = table.exchange(group_id_, static_cast<std::size_t>(slot), std::move(fresh));
         table.available_tokens_ = available_tokens;
         table.reclaimed_prefix_blocks_ = std::min(table.reclaimed_prefix_blocks_, slot);
         return replaced;
@@ -313,12 +334,14 @@ public:
         _assert(table.available_tokens_ == 0, "host extension must append on a full-page boundary");
         _assert(tail_available_tokens >= 0, "tail capacity must be non-negative");
         std::vector<std::int32_t> buckets;
+        buckets.reserve(host_block_refs.size());
         for (const CacheBlockRef& block_ref : host_block_refs) {
             if (block_ref) {
                 buckets.push_back(BucketOf(block_ref->Location()));
             }
         }
         table.reserve(table.blocks_.size() + host_block_refs.size());
+        load_pairs.reserve(load_pairs.size() + buckets.size());
         std::vector<CacheBlockRef> destination_refs = pool.AcquireBlocksInBuckets(group_id_, buckets);
         FatalCheck(destination_refs.size() == buckets.size(), "admission plan no longer fits the block pool");
         auto destination_it = destination_refs.begin();
@@ -349,6 +372,7 @@ public:
     // AcquireStateLive.
     void ShapeStateTable(BlockTable& table, CacheBlockRef input) const {
         _assert(table.blocks_.empty(), "ShapeStateTable requires a fresh (empty) table");
+        table.reserve(2);
         table.append(group_id_, std::move(input));
         table.append(group_id_, {});
         table.available_tokens_ = 0;
@@ -386,8 +410,8 @@ public:
     // pool has none.
     CacheBlockRef AcquireStateCheckpoint(BlockPool& pool, const BlockTable& table) const {
         assertStateTable(table);
-        std::vector<CacheBlockRef> fresh = pool.AcquireBlocks(group_id_, 1, BucketLoads(table));
-        return fresh.size() == 1 ? std::move(fresh.front()) : CacheBlockRef{};
+        return withBucketLoads(
+            table, {}, [&](std::span<const std::int32_t> loads) { return pool.AcquireBlock(group_id_, loads); });
     }
     // Slot 0's block when this step releases it and the table is its only
     // owner besides the index (reclaimable by the admission that releases it).
@@ -495,32 +519,51 @@ private:
     }
 
     bool acquireStateSlot(BlockPool& pool, BlockTable& table, std::size_t slot) const {
-        std::vector<CacheBlockRef> fresh = pool.AcquireBlocks(group_id_, 1, BucketLoads(table));
-        if (fresh.size() != 1) {
+        CacheBlockRef fresh = withBucketLoads(
+            table, {}, [&](std::span<const std::int32_t> loads) { return pool.AcquireBlock(group_id_, loads); });
+        if (!fresh) {
             return false;
         }
-        table.assign(group_id_, slot, std::move(fresh.front()));
+        table.assign(group_id_, slot, std::move(fresh));
         return true;
     }
-    std::vector<std::int32_t> BucketLoads(const BlockTable& table) const {
-        if (shard_count_ == 1) {
-            return {};
-        }
-        std::vector<std::int32_t> loads(static_cast<std::size_t>(shard_count_), 0);
+
+    static constexpr std::size_t kInlineShardLoads = 16;
+
+    void fillBucketLoads(const BlockTable& table, std::span<const CacheBlockRef> extra,
+                         std::span<std::int32_t> loads) const noexcept {
         // Released slots are null. The kept head and live suffix still count,
         // including shared prefix refs and allocated headroom.
         const SlotRange released = ReleasedSlots(table);
         const auto blocks = table.Blocks();
-        const auto count_loads = [&](std::span<const CacheBlockRef> refs) {
+        const auto count_loads = [loads, shard_count = shard_count_](std::span<const CacheBlockRef> refs) noexcept {
             for (const CacheBlockRef& ref : refs) {
                 if (ref) {
-                    ++loads[static_cast<std::size_t>(ref->Location().slot_index % shard_count_)];
+                    ++loads[static_cast<std::size_t>(ref->Location().slot_index % shard_count)];
                 }
             }
         };
-        count_loads(blocks.first(released.first));
-        count_loads(blocks.subspan(released.past_end));
-        return loads;
+        count_loads(blocks.first(static_cast<std::size_t>(released.first)));
+        count_loads(blocks.subspan(static_cast<std::size_t>(released.past_end)));
+        count_loads(extra);
+    }
+
+    template <typename Fn>
+    auto withBucketLoads(const BlockTable& table, std::span<const CacheBlockRef> extra,
+                         Fn&& fn) const -> decltype(std::forward<Fn>(fn)(std::span<const std::int32_t>{})) {
+        if (shard_count_ == 1) {
+            return std::forward<Fn>(fn)(std::span<const std::int32_t>{});
+        }
+        const auto count = static_cast<std::size_t>(shard_count_);
+        if (count <= kInlineShardLoads) {
+            std::array<std::int32_t, kInlineShardLoads> stack_loads{};
+            const std::span<std::int32_t> loads{stack_loads.data(), count};
+            fillBucketLoads(table, extra, loads);
+            return std::forward<Fn>(fn)(std::span<const std::int32_t>{loads});
+        }
+        std::vector<std::int32_t> heap_loads(count, 0);
+        fillBucketLoads(table, extra, heap_loads);
+        return std::forward<Fn>(fn)(std::span<const std::int32_t>{heap_loads});
     }
 
     const std::int32_t cache_blocks_per_lcm_block_;
