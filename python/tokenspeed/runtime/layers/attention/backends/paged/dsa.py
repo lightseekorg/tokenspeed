@@ -844,13 +844,20 @@ class DSABackend(PagedAttentionBackend):
                     self.prefill_kernel_plan,
                 )
             )
+        # A KVP decode's core attends the group's gathered heads.
+        decode_heads = self.num_local_heads * len(self.kvp_group)
         for q_len in sorted({1, self.spec_num_tokens}):
             probes.append(
                 (
                     f"dsa_decode(q_len={q_len}, return_lse={use_dcp})",
                     "dsa_decode",
                     signature,
-                    {**traits, "q_len": q_len, "return_lse": use_dcp},
+                    {
+                        **traits,
+                        "num_heads": decode_heads,
+                        "q_len": q_len,
+                        "return_lse": use_dcp,
+                    },
                     self.kernel_solution,
                     self.decode_kernel_plan,
                 )
