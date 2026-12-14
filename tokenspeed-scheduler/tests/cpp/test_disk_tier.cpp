@@ -2669,7 +2669,9 @@ TEST(DiskTierTest, HighFanoutSharedPrefixPrunesUntouchedLeafBranches) {
             }
         }
         for (const bool clear : {false, true}) {
-            if (clear) ASSERT_TRUE(env.coordinator.ClearDeviceCache());
+            if (clear) {
+                ASSERT_TRUE(env.coordinator.ClearDeviceCache());
+            }
             CacheCoordinatorTestAccess::BoundaryRouteRefreshStats stats;
             env.RefreshWithStats(stats);
             EXPECT_LE(stats.visited_nodes, 3u);
@@ -2980,7 +2982,9 @@ TEST(DiskGdsTest, CleanStatePrecedesDirtyLossUnderBothPolicies) {
         EXPECT_DOUBLE_EQ(stats.host_watermark, 0);
         EXPECT_EQ(stats.logical_evictions, 0u);
         EXPECT_EQ(stats.logical_rejections, 0u);
-        if (gds) EXPECT_EQ(stats.host_clean_copies_released, 1u);
+        if (gds) {
+            EXPECT_EQ(stats.host_clean_copies_released, 1u);
+        }
     }
 }
 
@@ -5030,7 +5034,7 @@ TEST(DiskTierTest, LruCleaningLargePoolShortPromptsDoesNotSpin) {
         Prompt p(2 + extra_pages, 1);
         for (std::int32_t page = 2; page < 2 + extra_pages; ++page) {
             for (std::int32_t t = 0; t < kGrain; ++t) {
-                p.tokens[static_cast<std::size_t>(page * kGrain + t)] = seed * 100000 + page * 100 + t;
+                p.tokens[(static_cast<std::size_t>(page) * kGrain) + t] = seed * 100000 + page * 100 + t;
             }
         }
         std::vector<std::span<const std::int32_t>> spans;
