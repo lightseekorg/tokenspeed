@@ -3012,6 +3012,7 @@ if platform.is_amd:
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({True}),
             "supports_out": frozenset({True}),
+            "supports_out_addend": frozenset({True}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -3027,6 +3028,7 @@ if platform.is_amd:
         do_finalize: bool = True,
         enable_pdl: bool = False,
         out: torch.Tensor | None = None,
+        out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
     ):
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del do_finalize, enable_pdl
@@ -3065,6 +3067,7 @@ if platform.is_amd:
             swiglu_limit=swiglu_limit,
             swiglu_beta=swiglu_beta,
             out=out,
+            out_addend=out_addend,
         )
 
     def gluon_mxfp4_a4w4_moe_weights_gfx950(plan: dict, w: torch.nn.Module) -> None:

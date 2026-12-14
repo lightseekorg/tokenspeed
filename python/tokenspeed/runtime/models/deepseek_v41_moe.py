@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -566,11 +567,14 @@ class DeepseekV4MoE(nn.Module):
         low_latency: bool | None,
         x_quantized: tuple[torch.Tensor, ...] | None,
         routing_staged: bool,
+        out: torch.Tensor | None = None,
+        out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run the routed experts with optional pre-staged MegaMoE inputs.
 
         See ``forward_mega_moe`` for the ``x_quantized`` and ``routing_staged``
-        staging contract.
+        staging contract, and ``MoELayer.forward`` for ``out`` and
+        ``out_addend``.
         """
         routing_prepared = None
         if self.eplb_routing is not None:
@@ -593,6 +597,8 @@ class DeepseekV4MoE(nn.Module):
             routing_prepared=routing_prepared,
             x_quantized=x_quantized,
             routing_staged=routing_staged,
+            **({"out": out} if out is not None else {}),
+            **({"out_addend": out_addend} if out_addend is not None else {}),
         )
 
     def _forward_shared_experts(
@@ -867,6 +873,42 @@ class DeepseekV4MoE(nn.Module):
                     shared = self._forward_shared_experts(
                         hidden_states, None, None, shared_x_quantized
                     )
+            if (
+                router_fork
+                and out is not None
+                and not split_shared
+                and not deferred_finalize
+                and self.shared_experts is not None
+                and self.experts.supports_out_addend
+            ):
+                # The routed experts add onto the shared expert's rows in out,
+                # so no separate add runs. The shared expert is captured and
+                # joined between the routed GEMMs.
+
+                def shared_addend(dst: torch.Tensor | None) -> torch.Tensor:
+                    with fork.branch():
+                        addend = self._forward_shared_experts(
+                            hidden_states, None, None, shared_x_quantized
+                        )
+                        if dst is not None:
+                            addend = dst.copy_(addend)
+                    fork.join()
+                    return addend
+
+                with nvtx_range("moe_experts"):
+                    routed = self._forward_routed_experts(
+                        hidden_states,
+                        topk_output,
+                        num_global_tokens,
+                        max_num_tokens_per_gpu,
+                        do_finalize=True,
+                        low_latency=None,
+                        x_quantized=None,
+                        routing_staged=False,
+                        out=out,
+                        out_addend=shared_addend,
+                    )
+                return (routed if routed is out else out.copy_(routed)), None
             with nvtx_range("moe_experts"):
                 routed = self._forward_routed_experts(
                     hidden_states,

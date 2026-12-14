@@ -850,6 +850,11 @@ class MoELayer(torch.nn.Module):
         return self.plan["supports_out"]
 
     @property
+    def supports_out_addend(self) -> bool:
+        """Whether ``forward`` adds an ``out_addend`` onto its ``out``."""
+        return self.plan.get("supports_out_addend", False)
+
+    @property
     def supports_defer_topk_reduce(self) -> bool:
         """Whether ``forward`` can leave the top-k slot rows to the caller."""
         return self.plan["supports_defer_topk_reduce"]
@@ -959,6 +964,7 @@ class MoELayer(torch.nn.Module):
         valid_token_mask: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
         defer_topk_reduce: bool = False,
+        out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
         *,
         routing_staged: bool,
     ):
@@ -1006,6 +1012,9 @@ class MoELayer(torch.nn.Module):
             defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k
                 slot rows for the caller to reduce; requires
                 ``supports_defer_topk_reduce``.
+            out_addend: Optional producer of rows added to the finalized
+                rows; requires ``out`` and ``supports_out_addend``. See
+                ``moe_apply``.
             routing_staged: Whether the top-k tensors are the staging buffers'
                 routing views filled by a fused router
                 (``mega_moe_staging_buffers``); requires ``x_quantized`` when
@@ -1067,6 +1076,7 @@ class MoELayer(torch.nn.Module):
                 valid_token_mask=valid_token_mask,
                 out=out,
                 defer_topk_reduce=defer_topk_reduce,
+                out_addend=out_addend,
                 routing_staged=routing_staged,
             )
             output_scale = topk_output.output_scale
@@ -1096,6 +1106,7 @@ class MoELayer(torch.nn.Module):
             valid_token_mask=valid_token_mask,
             out=out,
             defer_topk_reduce=defer_topk_reduce,
+            out_addend=out_addend,
             routing_staged=routing_staged,
         )
         if not do_finalize and output[1] is None:
