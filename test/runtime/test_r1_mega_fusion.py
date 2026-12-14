@@ -837,7 +837,10 @@ def test_ascend_full_prepare_step_skips_greedy_coins_h2d():
     assert torch.all(backend._coins_packed == 0.25)
 
     # Non-greedy batch resets _all_greedy_step and refills coins[:bs].
-    stochastic = [SamplingParams(temperature=0.0), SamplingParams(temperature=0.7)]
+    stochastic = [
+        SamplingParams(temperature=0.0),
+        SamplingParams(temperature=0.7, seed=42),
+    ]
     backend.prepare_step([3, 4], [1, 2], stochastic, num_tokens_per_req=4)
     assert backend._all_greedy_step is False
     assert not torch.all(backend._coins_packed[:2] == 0.25)
@@ -912,7 +915,7 @@ def test_ascend_full_get_packed_mega_output_d2h_and_post_flags(monkeypatch):
         dummy_1d, dummy_1d, dummy_1d, dummy_t, dummy_t, dummy_1d, ws,
         nan_flags=dummy_1d,
     )
-    assert len(op_calls[-1]) == 60
+    assert len(op_calls[-1]) == 61
 
     npu_sampling_mod.mega_verify_and_post(
         dummy_t, dummy_t, dummy_1d, torch.zeros((8, 16)), dummy_1d,
@@ -923,7 +926,7 @@ def test_ascend_full_get_packed_mega_output_d2h_and_post_flags(monkeypatch):
         advance_frontier=True,
         write_nan_zero=True,
     )
-    assert len(op_calls[-1]) == 61
+    assert len(op_calls[-1]) == 62
     assert op_calls[-1][-1] == 7
 
     # verify_and_post with pack_d2h_meta=True preserves eager nan_flags when pending_audit is None
