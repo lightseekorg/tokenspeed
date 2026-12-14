@@ -97,8 +97,8 @@ from tokenspeed_kernel.signature import format_signatures
 _TREE_VERIFY_REPLAY_MAX_REGISTERS = 168
 # BF16 state tree verify on gfx950: the whole K row in one chunk, one wave per 64-wide V
 # tile, halved while the programs do not yet fill the SMs.
-_TREE_VERIFY_HALF_STATE_BV = 64
-_TREE_VERIFY_HALF_STATE_NUM_WARPS = 1
+_TREE_VERIFY_BF16_STATE_BV = 64
+_TREE_VERIFY_BF16_STATE_NUM_WARPS = 1
 
 
 # Process-wide cache of the constant chain ancestor bitmasks, keyed by device
@@ -1013,7 +1013,7 @@ def _launch_gdn_tree_verify_chunked(
         and q.dtype == torch.bfloat16
     )
     if raw_dot:
-        BV = min(value_tile, _TREE_VERIFY_HALF_STATE_BV)
+        BV = min(value_tile, _TREE_VERIFY_BF16_STATE_BV)
         if BV >= 32 and triton.cdiv(V, BV) * B * HV <= current_platform().sm_count:
             BV //= 2
     arguments = dict(
@@ -1061,7 +1061,7 @@ def _launch_gdn_tree_verify_chunked(
         B_STRIDES=b.stride(),
         ENABLE_PDL=enable_pdl,
         RAW_DOT=raw_dot,
-        num_warps=_TREE_VERIFY_HALF_STATE_NUM_WARPS if raw_dot else 4,
+        num_warps=_TREE_VERIFY_BF16_STATE_NUM_WARPS if raw_dot else 4,
         **({"num_stages": 1} if raw_dot else {}),
         # 16x16 MFMA tiles: the 32x32 ones the compiler picks take 1.6x as long.
         # The raw-MMA path keeps the compiler's pick, 1.25x faster there at 32 requests.
@@ -1078,7 +1078,7 @@ def _launch_gdn_tree_verify_chunked(
         tiles = {min(value_tile, width) for width in (64, 128)}
         tiles |= {tile // 2 for tile in tiles if tile >= 32}
         if raw_dot:
-            tiles = {min(value_tile, _TREE_VERIFY_HALF_STATE_BV)}
+            tiles = {min(value_tile, _TREE_VERIFY_BF16_STATE_BV)}
             tiles |= {tile // 2 for tile in tiles if tile >= 32}
         for tile in sorted(tiles):
             _gdn_tree_verify_chunked_kernel.warmup(
