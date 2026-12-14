@@ -358,7 +358,10 @@ def _worker(
             table = _page_table(placed).to(device)
             seq_lens = torch.tensor(seq_list, dtype=torch.int32, device=device)
             rows = bs * _Q_LEN
-            assert takes_owned_topm(rows, _TOPK, group) == (owned_topm and bs == 64)
+            # The best-scores leaves take FP32 scores only.
+            assert takes_owned_topm(rows, _TOPK, group, logits_dtype) == (
+                owned_topm and bs == 64 and logits_dtype == torch.float32
+            )
             # Seeded, so a failure reproduces; rank 0's draw is broadcast.
             torch.manual_seed(6900 + 1000 * degree + 13 * bs)
             keys = torch.randn(

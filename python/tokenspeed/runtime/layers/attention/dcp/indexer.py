@@ -793,25 +793,36 @@ def _owned_topm_sent(topk: int) -> int:
     return topk // 4
 
 
-def owned_topm_score_bytes(max_rows: int, *, topk: int, ranks: int) -> int:
+def owned_topm_score_bytes(
+    max_rows: int, *, topk: int, ranks: int, score_dtype: torch.dtype
+) -> int:
     """Bytes of candidate scores one rank lends its peers (``owned_scores``)
     for owned top-k selections of up to ``max_rows`` rows over ``ranks``
     ranks, or 0 where none takes the owned top-m path. Host values only."""
     if max_rows < OWNED_TOPM_MIN_ROWS or not dsa_select_owned_topm_supported(
-        ranks=ranks, topk=topk, sent=_owned_topm_sent(topk), solution=None
+        ranks=ranks,
+        topk=topk,
+        sent=_owned_topm_sent(topk),
+        score_dtype=score_dtype,
+        solution=None,
     ):
         return 0
-    return max_rows * topk * 4
+    return max_rows * topk * score_dtype.itemsize
 
 
-def takes_owned_topm(rows: int, topk: int, group: tuple[int, ...]) -> bool:
+def takes_owned_topm(
+    rows: int, topk: int, group: tuple[int, ...], score_dtype: torch.dtype
+) -> bool:
     """Whether :func:`select_owned_dsa_topk` gathers only each rank's best
     scores (:func:`_select_owned_topm`): from ``OWNED_TOPM_MIN_ROWS`` rows,
     where the group lends a region for its scores. Host values only, the same
     on every rank."""
     return (
-        owned_topm_score_bytes(rows, topk=topk, ranks=len(group)) > 0
-        and owned_scores(rows * topk * 4, group) is not None
+        owned_topm_score_bytes(
+            rows, topk=topk, ranks=len(group), score_dtype=score_dtype
+        )
+        > 0
+        and owned_scores(rows * topk * score_dtype.itemsize, group) is not None
     )
 
 
@@ -913,7 +924,7 @@ def select_owned_dsa_topk(
             out=out,
             lens_out=lens_out,
         )
-    if len(group) > 1 and takes_owned_topm(rows, topk, group):
+    if len(group) > 1 and takes_owned_topm(rows, topk, group, metadata.logits_dtype):
         return _select_owned_topm(
             q,
             weights,
@@ -1018,9 +1029,10 @@ def _select_owned_topm(
     """
     group = metadata.placement.group
     rows = q.shape[0]
-    region = owned_scores(rows * topk * 4, group)
+    score_dtype = metadata.logits_dtype
+    region = owned_scores(rows * topk * score_dtype.itemsize, group)
     # Peers read them until the value exchange, which each rank enters after its selection.
-    scores = region.local.view(torch.float32).view(rows, topk)
+    scores = region.local.view(score_dtype).view(rows, topk)
     positions, _ = _score_owned_rows(
         q,
         weights,
@@ -1036,14 +1048,14 @@ def _select_owned_topm(
         scores_out=scores,
     )
     sent = _owned_topm_sent(topk)
-    sent_bytes = rows * sent * 4
+    sent_bytes = rows * sent * score_dtype.itemsize
     send = acquire_exchange_input(
         sent_bytes + (0 if rider is None else rider.numel()), q, group
     )
     dsa_send_owned_topm(
         scores,
         ranks=len(group),
-        out=send[:sent_bytes].view(torch.float32).view(rows, sent),
+        out=send[:sent_bytes].view(score_dtype).view(rows, sent),
         solution=None,
     )
     # The rider's producer may run beside the scoring until here.
@@ -1056,7 +1068,7 @@ def _select_owned_topm(
     )
     all_gather_float_words_single(gathered.flatten(), send, group)
     out, lens_out = dsa_select_owned_topm(
-        gathered[:, :sent_bytes].view(torch.float32).view(len(group), rows, sent),
+        gathered[:, :sent_bytes].view(score_dtype).view(len(group), rows, sent),
         region.peers,
         positions,
         metadata.local_page_table,

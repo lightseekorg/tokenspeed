@@ -332,7 +332,13 @@ def test_captured_best_scores_selection_replays_over_new_scores():
 
 
 def test_best_scores_refuse_sizes_they_cannot_take():
-    assert dsa_select_owned_topm_supported(ranks=8, topk=2048, sent=512, solution=None)
+    assert dsa_select_owned_topm_supported(
+        ranks=8, topk=2048, sent=512, score_dtype=torch.float32, solution=None
+    )
+    # BF16 indexer logits keep the full exchange, which already halves its bytes.
+    assert not dsa_select_owned_topm_supported(
+        ranks=8, topk=2048, sent=512, score_dtype=torch.bfloat16, solution=None
+    )
     for ranks, topk, sent in (
         # Not a power of two.
         (3, 2048, 512),
@@ -346,5 +352,9 @@ def test_best_scores_refuse_sizes_they_cannot_take():
         (8, 512, 256),
     ):
         assert not dsa_select_owned_topm_supported(
-            ranks=ranks, topk=topk, sent=sent, solution=None
+            ranks=ranks,
+            topk=topk,
+            sent=sent,
+            score_dtype=torch.float32,
+            solution=None,
         )

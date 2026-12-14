@@ -1986,15 +1986,21 @@ def _owned_topm_traits(*, ranks: int, topk: int, sent: int) -> dict:
 
 
 def dsa_select_owned_topm_supported(
-    *, ranks: int, topk: int, sent: int, solution: str | None
+    *,
+    ranks: int,
+    topk: int,
+    sent: int,
+    score_dtype: torch.dtype,
+    solution: str | None,
 ) -> bool:
     """Whether :func:`dsa_send_owned_topm` and :func:`dsa_select_owned_topm`
-    serve ``ranks`` ranks' top-``topk`` from each rank's best ``sent`` scores.
+    serve ``ranks`` ranks' top-``topk`` from each rank's best ``sent`` scores
+    in ``score_dtype``.
 
     Host values only, so every rank of a KVP group decides alike before any
     score is gathered. ``solution`` as for the launches.
     """
-    signature = format_signature(scores=dense_tensor_format(torch.float32))
+    signature = format_signature(scores=dense_tensor_format(score_dtype))
     traits = _owned_topm_traits(ranks=ranks, topk=topk, sent=sent)
     return _selects("dsa_send_owned_topm", signature, traits, solution) and _selects(
         "dsa_select_owned_topm", signature, traits, solution

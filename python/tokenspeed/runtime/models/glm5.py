@@ -693,7 +693,12 @@ class GlmDsaSparseAttentionMixin:
         degree = self.mapping.attn.kvp_size
         if self.indexer is None or degree <= 1:
             return 0
-        return owned_topm_score_bytes(max_rows, topk=self.index_topk, ranks=degree)
+        return owned_topm_score_bytes(
+            max_rows,
+            topk=self.index_topk,
+            ranks=degree,
+            score_dtype=self.indexer_logits_dtype,
+        )
 
     def _get_decode_topk_workspace(
         self,

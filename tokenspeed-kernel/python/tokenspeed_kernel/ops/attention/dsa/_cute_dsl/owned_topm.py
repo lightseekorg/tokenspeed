@@ -48,7 +48,6 @@ from tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_selection import (
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     bits_float,
-    float_bits,
     load_words,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.dsa.indexer import (
@@ -174,7 +173,7 @@ class OwnedTopMSend(_RadixRow):
         live = Uint32(0)
         for i in cutlass.range_constexpr(self.keys):
             value = scores[row, tid + THREADS * i]
-            key = _live_key(Uint32(float_bits(value)))
+            key = _live_key(value)
             if key != Uint32(0):
                 live += Uint32(1)
             values.append(value)
@@ -386,7 +385,7 @@ class OwnedSelectTopM(_RadixRow):
                     )
                     for w in cutlass.range_constexpr(PULL_WORDS):
                         pulled[q * Int32(self.width) + column + w] = _live_key(
-                            Uint32(words[w])
+                            bits_float(Uint32(words[w]))
                         )
         cute.arch.sync_threads()
 
@@ -413,7 +412,7 @@ class OwnedSelectTopM(_RadixRow):
             column = (THREADS * i) % self.sent + tid
             source_rank = self.got_rank(i)
             score = gathered[source_rank, row, column]
-            got.append(_live_key(Uint32(float_bits(score))))
+            got.append(_live_key(score))
         threshold, take, lower = self.cut(
             hist, info, scan, (got, pulled, Uint32(0)), rank, tid, warp, lane
         )
@@ -436,7 +435,7 @@ class OwnedSelectTopM(_RadixRow):
                 mutable=True,
             )
             for w in cutlass.range_constexpr(PULL_WORDS):
-                key = _live_key(Uint32(words[w]))
+                key = _live_key(bits_float(Uint32(words[w])))
                 if key == threshold and key != Uint32(0):
                     ties += Uint32(1)
                 own_keys.append(key)
