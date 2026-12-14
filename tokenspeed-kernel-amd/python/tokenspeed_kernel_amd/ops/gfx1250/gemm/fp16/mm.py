@@ -338,6 +338,24 @@ def _dense_layouts(block_m, block_n, block_k, warp_bases, partitioned):
 
 
 @gluon.jit
+def _await_ready(ready_ptr, ready_producers, ready_total):
+    """Wait until ``ready_producers`` programs of this launch have counted
+    themselves into the int32 word at ``ready_ptr``, then count this program
+    in too; the program that completes ``ready_total`` rezeroes the word for
+    the next launch. A producer adds one (relaxed, device scope) once its
+    device-scope (".cg") stores are acknowledged, and nobody polls after
+    counting itself in, so the word is zero between launches without a
+    per-launch tag."""
+    seen = gl.load(ready_ptr, cache_modifier=".cg", volatile=True)
+    while seen < ready_producers:
+        seen = gl.load(ready_ptr, cache_modifier=".cg", volatile=True)
+    gl.barrier()
+    arrived = gl.atomic_add(ready_ptr, 1, sem="relaxed", scope="gpu")
+    if arrived == ready_total - 1:
+        gl.store(ready_ptr, gl.full([], 0, gl.int32))
+
+
+@gluon.jit
 def _wmma_tdm_dense_tile(
     pid_n,
     pid_split,
@@ -391,10 +409,19 @@ def _wmma_tdm_dense_tile(
     query_scales_ptr=None,
     query_start=None,
     QUERY_HEADS: gl.constexpr = 0,
+    STAGED: gl.constexpr = False,
+    ready_ptr=None,
+    ready_producers=None,
+    ready_total=None,
 ):
     """``_wmma_tdm_dense_kernel``'s program ``(pid_n, pid_split, pid_m)`` of a
     grid of ``column_programs`` column programs and ``row_tiles`` row tiles,
-    for a launch that runs the tile among other programs."""
+    for a launch that runs the tile among other programs.
+
+    ``STAGED`` is for a launch whose other programs still compute A: the
+    program issues every B tile at once (its ring holds them all), waits for
+    the producers (``_await_ready``) and only then loads A, past the caches.
+    The K loop is the same, so every output keeps its bits."""
     if NUM_XCDS > 1:
         # Workgroups are dispatched round-robin over the XCDs. Give each XCD a
         # contiguous run of tiles with a column strip's row tiles adjacent, so
@@ -492,12 +519,36 @@ def _wmma_tdm_dense_tile(
     k_base = pid_split * num_k_tiles
     # Each K tile is one A and one B TDM load into buffer tile % NUM_BUFFERS;
     # NUM_BUFFERS - 1 tiles stay in flight ahead of the tile being read.
-    for tile in gl.static_range(min(NUM_BUFFERS - 1, num_k_tiles)):
-        offset = (k_base + tile) * BLOCK_K
-        gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(tile))
-        gl.amd.cdna5.tdm.async_load(
-            b_desc, [0, offset], b_smem.index(tile), cache_modifier=B_CACHE_MODIFIER
+    if STAGED:
+        gl.static_assert(
+            NUM_BUFFERS > num_k_tiles and not ROLLED_K,
+            "a staged tile keeps all of its K tiles in LDS",
         )
+        for tile in gl.static_range(num_k_tiles):
+            gl.amd.cdna5.tdm.async_load(
+                b_desc,
+                [0, (k_base + tile) * BLOCK_K],
+                b_smem.index(tile),
+                cache_modifier=B_CACHE_MODIFIER,
+            )
+        _await_ready(ready_ptr, ready_producers, ready_total)
+        for tile in gl.static_range(num_k_tiles):
+            gl.amd.cdna5.tdm.async_load(
+                a_desc,
+                [0, (k_base + tile) * BLOCK_K],
+                a_smem.index(tile),
+                cache_modifier=".cg",
+            )
+    else:
+        for tile in gl.static_range(min(NUM_BUFFERS - 1, num_k_tiles)):
+            offset = (k_base + tile) * BLOCK_K
+            gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(tile))
+            gl.amd.cdna5.tdm.async_load(
+                b_desc,
+                [0, offset],
+                b_smem.index(tile),
+                cache_modifier=B_CACHE_MODIFIER,
+            )
 
     # The loop reads tile t + 1 from LDS while tile t's WMMAs run, and splits
     # each K tile into two halves with separate accumulators, so neither the
@@ -505,7 +556,11 @@ def _wmma_tdm_dense_tile(
     half_k: gl.constexpr = BLOCK_K // 2
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
     acc_hi = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
-    gl.amd.cdna5.tdm.async_wait(2 * (min(NUM_BUFFERS - 1, num_k_tiles) - 1))
+    if STAGED:
+        # The B tiles were issued first, so A's tile 0 is load num_k_tiles.
+        gl.amd.cdna5.tdm.async_wait(num_k_tiles - 1)
+    else:
+        gl.amd.cdna5.tdm.async_wait(2 * (min(NUM_BUFFERS - 1, num_k_tiles) - 1))
     a_lo = a_smem.index(0).slice(0, half_k, 1).load(layout=dot_layout_a)
     b_lo = b_smem.index(0).slice(0, half_k, 1).permute([1, 0]).load(layout=dot_layout_b)
     a_hi = a_smem.index(0).slice(half_k, half_k, 1).load(layout=dot_layout_a)
@@ -568,10 +623,13 @@ def _wmma_tdm_dense_tile(
                 cache_modifier=B_CACHE_MODIFIER,
             )
         if tile + 1 < num_k_tiles:
-            # Wait for tile + 1 only; later tiles' A/B pairs stay in flight.
-            gl.amd.cdna5.tdm.async_wait(
-                2 * (min(tile + NUM_BUFFERS - 1, num_k_tiles - 1) - tile - 1)
-            )
+            if STAGED:
+                gl.amd.cdna5.tdm.async_wait(num_k_tiles - tile - 2)
+            else:
+                # Wait for tile + 1 only; later tiles' A/B pairs stay in flight.
+                gl.amd.cdna5.tdm.async_wait(
+                    2 * (min(tile + NUM_BUFFERS - 1, num_k_tiles - 1) - tile - 1)
+                )
             buffer = (tile + 1) % NUM_BUFFERS
             next_a_lo = (
                 a_smem.index(buffer).slice(0, half_k, 1).load(layout=dot_layout_a)
