@@ -620,10 +620,8 @@ class EagleHarness(Eagle4):
         if w0_from > self.input_buffers.max_bs:
             # No batch reaches the W=0 rows: capture no one-row graphs.
             logger.info(
-                "EAGLE-Harness W=0 rounds from %d requests, above the %d the "
-                "server runs: none",
-                w0_from,
-                self.input_buffers.max_bs,
+                f"EAGLE-Harness W=0 rounds from {w0_from} requests, above the "
+                f"{self.input_buffers.max_bs} the server runs: none"
             )
             return 0
         if (
@@ -645,7 +643,7 @@ class EagleHarness(Eagle4):
                 "without them"
             )
             return 0
-        logger.info("EAGLE-Harness W=0 rounds from %d requests", w0_from)
+        logger.info(f"EAGLE-Harness W=0 rounds from {w0_from} requests")
         self._w0_table = table
         return w0_from
 
