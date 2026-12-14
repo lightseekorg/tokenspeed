@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from contextlib import contextmanager
+import os
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
 
@@ -50,7 +51,6 @@ class _Process:
 @pytest.fixture
 def worker(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
-    monkeypatch.setenv("TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY", "false")
     monkeypatch.delenv("CPU_AFFINITY_CONF", raising=False)
     process = _Process(range(8))
     monkeypatch.setattr(common.psutil, "Process", lambda: process)
@@ -133,23 +133,30 @@ def test_nvidia_permission_errors_still_propagate(monkeypatch, worker):
 
 
 @pytest.mark.parametrize(
-    "device,npu_flag,gpu_flag,expected",
+    "device,flag,legacy,expected",
     [
-        ("npu", None, "false", [4, 2]),
-        ("npu", "true", "false", [4, 2]),
+        ("npu", None, None, [4, 2]),
+        ("npu", "true", None, [4, 2]),
+        ("npu", "false", None, [None, None]),
+        ("npu", None, "false", [None, None]),
         ("npu", "false", "true", [None, None]),
-        ("cuda", "true", "true", [None, None]),
+        ("npu", "true", "false", [4, 2]),
+        ("cuda", "true", None, [None, None]),
     ],
 )
-def test_npu_spawn_policy_is_independent(
-    monkeypatch, device, npu_flag, gpu_flag, expected
+@pytest.mark.parametrize("path", [None, "/etc/npu-cpus.json"])
+def test_shared_affinity_switch_at_spawn(
+    monkeypatch, device, flag, legacy, expected, path
 ):
-    switch = "TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY"
-    if npu_flag is None:
-        monkeypatch.delenv(switch, raising=False)
-    else:
-        monkeypatch.setenv(switch, npu_flag)
-    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", gpu_flag)
+    for name, value in (
+        ("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", flag),
+        ("TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY", legacy),
+        ("TOKENSPEED_NPU_CPU_TOPOLOGY_PATH", path),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
     bound = []
     configured = []
 
@@ -161,8 +168,9 @@ def test_npu_spawn_policy_is_independent(
         finally:
             bound.pop()
 
-    def prepare(device_ids, reserve):
+    def prepare(device_ids, reserve, *, topology_path):
         assert device_ids == (2, 4)
+        assert topology_path == path
         return bind
 
     @contextmanager
@@ -175,7 +183,13 @@ def test_npu_spawn_policy_is_independent(
 
     monkeypatch.setattr(kernel_platform, "prepare_npu_worker_cpu_affinity", prepare)
     mapping = Mapping(world_size=2, base_gpu_id=2, gpu_id_step=2)
-    start_context = prepare_worker_start_context(device, mapping, 2, configure)
+    warning = (
+        pytest.warns(FutureWarning, match="Ignoring it" if flag else "Using it")
+        if legacy is not None
+        else nullcontext()
+    )
+    with warning:
+        start_context = prepare_worker_start_context(device, mapping, 2, configure)
     observed = []
     for rank, expected_id in zip((1, 0), expected):
         # Only an enabled NPU policy needs a resolved rank to look up its device.
@@ -192,3 +206,18 @@ def test_npu_spawn_policy_is_independent(
                 raise FileNotFoundError("missing worker executable")
         assert not configured and not bound
     assert observed == expected
+
+
+@pytest.mark.parametrize("shared", [None, "", "  "])
+def test_legacy_opt_out_preserves_pta_binding(monkeypatch, shared):
+    if shared is None:
+        monkeypatch.delenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", raising=False)
+    else:
+        monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", shared)
+    monkeypatch.setenv("TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY", "false")
+    monkeypatch.setenv("CPU_AFFINITY_CONF", "2")
+    mapping = Mapping(world_size=1)
+    with pytest.warns(FutureWarning, match="TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY"):
+        start_context = prepare_worker_start_context("npu", mapping, 1, nullcontext)
+    with start_context(mapping):
+        assert os.environ["CPU_AFFINITY_CONF"] == "2"

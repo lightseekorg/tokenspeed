@@ -77,7 +77,8 @@ public:
         while (!stack.empty()) {
             auto [v, head] = stack.back();
             stack.pop_back();
-            for (; v != n; v = heavy[v]) {
+            // v advances along heavy[]; the check misses the update in the increment.
+            for (; v != n; v = heavy[v]) {  // NOLINT(bugprone-infinite-loop)
                 heads_[v] = head;
                 positions_[v] = position++;
                 for (auto child : children[v])

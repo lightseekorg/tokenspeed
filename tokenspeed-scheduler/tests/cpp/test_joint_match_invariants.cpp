@@ -530,7 +530,7 @@ TEST_P(SegmentEvictionInvariantsTest, DeviceCoverageStaysClosedFromTheRootUnderS
                 session.tail = TailPublication{
                     .tail_tokens = num_tokens % kP,
                     .hash = ContentHash{HashPrefixPage(std::span<const std::int32_t>(session.tokens)
-                                                           .subspan(static_cast<std::size_t>(full_pages * kP)),
+                                                           .subspan(static_cast<std::size_t>(full_pages) * kP),
                                                        session.hashes.back())}};
             }
 

@@ -454,7 +454,7 @@ if _fused_indexer is not None:
         features=frozenset({"batch_invariant"}),
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=frozenset(
@@ -704,7 +704,7 @@ if _decode_front is not None:
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=frozenset(
@@ -986,7 +986,8 @@ if _fused_indexer is not None:
             vendors=frozenset({"nvidia"}),
         ),
         signatures=frozenset(
-            {format_signature(scores=dense_tensor_format(torch.float32))}
+            format_signature(scores=dense_tensor_format(dtype))
+            for dtype in (torch.float32, torch.bfloat16)
         ),
         traits={
             "topk": frozenset({512, 1024, 2048}),
@@ -1021,7 +1022,7 @@ if _fused_indexer is not None:
         Serves the sizes ``dsa_select_owned_candidates_supported`` admits.
 
         Args:
-            scores: FP32 ``[ranks, rows, topk]`` every rank's gathered
+            scores: BF16 or FP32 ``[ranks, rows, topk]`` every rank's gathered
                 candidate scores (``-inf`` invalid), rows contiguous; the rank
                 stride may be wider.
             positions: Int32 ``[rows, topk]`` logical positions of this
@@ -1048,7 +1049,7 @@ if _fused_indexer is not None:
             )
         ):
             raise ValueError(
-                "owned selection needs FP32 [ranks, rows, topk] scores with "
+                "owned selection needs BF16 or FP32 [ranks, rows, topk] scores with "
                 "contiguous rows, power-of-two ranks and topk, and every rank's "
                 f"row in registers; got {tuple(scores.shape)} strided "
                 f"{scores.stride()} for top-{topk}"

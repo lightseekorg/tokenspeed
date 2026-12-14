@@ -2090,6 +2090,30 @@ def test_kv_release_quiesces_copies_and_deregisters_the_peer():
     assert trace == ["clear_kv_buffers", "peer.register"]
 
 
+def test_kv_release_frees_host_storage_after_peer_deregister():
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.token_to_kv_pool.arena.release_host_storage = (
+        lambda *, synchronized=False: trace.append(
+            ("arena.release_host_storage", synchronized)
+        )
+    )
+    handle = DeviceHandle(
+        executor,
+        kv_transfer=_RegisteringDecodePeer(trace),
+        fence_l2_transfers_before_forward=False,
+    )
+
+    handle.prepare_kv_release()
+    # Host physical pages must only be unpinned/released after RDMA MRs are gone.
+    assert trace == [
+        "arena.synchronize",
+        "device.synchronize",
+        "peer.deregister",
+        ("arena.release_host_storage", True),
+    ]
+
+
 def test_kv_release_without_a_peer_only_quiesces_and_repairs():
     trace = []
     handle = DeviceHandle(
@@ -2125,6 +2149,107 @@ def test_replica_kv_resume_completes_clear_before_registration_and_reply():
         "peer.register",
         "device.synchronize",
     ]
+
+
+def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
+    from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
+
+    from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
+    from tokenspeed.runtime.layers.moe import expert as expert_module
+    from tokenspeed.runtime.layers.moe.expert import MoELayer
+
+    trace = []
+
+    class _RecordingStorage:
+        def __init__(self, label: str) -> None:
+            self._label = label
+
+        def release_storage(self, *, backup: bool) -> None:
+            trace.append((self._label, "release", backup))
+
+        def resume_storage(self, *, backup: bool) -> None:
+            trace.append((self._label, "resume", backup))
+
+    class _RecordingAdapter:
+        def pause(self, *, tag: str) -> None:
+            trace.append(("adapter.pause", tag))
+
+        def resume(self, *, tag: str) -> None:
+            trace.append(("adapter.resume", tag))
+
+    storages = {
+        0: _RecordingStorage("target"),
+        1: None,
+        2: _RecordingStorage("draft"),
+    }
+    monkeypatch.setattr(
+        expert_module,
+        "kernel_moe_plan",
+        lambda *args, **kwargs: {
+            "apply_kernel_name": "test_dual_domain",
+            "solution": "flashinfer_dual_domain",
+            "a2a_backend": "none",
+            "dispatch_mode": "none",
+        },
+    )
+    monkeypatch.setattr(
+        expert_module, "create_layer_weights", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        expert_module,
+        "kernel_moe_process_weights",
+        lambda plan, module, **kwargs: PreparedExpertWeights(
+            layout="test-localized",
+            shards=(),
+            storage=storages[module.layer_index],
+        ),
+    )
+
+    def _make_moe(layer_index: int) -> MoELayer:
+        layer = MoELayer(
+            top_k=2,
+            num_experts=4,
+            hidden_size=16,
+            intermediate_size=16,
+            quant_config=None,
+            layer_index=layer_index,
+            a2a_backend="none",
+        )
+        layer.process_weights_after_loading(layer)
+        return layer
+
+    target_model = torch.nn.Sequential(_make_moe(0), _make_moe(1))
+    draft_model = torch.nn.Sequential(_make_moe(2))
+    assert target_model[0].weight_storage is storages[0]
+    assert target_model[1].weight_storage is None
+    assert draft_model[0].weight_storage is storages[2]
+
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=target_model)
+    executor.draft_model_runner = SimpleNamespace(model=draft_model)
+    adapter = _RecordingAdapter()
+    handle = DeviceHandle(
+        executor,
+        weight_memory=WeightMemoryState(policy="cpu_backup", models=[]),
+        fence_l2_transfers_before_forward=False,
+    )
+
+    for _ in range(2):
+        trace.clear()
+        handle.release_weights(adapter)
+        assert trace == [
+            "device.synchronize",
+            ("target", "release", True),
+            ("draft", "release", True),
+            ("adapter.pause", "weights"),
+        ]
+        trace.clear()
+        handle.resume_weights(adapter)
+        assert trace == [
+            ("adapter.resume", "weights"),
+            ("target", "resume", True),
+            ("draft", "resume", True),
+        ]
 
 
 @pytest.mark.skipif(
