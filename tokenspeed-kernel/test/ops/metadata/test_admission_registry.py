@@ -94,3 +94,18 @@ def test_only_the_platforms_own_device_stages_admission_in_one_launch(
     monkeypatch.setattr(metadata, "current_platform", lambda: platform)
     assert metadata.fuses_admission_rows(device) is offered
     assert metadata.stages_packed_prefill_inputs(device) is offered
+
+
+@pytest.mark.parametrize(
+    ("vendor", "device_name", "offered"),
+    [("ascend", "Ascend950PR", True), ("nvidia", "NVIDIA H100", False)],
+)
+def test_ascend_950_offers_the_one_launch_admission_on_npu_tensors(
+    monkeypatch, uncached_offers, h100_platform, vendor, device_name, offered
+):
+    # Plain torch cannot parse an ``npu`` device string, so query by device type.
+    platform = replace(h100_platform, vendor=vendor, device_name=device_name)
+    monkeypatch.setattr(admission, "current_platform", lambda: platform)
+    monkeypatch.setattr(metadata, "current_platform", lambda: platform)
+    for mode, signature in SIGNATURES.items():
+        assert metadata._offers("npu", mode, signature) is offered
