@@ -2120,7 +2120,7 @@ class ModelExecutor:
                         "padding_index": ib.state_write_padding_pool_index,
                         "actual_bs": (
                             -1
-                            if is_current_stream_capturing(self.device)
+                            if is_current_stream_capturing(torch.device(self.device))
                             else int(ctx.bs)
                         ),
                         "runtime_vocab_size": int(self.runtime_states.vocab_size),

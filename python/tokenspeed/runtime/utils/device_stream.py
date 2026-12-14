@@ -24,8 +24,10 @@ from typing import Any
 import torch
 
 
-def is_current_stream_capturing(device: torch.device) -> bool:
+def is_current_stream_capturing(device: torch.device | str) -> bool:
     """Query capture on the tensor's accelerator; CPU has no graph capture."""
+    if isinstance(device, str):
+        device = torch.device(device)
     if device.type == "cpu":
         return False
     return torch.get_device_module(device).is_current_stream_capturing()

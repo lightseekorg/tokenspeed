@@ -538,6 +538,22 @@ def test_model_executor_run_sampling_and_mega_state_cleanup(monkeypatch):
     from tokenspeed.runtime.sampling.backends.ascend_full import (
         AscendFullSamplingBackend,
     )
+    from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
+
+    assert is_current_stream_capturing("cpu") is False
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        assert is_current_stream_capturing("npu") is False
+    else:
+        seen_devices = []
+        with monkeypatch.context() as m:
+            m.setattr(
+                torch,
+                "get_device_module",
+                lambda dev: seen_devices.append(dev)
+                or SimpleNamespace(is_current_stream_capturing=lambda: False),
+            )
+            assert is_current_stream_capturing("npu") is False
+        assert seen_devices == [torch.device("npu")]
 
     class _FakeDrafter(BaseDrafter):
         supports_mega_post_verify_prep = True
@@ -565,7 +581,12 @@ def test_model_executor_run_sampling_and_mega_state_cleanup(monkeypatch):
         def clear_mega_post_verify_state(self):
             self._mega_post_verify_state = None
 
-    monkeypatch.setattr(me_mod, "is_current_stream_capturing", lambda dev: False)
+    if not (hasattr(torch, "npu") and torch.npu.is_available()):
+        def _fake_capturing(dev):
+            assert isinstance(dev, torch.device)
+            return False
+
+        monkeypatch.setattr(me_mod, "is_current_stream_capturing", _fake_capturing)
 
     drafter = _FakeDrafter()
     sampling_backend = object.__new__(AscendFullSamplingBackend)
@@ -594,7 +615,7 @@ def test_model_executor_run_sampling_and_mega_state_cleanup(monkeypatch):
     rs.vocab_size = 32
 
     executor = object.__new__(ModelExecutor)
-    executor.device = torch.device("cpu")
+    executor.device = "npu"
     executor.drafter = drafter
     executor.sampling_backend = sampling_backend
     executor.tree_spec = None
