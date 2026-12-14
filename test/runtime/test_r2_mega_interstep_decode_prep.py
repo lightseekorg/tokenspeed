@@ -113,6 +113,36 @@ class R2ContractAndUnitTests(unittest.TestCase):
         ts_kwonly = [arg.arg for arg in ts_fn.args.kwonlyargs]
         self.assertEqual(len(ts_kwonly), 79)
 
+        SCALAR_CFG_NAMES = {
+            "bs",
+            "padded_bs",
+            "uniform_input_length",
+            "total_tokens",
+            "max_bs",
+            "max_num_tokens",
+            "padding_slot",
+            "execution_slot_padding",
+            "state_write_padding_slot",
+            "col0_max_id",
+            "tail_max_id",
+            "fill_input_lengths",
+            "history_padded_bs",
+            "history_width",
+            "draft_padded_bs",
+            "kda_qsl_padded_bs",
+            "kda_qsl_actual_bs",
+            "kda_qsl_step",
+            "kda_actual_bs",
+            "kda_pad_page",
+            "kda_verify",
+            "tls_bs",
+            "tls_spec_num_tokens",
+            "tls_threshold",
+            "tls_group_idx",
+        }
+        expected_cpp_args = [k for k in ts_kwonly if k not in SCALAR_CFG_NAMES]
+        expected_cpp_args.insert(ts_kwonly.index("bs"), "scalar_cfg")
+
         if KERNEL_ROOT is not None:
             kr_ops = KERNEL_ROOT / "flash_ops/metadata/ops.py"
             kr_tree = ast.parse(kr_ops.read_text(encoding="utf-8"))
@@ -139,7 +169,9 @@ class R2ContractAndUnitTests(unittest.TestCase):
                 .split(",")
                 if tok.strip()
             ]
-            self.assertEqual(ts_kwonly, arg_names)
+            self.assertLessEqual(len(arg_names), 64)
+            self.assertIn("scalar_cfg", arg_names)
+            self.assertEqual(expected_cpp_args, arg_names)
             # Gate-2 blockers fixed in C++ / AscendC kernel:
             self.assertIn("tls_exempt_len", adapter_src)
             self.assertIn("if (live > 0)", adapter_src)
