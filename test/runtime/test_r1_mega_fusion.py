@@ -943,6 +943,7 @@ def test_ascend_full_get_packed_mega_output_d2h_and_post_flags(monkeypatch):
     logits_out = SimpleNamespace(
         next_token_logits=torch.zeros((8, 16), dtype=torch.float32),
         untransposed_vocab_size=16,
+        _deferred_nan_audit=None,
     )
     sampling_info = SimpleNamespace(
         vocab_mask=None,
