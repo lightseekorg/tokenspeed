@@ -459,8 +459,9 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge, owned_topm):
 
         for _ in range(2):
             step()
-        torch.cuda.synchronize()
-        dist.barrier(group=coordination)
+            # Peers read each rank's owned scores until they move on, as the value exchange ensures in a forward.
+            torch.cuda.synchronize()
+            dist.barrier(group=coordination)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
             gathered = step()
