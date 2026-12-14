@@ -595,9 +595,10 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
 
         def reduce_scatter_rows(value, group, scattered, own=own):
             # The shared partials of the replica's TP ranks are equal here.
-            return (value * tp_size)[own]
+            replica_rows_out.copy_(value)
+            return (replica_rows_out * tp_size)[own]
 
-        replica_rows_out = torch.empty_like(hidden)
+        replica_rows_out = torch.zeros_like(hidden)
 
         def gather_rows(
             value,
@@ -608,9 +609,9 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             *,
             safe=True,
         ):
-            _ = safe
             gathered[dp_rank].append(value.clone())
-            return out
+            out[own].copy_(value)
+            return out.clone() if safe else out
 
         monkeypatch.setattr(kimi_k3, "token_reduce_scatter", reduce_scatter_rows)
         monkeypatch.setattr(kimi_k3, "token_all_gather", gather_rows)
@@ -663,9 +664,15 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
 
         result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden + 10, ctx)
 
-        # A busy replica returns the gathered rows; an idle one its empty prefix.
+        # AttnRes may update the returned residual in place before the next
+        # shared-expert reduce-scatter reuses the collective's storage.
         if hidden.shape[0]:
-            assert result is replica_rows_out
+            expected_residual = result.clone() + 5
+            result.add_(5)
+            reduce_scatter_rows(
+                torch.full_like(hidden, -17), layer.mapping.attn.tp_group, slices
+            )
+            torch.testing.assert_close(result, expected_residual)
         else:
             assert result.shape == (0, 4)
     for dp_rank, hidden in enumerate(hiddens):

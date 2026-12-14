@@ -4124,11 +4124,10 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
-            # Consumers (next layer's AttnRes mix + attn_reduce, capture taps,
-            # final output norm, or the per-stage clone at PPStageState handoff)
-            # finish before the next layer reuses comm_buff.
+            # The next layer can retain this residual through in-place AttnRes;
+            # its shared-expert reduce-scatter overwrites the same comm buffer.
             output = token_all_gather(
-                output, self.mapping.attn.tp_group, replica_slices, safe=False
+                output, self.mapping.attn.tp_group, replica_slices, safe=True
             )
         return output
 
