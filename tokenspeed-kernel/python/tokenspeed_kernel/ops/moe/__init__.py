@@ -2743,6 +2743,7 @@ def moe_plan(
         combine_order=combine_order,
     )
     traits["persistent_workspace"] = persistent_max_num_tokens_per_gpu is not None
+    traits["locality_domain_weights"] = solution == "flashinfer_dual_domain"
 
     kernel, apply_spec = _select_moe_apply(input_dtype, traits, solution, features)
     # A kernel that routes from logits keeps an FP32 correction bias only if
