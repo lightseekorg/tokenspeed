@@ -39,7 +39,14 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Plan
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel import mailbox
 from tokenspeed_kernel_amd.ops.gfx1250.monokernel.kimi_k31 import experts
 
-LAYER = gl.constexpr(0)
+# Tags of one decode step: every MoE layer has a slot, so the layers share one
+# mailbox buffer and one step counter that the step advances once.
+LAYER_SLOTS = gl.constexpr(128)
+
+
+@gluon.jit
+def _launch_tag(step_ptr, layer):
+    return gl.load(step_ptr) * LAYER_SLOTS + layer + 1
 
 
 @functools.cache
@@ -104,9 +111,9 @@ def _down_task(box, task, Y2, stride_y2_m, X2GlobalScale, W2, stride_w2_e, strid
         )
 
 
-@gluon.jit(do_not_specialize=["T"])
+@gluon.jit(do_not_specialize=["T", "layer"])
 def gluon_kimi_k31_experts_gfx1250(
-    scratch, step, fail, trace_buf,
+    scratch, step, layer, fail, trace_buf,
     YGlobalScale, X, stride_x_m, XGlobalScale, W, stride_w_e, stride_w_k, stride_w_n,
     WMxScale, stride_w_mx_e, stride_w_mx_k, stride_w_mx_n, B, stride_b_e, TopkIds, T,
     Y2, stride_y2_m, X2GlobalScale, W2, stride_w2_e, stride_w2_k, stride_w2_n, W2MxScale,
@@ -122,7 +129,7 @@ def gluon_kimi_k31_experts_gfx1250(
     DOWN_W_CACHE_MODIFIER: gl.constexpr, PLAN: gl.constexpr, UP_PUBLISH: gl.constexpr = 2,
     DOWN_X_CACHE: gl.constexpr = ".cv", DOWN_BLOCK_N: gl.constexpr = 128,
 ):
-    box = mailbox.Mailbox(scratch, mailbox.launch_tag(step, LAYER), PLAN, trace_buf, fail)
+    box = mailbox.Mailbox(scratch, _launch_tag(step, layer), PLAN, trace_buf, fail)
     G: gl.constexpr = schedule.grid(PLAN)
     if schedule.has_stage(PLAN, "up"):
         task, rounds = schedule.stage_rounds(PLAN, "up")
@@ -155,10 +162,12 @@ def launch_gluon_kimi_k31_experts_gfx1250(
     exact_activation, block_k=256, num_buffers=3, x_in_place=False, w2, w2_mx_scale, b2,
     x2_global_scale, out_dtype, step, programs_per_cu=3, down_tiles=2, only=None,
     trace_buf=None, fit_grid=True, publish=None, x_cache=None, down_buffers=None,
-    down_block_n=128, dedicated=True,
+    down_block_n=128, dedicated=True, layer=0,
 ):
     """The routed experts of up to 16 rows in one launch; returns the down's
-    ``(rows * top_k, N2)`` route rows, as the regular route-free down."""
+    ``(rows * top_k, N2)`` route rows, as the regular route-free down.
+    ``step`` is the decode step's counter (int32 [1], advanced once a step)
+    and ``layer`` this launch's slot in the step (below 128)."""
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import fused as _f
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4 import warp_pipelined as _wpl
 
@@ -202,7 +211,7 @@ def launch_gluon_kimi_k31_experts_gfx1250(
         )
     scratch, fail = _state[key]
     gluon_kimi_k31_experts_gfx1250[(plan.grid,)](
-        scratch, step, fail, trace_buf,
+        scratch, step, int(layer), fail, trace_buf,
         y_global_scale, x, x.stride(0), x_global_scale, w, *w.stride(), w_mx_scale,
         *w_mx_scale.stride(), bias, None if bias is None else bias.stride(0), topk_ids, tokens,
         y2, y2.stride(0), _f._as_scalar_scale(x2_global_scale, "x_global_scale", x.device),
