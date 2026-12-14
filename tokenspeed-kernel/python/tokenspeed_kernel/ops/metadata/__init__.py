@@ -20,10 +20,11 @@
 
 """Generic CUDA-graph replay metadata prep (the "prep tape")."""
 
+import functools
 from collections.abc import Sequence
 from typing import NamedTuple
 
-import tokenspeed_kernel.ops.metadata.ascend  # noqa: F401
+import tokenspeed_kernel.ops.metadata.admission  # noqa: F401
 import torch
 from tokenspeed_kernel.ops.metadata.accepted_frontier import advance_accepted_frontier
 from tokenspeed_kernel.ops.metadata.accepted_rows import gather_last_accepted_rows
@@ -43,13 +44,19 @@ from tokenspeed_kernel.ops.metadata.stop_conditions import (
     apply_stop_conditions,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import select_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    FormatSignature,
+    dense_tensor_format,
+    format_signature,
+)
 
 __all__ = [
     "BLOCK_TABLE_ROW_FIELDS",
     "reset_request_rows",
     "bind_stop_rows",
+    "fuses_admission_rows",
     "prefill_input_rows",
     "uses_packed_prefill_metadata",
     "PrefillAdmission",
@@ -71,6 +78,32 @@ __all__ = [
 def uses_packed_prefill_metadata(device):
     """Whether the device consumes compact host descriptors for prefill setup."""
     return torch.device(device).type == "npu" and current_platform().is_ascend_950
+
+
+_RESET_SIGNATURE = format_signature(rows=dense_tensor_format(torch.int64))
+_BIND_SIGNATURE = format_signature(token_ids=dense_tensor_format(torch.int32))
+
+
+@functools.cache
+def _offers(device_type: str, mode: str, signature: FormatSignature) -> bool:
+    """Whether the registry offers ``metadata / mode`` for ``device_type`` tensors."""
+    return device_type != "cpu" and bool(
+        KernelRegistry.get().get_for_operator(
+            "metadata",
+            mode,
+            platform=current_platform(),
+            format_signature=signature,
+        )
+    )
+
+
+def fuses_admission_rows(device: torch.device | str) -> bool:
+    """Whether the device resets admitted slots and binds their stop rows in
+    one upload and one launch each (``reset_request_rows``, ``bind_stop_rows``)."""
+    device_type = torch.device(device).type
+    return _offers(device_type, "reset_request_rows", _RESET_SIGNATURE) and _offers(
+        device_type, "bind_stop_rows", _BIND_SIGNATURE
+    )
 
 
 def reset_request_rows(rows, lengths, valid, ready, stopped, tail, seed):

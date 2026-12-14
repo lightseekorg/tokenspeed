@@ -29,6 +29,11 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 
+def _on_ascend_950() -> bool:
+    """Whether this Ascend device is a 950, the only one these leaves serve."""
+    return current_platform().is_ascend_950
+
+
 @triton.jit(do_not_specialize=["N"])
 def _reset_request_rows(
     Rows,
@@ -58,11 +63,21 @@ def _reset_request_rows(
 @register_kernel(
     "metadata",
     "reset_request_rows",
+    name="triton_reset_request_rows",
+    solution="triton",
+    signatures=format_signatures(("rows",), "dense", {torch.int64}),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    priority=Priority.PORTABLE,
+)
+@register_kernel(
+    "metadata",
+    "reset_request_rows",
     name="ascend_triton_reset_request_rows",
     solution="triton",
     signatures=format_signatures(("rows",), "dense", {torch.int64}),
     capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
     priority=Priority.PORTABLE,
+    availability=_on_ascend_950,
 )
 def ascend_triton_reset_request_rows(rows, lengths, valid, ready, stopped, tail, seed):
     """Reset admitted slots in place, including their optional Engram history.
@@ -98,11 +113,21 @@ def _bind_stop_rows(Packet, Ids, Limits, N, WIDTH: tl.constexpr, BLOCK: tl.const
 @register_kernel(
     "metadata",
     "bind_stop_rows",
+    name="triton_bind_stop_rows",
+    solution="triton",
+    signatures=format_signatures(("token_ids",), "dense", {torch.int32}),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    priority=Priority.PORTABLE,
+)
+@register_kernel(
+    "metadata",
+    "bind_stop_rows",
     name="ascend_triton_bind_stop_rows",
     solution="triton",
     signatures=format_signatures(("token_ids",), "dense", {torch.int32}),
     capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
     priority=Priority.PORTABLE,
+    availability=_on_ascend_950,
 )
 def ascend_triton_bind_stop_rows(slots, criteria, token_ids, token_limits):
     """Upload changed slot IDs, limits and stop IDs together, returning live slot IDs.

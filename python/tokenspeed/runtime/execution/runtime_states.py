@@ -29,8 +29,8 @@ from tokenspeed_kernel.ops.metadata import (
     PrefillAdmission,
     apply_stop_conditions,
     bind_stop_rows,
+    fuses_admission_rows,
     reset_request_rows,
-    uses_packed_prefill_metadata,
 )
 
 from tokenspeed.runtime.execution.request_token_history import RequestTokenHistoryView
@@ -468,7 +468,7 @@ class RuntimeStates:
         extend_request_pool_indices: torch.Tensor,
         extend_prefix_lens: torch.Tensor,
     ) -> None:
-        fused = uses_packed_prefill_metadata(self.device)
+        fused = fuses_admission_rows(self.device)
         if fused:
             reset_request_rows(
                 extend_request_pool_indices,
@@ -558,7 +558,7 @@ class RuntimeStates:
         )
         if not changed:
             return None
-        if uses_packed_prefill_metadata(self.device):
+        if fuses_admission_rows(self.device):
             # The packed transfer supplies both the kernel and the caller's
             # rebound slot list. Only changed admissions may replace criteria.
             slots = bind_stop_rows(

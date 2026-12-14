@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.gemm.hipblaslt import (
 from tokenspeed_kernel.ops.metadata import (
     advance_accepted_frontier,
     expand_block_table_rows,
+    fuses_admission_rows,
     uses_packed_prefill_metadata,
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramNextInputs, commit_ngram_inputs
@@ -3054,7 +3055,7 @@ class ModelExecutor:
         """
         self.execution_stream.wait_stream(self.default_stream)
         with self.device_module.stream(self.execution_stream):
-            if uses_packed_prefill_metadata(self.device):
+            if fuses_admission_rows(self.device):
                 # The reset and any downstream workspace invalidation share
                 # the same contiguous slot vector from this step's packet.
                 rows, values = (
