@@ -167,7 +167,7 @@ def _backend(
     backend._history_workspace = None
     backend._dense_backend = SimpleNamespace(
         preallocate_prefill_workspace=lambda pool_options=None: 0,
-        init_forward_metadata=lambda *args, **kwargs: None,
+        init_forward_metadata_without_prefix_loops=lambda *args, **kwargs: None,
         chunked_prefill_metadata=None,
         forward_decode_metadata=None,
     )
@@ -216,8 +216,8 @@ def test_the_plan_groups_requests_and_slices_this_ranks_queries(rank):
     )  # two groups: balance 6 + 5, 5 into 6, 5 + 5
     plan = _plan(rank)
     delegate_calls = []
-    backend._dense_backend.init_forward_metadata = lambda *a, **kw: (
-        delegate_calls.append(kw)
+    backend._dense_backend.init_forward_metadata_without_prefix_loops = (
+        lambda *a, **kw: delegate_calls.append(kw)
     )
     _init(backend, plan)
     # The dense delegate sees the whole span and no shard.
@@ -1255,3 +1255,75 @@ def test_construction_refuses_mxfp4_under_query_context_parallelism():
     backend.batch_invariant = True
     with pytest.raises(ValueError, match="workspace-row order .* 'mxfp4'"):
         backend._probe_history_gather_topk_leaf(SimpleNamespace(index_n_heads=16))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the prefix loops index pages on the GPU"
+)
+def test_a_dsa_delegate_publishes_lengths_without_prefix_loops(monkeypatch):
+    """The DSA leaf's delegate entry publishes the extend lengths and page
+    table, the prefix-chunk loops as not planned; the full entry plans them."""
+    from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (
+        TRTLLMMLABackend,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    # The prefix-chunk capacity a server sets (chunked prefill size x multiplier).
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 32)
+    monkeypatch.setitem(global_server_args_dict, "mla_chunk_multiplier", 1)
+
+    delegate = object.__new__(TRTLLMMLABackend)
+    delegate.max_context_len = 256
+    delegate.device = torch.device("cuda")
+    delegate.kernel_page_size = 32
+    delegate.is_draft = False
+
+    def lens(values):
+        return torch.tensor(values, dtype=torch.int32)
+
+    seq_lens = lens([70, 5]).cuda()
+    page_table = torch.arange(16, dtype=torch.int32, device="cuda").view(2, 8)
+    extend = dict(
+        extend_seq_lens=lens([3, 5]).cuda(),
+        extend_seq_lens_cpu=lens([3, 5]),
+        extend_prefix_lens=lens([67, 0]).cuda(),
+        extend_prefix_lens_cpu=lens([67, 0]),
+        extend_with_prefix=True,
+        query_shard=None,
+        page_table_cpu=None,
+    )
+    delegate.init_forward_metadata(
+        2, 2, seq_lens, page_table, ForwardMode.EXTEND, **extend
+    )
+    assert delegate.chunked_prefill_metadata.chunked_loop_num > 0
+
+    delegate.init_forward_metadata_without_prefix_loops(
+        2, 2, seq_lens, page_table, ForwardMode.EXTEND, **extend
+    )
+    metadata = delegate.chunked_prefill_metadata
+    assert metadata.chunked_loop_num is None
+    assert metadata.chunk_kv_indices_list is None
+    assert metadata.chunked_seq_len is None
+    assert metadata.cu_chunked_seq_len is None
+    assert metadata.max_chunk_len_per_loop is None
+    assert metadata.extend_prefix_lens_cpu.tolist() == [67, 0]
+    assert metadata.extend_seq_lens_cpu.tolist() == [3, 5]
+    assert metadata.cum_extend_seq_lens.tolist() == [0, 3, 8]
+    assert torch.equal(metadata.page_table, page_table)
+
+
+def test_the_dense_chunked_prefix_path_refuses_unplanned_loops():
+    """A delegate that planned no prefix loops (a DSA leaf's) cannot serve the
+    dense chunked-prefix path: it fails loud rather than drop the prefix."""
+    from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3AttentionMLA
+
+    attention = object.__new__(DeepseekV3AttentionMLA)
+    torch.nn.Module.__init__(attention)
+    ctx = SimpleNamespace(
+        attn_backend=SimpleNamespace(
+            chunked_prefill_metadata=SimpleNamespace(chunk_kv_indices_list=None)
+        )
+    )
+    rows = torch.zeros((4, 2, KV_DIM), dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="planned no prefix-chunk loops"):
+        attention.forward_normal_chunked_kv_core(rows, rows, rows, ctx, rows)
