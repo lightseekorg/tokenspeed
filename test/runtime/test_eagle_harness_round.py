@@ -1952,10 +1952,13 @@ def test_rank_0_logs_its_round_counts(tmp_path, caplog) -> None:
 
 @needs_host_chain
 @torch.inference_mode()
-def test_acceptance_curves_book_an_eager_verify_at_the_full_window(tmp_path) -> None:
+def test_acceptance_curves_book_an_eager_verify_at_the_full_window(
+    tmp_path, monkeypatch
+) -> None:
     """``ACCEPT_STATS`` books a verify at the width it forwarded: a decode
     graph's (``prepare_decode_graph_token_layout``), and the full window for
-    an eager forward after it, not the graph's stale narrower width."""
+    an eager forward or a graph of one (full-window) capacity after it, not
+    the graph's stale narrower width."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
@@ -1981,9 +1984,20 @@ def test_acceptance_curves_book_an_eager_verify_at_the_full_window(tmp_path) -> 
     # A round's open books the verify of the forward before it.
     round_(graph=True)
     booked = []
-    for graph in (True, True, False):
-        booked.append(_verify_width(rounds, 0) if graph else NODES)
-        round_(graph)
+    for kind in ("graph", "graph", "single", "graph", "eager"):
+        if kind == "graph":
+            booked.append(_verify_width(rounds, 0))
+        elif kind == "single":
+            # A window at most the narrowest bucket: one full-window capacity.
+            with monkeypatch.context() as m:
+                m.setattr(
+                    drafter, "decode_graph_query_capacities", lambda bs: (bs * NODES,)
+                )
+                assert _verify_width(rounds, 0) == NODES
+            booked.append(NODES)
+        else:
+            booked.append(NODES)
+        round_(kind != "eager")
     assert booked[1] < NODES
     bucket = drafter.policy.cost_batch_size[1]
     rounds_at = {}

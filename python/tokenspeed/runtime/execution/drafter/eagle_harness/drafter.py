@@ -1001,6 +1001,9 @@ class EagleHarness(Eagle4):
         window."""
         capacities = self.decode_graph_query_capacities(padded_bs)
         if len(capacities) == 1:
+            # Full window (no narrower bucket, or _verify_full_only).
+            if self._accept_stats is not None:
+                self._accept_stats.verify_width(self.spec_num_tokens)
             return capacities[0]
         # An idle replay (no request) reads no tree, and no round may have
         # published since a recapture.
