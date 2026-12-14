@@ -111,6 +111,9 @@ struct PrefixCacheEvictionConfig {
     // Empty means there is no Disk read-cost model.
     std::vector<double> disk_block_costs;
     bool evict_host_tail_checkpoints_first{false};
+    // Unified replica-aware GDS score divisors: C(hit, end) / K_host, C(hit, end) / K_disk.
+    double host_cost_divisor{1024.0};
+    double disk_cost_divisor{64.0};
 
     void Validate() const {
         if (evict_host_tail_checkpoints_first && policy != Policy::kLru) {
@@ -121,18 +124,43 @@ struct PrefixCacheEvictionConfig {
             for (double cost : disk_block_costs)
                 if (!std::isfinite(cost) || cost <= 0)
                     throw std::invalid_argument("GDS Disk block costs must be finite and positive");
+            if (!std::isfinite(host_cost_divisor) || host_cost_divisor <= 1.0)
+                throw std::invalid_argument("GDS host_cost_divisor must be finite and > 1.0");
+            if (!std::isfinite(disk_cost_divisor) || disk_cost_divisor <= 1.0)
+                throw std::invalid_argument("GDS disk_cost_divisor must be finite and > 1.0");
             return;
         }
         if (policy == Policy::kLru && !prefill_cost && disk_block_costs.empty()) return;
         throw std::invalid_argument("eviction policy and explicit GDS cost must agree");
     }
-    static PrefixCacheEvictionConfig Lru() { return {Policy::kLru, std::nullopt}; }
+    static PrefixCacheEvictionConfig Lru() {
+        PrefixCacheEvictionConfig cfg{};
+        cfg.policy = Policy::kLru;
+        return cfg;
+    }
     static PrefixCacheEvictionConfig Gds(PrefillCost cost) {
         cost.Validate();
-        return {Policy::kGds, cost};
+        PrefixCacheEvictionConfig cfg{};
+        cfg.policy = Policy::kGds;
+        cfg.prefill_cost = cost;
+        return cfg;
     }
     static PrefixCacheEvictionConfig Gds(PrefillCost cost, std::vector<double> disk_costs) {
-        PrefixCacheEvictionConfig result{Policy::kGds, cost, std::move(disk_costs)};
+        PrefixCacheEvictionConfig result{};
+        result.policy = Policy::kGds;
+        result.prefill_cost = cost;
+        result.disk_block_costs = std::move(disk_costs);
+        result.Validate();
+        return result;
+    }
+    static PrefixCacheEvictionConfig Gds(PrefillCost cost, std::vector<double> disk_costs, double host_divisor,
+                                         double disk_divisor) {
+        PrefixCacheEvictionConfig result{};
+        result.policy = Policy::kGds;
+        result.prefill_cost = cost;
+        result.disk_block_costs = std::move(disk_costs);
+        result.host_cost_divisor = host_divisor;
+        result.disk_cost_divisor = disk_divisor;
         result.Validate();
         return result;
     }

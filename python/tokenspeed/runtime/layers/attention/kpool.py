@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.attention.kpool import (
     kpool_prefill_tail_write,
     kpool_prefill_write,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather_single
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -587,6 +588,31 @@ def build_kpool_prefill_plan(
     )
 
 
+def _warm_prefill_tail_write(
+    key: torch.Tensor,
+    gate: torch.Tensor,
+    tail_k: torch.Tensor,
+    tail_gate: torch.Tensor,
+    pool_size: int,
+) -> None:
+    """Compile the prefill tail write over one inactive row, which writes
+    nothing: no live count and a negative destination slot. Its metadata
+    take the dtypes of a ``KPoolWritePlan``'s tail arrays."""
+    device = key.device
+    zeros = torch.zeros(1, dtype=torch.int64, device=device)
+    kpool_prefill_tail_write(
+        key,
+        gate,
+        tail_k,
+        tail_gate,
+        zeros,
+        torch.full((1,), -1, dtype=torch.int64, device=device),
+        zeros,
+        torch.zeros(1, dtype=torch.int32, device=device),
+        pool_size=pool_size,
+    )
+
+
 class KPoolRuntime:
     """Own KPool-derived state and operations for a DSA backend.
 
@@ -735,6 +761,9 @@ class KPoolRuntime:
                 plan.tail_write_counts,
                 pool_size=self.pool_size,
             )
+        elif is_warming_up():
+            # The startup's extends fill whole pools and leave no tail.
+            _warm_prefill_tail_write(key, gate, tail_k, tail_gate, self.pool_size)
 
     def write_decode(
         self,

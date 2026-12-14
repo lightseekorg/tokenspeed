@@ -38,6 +38,15 @@ def _hip_graph_capture() -> bool:
     return torch.version.hip is not None and torch.cuda.is_current_stream_capturing()
 
 
+def graph_branches_overlap() -> bool:
+    """Whether stream-fork branches captured in a graph overlap the main stream.
+
+    False on HIP, whose captures keep branches on the capturing stream (see
+    ``_hip_graph_capture``).
+    """
+    return torch.version.hip is None
+
+
 class StreamFork:
     def __init__(self, aux_stream: torch.cuda.Stream | None):
         self.aux_stream = aux_stream

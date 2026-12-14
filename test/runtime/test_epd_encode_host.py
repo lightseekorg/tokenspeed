@@ -87,6 +87,7 @@ def test_native_encode_settings_report_the_group_local_metric_rank(
     settings = EncodeSettings(
         rank=rank,
         tp_ranks=tp_ranks,
+        cpu_collective_timeout_seconds=None,
         collective_bind_host="127.0.0.1",
         handshake_address=None,
         engine_index=0,

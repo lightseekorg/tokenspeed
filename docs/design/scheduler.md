@@ -51,8 +51,8 @@ not cross a state transition or outlive the request.
 
 Each forward row carries an **execution slot** (`ForwardBatch.execution_slots`,
 `Request::ExecutionSlot`) in `1..max_batch_size`, indexing per-slot execution
-workspace outside KV pages (e.g. KDA retained decode records) so it does not
-grow with `max_resident_requests`:
+workspace outside KV pages, including GDN and KDA retained decode records.
+Its capacity follows `max_batch_size`.
 
 - **D role:** the decode permit (`-1` on `plan.remote_prefill` before permit
   acquisition).
@@ -2618,7 +2618,15 @@ an old abort.
 
 ## Deferred recurrent state
 
-With deferred recurrent replay enabled, ordinary decode completion advances
+Retained KDA and GDN histories use the same `ExecutionPlan.state_folds`. The
+device commits state for requests that end in a forward. A host-only end
+aborts without publishing a checkpoint. Retraction lists the victim's live
+State pages and execution slot, including when a publication survives a
+failed snapshot allocation. The runtime folds them before snapshot, store
+and reuse. The holder allows peer PINs for each published State page after
+the replica acknowledges its commit.
+
+With single-round GDN replay enabled, ordinary decode completion advances
 the token frontier as usual. The GPU owns the replay record. The runtime
 uses the request slots already carried by snapshot operations and tracks the
 last decode slot for request releases and scheduler aborts. It materializes

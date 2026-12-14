@@ -30,7 +30,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, Weak},
     thread,
     time::Duration,
 };
@@ -216,7 +216,9 @@ fn run_handoff_worker(rx: mpsc::Receiver<HandoffJob>) {
 /// `pd/host_peer.py`).
 #[pyclass(frozen, name = "PdOutbox")]
 pub struct Outbox {
-    streams: std::sync::OnceLock<Streams>,
+    // Python can keep this object until process exit. The forward thread
+    // owns its live streams and drops them when its queue drains.
+    streams: std::sync::OnceLock<Weak<Streams>>,
     handoff: Mutex<Option<HandoffWorker>>,
 }
 
@@ -229,10 +231,11 @@ impl Outbox {
         }
     }
 
-    fn streams(&self) -> PyResult<&Streams> {
+    fn streams(&self) -> PyResult<Arc<Streams>> {
         self.streams
             .get()
-            .ok_or_else(|| PyRuntimeError::new_err("the host's PD peer has not started"))
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| PyRuntimeError::new_err("the host's PD peer is not running"))
     }
 
     fn handoff_sender(&self) -> Result<mpsc::Sender<HandoffJob>, String> {
@@ -291,7 +294,7 @@ impl Outbox {
         device_index: Option<usize>,
     ) -> PyResult<()> {
         let device = parse_fence_device(device_type, device_index)?;
-        match self.streams()? {
+        match self.streams()?.as_ref() {
             Streams::Prefill(_) => Err(PyRuntimeError::new_err(
                 "prefill remote decodes are published on the control thread",
             )),
@@ -322,7 +325,7 @@ impl Outbox {
         let streams = self.streams()?;
         py.detach(|| {
             self.flush_handoff();
-            match streams {
+            match streams.as_ref() {
                 Streams::Prefill(outbox) => outbox.release_registration(),
                 Streams::Decode(outbox) => outbox.release_registration(),
             }
@@ -334,7 +337,7 @@ impl Outbox {
     /// fresh session). Blocks without the GIL.
     fn restore_registration(&self, py: Python<'_>) -> PyResult<()> {
         let streams = self.streams()?;
-        py.detach(|| match streams {
+        py.detach(|| match streams.as_ref() {
             Streams::Prefill(outbox) => outbox.restore_registration(),
             Streams::Decode(outbox) => outbox.restore_registration(),
         })
@@ -351,6 +354,25 @@ fn contract(settings: &Bound<'_, PyAny>, name: &str) -> PyResult<Contract> {
     Contract::from_wire(wire.as_bytes()).map_err(|error| PyRuntimeError::new_err(error.0))
 }
 
+/// Wait outside the GIL for this rank's background users and the synchronous
+/// native engine destructors they own. Also runs if host setup returns early.
+#[derive(Default)]
+pub struct Shutdown(Option<mpsc::Receiver<()>>);
+
+impl Shutdown {
+    pub fn wait(&mut self) {
+        if let Some(completion) = self.0.take() {
+            let _ = completion.recv();
+        }
+    }
+}
+
+impl Drop for Shutdown {
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
 /// A rank's disaggregation peers.
 pub struct Peers {
     /// The rank's role.
@@ -358,7 +380,7 @@ pub struct Peers {
     /// The PD transfer peer's control face, for the scheduling loop.
     pub transfer: Option<Box<dyn TransferPeer + Send>>,
     /// Its forward-thread face.
-    pub streams: Option<Streams>,
+    pub streams: Option<Arc<Streams>>,
     /// EPD: the embedding receiver of a multimodal Prefill rank's first
     /// stage.
     pub embeddings: Option<Box<dyn EmbeddingReceiver + Send>>,
@@ -431,9 +453,15 @@ epd_receive = LegacyReceiveSettings()
 ";
         let bootstrap =
             PyModule::from_code(py, source, c"epd_bootstrap.py", c"epd_bootstrap").unwrap();
-        let error = start(py, bootstrap.as_any(), &Outbox::new(), None)
-            .err()
-            .expect("the transfer library is unavailable in this test");
+        let error = start(
+            py,
+            bootstrap.as_any(),
+            &Outbox::new(),
+            &mut Shutdown::default(),
+            None,
+        )
+        .err()
+        .expect("the transfer library is unavailable in this test");
         assert!(error.is_instance_of::<PyRuntimeError>(py), "{error}");
         assert!(error.to_string().contains("legacy_mooncake.so"), "{error}");
 
@@ -442,15 +470,30 @@ epd_receive = LegacyReceiveSettings()
             .unwrap()
             .setattr("http_host", "127.0.0.1")
             .unwrap();
+        // HTTP-only receive must start without loading the unavailable native
+        // library, and closing it must not wait for a native engine.
+        let mut shutdown = Shutdown::default();
+        let peers = start(py, bootstrap.as_any(), &Outbox::new(), &mut shutdown, None)
+            .expect("HTTP receive does not need a Mooncake engine");
+        assert!(peers.embeddings.is_some());
+        drop(peers);
+        py.detach(|| shutdown.wait());
+
         bootstrap
             .setattr(
                 "transfer_peer",
                 bootstrap.getattr("PrefillPeer").unwrap().call0().unwrap(),
             )
             .unwrap();
-        let error = start(py, bootstrap.as_any(), &Outbox::new(), None)
-            .err()
-            .expect("HTTP Prefill requires its startup synchronization");
+        let error = start(
+            py,
+            bootstrap.as_any(),
+            &Outbox::new(),
+            &mut Shutdown::default(),
+            None,
+        )
+        .err()
+        .expect("HTTP Prefill requires its startup synchronization");
         assert!(error
             .to_string()
             .contains("requires the KV peer startup barrier"));
@@ -466,6 +509,7 @@ pub fn start(
     py: Python<'_>,
     bootstrap: &Bound<'_, PyAny>,
     outbox: &Outbox,
+    shutdown: &mut Shutdown,
     metrics: Option<Arc<ts_metrics::KvTransferMetrics>>,
 ) -> PyResult<Peers> {
     let peer = bootstrap.getattr("transfer_peer")?;
@@ -500,6 +544,7 @@ pub fn start(
             let receiver = py
                 .detach(|| ts_pd::epd::receiver::Receiver::start_standalone(config, peer))
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            shutdown.0 = receiver.shutdown_completion();
             Some(Box::new(receiver) as Box<dyn EmbeddingReceiver + Send>)
         };
         return Ok(Peers {
@@ -566,6 +611,7 @@ pub fn start(
             };
             let (peer, prefill_outbox) =
                 py.detach(|| PrefillPeer::start(config)).map_err(failed)?;
+            shutdown.0 = Some(peer.shutdown_completion());
             tracing::info!(
                 port = peer.port(),
                 session = peer.session_id(),
@@ -586,8 +632,8 @@ pub fn start(
                     .map_err(failed)?;
                 Some(Box::new(receiver) as Box<dyn EmbeddingReceiver + Send>)
             };
-            let streams = Streams::Prefill(prefill_outbox);
-            let _ = outbox.streams.set(streams.clone());
+            let streams = Arc::new(Streams::Prefill(prefill_outbox));
+            let _ = outbox.streams.set(Arc::downgrade(&streams));
             Ok(Peers {
                 role: Role::Prefill,
                 transfer: Some(Box::new(peer)),
@@ -622,13 +668,14 @@ pub fn start(
                 return Err(refuse_epd());
             }
             let (peer, decode_outbox) = py.detach(|| DecodePeer::start(config)).map_err(failed)?;
+            shutdown.0 = Some(peer.shutdown_completion());
             tracing::info!(
                 port = peer.port(),
                 session = peer.session_id(),
                 "PD decode peer up"
             );
-            let streams = Streams::Decode(decode_outbox);
-            let _ = outbox.streams.set(streams.clone());
+            let streams = Arc::new(Streams::Decode(decode_outbox));
+            let _ = outbox.streams.set(Arc::downgrade(&streams));
             Ok(Peers {
                 role: Role::Decode,
                 transfer: Some(Box::new(peer)),

@@ -34,6 +34,9 @@ if not is_cdna4():
     )
 
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+    prepare_shuffled_mxfp8_weight_scales,
+)
 from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
     _mxfp8_launch_metadata,
@@ -120,6 +123,57 @@ def test_mxfp8_gemm_ragged_shapes_match_dequantized_reference(
     )
 
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (256, 256, 1280),
+        # Ragged M tile, split-K partials.
+        (641, 1152, 5120),
+        # Ragged M and N tiles, unsplit.
+        (1531, 1296, 1280),
+        # Fewer rows and columns than one tile.
+        (37, 208, 768),
+    ],
+)
+def test_mxfp8_gemm_shuffled_weight_scales_match_dequantized_reference(
+    m: int, n: int, k: int
+) -> None:
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    # Scales that differ from B_scales show the kernel reads the shuffled copy.
+    changed = b_scales + 1
+    shuffled = prepare_shuffled_mxfp8_weight_scales(b, changed)
+
+    actual = kernel_mm(
+        a,
+        b,
+        A_scales=a_scales,
+        B_scales=b_scales,
+        out_dtype=torch.bfloat16,
+        quant="mxfp8",
+        block_size=[1, 32],
+        override="gluon_mm_mxfp8_gfx950",
+        shuffled_B_scales=shuffled,
+    )
+    expected = torch_mm_fp8_blockscale(
+        a, b, a_scales, changed, actual.dtype, block_size=[1, 32]
+    )
+
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_shuffled_weight_scales_skip_unshuffleable_k() -> None:
+    weight = torch.zeros((64, 576), device="cuda", dtype=torch.float8_e4m3fn)
+    scales = torch.zeros((64, 18), device="cuda", dtype=torch.uint8)
+    assert prepare_shuffled_mxfp8_weight_scales(weight, scales) is None
+
+
+def test_shuffled_weight_scales_reject_partial_scale_groups() -> None:
+    weight = torch.zeros((64, 257), device="cuda", dtype=torch.float8_e4m3fn)
+    scales = torch.zeros((64, 8), device="cuda", dtype=torch.uint8)
+    with pytest.raises(ValueError):
+        prepare_shuffled_mxfp8_weight_scales(weight, scales)
 
 
 @pytest.mark.parametrize("k", [5120, 576])
