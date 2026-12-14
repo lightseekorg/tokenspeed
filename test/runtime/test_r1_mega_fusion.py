@@ -827,8 +827,11 @@ def test_ascend_full_prepare_step_skips_greedy_coins_h2d():
     backend = AscendFullSamplingBackend(cfg)
     backend._coins_packed.fill_(0.25)
 
-    # All-greedy batch skips coins H2D copy completely.
-    greedy = [SamplingParams(temperature=0.0), SamplingParams(temperature=0.0)]
+    # All-greedy batch (temperature=0.0 or top_k=1) skips coins H2D copy completely.
+    greedy = [
+        SamplingParams(temperature=0.0),
+        SamplingParams(temperature=0.8, top_k=1),
+    ]
     backend.prepare_step([1, 2], [1, 2], greedy, num_tokens_per_req=4)
     assert backend._all_greedy_step is True
     assert torch.all(backend._coins_packed == 0.25)
@@ -907,6 +910,7 @@ def test_ascend_full_get_packed_mega_output_d2h_and_post_flags(monkeypatch):
         dummy_t, dummy_t, dummy_1d, torch.zeros((8, 16)), dummy_1d,
         dummy_t, dummy_t, dummy_1d, dummy_1d, dummy_1d, dummy_1d,
         dummy_1d, dummy_1d, dummy_1d, dummy_t, dummy_t, dummy_1d, ws,
+        nan_flags=dummy_1d,
     )
     assert len(op_calls[-1]) == 60
 
@@ -914,6 +918,7 @@ def test_ascend_full_get_packed_mega_output_d2h_and_post_flags(monkeypatch):
         dummy_t, dummy_t, dummy_1d, torch.zeros((8, 16)), dummy_1d,
         dummy_t, dummy_t, dummy_1d, dummy_1d, dummy_1d, dummy_1d,
         dummy_1d, dummy_1d, dummy_1d, dummy_t, dummy_t, dummy_1d, ws,
+        nan_flags=dummy_1d,
         clamp_predicts=True,
         advance_frontier=True,
         write_nan_zero=True,

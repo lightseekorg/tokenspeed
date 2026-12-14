@@ -152,7 +152,8 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         num_tokens_per_req: int = 1,
     ) -> None:
         self._all_greedy_step = bool(sampling_params_list) and all(
-            float(sp.temperature) == 0.0 for sp in sampling_params_list
+            int(sp.top_k) == 1 or 0.0 <= float(sp.temperature) < 1e-5
+            for sp in sampling_params_list
         )
         try:
             super().prepare_step(
