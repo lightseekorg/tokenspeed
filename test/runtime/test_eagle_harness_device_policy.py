@@ -589,8 +589,8 @@ def test_triton_policy_kernels_do_not_recompile_across_rounds(tmp_path) -> None:
 def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
     """A batch size's verify cap bounds its rounds' verify floor, so a
     capped round sizes its work deltas for the width it verifies; an
-    uncapped batch size keeps its floor. The CUDA build keeps its floor
-    (its verify widths stay the full window)."""
+    uncapped batch size keeps its floor. Device-chained rounds (CUDA) ignore
+    the cap (test_device_chained_rounds_ignore_the_verify_cap)."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
@@ -621,6 +621,30 @@ def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
         assert outcome.past_verify_num == 4 and outcome.verify_num <= 4
         assert max(outcome.work_sizes) <= 4
     assert step(1).past_verify_num == s.verify
+
+
+def test_device_chained_rounds_ignore_the_verify_cap(tmp_path, caplog) -> None:
+    """Device-chained tree rounds (CUDA) never publish their verify_num, so
+    they verify the full window: ``TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP``
+    leaves their caps, batch table and verify history alone and warns."""
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    cost_data = load_cost_data(str(tmp_path / "cost"))
+    with (
+        envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.override("2:4"),
+        patch.object(
+            device_policy, "eagle_harness_device_chain_available", lambda: True
+        ),
+        caplog.at_level("WARNING"),
+    ):
+        policy = _policy(cost_data, topk=s.topk, depth=s.depth, verify=s.verify)
+    assert not policy.publishes_verify_num
+    assert policy.verify_cap == [s.verify] * (policy.max_bs + 1)
+    assert (policy._hist == s.verify).all()
+    assert (policy._tables.batch_table[:, device_policy._TABLE_WIDTH_COL] == 0).all()
+    assert "TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP=2:4 is ignored" in caplog.text
 
 
 @pytest.mark.parametrize("sampled", [False, True])
