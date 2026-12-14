@@ -41,8 +41,8 @@ import torch
 import torch.distributed as dist
 
 _TEST_DIR = Path(__file__).resolve().parents[2]
-if str(_TEST_DIR) not in sys.path:
-    sys.path.insert(0, str(_TEST_DIR))
+if (test_dir := str(_TEST_DIR)) not in sys.path:
+    sys.path.insert(0, test_dir)
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=300, suite="runtime-2gpu", exclusive_group="process-groups")

@@ -2226,7 +2226,7 @@ class DSABackend(PagedAttentionBackend):
                 "DSA sparse prefill does not support "
                 "kv_cache_quant_method='per_token_head' yet."
             )
-        if self.history_prefill is not None and self._history_rows_sharded:
+        if (plan := self.history_prefill) is not None and self._history_rows_sharded:
             if self._query_holds_every_head(heads):
                 raise RuntimeError(
                     "row-sharded DSA prefill takes the attention-TP head slice "
@@ -2234,7 +2234,6 @@ class DSABackend(PagedAttentionBackend):
                     "only query context parallelism, which keeps its own arm, "
                     "and decode-only head TP hand a query every head"
                 )
-            plan = self.history_prefill
             if topk_slots.shape[0] == q.shape[0] != plan.rows.numel():
                 # An indexer that reads no history plan selected every row; keep this rank's.
                 topk_slots, topk_lens = topk_slots[plan.rows], topk_lens[plan.rows]
